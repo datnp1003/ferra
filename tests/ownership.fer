@@ -1,0 +1,56 @@
+// Ferra ownership, positive cases (Phase 4). Must check, build and run.
+// Only i32 / bool / String / println! are used, so codegen v0.1 supports it.
+fn main() {
+    // Two immutable borrows may coexist and be used together.
+    let x = 5;
+    let r1 = &x;
+    let r2 = &x;
+    println!("{} {}", *r1, *r2);
+
+    // A mutable borrow is fine once the immutable borrows have ended.
+    let mut y = 10;
+    let a = &y;
+    println!("{}", *a);
+    let m = &mut y;
+    *m += 1;
+    println!("{}", y);
+
+    // Moving a Copy value (i32) leaves the original usable.
+    let p = 7;
+    let q = p;
+    println!("{} {}", p, q);
+
+    // Moving a value and then reassigning the variable is fine.
+    let mut s = String::from("a");
+    let t = s;
+    println!("{}", t);
+    s = String::from("b");
+    println!("{}", s);
+
+    // Moving a &mut and then reassigning the variable is fine.
+    let mut z = 1;
+    let mut m2 = &mut z;
+    let m3 = m2;
+    *m3 = 2;
+    m2 = &mut z;
+    *m2 = 3;
+    println!("{}", z);
+
+    // Deref assignment through a &mut does not move the referent.
+    let mut w = 4;
+    let mw = &mut w;
+    *mw = 5;
+    *mw += 1;
+    println!("{}", w);
+
+    // A borrow used inside a loop does not block a &mut after the loop.
+    let mut v = 20;
+    let rv = &v;
+    loop {
+        println!("{}", *rv);
+        break;
+    }
+    let mv = &mut v;
+    *mv = 21;
+    println!("{}", v);
+}

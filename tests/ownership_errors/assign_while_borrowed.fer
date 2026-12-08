@@ -1,0 +1,6 @@
+fn main() {
+    let mut s = String::from("hi");
+    let r = &s;
+    s = String::from("bye");
+    println!("{}", *r);
+}

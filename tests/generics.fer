@@ -1,0 +1,39 @@
+// Simple generics (monomorphization) — Phase 8. Each call site
+// instantiates one concrete copy of the function, for i32, bool,
+// String and Vec<i32> here. A generic body may only use operations
+// valid for every `T` (return it, pass it on); arithmetic on `T`
+// is a type error at the definition.
+fn id<T>(x: T) -> T {
+    x
+}
+
+fn first<T>(x: T, y: T) -> T {
+    x
+}
+
+fn count<T>(x: T, n: i32) -> i32 {
+    if n <= 0 {
+        return 0;
+    }
+    return 1 + count(x, n - 1);
+}
+
+fn wrap<T>(x: T) -> Option<T> {
+    Some(x)
+}
+
+fn main() {
+    println!("{}", id(5));
+    println!("{}", first(true, false));
+    let s = id(String::from("hi"));
+    println!("{}", s);
+    let v = vec![10, 20];
+    let v2 = id(v);
+    println!("{}", v2.len());
+    println!("{}", count(7, 3));
+    let o = wrap(42);
+    match o {
+        Some(n) => println!("{}", n),
+        None => println!("none"),
+    }
+}

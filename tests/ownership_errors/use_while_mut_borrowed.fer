@@ -1,0 +1,6 @@
+fn main() {
+    let mut x = 5;
+    let m = &mut x;
+    println!("{}", x);
+    *m = 6;
+}

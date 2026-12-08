@@ -1,0 +1,58 @@
+// Methods via `impl` — Phase 8. Supported receivers in v1.0:
+// i32, String, Vec<i32>, Box<i32> (here), by value, `&self` and
+// `&mut self` (with autoref at the call site).
+impl i32 {
+    fn double(self) -> i32 {
+        self * 2
+    }
+    fn is_zero(&self) -> bool {
+        *self == 0
+    }
+    fn inc(&mut self) {
+        *self += 1;
+    }
+    fn plus(self, other: i32) -> i32 {
+        self + other
+    }
+}
+
+impl String {
+    fn shout_len(&self) -> i32 {
+        self.len()
+    }
+    fn into_len(self) -> i32 {
+        self.len()
+    }
+}
+
+impl Vec<i32> {
+    fn total(self) -> i32 {
+        let mut s = 0;
+        for i in 0..self.len() {
+            s += self[i];
+        }
+        s
+    }
+}
+
+impl Box<i32> {
+    fn get(self) -> i32 {
+        *self
+    }
+}
+
+fn main() {
+    let mut x = 21;
+    println!("{}", x.double());
+    println!("{}", x.is_zero());
+    x.inc();
+    println!("{}", x);
+    println!("{}", x.plus(8));
+    let s = String::from("hello");
+    println!("{}", s.shout_len());
+    println!("{}", s.into_len());
+    let v = vec![1, 2, 3, 4];
+    println!("{}", v.total());
+    let b = Box::new(99);
+    println!("{}", b.get());
+}

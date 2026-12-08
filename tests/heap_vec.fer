@@ -1,0 +1,61 @@
+// Ferra `Vec<T>` (Phase 5b). Must check, build and run.
+// `Vec::new` + `push` (with growth), `vec![...]`, indexing with a
+// runtime bounds check (panic, exit 101), `.len()`, `v[i] = x`,
+// moving transfers ownership, and `for` over a Vec / `&Vec`.
+// An unannotated `Vec::new()` defaults to `Vec<i32>` (like an
+// integer literal defaults to `i32`); `Vec<bool>` needs an annotation.
+fn take_vec(v: Vec<i32>) -> i32 {
+    v.len()
+}
+
+fn make_vec() -> Vec<i32> {
+    vec![5, 6]
+}
+
+fn main() {
+    let mut v = Vec::new();
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    v.push(4);
+    v.push(5);
+    println!("{}", v.len());
+    println!("{}", v[0]);
+    println!("{}", v[4]);
+    let mut sum = 0;
+    for i in 0..v.len() {
+        sum += v[i];
+    }
+    println!("{}", sum);
+    v[1] = 99;
+    println!("{}", v[1]);
+    let w = vec![10, 20, 30];
+    println!("{}", w.len());
+    println!("{}", w[1]);
+    let mut u = w;
+    u.push(40);
+    println!("{}", u.len());
+    println!("{}", u[3]);
+    println!("{}", u[0]);
+    println!("{}", take_vec(vec![1, 2, 3, 4]));
+    let m = make_vec();
+    println!("{}", m[1]);
+    let mut t = vec![7, 8];
+    t.push(9);
+    println!("{}", t.len());
+    println!("{}", t[2]);
+    let mut total = 0;
+    for x in &t {
+        total += x;
+    }
+    println!("{}", total);
+    let mut s2 = 0;
+    for x in t {
+        s2 += x;
+    }
+    println!("{}", s2);
+    let mut b = vec![true, false];
+    b.push(true);
+    println!("{}", b[0]);
+    println!("{}", b[2]);
+}

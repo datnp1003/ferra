@@ -1,1 +1,3438 @@
-// TODO: Phase typecheck — see PLAN.md
+// Ferra type checker — Phase 2.
+// Symbol tables with scopes, function signatures, struct/enum definitions.
+// Rules follow SPEC.md §4 (types) and §5.5 (no struct holding `&`).
+//
+// Deliberately NOT done here (later phases):
+// - Move / use-after-move and borrow conflicts (§5.1–§5.3) — Phase 4 borrow checker.
+// - `?` requires the enclosing function to return a compatible
+//   `Result`/`Option` (Phase 7; SPEC §6's example now puts the `?`
+//   in a helper returning `Result`, and `main` handles it with
+//   `match`).
+// - Error locations carry an accurate line but column 1: the Phase 1 AST
+//   stores no per-expression columns, only per-statement lines.
+
+use crate::ast::*;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+/// A type error with the line it was found on (column is 1: see header).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeError {
+    pub message: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+impl TypeError {
+    pub fn new(message: impl Into<String>, line: usize, col: usize) -> Self {
+        TypeError {
+            message: message.into(),
+            line,
+            col,
+        }
+    }
+}
+
+impl fmt::Display for TypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "error: {} at {}:{}", self.message, self.line, self.col)
+    }
+}
+impl std::error::Error for TypeError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntTy {
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    Isize,
+    Usize,
+}
+
+impl IntTy {
+    pub fn name(&self) -> &'static str {
+        match self {
+            IntTy::I8 => "i8",
+            IntTy::I16 => "i16",
+            IntTy::I32 => "i32",
+            IntTy::I64 => "i64",
+            IntTy::U8 => "u8",
+            IntTy::U16 => "u16",
+            IntTy::U32 => "u32",
+            IntTy::U64 => "u64",
+            IntTy::Isize => "isize",
+            IntTy::Usize => "usize",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<IntTy> {
+        match s {
+            "i8" => Some(IntTy::I8),
+            "i16" => Some(IntTy::I16),
+            "i32" => Some(IntTy::I32),
+            "i64" => Some(IntTy::I64),
+            "u8" => Some(IntTy::U8),
+            "u16" => Some(IntTy::U16),
+            "u32" => Some(IntTy::U32),
+            "u64" => Some(IntTy::U64),
+            "isize" => Some(IntTy::Isize),
+            "usize" => Some(IntTy::Usize),
+            _ => None,
+        }
+    }
+
+    /// Largest value a non-negative literal of this type may hold
+    /// (x86-64: `isize`/`usize` are 64-bit).
+    pub fn max_literal(&self) -> u128 {
+        match self {
+            IntTy::I8 => 127,
+            IntTy::I16 => 32_767,
+            IntTy::I32 => 2_147_483_647,
+            IntTy::I64 | IntTy::Isize => i64::MAX as u128,
+            IntTy::U8 => 255,
+            IntTy::U16 => 65_535,
+            IntTy::U32 => 4_294_967_295,
+            IntTy::U64 | IntTy::Usize => u64::MAX as u128,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatTy {
+    F32,
+    F64,
+}
+
+impl FloatTy {
+    pub fn name(&self) -> &'static str {
+        match self {
+            FloatTy::F32 => "f32",
+            FloatTy::F64 => "f64",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<FloatTy> {
+        match s {
+            "f32" => Some(FloatTy::F32),
+            "f64" => Some(FloatTy::F64),
+            _ => None,
+        }
+    }
+}
+
+/// A resolved Ferra type. `Named` covers user structs/enums plus the
+/// builtin generic enums `Option<T>` and `Result<T, E>`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ty {
+    Int(IntTy),
+    Float(FloatTy),
+    Bool,
+    Char,
+    Unit,
+    /// Bare `str`: only valid behind a reference (`&str`).
+    Str,
+    String,
+    Array(Box<Ty>, Option<usize>),
+    Slice(Box<Ty>),
+    Vec(Box<Ty>),
+    Box(Box<Ty>),
+    Ref { mutable: bool, inner: Box<Ty> },
+    Tuple(Vec<Ty>),
+    Named(String, Vec<Ty>),
+    /// Internal: the result of `a..b`. Only iterable, never a value type.
+    Range(Box<Ty>),
+    /// `panic!()` and friends: unifies with any expected type.
+    Never,
+    /// Error recovery: unifies with anything, suppresses follow-on errors.
+    Error,
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Ty::Int(t) => write!(f, "{}", t.name()),
+            Ty::Float(t) => write!(f, "{}", t.name()),
+            Ty::Bool => write!(f, "bool"),
+            Ty::Char => write!(f, "char"),
+            Ty::Unit => write!(f, "()"),
+            Ty::Str => write!(f, "str"),
+            Ty::String => write!(f, "String"),
+            Ty::Array(inner, Some(n)) => write!(f, "[{inner}; {n}]"),
+            Ty::Array(inner, None) => write!(f, "[{inner}]"),
+            Ty::Slice(inner) => write!(f, "[{inner}]"),
+            Ty::Vec(inner) => write!(f, "Vec<{inner}>"),
+            Ty::Box(inner) => write!(f, "Box<{inner}>"),
+            Ty::Ref { mutable, inner } => {
+                if *mutable {
+                    write!(f, "&mut {inner}")
+                } else {
+                    write!(f, "&{inner}")
+                }
+            }
+            Ty::Tuple(elems) => {
+                if elems.is_empty() {
+                    write!(f, "()")
+                } else if elems.len() == 1 {
+                    write!(f, "({},)", elems[0])
+                } else {
+                    let parts: Vec<String> =
+                        elems.iter().map(|t| t.to_string()).collect();
+                    write!(f, "({})", parts.join(", "))
+                }
+            }
+            Ty::Named(name, args) => {
+                if args.is_empty() {
+                    write!(f, "{name}")
+                } else {
+                    let parts: Vec<String> =
+                        args.iter().map(|t| t.to_string()).collect();
+                    write!(f, "{name}<{}>", parts.join(", "))
+                }
+            }
+            Ty::Range(inner) => write!(f, "Range<{inner}>"),
+            Ty::Never => write!(f, "!"),
+            Ty::Error => write!(f, "<error>"),
+        }
+    }
+}
+
+fn is_int(ty: &Ty) -> bool {
+    matches!(ty, Ty::Int(_))
+}
+
+fn is_float(ty: &Ty) -> bool {
+    matches!(ty, Ty::Float(_))
+}
+
+fn is_numeric(ty: &Ty) -> bool {
+    is_int(ty) || is_float(ty)
+}
+
+/// Two types are compatible where it matters: equal, or either side is
+/// `!` (diverges, e.g. `panic!()`) or the error-recovery type.
+fn types_match(a: &Ty, b: &Ty) -> bool {
+    a == b || *a == Ty::Never || *b == Ty::Never || *a == Ty::Error || *b == Ty::Error
+}
+
+/// Substitute type parameters in a type (Phase 8 generics): every
+/// bare `Ty::Named(name, [])` whose name is a key of `subst` is
+/// replaced by the mapped type, recursively.
+fn subst_ty(ty: &Ty, subst: &HashMap<String, Ty>) -> Ty {
+    match ty {
+        Ty::Named(name, args) if args.is_empty() => subst
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| ty.clone()),
+        Ty::Named(name, args) => Ty::Named(
+            name.clone(),
+            args.iter().map(|a| subst_ty(a, subst)).collect(),
+        ),
+        Ty::Array(inner, n) => Ty::Array(Box::new(subst_ty(inner, subst)), *n),
+        Ty::Slice(inner) => Ty::Slice(Box::new(subst_ty(inner, subst))),
+        Ty::Vec(inner) => Ty::Vec(Box::new(subst_ty(inner, subst))),
+        Ty::Box(inner) => Ty::Box(Box::new(subst_ty(inner, subst))),
+        Ty::Ref { mutable, inner } => Ty::Ref {
+            mutable: *mutable,
+            inner: Box::new(subst_ty(inner, subst)),
+        },
+        Ty::Tuple(elems) => {
+            Ty::Tuple(elems.iter().map(|e| subst_ty(e, subst)).collect())
+        }
+        Ty::Range(inner) => Ty::Range(Box::new(subst_ty(inner, subst))),
+        _ => ty.clone(),
+    }
+}
+
+/// True if the type contains a reference anywhere, including nested
+/// inside `Vec`, `Box`, tuples and arrays (SPEC §5.5: no struct/enum
+/// may hold a reference in v1).
+pub(crate) fn contains_ref(ty: &Ty) -> bool {
+    match ty {
+        Ty::Ref { .. } => true,
+        Ty::Array(inner, _) | Ty::Slice(inner) | Ty::Vec(inner) | Ty::Box(inner) => {
+            contains_ref(inner)
+        }
+        Ty::Tuple(elems) | Ty::Named(_, elems) => elems.iter().any(contains_ref),
+        Ty::Range(inner) => contains_ref(inner),
+        _ => false,
+    }
+}
+
+/// True if values of this type are `Copy`: assignment copies instead of
+/// moving (SPEC §4). `&mut T` is deliberately NOT `Copy`; neither are
+/// `String`, `Vec<T>`, `Box<T>`, `str`, slices, or user structs/enums
+/// (no `Copy` derive in v1). Tuples, arrays and `Option`/`Result` are
+/// `Copy` iff all of their elements are. `!` and the error-recovery type
+/// count as `Copy` so one error does not cascade into spurious move
+/// errors in the borrow checker.
+///
+/// Phase 5b: a slice `&[T]` is Move, not Copy (unlike Rust, where it
+/// is Copy): a slice value is a heap-allocated `[ptr, len]` box with
+/// exactly one owner, so copying it would alias the box and free it
+/// twice. Every other `&T` stays Copy.
+///
+/// Phase 7: `Option<T>` / `Result<T, E>` are Move, not Copy, even
+/// when `T`/`E` are `Copy` (unlike Rust, where `Option<i32>` is
+/// `Copy`): an `Option`/`Result` value is a heap-allocated
+/// `[tag, payload]` box, so copying it would alias the box and free
+/// it twice. A v1 simplification, documented in SPEC §4.
+pub fn is_copy(ty: &Ty) -> bool {
+    match ty {
+        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit => true,
+        // Phase 5b: `&[T]` is Move (see above); every other `&T` is Copy.
+        Ty::Ref { mutable, inner } => {
+            !*mutable && !matches!(inner.as_ref(), Ty::Slice(_))
+        }
+        Ty::Array(inner, _) => is_copy(inner),
+        Ty::Tuple(elems) => elems.iter().all(is_copy),
+        Ty::Named(name, _) if name == "Option" || name == "Result" => false,
+        Ty::Range(inner) => is_copy(inner),
+        Ty::Never | Ty::Error => true,
+        _ => false,
+    }
+}
+
+/// Information the borrow checker needs from the type checker, so it
+/// never re-derives types from scratch (Phase 4): function signatures,
+/// struct/enum definitions, const types, and the resolved type of every
+/// variable declaration, keyed by (function, name, scope depth at
+/// declaration). The scope depth mirrors the type checker's own scope
+/// discipline (`check_fn` declares parameters at depth 1, each block
+/// pushes one more level), so the borrow checker can look a variable's
+/// type up by name + depth as it walks the same scopes.
+#[derive(Debug, Clone)]
+pub struct FnSigInfo {
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProgramInfo {
+    pub fns: HashMap<String, FnSigInfo>,
+    pub structs: HashMap<String, Vec<(String, Ty)>>,
+    pub enums: HashMap<String, Vec<(String, Vec<Ty>)>>,
+    pub consts: HashMap<String, Ty>,
+    pub var_types: HashMap<(String, String, usize), Ty>,
+}
+
+/// True if a bare `str` occurs anywhere it is not behind a reference.
+/// `&str` is fine; `str`, `Vec<str>`, `[str; 2]` are unsized and rejected.
+fn contains_bare_str(ty: &Ty) -> bool {
+    match ty {
+        Ty::Str => true,
+        Ty::Ref { .. } => false,
+        Ty::Array(inner, _) | Ty::Slice(inner) | Ty::Vec(inner) | Ty::Box(inner) => {
+            contains_bare_str(inner)
+        }
+        Ty::Tuple(elems) | Ty::Named(_, elems) => elems.iter().any(contains_bare_str),
+        Ty::Range(inner) => contains_bare_str(inner),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FnSig {
+    params: Vec<(String, Ty)>,
+    ret: Ty,
+    /// Type parameter names for a generic fn (`fn id<T>(...)`),
+    /// empty for a plain fn (Phase 8).
+    type_params: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct VarInfo {
+    ty: Ty,
+    mutable: bool,
+}
+
+pub struct Checker {
+    fns: HashMap<String, FnSig>,
+    structs: HashMap<String, Vec<(String, Ty)>>,
+    enums: HashMap<String, Vec<(String, Vec<Ty>)>>,
+    consts: HashMap<String, Ty>,
+    /// Names of user-defined struct/enum types (known before their
+    /// fields are resolved, so types may refer to each other).
+    type_names: HashSet<String>,
+    scopes: Vec<HashMap<String, VarInfo>>,
+    cur_ret: Ty,
+    cur_line: usize,
+    loop_depth: usize,
+    /// Function currently being checked (for `var_types` keys).
+    cur_fn: String,
+    /// Resolved type of every variable declaration, keyed by
+    /// (function, name, scope depth at declaration) — see `ProgramInfo`.
+    var_types: HashMap<(String, String, usize), Ty>,
+    /// Names of generic structs (`struct Box2<T> { ... }`, Phase 8):
+    /// declaring one is fine, but using it as a type is rejected in
+    /// `resolve_type` (struct codegen is unsupported in v1.0).
+    generic_structs: HashSet<String>,
+    /// Type parameters in scope while registering/checking one
+    /// generic item (Phase 8). A bare `T` in scope resolves to the
+    /// placeholder type `Ty::Named("T", [])`.
+    type_params: HashSet<String>,
+    /// Item name -> (module, `pub`), from `Program::visibility`
+    /// (Phase 7). A non-`pub` item is visible only inside its own
+    /// module; names missing from the map are builtins, which are
+    /// always visible.
+    vis: HashMap<String, ItemVis>,
+    /// Module of the item currently being checked ("" for the root
+    /// file). Used by `check_visible`.
+    cur_module: String,
+}
+
+/// Typecheck a whole program. Returns the first error found.
+/// (Kept as the embedding/test entry point; the CLI uses
+/// `check_with_info` so the borrow checker gets the type information.)
+#[allow(dead_code)]
+pub fn check(prog: &Program) -> Result<(), TypeError> {
+    check_with_info(prog).map(|_| ())
+}
+
+/// Typecheck a whole program and return the information the borrow
+/// checker needs (`ProgramInfo`) alongside.
+pub fn check_with_info(prog: &Program) -> Result<ProgramInfo, TypeError> {
+    // Phase 8: expand `impl`/`trait` items first (idempotent — the
+    // CLI already expanded once in `parse_and_check`).
+    let prog = crate::expand::expand_program(prog).map_err(|e| {
+        TypeError::new(e.message, e.line, e.col)
+    })?;
+    let prog = &prog;
+    let mut ck = Checker {
+        fns: HashMap::new(),
+        structs: HashMap::new(),
+        enums: HashMap::new(),
+        consts: HashMap::new(),
+        type_names: HashSet::new(),
+        generic_structs: HashSet::new(),
+        type_params: HashSet::new(),
+        scopes: Vec::new(),
+        cur_ret: Ty::Unit,
+        cur_line: 1,
+        loop_depth: 0,
+        cur_fn: String::new(),
+        var_types: HashMap::new(),
+        vis: prog.visibility.clone(),
+        cur_module: String::new(),
+    };
+    ck.check_program(prog)?;
+    Ok(ProgramInfo {
+        fns: ck
+            .fns
+            .into_iter()
+            .map(|(name, sig)| {
+                (
+                    name,
+                    FnSigInfo {
+                        params: sig.params,
+                        ret: sig.ret,
+                    },
+                )
+            })
+            .collect(),
+        structs: ck.structs,
+        enums: ck.enums,
+        consts: ck.consts,
+        var_types: ck.var_types,
+    })
+}
+
+fn item_name(item: &Item) -> &str {
+    match item {
+        Item::Fn(f) => &f.name,
+        Item::Struct(s) => &s.name,
+        Item::Enum(e) => &e.name,
+        Item::Const(c) => &c.name,
+        Item::Mod { name, .. } => name,
+        // `impl`/`trait` items are expanded away before
+        // typechecking; these arms only exist so the match is
+        // exhaustive if one ever slips through.
+        Item::Impl { .. } => "impl",
+        Item::Trait { name, .. } => name,
+    }
+}
+
+fn stmt_line(stmt: &Stmt) -> Option<usize> {
+    match stmt {
+        Stmt::Let { line, .. } => Some(*line),
+        Stmt::Return(_, line) => Some(*line),
+        Stmt::Expr(_, _, line) => Some(*line),
+        Stmt::Assign { line, .. } => Some(*line),
+        Stmt::Break | Stmt::Continue => None,
+    }
+}
+
+impl Checker {
+    fn err<T>(&self, message: String) -> Result<T, TypeError> {
+        Err(TypeError::new(message, self.cur_line, 1))
+    }
+
+    fn err_at<T>(&self, message: String, line: usize) -> Result<T, TypeError> {
+        Err(TypeError::new(message, line, 1))
+    }
+
+    // ---------- program / registration ----------
+
+    /// Module of the named item ("" when unknown / root). Used to
+    /// set `cur_module` before checking that item, so `check_visible`
+    /// can tell whether a name is being used from its own module.
+    fn module_of(&self, name: &str) -> String {
+        self.vis
+            .get(name)
+            .map(|v| v.module.clone())
+            .unwrap_or_default()
+    }
+
+    /// Error unless `name` is visible from the module currently
+    /// being checked: a non-`pub` item may only be used inside its
+    /// own module (Phase 7). Builtins are not in `vis` and are
+    /// always visible.
+    fn check_visible(&self, name: &str) -> Result<(), TypeError> {
+        if let Some(v) = self.vis.get(name) {
+            if v.module != self.cur_module && !v.public {
+                return Err(TypeError::new(
+                    format!(
+                        "`{name}` is private to module `{}`; mark it `pub` to use it from another module",
+                        v.module
+                    ),
+                    self.cur_line,
+                    1,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_program(&mut self, prog: &Program) -> Result<(), TypeError> {
+        // Pass 1: duplicate item names; collect struct/enum type names.
+        let mut item_names: HashSet<&str> = HashSet::new();
+        for item in &prog.items {
+            // A `mod` item here means the program was not loaded
+            // through the module loader (the CLI always loads it).
+            if let Item::Mod { name, line } = item {
+                return self.err_at(
+                    format!(
+                        "module `{name}` was not loaded; compile the root file so its `mod` items are resolved"
+                    ),
+                    *line,
+                );
+            }
+            // `impl`/`trait` items are expanded away before
+            // typechecking (see `check_with_info`); reaching here
+            // means a caller bypassed the expansion pass.
+            if matches!(item, Item::Impl { .. } | Item::Trait { .. }) {
+                return self.err_at(
+                    "internal error: `impl`/`trait` item reached the type checker without expansion".to_string(),
+                    1,
+                );
+            }
+            let name = item_name(item);
+            if !item_names.insert(name) {
+                let line = match item {
+                    Item::Fn(f) => f.line,
+                    _ => 1,
+                };
+                return self.err_at(format!("duplicate definition of `{name}`"), line);
+            }
+            if matches!(item, Item::Struct(_) | Item::Enum(_)) {
+                self.type_names.insert(name.to_string());
+            }
+        }
+        // Pass 2: struct/enum definitions (field types resolved).
+        for item in &prog.items {
+            match item {
+                Item::Struct(s) => {
+                    self.cur_module = self.module_of(&s.name);
+                    self.register_struct(s)?
+                }
+                Item::Enum(e) => {
+                    self.cur_module = self.module_of(&e.name);
+                    self.register_enum(e)?
+                }
+                _ => {}
+            }
+        }
+        // Pass 3: function signatures.
+        for item in &prog.items {
+            if let Item::Fn(f) = item {
+                self.cur_module = self.module_of(&f.name);
+                self.register_fn(f)?;
+            }
+        }
+        // Pass 4: const initializers.
+        for item in &prog.items {
+            if let Item::Const(c) = item {
+                self.cur_module = self.module_of(&c.name);
+                self.register_const(c)?;
+            }
+        }
+        // Pass 5: function bodies.
+        for item in &prog.items {
+            if let Item::Fn(f) = item {
+                self.check_fn(f)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate a `fn f<T, U>` / `struct S<T>` parameter list: no
+    /// duplicates, and no name that already means a type (Phase 8).
+    /// Returns the names as a set, for `resolve_type`.
+    fn check_type_params(&self, params: &[String]) -> Result<HashSet<String>, TypeError> {
+        let mut out = HashSet::new();
+        for tp in params {
+            if !out.insert(tp.clone()) {
+                return Err(TypeError::new(
+                    format!("duplicate type parameter `{tp}`"),
+                    1, 1,
+                ));
+            }
+            let builtin = IntTy::from_name(tp).is_some()
+                || FloatTy::from_name(tp).is_some()
+                || matches!(
+                    tp.as_str(),
+                    "bool" | "char" | "str" | "String" | "Vec" | "Box" | "Option"
+                        | "Result"
+                )
+                || self.type_names.contains(tp);
+            if builtin {
+                return Err(TypeError::new(
+                    format!("type parameter `{tp}` conflicts with an existing type name"),
+                    1, 1,
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    fn register_struct(&mut self, s: &StructItem) -> Result<(), TypeError> {
+        self.type_params = self.check_type_params(&s.type_params)?;
+        if !s.type_params.is_empty() {
+            self.generic_structs.insert(s.name.clone());
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut fields = Vec::new();
+        for (fname, fty) in &s.fields {
+            if !seen.insert(fname.as_str()) {
+                return Err(TypeError::new(
+                    format!("duplicate field `{fname}` in struct `{}`", s.name),
+                    1, 1,
+                ));
+            }
+            let rt = self.resolve_type(fty)?;
+            if contains_bare_str(&rt) {
+                return Err(TypeError::new(
+                    format!(
+                        "field `{fname}` of struct `{}` has unsized type `{rt}`; use `&str` instead of `str`",
+                        s.name
+                    ),
+                    1, 1,
+                ));
+            }
+            if contains_ref(&rt) {
+                return Err(TypeError::new(
+                    format!(
+                        "struct `{}` cannot hold a reference in field `{fname}` (references in structs are forbidden in v1, SPEC §5.5)",
+                        s.name
+                    ),
+                    1, 1,
+                ));
+            }
+            fields.push((fname.clone(), rt));
+        }
+        self.structs.insert(s.name.clone(), fields);
+        Ok(())
+    }
+
+    fn register_enum(&mut self, e: &EnumItem) -> Result<(), TypeError> {
+        // Enums are not generic in v1.0: no type parameters in scope.
+        self.type_params = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut variants = Vec::new();
+        for v in &e.variants {
+            if !seen.insert(v.name.as_str()) {
+                return Err(TypeError::new(
+                    format!("duplicate variant `{}` in enum `{}`", v.name, e.name),
+                    1, 1,
+                ));
+            }
+            let mut fields = Vec::new();
+            for fty in &v.fields {
+                let rt = self.resolve_type(fty)?;
+                if contains_bare_str(&rt) {
+                    return Err(TypeError::new(
+                        format!(
+                            "variant `{}` of enum `{}` has unsized type `{rt}`; use `&str` instead of `str`",
+                            v.name, e.name
+                        ),
+                        1, 1,
+                    ));
+                }
+                if contains_ref(&rt) {
+                    return Err(TypeError::new(
+                        format!(
+                            "enum `{}` cannot hold a reference in variant `{}` (references in enums are forbidden in v1, SPEC §5.5)",
+                            e.name, v.name
+                        ),
+                        1, 1,
+                    ));
+                }
+                fields.push(rt);
+            }
+            variants.push((v.name.clone(), fields));
+        }
+        self.enums.insert(e.name.clone(), variants);
+        Ok(())
+    }
+
+    fn register_fn(&mut self, f: &FnItem) -> Result<(), TypeError> {
+        self.type_params = self.check_type_params(&f.type_params)?;
+        let mut params = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for p in &f.params {
+            if !seen.insert(p.name.as_str()) {
+                return Err(TypeError::new(
+                    format!("duplicate parameter `{}` in function `{}`", p.name, f.name),
+                    f.line,
+                    f.col,
+                ));
+            }
+            let rt = self.resolve_type(&p.ty)?;
+            if contains_bare_str(&rt) {
+                return Err(TypeError::new(
+                    format!(
+                        "parameter `{}` of function `{}` has unsized type `{rt}`; use `&str` instead of `str`",
+                        p.name, f.name
+                    ),
+                    f.line,
+                    f.col,
+                ));
+            }
+            params.push((p.name.clone(), rt));
+        }
+        let ret = match &f.ret {
+            Some(t) => self.resolve_type(t)?,
+            None => Ty::Unit,
+        };
+        if contains_bare_str(&ret) {
+            return Err(TypeError::new(
+                format!(
+                    "function `{}` has unsized return type `{ret}`; use `&str` instead of `str`",
+                    f.name
+                ),
+                f.line,
+                f.col,
+            ));
+        }
+        self.fns.insert(
+            f.name.clone(),
+            FnSig {
+                params,
+                ret,
+                type_params: f.type_params.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    fn register_const(&mut self, c: &ConstItem) -> Result<(), TypeError> {
+        // Consts are not generic in v1.0: no type parameters in scope.
+        self.type_params = HashSet::new();
+        self.cur_line = 1;
+        self.cur_ret = Ty::Unit;
+        self.scopes.clear();
+        let ann = match &c.ty {
+            Some(t) => Some(self.resolve_type(t)?),
+            None => None,
+        };
+        let vt = self.infer(&c.value, ann.as_ref())?;
+        if let Some(a) = &ann {
+            if !types_match(&vt, a) {
+                return Err(TypeError::new(
+                    format!(
+                        "mismatched types in const `{}`: expected `{a}`, found `{vt}`",
+                        c.name
+                    ),
+                    1, 1,
+                ));
+            }
+            self.consts.insert(c.name.clone(), a.clone());
+        } else {
+            self.consts.insert(c.name.clone(), vt);
+        }
+        Ok(())
+    }
+
+    // ---------- type resolution ----------
+
+    fn resolve_type(&self, t: &Type) -> Result<Ty, TypeError> {
+        match t {
+            Type::Unit => Ok(Ty::Unit),
+            Type::Ref { mutable, inner } => Ok(Ty::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.resolve_type(inner)?),
+            }),
+            Type::Array { inner, size } => Ok(Ty::Array(
+                Box::new(self.resolve_type(inner)?),
+                *size,
+            )),
+            Type::Slice(inner) => Ok(Ty::Slice(Box::new(self.resolve_type(inner)?))),
+            Type::Tuple(tys) => {
+                let mut out = Vec::with_capacity(tys.len());
+                for ty in tys {
+                    out.push(self.resolve_type(ty)?);
+                }
+                Ok(Ty::Tuple(out))
+            }
+            Type::Named(name, args) => {
+                if let Some(it) = IntTy::from_name(name) {
+                    if !args.is_empty() {
+                        return Err(TypeError::new(
+                            format!("type `{name}` does not take generic arguments"),
+                            1, 1,
+                        ));
+                    }
+                    return Ok(Ty::Int(it));
+                }
+                if let Some(ft) = FloatTy::from_name(name) {
+                    if !args.is_empty() {
+                        return Err(TypeError::new(
+                            format!("type `{name}` does not take generic arguments"),
+                            1, 1,
+                        ));
+                    }
+                    return Ok(Ty::Float(ft));
+                }
+                match name.as_str() {
+                    "bool" | "char" | "str" | "String" => {
+                        if !args.is_empty() {
+                            return Err(TypeError::new(
+                                format!("type `{name}` does not take generic arguments"),
+                                1, 1,
+                            ));
+                        }
+                        Ok(match name.as_str() {
+                            "bool" => Ty::Bool,
+                            "char" => Ty::Char,
+                            "str" => Ty::Str,
+                            _ => Ty::String,
+                        })
+                    }
+                    "Vec" => {
+                        if args.len() != 1 {
+                            return Err(TypeError::new(
+                                format!("type `Vec` takes 1 type argument, got {}", args.len()),
+                                1, 1,
+                            ));
+                        }
+                        Ok(Ty::Vec(Box::new(self.resolve_type(&args[0])?)))
+                    }
+                    "Box" => {
+                        if args.len() != 1 {
+                            return Err(TypeError::new(
+                                format!("type `Box` takes 1 type argument, got {}", args.len()),
+                                1, 1,
+                            ));
+                        }
+                        Ok(Ty::Box(Box::new(self.resolve_type(&args[0])?)))
+                    }
+                    "Option" => {
+                        if args.len() != 1 {
+                            return Err(TypeError::new(
+                                format!(
+                                    "type `Option` takes 1 type argument, got {}",
+                                    args.len()
+                                ),
+                                1, 1,
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Option".to_string(),
+                            vec![self.resolve_type(&args[0])?],
+                        ))
+                    }
+                    "Result" => {
+                        if args.len() != 2 {
+                            return Err(TypeError::new(
+                                format!(
+                                    "type `Result` takes 2 type arguments, got {}",
+                                    args.len()
+                                ),
+                                1, 1,
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Result".to_string(),
+                            vec![
+                                self.resolve_type(&args[0])?,
+                                self.resolve_type(&args[1])?,
+                            ],
+                        ))
+                    }
+                    _ => {
+                        // Phase 8: a type parameter in scope (e.g.
+                        // `T` in `fn id<T>(x: T) -> T`) resolves to
+                        // a placeholder type of the same name.
+                        if self.type_params.contains(name) {
+                            if !args.is_empty() {
+                                return Err(TypeError::new(
+                                    format!("type parameter `{name}` does not take generic arguments"),
+                                    1, 1,
+                                ));
+                            }
+                            return Ok(Ty::Named(name.clone(), vec![]));
+                        }
+                        // Phase 8: a generic struct may be declared
+                        // but never used as a type — struct values
+                        // cannot be built or passed in codegen.
+                        if self.generic_structs.contains(name) {
+                            return Err(TypeError::new(
+                                format!("generic struct `{name}` is parsed but not supported in v1.0: struct values cannot be built or passed in codegen; use a concrete type instead"),
+                                1, 1,
+                            ));
+                        }
+                        if !args.is_empty() {
+                            return Err(TypeError::new(
+                                format!("type `{name}` does not take generic arguments"),
+                                1, 1,
+                            ));
+                        }
+                        if self.type_names.contains(name) {
+                            // Phase 7: a user type from another
+                            // module must be `pub` to be named here.
+                            self.check_visible(name)?;
+                            Ok(Ty::Named(name.clone(), vec![]))
+                        } else {
+                            Err(TypeError::new(format!("unknown type `{name}`"), 1, 1))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- scopes ----------
+
+    fn declare_var(&mut self, name: String, ty: Ty, mutable: bool) {
+        // Record the declaration's type for the borrow checker (keyed by
+        // function + name + scope depth at declaration).
+        self.var_types.insert(
+            (self.cur_fn.clone(), name.clone(), self.scopes.len()),
+            ty.clone(),
+        );
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, VarInfo { ty, mutable });
+        }
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<&VarInfo> {
+        self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+
+    // ---------- functions / blocks / statements ----------
+
+    fn check_fn(&mut self, f: &FnItem) -> Result<(), TypeError> {
+        self.cur_line = f.line;
+        self.cur_fn = f.name.clone();
+        self.cur_module = self.module_of(&f.name);
+        // Phase 8: the fn's own type parameters are in scope for
+        // its body, so `let x: T` / `x as T` resolve to the
+        // placeholder type.
+        self.type_params = f.type_params.iter().cloned().collect();
+        let sig = self
+            .fns
+            .get(&f.name)
+            .cloned()
+            .ok_or_else(|| TypeError::new(format!("missing signature for `{}`", f.name), f.line, f.col))?;
+        self.cur_ret = sig.ret.clone();
+        self.loop_depth = 0;
+        self.scopes = vec![HashMap::new()];
+        for (pname, pty) in &sig.params {
+            self.declare_var(pname.clone(), pty.clone(), false);
+        }
+        let body_ty = self.check_block(&f.body, Some(&sig.ret))?;
+        if !types_match(&body_ty, &sig.ret) && !block_always_returns(&f.body) {
+            return Err(TypeError::new(
+                format!(
+                    "function `{}` must return `{}`, but its body has type `{}`",
+                    f.name, sig.ret, body_ty
+                ),
+                f.line,
+                f.col,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check a block in a fresh scope. Returns the block's value type:
+    /// the type of a trailing expression without `;`, or `()` otherwise.
+    /// `expected` is the type a trailing value must adapt to (e.g. the
+    /// function's return type, or the outer type of an `if` expression).
+    fn check_block(&mut self, stmts: &[Stmt], expected: Option<&Ty>) -> Result<Ty, TypeError> {
+        self.scopes.push(HashMap::new());
+        let result = self.check_block_stmts(stmts, expected);
+        self.scopes.pop();
+        result
+    }
+
+    fn check_block_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        expected: Option<&Ty>,
+    ) -> Result<Ty, TypeError> {
+        let mut tail = Ty::Unit;
+        let n = stmts.len();
+        for (i, stmt) in stmts.iter().enumerate() {
+            if let Some(line) = stmt_line(stmt) {
+                self.cur_line = line;
+            }
+            if i + 1 == n {
+                if let Stmt::Expr(e, false, _) = stmt {
+                    tail = self.infer(e, expected)?;
+                    continue;
+                }
+            }
+            self.check_stmt(stmt)?;
+        }
+        Ok(tail)
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt) -> Result<(), TypeError> {
+        if let Some(line) = stmt_line(stmt) {
+            self.cur_line = line;
+        }
+        match stmt {
+            Stmt::Let {
+                name,
+                mutable,
+                ty,
+                value,
+                ..
+            } => {
+                let ann = match ty {
+                    Some(t) => Some(self.resolve_type(t)?),
+                    None => None,
+                };
+                if let Some(a) = &ann {
+                    if contains_bare_str(a) {
+                        return self.err(format!(
+                            "type `{a}` is unsized; use `&str` instead of `str`"
+                        ));
+                    }
+                }
+                let vt = match value {
+                    Some(v) => {
+                        let t = self.infer(v, ann.as_ref())?;
+                        if let Some(a) = &ann {
+                            if !types_match(&t, a) {
+                                return self.err(format!(
+                                    "mismatched types in `let {name}`: expected `{a}`, found `{t}`"
+                                ));
+                            }
+                        }
+                        t
+                    }
+                    None => match ann {
+                        Some(a) => a.clone(),
+                        None => {
+                            return self.err(format!(
+                                "cannot infer the type of `{name}`; add a type annotation or an initializer"
+                            ))
+                        }
+                    },
+                };
+                // Shadowing is allowed, as in Rust.
+                self.declare_var(name.clone(), vt, *mutable);
+                Ok(())
+            }
+            Stmt::Return(expr, _) => {
+                let ret = self.cur_ret.clone();
+                match expr {
+                    Some(e) => {
+                        let t = self.infer(e, Some(&ret))?;
+                        if !types_match(&t, &ret) {
+                            return self.err(format!(
+                                "return type mismatch: expected `{ret}`, found `{t}`"
+                            ));
+                        }
+                    }
+                    None => {
+                        if ret != Ty::Unit {
+                            return self.err(format!(
+                                "function must return `{ret}`, but `return;` provides no value"
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Stmt::Break => {
+                if self.loop_depth == 0 {
+                    return self.err("`break` outside of a loop".to_string());
+                }
+                Ok(())
+            }
+            Stmt::Continue => {
+                if self.loop_depth == 0 {
+                    return self.err("`continue` outside of a loop".to_string());
+                }
+                Ok(())
+            }
+            Stmt::Expr(e, _, _) => {
+                self.infer(e, None)?;
+                Ok(())
+            }
+            Stmt::Assign {
+                target, op, value, ..
+            } => self.check_assign(target, *op, value),
+        }
+    }
+
+    fn check_assign(
+        &mut self,
+        target: &Expr,
+        op: AssignOp,
+        value: &Expr,
+    ) -> Result<(), TypeError> {
+        // Phase 7: a `String`/`&str` byte cannot be assigned to —
+        // strings are immutable (`s[i] = 'x'` is an error, not a
+        // silent no-op).
+        if let Expr::Index { base, .. } = target {
+            let bt = self.infer(base, None)?;
+            if matches!(strip_refs(bt), Ty::String | Ty::Str) {
+                return self.err(
+                    "cannot assign to a byte of a `String`/`&str`; strings are immutable"
+                        .to_string(),
+                );
+            }
+        }
+        match target {
+            Expr::Ident(_)
+            | Expr::Field { .. }
+            | Expr::Index { .. }
+            | Expr::Unary {
+                op: UnOp::Deref, ..
+            } => {}
+            _ => return self.err("invalid assignment target".to_string()),
+        }
+        self.check_assignable(target)?;
+        let tt = self.infer(target, None)?;
+        match op {
+            AssignOp::Assign => {
+                let vt = self.infer(value, Some(&tt))?;
+                if !types_match(&vt, &tt) {
+                    return self.err(format!(
+                        "mismatched types in assignment: expected `{tt}`, found `{vt}`"
+                    ));
+                }
+                Ok(())
+            }
+            AssignOp::AddAssign
+            | AssignOp::SubAssign
+            | AssignOp::MulAssign
+            | AssignOp::DivAssign
+            | AssignOp::ModAssign => {
+                let vt = self.infer(value, Some(&tt))?;
+                // `String += &str` is the one non-numeric compound assignment.
+                let str_ref = Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(Ty::Str),
+                };
+                if op == AssignOp::AddAssign && tt == Ty::String && vt == str_ref {
+                    return Ok(());
+                }
+                if !is_numeric(&tt) || !types_match(&vt, &tt) {
+                    let sym = match op {
+                        AssignOp::AddAssign => "+=",
+                        AssignOp::SubAssign => "-=",
+                        AssignOp::MulAssign => "*=",
+                        AssignOp::DivAssign => "/=",
+                        _ => "%=",
+                    };
+                    return self.err(format!(
+                        "cannot apply `{sym}` to values of types `{tt}` and `{vt}`"
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The target of an assignment must be a mutable place.
+    fn check_assignable(&mut self, target: &Expr) -> Result<(), TypeError> {
+        match target {
+            Expr::Ident(name) => match self.lookup_var(name) {
+                Some(v) if v.mutable => Ok(()),
+                Some(_) => self.err(format!(
+                    "cannot assign to immutable variable `{name}`"
+                )),
+                None => {
+                    if self.consts.contains_key(name) {
+                        self.err(format!("cannot assign to constant `{name}`"))
+                    } else {
+                        Ok(()) // infer() will report the unknown variable
+                    }
+                }
+            },
+            Expr::Field { base, .. } => self.check_assignable(base),
+            Expr::Index { base, .. } => {
+                // Phase 5b: assigning through an immutable reference
+                // is forbidden even when the binding itself is `mut`
+                // (`let mut s = &v; s[0] = 1;` must not mutate through
+                // a shared borrow).
+                let bt = self.infer(base, None)?;
+                if matches!(bt, Ty::Ref { mutable: false, .. }) {
+                    return self.err(
+                        "cannot assign through an immutable reference".to_string(),
+                    );
+                }
+                self.check_assignable(base)
+            }
+            Expr::Unary {
+                op: UnOp::Deref,
+                expr,
+            } => {
+                let t = self.infer(expr, None)?;
+                match t {
+                    Ty::Ref {
+                        mutable: true, ..
+                    }
+                    | Ty::Box(_) => Ok(()),
+                    Ty::Ref { .. } => {
+                        self.err("cannot assign through an immutable reference".to_string())
+                    }
+                    Ty::Error => Ok(()),
+                    _ => Ok(()), // infer(target) will report "cannot dereference"
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// `&mut <place>` requires a mutable place. Used for `&mut` borrows;
+    /// aliasing itself is the borrow checker's job (Phase 4).
+    fn check_mutable_place(&mut self, e: &Expr) -> Result<(), TypeError> {
+        match e {
+            Expr::Ident(name) => match self.lookup_var(name) {
+                Some(v) if v.mutable => Ok(()),
+                Some(_) => self.err(format!(
+                    "cannot borrow `{name}` as mutable because it is not declared as mutable"
+                )),
+                None => {
+                    if self.consts.contains_key(name) {
+                        self.err(format!("cannot borrow constant `{name}` as mutable"))
+                    } else {
+                        Ok(()) // infer() will report the unknown variable
+                    }
+                }
+            },
+            Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                self.check_mutable_place(base)
+            }
+            Expr::Unary {
+                op: UnOp::Deref,
+                expr,
+            } => {
+                let t = self.infer(expr, None)?;
+                match t {
+                    Ty::Ref {
+                        mutable: true, ..
+                    }
+                    | Ty::Box(_) => Ok(()),
+                    Ty::Ref { .. } => self.err(
+                        "cannot borrow as mutable through an immutable reference".to_string(),
+                    ),
+                    Ty::Error => Ok(()),
+                    _ => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Checker {
+    // ---------- expressions ----------
+
+    /// Infer an expression's type. `expected` lets integer/float literals
+    /// adapt (`let x: i64 = 5;`, `fib(n - 1)` where `n: i32`), mirroring
+    /// Rust's literal coercion; anything else must match exactly.
+    fn infer(&mut self, e: &Expr, expected: Option<&Ty>) -> Result<Ty, TypeError> {
+        match e {
+            Expr::Int(s) => self.int_literal(s, expected),
+            Expr::Float(s) => self.float_literal(s, expected),
+            // A string literal is `&str`, as in Rust.
+            Expr::Str(_) => Ok(Ty::Ref {
+                mutable: false,
+                inner: Box::new(Ty::Str),
+            }),
+            Expr::Char(_) => Ok(Ty::Char),
+            Expr::Bool(_) => Ok(Ty::Bool),
+            Expr::Ident(name) => self.infer_ident(name, expected),
+            Expr::Tuple(elems) => {
+                if elems.is_empty() {
+                    return Ok(Ty::Unit);
+                }
+                let mut tys = Vec::with_capacity(elems.len());
+                for (i, elem) in elems.iter().enumerate() {
+                    let exp = match expected {
+                        Some(Ty::Tuple(ts)) => ts.get(i),
+                        _ => None,
+                    };
+                    tys.push(self.infer(elem, exp)?);
+                }
+                Ok(Ty::Tuple(tys))
+            }
+            Expr::Array(elems) => {
+                let elem_expected = match expected {
+                    Some(Ty::Array(t, _)) | Some(Ty::Slice(t)) | Some(Ty::Vec(t)) => {
+                        Some((**t).clone())
+                    }
+                    _ => None,
+                };
+                if elems.is_empty() {
+                    return match elem_expected {
+                        Some(t) => Ok(Ty::Array(Box::new(t), Some(0))),
+                        None => self.err(
+                            "cannot infer the element type of empty array `[]`; add a type annotation"
+                                .to_string(),
+                        ),
+                    };
+                }
+                let first = self.infer(&elems[0], elem_expected.as_ref())?;
+                for elem in &elems[1..] {
+                    let t = self.infer(elem, Some(&first))?;
+                    if !types_match(&t, &first) {
+                        return self.err(format!(
+                            "array elements must all have the same type: expected `{first}`, found `{t}`"
+                        ));
+                    }
+                }
+                Ok(Ty::Array(Box::new(first), Some(elems.len())))
+            }
+            Expr::Unary { op, expr } => match op {
+                UnOp::Neg => {
+                    let exp = match expected {
+                        Some(t) if is_numeric(t) => Some(t),
+                        _ => None,
+                    };
+                    let t = self.infer(expr, exp)?;
+                    if !is_numeric(&t) && t != Ty::Error {
+                        return self.err(format!("cannot negate a value of type `{t}`"));
+                    }
+                    Ok(t)
+                }
+                UnOp::Not => {
+                    let t = self.infer(expr, None)?;
+                    if t == Ty::Bool || is_int(&t) || t == Ty::Error {
+                        Ok(t)
+                    } else {
+                        self.err(format!("cannot apply `!` to a value of type `{t}`"))
+                    }
+                }
+                UnOp::Deref => {
+                    let t = self.infer(expr, None)?;
+                    match t {
+                        Ty::Ref { inner, .. } | Ty::Box(inner) => Ok(*inner),
+                        Ty::Error => Ok(Ty::Error),
+                        _ => self.err(format!(
+                            "cannot dereference a value of type `{t}`; only references and `Box<T>` can be dereferenced"
+                        )),
+                    }
+                }
+                UnOp::Ref => {
+                    let inner_exp = match expected {
+                        Some(Ty::Ref { inner, .. }) => Some(inner.as_ref()),
+                        _ => None,
+                    };
+                    let t = self.infer(expr, inner_exp)?;
+                    // Phase 7: `&String` coerces to `&str` (like
+                    // Rust's `Deref` coercion): a `String` value is
+                    // already a pointer to length-prefixed data, so
+                    // it *is* a `&str`. This is what lets
+                    // `read_to_string(&args[1])` typecheck. It does
+                    // NOT apply when the context expects `&String`
+                    // (e.g. a function returning `&String`).
+                    if t == Ty::String {
+                        let wants_string = matches!(
+                            expected,
+                            Some(Ty::Ref { inner, .. }) if **inner == Ty::String
+                        );
+                        if !wants_string {
+                            return Ok(Ty::Ref {
+                                mutable: false,
+                                inner: Box::new(Ty::Str),
+                            });
+                        }
+                    }
+                    // Phase 5b: `&v` / `&arr` borrow the whole
+                    // Vec/array as a slice `&[T]` (that is also what
+                    // lowering produces); reborrowing a slice (`&s`)
+                    // is the slice itself.
+                    match t {
+                        Ty::Vec(elem) | Ty::Array(elem, _) => Ok(Ty::Ref {
+                            mutable: false,
+                            inner: Box::new(Ty::Slice(elem)),
+                        }),
+                        Ty::Ref { inner, .. }
+                            if matches!(inner.as_ref(), Ty::Slice(_)) =>
+                        {
+                            Ok(Ty::Ref {
+                                mutable: false,
+                                inner,
+                            })
+                        }
+                        _ => Ok(Ty::Ref {
+                            mutable: false,
+                            inner: Box::new(t),
+                        }),
+                    }
+                }
+                UnOp::RefMut => {
+                    self.check_mutable_place(expr)?;
+                    let inner_exp = match expected {
+                        Some(Ty::Ref { inner, .. }) => Some(inner.as_ref()),
+                        _ => None,
+                    };
+                    let t = self.infer(expr, inner_exp)?;
+                    // Phase 5b: as for `&`, a `&mut` borrow of a Vec
+                    // or array is a `&mut [T]` (lowering rejects it
+                    // with a clear error; there is no `&mut Vec<T>`).
+                    let t = match t {
+                        Ty::Vec(elem) | Ty::Array(elem, _) => Ty::Slice(elem),
+                        _ => t,
+                    };
+                    Ok(Ty::Ref {
+                        mutable: true,
+                        inner: Box::new(t),
+                    })
+                }
+            },
+            Expr::Binary { op, left, right } => self.infer_binary(*op, left, right),
+            Expr::Call { callee, args } => self.infer_call(callee, args, expected),
+            Expr::Index { base, index } => {
+                let bt = self.infer(base, None)?;
+                let bt = strip_refs(bt);
+                match bt {
+                    // Phase 7: indexing a `String`/`&str` by byte
+                    // gives the byte as a `char` (bounds-checked at
+                    // runtime, panic 101). For ASCII text this is
+                    // the character; a UTF-8 multi-byte character
+                    // yields its individual bytes, not a `char` —
+                    // see SPEC §7.
+                    Ty::String | Ty::Str => {
+                        let it = self.infer(index, None)?;
+                        if !is_int(&it) && it != Ty::Error {
+                            return self.err(format!(
+                                "string index must be an integer, found `{it}`"
+                            ));
+                        }
+                        Ok(Ty::Char)
+                    }
+                    Ty::Array(elem, _) | Ty::Slice(elem) | Ty::Vec(elem) => {
+                        if matches!(index.as_ref(), Expr::Range { .. }) {
+                            // Phase 5b: `v[a..b]` is a slice of the
+                            // elements — only usable under `&`, as
+                            // `&v[a..b]` (lowering rejects the bare form).
+                            let _ = self.infer(index, None)?;
+                            return Ok(Ty::Slice(elem));
+                        }
+                        let it = self.infer(index, None)?;
+                        if !is_int(&it) && it != Ty::Error {
+                            return self.err(format!(
+                                "array index must be an integer, found `{it}`"
+                            ));
+                        }
+                        Ok(*elem)
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!("cannot index a value of type `{bt}`")),
+                }
+            }
+            Expr::Struct { name, fields } => {
+                // Phase 7: a struct from another module must be
+                // `pub` to be constructed here.
+                self.check_visible(name)?;
+                let def = self.structs.get(name).cloned();
+                match def {
+                    Some(def_fields) => {
+                        let mut seen: HashSet<&str> = HashSet::new();
+                        for (fname, fexpr) in fields {
+                            if !seen.insert(fname.as_str()) {
+                                return self.err(format!(
+                                    "duplicate field `{fname}` in struct literal `{name}`"
+                                ));
+                            }
+                            match def_fields.iter().find(|(n, _)| n == fname) {
+                                Some((_, fty)) => {
+                                    let t = self.infer(fexpr, Some(fty))?;
+                                    if !types_match(&t, fty) {
+                                        return self.err(format!(
+                                            "field `{fname}` of struct `{name}` has wrong type: expected `{fty}`, found `{t}`"
+                                        ));
+                                    }
+                                }
+                                None => {
+                                    return self.err(format!(
+                                        "struct `{name}` has no field `{fname}`"
+                                    ))
+                                }
+                            }
+                        }
+                        for (dfname, _) in &def_fields {
+                            if !seen.contains(dfname.as_str()) {
+                                return self.err(format!(
+                                    "struct literal `{name}` is missing field `{dfname}`"
+                                ));
+                            }
+                        }
+                        Ok(Ty::Named(name.clone(), vec![]))
+                    }
+                    None => {
+                        if self.enums.contains_key(name) {
+                            self.err(format!(
+                                "`{name}` is an enum, not a struct; construct variants like `{name}::Variant(...)`"
+                            ))
+                        } else {
+                            self.err(format!("unknown struct `{name}`"))
+                        }
+                    }
+                }
+            }
+            Expr::Field { base, name } => {
+                let bt = self.infer(base, None)?;
+                let bt = strip_refs(bt);
+                match bt {
+                    Ty::Error => Ok(Ty::Error),
+                    Ty::Named(ref sname, ref args) if args.is_empty() => {
+                        if let Some(fields) = self.structs.get(sname.as_str()).cloned() {
+                            match fields.iter().find(|(n, _)| n == name) {
+                                Some((_, fty)) => Ok(fty.clone()),
+                                None => self.err(format!(
+                                    "struct `{sname}` has no field `{name}`"
+                                )),
+                            }
+                        } else if self.enums.contains_key(sname.as_str()) {
+                            self.err(format!("enum `{sname}` has no field `{name}`"))
+                        } else {
+                            self.err(format!("type `{bt}` has no field `{name}`"))
+                        }
+                    }
+                    Ty::Tuple(elems) => match name.parse::<usize>() {
+                        Ok(idx) => match elems.get(idx) {
+                            Some(t) => Ok(t.clone()),
+                            None => self.err(format!(
+                                "tuple of {} element(s) has no field `.{name}`",
+                                elems.len()
+                            )),
+                        },
+                        Err(_) => self.err(format!(
+                            "tuple field `{name}` is not a valid index; use `.0`, `.1`, ..."
+                        )),
+                    },
+                    _ => self.err(format!("type `{bt}` has no field `{name}`")),
+                }
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let ct = self.infer(cond, Some(&Ty::Bool))?;
+                if ct != Ty::Bool && ct != Ty::Error && ct != Ty::Never {
+                    return self.err(format!(
+                        "`if` condition must be `bool`, found `{ct}`"
+                    ));
+                }
+                let then_ty = self.check_block(then_branch, expected)?;
+                match else_branch {
+                    Some(else_e) => {
+                        let et = self.infer(else_e, Some(&then_ty))?;
+                        if !types_match(&et, &then_ty) {
+                            return self.err(format!(
+                                "`if` and `else` branches have different types: `{then_ty}` vs `{et}`"
+                            ));
+                        }
+                        Ok(then_ty)
+                    }
+                    None => {
+                        if let Some(exp) = expected {
+                            if *exp != Ty::Unit && *exp != Ty::Error {
+                                return self.err(format!(
+                                    "`if` without `else` has type `()`, but expected `{exp}`"
+                                ));
+                            }
+                        }
+                        Ok(Ty::Unit)
+                    }
+                }
+            }
+            Expr::Block(stmts) => self.check_block(stmts, expected),
+            Expr::Loop(body) => {
+                self.loop_depth += 1;
+                let _ = self.check_block(body, None)?;
+                self.loop_depth -= 1;
+                Ok(Ty::Unit)
+            }
+            Expr::While { cond, body } => {
+                let ct = self.infer(cond, Some(&Ty::Bool))?;
+                if ct != Ty::Bool && ct != Ty::Error && ct != Ty::Never {
+                    return self.err(format!(
+                        "`while` condition must be `bool`, found `{ct}`"
+                    ));
+                }
+                self.loop_depth += 1;
+                let _ = self.check_block(body, None)?;
+                self.loop_depth -= 1;
+                Ok(Ty::Unit)
+            }
+            Expr::For { var, iter, body } => {
+                let it = self.infer(iter, None)?;
+                let elem = match &it {
+                    Ty::Range(t) => (**t).clone(),
+                    Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) => (**t).clone(),
+                    Ty::Ref { inner, .. } => match inner.as_ref() {
+                        Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) => (**t).clone(),
+                        _ => {
+                            return self.err(format!(
+                                "cannot iterate over `{it}`; only ranges, arrays, slices and `Vec<T>` are iterable"
+                            ))
+                        }
+                    },
+                    Ty::Error => Ty::Error,
+                    _ => {
+                        return self.err(format!(
+                            "cannot iterate over `{it}`; only ranges, arrays, slices and `Vec<T>` are iterable"
+                        ))
+                    }
+                };
+                self.scopes.push(HashMap::new());
+                self.declare_var(var.clone(), elem, false);
+                self.loop_depth += 1;
+                let _ = self.check_block(body, None)?;
+                self.loop_depth -= 1;
+                self.scopes.pop();
+                Ok(Ty::Unit)
+            }
+            Expr::Match { scrutinee, arms } => {
+                let st = self.infer(scrutinee, None)?;
+                if arms.is_empty() {
+                    return self.err("`match` must have at least one arm".to_string());
+                }
+                let mut result_ty: Option<Ty> = None;
+                for arm in arms {
+                    self.scopes.push(HashMap::new());
+                    self.bind_pattern(&arm.pattern, &st)?;
+                    let arm_exp = result_ty.as_ref().or(expected);
+                    let at = self.infer(&arm.body, arm_exp)?;
+                    self.scopes.pop();
+                    match &result_ty {
+                        None => result_ty = Some(at),
+                        Some(rt) => {
+                            if !types_match(&at, rt) {
+                                return self.err(format!(
+                                    "`match` arms have different types: `{rt}` vs `{at}`"
+                                ));
+                            }
+                        }
+                    }
+                }
+                // Phase 7: a `match` must be exhaustive (see
+                // `check_exhaustive`).
+                self.check_exhaustive(&st, arms)?;
+                Ok(result_ty.unwrap_or(Ty::Error))
+            }
+            Expr::Range {
+                start,
+                end,
+                inclusive: _,
+            } => {
+                let st = self.infer(start, None)?;
+                let et = self.infer(end, Some(&st))?;
+                if !types_match(&et, &st) {
+                    return self.err(format!(
+                        "range bounds have different types: `{st}` vs `{et}`"
+                    ));
+                }
+                if !is_int(&st) && st != Ty::Error {
+                    return self.err(format!("range bounds must be integers, found `{st}`"));
+                }
+                Ok(Ty::Range(Box::new(st)))
+            }
+            Expr::Cast { expr, ty } => {
+                let from = self.infer(expr, None)?;
+                let to = self.resolve_type(ty)?;
+                let ok = match (&from, &to) {
+                    _ if from == Ty::Error || to == Ty::Error => true,
+                    (a, b) if is_numeric(a) && is_numeric(b) => true,
+                    (Ty::Char, b) if is_int(b) => true,
+                    (a, Ty::Char) if is_int(a) => true,
+                    (Ty::Bool, b) if is_int(b) => true,
+                    _ => false,
+                };
+                if !ok {
+                    return self.err(format!("cannot cast `{from}` as `{to}`"));
+                }
+                Ok(to)
+            }
+            Expr::Try(expr) => {
+                let t = self.infer(expr, None)?;
+                // Phase 7: `?` unwraps `Option<T>`/`Result<T, E>`,
+                // and the enclosing function must return a
+                // compatible type — `Option<_>` for `?` on
+                // `Option`, `Result<_, E>` with the *same* error
+                // type for `?` on `Result`. In particular `?` in a
+                // function returning `()` is an error (SPEC §6's
+                // example now puts the `?` in a helper returning
+                // `Result`; `main` itself handles the `Result`
+                // with `match`).
+                let unwrapped = match t {
+                    Ty::Named(ref name, ref args)
+                        if name == "Option" && args.len() == 1 =>
+                    {
+                        args[0].clone()
+                    }
+                    Ty::Named(ref name, ref args)
+                        if name == "Result" && args.len() == 2 =>
+                    {
+                        args[0].clone()
+                    }
+                    Ty::Error => return Ok(Ty::Error),
+                    _ => {
+                        return self.err(format!(
+                            "cannot use `?` on a value of type `{t}`; expected `Option<T>` or `Result<T, E>`"
+                        ))
+                    }
+                };
+                match (&t, &self.cur_ret) {
+                    (Ty::Named(n, _), Ty::Named(rn, _))
+                        if n == "Option" && rn == "Option" =>
+                    {
+                        Ok(unwrapped)
+                    }
+                    (Ty::Named(n, a), Ty::Named(rn, ra))
+                        if n == "Result" && rn == "Result" && a.len() == 2 && ra.len() == 2 =>
+                    {
+                        if a[1] == ra[1] {
+                            Ok(unwrapped)
+                        } else {
+                            self.err(format!(
+                                "cannot use `?` on `Result<T, {}>` in a function returning `Result<U, {}>`; the error types must match",
+                                a[1], ra[1]
+                            ))
+                        }
+                    }
+                    (Ty::Named(n, _), _) if n == "Option" => self.err(format!(
+                        "cannot use `?` on `Option<T>` in a function returning `{}`; `?` needs the enclosing function to return `Option<_>`",
+                        self.cur_ret
+                    )),
+                    (Ty::Named(n, _), _) if n == "Result" => self.err(format!(
+                        "cannot use `?` on `Result<T, E>` in a function returning `{}`; `?` needs the enclosing function to return `Result<_, E>` with the same error type",
+                        self.cur_ret
+                    )),
+                    _ => Ok(unwrapped),
+                }
+            }
+        }
+    }
+
+    fn int_literal(&self, s: &str, expected: Option<&Ty>) -> Result<Ty, TypeError> {
+        let (digits, suffix) = split_suffix(s);
+        if let Some(suf) = suffix {
+            let ty = IntTy::from_name(suf).ok_or_else(|| {
+                TypeError::new(format!("unknown integer suffix `{suf}` in `{s}`"), self.cur_line, 1)
+            })?;
+            check_int_range(digits, &ty, self.cur_line)?;
+            return Ok(Ty::Int(ty));
+        }
+        if let Some(Ty::Int(t)) = expected {
+            check_int_range(digits, t, self.cur_line)?;
+            return Ok(Ty::Int(*t));
+        }
+        check_int_range(digits, &IntTy::I32, self.cur_line)?;
+        Ok(Ty::Int(IntTy::I32))
+    }
+
+    fn float_literal(&self, s: &str, expected: Option<&Ty>) -> Result<Ty, TypeError> {
+        let (_, suffix) = split_suffix(s);
+        if let Some(suf) = suffix {
+            let ty = FloatTy::from_name(suf).ok_or_else(|| {
+                TypeError::new(format!("unknown float suffix `{suf}` in `{s}`"), self.cur_line, 1)
+            })?;
+            return Ok(Ty::Float(ty));
+        }
+        if let Some(Ty::Float(t)) = expected {
+            return Ok(Ty::Float(*t));
+        }
+        Ok(Ty::Float(FloatTy::F64))
+    }
+
+    fn infer_ident(&mut self, name: &str, expected: Option<&Ty>) -> Result<Ty, TypeError> {
+        if let Some(v) = self.lookup_var(name) {
+            return Ok(v.ty.clone());
+        }
+        if let Some(t) = self.consts.get(name) {
+            // Phase 7: a const from another module must be `pub`.
+            self.check_visible(name)?;
+            return Ok(t.clone());
+        }
+        if name == "None" {
+            return match expected {
+                Some(Ty::Named(n, _)) if n == "Option" => Ok(expected.unwrap().clone()),
+                Some(Ty::Error) => Ok(Ty::Error),
+                _ => self.err(
+                    "cannot infer the type of `None`; add a type annotation (expected `Option<T>`)"
+                        .to_string(),
+                ),
+            };
+        }
+        if matches!(name, "Some" | "Ok" | "Err") {
+            return self.err(format!(
+                "enum variant `{name}` takes arguments; call it like `{name}(...)`"
+            ));
+        }
+        if name.contains("::") {
+            // A zero-field enum variant used as a value, e.g. `Color::Red`.
+            if let Ok((enum_name, fields)) = self.resolve_variant(name) {
+                if fields.is_empty() {
+                    return Ok(Ty::Named(enum_name, vec![]));
+                }
+                return self.err(format!(
+                    "enum variant `{name}` takes {} argument(s); call it like `{name}(...)`",
+                    fields.len()
+                ));
+            }
+            return self.err(format!("unknown value `{name}`"));
+        }
+        self.err(format!("unknown variable `{name}`"))
+    }
+
+    fn infer_binary(
+        &mut self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<Ty, TypeError> {
+        use BinOp::*;
+        match op {
+            And | Or => {
+                let lt = self.infer(left, Some(&Ty::Bool))?;
+                let rt = self.infer(right, Some(&Ty::Bool))?;
+                if (lt != Ty::Bool && lt != Ty::Error && lt != Ty::Never)
+                    || (rt != Ty::Bool && rt != Ty::Error && rt != Ty::Never)
+                {
+                    let sym = if op == And { "&&" } else { "||" };
+                    return self.err(format!(
+                        "`{sym}` requires `bool` operands, found `{lt}` and `{rt}`"
+                    ));
+                }
+                Ok(Ty::Bool)
+            }
+            Eq | NotEq => {
+                let lt = self.infer(left, None)?;
+                let rt = self.infer(right, Some(&lt))?;
+                if !types_match(&lt, &rt) {
+                    let sym = if op == Eq { "==" } else { "!=" };
+                    return self.err(format!(
+                        "cannot compare `{lt}` with `{rt}` using `{sym}`"
+                    ));
+                }
+                Ok(Ty::Bool)
+            }
+            Lt | LtEq | Gt | GtEq => {
+                let lt = self.infer(left, None)?;
+                let rt = self.infer(right, Some(&lt))?;
+                if !types_match(&lt, &rt) {
+                    let sym = match op {
+                        Lt => "<",
+                        LtEq => "<=",
+                        Gt => ">",
+                        _ => ">=",
+                    };
+                    return self.err(format!(
+                        "cannot compare `{lt}` with `{rt}` using `{sym}`"
+                    ));
+                }
+                if !is_numeric(&lt) && lt != Ty::Char && lt != Ty::Error {
+                    return self.err(format!(
+                        "cannot order values of type `{lt}`; only numbers and `char` can be compared with `<`, `<=`, `>`, `>=`"
+                    ));
+                }
+                Ok(Ty::Bool)
+            }
+            Add | Sub | Mul | Div | Mod => {
+                let lt = self.infer(left, None)?;
+                let rt = self.infer(right, Some(&lt))?;
+                if !types_match(&lt, &rt) {
+                    let sym = match op {
+                        Add => "+",
+                        Sub => "-",
+                        Mul => "*",
+                        Div => "/",
+                        _ => "%",
+                    };
+                    return self.err(format!(
+                        "cannot apply `{sym}` to values of types `{lt}` and `{rt}`"
+                    ));
+                }
+                if !is_numeric(&lt) && lt != Ty::Error {
+                    let sym = match op {
+                        Add => "+",
+                        Sub => "-",
+                        Mul => "*",
+                        Div => "/",
+                        _ => "%",
+                    };
+                    return self.err(format!(
+                        "cannot apply `{sym}` to values of type `{lt}`; only numbers support arithmetic"
+                    ));
+                }
+                Ok(lt)
+            }
+            BitAnd | BitOr | BitXor => {
+                let lt = self.infer(left, None)?;
+                let rt = self.infer(right, Some(&lt))?;
+                if !types_match(&lt, &rt) || (!is_int(&lt) && lt != Ty::Error) {
+                    let sym = match op {
+                        BitAnd => "&",
+                        BitOr => "|",
+                        _ => "^",
+                    };
+                    return self.err(format!(
+                        "cannot apply `{sym}` to values of types `{lt}` and `{rt}`; only integers support bitwise operators"
+                    ));
+                }
+                Ok(lt)
+            }
+            Shl | Shr => {
+                let lt = self.infer(left, None)?;
+                let rt = self.infer(right, None)?;
+                if !is_int(&lt) || !is_int(&rt) {
+                    if lt != Ty::Error && rt != Ty::Error {
+                        let sym = if op == Shl { "<<" } else { ">>" };
+                        return self.err(format!(
+                            "cannot apply `{sym}` to values of types `{lt}` and `{rt}`; both sides must be integers"
+                        ));
+                    }
+                }
+                Ok(lt)
+            }
+        }
+    }
+}
+
+impl Checker {
+    // ---------- calls / macros / enum constructors ----------
+
+    /// Unify a generic function's parameter type with an argument's
+    /// actual type (Phase 8): bind each type parameter in `params`
+    /// to the corresponding part of `actual`, or report a type
+    /// mismatch when the shapes disagree.
+    fn unify_param(
+        &self,
+        param: &Ty,
+        actual: &Ty,
+        type_params: &[String],
+        subst: &mut HashMap<String, Ty>,
+    ) -> Result<(), TypeError> {
+        // A bare type parameter binds to the whole actual type.
+        if let Ty::Named(name, args) = param {
+            if args.is_empty() && type_params.iter().any(|t| t == name) {
+                if let Some(bound) = subst.get(name) {
+                    if !types_match(bound, actual) {
+                        return Err(TypeError::new(
+                            format!(
+                                "type parameter `{name}` has conflicting types `{bound}` and `{actual}`"
+                            ),
+                            self.cur_line,
+                            1,
+                        ));
+                    }
+                } else {
+                    subst.insert(name.clone(), actual.clone());
+                }
+                return Ok(());
+            }
+        }
+        // Recurse structurally through matching constructors.
+        let pairs: Option<Vec<(&Ty, &Ty)>> = match (param, actual) {
+            (Ty::Vec(p), Ty::Vec(a))
+            | (Ty::Box(p), Ty::Box(a))
+            | (Ty::Slice(p), Ty::Slice(a))
+            | (Ty::Array(p, _), Ty::Array(a, _))
+            | (Ty::Range(p), Ty::Range(a)) => Some(vec![(p, a)]),
+            (
+                Ty::Ref {
+                    inner: p, ..
+                },
+                Ty::Ref {
+                    inner: a, ..
+                },
+            ) => Some(vec![(p, a)]),
+            (Ty::Named(pn, pargs), Ty::Named(an, aargs))
+                if pn == an && pargs.len() == aargs.len() =>
+            {
+                Some(pargs.iter().zip(aargs.iter()).collect())
+            }
+            (Ty::Tuple(pe), Ty::Tuple(ae)) if pe.len() == ae.len() => {
+                Some(pe.iter().zip(ae.iter()).collect())
+            }
+            _ => None,
+        };
+        if let Some(pairs) = pairs {
+            for (p, a) in pairs {
+                self.unify_param(p, a, type_params, subst)?;
+            }
+            return Ok(());
+        }
+        if !types_match(param, actual) {
+            return Err(TypeError::new(
+                format!("argument has wrong type: expected `{param}`, found `{actual}`"),
+                self.cur_line,
+                1,
+            ));
+        }
+        Ok(())
+    }
+
+    fn infer_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        expected: Option<&Ty>,
+    ) -> Result<Ty, TypeError> {
+        if let Expr::Ident(name) = callee {
+            match name.as_str() {
+                "println!" | "print!" => {
+                    if let Some(first) = args.first() {
+                        if !matches!(first, Expr::Str(_)) {
+                            return self.err(format!(
+                                "first argument to `{name}` must be a string literal"
+                            ));
+                        }
+                    }
+                    for a in args {
+                        self.infer(a, None)?;
+                    }
+                    return Ok(Ty::Unit);
+                }
+                "panic!" => {
+                    for a in args {
+                        self.infer(a, None)?;
+                    }
+                    return Ok(Ty::Never);
+                }
+                "vec!" => return self.infer_vec_macro(args, expected),
+                "String::from" => {
+                    if args.len() != 1 {
+                        return self.err(format!(
+                            "`String::from` takes 1 argument, got {}",
+                            args.len()
+                        ));
+                    }
+                    let str_ref = Ty::Ref {
+                        mutable: false,
+                        inner: Box::new(Ty::Str),
+                    };
+                    let at = self.infer(&args[0], Some(&str_ref))?;
+                    if !types_match(&at, &str_ref) {
+                        return self.err(format!(
+                            "`String::from` expects `&str`, found `{at}`"
+                        ));
+                    }
+                    return Ok(Ty::String);
+                }
+                // Phase 5a: `Box::new(v)` moves `v` into a heap box.
+                // Only `Box<i32>`/`Box<bool>` (and the other plain
+                // integers) lower to codegen so far; anything else is
+                // rejected there with a clear error.
+                "Box::new" => {
+                    if args.len() != 1 {
+                        return self.err(format!(
+                            "`Box::new` takes 1 argument, got {}",
+                            args.len()
+                        ));
+                    }
+                    let inner_expected = match expected {
+                        Some(Ty::Box(t)) => Some((**t).clone()),
+                        _ => None,
+                    };
+                    let at = self.infer(&args[0], inner_expected.as_ref())?;
+                    return Ok(Ty::Box(Box::new(at)));
+                }
+                // Phase 5b: `Vec::new()` allocates an empty Vec. The
+                // element type comes from the expected type (a `let`
+                // annotation, a parameter or a return type); with no
+                // annotation it defaults to `i32`, like an integer
+                // literal defaults to `i32` — so `let mut v =
+                // Vec::new(); v.push(1);` just works, and `Vec<bool>`
+                // needs an annotation.
+                "Vec::new" => {
+                    if !args.is_empty() {
+                        return self.err(format!(
+                            "`Vec::new` takes 0 arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    return Ok(match expected {
+                        Some(t @ Ty::Vec(_)) => t.clone(),
+                        _ => Ty::Vec(Box::new(Ty::Int(IntTy::I32))),
+                    });
+                }
+                _ => {}
+            }
+            if name.ends_with('!') {
+                return self.err(format!("unknown macro `{name}`"));
+            }
+            // Phase 7: minimal stdlib (SPEC §8), implemented as
+            // compiler builtins, not Ferra source.
+            // `std::env::args()` -> the OS command-line arguments
+            // (program name first) as `Vec<String>`.
+            if name == "std::env::args" {
+                if !args.is_empty() {
+                    return self.err(format!(
+                        "`std::env::args` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                return Ok(Ty::Vec(Box::new(Ty::String)));
+            }
+            // `std::fs::read_to_string(path: &str)` -> the file's
+            // contents as `String`, or `Err` with a message.
+            if name == "std::fs::read_to_string" {
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`std::fs::read_to_string` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let str_ref = Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(Ty::Str),
+                };
+                let at = self.infer(&args[0], Some(&str_ref))?;
+                if !types_match(&at, &str_ref) {
+                    return self.err(format!(
+                        "`std::fs::read_to_string` expects `&str`, found `{at}`"
+                    ));
+                }
+                return Ok(Ty::Named(
+                    "Result".to_string(),
+                    vec![Ty::String, Ty::String],
+                ));
+            }
+            if let Some(sig) = self.fns.get(name).cloned() {
+                // Phase 7: a function from another module must be
+                // `pub` to be called here.
+                self.check_visible(name)?;
+                if args.len() != sig.params.len() {
+                    return self.err(format!(
+                        "function `{name}` takes {} argument(s), got {}",
+                        sig.params.len(),
+                        args.len()
+                    ));
+                }
+                // Phase 8: a generic fn is monomorphized per call —
+                // infer each type parameter from the corresponding
+                // argument type, then substitute it into the return
+                // type. The body itself was already checked once
+                // with the parameters as placeholders, so only
+                // operations valid for every `T` may appear in it.
+                if !sig.type_params.is_empty() {
+                    let mut subst: HashMap<String, Ty> = HashMap::new();
+                    for (arg, (_, pty)) in args.iter().zip(sig.params.iter()) {
+                        let at = self.infer(arg, Some(pty))?;
+                        self.unify_param(pty, &at, &sig.type_params, &mut subst)?;
+                    }
+                    for tp in &sig.type_params {
+                        if !subst.contains_key(tp) {
+                            return self.err(format!(
+                                "cannot infer type parameter `{tp}` for function `{name}`; every type parameter must appear in a parameter type (v1.0 has no turbofish syntax)"
+                            ));
+                        }
+                    }
+                    return Ok(subst_ty(&sig.ret, &subst));
+                }
+                for (arg, (_, pty)) in args.iter().zip(sig.params.iter()) {
+                    let at = self.infer(arg, Some(pty))?;
+                    if !types_match(&at, pty) {
+                        return self.err(format!(
+                            "argument to `{name}` has wrong type: expected `{pty}`, found `{at}`"
+                        ));
+                    }
+                }
+                return Ok(sig.ret.clone());
+            }
+            if let Some(ty) = self.try_variant_call(name, args, expected)? {
+                return Ok(ty);
+            }
+            return self.err(format!("unknown function `{name}`"));
+        }
+        // Phase 5a: `.len()` is the one method call v1 supports, for
+        // arrays (and `String`/`&str`, `Vec<T>`/slices in later phases).
+        // Anything else with a field callee is still rejected below.
+        // Phase 5b adds `.push(x)` on `Vec<T>`.
+        if let Expr::Field { base, name } = callee {
+            if name == "len" && args.is_empty() {
+                let bt = self.infer(base, None)?;
+                let bt = strip_refs(bt);
+                return match bt {
+                    Ty::Array(_, _)
+                    | Ty::Slice(_)
+                    | Ty::Vec(_)
+                    | Ty::String
+                    | Ty::Str => Ok(Ty::Int(IntTy::I32)),
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `len()`"
+                    )),
+                };
+            }
+            if name == "push" {
+                // `v.push(x)` mutates the Vec in place (it may
+                // realloc), so the Vec must be a mutable place.
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`push` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let bt = self.infer(base, None)?;
+                let bt = strip_refs(bt);
+                return match bt {
+                    Ty::Vec(elem) => {
+                        self.check_mutable_place(base)?;
+                        let at = self.infer(&args[0], Some(&elem))?;
+                        if !types_match(&at, &elem) {
+                            return self.err(format!(
+                                "`push` argument has wrong type: expected `{elem}`, found `{at}`"
+                            ));
+                        }
+                        Ok(Ty::Unit)
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `push()`"
+                    )),
+                };
+            }
+        }
+        if matches!(callee, Expr::Field { .. }) {
+            let name = match callee {
+                Expr::Field { name, .. } => name.as_str(),
+                _ => unreachable!(),
+            };
+            return self.err(
+                format!("no method `{name}` for this type; v1.0 methods come from `impl` blocks on i32, bool, String, Vec<T> and Box<T> (plus `.len()` and `.push()`), and method names must be unique across `impl` blocks")
+            );
+        }
+        self.err("expression is not callable".to_string())
+    }
+
+    fn infer_vec_macro(
+        &mut self,
+        args: &[Expr],
+        expected: Option<&Ty>,
+    ) -> Result<Ty, TypeError> {
+        let elem_expected = match expected {
+            Some(Ty::Vec(t)) => Some((**t).clone()),
+            _ => None,
+        };
+        if args.is_empty() {
+            // Phase 5b: an empty `vec![]` defaults to `Vec<i32>`
+            // (like `Vec::new()` without an annotation).
+            return match elem_expected {
+                Some(t) => Ok(Ty::Vec(Box::new(t))),
+                None => Ok(Ty::Vec(Box::new(Ty::Int(IntTy::I32)))),
+            };
+        }
+        let first = self.infer(&args[0], elem_expected.as_ref())?;
+        for arg in &args[1..] {
+            let t = self.infer(arg, Some(&first))?;
+            if !types_match(&t, &first) {
+                return self.err(format!(
+                    "`vec!` elements must all have the same type: expected `{first}`, found `{t}`"
+                ));
+            }
+        }
+        Ok(Ty::Vec(Box::new(first)))
+    }
+
+    /// Enum variant constructors used as calls: `Some(x)`, `Ok(x)`,
+    /// `Err(x)`, `Shape::Circle(r)`. Returns `Ok(None)` when `name` is
+    /// not a variant at all.
+    fn try_variant_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        expected: Option<&Ty>,
+    ) -> Result<Option<Ty>, TypeError> {
+        let option_arg = |expected: Option<&Ty>| -> Option<Ty> {
+            match expected {
+                Some(Ty::Named(n, a)) if n == "Option" && a.len() == 1 => {
+                    Some(a[0].clone())
+                }
+                _ => None,
+            }
+        };
+        let result_args = |expected: Option<&Ty>| -> Option<(Ty, Ty)> {
+            match expected {
+                Some(Ty::Named(n, a)) if n == "Result" && a.len() == 2 => {
+                    Some((a[0].clone(), a[1].clone()))
+                }
+                _ => None,
+            }
+        };
+        match name {
+            "Some" => {
+                if args.len() != 1 {
+                    return self.err("`Some` takes 1 argument".to_string());
+                }
+                let inner_exp = option_arg(expected);
+                let at = self.infer(&args[0], inner_exp.as_ref())?;
+                return Ok(Some(Ty::Named("Option".to_string(), vec![at])));
+            }
+            "Ok" => {
+                if args.len() != 1 {
+                    return self.err("`Ok` takes 1 argument".to_string());
+                }
+                let at = match result_args(expected) {
+                    Some((t, e)) => {
+                        let at = self.infer(&args[0], Some(&t))?;
+                        if !types_match(&at, &t) {
+                            return self.err(format!(
+                                "argument to `Ok` has wrong type: expected `{t}`, found `{at}`"
+                            ));
+                        }
+                        return Ok(Some(Ty::Named(
+                            "Result".to_string(),
+                            vec![at, e],
+                        )));
+                    }
+                    None => self.infer(&args[0], None)?,
+                };
+                let _ = at;
+                return self.err(
+                    "cannot infer the error type of `Ok(...)`; add a type annotation, e.g. `let x: Result<i32, String> = Ok(42);`"
+                        .to_string(),
+                );
+            }
+            "Err" => {
+                if args.len() != 1 {
+                    return self.err("`Err` takes 1 argument".to_string());
+                }
+                let at = match result_args(expected) {
+                    Some((t, e)) => {
+                        let at = self.infer(&args[0], Some(&e))?;
+                        if !types_match(&at, &e) {
+                            return self.err(format!(
+                                "argument to `Err` has wrong type: expected `{e}`, found `{at}`"
+                            ));
+                        }
+                        return Ok(Some(Ty::Named(
+                            "Result".to_string(),
+                            vec![t, at],
+                        )));
+                    }
+                    None => self.infer(&args[0], None)?,
+                };
+                let _ = at;
+                return self.err(
+                    "cannot infer the value type of `Err(...)`; add a type annotation, e.g. `let x: Result<i32, String> = Err(String::from(\"e\"));`"
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+        if let Some((enum_name, variant)) = name.split_once("::") {
+            if let Some(variants) = self.enums.get(enum_name).cloned() {
+                // Phase 7: an enum from another module must be `pub`
+                // for its variants to be constructed here.
+                self.check_visible(enum_name)?;
+                match variants.iter().find(|(n, _)| n == variant) {
+                    Some((_, fields)) => {
+                        if args.len() != fields.len() {
+                            return self.err(format!(
+                                "variant `{name}` takes {} argument(s), got {}",
+                                fields.len(),
+                                args.len()
+                            ));
+                        }
+                        for (arg, fty) in args.iter().zip(fields.iter()) {
+                            let at = self.infer(arg, Some(fty))?;
+                            if !types_match(&at, fty) {
+                                return self.err(format!(
+                                    "argument to `{name}` has wrong type: expected `{fty}`, found `{at}`"
+                                ));
+                            }
+                        }
+                        return Ok(Some(Ty::Named(enum_name.to_string(), vec![])));
+                    }
+                    None => {
+                        return self.err(format!(
+                            "enum `{enum_name}` has no variant `{variant}`"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve a variant name to (enum name, field types). Builtin
+    /// `None` is `Option`'s unit variant; `Some`/`Ok`/`Err` have
+    /// context-dependent field types and are handled by callers.
+    fn resolve_variant(&self, name: &str) -> Result<(String, Vec<Ty>), TypeError> {
+        if name == "None" {
+            return Ok(("Option".to_string(), vec![]));
+        }
+        if let Some((enum_name, variant)) = name.split_once("::") {
+            if let Some(variants) = self.enums.get(enum_name) {
+                // Phase 7: an enum from another module must be `pub`
+                // for its variants to be used in patterns here.
+                self.check_visible(enum_name)?;
+                if let Some((_, fields)) = variants.iter().find(|(n, _)| n == variant) {
+                    return Ok((enum_name.to_string(), fields.clone()));
+                }
+                return self.err(format!(
+                    "enum `{enum_name}` has no variant `{variant}`"
+                ));
+            }
+            return self.err(format!("unknown enum `{enum_name}`"));
+        }
+        self.err(format!("unknown variant `{name}`"))
+    }
+
+    /// A bare unit variant name (e.g. `Red` for `enum Color { Red }`)
+    /// that unambiguously names one variant. `None` is handled by callers.
+    fn bare_unit_variant(&self, name: &str) -> Option<(String, Vec<Ty>)> {
+        let mut found: Option<(String, Vec<Ty>)> = None;
+        for (enum_name, variants) in &self.enums {
+            for (vname, fields) in variants {
+                if vname == name && fields.is_empty() {
+                    if found.is_some() {
+                        return None; // ambiguous across enums: treat as binding
+                    }
+                    found = Some((enum_name.clone(), fields.clone()));
+                }
+            }
+        }
+        found
+    }
+
+    // ---------- match exhaustiveness (Phase 7) ----------
+
+    /// True when a pattern matches every value it could be applied
+    /// to: `_`, a binding, or a tuple of such patterns. A literal
+    /// (`Some(0)`, `true`) or a nested variant pattern is refutable,
+    /// and an identifier that names a unit variant matches only that
+    /// variant, not every value.
+    fn pattern_is_irrefutable(&self, pat: &Pattern) -> bool {
+        match pat {
+            Pattern::Wildcard => true,
+            Pattern::Ident(name) => {
+                if name == "None" {
+                    return false;
+                }
+                self.bare_unit_variant(name).is_none()
+            }
+            Pattern::Tuple(pats) => {
+                pats.iter().all(|p| self.pattern_is_irrefutable(p))
+            }
+            _ => false,
+        }
+    }
+
+    /// A `match` must cover every possible value of the scrutinee
+    /// type, or have a `_` (or binding) arm as a fallback:
+    /// - `bool`: both `true` and `false`;
+    /// - `Option<T>`: `Some` and `None`; `Result<T, E>`: `Ok` and `Err`;
+    /// - a user enum: every variant (a variant counts as covered
+    ///   only when its payload pattern is irrefutable — `Some(0)`
+    ///   does not cover all of `Some`);
+    /// - integers and everything else (tuples, strings, ...): a `_`
+    ///   or binding arm is required (there is no way to enumerate
+    ///   all integer values, and tuple exhaustiveness is not
+    ///   analysed in v1).
+    fn check_exhaustive(&self, scrut: &Ty, arms: &[MatchArm]) -> Result<(), TypeError> {
+        if *scrut == Ty::Error {
+            return Ok(()); // suppress follow-on errors
+        }
+        let mut has_wildcard = false;
+        let mut covered: HashSet<String> = HashSet::new();
+        let mut bool_vals: HashSet<bool> = HashSet::new();
+        for arm in arms {
+            match &arm.pattern {
+                Pattern::Wildcard => has_wildcard = true,
+                Pattern::Ident(name) => {
+                    if name == "None" {
+                        covered.insert("None".to_string());
+                    } else if let Some((enum_name, _)) = self.bare_unit_variant(name) {
+                        // A bare unit variant covers its variant
+                        // only when it belongs to the scrutinee enum.
+                        if let Ty::Named(n, _) = scrut {
+                            if n == &enum_name {
+                                covered.insert(name.clone());
+                            }
+                        }
+                    } else {
+                        has_wildcard = true; // a binding covers everything
+                    }
+                }
+                Pattern::Bool(b) => {
+                    bool_vals.insert(*b);
+                }
+                Pattern::Int(_) => {
+                    // One integer literal covers one value only.
+                }
+                Pattern::Tuple(_) => {
+                    // Tuple exhaustiveness is not analysed in v1.
+                }
+                Pattern::EnumVariant { name, args } => {
+                    if args.iter().all(|p| self.pattern_is_irrefutable(p)) {
+                        // `Shape::Circle` covers variant `Circle`;
+                        // `Some`/`Ok`/`Err` cover their variant.
+                        let key = match name.split_once("::") {
+                            Some((_, variant)) => variant.to_string(),
+                            None => name.clone(),
+                        };
+                        covered.insert(key);
+                    }
+                }
+            }
+        }
+        if has_wildcard {
+            return Ok(());
+        }
+        match scrut {
+            Ty::Bool => {
+                if bool_vals.contains(&true) && bool_vals.contains(&false) {
+                    Ok(())
+                } else {
+                    let missing = if bool_vals.contains(&true) {
+                        "false"
+                    } else {
+                        "true"
+                    };
+                    self.err(format!(
+                        "non-exhaustive match on `bool`: missing `{missing}` — add an arm for it or a `_` arm"
+                    ))
+                }
+            }
+            Ty::Named(n, _) if n == "Option" => {
+                let mut missing = Vec::new();
+                if !covered.contains("Some") {
+                    missing.push("`Some(_)`");
+                }
+                if !covered.contains("None") {
+                    missing.push("`None`");
+                }
+                if missing.is_empty() {
+                    Ok(())
+                } else {
+                    self.err(format!(
+                        "non-exhaustive match on `Option<T>`: missing {} — add arms for them or a `_` arm",
+                        missing.join(" and ")
+                    ))
+                }
+            }
+            Ty::Named(n, _) if n == "Result" => {
+                let mut missing = Vec::new();
+                if !covered.contains("Ok") {
+                    missing.push("`Ok(_)`");
+                }
+                if !covered.contains("Err") {
+                    missing.push("`Err(_)`");
+                }
+                if missing.is_empty() {
+                    Ok(())
+                } else {
+                    self.err(format!(
+                        "non-exhaustive match on `Result<T, E>`: missing {} — add arms for them or a `_` arm",
+                        missing.join(" and ")
+                    ))
+                }
+            }
+            Ty::Named(n, _) if self.enums.contains_key(n) => {
+                let variants = self.enums.get(n).cloned().unwrap_or_default();
+                let missing: Vec<&str> = variants
+                    .iter()
+                    .map(|(v, _)| v.as_str())
+                    .filter(|v| !covered.contains(*v))
+                    .collect();
+                if missing.is_empty() {
+                    Ok(())
+                } else {
+                    self.err(format!(
+                        "non-exhaustive match on `{n}`: missing variant(s) {} — add arms for them or a `_` arm",
+                        missing
+                            .iter()
+                            .map(|v| format!("`{v}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                }
+            }
+            Ty::Int(_) => self.err(
+                "non-exhaustive match on an integer: add a `_` arm".to_string(),
+            ),
+            _ => self.err(
+                "non-exhaustive match: add a `_` arm".to_string(),
+            ),
+        }
+    }
+
+    // ---------- patterns ----------
+
+    fn bind_pattern(&mut self, pat: &Pattern, scrut: &Ty) -> Result<(), TypeError> {
+        match pat {
+            Pattern::Wildcard => Ok(()),
+            Pattern::Ident(name) => {
+                if name == "None" {
+                    return match scrut {
+                        Ty::Named(n, _) if n == "Option" => Ok(()),
+                        _ => self.err(
+                            "pattern `None` only matches `Option<T>`".to_string(),
+                        ),
+                    };
+                }
+                if let Some((enum_name, _)) = self.bare_unit_variant(name) {
+                    match scrut {
+                        Ty::Named(n, _) if n == &enum_name => return Ok(()),
+                        _ => {
+                            return self.err(format!(
+                                "pattern `{name}` is a variant of `{enum_name}`, but the matched value has type `{scrut}`"
+                            ))
+                        }
+                    }
+                }
+                self.declare_var(name.clone(), scrut.clone(), false);
+                Ok(())
+            }
+            Pattern::Int(_) => {
+                if is_int(scrut) || *scrut == Ty::Error {
+                    Ok(())
+                } else {
+                    self.err(format!(
+                        "integer pattern cannot match a value of type `{scrut}`"
+                    ))
+                }
+            }
+            Pattern::Bool(_) => {
+                if *scrut == Ty::Bool || *scrut == Ty::Error {
+                    Ok(())
+                } else {
+                    self.err(format!(
+                        "boolean pattern cannot match a value of type `{scrut}`"
+                    ))
+                }
+            }
+            Pattern::Tuple(pats) => match scrut {
+                Ty::Tuple(elems) => {
+                    if pats.len() != elems.len() {
+                        return self.err(format!(
+                            "tuple pattern has {} element(s), but the matched value is a tuple of {} element(s)",
+                            pats.len(),
+                            elems.len()
+                        ));
+                    }
+                    for (p, t) in pats.iter().zip(elems.iter()) {
+                        self.bind_pattern(p, t)?;
+                    }
+                    Ok(())
+                }
+                // `()` as a pattern matches the unit type: `Ok(())`
+                // is how a `Result<(), E>` success is matched.
+                Ty::Unit if pats.is_empty() => Ok(()),
+                Ty::Error => Ok(()),
+                _ => self.err(format!(
+                    "tuple pattern cannot match a value of type `{scrut}`"
+                )),
+            },
+            Pattern::EnumVariant { name, args } => {
+                // Builtin constructors use the scrutinee's type parameters.
+                match name.as_str() {
+                    "Some" => {
+                        let inner = match scrut {
+                            Ty::Named(n, a) if n == "Option" && a.len() == 1 => {
+                                a[0].clone()
+                            }
+                            _ => {
+                                return self.err(
+                                    "pattern `Some(x)` only matches `Option<T>`".to_string(),
+                                )
+                            }
+                        };
+                        if args.len() != 1 {
+                            return self.err(
+                                "pattern `Some` takes 1 argument".to_string(),
+                            );
+                        }
+                        return self.bind_pattern(&args[0], &inner);
+                    }
+                    "Ok" => {
+                        let inner = match scrut {
+                            Ty::Named(n, a) if n == "Result" && a.len() == 2 => {
+                                a[0].clone()
+                            }
+                            _ => {
+                                return self.err(
+                                    "pattern `Ok(x)` only matches `Result<T, E>`".to_string(),
+                                )
+                            }
+                        };
+                        if args.len() != 1 {
+                            return self.err("pattern `Ok` takes 1 argument".to_string());
+                        }
+                        return self.bind_pattern(&args[0], &inner);
+                    }
+                    "Err" => {
+                        let inner = match scrut {
+                            Ty::Named(n, a) if n == "Result" && a.len() == 2 => {
+                                a[1].clone()
+                            }
+                            _ => {
+                                return self.err(
+                                    "pattern `Err(x)` only matches `Result<T, E>`".to_string(),
+                                )
+                            }
+                        };
+                        if args.len() != 1 {
+                            return self.err("pattern `Err` takes 1 argument".to_string());
+                        }
+                        return self.bind_pattern(&args[0], &inner);
+                    }
+                    _ => {}
+                }
+                let (enum_name, fields) = self.resolve_variant(name)?;
+                match scrut {
+                    Ty::Named(n, _) if n == &enum_name => {}
+                    Ty::Error => return Ok(()),
+                    _ => {
+                        return self.err(format!(
+                            "pattern `{name}` is a variant of `{enum_name}`, but the matched value has type `{scrut}`"
+                        ))
+                    }
+                }
+                if args.len() != fields.len() {
+                    return self.err(format!(
+                        "pattern `{name}` takes {} argument(s), got {}",
+                        fields.len(),
+                        args.len()
+                    ));
+                }
+                for (p, t) in args.iter().zip(fields.iter()) {
+                    self.bind_pattern(p, t)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Strip `&`/`Box` layers for field access and indexing, which
+/// auto-deref as in Rust (`p.x` where `p: &Point`).
+pub(crate) fn strip_refs(mut ty: Ty) -> Ty {
+    loop {
+        match ty {
+            Ty::Ref { inner, .. } | Ty::Box(inner) => ty = *inner,
+            other => return other,
+        }
+    }
+}
+
+/// Split a numeric literal into (digits, suffix): `"5u64"` -> `("5", Some("u64"))`.
+fn split_suffix(s: &str) -> (&str, Option<&str>) {
+    let idx = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
+    let (digits, suffix) = s.split_at(idx);
+    (digits, if suffix.is_empty() { None } else { Some(suffix) })
+}
+
+fn check_int_range(digits: &str, ty: &IntTy, line: usize) -> Result<(), TypeError> {
+    let clean: String = digits.chars().filter(|c| *c != '_').collect();
+    match clean.parse::<u128>() {
+        Ok(v) if v <= ty.max_literal() => Ok(()),
+        _ => Err(TypeError::new(
+            format!("integer literal `{digits}` is out of range for `{}`", ty.name()),
+            line,
+            1,
+        )),
+    }
+}
+
+/// True when the block's last statement always returns or diverges
+/// (used to accept `fn f() -> i32 { if c { return 1; } else { return 2; } }`,
+/// whose block type is `()` even though every path returns).
+fn block_always_returns(stmts: &[Stmt]) -> bool {
+    match stmts.last() {
+        Some(s) => stmt_always_returns(s),
+        None => false,
+    }
+}
+
+fn stmt_always_returns(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return(..) => true,
+        Stmt::Expr(e, _, _) => expr_always_returns(e),
+        _ => false,
+    }
+}
+
+fn expr_always_returns(e: &Expr) -> bool {
+    match e {
+        Expr::Block(stmts) => block_always_returns(stmts),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => match else_branch {
+            Some(else_e) => {
+                block_always_returns(then_branch) && expr_always_returns(else_e)
+            }
+            None => false,
+        },
+        // `loop {}` never falls through unless it breaks; Phase 2 is
+        // lenient here and treats a trailing `loop` as diverging.
+        Expr::Loop(_) => true,
+        Expr::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| expr_always_returns(&a.body))
+        }
+        Expr::Call { callee, .. } => {
+            matches!(callee.as_ref(), Expr::Ident(n) if n == "panic!")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser;
+
+    fn check_src(src: &str) -> Result<(), TypeError> {
+        let prog = parser::parse(src).unwrap();
+        check(&prog)
+    }
+
+    fn check_file(path: &str) -> Result<(), TypeError> {
+        let src = std::fs::read_to_string(path).unwrap();
+        check_src(&src)
+    }
+
+    fn assert_ok(src: &str) {
+        if let Err(e) = check_src(src) {
+            panic!("expected program to typecheck, got error: {e}\nsrc:\n{src}");
+        }
+    }
+
+    fn assert_err(src: &str, needle: &str) {
+        match check_src(src) {
+            Ok(()) => panic!("expected error containing `{needle}`, but program checked ok\nsrc:\n{src}"),
+            Err(e) => assert!(
+                e.message.contains(needle),
+                "error `{}` did not contain `{needle}`\nsrc:\n{src}",
+                e.message
+            ),
+        }
+    }
+
+    // ---------- correct programs ----------
+
+    #[test]
+    fn fib_and_hello_typecheck() {
+        assert!(check_file("tests/fib.fer").is_ok());
+        assert!(check_file("examples/hello.fer").is_ok());
+    }
+
+    #[test]
+    fn spec_section_3_example() {
+        assert_ok(
+            r#"
+fn main() {
+    let s = String::from("hello");
+    let t = s;
+    println!("{}", t);
+    let mut x = 5;
+    let y = &mut x;
+    *y += 1;
+    println!("{}", x);
+}
+
+fn fib(n: i32) -> i32 {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+enum Shape {
+    Circle(f64),
+    Rect(Point, Point),
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn spec_section_5_2_borrows_typecheck() {
+        // Borrow conflicts are the Phase 4 borrow checker's job; Phase 2
+        // only checks the types, so this must pass here.
+        assert_ok(
+            r#"
+fn main() {
+    let mut x = 5;
+    let r1 = &x;
+    let r2 = &x;
+    println!("{} {}", *r1, *r2);
+    let m = &mut x;
+    *m += 1;
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn spec_section_6_result_and_match() {
+        // Phase 7: `?` needs an enclosing function returning a
+        // compatible `Result`/`Option`, so the `?` lives in a
+        // helper returning `Result<(), String>` and `main` handles
+        // the `Result` with `match` (SPEC §6).
+        assert_ok(
+            r#"
+fn read_num(s: &str) -> Result<i32, String> {
+    if s == "" {
+        return Err(String::from("empty"));
+    }
+    return Ok(42);
+}
+
+fn run() -> Result<(), String> {
+    let n = read_num("42")?;
+    match n {
+        0 => println!("zero"),
+        _ => println!("got {}", n),
+    }
+    return Ok(());
+}
+
+fn main() {
+    match run() {
+        Ok(()) => {},
+        Err(e) => println!("error: {}", e),
+    }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn assign_forms_typecheck() {
+        assert_ok(
+            r#"
+struct P { x: i32, y: i32 }
+fn main() {
+    let mut x = 5;
+    let mut y = &mut x;
+    let mut a = [1, 2, 3];
+    let mut p = P { x: 0, y: 0 };
+    x = 1;
+    x += 1;
+    x -= 1;
+    x *= 2;
+    x /= 2;
+    x %= 2;
+    *y = 1;
+    *y += 1;
+    a[0] = 5;
+    p.x = 3;
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn let_inference_and_casts() {
+        assert_ok(
+            r#"
+fn main() {
+    let a = 5;
+    let b: i64 = 5;
+    let c = 5u64;
+    let d = 5i32;
+    let e = 2.5;
+    let f: f32 = 2.5;
+    let g = a as i64;
+    let h = 'x' as i32;
+    let i = b as f64;
+    let s = String::from("hi");
+    let v = vec![1, 2, 3];
+    let w: Vec<i32> = vec![];
+    let t = (1, true, "s");
+    let u = t.0;
+    let arr = [1u8, 2u8];
+    let n = arr[0];
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn vec_and_slice_typecheck() {
+        assert_ok(
+            r#"
+fn sum(s: &[i32]) -> i32 {
+    let mut total = 0;
+    for x in s { total += x; }
+    return total;
+}
+fn main() {
+    let mut v = Vec::new();
+    v.push(1);
+    v.push(2);
+    let w = vec![10, 20];
+    let u = vec![true, false];
+    let s = &v;
+    let t = &v[0..1];
+    let a = [1, 2, 3];
+    let b = &a;
+    let c = &a[1..3];
+    println!("{}", sum(&v));
+    println!("{}", sum(s));
+    println!("{}", v.len());
+    println!("{}", v[0]);
+    println!("{}", s.len());
+    println!("{}", t[0]);
+    println!("{}", b[2]);
+    println!("{}", c[1]);
+    let mut total = 0;
+    for x in &v { total += x; }
+    for y in v { total += y; }
+    for z in w { total += z; }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn vec_type_errors() {
+        // `push` needs a mutable Vec and an element of the right type.
+        assert_err(
+            "fn main() { let v = vec![1]; v.push(2); }",
+            "not declared as mutable",
+        );
+        assert_err(
+            "fn main() { let mut v = vec![1]; v.push(true); }",
+            "expected `i32`, found `bool`",
+        );
+        // Assigning through a shared slice is forbidden, even when
+        // the binding itself is `mut`.
+        assert_err(
+            "fn main() { let v = vec![1]; let mut s = &v; s[0] = 2; }",
+            "cannot assign through an immutable reference",
+        );
+        // A bare slice `v[a..b]` is not a `&[T]` value on its own.
+        assert_err(
+            "fn main() { let v = vec![1, 2]; let s: &[i32] = v[0..1]; }",
+            "mismatched types",
+        );
+    }
+
+    #[test]
+    fn if_as_expression_and_loops() {
+        assert_ok(
+            r#"
+fn max(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+fn main() {
+    let x = max(1, 2);
+    let y = if x > 1 { 10 } else { 20 };
+    let mut i = 0;
+    while i < 10 {
+        i += 1;
+        if i == 5 { continue; }
+        if i == 9 { break; }
+    }
+    for j in 0..10 {
+        let _k = j;
+    }
+    for v in vec![1, 2] {
+        let _w = v;
+    }
+    loop {
+        break;
+    }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn struct_enum_option_match() {
+        assert_ok(
+            r#"
+struct Point { x: i32, y: i32 }
+enum Shape { Circle(f64), Rect(Point, Point) }
+fn area(s: Shape) -> f64 {
+    match s {
+        Shape::Circle(r) => r * 2.0,
+        Shape::Rect(a, b) => 0.0,
+    }
+}
+fn main() {
+    let p = Point { x: 1, y: 2 };
+    let q = p.x + p.y;
+    let s: Option<i32> = Some(3);
+    let n: Option<i32> = None;
+    match s {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    let _m = n;
+    let _a = area(Shape::Circle(1.0));
+    let _b = q;
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn match_exhaustiveness() {
+        // Exhaustive: bool, Option, Result, user enum, wildcard.
+        assert_ok(
+            r#"
+fn f(b: bool) -> i32 {
+    match b { true => 1, false => 2 }
+}
+fn g(o: Option<i32>) -> i32 {
+    match o { Some(v) => v, None => 0 }
+}
+fn h(r: Result<i32, String>) -> i32 {
+    match r { Ok(v) => v, Err(_) => -1 }
+}
+enum Shape { Circle(f64), Rect(i32, i32) }
+fn a(s: Shape) -> i32 {
+    match s { Shape::Circle(_) => 1, Shape::Rect(_, _) => 2 }
+}
+fn m(n: i32) -> i32 {
+    match n { 0 => 0, _ => 1 }
+}
+fn main() {
+    let _x = f(true) + g(None) + h(Ok(1)) + a(Shape::Circle(1.0)) + m(3);
+}
+"#,
+        );
+        // Missing an arm is a located error naming the gap.
+        assert_err(
+            "fn main() { let o: Option<i32> = Some(1); match o { Some(v) => println!(\"{}\", v), } }",
+            "non-exhaustive match on `Option<T>`: missing `None`",
+        );
+        assert_err(
+            "fn main() { let r: Result<i32, String> = Ok(1); match r { Ok(v) => println!(\"{}\", v), } }",
+            "non-exhaustive match on `Result<T, E>`: missing `Err(_)`",
+        );
+        assert_err(
+            "fn main() { match true { true => println!(\"t\"), } }",
+            "non-exhaustive match on `bool`: missing `false`",
+        );
+        assert_err(
+            "fn main() { match 1 { 0 => println!(\"z\"), } }",
+            "non-exhaustive match on an integer: add a `_` arm",
+        );
+        assert_err(
+            "enum Shape { Circle(f64), Rect(i32, i32) }\nfn a(s: Shape) -> i32 { match s { Shape::Circle(_) => 1, } }\nfn main() {}",
+            "non-exhaustive match on `Shape`: missing variant(s) `Rect`",
+        );
+        // `Some(0)` does not cover all of `Some`.
+        assert_err(
+            "fn main() { let o: Option<i32> = Some(1); match o { Some(0) => println!(\"z\"), None => println!(\"n\"), } }",
+            "non-exhaustive match on `Option<T>`: missing `Some(_)`",
+        );
+    }
+
+    #[test]
+    fn try_operator_needs_compatible_return() {
+        // `?` in a function returning `()` is an error.
+        assert_err(
+            "fn read_num(s: &str) -> Result<i32, String> { return Ok(42); }\nfn main() { let n = read_num(\"42\")?; }",
+            "cannot use `?` on `Result<T, E>` in a function returning `()`",
+        );
+        // The error types must match.
+        assert_err(
+            "fn f() -> Result<i32, i32> { let r: Result<i32, String> = Err(String::from(\"e\")); let x = r?; return Ok(x); }\nfn main() {}",
+            "the error types must match",
+        );
+        // `?` on `Option` needs an `Option` return.
+        assert_err(
+            "fn f() -> Result<i32, String> { let o: Option<i32> = Some(1); let x = o?; return Ok(x); }\nfn main() {}",
+            "cannot use `?` on `Option<T>` in a function returning `Result<i32, String>`",
+        );
+        // Compatible returns are fine, for both `Option` and `Result`.
+        assert_ok(
+            r#"
+fn f() -> Result<i32, String> {
+    let r: Result<i32, String> = Err(String::from("e"));
+    let x = r?;
+    return Ok(x);
+}
+fn g() -> Option<i32> {
+    let o: Option<i32> = Some(3);
+    let x = o?;
+    return Some(x);
+}
+fn main() {}
+"#,
+        );
+    }
+
+    #[test]
+    fn stdlib_signatures_typecheck() {
+        assert_ok(
+            r#"
+fn run() -> Result<(), String> {
+    let args = std::env::args();
+    let n = args.len();
+    let path = &args[1];
+    let content = std::fs::read_to_string(path)?;
+    let m = content.len();
+    let _x = n + m;
+    return Ok(());
+}
+fn main() {
+    match run() {
+        Ok(()) => {},
+        Err(e) => println!("error: {}", e),
+    }
+}
+"#,
+        );
+        assert_err(
+            "fn main() { let args = std::env::args(1); }",
+            "`std::env::args` takes 0 arguments",
+        );
+        assert_err(
+            "fn main() { let s = String::from(\"x\"); let _r = std::fs::read_to_string(s); }",
+            "`std::fs::read_to_string` expects `&str`, found `String`",
+        );
+    }
+
+    #[test]
+    fn string_index_typechecks() {
+        assert_ok(
+            r#"
+fn main() {
+    let s = String::from("hi\n");
+    let c = s[0];
+    let is_nl = s[2] == '\n';
+    let _x = c;
+    let _y = is_nl;
+}
+"#,
+        );
+        // A string byte cannot be assigned to.
+        assert_err(
+            "fn main() { let mut s = String::from(\"hi\"); s[0] = 'x'; }",
+            "cannot assign to a byte of a `String`",
+        );
+    }
+
+    #[test]
+    fn if_else_returning_from_all_branches() {
+        assert_ok(
+            r#"
+fn f(c: bool) -> i32 {
+    if c {
+        return 1;
+    } else {
+        return 2;
+    }
+}
+fn main() {
+    let _x = f(true);
+}
+"#,
+        );
+    }
+
+    // ---------- incorrect programs ----------
+
+    #[test]
+    fn type_mismatch_let() {
+        assert_err(
+            "fn main() { let x: i32 = \"hi\"; }",
+            "mismatched types in `let x`: expected `i32`, found `&str`",
+        );
+        assert_err(
+            "fn main() { let x: i32 = 5u64; }",
+            "mismatched types in `let x`: expected `i32`, found `u64`",
+        );
+    }
+
+    #[test]
+    fn int_plus_bool() {
+        assert_err("fn main() { let x = 1 + true; }", "cannot apply `+`");
+    }
+
+    #[test]
+    fn if_condition_must_be_bool() {
+        assert_err("fn main() { if 1 {} }", "`if` condition must be `bool`");
+        assert_err(
+            "fn main() { while 1 {} }",
+            "`while` condition must be `bool`",
+        );
+    }
+
+    #[test]
+    fn unknown_variable_and_function() {
+        assert_err("fn main() { let x = y; }", "unknown variable `y`");
+        assert_err("fn main() { nosuchfn(1); }", "unknown function `nosuchfn`");
+        assert_err(
+            "fn main() { let x: Nope = 1; }",
+            "unknown type `Nope`",
+        );
+    }
+
+    #[test]
+    fn wrong_arg_count_and_type() {
+        assert_err(
+            "fn f(a: i32, b: i32) -> i32 { a + b }\nfn main() { let x = f(1); }",
+            "function `f` takes 2 argument(s), got 1",
+        );
+        assert_err(
+            "fn f(a: i32) -> i32 { a }\nfn main() { let x = f(\"s\"); }",
+            "argument to `f` has wrong type: expected `i32`, found `&str`",
+        );
+    }
+
+    #[test]
+    fn assign_to_immutable() {
+        assert_err(
+            "fn main() { let x = 5; x = 6; }",
+            "cannot assign to immutable variable `x`",
+        );
+        assert_err(
+            "fn main() { let x = 5; x += 1; }",
+            "cannot assign to immutable variable `x`",
+        );
+        assert_err(
+            "fn main() { let x = 5; let r = &x; *r = 6; }",
+            "cannot assign through an immutable reference",
+        );
+    }
+
+    #[test]
+    fn nonexistent_field_and_bad_index_and_deref() {
+        assert_err(
+            "struct P { x: i32 }\nfn main() { let p = P { x: 1 }; let y = p.z; }",
+            "struct `P` has no field `z`",
+        );
+        assert_err(
+            "fn main() { let x = 5; let y = x[0]; }",
+            "cannot index a value of type `i32`",
+        );
+        assert_err(
+            "fn main() { let x = 5; let y = *x; }",
+            "cannot dereference a value of type `i32`",
+        );
+    }
+
+    #[test]
+    fn return_type_mismatch() {
+        assert_err(
+            "fn f() -> i32 { return \"s\"; }\nfn main() {}",
+            "return type mismatch: expected `i32`, found `&str`",
+        );
+        assert_err(
+            "fn f() -> i32 { }\nfn main() {}",
+            "function `f` must return `i32`",
+        );
+    }
+
+    #[test]
+    fn if_else_branch_mismatch() {
+        assert_err(
+            "fn main() { let x = if true { 1 } else { \"s\" }; }",
+            "`if` and `else` branches have different types",
+        );
+    }
+
+    #[test]
+    fn duplicate_definitions_and_struct_ref() {
+        assert_err(
+            "fn f() {}\nfn f() {}",
+            "duplicate definition of `f`",
+        );
+        assert_err(
+            "struct Foo { r: &i32 }\nfn main() {}",
+            "cannot hold a reference in field `r`",
+        );
+        assert_err(
+            "fn f(a: i32, a: i32) {}\nfn main() {}",
+            "duplicate parameter `a`",
+        );
+    }
+
+    #[test]
+    fn bad_cast_and_bad_format_string() {
+        assert_err(
+            "fn main() { let x = \"hi\" as i32; }",
+            "cannot cast `&str` as `i32`",
+        );
+        assert_err(
+            "fn main() { let s = String::from(\"x\"); println!(s); }",
+            "first argument to `println!` must be a string literal",
+        );
+        assert_err(
+            "fn main() { let x = 1; let y = x?; }",
+            "cannot use `?` on a value of type `i32`",
+        );
+    }
+
+    #[test]
+    fn break_outside_loop_and_unknown_macro() {
+        assert_err("fn main() { break; }", "`break` outside of a loop");
+        assert_err("fn main() { foo!(1); }", "unknown macro `foo!`");
+    }
+
+    #[test]
+    fn literal_out_of_range_and_unknown_suffix() {
+        assert_err(
+            "fn main() { let x: u8 = 300; }",
+            "out of range for `u8`",
+        );
+        assert_err("fn main() { let x = 5u33; }", "unknown integer suffix `u33`");
+    }
+
+    #[test]
+    fn fixture_type_error_files() {
+        for (path, needle) in [
+            ("tests/type_errors/mismatch.fer", "mismatched types"),
+            ("tests/type_errors/unknown_var.fer", "unknown variable"),
+            ("tests/type_errors/assign_immutable.fer", "immutable variable"),
+        ] {
+            match check_file(path) {
+                Ok(()) => panic!("{path} should fail to typecheck"),
+                Err(e) => assert!(
+                    e.message.contains(needle),
+                    "{path}: error `{}` did not contain `{needle}`",
+                    e.message
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn fixture_valid_files() {
+        assert!(check_file("tests/assign.fer").is_ok());
+        assert!(check_file("tests/structs.fer").is_ok());
+    }
+}

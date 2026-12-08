@@ -1,0 +1,15 @@
+// Unsafe blocks — Phase 8. An `unsafe { ... }` block parses,
+// typechecks and runs as an ordinary block; it does not enable raw
+// pointers (there is no raw-pointer codegen in v1.0).
+fn main() {
+    let x = unsafe { 40 + 2 };
+    println!("{}", x);
+    unsafe {
+        println!("in unsafe");
+    }
+    let y = unsafe {
+        let t = 3;
+        t * 7
+    };
+    println!("{}", y);
+}

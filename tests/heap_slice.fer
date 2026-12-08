@@ -1,0 +1,42 @@
+// Ferra slices `&[T]` (Phase 5b). Must check, build and run.
+// A slice is a `[ptr, len]` view of a Vec's buffer or a stack array:
+// `&v`, `&v[a..b]`, `&arr`, `&arr[a..b]`. It supports indexing (with
+// a runtime bounds check — panic, exit 101), `.len()`, `for x in s`,
+// and passing to a function taking `&[i32]`. A slice is Move in
+// Ferra v1 (unlike Rust, where it is Copy): assigning it moves the
+// slice, and the box is freed exactly once by its owner.
+// Supported: `&v`, `&arr`, `&v[a..b]`, `&arr[a..b]`, `&s[a..b]`,
+// `&s` (reborrow). NOT supported: `&v[..]`, `&v[..b]`, `&v[a..]`,
+// `&v[a..=b]`, `&mut` slices, `&Vec<T>` as a written type — these
+// fail with a clear error instead of miscompiling.
+fn sum(s: &[i32]) -> i32 {
+    let mut total = 0;
+    for x in s {
+        total += x;
+    }
+    return total;
+}
+
+fn main() {
+    let mut v = vec![10, 20, 30, 40];
+    println!("{}", sum(&v));
+    let s = &v;
+    println!("{}", s.len());
+    println!("{}", s[0]);
+    println!("{}", s[3]);
+    let t = &v[1..3];
+    println!("{}", t.len());
+    println!("{}", t[0]);
+    println!("{}", t[1]);
+    println!("{}", sum(&v[0..2]));
+    let a = [5, 6, 7];
+    println!("{}", sum(&a));
+    let b = &a[0..2];
+    println!("{}", b.len());
+    println!("{}", b[1]);
+    let mut total = 0;
+    for x in &v {
+        total += x;
+    }
+    println!("{}", total);
+}

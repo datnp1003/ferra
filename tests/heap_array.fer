@@ -1,0 +1,20 @@
+// Ferra stack arrays (Phase 5a). Must check, build and run.
+// `[i32; N]` lives on the stack, `arr[i]` indexes with a runtime
+// bounds check (panic, exit 101), `.len()` is the element count,
+// and arrays of `i32` are `Copy`.
+fn main() {
+    let mut a = [10, 20, 30];
+    println!("{}", a[0]);
+    println!("{}", a[1]);
+    println!("{}", a[2]);
+    println!("{}", a.len());
+    a[1] = 99;
+    println!("{}", a[1]);
+    let mut i = 0;
+    while i < a.len() {
+        println!("{}", a[i]);
+        i += 1;
+    }
+    let b = a;
+    println!("{}", b[0]);
+}

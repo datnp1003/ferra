@@ -1,0 +1,16 @@
+// Ferra `Box<T>` (Phase 5a). Must check, build and run.
+// `Box::new` heap-allocates, `*b` reads/writes through the box,
+// moving transfers ownership, and the box is freed when its owner
+// drops.
+fn main() {
+    let b = Box::new(42);
+    println!("{}", *b);
+    *b = 7;
+    println!("{}", *b);
+    *b += 1;
+    println!("{}", *b);
+    let c = Box::new(100);
+    println!("{}", *c + *b);
+    let d = b;
+    println!("{}", *d);
+}

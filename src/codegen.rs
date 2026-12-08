@@ -1,1 +1,1256 @@
-// TODO: Phase codegen — see PLAN.md
+// Ferra codegen v0.1 — Phase 3.
+// Lowers the IR to x86-64 assembly (Intel-syntax mnemonics in AT&T
+// operand order, as accepted by GNU `as`), System V ABI, Linux ELF.
+// The output is assembled with `as` and linked with `ld` by main.rs.
+//
+// Codegen model — deliberately simple, no register allocation:
+// * Every IR temp lives in its own 8-byte stack slot. Values are only
+//   held in registers inside a single instruction sequence, never
+//   across a call, so calls may clobber all caller-saved registers.
+// * All integers are 64-bit slots, whatever their Ferra type (`i32`,
+//   `i64`, `u32`, ...). Arithmetic is 64-bit; an `i32` value that
+//   overflows 32 bits therefore keeps its 64-bit result instead of
+//   wrapping — a documented v0.1 simplification. Comparisons are
+//   signed; unsigned ordering is not distinguished yet.
+// * Strings are pointers to data laid out as an 8-byte length quad
+//   followed by the bytes (see ir::StrLit), so the length is always
+//   `*(ptr - 8)` and embedded NULs are preserved. A `&str` literal
+//   points at `.rodata`; a `String` points at a heap buffer with the
+//   same layout, allocated by `ferra_string_from` (libc `malloc`) and
+//   freed by `ferra_drop_string` when its owner drops (Phase 5a).
+// * `Box<T>` is a pointer to one heap-allocated 8-byte slot
+//   (`ferra_box_new` / `ferra_drop_box`, Phase 5a).
+// * `Vec<T>` (Phase 5b) is a pointer to a heap header `[len:8]`
+//   `[cap:8]` followed by one 8-byte slot per element
+//   (`ferra_vec_new` / `ferra_vec_push` / `ferra_drop_vec`); `push`
+//   grows the header with `realloc`, doubling capacity. Indexing
+//   bounds-checks against the runtime length and panics with exit
+//   101.
+// * A slice `&[T]` (Phase 5b) is a pointer to a heap-allocated
+//   16-byte box `[data_ptr:8][len:8]` (`ferra_slice_new` /
+//   `ferra_drop_slice`); it views a Vec's buffer or a stack array
+//   and never frees the data.
+// * An `Option<T>`/`Result<T, E>` (Phase 7) is a pointer to a heap
+//   box `[tag:8][payload:8]` (`ferra_enum_new` / `ferra_drop_box`;
+//   the payload is dropped first by the IR's `emit_drop_value`).
+//   `None` is tag 0, `Some` tag 1; `Ok` tag 0, `Err` tag 1.
+// * `std::env::args()` (Phase 7) reads the OS argv saved by
+//   `_start` into the `.bss` globals `ferra_argc`/`ferra_argv` and
+//   builds a `Vec<String>` (`ferra_args`); `std::fs::read_to_string`
+//   reads a file into a `Result<String, String>` (`ferra_read_to_string`).
+// * Arrays occupy one 8-byte slot per element, consecutive temps
+//   below the base temp; indexing bounds-checks and panics with
+//   exit 101 (Phase 5a).
+// * The runtime is a handful of assembly helpers emitted with the
+//   program: decimal printing, bool/string printing, string equality,
+//   and a divide-by-zero panic. `_start` calls `main` and exits with
+//   its return value (0 when `main` returns `()`).
+
+use crate::ir::*;
+use std::fmt::Write as _;
+
+/// Emit the whole program as one assembly text.
+pub fn emit(prog: &IrProgram) -> String {
+    let mut out = String::new();
+    writeln!(out, "    # Ferra v0.1 codegen — x86-64, System V ABI, GNU as").unwrap();
+    writeln!(out, "    .text").unwrap();
+    writeln!(out, "    .globl _start").unwrap();
+    writeln!(out, "_start:").unwrap();
+    // Phase 7: save argc/argv for `std::env::args()` (`ferra_args`
+    // reads the `.bss` globals `ferra_argc`/`ferra_argv`). At `_start`
+    // (%rsp) is argc and 8(%rsp) is argv[0].
+    writeln!(out, "    mov (%rsp), %rax").unwrap();
+    writeln!(out, "    mov %rax, ferra_argc(%rip)").unwrap();
+    writeln!(out, "    lea 8(%rsp), %rax").unwrap();
+    writeln!(out, "    mov %rax, ferra_argv(%rip)").unwrap();
+    writeln!(out, "    call main").unwrap();
+    writeln!(out, "    mov %rax, %rdi        # exit code = main's return value").unwrap();
+    writeln!(out, "    mov $60, %rax").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out).unwrap();
+
+    for f in &prog.fns {
+        emit_fn(&mut out, prog, f);
+    }
+
+    emit_runtime(&mut out);
+
+    // Read-only data: interned strings, then small constants.
+    writeln!(out, "    .section .rodata").unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    for s in &prog.strings {
+        writeln!(out, "    .balign 8").unwrap();
+        writeln!(out, "    .quad {}", s.bytes.len()).unwrap();
+        writeln!(out, "{}:", s.label).unwrap();
+        writeln!(out, "    {}", byte_list(&s.bytes)).unwrap();
+    }
+    writeln!(out, ".Lferra_true:").unwrap();
+    writeln!(out, "    {}", byte_list(b"true")).unwrap();
+    writeln!(out, ".Lferra_false:").unwrap();
+    writeln!(out, "    {}", byte_list(b"false")).unwrap();
+    writeln!(out, ".Lferra_nl:").unwrap();
+    writeln!(out, "    .byte 10").unwrap();
+    writeln!(out, ".Lferra_divzero:").unwrap();
+    let divzero = b"attempt to divide by zero\n";
+    writeln!(out, "    {}", byte_list(divzero)).unwrap();
+    writeln!(out, ".Lferra_index:").unwrap();
+    let index = b"index out of bounds\n";
+    writeln!(out, "    {}", byte_list(index)).unwrap();
+    writeln!(out, ".Lferra_oom:").unwrap();
+    let oom = b"out of memory\n";
+    writeln!(out, "    {}", byte_list(oom)).unwrap();
+    // Phase 7: the `Err` payloads of `std::fs::read_to_string`,
+    // length-prefixed like every other string literal.
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 16").unwrap();
+    writeln!(out, ".Lferra_open_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"cannot open file")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 16").unwrap();
+    writeln!(out, ".Lferra_read_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"cannot read file")).unwrap();
+    writeln!(out, "    .bss").unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "ferra_numbuf:").unwrap();
+    writeln!(out, "    .space 32").unwrap();
+    // Phase 7: argc/argv saved by `_start` for `ferra_args`.
+    writeln!(out, "ferra_argc:").unwrap();
+    writeln!(out, "    .quad 0").unwrap();
+    writeln!(out, "ferra_argv:").unwrap();
+    writeln!(out, "    .quad 0").unwrap();
+    out
+}
+
+/// `.byte 104, 101, ...` for arbitrary bytes — no escaping worries,
+/// embedded NULs included.
+fn byte_list(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return ".byte 0".to_string();
+    }
+    let mut s = String::from(".byte ");
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        let _ = write!(s, "{b}");
+    }
+    s
+}
+
+/// Stack slot of a temp: temp `t` lives at `-8*(t+1)(%rbp)`.
+fn slot(t: Temp) -> String {
+    format!("-{}(%rbp)", 8 * (t as usize + 1))
+}
+
+const ARG_REGS: [&str; 6] = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];
+
+fn emit_fn(out: &mut String, prog: &IrProgram, f: &IrFn) {
+    // Frame: one 8-byte slot per temp, rounded up to a multiple of 16
+    // so %rsp stays 16-byte aligned at every call (after `push %rbp`
+    // it is 0 mod 16, and the frame keeps it there).
+    let frame = (f.ntemps as usize * 8).next_multiple_of(16);
+    writeln!(out, "    .globl {}", f.name).unwrap();
+    writeln!(out, "{}:", f.name).unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    if frame > 0 {
+        writeln!(out, "    sub ${frame}, %rsp").unwrap();
+    }
+    // Incoming arguments: first 6 in registers, the rest on the stack
+    // at 16(%rbp), 24(%rbp), ... (above the saved %rbp and return
+    // address).
+    for (i, t) in f.param_temps.iter().enumerate() {
+        if i < 6 {
+            writeln!(out, "    mov {}, {}", ARG_REGS[i], slot(*t)).unwrap();
+        } else {
+            let off = 16 + 8 * (i - 6);
+            writeln!(out, "    mov {off}(%rbp), %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*t)).unwrap();
+        }
+    }
+    for ins in &f.instrs {
+        emit_instr(out, prog, ins);
+    }
+}
+
+fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
+    match ins {
+        IrInstr::Const { dest, val } => {
+            writeln!(out, "    mov ${val}, %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::StrConst { dest, label } => {
+            writeln!(out, "    lea {label}(%rip), %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::Copy { dest, src } => {
+            if dest != src {
+                writeln!(out, "    mov {}, %rax", slot(*src)).unwrap();
+                writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+            }
+        }
+        IrInstr::Bin {
+            dest,
+            op,
+            lhs,
+            rhs,
+        } => emit_bin(out, *dest, *op, *lhs, *rhs),
+        IrInstr::Un { dest, op, src } => match op {
+            IrUnOp::Neg => {
+                writeln!(out, "    mov {}, %rax", slot(*src)).unwrap();
+                writeln!(out, "    neg %rax").unwrap();
+                writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+            }
+            IrUnOp::NotBool => {
+                writeln!(out, "    mov {}, %rax", slot(*src)).unwrap();
+                writeln!(out, "    xor $1, %rax").unwrap();
+                writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+            }
+            IrUnOp::NotInt => {
+                writeln!(out, "    mov {}, %rax", slot(*src)).unwrap();
+                writeln!(out, "    not %rax").unwrap();
+                writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+            }
+        },
+        IrInstr::Load { dest, addr } => {
+            writeln!(out, "    mov {}, %rax", slot(*addr)).unwrap();
+            writeln!(out, "    mov (%rax), %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::Store { addr, src } => {
+            writeln!(out, "    mov {}, %rax", slot(*addr)).unwrap();
+            writeln!(out, "    mov {}, %rcx", slot(*src)).unwrap();
+            writeln!(out, "    mov %rcx, (%rax)").unwrap();
+        }
+        IrInstr::AddrOf { dest, src } => {
+            // Address of src's stack slot: `lea -off(%rbp), %rax`.
+            writeln!(out, "    lea {}, %rax", slot(*src)).unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::StrFrom { dest, src } => {
+            // Heap-allocate a length-prefixed copy of a `&str`/`String`.
+            writeln!(out, "    mov {}, %rdi", slot(*src)).unwrap();
+            writeln!(out, "    call ferra_string_from").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::BoxNew { dest, src } => {
+            // Heap-allocate one 8-byte slot and store the value in it.
+            writeln!(out, "    mov {}, %rdi", slot(*src)).unwrap();
+            writeln!(out, "    call ferra_box_new").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::IndexAddr {
+            dest,
+            base,
+            index,
+            len,
+        } => {
+            // Bounds check first (unsigned: a negative index panics
+            // too), then `&base[index]`. Array elements live in
+            // consecutive temps below the base slot, so the address is
+            // `slot(base) - 8 * index`.
+            writeln!(out, "    mov {}, %rax", slot(*index)).unwrap();
+            writeln!(out, "    cmp ${len}, %rax").unwrap();
+            writeln!(out, "    jae ferra_panic_index").unwrap();
+            writeln!(out, "    lea {}, %rax", slot(*base)).unwrap();
+            writeln!(out, "    mov {}, %rcx", slot(*index)).unwrap();
+            writeln!(out, "    shl $3, %rcx").unwrap();
+            writeln!(out, "    sub %rcx, %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::StrLen { dest, src } => {
+            // Length is the quad immediately before the bytes.
+            writeln!(out, "    mov {}, %rax", slot(*src)).unwrap();
+            writeln!(out, "    mov -8(%rax), %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::VecNew { dest } => {
+            writeln!(out, "    call ferra_vec_new").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::VecPush { vec, elem } => {
+            // `ferra_vec_push` returns the (possibly moved) Vec, so
+            // the variable's slot is rewritten with the result.
+            writeln!(out, "    mov {}, %rdi", slot(*vec)).unwrap();
+            writeln!(out, "    mov {}, %rsi", slot(*elem)).unwrap();
+            writeln!(out, "    call ferra_vec_push").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*vec)).unwrap();
+        }
+        IrInstr::VecLen { dest, src } => {
+            // Length is the header's first quad.
+            writeln!(out, "    mov {}, %rax", slot(*src)).unwrap();
+            writeln!(out, "    mov (%rax), %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::VecData { dest, src } => {
+            // Elements start 16 bytes past the header base.
+            writeln!(out, "    mov {}, %rax", slot(*src)).unwrap();
+            writeln!(out, "    add $16, %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::VecIndexAddr {
+            dest,
+            base,
+            index,
+        } => {
+            // Bounds check against the runtime length (unsigned: a
+            // negative index panics too), then `base + 16 + index*8`.
+            writeln!(out, "    mov {}, %rax", slot(*base)).unwrap();
+            writeln!(out, "    mov (%rax), %rcx").unwrap();
+            writeln!(out, "    mov {}, %rdx", slot(*index)).unwrap();
+            writeln!(out, "    cmp %rcx, %rdx").unwrap();
+            writeln!(out, "    jae ferra_panic_index").unwrap();
+            writeln!(out, "    lea 16(%rax,%rdx,8), %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::SliceNew {
+            dest,
+            data,
+            len,
+            start,
+            end,
+        } => {
+            writeln!(out, "    mov {}, %rdi", slot(*data)).unwrap();
+            writeln!(out, "    mov {}, %rsi", slot(*len)).unwrap();
+            writeln!(out, "    mov {}, %rdx", slot(*start)).unwrap();
+            writeln!(out, "    mov {}, %rcx", slot(*end)).unwrap();
+            writeln!(out, "    call ferra_slice_new").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::SliceLen { dest, src } => {
+            // Length is the box's second quad.
+            writeln!(out, "    mov {}, %rax", slot(*src)).unwrap();
+            writeln!(out, "    mov 8(%rax), %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::SliceOfArray {
+            dest,
+            data,
+            len,
+            start,
+            end,
+        } => {
+            writeln!(out, "    mov {}, %rdi", slot(*data)).unwrap();
+            writeln!(out, "    mov {}, %rsi", slot(*len)).unwrap();
+            writeln!(out, "    mov {}, %rdx", slot(*start)).unwrap();
+            writeln!(out, "    mov {}, %rcx", slot(*end)).unwrap();
+            writeln!(out, "    call ferra_slice_of_array").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::SliceData { dest, src } => {
+            // Data pointer is the box's first quad.
+            writeln!(out, "    mov {}, %rax", slot(*src)).unwrap();
+            writeln!(out, "    mov (%rax), %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::SliceIndexAddr {
+            dest,
+            base,
+            index,
+        } => {
+            // Bounds check against the box's length, then
+            // `*base + index*8`.
+            writeln!(out, "    mov {}, %rax", slot(*base)).unwrap();
+            writeln!(out, "    mov 8(%rax), %rcx").unwrap();
+            writeln!(out, "    mov {}, %rdx", slot(*index)).unwrap();
+            writeln!(out, "    cmp %rcx, %rdx").unwrap();
+            writeln!(out, "    jae ferra_panic_index").unwrap();
+            writeln!(out, "    mov (%rax), %rax").unwrap();
+            writeln!(out, "    lea (%rax,%rdx,8), %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::EnumNew {
+            dest,
+            tag,
+            payload,
+        } => {
+            // Phase 7: a new enum box `[tag:8][payload:8]`
+            // (`ferra_enum_new`: tag in %rdi, payload in %rsi).
+            writeln!(out, "    mov ${tag}, %rdi").unwrap();
+            writeln!(out, "    mov {}, %rsi", slot(*payload)).unwrap();
+            writeln!(out, "    call ferra_enum_new").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::EnumTag { dest, src } => {
+            // The tag is the box's first quad.
+            writeln!(out, "    mov {}, %rax", slot(*src)).unwrap();
+            writeln!(out, "    mov (%rax), %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::EnumPayload { dest, src } => {
+            // The payload is the box's second quad.
+            writeln!(out, "    mov {}, %rax", slot(*src)).unwrap();
+            writeln!(out, "    mov 8(%rax), %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::StrIndex {
+            dest,
+            base,
+            index,
+        } => {
+            // Phase 7: the byte at `index` of a `String`/`&str`,
+            // zero-extended. Bounds check against the length prefix
+            // (unsigned: a negative index panics too).
+            writeln!(out, "    mov {}, %rax", slot(*base)).unwrap();
+            writeln!(out, "    mov -8(%rax), %rcx").unwrap();
+            writeln!(out, "    mov {}, %rdx", slot(*index)).unwrap();
+            writeln!(out, "    cmp %rcx, %rdx").unwrap();
+            writeln!(out, "    jae ferra_panic_index").unwrap();
+            writeln!(out, "    movzbq (%rax,%rdx), %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::Drop { src, kind } => {
+            // Free the heap value; the helper no-ops on a null pointer
+            // and zeroes the slot, so a repeated drop is harmless.
+            // Phase 7: an enum box is freed like any other box
+            // (`ferra_drop_box` — the IR already dropped the live
+            // payload first); a `Vec<String>` drops its elements
+            // first (`ferra_drop_vec_string`).
+            let helper = match kind {
+                DropKind::String => "ferra_drop_string",
+                DropKind::Box => "ferra_drop_box",
+                DropKind::Vec => "ferra_drop_vec",
+                DropKind::Slice => "ferra_drop_slice",
+                DropKind::Enum => "ferra_drop_box",
+                DropKind::VecStr => "ferra_drop_vec_string",
+            };
+            writeln!(out, "    mov {}, %rdi", slot(*src)).unwrap();
+            writeln!(out, "    call {helper}").unwrap();
+            writeln!(out, "    movq $0, {}", slot(*src)).unwrap();
+        }
+        IrInstr::Call { dest, name, args } => {
+            emit_call(out, name, args);
+            if let Some(d) = dest {
+                writeln!(out, "    mov %rax, {}", slot(*d)).unwrap();
+            }
+        }
+        IrInstr::Print { kind, src, stderr } => {
+            let fd = if *stderr { 2 } else { 1 };
+            let helper = match kind {
+                PrintKind::Int => "ferra_write_i64",
+                PrintKind::Bool => "ferra_write_bool",
+                PrintKind::Str => "ferra_write_str",
+            };
+            writeln!(out, "    mov {}, %rdi", slot(*src)).unwrap();
+            writeln!(out, "    mov ${fd}, %rsi").unwrap();
+            writeln!(out, "    call {helper}").unwrap();
+        }
+        IrInstr::PrintLit { label, stderr } => {
+            let fd = if *stderr { 2 } else { 1 };
+            let len = prog
+                .str_len(label)
+                .expect("internal error: PrintLit label not interned");
+            // Inline `write(fd, label, len)` — no helper call needed.
+            writeln!(out, "    mov $1, %rax").unwrap();
+            writeln!(out, "    mov ${fd}, %rdi").unwrap();
+            writeln!(out, "    lea {label}(%rip), %rsi").unwrap();
+            writeln!(out, "    mov ${len}, %rdx").unwrap();
+            writeln!(out, "    syscall").unwrap();
+        }
+        IrInstr::PrintNewline { stderr } => {
+            let fd = if *stderr { 2 } else { 1 };
+            writeln!(out, "    mov $1, %rax").unwrap();
+            writeln!(out, "    mov ${fd}, %rdi").unwrap();
+            writeln!(out, "    lea .Lferra_nl(%rip), %rsi").unwrap();
+            writeln!(out, "    mov $1, %rdx").unwrap();
+            writeln!(out, "    syscall").unwrap();
+        }
+        IrInstr::Jump { label } => {
+            writeln!(out, "    jmp .L{label}").unwrap();
+        }
+        IrInstr::JumpIf { cond, label } => {
+            writeln!(out, "    mov {}, %rax", slot(*cond)).unwrap();
+            writeln!(out, "    test %rax, %rax").unwrap();
+            writeln!(out, "    jnz .L{label}").unwrap();
+        }
+        IrInstr::JumpIfNot { cond, label } => {
+            writeln!(out, "    mov {}, %rax", slot(*cond)).unwrap();
+            writeln!(out, "    test %rax, %rax").unwrap();
+            writeln!(out, "    jz .L{label}").unwrap();
+        }
+        IrInstr::Label(l) => {
+            writeln!(out, ".L{l}:").unwrap();
+        }
+        IrInstr::Return { src } => {
+            match src {
+                Some(t) => writeln!(out, "    mov {}, %rax", slot(*t)).unwrap(),
+                None => writeln!(out, "    xor %eax, %eax").unwrap(),
+            }
+            writeln!(out, "    leave").unwrap();
+            writeln!(out, "    ret").unwrap();
+        }
+        IrInstr::Exit { code } => {
+            writeln!(out, "    mov $60, %rax").unwrap();
+            writeln!(out, "    mov ${code}, %rdi").unwrap();
+            writeln!(out, "    syscall").unwrap();
+        }
+    }
+}
+
+fn emit_bin(out: &mut String, dest: Temp, op: IrBinOp, lhs: Temp, rhs: Temp) {
+    let d = slot(dest);
+    match op {
+        IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::BitAnd | IrBinOp::BitOr
+        | IrBinOp::BitXor => {
+            let mnemonic = match op {
+                IrBinOp::Add => "add",
+                IrBinOp::Sub => "sub",
+                IrBinOp::Mul => "imul",
+                IrBinOp::BitAnd => "and",
+                IrBinOp::BitOr => "or",
+                IrBinOp::BitXor => "xor",
+                _ => unreachable!(),
+            };
+            writeln!(out, "    mov {}, %rax", slot(lhs)).unwrap();
+            writeln!(out, "    {mnemonic} {}, %rax", slot(rhs)).unwrap();
+            writeln!(out, "    mov %rax, {d}").unwrap();
+        }
+        IrBinOp::Div | IrBinOp::Mod => {
+            // Division by zero is a panic in Ferra (exit 101), not a
+            // SIGFPE: check the divisor first.
+            writeln!(out, "    cmpq $0, {}", slot(rhs)).unwrap();
+            writeln!(out, "    je ferra_panic_divzero").unwrap();
+            writeln!(out, "    mov {}, %rax", slot(lhs)).unwrap();
+            writeln!(out, "    cqo").unwrap();
+            writeln!(out, "    idivq {}", slot(rhs)).unwrap();
+            let reg = if op == IrBinOp::Div { "%rax" } else { "%rdx" };
+            writeln!(out, "    mov {reg}, {d}").unwrap();
+        }
+        IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
+            let setcc = match op {
+                IrBinOp::Eq => "sete",
+                IrBinOp::Ne => "setne",
+                IrBinOp::Lt => "setl",
+                IrBinOp::Le => "setle",
+                IrBinOp::Gt => "setg",
+                IrBinOp::Ge => "setge",
+                _ => unreachable!(),
+            };
+            writeln!(out, "    mov {}, %rax", slot(lhs)).unwrap();
+            writeln!(out, "    cmp {}, %rax", slot(rhs)).unwrap();
+            writeln!(out, "    {setcc} %al").unwrap();
+            writeln!(out, "    movzbq %al, %rax").unwrap();
+            writeln!(out, "    mov %rax, {d}").unwrap();
+        }
+        IrBinOp::Shl | IrBinOp::Shr => {
+            let mnemonic = if op == IrBinOp::Shl { "shl" } else { "shr" };
+            writeln!(out, "    mov {}, %rcx", slot(rhs)).unwrap();
+            writeln!(out, "    mov {}, %rax", slot(lhs)).unwrap();
+            writeln!(out, "    {mnemonic} %cl, %rax").unwrap();
+            writeln!(out, "    mov %rax, {d}").unwrap();
+        }
+        IrBinOp::StrEq | IrBinOp::StrNe => {
+            writeln!(out, "    mov {}, %rdi", slot(lhs)).unwrap();
+            writeln!(out, "    mov {}, %rsi", slot(rhs)).unwrap();
+            writeln!(out, "    call ferra_str_eq").unwrap();
+            if op == IrBinOp::StrNe {
+                writeln!(out, "    xor $1, %rax").unwrap();
+            }
+            writeln!(out, "    mov %rax, {d}").unwrap();
+        }
+    }
+}
+
+/// Emit a call following the System V ABI: the first 6 arguments in
+/// registers, the rest on the stack (with padding so %rsp stays
+/// 16-byte aligned at the call).
+fn emit_call(out: &mut String, name: &str, args: &[Temp]) {
+    let n_stack = args.len().saturating_sub(6);
+    // %rsp is 0 mod 16 here; pushing n_stack words must keep it so.
+    let pad = if n_stack % 2 == 1 { 8 } else { 0 };
+    if pad > 0 {
+        writeln!(out, "    sub $8, %rsp").unwrap();
+    }
+    for arg in args.iter().skip(6).rev() {
+        writeln!(out, "    mov {}, %rax", slot(*arg)).unwrap();
+        writeln!(out, "    push %rax").unwrap();
+    }
+    for (i, arg) in args.iter().take(6).enumerate() {
+        writeln!(out, "    mov {}, {}", slot(*arg), ARG_REGS[i]).unwrap();
+    }
+    writeln!(out, "    call {name}").unwrap();
+    let cleanup = n_stack * 8 + pad;
+    if cleanup > 0 {
+        writeln!(out, "    add ${cleanup}, %rsp").unwrap();
+    }
+}
+
+/// The minimal runtime: printing helpers, string equality, and the
+/// divide-by-zero panic. All helpers take their arguments in registers
+/// and may clobber caller-saved registers only.
+fn emit_runtime(out: &mut String) {
+    writeln!(out, "    # ---- Ferra runtime (v0.1) ----").unwrap();
+
+    // ferra_write_i64(value in %rdi, fd in %rsi): print as decimal.
+    // Works on the unsigned magnitude, so INT64_MIN prints correctly.
+    writeln!(out, "ferra_write_i64:").unwrap();
+    writeln!(out, "    mov %rsi, %r9               # save fd").unwrap();
+    writeln!(out, "    lea ferra_numbuf+32(%rip), %r8  # end of buffer").unwrap();
+    writeln!(out, "    mov %rdi, %rax").unwrap();
+    writeln!(out, "    mov %rax, %r10              # original, for the sign").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jns .Lwi64_mag").unwrap();
+    writeln!(out, "    neg %rax                    # unsigned magnitude").unwrap();
+    writeln!(out, ".Lwi64_mag:").unwrap();
+    writeln!(out, "    mov $10, %rcx").unwrap();
+    writeln!(out, ".Lwi64_loop:").unwrap();
+    writeln!(out, "    xor %edx, %edx").unwrap();
+    writeln!(out, "    div %rcx                    # rax = quot, rdx = rem").unwrap();
+    writeln!(out, "    add $48, %dl                # '0' + digit").unwrap();
+    writeln!(out, "    dec %r8").unwrap();
+    writeln!(out, "    mov %dl, (%r8)").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jnz .Lwi64_loop").unwrap();
+    writeln!(out, "    test %r10, %r10").unwrap();
+    writeln!(out, "    jns .Lwi64_write").unwrap();
+    writeln!(out, "    dec %r8").unwrap();
+    writeln!(out, "    movb $45, (%r8)             # '-'").unwrap();
+    writeln!(out, ".Lwi64_write:").unwrap();
+    writeln!(out, "    mov %r8, %rsi").unwrap();
+    writeln!(out, "    lea ferra_numbuf+32(%rip), %rdx").unwrap();
+    writeln!(out, "    sub %r8, %rdx               # length").unwrap();
+    writeln!(out, "    mov %r9, %rdi").unwrap();
+    writeln!(out, "    mov $1, %rax").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_write_bool(value in %rdi, fd in %rsi): print "true"/"false".
+    writeln!(out, "ferra_write_bool:").unwrap();
+    writeln!(out, "    mov %rsi, %r8").unwrap();
+    writeln!(out, "    test %rdi, %rdi").unwrap();
+    writeln!(out, "    jz .Lwb_false").unwrap();
+    writeln!(out, "    lea .Lferra_true(%rip), %rsi").unwrap();
+    writeln!(out, "    mov $4, %rdx").unwrap();
+    writeln!(out, "    jmp .Lwb_write").unwrap();
+    writeln!(out, ".Lwb_false:").unwrap();
+    writeln!(out, "    lea .Lferra_false(%rip), %rsi").unwrap();
+    writeln!(out, "    mov $5, %rdx").unwrap();
+    writeln!(out, ".Lwb_write:").unwrap();
+    writeln!(out, "    mov %r8, %rdi").unwrap();
+    writeln!(out, "    mov $1, %rax").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_write_str(ptr in %rdi, fd in %rsi): length is *(ptr - 8).
+    writeln!(out, "ferra_write_str:").unwrap();
+    writeln!(out, "    mov %rsi, %r8").unwrap();
+    writeln!(out, "    mov -8(%rdi), %rdx").unwrap();
+    writeln!(out, "    mov %rdi, %rsi").unwrap();
+    writeln!(out, "    mov %r8, %rdi").unwrap();
+    writeln!(out, "    mov $1, %rax").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_str_eq(ptr1 in %rdi, ptr2 in %rsi): 1 if the contents are
+    // equal, 0 otherwise.
+    writeln!(out, "ferra_str_eq:").unwrap();
+    writeln!(out, "    mov -8(%rdi), %rcx").unwrap();
+    writeln!(out, "    mov -8(%rsi), %rdx").unwrap();
+    writeln!(out, "    cmp %rdx, %rcx").unwrap();
+    writeln!(out, "    jne .Lseq_false").unwrap();
+    writeln!(out, "    xor %eax, %eax").unwrap();
+    writeln!(out, ".Lseq_loop:").unwrap();
+    writeln!(out, "    cmp %rcx, %rax").unwrap();
+    writeln!(out, "    je .Lseq_true").unwrap();
+    writeln!(out, "    movzbq (%rdi,%rax), %r8").unwrap();
+    writeln!(out, "    movzbq (%rsi,%rax), %r9").unwrap();
+    writeln!(out, "    cmp %r9, %r8").unwrap();
+    writeln!(out, "    jne .Lseq_false").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    jmp .Lseq_loop").unwrap();
+    writeln!(out, ".Lseq_true:").unwrap();
+    writeln!(out, "    mov $1, %eax").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lseq_false:").unwrap();
+    writeln!(out, "    xor %eax, %eax").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // Divide-by-zero panic: message to stderr, exit 101.
+    writeln!(out, "ferra_panic_divzero:").unwrap();
+    writeln!(out, "    mov $1, %rax").unwrap();
+    writeln!(out, "    mov $2, %rdi").unwrap();
+    writeln!(out, "    lea .Lferra_divzero(%rip), %rsi").unwrap();
+    writeln!(out, "    mov ${}, %rdx", b"attempt to divide by zero\n".len()).unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov $60, %rax").unwrap();
+    writeln!(out, "    mov $101, %rdi").unwrap();
+    writeln!(out, "    syscall").unwrap();
+
+    // Heap helpers (Phase 5a). All of them keep %rsp 16-byte aligned
+    // at the libc call: at a helper's entry %rsp is 8 mod 16, so an
+    // odd number of 8-byte pushes (or a `sub $8`) precedes `call`.
+    //
+    // ferra_string_from(src ptr in %rdi): heap-allocate a copy of a
+    // `&str`/`String` — malloc(len + 8), length prefix, copied bytes —
+    // and return the data pointer (same layout as a literal).
+    writeln!(out, "ferra_string_from:").unwrap();
+    writeln!(out, "    mov -8(%rdi), %rax             # len").unwrap();
+    writeln!(out, "    push %rdi                      # save src").unwrap();
+    writeln!(out, "    push %rax                      # save len").unwrap();
+    writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
+    writeln!(out, "    lea 8(%rax), %rdi              # malloc(len + 8)").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, "    pop %rcx                       # len").unwrap();
+    writeln!(out, "    pop %rsi                       # src").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rcx, (%rax)               # length prefix").unwrap();
+    writeln!(out, "    lea 8(%rax), %rdi              # dst = base + 8").unwrap();
+    writeln!(out, "    rep movsb                      # copy len bytes").unwrap();
+    writeln!(out, "    lea 8(%rax), %rax              # return data pointer").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_box_new(value in %rdi): malloc(8), store the value, return
+    // the pointer.
+    writeln!(out, "ferra_box_new:").unwrap();
+    writeln!(out, "    push %rdi                      # save value").unwrap();
+    writeln!(out, "    mov $8, %rdi").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    pop %rcx                       # value").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rcx, (%rax)").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_drop_string(ptr in %rdi): free(ptr - 8). A null pointer is
+    // a no-op (a zero-initialised `String` is never freed, but the
+    // check makes the helper safe to call on any slot).
+    writeln!(out, "ferra_drop_string:").unwrap();
+    writeln!(out, "    test %rdi, %rdi").unwrap();
+    writeln!(out, "    jz .Lds_done").unwrap();
+    writeln!(out, "    sub $8, %rdi                   # base = ptr - 8").unwrap();
+    writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, ".Lds_done:").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_drop_box(ptr in %rdi): free(ptr). A null pointer is a
+    // no-op.
+    writeln!(out, "ferra_drop_box:").unwrap();
+    writeln!(out, "    test %rdi, %rdi").unwrap();
+    writeln!(out, "    jz .Ldb_done").unwrap();
+    writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, ".Ldb_done:").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // Vec helpers (Phase 5b). A Vec is a heap header `[len:8]`
+    // `[cap:8]` followed by one 8-byte slot per element.
+    //
+    // ferra_vec_new(): malloc(16), len = cap = 0, return the header.
+    writeln!(out, "ferra_vec_new:").unwrap();
+    writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
+    writeln!(out, "    mov $16, %rdi").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    movq $0, (%rax)               # len = 0").unwrap();
+    writeln!(out, "    movq $0, 8(%rax)              # cap = 0").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_vec_push(vec in %rdi, elem in %rsi): append `elem`,
+    // growing with `realloc` (doubling capacity, first growth to 4)
+    // when full. Returns the (possibly moved) Vec.
+    writeln!(out, "ferra_vec_push:").unwrap();
+    writeln!(out, "    mov (%rdi), %rax              # len").unwrap();
+    writeln!(out, "    mov 8(%rdi), %rcx             # cap").unwrap();
+    writeln!(out, "    cmp %rcx, %rax").unwrap();
+    writeln!(out, "    jb .Lvp_store                 # len < cap: no growth").unwrap();
+    writeln!(out, "    test %rcx, %rcx").unwrap();
+    writeln!(out, "    jnz .Lvp_double").unwrap();
+    writeln!(out, "    mov $4, %rcx                  # first growth: cap 4").unwrap();
+    writeln!(out, "    jmp .Lvp_gotcap").unwrap();
+    writeln!(out, ".Lvp_double:").unwrap();
+    writeln!(out, "    add %rcx, %rcx                # cap *= 2").unwrap();
+    writeln!(out, ".Lvp_gotcap:").unwrap();
+    writeln!(out, "    push %rsi                     # save elem").unwrap();
+    writeln!(out, "    push %rcx                     # save new cap").unwrap();
+    writeln!(out, "    push %rdi                     # save vec").unwrap();
+    writeln!(out, "    mov %rcx, %rax").unwrap();
+    writeln!(out, "    shl $3, %rax                  # new_cap * 8").unwrap();
+    writeln!(out, "    add $16, %rax                 # + header").unwrap();
+    writeln!(out, "    mov %rax, %rsi                # realloc size").unwrap();
+    writeln!(out, "    call realloc").unwrap();
+    writeln!(out, "    pop %rdi                      # old vec (discard)").unwrap();
+    writeln!(out, "    pop %rcx                      # new cap").unwrap();
+    writeln!(out, "    pop %rsi                      # elem").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rcx, 8(%rax)             # cap = new cap").unwrap();
+    writeln!(out, "    mov %rax, %rdi                # vec = new header").unwrap();
+    writeln!(out, ".Lvp_store:").unwrap();
+    writeln!(out, "    mov (%rdi), %rax              # len").unwrap();
+    writeln!(out, "    mov %rsi, 16(%rdi,%rax,8)     # data[len] = elem").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    mov %rax, (%rdi)              # len += 1").unwrap();
+    writeln!(out, "    mov %rdi, %rax                # return vec").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_slice_new(data in %rdi, len in %rsi, start in %rdx, end
+    // in %rcx): malloc a 16-byte box `[data + start*8, end - start]`
+    // and return it. Panics (exit 101) unless `start <= end <= len`.
+    writeln!(out, "ferra_slice_new:").unwrap();
+    writeln!(out, "    cmp %rsi, %rcx                # end > len?").unwrap();
+    writeln!(out, "    ja ferra_panic_index").unwrap();
+    writeln!(out, "    cmp %rcx, %rdx                # start > end?").unwrap();
+    writeln!(out, "    ja ferra_panic_index").unwrap();
+    writeln!(out, "    push %rdi                     # save data").unwrap();
+    writeln!(out, "    push %rsi                     # save len").unwrap();
+    writeln!(out, "    push %rdx                     # save start").unwrap();
+    writeln!(out, "    push %rcx                     # save end").unwrap();
+    writeln!(out, "    sub $8, %rsp                  # align for call").unwrap();
+    writeln!(out, "    mov $16, %rdi").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, "    pop %rcx                      # end").unwrap();
+    writeln!(out, "    pop %rdx                      # start").unwrap();
+    writeln!(out, "    pop %rsi                      # len").unwrap();
+    writeln!(out, "    pop %rdi                      # data").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rdx, %r8").unwrap();
+    writeln!(out, "    shl $3, %r8                   # start * 8").unwrap();
+    writeln!(out, "    add %rdi, %r8                 # data + start*8").unwrap();
+    writeln!(out, "    mov %r8, (%rax)               # box[0] = data ptr").unwrap();
+    writeln!(out, "    sub %rdx, %rcx                # end - start").unwrap();
+    writeln!(out, "    mov %rcx, 8(%rax)             # box[1] = len").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_slice_of_array(data in %rdi, len in %rsi, start in %rdx,
+    // end in %rcx): copy elements `[start, end)` of a stack array
+    // into a heap box `[data_ptr:8][len:8][elems...]` and return it.
+    // A stack array's elements live in temps *below* the base slot,
+    // so element `i` is at `data - i*8` and is copied in ascending
+    // order. Panics (exit 101) unless `start <= end <= len`.
+    writeln!(out, "ferra_slice_of_array:").unwrap();
+    writeln!(out, "    cmp %rsi, %rcx                # end > len?").unwrap();
+    writeln!(out, "    ja ferra_panic_index").unwrap();
+    writeln!(out, "    cmp %rcx, %rdx                # start > end?").unwrap();
+    writeln!(out, "    ja ferra_panic_index").unwrap();
+    writeln!(out, "    mov %rcx, %rax").unwrap();
+    writeln!(out, "    sub %rdx, %rax                # count = end - start").unwrap();
+    writeln!(out, "    push %rdi                     # save data").unwrap();
+    writeln!(out, "    push %rdx                     # save start").unwrap();
+    writeln!(out, "    push %rax                     # save count").unwrap();
+    writeln!(out, "    mov %rax, %rdi").unwrap();
+    writeln!(out, "    shl $3, %rdi                  # count * 8").unwrap();
+    writeln!(out, "    add $16, %rdi                 # + header").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    pop %rcx                      # count").unwrap();
+    writeln!(out, "    pop %rdx                      # start").unwrap();
+    writeln!(out, "    pop %rsi                      # data").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    lea 16(%rax), %r8").unwrap();
+    writeln!(out, "    mov %r8, (%rax)               # box[0] = data ptr").unwrap();
+    writeln!(out, "    mov %rcx, 8(%rax)             # box[1] = len").unwrap();
+    writeln!(out, "    mov %rdx, %r9").unwrap();
+    writeln!(out, "    shl $3, %r9                   # start * 8").unwrap();
+    writeln!(out, "    sub %r9, %rsi                 # src = &elem[start]").unwrap();
+    writeln!(out, "    lea 16(%rax), %rdi            # dst = box data").unwrap();
+    writeln!(out, "    test %rcx, %rcx").unwrap();
+    writeln!(out, "    jz .Lsoa_done").unwrap();
+    writeln!(out, ".Lsoa_loop:").unwrap();
+    writeln!(out, "    mov (%rsi), %r10").unwrap();
+    writeln!(out, "    mov %r10, (%rdi)").unwrap();
+    writeln!(out, "    sub $8, %rsi                  # next stack slot down").unwrap();
+    writeln!(out, "    add $8, %rdi                  # next heap slot up").unwrap();
+    writeln!(out, "    dec %rcx").unwrap();
+    writeln!(out, "    jnz .Lsoa_loop").unwrap();
+    writeln!(out, ".Lsoa_done:").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_drop_vec(ptr in %rdi): free the Vec header. A null
+    // pointer is a no-op.
+    writeln!(out, "ferra_drop_vec:").unwrap();
+    writeln!(out, "    test %rdi, %rdi").unwrap();
+    writeln!(out, "    jz .Ldv_done").unwrap();
+    writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, ".Ldv_done:").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_drop_slice(ptr in %rdi): free the slice's `[ptr, len]`
+    // box only — the data it views belongs to someone else. A null
+    // pointer is a no-op.
+    writeln!(out, "ferra_drop_slice:").unwrap();
+    writeln!(out, "    test %rdi, %rdi").unwrap();
+    writeln!(out, "    jz .Ldslice_done").unwrap();
+    writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, ".Ldslice_done:").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // Enum / stdlib helpers (Phase 7).
+    //
+    // ferra_enum_new(tag in %rdi, payload in %rsi): malloc a 16-byte
+    // box `[tag:8][payload:8]` and return it.
+    writeln!(out, "ferra_enum_new:").unwrap();
+    writeln!(out, "    push %rdi                      # save tag").unwrap();
+    writeln!(out, "    push %rsi                      # save payload").unwrap();
+    writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
+    writeln!(out, "    mov $16, %rdi").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, "    pop %rsi                       # payload").unwrap();
+    writeln!(out, "    pop %rcx                       # tag").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rcx, (%rax)               # tag").unwrap();
+    writeln!(out, "    mov %rsi, 8(%rax)              # payload").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_drop_vec_string(vec in %rdi): drop every element
+    // `String`, then free the Vec header (tail-jump). A null pointer
+    // is a no-op. The loop saves the counter and data pointer around
+    // the `ferra_drop_string` call (caller-saved registers).
+    writeln!(out, "ferra_drop_vec_string:").unwrap();
+    writeln!(out, "    test %rdi, %rdi").unwrap();
+    writeln!(out, "    jz .Ldvs_done").unwrap();
+    writeln!(out, "    push %rdi                      # save vec").unwrap();
+    writeln!(out, "    mov (%rdi), %rcx               # len").unwrap();
+    writeln!(out, "    lea 16(%rdi), %rsi             # data").unwrap();
+    writeln!(out, "    test %rcx, %rcx").unwrap();
+    writeln!(out, "    jz .Ldvs_free").unwrap();
+    writeln!(out, ".Ldvs_loop:").unwrap();
+    writeln!(out, "    mov (%rsi), %rdi               # elem String").unwrap();
+    writeln!(out, "    push %rcx                      # save counter").unwrap();
+    writeln!(out, "    push %rsi                      # save data ptr").unwrap();
+    writeln!(out, "    call ferra_drop_string").unwrap();
+    writeln!(out, "    pop %rsi").unwrap();
+    writeln!(out, "    pop %rcx").unwrap();
+    writeln!(out, "    add $8, %rsi                   # next element").unwrap();
+    writeln!(out, "    dec %rcx").unwrap();
+    writeln!(out, "    jnz .Ldvs_loop").unwrap();
+    writeln!(out, ".Ldvs_free:").unwrap();
+    writeln!(out, "    pop %rdi                       # vec").unwrap();
+    writeln!(out, "    jmp ferra_drop_vec             # free the header").unwrap();
+    writeln!(out, ".Ldvs_done:").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_string_from_cstr(ptr in %rdi): like `ferra_string_from`,
+    // but the source is a NUL-terminated C string (no length prefix):
+    // measure it first, then malloc(len + 8) and copy.
+    writeln!(out, "ferra_string_from_cstr:").unwrap();
+    writeln!(out, "    xor %eax, %eax                 # len = 0").unwrap();
+    writeln!(out, ".Lfsc_loop:").unwrap();
+    writeln!(out, "    cmpb $0, (%rdi,%rax)").unwrap();
+    writeln!(out, "    je .Lfsc_got").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    jmp .Lfsc_loop").unwrap();
+    writeln!(out, ".Lfsc_got:").unwrap();
+    writeln!(out, "    push %rdi                      # save src").unwrap();
+    writeln!(out, "    push %rax                      # save len").unwrap();
+    writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
+    writeln!(out, "    lea 8(%rax), %rdi              # malloc(len + 8)").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, "    pop %rcx                       # len").unwrap();
+    writeln!(out, "    pop %rsi                       # src").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rcx, (%rax)               # length prefix").unwrap();
+    writeln!(out, "    lea 8(%rax), %rdi              # dst = base + 8").unwrap();
+    writeln!(out, "    rep movsb                      # copy len bytes").unwrap();
+    writeln!(out, "    lea 8(%rax), %rax              # return data pointer").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_args(): build a `Vec<String>` from the argc/argv saved by
+    // `_start`. Uses callee-saved registers throughout (the loop
+    // counter lives in %r14, which the helpers preserve).
+    writeln!(out, "ferra_args:").unwrap();
+    writeln!(out, "    push %rbx").unwrap();
+    writeln!(out, "    push %r12").unwrap();
+    writeln!(out, "    push %r13").unwrap();
+    writeln!(out, "    push %r14").unwrap();
+    writeln!(out, "    sub $8, %rsp                   # align for calls").unwrap();
+    writeln!(out, "    call ferra_vec_new").unwrap();
+    writeln!(out, "    mov %rax, %rbx                 # vec").unwrap();
+    writeln!(out, "    mov ferra_argc(%rip), %r12     # argc").unwrap();
+    writeln!(out, "    mov ferra_argv(%rip), %r13     # argv").unwrap();
+    writeln!(out, "    xor %r14d, %r14d               # i = 0").unwrap();
+    writeln!(out, ".Lfa_loop:").unwrap();
+    writeln!(out, "    cmp %r12, %r14").unwrap();
+    writeln!(out, "    jae .Lfa_done").unwrap();
+    writeln!(out, "    mov (%r13,%r14,8), %rdi        # argv[i]").unwrap();
+    writeln!(out, "    call ferra_string_from_cstr").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # elem = String").unwrap();
+    writeln!(out, "    mov %rbx, %rdi                 # vec").unwrap();
+    writeln!(out, "    call ferra_vec_push").unwrap();
+    writeln!(out, "    mov %rax, %rbx                 # vec (may have moved)").unwrap();
+    writeln!(out, "    inc %r14").unwrap();
+    writeln!(out, "    jmp .Lfa_loop").unwrap();
+    writeln!(out, ".Lfa_done:").unwrap();
+    writeln!(out, "    mov %rbx, %rax").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, "    pop %r14").unwrap();
+    writeln!(out, "    pop %r13").unwrap();
+    writeln!(out, "    pop %r12").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_read_to_string(path: &str in %rdi): read a whole file
+    // into a `Result<String, String>` box — `Ok` (tag 0) with the
+    // contents, `Err` (tag 1) with "cannot open file" /
+    // "cannot read file". Frame-based helper; slots (from %rbp):
+    // -8 fd, -16 buf, -24 cap, -32 len, -40 path_len, -48 pathbuf,
+    // -56 path. The path is copied to a NUL-terminated buffer first
+    // (the `open` syscall needs one); the file buffer has an 8-byte
+    // length-prefix room at its front and grows by doubling from a
+    // 4096-byte capacity.
+    writeln!(out, "ferra_read_to_string:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $64, %rsp").unwrap();
+    writeln!(out, "    mov %rdi, -56(%rbp)            # path").unwrap();
+    writeln!(out, "    mov -8(%rdi), %rax             # path len").unwrap();
+    writeln!(out, "    mov %rax, -40(%rbp)            # path_len").unwrap();
+    writeln!(out, "    lea 1(%rax), %rdi              # malloc(len + 1)").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, -48(%rbp)            # pathbuf").unwrap();
+    writeln!(out, "    mov -56(%rbp), %rsi            # src = path").unwrap();
+    writeln!(out, "    mov %rax, %rdi                 # dst = pathbuf").unwrap();
+    writeln!(out, "    mov -40(%rbp), %rcx            # len").unwrap();
+    writeln!(out, "    rep movsb").unwrap();
+    writeln!(out, "    movb $0, (%rdi)                # NUL terminator").unwrap();
+    writeln!(out, "    mov -48(%rbp), %rdi            # open(pathbuf, O_RDONLY)").unwrap();
+    writeln!(out, "    xor %esi, %esi").unwrap();
+    writeln!(out, "    xor %edx, %edx").unwrap();
+    writeln!(out, "    mov $2, %rax                   # SYS_open").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Lfrs_open_err").unwrap();
+    writeln!(out, "    mov %rax, -8(%rbp)             # fd").unwrap();
+    writeln!(out, "    mov $4104, %rdi                # malloc(4096 + 8)").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # buf").unwrap();
+    writeln!(out, "    movq $4096, -24(%rbp)          # cap = 4096").unwrap();
+    writeln!(out, "    movq $0, -32(%rbp)             # len = 0").unwrap();
+    writeln!(out, ".Lfrs_loop:").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rax            # len").unwrap();
+    writeln!(out, "    cmp -24(%rbp), %rax").unwrap();
+    writeln!(out, "    jne .Lfrs_read").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # buf").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rax            # cap").unwrap();
+    writeln!(out, "    add %rax, %rax                 # cap *= 2").unwrap();
+    writeln!(out, "    mov %rax, -24(%rbp)").unwrap();
+    writeln!(out, "    lea 8(%rax), %rsi              # realloc(cap*2 + 8)").unwrap();
+    writeln!(out, "    call realloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # buf").unwrap();
+    writeln!(out, ".Lfrs_read:").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # fd").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rsi            # buf").unwrap();
+    writeln!(out, "    add $8, %rsi").unwrap();
+    writeln!(out, "    add -32(%rbp), %rsi            # buf + 8 + len").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdx            # cap").unwrap();
+    writeln!(out, "    sub -32(%rbp), %rdx            # cap - len").unwrap();
+    writeln!(out, "    xor %eax, %eax                 # SYS_read = 0").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz .Lfrs_done                  # EOF").unwrap();
+    writeln!(out, "    js .Lfrs_read_err").unwrap();
+    writeln!(out, "    add %rax, -32(%rbp)            # len += n").unwrap();
+    writeln!(out, "    jmp .Lfrs_loop").unwrap();
+    writeln!(out, ".Lfrs_done:").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # close(fd)").unwrap();
+    writeln!(out, "    mov $3, %rax                   # SYS_close").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov -48(%rbp), %rdi            # free(pathbuf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rax            # buf").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rcx            # len").unwrap();
+    writeln!(out, "    mov %rcx, (%rax)               # [buf] = len").unwrap();
+    writeln!(out, "    lea 8(%rax), %rsi              # payload = buf + 8").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lfrs_open_err:").unwrap();
+    writeln!(out, "    mov -48(%rbp), %rdi            # free(pathbuf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    lea .Lferra_open_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lfrs_read_err:").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # close(fd)").unwrap();
+    writeln!(out, "    mov $3, %rax                   # SYS_close").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # free(buf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -48(%rbp), %rdi            # free(pathbuf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    lea .Lferra_read_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // Index-out-of-bounds panic: message to stderr, exit 101.
+    writeln!(out, "ferra_panic_index:").unwrap();
+    writeln!(out, "    mov $1, %rax").unwrap();
+    writeln!(out, "    mov $2, %rdi").unwrap();
+    writeln!(out, "    lea .Lferra_index(%rip), %rsi").unwrap();
+    writeln!(out, "    mov ${}, %rdx", b"index out of bounds\n".len()).unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov $60, %rax").unwrap();
+    writeln!(out, "    mov $101, %rdi").unwrap();
+    writeln!(out, "    syscall").unwrap();
+
+    // Out-of-memory panic: message to stderr, exit 101.
+    writeln!(out, "ferra_panic_oom:").unwrap();
+    writeln!(out, "    mov $1, %rax").unwrap();
+    writeln!(out, "    mov $2, %rdi").unwrap();
+    writeln!(out, "    lea .Lferra_oom(%rip), %rsi").unwrap();
+    writeln!(out, "    mov ${}, %rdx", b"out of memory\n".len()).unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov $60, %rax").unwrap();
+    writeln!(out, "    mov $101, %rdi").unwrap();
+    writeln!(out, "    syscall").unwrap();
+}
+
+// (String lengths for PrintLit are resolved through
+// IrProgram::str_len.)
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::lower;
+    use crate::parser;
+
+    fn asm_for(src: &str) -> String {
+        let prog = parser::parse(src).unwrap();
+        let ir = lower(&prog).unwrap();
+        emit(&ir)
+    }
+
+    #[test]
+    fn const_fn_emits_start_and_return() {
+        let asm = asm_for("fn main() -> i32 { 42 }");
+        assert!(asm.contains("_start:"), "{asm}");
+        assert!(asm.contains("call main"), "{asm}");
+        assert!(asm.contains("main:"), "{asm}");
+        assert!(asm.contains("mov $42, %rax"), "{asm}");
+        assert!(asm.contains("leave"), "{asm}");
+        assert!(asm.contains("ret"), "{asm}");
+        // exit syscall in _start
+        assert!(asm.contains("mov $60, %rax"), "{asm}");
+    }
+
+    #[test]
+    fn string_literals_go_to_rodata_with_length_prefix() {
+        let asm = asm_for("fn main() { println!(\"hi\"); }");
+        assert!(asm.contains(".section .rodata"), "{asm}");
+        assert!(asm.contains(".quad 2"), "{asm}"); // "hi" is 2 bytes
+        assert!(asm.contains(".byte 104, 105"), "{asm}"); // 'h', 'i'
+        assert!(asm.contains("ferra_write_str"), "{asm}");
+    }
+
+    #[test]
+    fn runtime_helpers_are_emitted() {
+        let asm = asm_for("fn main() { println!(\"{}\", 1); }");
+        for helper in ["ferra_write_i64:", "ferra_write_bool:", "ferra_write_str:", "ferra_str_eq:", "ferra_panic_divzero:", "ferra_string_from:", "ferra_box_new:", "ferra_drop_string:", "ferra_drop_box:", "ferra_panic_index:", "ferra_panic_oom:", "ferra_vec_new:", "ferra_vec_push:", "ferra_slice_new:", "ferra_slice_of_array:", "ferra_drop_vec:", "ferra_drop_slice:", "ferra_enum_new:", "ferra_drop_vec_string:", "ferra_string_from_cstr:", "ferra_args:", "ferra_read_to_string:"] {
+            assert!(asm.contains(helper), "missing {helper}\n{asm}");
+        }
+        // `_start` saves argc/argv for `ferra_args`.
+        assert!(asm.contains("ferra_argc(%rip)"), "{asm}");
+        assert!(asm.contains("ferra_argv(%rip)"), "{asm}");
+    }
+
+    #[test]
+    fn phase7_enum_and_stdlib_emit_runtime_calls() {
+        let asm = asm_for(
+            r#"
+fn run() -> Result<(), String> {
+    let args = std::env::args();
+    let content = std::fs::read_to_string(&args[1])?;
+    let c = content[0];
+    println!("{}", c);
+    let r: Result<i32, String> = Ok(1);
+    match r {
+        Ok(v) => println!("{}", v),
+        Err(e) => println!("error: {}", e),
+    }
+    let o: Option<i32> = Some(1);
+    match o {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    return Ok(());
+}
+fn main() {
+    match run() {
+        Ok(()) => {},
+        Err(e) => println!("error: {}", e),
+    }
+}
+"#,
+        );
+        assert!(asm.contains("call ferra_enum_new"), "{asm}");
+        assert!(asm.contains("call ferra_args"), "{asm}");
+        assert!(asm.contains("call ferra_read_to_string"), "{asm}");
+        assert!(asm.contains("call ferra_drop_vec_string"), "{asm}");
+        assert!(asm.contains("movzbq"), "{asm}"); // StrIndex byte load
+        // The `Err` payload literals are emitted as `.byte` lists,
+        // so assert on their labels, not the text.
+        assert!(asm.contains(".Lferra_open_err:"), "{asm}");
+        assert!(asm.contains(".Lferra_read_err:"), "{asm}");
+    }
+
+    #[test]
+    fn heap_ops_emit_libc_calls() {
+        let asm = asm_for(
+            "fn main() { let s = String::from(\"hi\"); let b = Box::new(1); let a = [1, 2]; println!(\"{}\", a[0]); }",
+        );
+        assert!(asm.contains("call ferra_string_from"), "{asm}");
+        assert!(asm.contains("call ferra_box_new"), "{asm}");
+        assert!(asm.contains("call malloc"), "{asm}");
+        assert!(asm.contains("call free"), "{asm}");
+        assert!(asm.contains("ferra_panic_index"), "{asm}");
+        assert!(asm.contains("call ferra_drop_string"), "{asm}");
+        assert!(asm.contains("call ferra_drop_box"), "{asm}");
+    }
+
+    #[test]
+    fn vec_and_slice_ops_emit_runtime_calls() {
+        let asm = asm_for(
+            "fn main() { let mut v = Vec::new(); v.push(1); let w = vec![1, 2]; let s = &v; let t = &v[0..1]; let a = [1, 2]; let u = &a; println!(\"{}\", v.len()); println!(\"{}\", s[0]); println!(\"{}\", t.len()); println!(\"{}\", u[1]); }",
+        );
+        assert!(asm.contains("call ferra_vec_new"), "{asm}");
+        assert!(asm.contains("call ferra_vec_push"), "{asm}");
+        assert!(asm.contains("call ferra_slice_new"), "{asm}");
+        assert!(asm.contains("call ferra_slice_of_array"), "{asm}");
+        assert!(asm.contains("call realloc"), "{asm}");
+        assert!(asm.contains("call ferra_drop_vec"), "{asm}");
+        assert!(asm.contains("call ferra_drop_slice"), "{asm}");
+        assert!(asm.contains("ferra_panic_index"), "{asm}");
+    }
+
+    #[test]
+    fn seven_plus_args_use_the_stack() {
+        let asm = asm_for(
+            "fn f(a: i32, b: i32, c: i32, d: i32, e: i32, g: i32, h: i32) -> i32 { a + b + c + d + e + g + h }
+             fn main() { println!(\"{}\", f(1, 2, 3, 4, 5, 6, 7)); }",
+        );
+        // 7th argument is pushed, and the callee reads it at 16(%rbp).
+        assert!(asm.contains("push %rax"), "{asm}");
+        assert!(asm.contains("16(%rbp), %rax"), "{asm}");
+    }
+}

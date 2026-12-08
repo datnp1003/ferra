@@ -1,1 +1,1798 @@
-// TODO: Phase elf — see PLAN.md
+// Ferra codegen v0.2 — Phase 6.
+// Direct x86-64 machine-code emitter + ELF64 writer. No `as`, no
+// `ld`, no libc link: the output is a complete static executable.
+//
+// The emitter mirrors `codegen.rs` (v0.1) instruction for
+// instruction, but writes raw opcodes instead of assembly text: the
+// same stack-slot temps, the same System V calls, the same runtime
+// helpers, the same `.rodata` layout (length-prefixed strings, the
+// length quad immediately before the bytes). Only the heap
+// allocation differs: v0.1 calls libc `malloc`/`free`/`realloc`,
+// v0.2 uses `mmap`/`munmap` directly (`ferra_alloc` /
+// `ferra_free` / `ferra_realloc` below), so no dynamic linker is
+// needed at all. Each allocation is its own page-rounded mapping
+// with the mapped size stored 8 bytes before the returned pointer.
+//
+// Layout: one PT_LOAD segment (R+W+X) at 0x400000 holding .text
+// then .rodata; entry point `_start` calls `main` and exits with
+// its return value. The segment is writable so the two quads
+// `ferra_argc`/`ferra_argv` appended to `.rodata` (Phase 7) can be
+// written by `_start` — there is no `.bss`: the number-printing
+// helper keeps its 32-byte scratch buffer on the stack instead of
+// a global.
+//
+// The encoder is deliberately not a general assembler: it only
+// knows the opcodes and registers this compiler emits (REX
+// prefixes, ModR/M, immediates, RIP-relative addressing for
+// `.rodata`, SIB forms for indexed addressing). Jumps, calls and
+// RIP-relative references are recorded as fixups and patched once
+// the final layout is known.
+
+use crate::ir::*;
+use std::collections::HashMap;
+
+/// Load address of the single PT_LOAD segment.
+const BASE: u64 = 0x400000;
+/// File offset (== offset from BASE) where .text starts: ELF header
+/// (64 bytes) + one program header (56 bytes) = 120, padded to 128.
+const TEXT_OFF: u64 = 0x80;
+
+// Register encodings (low 3 bits + REX extension bit).
+const RAX: u8 = 0;
+const RCX: u8 = 1;
+const RDX: u8 = 2;
+const RBX: u8 = 3;
+const RSP: u8 = 4;
+const RBP: u8 = 5;
+const RSI: u8 = 6;
+const RDI: u8 = 7;
+const R8: u8 = 8;
+const R9: u8 = 9;
+const R10: u8 = 10;
+const R12: u8 = 12;
+const R13: u8 = 13;
+const R14: u8 = 14;
+
+// Condition codes for 0F 8x (near conditional jump).
+const CC_JB: u8 = 0x82;
+const CC_JAE: u8 = 0x83;
+const CC_JE: u8 = 0x84;
+const CC_JNE: u8 = 0x85;
+const CC_JBE: u8 = 0x86;
+const CC_JA: u8 = 0x87;
+const CC_JS: u8 = 0x88;
+const CC_JNS: u8 = 0x89;
+
+/// System V argument registers, in order.
+const ARG_REGS: [u8; 6] = [RDI, RSI, RDX, RCX, R8, R9];
+
+/// Emit a whole program as a complete ELF64 file image.
+pub fn emit(prog: &IrProgram) -> Result<Vec<u8>, String> {
+    let mut e = Emitter::new();
+    e.emit_program(prog);
+    e.finish(prog)
+}
+
+/// A relocation to patch once the layout is known. `pos` is the
+/// offset in `.text` of the 4-byte rel32 field itself.
+struct Fixup {
+    pos: usize,
+    target: Target,
+}
+
+enum Target {
+    /// A code symbol: a user function or a runtime helper.
+    Code(String),
+    /// A `.rodata` symbol (string literal or runtime constant).
+    Data(String),
+    /// An IR label inside one function (labels are per-function).
+    Label(usize, LabelId),
+    /// A local label inside a runtime helper.
+    Local(&'static str),
+}
+
+struct Emitter {
+    code: Vec<u8>,
+    /// Code symbol name -> offset in `code`.
+    syms: HashMap<String, usize>,
+    /// (function index, IR label) -> offset in `code`.
+    labels: HashMap<(usize, LabelId), usize>,
+    /// Runtime-helper-local label -> offset in `code`.
+    locals: HashMap<&'static str, usize>,
+    fixups: Vec<Fixup>,
+    rodata: Vec<u8>,
+    /// `.rodata` symbol name -> offset in `rodata`.
+    data: HashMap<String, usize>,
+}
+
+impl Emitter {
+    fn new() -> Self {
+        Emitter {
+            code: Vec::new(),
+            syms: HashMap::new(),
+            labels: HashMap::new(),
+            locals: HashMap::new(),
+            fixups: Vec::new(),
+            rodata: Vec::new(),
+            data: HashMap::new(),
+        }
+    }
+
+    // ---------- raw output ----------
+
+    fn b(&mut self, byte: u8) {
+        self.code.push(byte);
+    }
+
+    fn bytes(&mut self, bs: &[u8]) {
+        self.code.extend_from_slice(bs);
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// Mark the current position as a code symbol.
+    fn sym(&mut self, name: &str) {
+        self.syms.insert(name.to_string(), self.code.len());
+    }
+
+    /// Mark the current position as a runtime-local label.
+    fn local(&mut self, name: &'static str) {
+        self.locals.insert(name, self.code.len());
+    }
+
+    /// Record a rel32 fixup at the current position (4 zero bytes).
+    fn fixup(&mut self, target: Target) {
+        let pos = self.code.len();
+        self.fixups.push(Fixup { pos, target });
+        self.u32(0);
+    }
+
+    // ---------- encoding helpers ----------
+
+    fn syscall(&mut self) {
+        self.bytes(&[0x0F, 0x05]);
+    }
+
+    fn ret(&mut self) {
+        self.b(0xC3);
+    }
+
+    /// `push %reg` / `pop %reg`.
+    fn push_reg(&mut self, reg: u8) {
+        if reg >= 8 {
+            self.b(0x41);
+        }
+        self.b(0x50 + (reg & 7));
+    }
+
+    fn pop_reg(&mut self, reg: u8) {
+        if reg >= 8 {
+            self.b(0x41);
+        }
+        self.b(0x58 + (reg & 7));
+    }
+
+    /// `mov $imm32, %reg` (32-bit immediate, zero/sign-extended).
+    fn mov_imm32_reg(&mut self, reg: u8, imm: u32) {
+        if reg >= 8 {
+            self.b(0x49);
+        } else {
+            self.b(0x48);
+        }
+        self.b(0xC7);
+        self.b(0xC0 + (reg & 7));
+        self.u32(imm);
+    }
+
+    /// `mov $imm64, %reg` (full 64-bit immediate).
+    fn mov_imm64_reg(&mut self, reg: u8, imm: u64) {
+        if reg >= 8 {
+            self.b(0x49);
+        } else {
+            self.b(0x48);
+        }
+        self.b(0xB8 + (reg & 7));
+        self.u64(imm);
+    }
+
+    /// `opcode /r %reg, %rm` with mod=11 (both operands registers).
+    /// `reg` is the reg field, `rm` the r/m field.
+    fn rr(&mut self, opcode: &[u8], reg: u8, rm: u8) {
+        self.b(rex(true, reg >= 8, rm >= 8));
+        self.bytes(opcode);
+        self.b(modrm(3, reg, rm));
+    }
+
+    /// `opcode /ext %reg` with mod=11 (F7/FF group: neg/not/inc/
+    /// dec/div...). `ext` is the reg field.
+    fn reg_op(&mut self, opcode: &[u8], ext: u8, reg: u8) {
+        self.b(rex(true, false, reg >= 8));
+        self.bytes(opcode);
+        self.b(modrm(3, ext, reg));
+    }
+
+    /// `op $imm8, %reg` with opcode 0x83: ext 0 = add, 5 = sub,
+    /// 6 = xor, 7 = cmp.
+    fn imm8_reg(&mut self, ext: u8, reg: u8, imm: u8) {
+        self.b(rex(true, false, reg >= 8));
+        self.b(0x83);
+        self.b(modrm(3, ext, reg));
+        self.b(imm);
+    }
+
+    /// `shl/shr $imm8, %reg` (opcode 0xC1): ext 4 = shl, 5 = shr.
+    fn shift_imm8(&mut self, ext: u8, reg: u8, imm: u8) {
+        self.b(rex(true, false, reg >= 8));
+        self.b(0xC1);
+        self.b(modrm(3, ext, reg));
+        self.b(imm);
+    }
+
+    /// `shl/shr %cl, %reg` (opcode 0xD3): ext 4 = shl, 5 = shr.
+    fn shift_cl(&mut self, ext: u8, reg: u8) {
+        self.b(rex(true, false, reg >= 8));
+        self.b(0xD3);
+        self.b(modrm(3, ext, reg));
+    }
+
+    /// `opcode /r` with a `[rbp+disp]` memory operand; `reg` is the
+    /// reg field. Picks disp8 when the displacement fits, else
+    /// disp32.
+    fn mem_rbp(&mut self, opcode: &[u8], reg: u8, disp: i32) {
+        self.b(rex(true, reg >= 8, false));
+        self.bytes(opcode);
+        if (-128..128).contains(&disp) {
+            self.b(modrm(1, reg, RBP));
+            self.b(disp as u8);
+        } else {
+            self.b(modrm(2, reg, RBP));
+            self.u32(disp as u32);
+        }
+    }
+
+    /// `opcode /r` with a `[base+disp]` memory operand (`base` is
+    /// never rsp or rbp here, so no SIB is needed). `reg` is the
+    /// reg field.
+    fn mem_base(&mut self, opcode: &[u8], reg: u8, base: u8, disp: i32) {
+        debug_assert!(base != RSP && base != RBP);
+        self.b(rex(true, reg >= 8, base >= 8));
+        self.bytes(opcode);
+        if disp == 0 {
+            self.b(modrm(0, reg, base));
+        } else if (-128..128).contains(&disp) {
+            self.b(modrm(1, reg, base));
+            self.b(disp as u8);
+        } else {
+            self.b(modrm(2, reg, base));
+            self.u32(disp as u32);
+        }
+    }
+
+    /// `movzbq (%base,%rax), %dst` — `dst` is r8/r9 in our runtime.
+    /// REX is W+R (the reg field is extended; the SIB base is not,
+    /// so no B bit — 0x49 here would turn the base into r12/r15).
+    fn movzbq_indexed(&mut self, dst: u8, base: u8) {
+        debug_assert!(dst >= 8);
+        self.b(0x4C);
+        self.bytes(&[0x0F, 0xB6]);
+        self.b(modrm(0, dst, 4));
+        // SIB: scale 1, index rax, base.
+        self.b(base & 7);
+    }
+
+    /// `lea <data symbol>(%rip), %reg`.
+    fn lea_rip(&mut self, reg: u8, symbol: &str) {
+        self.b(rex(true, reg >= 8, false));
+        self.b(0x8D);
+        self.b(modrm(0, reg, 5));
+        self.fixup(Target::Data(symbol.to_string()));
+    }
+
+    /// `mov %reg, <data symbol>(%rip)` (store to a `.rodata` quad,
+    /// Phase 7: `_start` writes `ferra_argc`/`ferra_argv`).
+    fn store_rip(&mut self, reg: u8, symbol: &str) {
+        self.b(rex(true, reg >= 8, false));
+        self.b(0x89);
+        self.b(modrm(0, reg, 5));
+        self.fixup(Target::Data(symbol.to_string()));
+    }
+
+    /// `mov <data symbol>(%rip), %reg` (load a `.rodata` quad,
+    /// Phase 7: `ferra_args` reads `ferra_argc`/`ferra_argv`).
+    fn load_rip(&mut self, reg: u8, symbol: &str) {
+        self.b(rex(true, reg >= 8, false));
+        self.b(0x8B);
+        self.b(modrm(0, reg, 5));
+        self.fixup(Target::Data(symbol.to_string()));
+    }
+
+    /// `call <code symbol>`.
+    fn call_sym(&mut self, name: &str) {
+        self.b(0xE8);
+        self.fixup(Target::Code(name.to_string()));
+    }
+
+    /// `jmp <code symbol>` (near, rel32).
+    fn jmp_code(&mut self, name: &str) {
+        self.b(0xE9);
+        self.fixup(Target::Code(name.to_string()));
+    }
+
+    /// `jmp <IR label>` (near, rel32).
+    fn jmp_label(&mut self, f: usize, label: LabelId) {
+        self.b(0xE9);
+        self.fixup(Target::Label(f, label));
+    }
+
+    /// `j<cc> <IR label>` (near, rel32).
+    fn jcc_label(&mut self, cc: u8, f: usize, label: LabelId) {
+        self.b(0x0F);
+        self.b(cc);
+        self.fixup(Target::Label(f, label));
+    }
+
+    /// `j<cc> <code symbol>` (near, rel32).
+    fn jcc_code(&mut self, cc: u8, name: &str) {
+        self.b(0x0F);
+        self.b(cc);
+        self.fixup(Target::Code(name.to_string()));
+    }
+
+    /// `jmp <runtime-local label>` (near, rel32).
+    fn jmp_local(&mut self, name: &'static str) {
+        self.b(0xE9);
+        self.fixup(Target::Local(name));
+    }
+
+    /// `j<cc> <runtime-local label>` (near, rel32).
+    fn jcc_local(&mut self, cc: u8, name: &'static str) {
+        self.b(0x0F);
+        self.b(cc);
+        self.fixup(Target::Local(name));
+    }
+
+    // ---------- stack slots ----------
+
+    /// Stack slot of a temp: temp `t` lives at `-8*(t+1)(%rbp)`.
+    fn slot_disp(t: Temp) -> i32 {
+        -8 * (t as i32 + 1)
+    }
+
+    fn mov_reg_to_slot(&mut self, reg: u8, t: Temp) {
+        self.mem_rbp(&[0x89], reg, Self::slot_disp(t));
+    }
+
+    fn mov_slot_to_reg(&mut self, t: Temp, reg: u8) {
+        self.mem_rbp(&[0x8B], reg, Self::slot_disp(t));
+    }
+
+    // ---------- layout ----------
+
+    /// Build `.rodata`, mirroring codegen.rs: each interned string
+    /// is an 8-byte length quad followed by the bytes, aligned to 8,
+    /// with the label pointing at the first byte; then the runtime
+    /// constants (`true`, `false`, newline, panic messages).
+    fn build_rodata(&mut self, prog: &IrProgram) {
+        for s in &prog.strings {
+            while self.rodata.len() % 8 != 0 {
+                self.rodata.push(0);
+            }
+            self.rodata
+                .extend_from_slice(&(s.bytes.len() as u64).to_le_bytes());
+            self.data.insert(s.label.clone(), self.rodata.len());
+            self.rodata.extend_from_slice(&s.bytes);
+        }
+        for (label, bytes) in [
+            (".Lferra_true", b"true".as_slice()),
+            (".Lferra_false", b"false".as_slice()),
+            (".Lferra_nl", b"\n".as_slice()),
+            (".Lferra_divzero", b"attempt to divide by zero\n".as_slice()),
+            (".Lferra_index", b"index out of bounds\n".as_slice()),
+            (".Lferra_oom", b"out of memory\n".as_slice()),
+        ] {
+            self.data.insert(label.to_string(), self.rodata.len());
+            self.rodata.extend_from_slice(bytes);
+        }
+        // Phase 7: the `Err` payloads of `std::fs::read_to_string`,
+        // length-prefixed like the interned strings (they are read
+        // through `ferra_string_from`).
+        for (label, bytes) in [
+            (".Lferra_open_err", b"cannot open file".as_slice()),
+            (".Lferra_read_err", b"cannot read file".as_slice()),
+        ] {
+            while self.rodata.len() % 8 != 0 {
+                self.rodata.push(0);
+            }
+            self.rodata
+                .extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            self.data.insert(label.to_string(), self.rodata.len());
+            self.rodata.extend_from_slice(bytes);
+        }
+        // Phase 7: two writable quads for argc/argv, written by
+        // `_start` and read by `ferra_args`. The single segment is
+        // R+W+X, so these are writable at runtime even though they
+        // live in `.rodata`.
+        while self.rodata.len() % 8 != 0 {
+            self.rodata.push(0);
+        }
+        let argc_off = self.rodata.len();
+        self.data.insert("ferra_argc".to_string(), argc_off);
+        self.data.insert("ferra_argv".to_string(), argc_off + 8);
+        self.rodata.extend_from_slice(&[0u8; 16]);
+    }
+
+    /// Resolve all fixups against the final layout and write the
+    /// ELF file image.
+    fn finish(mut self, prog: &IrProgram) -> Result<Vec<u8>, String> {
+        self.build_rodata(prog);
+        let text_vaddr = BASE + TEXT_OFF;
+        let data_vaddr = text_vaddr + self.code.len() as u64;
+        for fx in &self.fixups {
+            let target = match &fx.target {
+                Target::Code(name) => match self.syms.get(name) {
+                    Some(&off) => text_vaddr + off as u64,
+                    None => {
+                        return Err(format!(
+                            "internal error: unresolved code symbol `{name}` \
+                             (no such function — is `main` missing?)"
+                        ))
+                    }
+                },
+                Target::Data(name) => match self.data.get(name) {
+                    Some(&off) => data_vaddr + off as u64,
+                    None => {
+                        return Err(format!(
+                            "internal error: unresolved data symbol `{name}`"
+                        ))
+                    }
+                },
+                Target::Label(f, l) => match self.labels.get(&(*f, *l)) {
+                    Some(&off) => text_vaddr + off as u64,
+                    None => {
+                        return Err(format!(
+                            "internal error: unresolved label L{l} in function {f}"
+                        ))
+                    }
+                },
+                Target::Local(name) => match self.locals.get(name) {
+                    Some(&off) => text_vaddr + off as u64,
+                    None => {
+                        return Err(format!(
+                            "internal error: unresolved local label `{name}`"
+                        ))
+                    }
+                },
+            };
+            // rel32 is relative to the address just past the field.
+            let rel = target as i64 - (text_vaddr + fx.pos as u64 + 4) as i64;
+            let rel32 = i32::try_from(rel)
+                .map_err(|_| "internal error: jump/call target out of range".to_string())?;
+            self.code[fx.pos..fx.pos + 4].copy_from_slice(&rel32.to_le_bytes());
+        }
+        Ok(write_elf(&self.code, &self.rodata))
+    }
+}
+
+/// REX prefix: W + R (reg field extended) + B (r/m field extended).
+/// The X bit is never needed: no SIB index is ever extended here.
+fn rex(w: bool, r: bool, b: bool) -> u8 {
+    0x40 | if w { 8 } else { 0 } | if r { 4 } else { 0 } | if b { 1 } else { 0 }
+}
+
+fn modrm(mode: u8, reg: u8, rm: u8) -> u8 {
+    (mode << 6) | ((reg & 7) << 3) | (rm & 7)
+}
+
+fn put_u16(out: &mut [u8], off: usize, v: u16) {
+    out[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u32(out: &mut [u8], off: usize, v: u32) {
+    out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(out: &mut [u8], off: usize, v: u64) {
+    out[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// ELF64 header + one PT_LOAD program header (R+W+X) + .text +
+/// .rodata. No section headers: the kernel only needs the program
+/// header to load and run the file.
+fn write_elf(code: &[u8], rodata: &[u8]) -> Vec<u8> {
+    let total = TEXT_OFF as usize + code.len() + rodata.len();
+    let mut out = vec![0u8; total];
+    // e_ident: ELF magic, 64-bit, little-endian, version 1, System V.
+    out[0] = 0x7F;
+    out[1] = b'E';
+    out[2] = b'L';
+    out[3] = b'F';
+    out[4] = 2;
+    out[5] = 1;
+    out[6] = 1;
+    put_u16(&mut out, 16, 2); // e_type: ET_EXEC
+    put_u16(&mut out, 18, 62); // e_machine: EM_X86_64
+    put_u32(&mut out, 20, 1); // e_version
+    put_u64(&mut out, 24, BASE + TEXT_OFF); // e_entry: _start
+    put_u64(&mut out, 32, 64); // e_phoff
+    put_u64(&mut out, 40, 0); // e_shoff: no sections
+    put_u32(&mut out, 48, 0); // e_flags
+    put_u16(&mut out, 52, 64); // e_ehsize
+    put_u16(&mut out, 54, 56); // e_phentsize
+    put_u16(&mut out, 56, 1); // e_phnum
+    // Program header at offset 64.
+    put_u32(&mut out, 64, 1); // p_type: PT_LOAD
+    put_u32(&mut out, 68, 7); // p_flags: R + W + X (Phase 7: the
+    // `ferra_argc`/`ferra_argv` quads in .rodata are writable)
+    put_u64(&mut out, 72, 0); // p_offset
+    put_u64(&mut out, 80, BASE); // p_vaddr
+    put_u64(&mut out, 88, BASE); // p_paddr
+    put_u64(&mut out, 96, total as u64); // p_filesz
+    put_u64(&mut out, 104, total as u64); // p_memsz
+    put_u64(&mut out, 112, 0x1000); // p_align
+    out[TEXT_OFF as usize..TEXT_OFF as usize + code.len()].copy_from_slice(code);
+    out[TEXT_OFF as usize + code.len()..].copy_from_slice(rodata);
+    out
+}
+
+// ---------- program emission (mirrors codegen.rs) ----------
+
+impl Emitter {
+    fn emit_program(&mut self, prog: &IrProgram) {
+        // _start: save argc/argv for `std::env::args()` (Phase 7),
+        // call main, exit with its return value. At `_start` (%rsp)
+        // is argc and 8(%rsp) is argv[0].
+        self.sym("_start");
+        self.bytes(&[0x48, 0x8B, 0x04, 0x24]); // mov (%rsp), %rax (argc)
+        self.store_rip(RAX, "ferra_argc");
+        self.bytes(&[0x48, 0x8D, 0x44, 0x24, 0x08]); // lea 8(%rsp), %rax (argv)
+        self.store_rip(RAX, "ferra_argv");
+        self.call_sym("main");
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi
+        self.mov_imm32_reg(RAX, 60); // mov $60, %rax
+        self.syscall();
+        for (i, f) in prog.fns.iter().enumerate() {
+            self.emit_fn(prog, i, f);
+        }
+        self.emit_runtime();
+    }
+
+    fn emit_fn(&mut self, prog: &IrProgram, idx: usize, f: &IrFn) {
+        // Frame: one 8-byte slot per temp, rounded up to a multiple
+        // of 16 so %rsp stays 16-byte aligned at every call.
+        let frame = (f.ntemps as usize * 8).next_multiple_of(16);
+        self.sym(&f.name);
+        self.b(0x55); // push %rbp
+        self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+        if frame > 0 {
+            self.b(0x48);
+            self.b(0x81);
+            self.b(0xEC); // sub $frame, %rsp
+            self.u32(frame as u32);
+        }
+        // Incoming arguments: first 6 in registers, the rest on the
+        // stack at 16(%rbp), 24(%rbp), ...
+        for (i, t) in f.param_temps.iter().enumerate() {
+            if i < 6 {
+                self.mov_reg_to_slot(ARG_REGS[i], *t);
+            } else {
+                let off = 16 + 8 * (i - 6);
+                self.mem_rbp(&[0x8B], RAX, off as i32);
+                self.mov_reg_to_slot(RAX, *t);
+            }
+        }
+        for ins in &f.instrs {
+            self.emit_instr(prog, idx, ins);
+        }
+    }
+
+    fn emit_instr(&mut self, prog: &IrProgram, f: usize, ins: &IrInstr) {
+        match ins {
+            IrInstr::Const { dest, val } => {
+                self.mov_imm64_reg(RAX, *val as u64);
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::StrConst { dest, label } => {
+                self.lea_rip(RAX, label);
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::Copy { dest, src } => {
+                if dest != src {
+                    self.mov_slot_to_reg(*src, RAX);
+                    self.mov_reg_to_slot(RAX, *dest);
+                }
+            }
+            IrInstr::Bin {
+                dest,
+                op,
+                lhs,
+                rhs,
+            } => self.emit_bin(*dest, *op, *lhs, *rhs),
+            IrInstr::Un { dest, op, src } => match op {
+                IrUnOp::Neg => {
+                    self.mov_slot_to_reg(*src, RAX);
+                    self.reg_op(&[0xF7], 3, RAX); // neg %rax
+                    self.mov_reg_to_slot(RAX, *dest);
+                }
+                IrUnOp::NotBool => {
+                    self.mov_slot_to_reg(*src, RAX);
+                    self.imm8_reg(6, RAX, 1); // xor $1, %rax
+                    self.mov_reg_to_slot(RAX, *dest);
+                }
+                IrUnOp::NotInt => {
+                    self.mov_slot_to_reg(*src, RAX);
+                    self.reg_op(&[0xF7], 2, RAX); // not %rax
+                    self.mov_reg_to_slot(RAX, *dest);
+                }
+            },
+            IrInstr::Load { dest, addr } => {
+                self.mov_slot_to_reg(*addr, RAX);
+                self.mem_base(&[0x8B], RAX, RAX, 0); // mov (%rax), %rax
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::Store { addr, src } => {
+                self.mov_slot_to_reg(*addr, RAX);
+                self.mov_slot_to_reg(*src, RCX);
+                self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax)
+            }
+            IrInstr::AddrOf { dest, src } => {
+                self.mem_rbp(&[0x8D], RAX, Self::slot_disp(*src));
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::StrFrom { dest, src } => {
+                self.mov_slot_to_reg(*src, RDI);
+                self.call_sym("ferra_string_from");
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::BoxNew { dest, src } => {
+                self.mov_slot_to_reg(*src, RDI);
+                self.call_sym("ferra_box_new");
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::IndexAddr {
+                dest,
+                base,
+                index,
+                len,
+            } => {
+                // Bounds check first (unsigned: a negative index
+                // panics too), then `&base[index]`. Array elements
+                // live in consecutive temps below the base slot.
+                self.mov_slot_to_reg(*index, RAX);
+                if *len <= 127 {
+                    self.imm8_reg(7, RAX, *len as u8); // cmp $len, %rax
+                } else {
+                    self.b(0x48);
+                    self.b(0x3D); // cmp $len, %rax (imm32)
+                    self.u32(*len as u32);
+                }
+                self.jcc_code(CC_JAE, "ferra_panic_index");
+                self.mem_rbp(&[0x8D], RAX, Self::slot_disp(*base));
+                self.mov_slot_to_reg(*index, RCX);
+                self.shift_imm8(4, RCX, 3); // shl $3, %rcx
+                self.rr(&[0x29], RCX, RAX); // sub %rcx, %rax
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::StrLen { dest, src } => {
+                // Length is the quad immediately before the bytes.
+                self.mov_slot_to_reg(*src, RAX);
+                self.mem_base(&[0x8B], RAX, RAX, -8);
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::VecNew { dest } => {
+                self.call_sym("ferra_vec_new");
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::VecPush { vec, elem } => {
+                // `ferra_vec_push` returns the (possibly moved) Vec.
+                self.mov_slot_to_reg(*vec, RDI);
+                self.mov_slot_to_reg(*elem, RSI);
+                self.call_sym("ferra_vec_push");
+                self.mov_reg_to_slot(RAX, *vec);
+            }
+            IrInstr::VecLen { dest, src } => {
+                // Length is the header's first quad.
+                self.mov_slot_to_reg(*src, RAX);
+                self.mem_base(&[0x8B], RAX, RAX, 0);
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::VecData { dest, src } => {
+                // Elements start 16 bytes past the header base.
+                self.mov_slot_to_reg(*src, RAX);
+                self.imm8_reg(0, RAX, 16); // add $16, %rax
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::VecIndexAddr { dest, base, index } => {
+                // Bounds check against the runtime length, then
+                // `base + 16 + index*8`.
+                self.mov_slot_to_reg(*base, RAX);
+                self.mem_base(&[0x8B], RCX, RAX, 0);
+                self.mov_slot_to_reg(*index, RDX);
+                self.rr(&[0x39], RCX, RDX); // cmp %rcx, %rdx
+                self.jcc_code(CC_JAE, "ferra_panic_index");
+                self.bytes(&[0x48, 0x8D, 0x44, 0xD0, 0x10]); // lea 16(%rax,%rdx,8), %rax
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::SliceNew {
+                dest,
+                data,
+                len,
+                start,
+                end,
+            } => {
+                self.mov_slot_to_reg(*data, RDI);
+                self.mov_slot_to_reg(*len, RSI);
+                self.mov_slot_to_reg(*start, RDX);
+                self.mov_slot_to_reg(*end, RCX);
+                self.call_sym("ferra_slice_new");
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::SliceLen { dest, src } => {
+                // Length is the box's second quad.
+                self.mov_slot_to_reg(*src, RAX);
+                self.mem_base(&[0x8B], RAX, RAX, 8);
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::SliceOfArray {
+                dest,
+                data,
+                len,
+                start,
+                end,
+            } => {
+                self.mov_slot_to_reg(*data, RDI);
+                self.mov_slot_to_reg(*len, RSI);
+                self.mov_slot_to_reg(*start, RDX);
+                self.mov_slot_to_reg(*end, RCX);
+                self.call_sym("ferra_slice_of_array");
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::SliceData { dest, src } => {
+                // Data pointer is the box's first quad.
+                self.mov_slot_to_reg(*src, RAX);
+                self.mem_base(&[0x8B], RAX, RAX, 0);
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::SliceIndexAddr { dest, base, index } => {
+                // Bounds check against the box's length, then
+                // `*base + index*8`.
+                self.mov_slot_to_reg(*base, RAX);
+                self.mem_base(&[0x8B], RCX, RAX, 8);
+                self.mov_slot_to_reg(*index, RDX);
+                self.rr(&[0x39], RCX, RDX); // cmp %rcx, %rdx
+                self.jcc_code(CC_JAE, "ferra_panic_index");
+                self.mem_base(&[0x8B], RAX, RAX, 0);
+                self.bytes(&[0x48, 0x8D, 0x04, 0xD0]); // lea (%rax,%rdx,8), %rax
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::EnumNew {
+                dest,
+                tag,
+                payload,
+            } => {
+                // Phase 7: a new enum box `[tag:8][payload:8]`
+                // (`ferra_enum_new`: tag in %rdi, payload in %rsi).
+                self.mov_imm64_reg(RDI, *tag as u64);
+                self.mov_slot_to_reg(*payload, RSI);
+                self.call_sym("ferra_enum_new");
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::EnumTag { dest, src } => {
+                // The tag is the box's first quad.
+                self.mov_slot_to_reg(*src, RAX);
+                self.mem_base(&[0x8B], RAX, RAX, 0);
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::EnumPayload { dest, src } => {
+                // The payload is the box's second quad.
+                self.mov_slot_to_reg(*src, RAX);
+                self.mem_base(&[0x8B], RAX, RAX, 8);
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::StrIndex {
+                dest,
+                base,
+                index,
+            } => {
+                // Phase 7: the byte at `index` of a `String`/`&str`,
+                // zero-extended. Bounds check against the length
+                // prefix (unsigned: a negative index panics too).
+                // The index must be in %rax for `movzbq_indexed`.
+                self.mov_slot_to_reg(*base, RCX);
+                self.mem_base(&[0x8B], RDX, RCX, -8); // len
+                self.mov_slot_to_reg(*index, RAX);
+                self.rr(&[0x39], RDX, RAX); // cmp %rdx, %rax
+                self.jcc_code(CC_JAE, "ferra_panic_index");
+                self.movzbq_indexed(R8, RCX); // movzbq (%rcx,%rax), %r8
+                self.mov_reg_to_slot(R8, *dest);
+            }
+            IrInstr::Drop { src, kind } => {
+                // Free the heap value; the helper no-ops on a null
+                // pointer and the slot is zeroed, so a repeated
+                // drop is harmless. Phase 7: an enum box is freed
+                // like any other box (`ferra_drop_box` — the IR
+                // already dropped the live payload first); a
+                // `Vec<String>` drops its elements first
+                // (`ferra_drop_vec_string`).
+                let helper = match kind {
+                    DropKind::String => "ferra_drop_string",
+                    DropKind::Box => "ferra_drop_box",
+                    DropKind::Vec => "ferra_drop_vec",
+                    DropKind::Slice => "ferra_drop_slice",
+                    DropKind::Enum => "ferra_drop_box",
+                    DropKind::VecStr => "ferra_drop_vec_string",
+                };
+                self.mov_slot_to_reg(*src, RDI);
+                self.call_sym(helper);
+                self.mem_rbp(&[0xC7], 0, Self::slot_disp(*src)); // movq $0, slot
+                self.u32(0);
+            }
+            IrInstr::Call { dest, name, args } => {
+                self.emit_call(name, args);
+                if let Some(d) = dest {
+                    self.mov_reg_to_slot(RAX, *d);
+                }
+            }
+            IrInstr::Print { kind, src, stderr } => {
+                let fd = if *stderr { 2 } else { 1 };
+                let helper = match kind {
+                    PrintKind::Int => "ferra_write_i64",
+                    PrintKind::Bool => "ferra_write_bool",
+                    PrintKind::Str => "ferra_write_str",
+                };
+                self.mov_slot_to_reg(*src, RDI);
+                self.mov_imm32_reg(RSI, fd);
+                self.call_sym(helper);
+            }
+            IrInstr::PrintLit { label, stderr } => {
+                let fd = if *stderr { 2 } else { 1 };
+                let len = prog
+                    .str_len(label)
+                    .expect("internal error: PrintLit label not interned");
+                // Inline `write(fd, label, len)`.
+                self.mov_imm32_reg(RAX, 1);
+                self.mov_imm32_reg(RDI, fd);
+                self.lea_rip(RSI, label);
+                self.mov_imm32_reg(RDX, len as u32);
+                self.syscall();
+            }
+            IrInstr::PrintNewline { stderr } => {
+                let fd = if *stderr { 2 } else { 1 };
+                self.mov_imm32_reg(RAX, 1);
+                self.mov_imm32_reg(RDI, fd);
+                self.lea_rip(RSI, ".Lferra_nl");
+                self.mov_imm32_reg(RDX, 1);
+                self.syscall();
+            }
+            IrInstr::Jump { label } => {
+                self.jmp_label(f, *label);
+            }
+            IrInstr::JumpIf { cond, label } => {
+                self.mov_slot_to_reg(*cond, RAX);
+                self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+                self.jcc_label(CC_JNE, f, *label);
+            }
+            IrInstr::JumpIfNot { cond, label } => {
+                self.mov_slot_to_reg(*cond, RAX);
+                self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+                self.jcc_label(CC_JE, f, *label);
+            }
+            IrInstr::Label(l) => {
+                self.labels.insert((f, *l), self.code.len());
+            }
+            IrInstr::Return { src } => {
+                match src {
+                    Some(t) => self.mov_slot_to_reg(*t, RAX),
+                    None => self.bytes(&[0x31, 0xC0]), // xor %eax, %eax
+                }
+                self.b(0xC9); // leave
+                self.b(0xC3); // ret
+            }
+            IrInstr::Exit { code } => {
+                self.mov_imm32_reg(RAX, 60);
+                self.mov_imm32_reg(RDI, *code as i32 as u32);
+                self.syscall();
+            }
+        }
+    }
+
+    fn emit_bin(&mut self, dest: Temp, op: IrBinOp, lhs: Temp, rhs: Temp) {
+        match op {
+            IrBinOp::Add
+            | IrBinOp::Sub
+            | IrBinOp::Mul
+            | IrBinOp::BitAnd
+            | IrBinOp::BitOr
+            | IrBinOp::BitXor => {
+                let opcode: &[u8] = match op {
+                    IrBinOp::Add => &[0x03],
+                    IrBinOp::Sub => &[0x2B],
+                    IrBinOp::Mul => &[0x0F, 0xAF],
+                    IrBinOp::BitAnd => &[0x23],
+                    IrBinOp::BitOr => &[0x0B],
+                    IrBinOp::BitXor => &[0x33],
+                    _ => unreachable!(),
+                };
+                self.mov_slot_to_reg(lhs, RAX);
+                self.mem_rbp(opcode, RAX, Self::slot_disp(rhs));
+                self.mov_reg_to_slot(RAX, dest);
+            }
+            IrBinOp::Div | IrBinOp::Mod => {
+                // Division by zero is a panic in Ferra (exit 101),
+                // not a SIGFPE: check the divisor first.
+                self.mem_rbp(&[0x83], 7, Self::slot_disp(rhs)); // cmpq $0, slot
+                self.b(0);
+                self.jcc_code(CC_JE, "ferra_panic_divzero");
+                self.mov_slot_to_reg(lhs, RAX);
+                self.bytes(&[0x48, 0x99]); // cqo
+                self.mem_rbp(&[0xF7], 7, Self::slot_disp(rhs)); // idivq slot
+                let reg = if op == IrBinOp::Div { RAX } else { RDX };
+                self.mov_reg_to_slot(reg, dest);
+            }
+            IrBinOp::Eq
+            | IrBinOp::Ne
+            | IrBinOp::Lt
+            | IrBinOp::Le
+            | IrBinOp::Gt
+            | IrBinOp::Ge => {
+                let setcc = match op {
+                    IrBinOp::Eq => 0x94,
+                    IrBinOp::Ne => 0x95,
+                    IrBinOp::Lt => 0x9C,
+                    IrBinOp::Le => 0x9E,
+                    IrBinOp::Gt => 0x9F,
+                    IrBinOp::Ge => 0x9D,
+                    _ => unreachable!(),
+                };
+                self.mov_slot_to_reg(lhs, RAX);
+                self.mem_rbp(&[0x3B], RAX, Self::slot_disp(rhs)); // cmp slot, %rax
+                self.bytes(&[0x0F, setcc, 0xC0]); // setcc %al
+                self.bytes(&[0x48, 0x0F, 0xB6, 0xC0]); // movzbq %al, %rax
+                self.mov_reg_to_slot(RAX, dest);
+            }
+            IrBinOp::Shl | IrBinOp::Shr => {
+                let ext = if op == IrBinOp::Shl { 4 } else { 5 };
+                self.mov_slot_to_reg(rhs, RCX);
+                self.mov_slot_to_reg(lhs, RAX);
+                self.shift_cl(ext, RAX);
+                self.mov_reg_to_slot(RAX, dest);
+            }
+            IrBinOp::StrEq | IrBinOp::StrNe => {
+                self.mov_slot_to_reg(lhs, RDI);
+                self.mov_slot_to_reg(rhs, RSI);
+                self.call_sym("ferra_str_eq");
+                if op == IrBinOp::StrNe {
+                    self.imm8_reg(6, RAX, 1); // xor $1, %rax
+                }
+                self.mov_reg_to_slot(RAX, dest);
+            }
+        }
+    }
+
+    /// Emit a call following the System V ABI: the first 6 arguments
+    /// in registers, the rest on the stack (with padding so %rsp
+    /// stays 16-byte aligned at the call).
+    fn emit_call(&mut self, name: &str, args: &[Temp]) {
+        let n_stack = args.len().saturating_sub(6);
+        // %rsp is 0 mod 16 here; pushing n_stack words must keep it so.
+        let pad = if n_stack % 2 == 1 { 8 } else { 0 };
+        if pad > 0 {
+            self.imm8_reg(5, RSP, 8); // sub $8, %rsp
+        }
+        for arg in args.iter().skip(6).rev() {
+            self.mov_slot_to_reg(*arg, RAX);
+            self.push_reg(RAX);
+        }
+        for (i, arg) in args.iter().take(6).enumerate() {
+            self.mov_slot_to_reg(*arg, ARG_REGS[i]);
+        }
+        self.call_sym(name);
+        let cleanup = n_stack * 8 + pad;
+        if cleanup > 0 {
+            if cleanup <= 127 {
+                self.imm8_reg(0, RSP, cleanup as u8); // add $cleanup, %rsp
+            } else {
+                self.b(0x48);
+                self.b(0x81);
+                self.b(0xC4); // add $cleanup, %rsp
+                self.u32(cleanup as u32);
+            }
+        }
+    }
+}
+
+// ---------- runtime ----------
+
+impl Emitter {
+    fn emit_runtime(&mut self) {
+        self.emit_alloc();
+        self.emit_free();
+        self.emit_realloc();
+        self.emit_write_i64();
+        self.emit_write_bool();
+        self.emit_write_str();
+        self.emit_str_eq();
+        self.emit_panic(
+            "ferra_panic_divzero",
+            ".Lferra_divzero",
+            b"attempt to divide by zero\n".len(),
+        );
+        self.emit_string_from();
+        self.emit_box_new();
+        self.emit_drop_string();
+        self.emit_drop("ferra_drop_box", "db_done");
+        self.emit_vec_new();
+        self.emit_vec_push();
+        self.emit_slice_new();
+        self.emit_slice_of_array();
+        self.emit_drop("ferra_drop_vec", "dv_done");
+        self.emit_drop("ferra_drop_slice", "dslice_done");
+        self.emit_enum_new();
+        self.emit_drop_vec_string();
+        self.emit_string_from_cstr();
+        self.emit_args();
+        self.emit_read_to_string();
+        self.emit_panic(
+            "ferra_panic_index",
+            ".Lferra_index",
+            b"index out of bounds\n".len(),
+        );
+        self.emit_panic("ferra_panic_oom", ".Lferra_oom", b"out of memory\n".len());
+    }
+
+    /// `ferra_alloc(size in %rdi) -> %rax`: mmap one fresh
+    /// page-rounded region and return a pointer 8 bytes past its
+    /// base; the mapped size is stored at `[ptr - 8]` so
+    /// `ferra_free` can munmap it. Never returns null: an mmap
+    /// failure (negative return) panics with exit 101.
+    /// Clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11.
+    fn emit_alloc(&mut self) {
+        self.sym("ferra_alloc");
+        self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax
+        // add $4103, %rax: size + 8 (header) + 4095 (rounding)
+        self.bytes(&[0x48, 0x05, 0x07, 0x10, 0x00, 0x00]);
+        // and $-4096, %rax: round down to a page multiple
+        self.bytes(&[0x48, 0x25, 0x00, 0xF0, 0xFF, 0xFF]);
+        self.push_reg(RAX); // save mapped size
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (length)
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (addr = 0)
+        self.bytes(&[0xB8, 0x09, 0x00, 0x00, 0x00]); // mov $9, %eax (mmap)
+        self.bytes(&[0xBA, 0x03, 0x00, 0x00, 0x00]); // mov $3, %edx (PROT_READ|WRITE)
+        self.bytes(&[0x41, 0xBA, 0x22, 0x00, 0x00, 0x00]); // mov $0x22, %r10d (MAP_PRIVATE|ANONYMOUS)
+        self.bytes(&[0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov $-1, %r8
+        self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (offset = 0)
+        self.syscall();
+        self.pop_reg(RCX); // mapped size
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JS, "ferra_panic_oom"); // mmap error is negative
+        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax)
+        self.imm8_reg(0, RAX, 8); // add $8, %rax
+        self.ret();
+    }
+
+    /// `ferra_free(ptr in %rdi)`: munmap the region `ptr` came
+    /// from. A null pointer is a no-op.
+    fn emit_free(&mut self) {
+        self.sym("ferra_free");
+        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
+        self.jcc_local(CC_JE, "free_done");
+        self.mem_base(&[0x8B], RSI, RDI, -8); // mov -8(%rdi), %rsi (size)
+        self.mem_base(&[0x8D], RDI, RDI, -8); // lea -8(%rdi), %rdi (base)
+        self.bytes(&[0xB8, 0x0B, 0x00, 0x00, 0x00]); // mov $11, %eax (munmap)
+        self.syscall();
+        self.local("free_done");
+        self.ret();
+    }
+
+    /// `ferra_realloc(ptr in %rdi, size in %rsi) -> %rax`: like
+    /// libc realloc, but over `ferra_alloc`/`ferra_free`. Copies
+    /// min(old usable size, new size) bytes. A null pointer behaves
+    /// like `ferra_alloc`.
+    fn emit_realloc(&mut self) {
+        self.sym("ferra_realloc");
+        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
+        self.jcc_local(CC_JNE, "re_grow");
+        self.rr(&[0x89], RSI, RDI); // mov %rsi, %rdi
+        self.jmp_code("ferra_alloc"); // tail call
+        self.local("re_grow");
+        self.push_reg(RDI); // save old ptr
+        self.push_reg(RSI); // save new size
+        self.rr(&[0x89], RSI, RDI); // mov %rsi, %rdi
+        self.call_sym("ferra_alloc");
+        self.rr(&[0x89], RAX, R8); // mov %rax, %r8 (new ptr)
+        self.pop_reg(RSI); // new size
+        self.pop_reg(R9); // old ptr
+        self.mem_base(&[0x8B], RCX, R9, -8); // mov -8(%r9), %rcx (mapped size)
+        self.imm8_reg(5, RCX, 8); // sub $8, %rcx (old usable size)
+        self.rr(&[0x39], RSI, RCX); // cmp %rsi, %rcx
+        self.jcc_local(CC_JBE, "re_copy"); // old usable <= new size
+        self.rr(&[0x89], RSI, RCX); // mov %rsi, %rcx (copy new size)
+        self.local("re_copy");
+        self.rr(&[0x89], R9, RSI); // mov %r9, %rsi (src)
+        self.rr(&[0x89], R8, RDI); // mov %r8, %rdi (dst)
+        self.bytes(&[0xF3, 0xA4]); // rep movsb
+        self.rr(&[0x89], R9, RDI); // mov %r9, %rdi
+        self.call_sym("ferra_free");
+        self.rr(&[0x89], R8, RAX); // mov %r8, %rax
+        self.ret();
+    }
+
+    /// `ferra_write_i64(value in %rdi, fd in %rsi)`: print as
+    /// decimal. Works on the unsigned magnitude, so INT64_MIN
+    /// prints correctly. The 32-byte scratch buffer lives on the
+    /// stack (v0.1 used a `.bss` global; v0.2 has no writable
+    /// segment).
+    fn emit_write_i64(&mut self) {
+        self.sym("ferra_write_i64");
+        self.rr(&[0x89], RSI, R9); // mov %rsi, %r9 (save fd)
+        self.imm8_reg(5, RSP, 32); // sub $32, %rsp (buffer)
+        // REX is W+R (reg field r8 extended; SIB base rsp is not,
+        // so no B bit — 0x49 here would turn the base into r12).
+        self.bytes(&[0x4C, 0x8D, 0x44, 0x24, 0x20]); // lea 32(%rsp), %r8 (end)
+        self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax
+        self.rr(&[0x89], RAX, R10); // mov %rax, %r10 (original, for sign)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JNS, "wi64_mag");
+        self.reg_op(&[0xF7], 3, RAX); // neg %rax (unsigned magnitude)
+        self.local("wi64_mag");
+        self.mov_imm32_reg(RCX, 10); // mov $10, %rcx
+        self.local("wi64_loop");
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
+        self.reg_op(&[0xF7], 6, RCX); // div %rcx (rax = quot, rdx = rem)
+        self.bytes(&[0x80, 0xC2, 48]); // add $48, %dl ('0' + digit)
+        self.reg_op(&[0xFF], 1, R8); // dec %r8
+        self.bytes(&[0x41, 0x88, 0x10]); // mov %dl, (%r8)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JNE, "wi64_loop");
+        self.rr(&[0x85], R10, R10); // test %r10, %r10
+        self.jcc_local(CC_JNS, "wi64_write");
+        self.reg_op(&[0xFF], 1, R8); // dec %r8
+        self.bytes(&[0x41, 0xC6, 0x00, 45]); // movb $45, (%r8) ('-')
+        self.local("wi64_write");
+        self.rr(&[0x89], R8, RSI); // mov %r8, %rsi
+        self.bytes(&[0x48, 0x8D, 0x54, 0x24, 0x20]); // lea 32(%rsp), %rdx
+        self.rr(&[0x29], R8, RDX); // sub %r8, %rdx (length)
+        self.rr(&[0x89], R9, RDI); // mov %r9, %rdi
+        self.mov_imm32_reg(RAX, 1); // mov $1, %rax (write)
+        self.syscall();
+        self.imm8_reg(0, RSP, 32); // add $32, %rsp
+        self.ret();
+    }
+
+    /// `ferra_write_bool(value in %rdi, fd in %rsi)`: "true"/"false".
+    fn emit_write_bool(&mut self) {
+        self.sym("ferra_write_bool");
+        self.rr(&[0x89], RSI, R8); // mov %rsi, %r8
+        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
+        self.jcc_local(CC_JE, "wb_false");
+        self.lea_rip(RSI, ".Lferra_true");
+        self.mov_imm32_reg(RDX, 4);
+        self.jmp_local("wb_write");
+        self.local("wb_false");
+        self.lea_rip(RSI, ".Lferra_false");
+        self.mov_imm32_reg(RDX, 5);
+        self.local("wb_write");
+        self.rr(&[0x89], R8, RDI); // mov %r8, %rdi
+        self.mov_imm32_reg(RAX, 1); // mov $1, %rax (write)
+        self.syscall();
+        self.ret();
+    }
+
+    /// `ferra_write_str(ptr in %rdi, fd in %rsi)`: length is
+    /// `*(ptr - 8)`.
+    fn emit_write_str(&mut self) {
+        self.sym("ferra_write_str");
+        self.rr(&[0x89], RSI, R8); // mov %rsi, %r8
+        self.mem_base(&[0x8B], RDX, RDI, -8); // mov -8(%rdi), %rdx
+        self.rr(&[0x89], RDI, RSI); // mov %rdi, %rsi
+        self.rr(&[0x89], R8, RDI); // mov %r8, %rdi
+        self.mov_imm32_reg(RAX, 1); // mov $1, %rax (write)
+        self.syscall();
+        self.ret();
+    }
+
+    /// `ferra_str_eq(ptr1 in %rdi, ptr2 in %rsi)`: 1 if the
+    /// contents are equal, 0 otherwise.
+    fn emit_str_eq(&mut self) {
+        self.sym("ferra_str_eq");
+        self.mem_base(&[0x8B], RCX, RDI, -8); // mov -8(%rdi), %rcx
+        self.mem_base(&[0x8B], RDX, RSI, -8); // mov -8(%rsi), %rdx
+        self.rr(&[0x39], RDX, RCX); // cmp %rdx, %rcx
+        self.jcc_local(CC_JNE, "seq_false");
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
+        self.local("seq_loop");
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax
+        self.jcc_local(CC_JE, "seq_true");
+        self.movzbq_indexed(R8, RDI); // movzbq (%rdi,%rax), %r8
+        self.movzbq_indexed(R9, RSI); // movzbq (%rsi,%rax), %r9
+        self.rr(&[0x39], R9, R8); // cmp %r9, %r8
+        self.jcc_local(CC_JNE, "seq_false");
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax
+        self.jmp_local("seq_loop");
+        self.local("seq_true");
+        self.bytes(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov $1, %eax
+        self.ret();
+        self.local("seq_false");
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
+        self.ret();
+    }
+
+    /// A panic helper: write `len` bytes of `data` to stderr, then
+    /// exit 101.
+    fn emit_panic(&mut self, sym: &'static str, data: &'static str, len: usize) {
+        self.sym(sym);
+        self.mov_imm32_reg(RAX, 1); // mov $1, %rax (write)
+        self.mov_imm32_reg(RDI, 2); // mov $2, %rdi (stderr)
+        self.lea_rip(RSI, data);
+        self.mov_imm32_reg(RDX, len as u32);
+        self.syscall();
+        self.mov_imm32_reg(RAX, 60); // mov $60, %rax (exit)
+        self.mov_imm32_reg(RDI, 101);
+        self.syscall();
+    }
+
+    /// `ferra_string_from(src ptr in %rdi)`: heap-allocate a copy
+    /// of a `&str`/`String` — length prefix + copied bytes — and
+    /// return the data pointer (same layout as a literal).
+    fn emit_string_from(&mut self) {
+        self.sym("ferra_string_from");
+        self.mem_base(&[0x8B], RAX, RDI, -8); // mov -8(%rdi), %rax (len)
+        self.push_reg(RDI); // save src
+        self.push_reg(RAX); // save len
+        self.mem_base(&[0x8D], RDI, RAX, 8); // lea 8(%rax), %rdi (alloc len+8)
+        self.call_sym("ferra_alloc");
+        self.pop_reg(RCX); // len
+        self.pop_reg(RSI); // src
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax) (length prefix)
+        self.mem_base(&[0x8D], RDI, RAX, 8); // lea 8(%rax), %rdi (dst)
+        self.bytes(&[0xF3, 0xA4]); // rep movsb (copy len bytes)
+        self.mem_base(&[0x8D], RAX, RAX, 8); // lea 8(%rax), %rax (data pointer)
+        self.ret();
+    }
+
+    /// `ferra_box_new(value in %rdi)`: allocate one 8-byte slot,
+    /// store the value, return the pointer.
+    fn emit_box_new(&mut self) {
+        self.sym("ferra_box_new");
+        self.push_reg(RDI); // save value
+        self.mov_imm32_reg(RDI, 8);
+        self.call_sym("ferra_alloc");
+        self.pop_reg(RCX); // value
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax)
+        self.ret();
+    }
+
+    /// `ferra_drop_string(ptr in %rdi)`: free(ptr - 8). A null
+    /// pointer is a no-op.
+    fn emit_drop_string(&mut self) {
+        self.sym("ferra_drop_string");
+        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
+        self.jcc_local(CC_JE, "ds_done");
+        self.imm8_reg(5, RDI, 8); // sub $8, %rdi (base = ptr - 8)
+        self.call_sym("ferra_free");
+        self.local("ds_done");
+        self.ret();
+    }
+
+    /// `ferra_drop_box` / `ferra_drop_vec` / `ferra_drop_slice`
+    /// (ptr in %rdi): free(ptr). A null pointer is a no-op. The
+    /// slice helper frees only the `[ptr, len]` box, never the
+    /// data it views.
+    fn emit_drop(&mut self, sym: &'static str, done: &'static str) {
+        self.sym(sym);
+        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
+        self.jcc_local(CC_JE, done);
+        self.call_sym("ferra_free");
+        self.local(done);
+        self.ret();
+    }
+
+    /// `ferra_vec_new()`: allocate a 16-byte header, len = cap = 0.
+    fn emit_vec_new(&mut self) {
+        self.sym("ferra_vec_new");
+        self.mov_imm32_reg(RDI, 16);
+        self.call_sym("ferra_alloc");
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0xC7], 0, RAX, 0); // movq $0, (%rax)
+        self.u32(0);
+        self.mem_base(&[0xC7], 0, RAX, 8); // movq $0, 8(%rax)
+        self.u32(0);
+        self.ret();
+    }
+
+    /// `ferra_vec_push(vec in %rdi, elem in %rsi)`: append `elem`,
+    /// growing with `ferra_realloc` (doubling capacity, first
+    /// growth to 4) when full. Returns the (possibly moved) Vec.
+    fn emit_vec_push(&mut self) {
+        self.sym("ferra_vec_push");
+        self.mem_base(&[0x8B], RAX, RDI, 0); // mov (%rdi), %rax (len)
+        self.mem_base(&[0x8B], RCX, RDI, 8); // mov 8(%rdi), %rcx (cap)
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax
+        self.jcc_local(CC_JB, "vp_store"); // len < cap: no growth
+        self.rr(&[0x85], RCX, RCX); // test %rcx, %rcx
+        self.jcc_local(CC_JNE, "vp_double");
+        self.mov_imm32_reg(RCX, 4); // first growth: cap 4
+        self.jmp_local("vp_gotcap");
+        self.local("vp_double");
+        self.rr(&[0x01], RCX, RCX); // add %rcx, %rcx (cap *= 2)
+        self.local("vp_gotcap");
+        self.push_reg(RSI); // save elem
+        self.push_reg(RCX); // save new cap
+        self.push_reg(RDI); // save vec
+        self.rr(&[0x89], RCX, RAX); // mov %rcx, %rax
+        self.shift_imm8(4, RAX, 3); // shl $3, %rax (new_cap * 8)
+        self.imm8_reg(0, RAX, 16); // add $16, %rax (+ header)
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (realloc size)
+        self.call_sym("ferra_realloc");
+        self.pop_reg(RDI); // old vec (discard)
+        self.pop_reg(RCX); // new cap
+        self.pop_reg(RSI); // elem
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0x89], RCX, RAX, 8); // mov %rcx, 8(%rax) (cap)
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi (vec = new header)
+        self.local("vp_store");
+        self.mem_base(&[0x8B], RAX, RDI, 0); // mov (%rdi), %rax (len)
+        // mov %rsi, 16(%rdi,%rax,8): data[len] = elem
+        self.bytes(&[0x48, 0x89, 0xB4, 0xC7, 0x10, 0x00, 0x00, 0x00]);
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax
+        self.mem_base(&[0x89], RAX, RDI, 0); // mov %rax, (%rdi) (len += 1)
+        self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax (return vec)
+        self.ret();
+    }
+
+    /// `ferra_slice_new(data in %rdi, len in %rsi, start in %rdx,
+    /// end in %rcx)`: allocate a 16-byte box `[data + start*8,
+    /// end - start]` and return it. Panics (exit 101) unless
+    /// `start <= end <= len`.
+    fn emit_slice_new(&mut self) {
+        self.sym("ferra_slice_new");
+        self.rr(&[0x39], RSI, RCX); // cmp %rsi, %rcx (end > len?)
+        self.jcc_code(CC_JA, "ferra_panic_index");
+        self.rr(&[0x39], RCX, RDX); // cmp %rcx, %rdx (start > end?)
+        self.jcc_code(CC_JA, "ferra_panic_index");
+        self.push_reg(RDI); // save data
+        self.push_reg(RSI); // save len
+        self.push_reg(RDX); // save start
+        self.push_reg(RCX); // save end
+        self.mov_imm32_reg(RDI, 16);
+        self.call_sym("ferra_alloc");
+        self.pop_reg(RCX); // end
+        self.pop_reg(RDX); // start
+        self.pop_reg(RSI); // len
+        self.pop_reg(RDI); // data
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.rr(&[0x89], RDX, R8); // mov %rdx, %r8
+        self.shift_imm8(4, R8, 3); // shl $3, %r8 (start * 8)
+        self.rr(&[0x01], RDI, R8); // add %rdi, %r8 (data + start*8)
+        self.mem_base(&[0x89], R8, RAX, 0); // mov %r8, (%rax) (box[0])
+        self.rr(&[0x29], RDX, RCX); // sub %rdx, %rcx (end - start)
+        self.mem_base(&[0x89], RCX, RAX, 8); // mov %rcx, 8(%rax) (box[1])
+        self.ret();
+    }
+
+    /// `ferra_slice_of_array(data in %rdi, len in %rsi, start in
+    /// %rdx, end in %rcx)`: copy elements `[start, end)` of a stack
+    /// array into a heap box `[data_ptr:8][len:8][elems...]` and
+    /// return it. A stack array's elements live in temps *below*
+    /// the base slot, so element `i` is at `data - i*8` and is
+    /// copied in ascending order. Panics (exit 101) unless
+    /// `start <= end <= len`.
+    fn emit_slice_of_array(&mut self) {
+        self.sym("ferra_slice_of_array");
+        self.rr(&[0x39], RSI, RCX); // cmp %rsi, %rcx (end > len?)
+        self.jcc_code(CC_JA, "ferra_panic_index");
+        self.rr(&[0x39], RCX, RDX); // cmp %rcx, %rdx (start > end?)
+        self.jcc_code(CC_JA, "ferra_panic_index");
+        self.rr(&[0x89], RCX, RAX); // mov %rcx, %rax
+        self.rr(&[0x29], RDX, RAX); // sub %rdx, %rax (count = end - start)
+        self.push_reg(RDI); // save data
+        self.push_reg(RDX); // save start
+        self.push_reg(RAX); // save count
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi
+        self.shift_imm8(4, RDI, 3); // shl $3, %rdi (count * 8)
+        self.imm8_reg(0, RDI, 16); // add $16, %rdi (+ header)
+        self.call_sym("ferra_alloc");
+        self.pop_reg(RCX); // count
+        self.pop_reg(RDX); // start
+        self.pop_reg(RSI); // data
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0x8D], R8, RAX, 16); // lea 16(%rax), %r8
+        self.mem_base(&[0x89], R8, RAX, 0); // mov %r8, (%rax) (box[0])
+        self.mem_base(&[0x89], RCX, RAX, 8); // mov %rcx, 8(%rax) (box[1])
+        self.rr(&[0x89], RDX, R9); // mov %rdx, %r9
+        self.shift_imm8(4, R9, 3); // shl $3, %r9 (start * 8)
+        self.rr(&[0x29], R9, RSI); // sub %r9, %rsi (src = &elem[start])
+        self.mem_base(&[0x8D], RDI, RAX, 16); // lea 16(%rax), %rdi (dst)
+        self.rr(&[0x85], RCX, RCX); // test %rcx, %rcx
+        self.jcc_local(CC_JE, "soa_done");
+        self.local("soa_loop");
+        self.mem_base(&[0x8B], R10, RSI, 0); // mov (%rsi), %r10
+        self.mem_base(&[0x89], R10, RDI, 0); // mov %r10, (%rdi)
+        self.imm8_reg(5, RSI, 8); // sub $8, %rsi (next stack slot down)
+        self.imm8_reg(0, RDI, 8); // add $8, %rdi (next heap slot up)
+        self.reg_op(&[0xFF], 1, RCX); // dec %rcx
+        self.jcc_local(CC_JNE, "soa_loop");
+        self.local("soa_done");
+        self.ret();
+    }
+
+    /// `ferra_enum_new(tag in %rdi, payload in %rsi) -> %rax`:
+    /// allocate a 16-byte box `[tag:8][payload:8]` (Phase 7).
+    fn emit_enum_new(&mut self) {
+        self.sym("ferra_enum_new");
+        self.push_reg(RDI); // save tag
+        self.push_reg(RSI); // save payload
+        self.mov_imm32_reg(RDI, 16);
+        self.call_sym("ferra_alloc");
+        self.pop_reg(RSI); // payload
+        self.pop_reg(RCX); // tag
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax) (tag)
+        self.mem_base(&[0x89], RSI, RAX, 8); // mov %rsi, 8(%rax) (payload)
+        self.ret();
+    }
+
+    /// `ferra_drop_vec_string(vec in %rdi)`: drop every element
+    /// `String`, then free the Vec header (tail-jump). A null
+    /// pointer is a no-op (Phase 7).
+    fn emit_drop_vec_string(&mut self) {
+        self.sym("ferra_drop_vec_string");
+        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
+        self.jcc_local(CC_JE, "dvs_done");
+        self.push_reg(RDI); // save vec
+        self.mem_base(&[0x8B], RCX, RDI, 0); // mov (%rdi), %rcx (len)
+        self.mem_base(&[0x8D], RSI, RDI, 16); // lea 16(%rdi), %rsi (data)
+        self.rr(&[0x85], RCX, RCX); // test %rcx, %rcx
+        self.jcc_local(CC_JE, "dvs_free");
+        self.local("dvs_loop");
+        self.mem_base(&[0x8B], RDI, RSI, 0); // mov (%rsi), %rdi (elem)
+        self.push_reg(RCX); // save counter
+        self.push_reg(RSI); // save data ptr
+        self.call_sym("ferra_drop_string");
+        self.pop_reg(RSI);
+        self.pop_reg(RCX);
+        self.imm8_reg(0, RSI, 8); // add $8, %rsi (next element)
+        self.reg_op(&[0xFF], 1, RCX); // dec %rcx
+        self.jcc_local(CC_JNE, "dvs_loop");
+        self.local("dvs_free");
+        self.pop_reg(RDI); // vec
+        self.jmp_code("ferra_drop_vec"); // free the header
+        self.local("dvs_done");
+        self.ret();
+    }
+
+    /// `ferra_string_from_cstr(ptr in %rdi) -> %rax`: like
+    /// `ferra_string_from`, but the source is a NUL-terminated C
+    /// string: measure it first (`cmpb $0, (%rdi,%rax)`), then
+    /// allocate len + 8 and copy (Phase 7).
+    fn emit_string_from_cstr(&mut self) {
+        self.sym("ferra_string_from_cstr");
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (len = 0)
+        self.local("fsc_loop");
+        self.bytes(&[0x80, 0x3C, 0x07, 0x00]); // cmpb $0, (%rdi,%rax)
+        self.jcc_local(CC_JE, "fsc_got");
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax
+        self.jmp_local("fsc_loop");
+        self.local("fsc_got");
+        self.push_reg(RDI); // save src
+        self.push_reg(RAX); // save len
+        self.mem_base(&[0x8D], RDI, RAX, 8); // lea 8(%rax), %rdi
+        self.call_sym("ferra_alloc");
+        self.pop_reg(RCX); // len
+        self.pop_reg(RSI); // src
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax) (length)
+        self.mem_base(&[0x8D], RDI, RAX, 8); // lea 8(%rax), %rdi (dst)
+        self.bytes(&[0xF3, 0xA4]); // rep movsb
+        self.mem_base(&[0x8D], RAX, RAX, 8); // lea 8(%rax), %rax
+        self.ret();
+    }
+
+    /// `ferra_args() -> %rax`: build a `Vec<String>` from the
+    /// argc/argv saved by `_start` (Phase 7). The loop state lives
+    /// in callee-saved registers (vec in %rbx, argc in %r12, argv
+    /// in %r13, counter in %r14) because the helpers clobber the
+    /// caller-saved ones.
+    fn emit_args(&mut self) {
+        self.sym("ferra_args");
+        self.push_reg(RBX);
+        self.push_reg(R12);
+        self.push_reg(R13);
+        self.push_reg(R14);
+        self.call_sym("ferra_vec_new");
+        self.rr(&[0x89], RAX, RBX); // mov %rax, %rbx (vec)
+        self.load_rip(R12, "ferra_argc");
+        self.load_rip(R13, "ferra_argv");
+        self.mov_imm32_reg(R14, 0); // i = 0
+        self.local("fa_loop");
+        self.rr(&[0x39], R12, R14); // cmp %r12, %r14
+        self.jcc_local(CC_JAE, "fa_done");
+        // argv[i]: rax = i * 8 + argv; rdi = [rax].
+        self.rr(&[0x89], R14, RAX); // mov %r14, %rax
+        self.shift_imm8(4, RAX, 3); // shl $3, %rax
+        self.rr(&[0x01], R13, RAX); // add %r13, %rax
+        self.mem_base(&[0x8B], RDI, RAX, 0); // mov (%rax), %rdi
+        self.call_sym("ferra_string_from_cstr");
+        self.rr(&[0x89], RAX, RSI); // elem = String
+        self.rr(&[0x89], RBX, RDI); // vec
+        self.call_sym("ferra_vec_push");
+        self.rr(&[0x89], RAX, RBX); // vec (may have moved)
+        self.reg_op(&[0xFF], 0, R14); // inc %r14
+        self.jmp_local("fa_loop");
+        self.local("fa_done");
+        self.rr(&[0x89], RBX, RAX);
+        self.pop_reg(R14);
+        self.pop_reg(R13);
+        self.pop_reg(R12);
+        self.pop_reg(RBX);
+        self.ret();
+    }
+
+    /// `ferra_read_to_string(path: &str in %rdi) -> %rax`: read a
+    /// whole file into a `Result<String, String>` box — `Ok` (tag
+    /// 0) with the contents, `Err` (tag 1) with "cannot open file"
+    /// / "cannot read file" (Phase 7). Frame-based helper; slots
+    /// (from %rbp): -8 fd, -16 buf, -24 cap, -32 len, -40 path_len,
+    /// -48 pathbuf, -56 path. The path is copied to a
+    /// NUL-terminated buffer first; the file buffer has an 8-byte
+    /// length-prefix room at its front and grows by doubling from a
+    /// 4096-byte capacity.
+    fn emit_read_to_string(&mut self) {
+        self.sym("ferra_read_to_string");
+        self.b(0x55); // push %rbp
+        self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+        self.imm8_reg(5, RSP, 64); // sub $64, %rsp
+        self.mem_rbp(&[0x89], RDI, -56); // mov %rdi, -56(%rbp) (path)
+        self.mem_base(&[0x8B], RAX, RDI, -8); // mov -8(%rdi), %rax (len)
+        self.mem_rbp(&[0x89], RAX, -40); // mov %rax, -40(%rbp) (path_len)
+        self.mem_base(&[0x8D], RDI, RAX, 1); // lea 1(%rax), %rdi (len+1)
+        self.call_sym("ferra_alloc");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_rbp(&[0x89], RAX, -48); // pathbuf
+        self.mem_rbp(&[0x8B], RSI, -56); // src = path
+        self.rr(&[0x89], RAX, RDI); // dst = pathbuf
+        self.mem_rbp(&[0x8B], RCX, -40); // len
+        self.bytes(&[0xF3, 0xA4]); // rep movsb
+        self.bytes(&[0xC6, 0x07, 0x00]); // movb $0, (%rdi) (NUL)
+        self.mem_rbp(&[0x8B], RDI, -48); // open(pathbuf, O_RDONLY)
+        self.bytes(&[0x31, 0xF6]); // xor %esi, %esi
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
+        self.mov_imm32_reg(RAX, 2); // SYS_open
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JS, "frs_open_err");
+        self.mem_rbp(&[0x89], RAX, -8); // fd
+        self.mov_imm32_reg(RDI, 4104); // alloc(4096 + 8)
+        self.call_sym("ferra_alloc");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_rbp(&[0x89], RAX, -16); // buf
+        self.mem_rbp(&[0xC7], 0, -24);
+        self.u32(4096); // movq $4096, -24(%rbp) (cap)
+        self.mem_rbp(&[0xC7], 0, -32);
+        self.u32(0); // movq $0, -32(%rbp) (len)
+        self.local("frs_loop");
+        self.mem_rbp(&[0x8B], RAX, -32); // len
+        self.mem_rbp(&[0x3B], RAX, -24); // cmp -24(%rbp), %rax
+        self.jcc_local(CC_JNE, "frs_read");
+        self.mem_rbp(&[0x8B], RDI, -16); // buf
+        self.mem_rbp(&[0x8B], RAX, -24); // cap
+        self.rr(&[0x01], RAX, RAX); // add %rax, %rax (cap *= 2)
+        self.mem_rbp(&[0x89], RAX, -24); // cap = cap*2
+        self.mem_base(&[0x8D], RSI, RAX, 8); // lea 8(%rax), %rsi (size)
+        self.call_sym("ferra_realloc");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_rbp(&[0x89], RAX, -16); // buf
+        self.local("frs_read");
+        self.mem_rbp(&[0x8B], RDI, -8); // fd
+        self.mem_rbp(&[0x8B], RSI, -16); // buf
+        self.imm8_reg(0, RSI, 8); // add $8, %rsi
+        self.mem_rbp(&[0x03], RSI, -32); // add -32(%rbp), %rsi (buf+8+len)
+        self.mem_rbp(&[0x8B], RDX, -24); // cap
+        self.mem_rbp(&[0x2B], RDX, -32); // sub -32(%rbp), %rdx (cap-len)
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (SYS_read = 0)
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JE, "frs_done"); // EOF
+        self.jcc_local(CC_JS, "frs_read_err");
+        self.mem_rbp(&[0x01], RAX, -32); // add %rax, -32(%rbp) (len += n)
+        self.jmp_local("frs_loop");
+        self.local("frs_done");
+        self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
+        self.mov_imm32_reg(RAX, 3); // SYS_close
+        self.syscall();
+        self.mem_rbp(&[0x8B], RDI, -48); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RAX, -16); // buf
+        self.mem_rbp(&[0x8B], RCX, -32); // len
+        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax) ([buf] = len)
+        self.mem_base(&[0x8D], RSI, RAX, 8); // lea 8(%rax), %rsi (payload)
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (tag 0 = Ok)
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("frs_open_err");
+        self.mem_rbp(&[0x8B], RDI, -48); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_open_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("frs_read_err");
+        self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
+        self.mov_imm32_reg(RAX, 3); // SYS_close
+        self.syscall();
+        self.mem_rbp(&[0x8B], RDI, -16); // free(buf)
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RDI, -48); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_read_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser;
+
+    fn ir_for(src: &str) -> IrProgram {
+        let prog = parser::parse(src).unwrap();
+        lower(&prog).unwrap()
+    }
+
+    #[test]
+    fn encoder_mov_imm64_and_ret() {
+        let mut e = Emitter::new();
+        e.mov_imm64_reg(RAX, 42);
+        e.ret();
+        assert_eq!(
+            e.code,
+            [0x48, 0xB8, 42, 0, 0, 0, 0, 0, 0, 0, 0xC3]
+        );
+    }
+
+    #[test]
+    fn encoder_stack_slots_use_disp8_then_disp32() {
+        let mut e = Emitter::new();
+        e.mov_slot_to_reg(0, RAX); // -8(%rbp): disp8
+        e.mov_slot_to_reg(15, RAX); // -128(%rbp): disp8
+        e.mov_slot_to_reg(16, RAX); // -136(%rbp): disp32
+        assert_eq!(&e.code[0..4], [0x48, 0x8B, 0x45, 0xF8]);
+        assert_eq!(&e.code[4..8], [0x48, 0x8B, 0x45, 0x80]);
+        assert_eq!(
+            &e.code[8..15],
+            [0x48, 0x8B, 0x85, 0x78, 0xFF, 0xFF, 0xFF]
+        );
+    }
+
+    #[test]
+    fn encoder_add_sequence() {
+        let mut e = Emitter::new();
+        e.mov_slot_to_reg(1, RAX);
+        e.mem_rbp(&[0x03], RAX, Emitter::slot_disp(2)); // add -24(%rbp), %rax
+        e.mov_reg_to_slot(RAX, 3);
+        assert_eq!(
+            e.code,
+            [
+                0x48, 0x8B, 0x45, 0xF0, // mov -16(%rbp), %rax
+                0x48, 0x03, 0x45, 0xE8, // add -24(%rbp), %rax
+                0x48, 0x89, 0x45, 0xE0, // mov %rax, -32(%rbp)
+            ]
+        );
+    }
+
+    #[test]
+    fn elf_header_and_entry_for_const_main() {
+        let ir = ir_for("fn main() -> i32 { 42 }");
+        let elf = emit(&ir).unwrap();
+        assert_eq!(&elf[0..4], b"\x7FELF");
+        assert_eq!(elf[4], 2); // 64-bit
+        assert_eq!(elf[5], 1); // little-endian
+        assert_eq!(u16::from_le_bytes([elf[16], elf[17]]), 2); // ET_EXEC
+        assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 62); // x86-64
+        let entry = u64::from_le_bytes(elf[24..32].try_into().unwrap());
+        assert_eq!(entry, BASE + TEXT_OFF);
+        // e_phnum == 1, no section headers.
+        assert_eq!(u16::from_le_bytes([elf[56], elf[57]]), 1);
+        assert_eq!(u64::from_le_bytes(elf[40..48].try_into().unwrap()), 0);
+        // Phase 7: the single segment is R+W+X (p_flags at offset 68)
+        // so the `ferra_argc`/`ferra_argv` quads in .rodata are writable.
+        assert_eq!(u32::from_le_bytes(elf[68..72].try_into().unwrap()), 7);
+        // `_start` now saves argc/argv first: `mov (%rsp), %rax`
+        // (48 8B 04 24), then two RIP-relative stores, then
+        // `lea 8(%rsp), %rax`, then `call main` (E8 rel32) at
+        // TEXT_OFF + 23.
+        assert_eq!(&elf[TEXT_OFF as usize..TEXT_OFF as usize + 4], [0x48, 0x8B, 0x04, 0x24]);
+        assert_eq!(elf[TEXT_OFF as usize + 23], 0xE8);
+        // The imm64 42 of `mov $42, %rax` is in .text.
+        assert!(elf
+            .windows(10)
+            .any(|w| w == [0x48, 0xB8, 42, 0, 0, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn rodata_holds_length_prefixed_strings() {
+        let ir = ir_for("fn main() { println!(\"hi\"); }");
+        let elf = emit(&ir).unwrap();
+        // Length prefix 2 followed by 'h', 'i'.
+        let pos = elf
+            .windows(10)
+            .position(|w| w == [2, 0, 0, 0, 0, 0, 0, 0, b'h', b'i']);
+        assert!(pos.is_some(), "rodata string not found");
+        // Runtime constants are present too.
+        assert!(elf.windows(4).any(|w| w == b"true"));
+        assert!(elf.windows(5).any(|w| w == b"false"));
+    }
+
+    #[test]
+    fn missing_main_is_an_error_not_a_bad_binary() {
+        // `ir::lower` already rejects a missing `main`, so build the
+        // IR by hand: `emit` must still refuse to produce a binary
+        // whose `_start` calls a function that does not exist.
+        let ir = IrProgram {
+            fns: vec![IrFn {
+                name: "f".to_string(),
+                params: vec![],
+                param_temps: vec![],
+                ret: IrTy::Int,
+                instrs: vec![
+                    IrInstr::Const { dest: 0, val: 1 },
+                    IrInstr::Return { src: Some(0) },
+                ],
+                ntemps: 1,
+            }],
+            strings: vec![],
+        };
+        assert!(emit(&ir).is_err());
+    }
+
+    #[test]
+    fn calls_and_jumps_resolve() {
+        // A recursive function exercises call + conditional-jump fixups.
+        let ir = ir_for(
+            "fn fib(n: i32) -> i32 { if n <= 1 { return n; } return fib(n - 1) + fib(n - 2); }
+             fn main() { println!(\"{}\", fib(10)); }",
+        );
+        let elf = emit(&ir).unwrap();
+        assert_eq!(&elf[0..4], b"\x7FELF");
+        // No unresolved fixup may survive: every rel32 in .text must
+        // point inside the file (a zero rel32 from an unpatched
+        // placeholder would jump to the next instruction, which for
+        // a `call main` at _start would be harmless-looking but
+        // wrong — so check the call target explicitly instead).
+        let start = TEXT_OFF as usize;
+        // Phase 7: `call main` is at _start + 23 (after the
+        // argc/argv save), so its rel32 is at start + 24.
+        let rel = i32::from_le_bytes(elf[start + 24..start + 28].try_into().unwrap());
+        let target = (BASE + TEXT_OFF) as i64 + 23 + 5 + rel as i64;
+        // The call target must be the `main` function, i.e. at or
+        // past _start's own 40 bytes.
+        assert!(target >= (BASE + TEXT_OFF) as i64 + 40);
+    }
+}

@@ -1,0 +1,10 @@
+// Constant folding — Phase 8. Integer-literal arithmetic folds to
+// a single constant in the IR; division by zero is NOT folded, so
+// it still panics at runtime (exit 101) instead of disappearing.
+fn main() {
+    println!("{}", 1 + 2 * 3);
+    println!("{}", (10 - 4) / 2);
+    println!("{}", 7 % 3);
+    println!("{}", 2 < 3);
+    println!("{}", -5 + 8);
+}

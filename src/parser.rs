@@ -4,6 +4,7 @@
 
 use crate::ast::*;
 use crate::lexer::{lex, Token, TokenKind};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
@@ -19,7 +20,21 @@ impl std::fmt::Display for ParseError {
 }
 impl std::error::Error for ParseError {}
 
+/// The `fn name<...>(params) -> Ret` header, shared by free
+/// functions, `impl` methods and `trait` method signatures.
+struct FnHeader {
+    name: String,
+    type_params: Vec<String>,
+    params: Vec<Param>,
+    ret: Option<Type>,
+    line: usize,
+    col: usize,
+}
+
 /// Parse Ferra source text: lex, then parse the token stream.
+/// Kept as the public entry point for tests and embedders; the CLI uses
+/// `parse_tokens` via `parse_file` in main.rs.
+#[allow(dead_code)]
 pub fn parse(src: &str) -> Result<Program, ParseError> {
     let tokens = lex(src).map_err(|e| ParseError {
         message: e.message,
@@ -65,12 +80,19 @@ fn describe(kind: &TokenKind) -> String {
         TokenKind::KwUnsafe => "'unsafe'".into(),
         TokenKind::KwPub => "'pub'".into(),
         TokenKind::KwMod => "'mod'".into(),
+        TokenKind::KwImpl => "'impl'".into(),
+        TokenKind::KwTrait => "'trait'".into(),
         TokenKind::Plus => "'+'".into(),
         TokenKind::Minus => "'-'".into(),
         TokenKind::Star => "'*'".into(),
         TokenKind::Slash => "'/'".into(),
         TokenKind::Percent => "'%'".into(),
         TokenKind::Eq => "'='".into(),
+        TokenKind::PlusEq => "'+='".into(),
+        TokenKind::MinusEq => "'-='".into(),
+        TokenKind::StarEq => "'*='".into(),
+        TokenKind::SlashEq => "'/='".into(),
+        TokenKind::PercentEq => "'%='".into(),
         TokenKind::EqEq => "'=='".into(),
         TokenKind::NotEq => "'!='".into(),
         TokenKind::Lt => "'<'".into(),
@@ -212,22 +234,108 @@ impl Parser {
 
     pub fn parse_program(&mut self) -> Result<Program, ParseError> {
         let mut items = Vec::new();
+        let mut visibility = HashMap::new();
         while !self.check(&TokenKind::Eof) {
-            // `pub` is allowed before any item; the AST has no pub field.
-            if self.check(&TokenKind::KwPub) {
+            // `pub` is allowed before any item; it is recorded in
+            // the program's visibility map (Phase 7 modules).
+            let is_pub = if self.check(&TokenKind::KwPub) {
                 self.advance();
-            }
+                true
+            } else {
+                false
+            };
             match self.peek_kind() {
-                TokenKind::KwFn => items.push(Item::Fn(self.parse_fn()?)),
-                TokenKind::KwStruct => items.push(Item::Struct(self.parse_struct()?)),
-                TokenKind::KwEnum => items.push(Item::Enum(self.parse_enum()?)),
-                TokenKind::KwConst => items.push(Item::Const(self.parse_const()?)),
-                TokenKind::KwMod => {
-                    let tok = self.peek().clone();
-                    return self.err_at(
-                        "modules are not implemented until Phase 7".to_string(),
-                        &tok,
+                TokenKind::KwFn => {
+                    let f = self.parse_fn()?;
+                    visibility.insert(
+                        f.name.clone(),
+                        ItemVis {
+                            module: String::new(),
+                            public: is_pub,
+                        },
                     );
+                    items.push(Item::Fn(f))
+                }
+                TokenKind::KwStruct => {
+                    let s = self.parse_struct()?;
+                    visibility.insert(
+                        s.name.clone(),
+                        ItemVis {
+                            module: String::new(),
+                            public: is_pub,
+                        },
+                    );
+                    items.push(Item::Struct(s))
+                }
+                TokenKind::KwEnum => {
+                    let e = self.parse_enum()?;
+                    visibility.insert(
+                        e.name.clone(),
+                        ItemVis {
+                            module: String::new(),
+                            public: is_pub,
+                        },
+                    );
+                    items.push(Item::Enum(e))
+                }
+                TokenKind::KwConst => {
+                    let c = self.parse_const()?;
+                    visibility.insert(
+                        c.name.clone(),
+                        ItemVis {
+                            module: String::new(),
+                            public: is_pub,
+                        },
+                    );
+                    items.push(Item::Const(c))
+                }
+                TokenKind::KwImpl => {
+                    // Phase 8: `impl Type { ... }` / `impl Trait for Type`.
+                    let imp = self.parse_impl()?;
+                    // Visibility is recorded per method, under the
+                    // generated free-function name the expansion pass
+                    // will use (see `expand.rs` / `method_fn_name`).
+                    if let Item::Impl { target, methods, .. } = &imp {
+                        for m in methods {
+                            visibility.insert(
+                                method_fn_name(target, &m.name),
+                                ItemVis {
+                                    module: String::new(),
+                                    public: is_pub,
+                                },
+                            );
+                        }
+                    }
+                    items.push(imp)
+                }
+                TokenKind::KwTrait => {
+                    let tr = self.parse_trait()?;
+                    if let Item::Trait { name, .. } = &tr {
+                        visibility.insert(
+                            name.clone(),
+                            ItemVis {
+                                module: String::new(),
+                                public: is_pub,
+                            },
+                        );
+                    }
+                    items.push(tr)
+                }
+                TokenKind::KwMod => {
+                    // Phase 7: `mod foo;` loads `foo.fer` from the
+                    // same directory as the current file (resolved
+                    // by the module loader, not here). An inline
+                    // module body is not supported.
+                    self.advance(); // 'mod'
+                    let (name, line, _) = self.expect_ident()?;
+                    if self.check(&TokenKind::LBrace) {
+                        return self.err(
+                            "inline module bodies are not supported; write `mod foo;` and put the code in `foo.fer`"
+                                .to_string(),
+                        );
+                    }
+                    self.expect(&TokenKind::Semi, "';'")?;
+                    items.push(Item::Mod { name, line });
                 }
                 _ => {
                     let found = describe(self.peek_kind());
@@ -235,20 +343,60 @@ impl Parser {
                 }
             }
         }
-        Ok(Program { items })
+        Ok(Program { items, visibility })
     }
 
     fn parse_fn(&mut self) -> Result<FnItem, ParseError> {
+        let h = self.parse_fn_header(None, false)?;
+        let body = self.parse_block()?;
+        Ok(FnItem {
+            name: h.name,
+            type_params: h.type_params,
+            params: h.params,
+            ret: h.ret,
+            body,
+            line: h.line,
+            col: h.col,
+        })
+    }
+
+    /// Parse a `fn` header. `self_ty` is `Some(target)` inside an
+    /// `impl` block, so `self` / `&self` / `&mut self` get the right
+    /// receiver type; `in_trait` is true for a `trait` method
+    /// signature (no body, `self` gets a placeholder type — trait
+    /// items are dropped by the expansion pass before typechecking).
+    fn parse_fn_header(
+        &mut self,
+        self_ty: Option<Type>,
+        in_trait: bool,
+    ) -> Result<FnHeader, ParseError> {
         let fn_tok = self.expect(&TokenKind::KwFn, "'fn'")?;
         let (name, _, _) = self.expect_ident()?;
+        // Phase 8: generic parameters `fn id<T>(x: T) -> T`.
+        let mut type_params = Vec::new();
+        if self.check(&TokenKind::Lt) {
+            if in_trait {
+                return self.err(
+                    "generic trait methods are not supported in v1.0".to_string(),
+                );
+            }
+            self.advance();
+            loop {
+                let (tp, _, _) = self.expect_ident()?;
+                type_params.push(tp);
+                if self.check(&TokenKind::Comma) {
+                    self.advance();
+                    continue;
+                }
+                break;
+            }
+            self.expect_gt()?;
+        }
         self.expect(&TokenKind::LParen, "'('")?;
         let mut params = Vec::new();
         if !self.check(&TokenKind::RParen) {
             loop {
-                let (pname, _, _) = self.expect_ident()?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let ty = self.parse_type()?;
-                params.push(Param { name: pname, ty });
+                params.push(self.parse_param(self_ty.as_ref(), in_trait)?);
                 if self.check(&TokenKind::Comma) {
                     self.advance();
                     if self.check(&TokenKind::RParen) {
@@ -266,20 +414,181 @@ impl Parser {
         } else {
             None
         };
-        let body = self.parse_block()?;
-        Ok(FnItem {
+        Ok(FnHeader {
             name,
+            type_params,
             params,
             ret,
-            body,
             line: fn_tok.line,
             col: fn_tok.col,
+        })
+    }
+
+    /// One parameter. Handles the `self` forms (`self`, `&self`,
+    /// `&mut self`, `self: Type`) when inside an `impl` block or a
+    /// `trait`; otherwise parses a plain `name: Type` parameter (a
+    /// free function may still have a parameter literally named
+    /// `self`, parsed the plain way).
+    fn parse_param(
+        &mut self,
+        self_ty: Option<&Type>,
+        in_trait: bool,
+    ) -> Result<Param, ParseError> {
+        // `&self` / `&mut self`.
+        let amp_self = self.check(&TokenKind::Amp)
+            && (matches!(self.peek_at(1).kind, TokenKind::Ident(ref s) if s == "self")
+                || (matches!(self.peek_at(1).kind, TokenKind::KwMut)
+                    && matches!(self.peek_at(2).kind, TokenKind::Ident(ref s) if s == "self")));
+        if amp_self {
+            self.advance(); // '&'
+            let mutable = if self.check(&TokenKind::KwMut) {
+                self.advance();
+                true
+            } else {
+                false
+            };
+            let (name, _, _) = self.expect_ident()?;
+            let inner = match self_ty {
+                Some(t) => t.clone(),
+                None => Type::Named("__Self".to_string(), vec![]),
+            };
+            return Ok(Param {
+                name,
+                ty: Type::Ref {
+                    mutable,
+                    inner: Box::new(inner),
+                },
+            });
+        }
+        // Bare `self` (or `self: Type`).
+        if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "self")
+            && (self_ty.is_some() || in_trait)
+            && matches!(
+                self.peek_at(1).kind,
+                TokenKind::Comma | TokenKind::RParen | TokenKind::Colon
+            )
+        {
+            let (name, _, _) = self.expect_ident()?;
+            if self.check(&TokenKind::Colon) {
+                self.advance();
+                let ty = self.parse_type()?;
+                return Ok(Param { name, ty });
+            }
+            let ty = match self_ty {
+                Some(t) => t.clone(),
+                None => Type::Named("__Self".to_string(), vec![]),
+            };
+            return Ok(Param { name, ty });
+        }
+        let (pname, _, _) = self.expect_ident()?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        let ty = self.parse_type()?;
+        Ok(Param { name: pname, ty })
+    }
+
+    /// Parse `impl [Trait for] Type { fn ... }` (Phase 8).
+    fn parse_impl(&mut self) -> Result<Item, ParseError> {
+        let impl_tok = self.expect(&TokenKind::KwImpl, "'impl'")?;
+        let first = self.parse_type()?;
+        let (trait_name, target) = if self.check(&TokenKind::KwFor) {
+            self.advance(); // 'for'
+            let name = match &first {
+                Type::Named(n, args) if args.is_empty() => n.clone(),
+                _ => {
+                    return self.err(
+                        "a trait name in `impl Trait for Type` must be a plain identifier"
+                            .to_string(),
+                    )
+                }
+            };
+            let target = self.parse_type()?;
+            (Some(name), target)
+        } else {
+            (None, first)
+        };
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut methods = Vec::new();
+        while !self.check(&TokenKind::RBrace) {
+            if self.check(&TokenKind::Eof) {
+                return self.err("expected '}', found end of file".to_string());
+            }
+            // `pub` is allowed (and ignored) before a method.
+            if self.check(&TokenKind::KwPub) {
+                self.advance();
+            }
+            let h = self.parse_fn_header(Some(target.clone()), false)?;
+            let body = self.parse_block()?;
+            methods.push(FnItem {
+                name: h.name,
+                type_params: h.type_params,
+                params: h.params,
+                ret: h.ret,
+                body,
+                line: h.line,
+                col: h.col,
+            });
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(Item::Impl {
+            target,
+            trait_name,
+            methods,
+            line: impl_tok.line,
+        })
+    }
+
+    /// Parse `trait Name { fn sig; ... }` (Phase 8). Method bodies
+    /// are not supported in v1.0.
+    fn parse_trait(&mut self) -> Result<Item, ParseError> {
+        let trait_tok = self.expect(&TokenKind::KwTrait, "'trait'")?;
+        let (name, _, _) = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut methods = Vec::new();
+        while !self.check(&TokenKind::RBrace) {
+            if self.check(&TokenKind::Eof) {
+                return self.err("expected '}', found end of file".to_string());
+            }
+            let h = self.parse_fn_header(None, true)?;
+            if self.check(&TokenKind::LBrace) {
+                return self.err(
+                    "trait methods with a default body are not supported in v1.0; write the signature followed by `;`"
+                        .to_string(),
+                );
+            }
+            self.expect(&TokenKind::Semi, "';'")?;
+            methods.push(TraitMethod {
+                name: h.name,
+                params: h.params,
+                ret: h.ret,
+                line: h.line,
+            });
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(Item::Trait {
+            name,
+            methods,
+            line: trait_tok.line,
         })
     }
 
     fn parse_struct(&mut self) -> Result<StructItem, ParseError> {
         self.expect(&TokenKind::KwStruct, "'struct'")?;
         let (name, _, _) = self.expect_ident()?;
+        // Phase 8: generic parameters `struct Box2<T> { ... }`.
+        let mut type_params = Vec::new();
+        if self.check(&TokenKind::Lt) {
+            self.advance();
+            loop {
+                let (tp, _, _) = self.expect_ident()?;
+                type_params.push(tp);
+                if self.check(&TokenKind::Comma) {
+                    self.advance();
+                    continue;
+                }
+                break;
+            }
+            self.expect_gt()?;
+        }
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut fields = Vec::new();
         while !self.check(&TokenKind::RBrace) {
@@ -301,7 +610,11 @@ impl Parser {
             return self.err(format!("expected ',' or '}}', found {found}"));
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
-        Ok(StructItem { name, fields })
+        Ok(StructItem {
+            name,
+            type_params,
+            fields,
+        })
     }
 
     fn parse_enum(&mut self) -> Result<EnumItem, ParseError> {
@@ -369,6 +682,16 @@ impl Parser {
 
     fn parse_type(&mut self) -> Result<Type, ParseError> {
         match self.peek_kind().clone() {
+            // Phase 8: raw pointers are not supported in v1.0, even
+            // inside `unsafe` blocks — there is no raw-pointer
+            // codegen yet, so `*const T` / `*mut T` is a parse error
+            // with a clear message rather than a miscompile.
+            TokenKind::Star => {
+                self.err(
+                    "raw pointers (`*const T` / `*mut T`) are not supported in v1.0, even inside `unsafe` blocks; use `&T` / `&mut T` instead"
+                        .to_string(),
+                )
+            }
             TokenKind::Amp => {
                 self.advance();
                 let mutable = if self.check(&TokenKind::KwMut) {
@@ -511,6 +834,8 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
+        // Line of the statement's first token, for located errors.
+        let stmt_line = self.peek().line;
         match self.peek_kind().clone() {
             TokenKind::KwLet => {
                 let let_tok = self.advance();
@@ -546,16 +871,16 @@ impl Parser {
                 self.advance();
                 if self.check(&TokenKind::Semi) {
                     self.advance();
-                    return Ok(Stmt::Return(None));
+                    return Ok(Stmt::Return(None, stmt_line));
                 }
                 if self.check(&TokenKind::RBrace) {
-                    return Ok(Stmt::Return(None));
+                    return Ok(Stmt::Return(None, stmt_line));
                 }
                 let expr = self.parse_expr()?;
                 if self.check(&TokenKind::Semi) {
                     self.advance();
                 }
-                Ok(Stmt::Return(Some(expr)))
+                Ok(Stmt::Return(Some(expr), stmt_line))
             }
             TokenKind::KwBreak => {
                 self.advance();
@@ -573,13 +898,37 @@ impl Parser {
             }
             _ => {
                 let expr = self.parse_expr()?;
+                // Assignment is a statement, not an expression: after the
+                // target expression, `=` or a compound operator (`+=` etc.)
+                // starts an assignment. `==` is already consumed by the
+                // expression parser as a comparison, so it cannot reach here.
+                let assign_op = match self.peek_kind() {
+                    TokenKind::Eq => Some(AssignOp::Assign),
+                    TokenKind::PlusEq => Some(AssignOp::AddAssign),
+                    TokenKind::MinusEq => Some(AssignOp::SubAssign),
+                    TokenKind::StarEq => Some(AssignOp::MulAssign),
+                    TokenKind::SlashEq => Some(AssignOp::DivAssign),
+                    TokenKind::PercentEq => Some(AssignOp::ModAssign),
+                    _ => None,
+                };
+                if let Some(op) = assign_op {
+                    self.advance();
+                    let value = self.parse_expr()?;
+                    self.expect(&TokenKind::Semi, "';'")?;
+                    return Ok(Stmt::Assign {
+                        target: Box::new(expr),
+                        op,
+                        value,
+                        line: stmt_line,
+                    });
+                }
                 let has_semi = if self.check(&TokenKind::Semi) {
                     self.advance();
                     true
                 } else {
                     false
                 };
-                Ok(Stmt::Expr(expr, has_semi))
+                Ok(Stmt::Expr(expr, has_semi, stmt_line))
             }
         }
     }
@@ -759,20 +1108,88 @@ impl Parser {
                 }
                 TokenKind::Dot => {
                     self.advance();
-                    let (name, _, _) = self.expect_ident()?;
+                    // Field names are identifiers (`p.x`); tuple indices
+                    // are integers (`t.0`), lexed as Int tokens.
+                    let name = match self.peek_kind().clone() {
+                        TokenKind::Ident(s) => {
+                            self.advance();
+                            s
+                        }
+                        TokenKind::Int(s) => {
+                            self.advance();
+                            s
+                        }
+                        _ => {
+                            let found = describe(self.peek_kind());
+                            return self.err(format!(
+                                "expected field name, found {found}"
+                            ));
+                        }
+                    };
                     expr = Expr::Field {
                         base: Box::new(expr),
                         name,
                     };
                 }
+                TokenKind::LBrace => {
+                    // Struct literal `Point { x: 1, y: 2 }` — only when the
+                    // current expression is a bare identifier path and the
+                    // brace opens with `field:`. Otherwise the `{` belongs
+                    // to the enclosing `if`/`match`/`while`/`for` block, so
+                    // leave it alone: `match s { 0 => ... }` and
+                    // `if p { ... }` must not be misread as literals.
+                    if !matches!(expr, Expr::Ident(_)) {
+                        break;
+                    }
+                    let is_struct_lit = matches!(
+                        (
+                            self.peek_at(1).kind.clone(),
+                            self.peek_at(2).kind.clone()
+                        ),
+                        (TokenKind::Ident(_), TokenKind::Colon)
+                    );
+                    if !is_struct_lit {
+                        break;
+                    }
+                    let name = match &expr {
+                        Expr::Ident(n) => n.clone(),
+                        _ => unreachable!(),
+                    };
+                    self.advance(); // '{'
+                    let mut fields = Vec::new();
+                    if !self.check(&TokenKind::RBrace) {
+                        loop {
+                            let (fname, _, _) = self.expect_ident()?;
+                            self.expect(&TokenKind::Colon, "':'")?;
+                            let fexpr = self.parse_expr()?;
+                            fields.push((fname, fexpr));
+                            if self.check(&TokenKind::Comma) {
+                                self.advance();
+                                if self.check(&TokenKind::RBrace) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RBrace, "'}'")?;
+                    expr = Expr::Struct { name, fields };
+                }
                 TokenKind::Question => {
-                    // `?` — no AST node in Phase 1; consume it.
+                    // `?` — error propagation, kept as Expr::Try in Phase 2.
                     self.advance();
+                    expr = Expr::Try(Box::new(expr));
                 }
                 TokenKind::KwAs => {
-                    // `as` cast — parse the type, keep the expression.
+                    // `as` cast — kept as Expr::Cast in Phase 2 so the
+                    // type checker can validate the target type.
                     self.advance();
-                    let _ty = self.parse_type()?;
+                    let ty = self.parse_type()?;
+                    expr = Expr::Cast {
+                        expr: Box::new(expr),
+                        ty,
+                    };
                 }
                 _ => break,
             }
@@ -1142,7 +1559,7 @@ fn area(s: Shape) -> f64 {
             Item::Fn(f) => {
                 assert_eq!(f.body.len(), 1);
                 match &f.body[0] {
-                    Stmt::Expr(Expr::Match { arms, .. }, _) => {
+                    Stmt::Expr(Expr::Match { arms, .. }, _, _) => {
                         assert_eq!(arms.len(), 3);
                         assert!(matches!(arms[2].pattern, Pattern::Wildcard));
                         assert!(matches!(arms[0].pattern, Pattern::EnumVariant { .. }));
@@ -1163,8 +1580,8 @@ fn area(s: Shape) -> f64 {
 
     #[test]
     fn parse_types_ranges_and_borrows() {
-        // Note: assignment (`x = x;`) is not in the Phase 1 AST, so it is
-        // deliberately not used here.
+        // Assignment (`x = x;`, `*y += 1;`) is a Stmt::Assign since Phase 2;
+        // see parse_assign_forms below.
         let src2 = r#"
 pub fn take(s: String, v: Vec<i32>, a: [i32; 3], sl: &[i32]) -> Option<i32> {
     let mut x = 5;
@@ -1214,8 +1631,207 @@ pub fn take(s: String, v: Vec<i32>, a: [i32; 3], sl: &[i32]) -> Option<i32> {
     }
 
     #[test]
-    fn parse_mod_is_not_implemented() {
-        let err = parse("mod foo;").unwrap_err();
-        assert!(err.message.contains("Phase 7"));
+    fn parse_assign_forms() {
+        // Every assignment form from the Phase 2 task: plain and compound,
+        // through a variable, a dereference, an index, and a field.
+        let src = r#"
+fn main() {
+    let mut x = 5;
+    let mut y = &mut x;
+    let mut a = [1, 2, 3];
+    x = 1;
+    x += 1;
+    x -= 1;
+    x *= 2;
+    x /= 2;
+    x %= 2;
+    *y = 1;
+    *y += 1;
+    a[0] = 5;
+    p.x = 3;
+}
+"#;
+        let prog = parse(src).unwrap();
+        let body = match &prog.items[0] {
+            Item::Fn(f) => &f.body,
+            _ => panic!("expected fn"),
+        };
+        // 3 lets + 10 assignments.
+        assert_eq!(body.len(), 13);
+        let expected_ops = [
+            AssignOp::Assign,
+            AssignOp::AddAssign,
+            AssignOp::SubAssign,
+            AssignOp::MulAssign,
+            AssignOp::DivAssign,
+            AssignOp::ModAssign,
+            AssignOp::Assign,
+            AssignOp::AddAssign,
+            AssignOp::Assign,
+            AssignOp::Assign,
+        ];
+        for (i, op) in expected_ops.iter().enumerate() {
+            match &body[3 + i] {
+                Stmt::Assign { op: got, .. } => assert_eq!(got, op, "stmt {}", 3 + i),
+                other => panic!("expected Assign at stmt {}, got {other:?}", 3 + i),
+            }
+        }
+        // Targets: ident, deref, index, field.
+        assert!(matches!(&body[3], Stmt::Assign { target, .. } if matches!(target.as_ref(), Expr::Ident(n) if n == "x")));
+        assert!(matches!(&body[9], Stmt::Assign { target, .. } if matches!(target.as_ref(), Expr::Unary { op: UnOp::Deref, .. })));
+        assert!(matches!(&body[11], Stmt::Assign { target, .. } if matches!(target.as_ref(), Expr::Index { .. })));
+        assert!(matches!(&body[12], Stmt::Assign { target, .. } if matches!(target.as_ref(), Expr::Field { name, .. } if name == "x")));
+        // `x = 1` is a statement: the last assignment is not an expression.
+        assert!(!matches!(&body[12], Stmt::Expr(..)));
+    }
+
+    #[test]
+    fn parse_assign_needs_semicolon() {
+        let err = parse("fn main() {\n    let mut x = 1;\n    x = 2\n}\n").unwrap_err();
+        assert!(err.message.contains("expected ';'"));
+    }
+
+    #[test]
+    fn parse_struct_literal_and_tuple_field() {
+        let prog = parse(
+            "struct Point { x: i32, y: i32 }\nfn main() {\n    let p = Point { x: 1, y: 2 };\n    let a = p.x;\n    let t = (1, true);\n    let b = t.0;\n}\n",
+        )
+        .unwrap();
+        match &prog.items[1] {
+            Item::Fn(f) => {
+                assert!(matches!(&f.body[0], Stmt::Let { value: Some(Expr::Struct { name, fields }), .. } if name == "Point" && fields.len() == 2));
+                assert!(matches!(&f.body[3], Stmt::Let { value: Some(Expr::Field { name, .. }), .. } if name == "0"));
+            }
+            _ => panic!("expected fn"),
+        }
+        // Not a struct literal: `match` arms and `if` blocks after an
+        // identifier must still parse as blocks, not literals.
+        parse("fn f(s: i32) -> i32 {\n    match s {\n        0 => 1,\n        _ => 2,\n    }\n}\n").unwrap();
+        parse("fn f(p: bool) {\n    if p {\n        println!(\"x\");\n    }\n}\n").unwrap();
+        parse("fn f(p: bool) {\n    while p {\n        break;\n    }\n}\n").unwrap();
+    }
+
+    #[test]
+    fn parse_cast_and_try_kept_in_ast() {
+        let prog = parse("fn f(x: i32) -> i64 {\n    let n = x as i64;\n    return n;\n}\n").unwrap();
+        match &prog.items[0] {
+            Item::Fn(f) => match &f.body[0] {
+                Stmt::Let { value: Some(Expr::Cast { ty, .. }), .. } => {
+                    assert!(matches!(ty, Type::Named(n, a) if n == "i64" && a.is_empty()));
+                }
+                other => panic!("expected Cast let, got {other:?}"),
+            },
+            _ => panic!("expected fn"),
+        }
+        let prog = parse("fn g() -> Result<i32, String> {\n    let n = read_num(\"42\")?;\n    return Ok(n);\n}\n").unwrap();
+        match &prog.items[0] {
+            Item::Fn(f) => match &f.body[0] {
+                Stmt::Let { value: Some(Expr::Try(_)), .. } => {}
+                other => panic!("expected Try let, got {other:?}"),
+            },
+            _ => panic!("expected fn"),
+        }
+    }
+
+    #[test]
+    fn parse_mod_declaration() {
+        // Phase 7: `mod foo;` declares a submodule (loaded from
+        // `foo.fer` by the module loader); an inline body is an
+        // error.
+        let prog = parse("mod foo;\nfn main() {}").unwrap();
+        assert_eq!(prog.items.len(), 2);
+        assert!(matches!(prog.items[0], Item::Mod { ref name, .. } if name == "foo"));
+        let err = parse("mod foo { fn x() {} }").unwrap_err();
+        assert!(err.message.contains("mod foo;"));
+    }
+
+    #[test]
+    fn parse_impl_trait_and_generics() {
+        // Phase 8: `impl`, `trait`, generic fns and generic structs
+        // parse; `unsafe { ... }` parses as a block expression.
+        let src = r#"
+trait Shout { fn shout(&self) -> i32; }
+struct Box2<T> { value: T }
+fn id<T>(x: T) -> T { x }
+impl i32 {
+    fn double(self) -> i32 { self * 2 }
+    fn is_zero(&self) -> bool { *self == 0 }
+    fn inc(&mut self) { *self += 1; }
+}
+fn main() {
+    let x = unsafe { 40 + 2 };
+    println!("{}", x);
+}
+"#;
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.items.len(), 5);
+        match &prog.items[0] {
+            Item::Trait { name, methods, .. } => {
+                assert_eq!(name, "Shout");
+                assert_eq!(methods.len(), 1);
+                assert_eq!(methods[0].name, "shout");
+                // `&self` in a trait gets the placeholder type.
+                assert!(matches!(
+                    &methods[0].params[0].ty,
+                    Type::Ref { mutable: false, .. }
+                ));
+            }
+            _ => panic!("expected trait"),
+        }
+        match &prog.items[1] {
+            Item::Struct(s) => {
+                assert_eq!(s.name, "Box2");
+                assert_eq!(s.type_params, vec!["T"]);
+            }
+            _ => panic!("expected struct"),
+        }
+        match &prog.items[2] {
+            Item::Fn(f) => {
+                assert_eq!(f.name, "id");
+                assert_eq!(f.type_params, vec!["T"]);
+            }
+            _ => panic!("expected fn"),
+        }
+        match &prog.items[3] {
+            Item::Impl {
+                target,
+                trait_name,
+                methods,
+                ..
+            } => {
+                assert!(trait_name.is_none());
+                assert!(matches!(target, Type::Named(n, a) if n == "i32" && a.is_empty()));
+                assert_eq!(methods.len(), 3);
+                assert_eq!(methods[0].name, "double");
+                assert!(matches!(&methods[0].params[0].ty, Type::Named(n, a) if n == "i32" && a.is_empty()));
+                assert!(matches!(&methods[1].params[0].ty, Type::Ref { mutable: false, .. }));
+                assert!(matches!(&methods[2].params[0].ty, Type::Ref { mutable: true, .. }));
+            }
+            _ => panic!("expected impl"),
+        }
+        match &prog.items[4] {
+            Item::Fn(f) => {
+                assert_eq!(f.name, "main");
+                match &f.body[0] {
+                    Stmt::Let {
+                        value: Some(Expr::Block(_)),
+                        ..
+                    } => {}
+                    other => panic!("expected unsafe block let, got {other:?}"),
+                }
+            }
+            _ => panic!("expected fn"),
+        }
+        // Raw pointers are a parse error, even in `unsafe`.
+        let err = parse("fn main() { let p: *const i32 = 0 as *const i32; }").unwrap_err();
+        assert!(err.message.contains("raw pointers"), "{}", err.message);
+        // A trait impl parses too (it is rejected later, by expansion).
+        let prog = parse("impl Shout for i32 { fn shout(&self) -> i32 { 1 } }").unwrap();
+        match &prog.items[0] {
+            Item::Impl {
+                trait_name: Some(t), ..
+            } => assert_eq!(t, "Shout"),
+            _ => panic!("expected trait impl"),
+        }
     }
 }

@@ -30,6 +30,8 @@ pub enum TokenKind {
     KwUnsafe,
     KwPub,
     KwMod,
+    KwImpl,
+    KwTrait,
     // symbols
     Plus,
     Minus,
@@ -37,6 +39,11 @@ pub enum TokenKind {
     Slash,
     Percent,
     Eq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
     EqEq,
     NotEq,
     Lt,
@@ -97,7 +104,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
     let mut line = 1usize;
     let mut col = 1usize;
 
-    let mut advance = |i: &mut usize, line: &mut usize, col: &mut usize| -> Option<char> {
+    let advance = |i: &mut usize, line: &mut usize, col: &mut usize| -> Option<char> {
         if *i >= chars.len() {
             return None;
         }
@@ -193,6 +200,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                 "unsafe" => TokenKind::KwUnsafe,
                 "pub" => TokenKind::KwPub,
                 "mod" => TokenKind::KwMod,
+                "impl" => TokenKind::KwImpl,
+                "trait" => TokenKind::KwTrait,
                 _ => TokenKind::Ident(s),
             };
             push(kind);
@@ -216,11 +225,16 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                     advance(&mut i, &mut line, &mut col);
                 }
             }
-            // suffix like i32 / u64 / f64 — consume alphabetic suffix
+            // Suffix like i32 / u64 / f64 — consume a leading alphabetic
+            // run plus any following digits, so `5u64` is one token.
+            // (Phase 1 only consumed the letters, splitting `5u64` into
+            // `5u` + `64`.)
             let mut suffix = String::new();
-            while i < chars.len() && chars[i].is_ascii_alphabetic() {
-                suffix.push(chars[i]);
-                advance(&mut i, &mut line, &mut col);
+            if i < chars.len() && chars[i].is_ascii_alphabetic() {
+                while i < chars.len() && chars[i].is_ascii_alphanumeric() {
+                    suffix.push(chars[i]);
+                    advance(&mut i, &mut line, &mut col);
+                }
             }
             if !suffix.is_empty() {
                 s.push_str(&suffix);
@@ -356,6 +370,11 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
         let two = (c, peek(i + 1));
         let two_kind = match two {
             ('=', Some('=')) => Some(TokenKind::EqEq),
+            ('+', Some('=')) => Some(TokenKind::PlusEq),
+            ('-', Some('=')) => Some(TokenKind::MinusEq),
+            ('*', Some('=')) => Some(TokenKind::StarEq),
+            ('/', Some('=')) => Some(TokenKind::SlashEq),
+            ('%', Some('=')) => Some(TokenKind::PercentEq),
             ('!', Some('=')) => Some(TokenKind::NotEq),
             ('<', Some('=')) => Some(TokenKind::LtEq),
             ('>', Some('=')) => Some(TokenKind::GtEq),
@@ -439,6 +458,25 @@ mod tests {
     fn lex_string_and_comment() {
         let k = kinds("// hi\nlet s = \"a\\n\"; /* x */");
         assert!(k.contains(&TokenKind::Str("a\n".into())));
+    }
+
+    #[test]
+    fn lex_number_suffixes() {
+        let k = kinds("5u64 5i32 2.0f32 42");
+        assert!(k.contains(&TokenKind::Int("5u64".into())));
+        assert!(k.contains(&TokenKind::Int("5i32".into())));
+        assert!(k.contains(&TokenKind::Float("2.0f32".into())));
+        assert!(k.contains(&TokenKind::Int("42".into())));
+    }
+
+    #[test]
+    fn lex_compound_assign() {
+        let k = kinds("x += 1; y -= 2; z *= 3; a /= 4; b %= 5;");
+        assert!(k.contains(&TokenKind::PlusEq));
+        assert!(k.contains(&TokenKind::MinusEq));
+        assert!(k.contains(&TokenKind::StarEq));
+        assert!(k.contains(&TokenKind::SlashEq));
+        assert!(k.contains(&TokenKind::PercentEq));
     }
 
     #[test]

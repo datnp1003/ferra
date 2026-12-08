@@ -1,0 +1,5 @@
+fn main() {
+    let v = vec![String::from("a"), String::from("b")];
+    let t = v[0];
+    println!("{}", t);
+}

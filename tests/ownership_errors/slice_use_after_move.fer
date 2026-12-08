@@ -1,0 +1,7 @@
+fn sum(s: &[i32]) -> i32 { s[0] }
+fn main() {
+    let v = vec![1, 2];
+    let s = &v;
+    println!("{}", sum(s));
+    println!("{}", s[0]);
+}

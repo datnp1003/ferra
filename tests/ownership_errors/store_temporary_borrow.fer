@@ -1,0 +1,4 @@
+fn main() {
+    let r = &String::from("hi");
+    println!("{}", r);
+}

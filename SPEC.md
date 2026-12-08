@@ -1,4 +1,4 @@
-# Ferra Language Specification — v0.1 Draft
+# Ferra Language Specification — v1.0
 > Name confirmed on 2026-12-08: **Ferra** (from *ferrum* = iron, evoking Rust without colliding). Rejected alternative: ByteLang (BL).
 > Goal: a compiler that compiles **straight to x86-64 machine code, as a Linux ELF executable**, and is **memory-safe like Rust** — no GC, no null, no use-after-free, no data race in safe code.
 
@@ -140,7 +140,11 @@ let m = &mut x;   // ERROR while r1/r2 are still in use
 ### 5.4. What Does NOT Exist in Safe Code
 - No raw pointers `*const T` / `*mut T`
 - No pointer arithmetic
-- No hidden `unsafe` — raw pointers require an `unsafe { ... }` block, and the programmer takes responsibility for them
+- No hidden `unsafe` — in v1.0 raw pointers are not supported at all,
+  even inside an `unsafe { ... }` block (there is no raw-pointer
+  codegen yet, so `*const T` / `*mut T` is a compile error); an
+  `unsafe` block parses, typechecks and runs as an ordinary block,
+  and the programmer takes responsibility for whatever it contains
 - No mutable globals
 
 ### 5.5. Lifetimes in v1 — Simplification Decision
@@ -151,13 +155,44 @@ let m = &mut x;   // ERROR while r1/r2 are still in use
 ## 6. Functions, Control Flow, Structs/Enums
 
 - Functions: `fn name(param: Type, ...) -> ReturnType { ... }`, no return type means `()`.
+- `fn main` must return `()` or `i32` (an `i32` return becomes the process exit code); `main` returning any other type is a compile error.
 - `if` is an expression: `let x = if a > b { a } else { b };`
-- `match` must be exhaustive for enums, with `_` as a fallback.
+- `match` must be exhaustive: every variant of an enum (`Some`/`None`, `Ok`/`Err`, every variant of a user enum), both `true` and `false` for a `bool`, or a `_` arm must be present, or the compiler reports a located error naming the missing case. A match on an `i32` (or any other type) always requires a `_` arm — the compiler makes no attempt to prove integer exhaustiveness. A variant counts as covered only if its pattern arguments are all irrefutable (a binding, `_`, or `()`); a literal payload such as `Some(0)` does not cover `Some`.
 - Loops: `loop { ... }`, `while cond { ... }`, `for i in 0..10 { ... }`, `break`, `continue`.
-- `struct` has fields only, no methods/impl in v1 — use free functions, e.g. `fn distance(p: Point) -> f64`.
-- `impl` + methods + `trait` / generics: **v2**. In v1, free functions + `match` are enough to write real programs.
+- `struct` has fields only; methods come from `impl` blocks (v1.0,
+  see below) — otherwise use free functions, e.g.
+  `fn distance(p: Point) -> f64`.
+- `impl` + methods (v1.0): `impl i32 / bool / String / Vec<i32|bool|String> / Box<i32|bool> { fn method(&self / &mut self / self, ...) -> T { ... } }`.
+  Method calls `obj.method(args)` auto-borrow the receiver for
+  `&self` / `&mut self`. Method names must be unique across all
+  `impl` blocks in v1.0. `impl` on structs/enums (whose values
+  codegen cannot build or pass yet) and on any other type is a
+  compile error, as are generic methods.
+- Simple generics (v1.0): generic free functions such as
+  `fn id<T>(x: T) -> T { x }` are monomorphized per call site, for
+  concrete instantiations (`i32`, `bool`, `String`, `Vec<i32>`, …).
+  A generic body may only use operations valid for every `T`
+  (return it, pass it on); arithmetic on a type parameter is a type
+  error at the definition, and every type parameter must be inferable
+  from a parameter type (there is no turbofish syntax in v1.0).
+  Generic structs (`struct Box2<T> { ... }`) parse, but using one as
+  a type is a compile error — struct values cannot be built in
+  codegen yet.
+- Minimal `trait`s (v1.0): `trait Name { fn method(...); }`
+  declarations parse but have no effect, and
+  `impl Trait for Type` is a compile error — traits are not
+  implemented in v1.0.
+- `unsafe` blocks (v1.0): `unsafe { ... }` parses, typechecks and
+  runs as an ordinary block; raw pointers remain unsupported (see
+  §5.4).
+- Basic optimisation (v1.0): constant folding of integer literals in
+  the IR (`1 + 2 * 3` folds to `7`); division/modulo by zero is never
+  folded, so it still panics at runtime.
 - `const`: `const MAX: i32 = 100;`
 - Error handling: `Result<T, E>` + the `?` operator (propagate the error), `panic("...")` for unrecoverable errors.
+  - `?` on `Option<T>` requires the enclosing function to return `Option<_>`; `?` on `Result<T, E>` requires it to return `Result<_, E>` with the **same** error type `E`. Using `?` in a function returning `()` (including `main`) is a located compile error. `Option`/`Result` values are **Move**, not Copy.
+  - `?` moves its operand (a use after `o?` is a borrow-check error).
+  - `Option`/`Result` are represented as a heap box `[tag:8][payload:8]`; `None` = tag 0, `Some` = tag 1, `Ok` = tag 0, `Err` = tag 1. Supported payload types: `i32`, `bool`, `String`, `Box<i32|bool>`, `Vec<i32|bool|String>`, `&[i32|bool]`, nested `Option`/`Result`, `&T`, `()`. Other payloads (floats, tuples, structs, user enums, arrays, `Vec<Vec<_>>`) are compile errors. Equality on `Option`/`Result` is not supported.
 
 ```rust
 fn read_num(s: &str) -> Result<i32, String> {
@@ -167,11 +202,22 @@ fn read_num(s: &str) -> Result<i32, String> {
     return Ok(42);
 }
 
-fn main() {
-    let n = read_num("42")?; // on Err, return Err immediately
+// `?` can only be used in a function returning a compatible
+// `Result`/`Option` — so the fallible work goes in a helper and
+// `main` handles the `Result` with a `match`.
+fn run() -> Result<(), String> {
+    let n = read_num("42")?;
     match n {
         0 => println!("zero"),
         _ => println!("got {}", n),
+    }
+    return Ok(());
+}
+
+fn main() {
+    match run() {
+        Ok(()) => {},
+        Err(e) => println!("error: {}", e),
     }
 }
 ```
@@ -182,15 +228,19 @@ fn main() {
 - `String`, `Vec<T>`, `Box<T>`: **heap**, allocated on creation, freed when the owner drops.
 - Allocator v1: use libc `malloc`/`free` via syscalls, or `mmap` directly. A custom allocator comes in v2.
 - No GC, no default reference counting. `Rc<T>` is a v2 idea if needed.
-- Strings are UTF-8, `&str` is a slice, arbitrary byte indexing that could break UTF-8 is not allowed.
+- Strings are UTF-8, `&str` is a slice. Indexing `s[i]` returns the `i`-th byte as a `char` (bounds-checked, runtime panic on out-of-bounds); indexing a multi-byte UTF-8 character yields its individual bytes, not a `char`.
+- `Vec<T>` (Phase 5b, `T` is `i32`/`bool`/`String`) is a heap header `[len][cap]` followed by one 8-byte slot per element; `push` grows it with `realloc`, doubling capacity. Indexing bounds-checks at runtime (panic, exit 101). An unannotated `Vec::new()` defaults to `Vec<i32>`, like an integer literal defaults to `i32`; `Vec<bool>` and `Vec<String>` need an annotation. `Vec<String>` drops its elements before freeing the header.
+- A slice `&[T]` (Phase 5b) is a heap `[ptr, len]` box viewing a Vec's buffer or a stack array (array slices are copied into the box — unobservable, since a borrowed array cannot be mutated). Slices are **Move** in v1, unlike Rust where `&[T]` is Copy: assigning a slice moves it, so its box is freed exactly once. `&v` / `&arr` always produce a slice; there is no `&Vec<T>` value type. Supported slice forms: `&v`, `&arr`, `&v[a..b]`, `&arr[a..b]`, `&s[a..b]`, `&s` (reborrow). Not supported: open-ended ranges (`&v[..]`, `&v[..b]`, `&v[a..]`), inclusive ranges (`a..=b`), `&mut` slices, returning a slice borrowed from an owned Vec/array (it would dangle).
 
 ## 8. Modules & Minimal Standard Library (v1)
 
-- One file = one module, `mod foo;` loads `foo.fer`, `pub` exports items.
-- v1 stdlib contains only:
+- One file = one module, `mod foo;` loads `foo.fer` from the same directory as the file that declares it (relative to the source file, never the working directory). Nested modules resolve relative to their own file. Each file is loaded at most once; a circular `mod` chain is a compile error naming the files. `pub` exports items; non-`pub` items are visible only inside their own module (a private type can still leak opaquely through a `pub` signature, but it cannot be named from another module). All modules are merged into a single flat namespace, so item names must be unique across the whole program.
+- v1 stdlib (implemented as compiler builtins / runtime helpers, not Ferra source):
   - `println!`, `print!`, `panic!`
   - `String`, `Vec`, `Box`, `Option`, `Result`
-  - Reading files / command-line args: `std::env::args()`, `std::fs::read_to_string()` — after the core is done
+  - `std::env::args() -> Vec<String>` — the OS argv (program name first, then the arguments; arguments passed to the program follow `--` on the `ferra run` command line, e.g. `ferra run examples/wc.fer -- input.txt`).
+  - `std::fs::read_to_string(path: &str) -> Result<String, String>` — reads a whole file as a `String`; on failure returns `Err("cannot open file")` or `Err("cannot read file")`.
+  - String indexing: `s[i]` returns the `i`-th byte as a `char` (bounds-checked; multi-byte UTF-8 characters yield individual bytes, not a `char`). `&String` coerces to `&str`. Assigning to a byte of a `String`/`&str` is a compile error.
 - No networking, regex, or JSON library in v1.
 
 ## 9. ABI & Output Format
@@ -213,7 +263,11 @@ Add `String, Vec, Box, struct, enum, &T, &mut T`, a full borrow checker, and bou
 Exhaustive `match`, `Result + ?`, modules, file/args reading, minimal stdlib.
 
 **v1.0:**
-`unsafe`, `impl`/methods, simple generics (monomorphization), minimal `trait`s, basic codegen optimisation (simple register allocation).
+`unsafe` blocks (ordinary blocks; raw pointers still unsupported),
+`impl`/methods on `i32`/`bool`/`String`/`Vec<T>`/`Box<T>`, simple
+generic functions (monomorphization), `trait` declarations parsed but
+not implemented, basic codegen optimisation (constant folding of
+integer literals in the IR).
 
 ## 11. Branding
 

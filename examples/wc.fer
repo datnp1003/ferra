@@ -1,0 +1,46 @@
+// wc — a word counter, written entirely in Ferra (Phase 7).
+// Reads a file given as the first argument and prints its line,
+// word and byte counts, like the Unix `wc` command (without the
+// filename). Words are maximal runs of non-whitespace characters,
+// where whitespace is space, tab, newline or carriage return;
+// lines are newline characters; bytes are the file's byte length.
+//
+// Usage:
+//   ferra run examples/wc.fer -- examples/wc_input.txt
+
+fn run(path: &str) -> Result<(), String> {
+    let content = std::fs::read_to_string(path)?;
+    let bytes = content.len();
+    let mut lines = 0;
+    let mut words = 0;
+    let mut in_word = false;
+    for i in 0..content.len() {
+        let c = content[i];
+        if c == '\n' {
+            lines += 1;
+        }
+        let is_ws = c == ' ' || c == '\t' || c == '\n' || c == '\r';
+        if is_ws {
+            in_word = false;
+        } else {
+            if !in_word {
+                words += 1;
+                in_word = true;
+            }
+        }
+    }
+    println!("{} {} {}", lines, words, bytes);
+    return Ok(());
+}
+
+fn main() {
+    let args = std::env::args();
+    if args.len() < 2 {
+        println!("usage: wc <file>");
+        return;
+    }
+    match run(&args[1]) {
+        Ok(()) => {},
+        Err(e) => println!("error: {}", e),
+    }
+}

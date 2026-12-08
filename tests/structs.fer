@@ -1,0 +1,32 @@
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+enum Shape {
+    Circle(f64),
+    Rect(Point, Point),
+}
+
+const MAX: i32 = 100;
+
+fn area(s: Shape) -> f64 {
+    match s {
+        Shape::Circle(r) => r * 2.0,
+        Shape::Rect(a, b) => 0.0,
+    }
+}
+
+fn main() {
+    let p = Point { x: 3, y: 4 };
+    let sum = p.x + p.y;
+    let s: Option<i32> = Some(sum);
+    let n: Option<i32> = None;
+    match s {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    let _m = n;
+    let _a = area(Shape::Circle(1.0));
+    println!("{}", MAX);
+}

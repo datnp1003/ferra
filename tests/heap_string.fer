@@ -1,0 +1,29 @@
+// Ferra heap Strings (Phase 5a). Must check, build and run.
+// `String::from` heap-allocates, `==`/`!=` compare contents, moving
+// transfers ownership, reassignment frees the old value, and a
+// `String` passed to / returned from a function is dropped by its
+// new owner — each heap buffer freed exactly once.
+fn take(s: String) {
+    println!("took {}", s);
+}
+
+fn make() -> String {
+    String::from("made")
+}
+
+fn main() {
+    let s = String::from("hello");
+    println!("{}", s);
+    let t = String::from("hello");
+    println!("{}", s == t);
+    println!("{}", s != t);
+    let u = s;
+    println!("{}", u);
+    let mut m = String::from("a");
+    m = String::from("b");
+    println!("{}", m);
+    take(String::from("bye"));
+    let g = make();
+    println!("{}", g);
+    println!("{}", g.len());
+}
