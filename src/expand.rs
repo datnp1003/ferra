@@ -519,6 +519,9 @@ pub fn expand_program(prog: &Program) -> Result<Program, ExpandError> {
         items,
         visibility,
         trait_impls,
+        display_names: prog.display_names.clone(),
+        package_names: prog.package_names.clone(),
+        pkg_deps: prog.pkg_deps.clone(),
     })
 }
 

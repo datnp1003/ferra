@@ -1,0 +1,3 @@
+fn main() {
+    println!("{}", text_utils::double(21));
+}

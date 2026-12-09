@@ -406,3 +406,37 @@ and switch their errors to stderr. (`ferra run` printing
 `built ...` on stdout, item 6, was also re-hit during
 verification — all output comparisons were done with `ferra
 build` + direct binary runs to keep stdout clean.)
+
+## 14. (v2.0 dogfood) First real package: `wc` as a binary + `text-utils` library
+
+Ported `examples/wc.fer` to the package layout as proof of the
+v2.0 package manager (`packages/wc/` binary depending on
+`packages/text-utils/`; `packages/diamond/` is the A→B, A→C,
+B→D, C→D fixture as a workspace). The counting logic moved
+verbatim into the library as `pub fn count_lines(s: &str) ->
+i32` and `pub fn count_words(s: &str) -> i32` (plus
+`is_whitespace` and `double`); the binary keeps the arg
+handling, file reading and output format and calls
+`text_utils::count_lines(&content)` /
+`text_utils::count_words(&content)`.
+
+Verified output is byte-identical to the single-file original
+on every input tried: `examples/wc_input.txt` → `4 13 75`,
+`examples/wc.fer` itself → `46 203 1324`, a file with no
+trailing newline → `0 4 17`, an empty file → `0 0 0`; the
+`usage: wc <file>` and `error: cannot open file` paths also
+match. The diamond workspace builds with `ferra build -p a`
+and `--workspace`, prints `7` then `7`, and its `ferra.lock`
+contains exactly one `d` entry. No restructuring was needed:
+`&str` parameters, `String` indexing and the `for i in
+0..s.len()` loop all work unchanged across the package
+boundary, and `ferra build` in the package prints the lockfile
+line only on the first build.
+
+Re-hit while verifying: item 6 (`ferra run` prints `built
+target/wc` to stdout, polluting the program's stdout) — all
+output comparisons were again done with `ferra build` + direct
+binary runs. Nothing else bit: no new limitation was found by
+this port. (The one known v2.0 limitation that did *not* bite
+here: cross-package inherent methods on builtin targets are
+not callable — `wc` uses free functions, so it never met it.)

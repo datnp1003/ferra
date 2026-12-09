@@ -30,7 +30,7 @@ from this repo is the install.)
 Check it works:
 
 ```sh
-./target/release/ferra --version   # ferra 1.2.0
+./target/release/ferra --version   # ferra 2.0.0
 ./target/release/ferra --help
 ```
 
@@ -86,6 +86,40 @@ with `ferra run examples/wc.fer -- examples/wc_input.txt`, it prints
 `4 13 75`, the same as system `wc`), and `tests/` (fib, fizzbuzz,
 ownership, heap `String`/`Vec`/`Box`/slices, `unsafe`, `impl` methods,
 generics, constant folding).
+
+## Projects and packages (v2.0)
+
+A single `.fer` file is fine for a small program, but real tools are
+packages. A package is a directory with a `ferra.toml` manifest:
+
+```sh
+ferra new hello            # binary package: ferra.toml + src/main.fer
+ferra new --lib text-utils # library package: ferra.toml + src/lib.fer
+cd hello
+ferra build                # writes target/hello
+./target/hello             # hello, ferra
+ferra run                  # build and run in one step
+ferra check                # typecheck + borrowcheck, no binary
+```
+
+Add a library as a dependency (path dependencies only in v2.0):
+
+```sh
+ferra add text-utils --path ../text-utils --version ^0.1.0
+```
+
+Then call it with a qualified path — `text_utils::double(21)` in
+source (the package name `text-utils` normalizes to `text_utils`).
+Bare names resolve only inside the current package, only `pub`
+items are visible across packages, and a dependency's dependencies
+are not visible to you (declare them yourself if you use them
+directly). The first build writes `ferra.lock`; `ferra build
+--locked` refuses to build if the lockfile is missing or stale.
+Workspaces group packages under one root manifest (`[workspace]
+members = ["crates/*", "tools/*"]`); build one member with `ferra
+build -p wc`, or all of them with `ferra build --workspace`. See
+`SPEC.md` §8.1 and `V2.0.md` for the full design; example packages
+live in `packages/`, test fixtures in `tests/packages/`.
 
 ## What v1.0 supports
 

@@ -1,0 +1,6 @@
+[package]
+name = "wc"
+version = "0.1.0"
+
+[dependencies]
+text-utils = { path = "../../crates/text-utils" }

@@ -699,6 +699,16 @@ pub struct Checker {
     /// Module of the item currently being checked ("" for the root
     /// file). Used by `check_visible`.
     cur_module: String,
+    /// v2.0: internal (mangled) name -> qualified display name
+    /// (`text_utils::double`), for diagnostics.
+    display: HashMap<String, String>,
+    /// v2.0: normalized package name -> original package name.
+    package_names: HashMap<String, String>,
+    /// v2.0: normalized package name -> its direct dependencies.
+    pkg_deps: HashMap<String, Vec<String>>,
+    /// Package of the item currently being checked ("" in
+    /// single-file mode). Used by `check_visible`.
+    cur_package: String,
 }
 
 /// Typecheck a whole program. Returns the first error found.
@@ -737,6 +747,10 @@ pub fn check_with_info(prog: &Program) -> Result<ProgramInfo, TypeError> {
         var_types: HashMap::new(),
         vis: prog.visibility.clone(),
         cur_module: String::new(),
+        display: prog.display_names.clone(),
+        package_names: prog.package_names.clone(),
+        pkg_deps: prog.pkg_deps.clone(),
+        cur_package: String::new(),
     };
     ck.check_program(prog)?;
     Ok(ProgramInfo {
@@ -808,16 +822,135 @@ impl Checker {
             .unwrap_or_default()
     }
 
+    /// Package of the named item ("" in single-file mode).
+    fn package_of(&self, name: &str) -> String {
+        self.vis
+            .get(name)
+            .map(|v| v.package.clone())
+            .unwrap_or_default()
+    }
+
+    /// Set `cur_module` and `cur_package` before checking an item.
+    fn set_cur_item(&mut self, name: &str) {
+        self.cur_module = self.module_of(name);
+        self.cur_package = self.package_of(name);
+    }
+
+    /// The display name for an internal (mangled) name: the
+    /// qualified name in project mode, the name itself otherwise.
+    /// Diagnostics must show this, never a mangled name (§5.5).
+    fn disp(&self, name: &str) -> String {
+        self.display
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.to_string())
+    }
+
+    /// Is `first` the first segment of a module path of the current
+    /// package? (Module paths are tried before package names, §5.3
+    /// rule 4.)
+    fn is_module_first_seg(&self, first: &str) -> bool {
+        self.vis.values().any(|v| {
+            v.package == self.cur_package
+                && !v.module.is_empty()
+                && v.module.split("::").next() == Some(first)
+        })
+    }
+
+    /// The §5.3-rule-2 error for a qualified path whose first
+    /// segment names a package that is not a dependency of the
+    /// current package — or no package in the graph at all. Returns
+    /// `None` when the first segment is not a package-like name
+    /// (a module path, `std::...`, a type name, or single-file
+    /// mode), in which case the caller's generic error applies.
+    fn package_first_seg_error(&self, first: &str) -> Option<TypeError> {
+        if self.cur_package.is_empty() {
+            return None; // single-file mode: no packages
+        }
+        if first == "std" || first == self.cur_package {
+            return None;
+        }
+        if !first
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_lowercase())
+            .unwrap_or(false)
+        {
+            return None; // type names start uppercase
+        }
+        if self.is_module_first_seg(first) {
+            return None;
+        }
+        let cur_orig = self
+            .package_names
+            .get(&self.cur_package)
+            .cloned()
+            .unwrap_or_else(|| self.cur_package.clone());
+        if let Some(orig) = self.package_names.get(first) {
+            if self
+                .pkg_deps
+                .get(&self.cur_package)
+                .map(|d| d.iter().any(|x| x == first))
+                .unwrap_or(false)
+            {
+                return None; // a direct dependency: item genuinely unknown
+            }
+            Some(TypeError::new(
+                format!(
+                    "package '{orig}' is not a dependency of '{cur_orig}' (add it to [dependencies] in ferra.toml)"
+                ),
+                self.cur_line,
+                1,
+            ))
+        } else {
+            Some(TypeError::new(
+                format!(
+                    "package '{first}' is not a dependency of '{cur_orig}' (no such package in the dependency graph)"
+                ),
+                self.cur_line,
+                1,
+            ))
+        }
+    }
+
     /// Error unless `name` is visible from the module currently
     /// being checked: a non-`pub` item may only be used inside its
-    /// own module (Phase 7). Builtins are not in `vis` and are
-    /// always visible.
+    /// own module (Phase 7), and in project mode a non-`pub` item
+    /// may not be named from another package at all (§5.4).
+    /// Builtins are not in `vis` and are always visible.
     fn check_visible(&self, name: &str) -> Result<(), TypeError> {
         if let Some(v) = self.vis.get(name) {
-            if v.module != self.cur_module && !v.public {
+            // v2.0 package boundary: an item of another package is
+            // visible only when `pub`. Prelude items (package "")
+            // are always visible.
+            if !v.package.is_empty()
+                && !self.cur_package.is_empty()
+                && v.package != self.cur_package
+                && !v.public
+            {
+                let display = self.disp(name);
+                let orig = self
+                    .package_names
+                    .get(&v.package)
+                    .cloned()
+                    .unwrap_or_else(|| v.package.clone());
                 return Err(TypeError::new(
                     format!(
-                        "`{name}` is private to module `{}`; mark it `pub` to use it from another module",
+                        "'{display}' is private; it is defined in package '{orig}' but not marked 'pub'"
+                    ),
+                    self.cur_line,
+                    1,
+                ));
+            }
+            // Same-package module rule (Phase 7). Prelude items
+            // (package "") called from a project package skip the
+            // module rule: they are compiler builtins.
+            let skip_module_rule = v.package.is_empty() && !self.cur_package.is_empty();
+            if !skip_module_rule && v.module != self.cur_module && !v.public {
+                let display = self.disp(name);
+                return Err(TypeError::new(
+                    format!(
+                        "`{display}` is private to module `{}`; mark it `pub` to use it from another module",
                         v.module
                     ),
                     self.cur_line,
@@ -858,7 +991,10 @@ impl Checker {
                     Item::Fn(f) => f.line,
                     _ => 1,
                 };
-                return self.err_at(format!("duplicate definition of `{name}`"), line);
+                return self.err_at(
+                    format!("duplicate definition of `{}`", self.disp(name)),
+                    line,
+                );
             }
             if matches!(item, Item::Struct(_) | Item::Enum(_)) {
                 self.type_names.insert(name.to_string());
@@ -868,11 +1004,11 @@ impl Checker {
         for item in &prog.items {
             match item {
                 Item::Struct(s) => {
-                    self.cur_module = self.module_of(&s.name);
+                    self.set_cur_item(&s.name);
                     self.register_struct(s)?
                 }
                 Item::Enum(e) => {
-                    self.cur_module = self.module_of(&e.name);
+                    self.set_cur_item(&e.name);
                     self.register_enum(e)?
                 }
                 _ => {}
@@ -883,21 +1019,21 @@ impl Checker {
         // fns can be validated against them.
         for item in &prog.items {
             if let Item::Trait { name, methods, line } = item {
-                self.cur_module = self.module_of(name);
+                self.set_cur_item(name);
                 self.register_trait(name, methods, *line)?;
             }
         }
         // Pass 3: function signatures.
         for item in &prog.items {
             if let Item::Fn(f) = item {
-                self.cur_module = self.module_of(&f.name);
+                self.set_cur_item(&f.name);
                 self.register_fn(f)?;
             }
         }
         // Pass 4: const initializers.
         for item in &prog.items {
             if let Item::Const(c) = item {
-                self.cur_module = self.module_of(&c.name);
+                self.set_cur_item(&c.name);
                 self.register_const(c)?;
             }
         }
@@ -1463,7 +1599,19 @@ impl Checker {
                             self.check_visible(name)?;
                             Ok(Ty::Named(name.clone(), vec![]))
                         } else {
-                            Err(TypeError::new(format!("unknown type `{name}`"), 1, 1))
+                            // v2.0 (§5.3 rule 2): a qualified type
+                            // path naming a non-dependency package.
+                            if name.contains("::") {
+                                if let Some((first, _)) = name.split_once("::") {
+                                    if let Some(e) = self.package_first_seg_error(first) {
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                            Err(TypeError::new(
+                                format!("unknown type `{}`", self.disp(name)),
+                                1, 1,
+                            ))
                         }
                     }
                 }
@@ -1494,7 +1642,7 @@ impl Checker {
     fn check_fn(&mut self, f: &FnItem) -> Result<(), TypeError> {
         self.cur_line = f.line;
         self.cur_fn = f.name.clone();
-        self.cur_module = self.module_of(&f.name);
+        self.set_cur_item(&f.name);
         // Phase 8: the fn's own type parameters are in scope for
         // its body, so `let x: T` / `x as T` resolve to the
         // placeholder type. v1.1: their bounds are in scope too,
@@ -3519,9 +3667,10 @@ impl Checker {
                 // Phase 7: a function from another module must be
                 // `pub` to be called here.
                 self.check_visible(name)?;
+                let disp_name = self.disp(name);
                 if args.len() != sig.params.len() {
                     return self.err(format!(
-                        "function `{name}` takes {} argument(s), got {}",
+                        "function `{disp_name}` takes {} argument(s), got {}",
                         sig.params.len(),
                         args.len()
                     ));
@@ -3541,7 +3690,7 @@ impl Checker {
                     for tp in &sig.type_params {
                         if !subst.contains_key(&tp.name) {
                             return self.err(format!(
-                                "cannot infer type parameter `{}` for function `{name}`; every type parameter must appear in a parameter type (v1.0 has no turbofish syntax)",
+                                "cannot infer type parameter `{}` for function `{disp_name}`; every type parameter must appear in a parameter type (v1.0 has no turbofish syntax)",
                                 tp.name
                             ));
                         }
@@ -3552,7 +3701,7 @@ impl Checker {
                     let at = self.infer(arg, Some(pty))?;
                     if !types_match_or_coerce(&at, pty) {
                         return self.err(format!(
-                            "argument to `{name}` has wrong type: expected `{pty}`, found `{at}`"
+                            "argument to `{disp_name}` has wrong type: expected `{pty}`, found `{at}`"
                         ));
                     }
                 }
@@ -3560,6 +3709,45 @@ impl Checker {
             }
             if let Some(ty) = self.try_variant_call(name, args, expected)? {
                 return Ok(ty);
+            }
+            // v2.0 (§5.3 rule 2): a qualified path naming a package
+            // that is not a dependency of the current package.
+            if name.contains("::") {
+                if let Some((first, _)) = name.split_once("::") {
+                    if let Some(e) = self.package_first_seg_error(first) {
+                        return Err(e);
+                    }
+                }
+            }
+            // v2.0 (§5.3 rule 1): a bare name that exists only in a
+            // dependency gets a hint naming the qualified form.
+            if !name.contains("::") {
+                let mut cands: Vec<String> = self
+                    .display
+                    .values()
+                    .filter(|d| {
+                        d.rsplit("::").next() == Some(name)
+                            && !d.starts_with(&format!("{}::", self.cur_package))
+                    })
+                    .cloned()
+                    .collect();
+                cands.sort();
+                cands.dedup();
+                cands.truncate(3);
+                if cands.len() == 1 {
+                    return self.err(format!(
+                        "unknown function `{name}` (note: '{}' exists \u{2014} qualify it with the package name)",
+                        cands[0]
+                    ));
+                }
+                if cands.len() > 1 {
+                    let listed: Vec<String> =
+                        cands.iter().map(|c| format!("'{c}'")).collect();
+                    return self.err(format!(
+                        "unknown function `{name}` (note: {} exist \u{2014} qualify one with the package name)",
+                        listed.join(", ")
+                    ));
+                }
             }
             return self.err(format!("unknown function `{name}`"));
         }
@@ -4172,7 +4360,12 @@ impl Checker {
                     "enum `{enum_name}` has no variant `{variant}`"
                 ));
             }
-            return self.err(format!("unknown enum `{enum_name}`"));
+            // v2.0 (§5.3 rule 2): a qualified variant path
+            // naming a non-dependency package.
+            if let Some(e) = self.package_first_seg_error(enum_name) {
+                return Err(e);
+            }
+            return self.err(format!("unknown enum `{}`", self.disp(enum_name)));
         }
         self.err(format!("unknown variant `{name}`"))
     }

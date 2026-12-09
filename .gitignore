@@ -35,3 +35,6 @@ media-generation-*
 /release/
 /ferra-src-clean/test_driver
 /ferra-src/stage3-ferra
+
+# v2.0: nested package build outputs (packages/*/target, tests/packages fixtures)
+**/target/

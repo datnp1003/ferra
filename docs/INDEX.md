@@ -5,7 +5,7 @@ All Ferra documentation is in English. Files live at the repo root
 
 ## Core
 
-- `SPEC.md` — language specification (current: v1.3)
+- `SPEC.md` — language specification (current: v2.0)
 - `PLAN.md` — original build plan (9 phases, Phase 0–8)
 - `README.md` — project README, quick start
 - `.agents/plan.md` — living project plan: verified state, done / in progress /
@@ -16,6 +16,7 @@ All Ferra documentation is in English. Files live at the repo root
 - `V1.1.md` + `V1.1-WORKLOG.md` — v1.1 scope (traits, floats, generic methods)
 - `V1.2.md` — v1.2 design (multithreading)
 - `V1.3.md` — v1.3 design (channels)
+- `V2.0.md` — v2.0 design (package manager) + implementation notes (§11)
 - `PORT-V1.1.md` — porting v1.1 to the Ferra-written compiler
 - `BOOTSTRAP.md` — self-hosting gap assessment (38 verified gaps)
 - `RELEASE-v1.0.md` — v1.0.0 release notes (prepared, not published)
@@ -40,4 +41,6 @@ All Ferra documentation is in English. Files live at the repo root
 - `ferra-src/` — Ferra-written compiler, first lineage (~33,500 lines, 32 files)
 - `ferra-src-clean/` — Ferra-written compiler, clean lineage (23 files)
 - `examples/` — real CLI tools in Ferra: wc, grep, wordfreq, srep, sortuniq
+- `packages/` — example packages (v2.0 dogfood): text-utils library + CLI tools using it, diamond fixture
 - `tests/` — Ferra test programs (fib, traits, floats, threads, channels, …)
+- `tests/packages/` — checked-in multi-package fixtures (T1–T5 of V2.0.md §8), built by the e2e harness in `src/main.rs`

@@ -1,6 +1,7 @@
-# Ferra Language Specification — v1.3
+# Ferra Language Specification — v2.0
 > Name confirmed on 2026-12-08: **Ferra** (from *ferrum* = iron, evoking Rust without colliding). Rejected alternative: ByteLang (BL).
 > Goal: a compiler that compiles **straight to x86-64 machine code, as a Linux ELF executable**, and is **memory-safe like Rust** — no GC, no null, no use-after-free, no data race in safe code.
+> v2.0 (2026-12-09): package manager — `ferra.toml` manifests, path dependencies, `ferra.lock` lockfile, workspaces, per-package name mangling (`__ferra__{pkg}__{module}__{item}`), qualified paths `pkg::item`, `ferra new` / `init` / `add`, project-mode `build` / `run` / `check` (§8.1 and V2.0.md). Single-file mode is unchanged and unmangled.
 > v1.3 (2026-12-09): bounded multi-producer / single-consumer channels — `std::sync::mpsc::channel(cap) -> (Sender<T>, Receiver<T>)`, blocking `send` / `recv() -> Option<T>`, `Sender::clone`, close-on-drop (drain then `None`; `send` on a closed channel panics); tuple destructuring `let (a, b) = expr;` (§8 and V1.3.md). Futex-based blocking, no libc, no pthread, in both emitters.
 > v1.1 (2026-12-09): floats (`f32`/`f64`), `String` ordering, char arithmetic and case conversion, `HashMap::keys()`, `.lines()`, `.clone()`, `eprintln!`/`eprint!`, flow-sensitive moves across branches, `return` as a match-arm body, generic methods, `impl` on structs/enums/`f64`/`Vec<f64>`, float compound assignment, real traits (`trait` definitions, `impl Trait for Type`, trait bounds on generic functions, static dispatch — §6).
 > v1.2 (2026-12-09): multithreading — `std::thread::spawn` / `JoinHandle::join`, `Mutex<T>` / `MutexGuard<T>`, compiler-known `Send`/`Sync` predicates enforced by the type checker and borrow checker (no borrowed values cross threads, no data races in safe code — §8 and V1.2.md). Threads run in parallel via raw `clone`/`futex` syscalls; no libc, no pthread. No channels, no async/await, no atomics, no scoped threads.
@@ -16,7 +17,7 @@
 **Non-goals (v1):**
 - No VM, JIT, or interpreter as the main runtime.
 - No Windows/macOS support in v1 — Linux x86-64 only.
-- No package manager, LSP, or formatter in v1.
+- No package manager, LSP, or formatter in v1 — the package manager arrived in v2.0 (§8.1); LSP and formatter are still future work.
 - No multithreading in v1 — added in v1.2 (threads, `Mutex<T>`, `Send`/`Sync` — see §8 and V1.2.md).
 
 ## 2. Compiler Pipeline Overview
@@ -279,7 +280,21 @@ fn main() {
 
 ## 8. Modules & Minimal Standard Library (v1)
 
-- One file = one module, `mod foo;` loads `foo.fer` from the same directory as the file that declares it (relative to the source file, never the working directory). Nested modules resolve relative to their own file. Each file is loaded at most once; a circular `mod` chain is a compile error naming the files. `pub` exports items; non-`pub` items are visible only inside their own module (a private type can still leak opaquely through a `pub` signature, but it cannot be named from another module). All modules are merged into a single flat namespace, so item names must be unique across the whole program.
+- One file = one module, `mod foo;` loads `foo.fer` from the same directory as the file that declares it (relative to the source file, never the working directory). Nested modules resolve relative to their own file. Each file is loaded at most once; a circular `mod` chain is a compile error naming the files. `pub` exports items; non-`pub` items are visible only inside their own module (a private type can still leak opaquely through a `pub` signature, but it cannot be named from another module). In single-file mode all modules are merged into a single flat namespace, so item names must be unique across the whole program. In project mode (v2.0, §8.1) each package gets its own namespace: items are mangled per package (`__ferra__{pkg}__{module}__{item}`), so two packages may define the same item name and both are usable via qualified paths.
+
+### 8.1 Packages and the package manager (v2.0)
+
+Full design: `V2.0.md`. A **package** is a directory with a `ferra.toml` manifest and `src/` sources: a binary package has `src/main.fer` (or `src/bin/<name>.fer` for `[[bin]]` targets), a library package has a `[lib]` section and `src/lib.fer`. A **workspace** is a root manifest with `[workspace] members = [...]` (globs with single-segment `*`), optionally also a root package.
+
+**Manifest (`ferra.toml`).** Hand-written TOML subset; sections `[package]` (`name`, `version` semver `MAJOR.MINOR.PATCH`, `edition`), `[dependencies]` (path dependencies: `name = { path = "../text-utils", version = "^0.1.0" }`), `[lib]`, `[[bin]]`, `[workspace]`. Package names are lowercase `a-z0-9` with `-`/`_` separators (`text-utils` and `text_utils` normalize to the same package); `std` is reserved. A version requirement is `^x.y.z` (caret), `=x.y.z` (exact), or absent (means caret). Only path dependencies exist in v2.0 — no registry, no git dependencies. `ferra` (compiler version) and `edition` compatibility are checked at resolution time.
+
+**Resolution and lockfile.** Dependencies resolve to exactly one version per package (single-version rule); conflicting requirements, cycles, same-name-different-paths, duplicate normalized names, and self-dependencies are errors. The resolved graph is recorded in `ferra.lock` (format version 1, sorted, one entry per package with `source = "path+..."` relative to the lockfile directory). `ferra build --locked` fails instead of updating a missing or out-of-date lockfile.
+
+**Visibility and name resolution (the §5 rules).** Items are addressed as `pkg::item` (package name normalized: `text-utils::double` is written `text_utils::double` in source). Bare names resolve only within the current package; a bare call to a name defined only in a dependency is an error naming the qualified path. A qualified path naming a package that is not a direct dependency is an error ("not a dependency"). Only `pub` items are visible across packages; cross-package use of a non-`pub` item is an error naming the defining package. Two modules of one package defining the same bare name make a bare call ambiguous (error listing both candidates). Generic functions, traits, structs, and enums work across packages; a trait bound may be a qualified path (`fn f<T: text_utils::Printable>(x: T)`), and `impl pkg::Trait for Type` is allowed. Inherent methods on builtin targets (`impl i32`) are renamed per package and are not callable across packages in v2.0 — use a free function instead. Error messages always show qualified names (`text_utils::double`), never mangled internal names.
+
+**CLI.** `ferra new <name> [--lib]` / `ferra init [--lib]` scaffold a package (`ferra.toml`, `src/main.fer` or `src/lib.fer`, `.gitignore` with `/target`); `ferra add <name> --path <dir> [--version <req>]` adds a path dependency (textual insertion, rest of the file byte-preserved). Project mode: `ferra build` / `run` / `check` with no `.fer` argument walk up from the current directory looking for `ferra.toml`; `--manifest-path` points at a manifest file, `-p <package>` selects a workspace member, `--workspace` builds/checks every member, `--locked` verifies the lockfile, `--bin <name>` selects one binary, `--target windows-x86_64` cross-compiles. Binaries go to `target/<name>` (`.exe` on Windows) next to the discovered manifest. Every build recompiles from source — no caching in v2.0. `ferra build foo.fer` remains single-file mode: unchanged v1.3 behaviour, no manifest lookup, no mangling.
+
+**Not in v2.0:** registry or git dependencies, version ranges beyond caret/exact, `[dev-dependencies]` / `[build-dependencies]`, features, `ferra publish`, `ferra clean`, incremental compilation, or loading projects in the Ferra-written compiler (it accepts single files only; the bootstrap gate keeps it building).
 - v1 stdlib (implemented as compiler builtins / runtime helpers, not Ferra source):
   - `println!`, `print!`, `eprintln!`, `eprint!` (v1.1: the `e` variants print to stderr), `panic!`
   - `format!` (B0b, see below)
@@ -477,6 +492,17 @@ futex-based blocking, no libc, no pthread, in both emitters.
 Tuple destructuring `let (a, b) = expr;` is also supported.
 What is still missing is listed in V1.3.md (unbounded
 channels, `try_send`/`try_recv`, `select` first).
+
+**v2.0:**
+Package manager: `ferra.toml` manifests, path dependencies,
+`ferra.lock`, workspaces, per-package name mangling, qualified
+paths `pkg::item`, `ferra new` / `init` / `add`, project-mode
+`build` / `run` / `check` (§8.1). Design and test plan in
+V2.0.md; example packages in `packages/` (Phase 8 dogfood),
+fixtures in `tests/packages/`. What is still missing is listed
+in V2.0.md §11 (registry/git dependencies, features, publish,
+incremental compilation, project support in the Ferra-written
+compiler).
 
 ## 11. Branding
 

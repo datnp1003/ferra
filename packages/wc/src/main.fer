@@ -1,0 +1,26 @@
+// wc — a word counter, package layout (v2.0 dogfood).
+// Same behaviour as examples/wc.fer: reads the file given as the
+// first argument and prints its line, word and byte counts, like
+// the Unix `wc` command (without the filename). The counting itself
+// lives in the text-utils library package.
+
+fn run(path: &str) -> Result<(), String> {
+    let content = std::fs::read_to_string(path)?;
+    let bytes = content.len();
+    let lines = text_utils::count_lines(&content);
+    let words = text_utils::count_words(&content);
+    println!("{} {} {}", lines, words, bytes);
+    return Ok(());
+}
+
+fn main() {
+    let args = std::env::args();
+    if args.len() < 2 {
+        println!("usage: wc <file>");
+        return;
+    }
+    match run(&args[1]) {
+        Ok(()) => {},
+        Err(e) => println!("error: {}", e),
+    }
+}

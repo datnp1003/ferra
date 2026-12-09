@@ -1,0 +1,4 @@
+fn main() {
+    println!("{}", text_utils::double(21));
+    println!("{}", math_extra::double(21));
+}

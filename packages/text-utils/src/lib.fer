@@ -1,0 +1,34 @@
+// text-utils — small text helpers, shared by the example CLI tools.
+// (v2.0 dogfood: the first real library package; see DOGFOOD.md item 14.)
+
+pub fn is_whitespace(c: char) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+pub fn count_lines(s: &str) -> i32 {
+    let mut lines = 0;
+    for i in 0..s.len() {
+        if s[i] == '\n' {
+            lines += 1;
+        }
+    }
+    lines
+}
+
+pub fn count_words(s: &str) -> i32 {
+    let mut words = 0;
+    let mut in_word = false;
+    for i in 0..s.len() {
+        if is_whitespace(s[i]) {
+            in_word = false;
+        } else {
+            if !in_word {
+                words += 1;
+                in_word = true;
+            }
+        }
+    }
+    words
+}
+
+pub fn double(x: i32) -> i32 { x * 2 }

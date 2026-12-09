@@ -1,0 +1,11 @@
+[package]
+name = "tool"
+version = "0.1.0"
+
+[lib]
+
+[[bin]]
+name = "tool-a"
+
+[[bin]]
+name = "tool-b"

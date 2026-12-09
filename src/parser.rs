@@ -252,6 +252,7 @@ impl Parser {
                         ItemVis {
                             module: String::new(),
                             public: is_pub,
+                            package: String::new(),
                         },
                     );
                     items.push(Item::Fn(f))
@@ -263,6 +264,7 @@ impl Parser {
                         ItemVis {
                             module: String::new(),
                             public: is_pub,
+                            package: String::new(),
                         },
                     );
                     items.push(Item::Struct(s))
@@ -274,6 +276,7 @@ impl Parser {
                         ItemVis {
                             module: String::new(),
                             public: is_pub,
+                            package: String::new(),
                         },
                     );
                     items.push(Item::Enum(e))
@@ -285,6 +288,7 @@ impl Parser {
                         ItemVis {
                             module: String::new(),
                             public: is_pub,
+                            package: String::new(),
                         },
                     );
                     items.push(Item::Const(c))
@@ -302,6 +306,7 @@ impl Parser {
                                 ItemVis {
                                     module: String::new(),
                                     public: is_pub,
+                                    package: String::new(),
                                 },
                             );
                         }
@@ -316,6 +321,7 @@ impl Parser {
                             ItemVis {
                                 module: String::new(),
                                 public: is_pub,
+                                package: String::new(),
                             },
                         );
                     }
@@ -347,6 +353,9 @@ impl Parser {
             items,
             visibility,
             trait_impls: Vec::new(),
+            display_names: HashMap::new(),
+            package_names: HashMap::new(),
+            pkg_deps: HashMap::new(),
         })
     }
 
@@ -393,7 +402,9 @@ impl Parser {
                 if self.check(&TokenKind::Colon) {
                     self.advance();
                     loop {
-                        let (b, _, _) = self.expect_ident()?;
+                        // v2.0: a bound may be a qualified path
+                        // (`T: text_utils::Printable`).
+                        let b = self.parse_path()?;
                         bounds.push(b);
                         if self.check(&TokenKind::Plus) {
                             self.advance();
@@ -1942,6 +1953,28 @@ fn main() {
                 trait_name: Some(t), ..
             } => assert_eq!(t, "Shout"),
             _ => panic!("expected trait impl"),
+        }
+    }
+
+    #[test]
+    fn parse_qualified_trait_bounds_v20() {
+        // v2.0: a bound may be a qualified package path, and a
+        // trait in `impl Trait for Type` may be one too.
+        let prog = parse(
+            "fn show_it<T: text_utils::Printable>(x: T) -> i32 { x.show() }\nimpl text_utils::Printable for i32 { fn show(self) -> i32 { self * 2 } }\nfn main() {}",
+        )
+        .unwrap();
+        match &prog.items[0] {
+            Item::Fn(f) => {
+                assert_eq!(f.type_params[0].bounds, vec!["text_utils::Printable"]);
+            }
+            _ => panic!("expected fn"),
+        }
+        match &prog.items[1] {
+            Item::Impl { trait_name, .. } => {
+                assert_eq!(trait_name.as_deref(), Some("text_utils::Printable"));
+            }
+            _ => panic!("expected impl"),
         }
     }
 

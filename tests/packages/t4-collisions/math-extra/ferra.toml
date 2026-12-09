@@ -1,0 +1,5 @@
+[package]
+name = "math-extra"
+version = "0.1.0"
+
+[lib]

@@ -20,6 +20,17 @@ pub struct Program {
     /// kept in `items`. Empty for a freshly parsed program; carried
     /// over unchanged when `expand_program` re-runs (idempotent).
     pub trait_impls: Vec<TraitImpl>,
+    /// v2.0 (package manager): internal (mangled) name ->
+    /// qualified display name (`text_utils::ascii::double`).
+    /// Diagnostics show the display name, never the mangled one.
+    /// Empty in single-file mode.
+    pub display_names: HashMap<String, String>,
+    /// v2.0: normalized package name -> original package name
+    /// (`text_utils` -> `text-utils`). Empty in single-file mode.
+    pub package_names: HashMap<String, String>,
+    /// v2.0: normalized package name -> normalized names of its
+    /// direct dependencies. Empty in single-file mode.
+    pub pkg_deps: HashMap<String, Vec<String>>,
 }
 
 /// Where a top-level item came from, for `mod`/`pub` visibility.
@@ -30,6 +41,9 @@ pub struct ItemVis {
     pub module: String,
     /// True when the item was declared `pub`.
     pub public: bool,
+    /// v2.0: normalized package name the item belongs to ("" in
+    /// single-file mode and for compiler prelude items).
+    pub package: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
