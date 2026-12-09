@@ -37,6 +37,11 @@ fn print_help() {
     println!("        .s file (kept next to the output as <output>.s and its path");
     println!("        printed), assembled with `as` and linked with `ld`.");
     println!("        --emit-elf / --direct select the default direct mode.");
+    println!("    ferra build <file.fer> --target windows-x86_64");
+    println!("        Cross-compile to a Windows PE32+ console .exe (default");
+    println!("        output: <stem>.exe). --emit-asm is not supported for");
+    println!("        this target, and `ferra run` cannot execute a Windows");
+    println!("        binary on a Linux host — run it on Windows or under Wine.");
     println!("    ferra run <file.fer> [--emit-asm] [--dump-ir] [--output <path>] [-- <args...>]");
     println!("        Build and run, forwarding the program's stdout/stderr and");
     println!("        exit code. Arguments after `--` are passed to the program");
@@ -121,6 +126,32 @@ fn parse_and_check(file: &str) -> Result<ast::Program, String> {
     Ok(prog)
 }
 
+/// Compile target: the object format + OS runtime the direct
+/// emitter produces. The language, type checker, borrow checker
+/// and IR are identical on every target (see WINDOWS-MACOS.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Target {
+    #[default]
+    LinuxX86_64,
+    WindowsX86_64,
+}
+
+impl Target {
+    fn parse(s: &str) -> Result<Target, String> {
+        match s {
+            "linux-x86_64" => Ok(Target::LinuxX86_64),
+            "windows-x86_64" => Ok(Target::WindowsX86_64),
+            other => Err(format!(
+                "error: unknown target '{other}' (valid targets: linux-x86_64, windows-x86_64)"
+            )),
+        }
+    }
+
+    fn is_windows(self) -> bool {
+        self == Target::WindowsX86_64
+    }
+}
+
 /// Flags that may follow the file argument, in any order.
 #[derive(Debug, Default)]
 struct Flags {
@@ -130,6 +161,7 @@ struct Flags {
     dump_ir: bool,
     dump_ast: bool,
     output: Option<String>,
+    target: Target,
 }
 
 fn parse_flags(args: &[String]) -> Result<Flags, String> {
@@ -143,6 +175,16 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             "--direct" => flags.direct = true,
             "--dump-ir" => flags.dump_ir = true,
             "--dump-ast" => flags.dump_ast = true,
+            "--target" => {
+                i += 1;
+                match args.get(i) {
+                    Some(t) => flags.target = Target::parse(t)?,
+                    None => return Err("error: --target needs a value".to_string()),
+                }
+            }
+            other if other.starts_with("--target=") => {
+                flags.target = Target::parse(&other["--target=".len()..])?;
+            }
             "--output" => {
                 i += 1;
                 match args.get(i) {
@@ -244,13 +286,26 @@ fn build_program(
     }
     let output = match &flags.output {
         Some(p) => PathBuf::from(p),
-        None => default_output(file),
+        None => {
+            let mut o = default_output(file);
+            if flags.target.is_windows() {
+                // tests/fib.fer -> tests/fib.exe
+                o.set_extension("exe");
+            }
+            o
+        }
     };
     if !flags.emit_asm {
-        // Codegen v0.2: direct machine code + ELF. This path spawns
-        // no subprocess at all — no `as`, no `ld`, no libc link.
-        let elf_bytes = elf::emit(&ir_prog).map_err(|e| format!("error: codegen: {e}"))?;
-        fs::write(&output, &elf_bytes)
+        // Codegen v0.2: direct machine code + object file. This path
+        // spawns no subprocess at all — no `as`, no `ld`, no libc
+        // link. Windows cross-compiles from Linux: the same IR, a
+        // PE32+ file instead of ELF (see WINDOWS-MACOS.md).
+        let bytes = if flags.target.is_windows() {
+            elf::emit_windows(&ir_prog).map_err(|e| format!("error: codegen: {e}"))?
+        } else {
+            elf::emit(&ir_prog).map_err(|e| format!("error: codegen: {e}"))?
+        };
+        fs::write(&output, &bytes)
             .map_err(|e| format!("error: cannot write {}: {e}", output.display()))?;
         #[cfg(unix)]
         {
@@ -258,6 +313,13 @@ fn build_program(
             let _ = fs::set_permissions(&output, fs::Permissions::from_mode(0o755));
         }
         return Ok(BuildResult { output });
+    }
+    if flags.target.is_windows() {
+        // The v0.1 assembly emitter is GNU `as` syntax for Linux
+        // only; there is no Windows assembly path.
+        return Err(
+            "error: --emit-asm is only supported for the linux-x86_64 target".to_string(),
+        );
     }
     let asm = codegen::emit(&ir_prog);
     // Assembly: next to the output when --emit-asm, else a temp file
@@ -389,6 +451,11 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            if action == "run" && flags.target.is_windows() {
+                // A Windows .exe cannot execute on this Linux host.
+                eprintln!("error: cannot run a windows-x86_64 binary on this host; build it with `ferra build` and run it on Windows or under Wine");
+                return ExitCode::from(2);
+            }
             let prog = match parse_and_check(file) {
                 Ok(p) => p,
                 Err(msg) => {
@@ -1118,6 +1185,240 @@ mod tests {
     }
 
     #[test]
+    fn e2e_channels_basic() {
+        // v1.3: producer / consumer, `i32`, close by thread exit.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/channels_basic.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "15\n");
+    }
+
+    #[test]
+    fn e2e_channels_strings() {
+        // v1.3: channel of `String`, same thread — ownership
+        // transfer must not free or double-free the buffers.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/channels_strings.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "hello\nferra\n");
+    }
+
+    #[test]
+    fn e2e_channels_mpsc() {
+        // v1.3: 4 producers x 250 sends of `1`, cap 8 — clones,
+        // blocking sends, drain-then-`None`.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/channels_mpsc.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1000\n");
+    }
+
+    #[test]
+    fn e2e_channels_close() {
+        // v1.3: disconnect / drain — values sent before close
+        // are not lost; a dropped sender yields `None` at once.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/channels_close.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "10\n20\n30\ndone\nnone\n");
+    }
+
+    #[test]
+    fn e2e_channels_bounded() {
+        // v1.3: capacity 1, ring wraparound + blocking send.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/channels_bounded.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "6\n");
+    }
+
+    #[test]
+    fn e2e_channels_pipeline() {
+        // v1.3: parallel pipeline — the middle stage returns its
+        // downstream `Receiver` from `join`.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/channels_pipeline.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "110\n");
+    }
+
+    #[test]
+    fn e2e_channels_nested() {
+        // v1.3 (stretch, §1.4): nested channels — the
+        // reply-channel idiom (`Sender<i32>` sent through a
+        // channel of `Sender<i32>`).
+        let (stdout, stderr, code) = build_and_run_fixture("tests/channels_nested.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "42\n");
+    }
+
+    #[test]
+    fn e2e_channels_vec() {
+        // v1.3 (stretch): channel of `Vec<i32>` — a heap payload
+        // moved in and moved out.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/channels_vec.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "3\n6\n");
+    }
+
+    #[test]
+    fn e2e_channels_pipeline_asm() {
+        // v1.3 (stretch): the pipeline fixture through
+        // `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/channels_pipeline.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "110\n");
+    }
+
+    #[test]
+    fn e2e_channels_basic_asm() {
+        // Same basic fixture through the v0.1 `--emit-asm` path:
+        // the asm-text channel helpers in `codegen.rs` must match
+        // `elf.rs` (including the explicit header initialisation
+        // — `malloc` memory is not zeroed).
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/channels_basic.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "15\n");
+    }
+
+    #[test]
+    fn e2e_channels_mpsc_asm() {
+        // Same mpsc fixture through `--emit-asm` (multi-producer
+        // blocking sends + close, under `malloc`/`free`).
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/channels_mpsc.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1000\n");
+    }
+
+    #[test]
+    fn e2e_channels_rejected() {
+        // v1.3: the type checker / borrow checker reject borrowed
+        // values, non-`Send` values and oversized values at
+        // channel boundaries, wrong-method calls on the handles,
+        // a wrong send type, and uses of moved values — with the
+        // exact §4.4 messages.
+        check_fails_with(
+            "fn main() { let (tx, rx): (Sender<&i32>, Receiver<&i32>) = std::sync::mpsc::channel(4); println!(\"x\"); }",
+            "cannot send a borrowed value through a channel: type `&i32` contains a reference",
+        );
+        check_fails_with(
+            "fn main() { let m = Mutex::new(0); let (tx, rx): (Sender<MutexGuard<i32>>, Receiver<MutexGuard<i32>>) = std::sync::mpsc::channel(4); println!(\"x\"); }",
+            "type `MutexGuard<i32>` is not Send and cannot be sent through a channel",
+        );
+        check_fails_with(
+            "struct Point { x: i32, y: i32, }\nfn main() { let (tx, rx): (Sender<Point>, Receiver<Point>) = std::sync::mpsc::channel(4); println!(\"x\"); }",
+            "type `Point` cannot be sent through a channel: only single-slot values can be sent through a channel",
+        );
+        check_fails_with(
+            "fn main() { let (tx, rx) = std::sync::mpsc::channel(4); tx.recv(); }",
+            "type `Sender<i32>` has no method `recv()`",
+        );
+        check_fails_with(
+            "fn main() { let (tx, rx) = std::sync::mpsc::channel(4); rx.send(1); }",
+            "type `Receiver<i32>` has no method `send()`",
+        );
+        check_fails_with(
+            "fn main() { let (tx, rx) = std::sync::mpsc::channel(4); let tx2 = rx.clone(); }",
+            "type `Receiver<i32>` has no method `clone()`",
+        );
+        check_fails_with(
+            "fn main() { let (tx, rx) = std::sync::mpsc::channel(4); tx.send(String::from(\"x\")); }",
+            "argument to 'send' has wrong type: expected 'i32', found 'String'",
+        );
+        check_fails_with(
+            "fn main() { let (tx, rx): (Sender<String>, Receiver<String>) = std::sync::mpsc::channel(4); let s = String::from(\"hi\"); tx.send(s); println!(\"{}\", s); }",
+            "use of moved value `s`",
+        );
+        check_fails_with(
+            "fn worker(tx: Sender<i32>) -> i32 { return 0; }\nfn main() { let (tx, rx) = std::sync::mpsc::channel(4); let h = std::thread::spawn(worker, tx); tx.send(1); }",
+            "use of moved value `tx`",
+        );
+        check_fails_with(
+            "fn main() { let (tx, rx) = std::sync::mpsc::channel(); }",
+            "`std::sync::mpsc::channel` takes 1 argument, got 0",
+        );
+    }
+
+    #[test]
+    fn e2e_channels_cap_panics_101() {
+        // v1.3: `channel(0)` and `channel(-1)` panic with exit
+        // 101 (a runtime check, like division by zero).
+        for (tag, src) in [
+            (
+                "chan-cap-0",
+                "fn main() { let (tx, rx) = std::sync::mpsc::channel(0); tx.send(1); match rx.recv() { Some(v) => println!(\"{}\", v), None => println!(\"none\"), } println!(\"no panic\"); }",
+            ),
+            (
+                "chan-cap-neg",
+                "fn main() { let (tx, rx) = std::sync::mpsc::channel(-1); tx.send(1); println!(\"no panic\"); }",
+            ),
+        ] {
+            let dir = env::temp_dir().join(format!(
+                "ferra-e2e-{}-{tag}",
+                std::process::id()
+            ));
+            let _ = fs::create_dir_all(&dir);
+            let fer = dir.join("cap.fer");
+            fs::write(&fer, src).unwrap();
+            let prog = parse_and_check(fer.to_str().unwrap()).unwrap();
+            let flags = Flags {
+                output: Some(dir.join("prog").to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            let built =
+                build_program(&prog, fer.to_str().unwrap(), &flags).unwrap();
+            let output = run_built(&built.output);
+            assert_eq!(output.status.code(), Some(101), "{tag}");
+            assert!(
+                String::from_utf8(output.stderr)
+                    .unwrap()
+                    .contains("channel capacity must be positive"),
+                "{tag}"
+            );
+            assert!(output.stdout.is_empty(), "{tag}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn e2e_channels_send_closed_panics_101() {
+        // v1.3: sending after the receiver dropped panics with
+        // exit 101. The close happens-before the spawn, so the
+        // test is deterministic (no race).
+        let src = "fn sender(tx: Sender<i32>) -> i32 { tx.send(1); return 0; }\nfn drop_rx(rx: Receiver<i32>) -> i32 { return 0; }\nfn main() { let (tx, rx) = std::sync::mpsc::channel(4); drop_rx(rx); let h = std::thread::spawn(sender, tx); h.join(); println!(\"no panic\"); }";
+        let dir = env::temp_dir()
+            .join(format!("ferra-e2e-{}-chan-closed", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let fer = dir.join("closed.fer");
+        fs::write(&fer, src).unwrap();
+        let prog = parse_and_check(fer.to_str().unwrap()).unwrap();
+        let flags = Flags {
+            output: Some(dir.join("prog").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let built = build_program(&prog, fer.to_str().unwrap(), &flags).unwrap();
+        let output = run_built(&built.output);
+        assert_eq!(output.status.code(), Some(101));
+        assert!(String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("send on closed channel"));
+        assert!(output.stdout.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn e2e_fs_write() {
         // B0b: `std::fs::write` / `write_bytes` /
         // `set_executable` write real files; the test runs the
@@ -1395,5 +1696,276 @@ mod tests {
         let err = parse_and_check(dir.join("bad.fer").to_str().unwrap()).unwrap_err();
         assert!(err.contains("private"), "{err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Windows target (WINDOWS-MACOS.md): structural PE tests
+    // always run; execution tests run under Wine when it is
+    // installed and skip with a note when it is not — never
+    // faked. The Wine tests share one helper per fixture so a
+    // failure names the fixture and the Wine output.
+
+    /// Build a fixture for `--target windows-x86_64`, returning
+    /// the temp dir (owned by the caller) and the emitted `.exe`.
+    fn build_windows_fixture(fer_file: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        static WIN_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = WIN_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = env::temp_dir().join(format!(
+            "ferra-win-{}-{}-{n}",
+            std::process::id(),
+            fer_file.replace(['/', '.'], "_")
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let prog = parse_and_check(fer_file).unwrap();
+        let out_path = dir.join("prog.exe");
+        let flags = Flags {
+            output: Some(out_path.to_string_lossy().into_owned()),
+            target: Target::WindowsX86_64,
+            ..Default::default()
+        };
+        let built = build_program(&prog, fer_file, &flags).unwrap();
+        (dir, built.output)
+    }
+
+    /// `wine` (or `wine64`) on PATH. The structural PE tests do
+    /// not need it; the execution tests skip without it.
+    fn wine_available() -> bool {
+        Command::new("wine").arg("--version").output().is_ok()
+            || Command::new("wine64").arg("--version").output().is_ok()
+    }
+
+    /// Run a built `.exe` under Wine, silencing Wine's own
+    /// chatter (`WINEDEBUG=-all`) so only the program's output
+    /// is captured.
+    fn run_under_wine(exe: &Path, args: &[&str]) -> std::process::Output {
+        Command::new("wine")
+            .env("WINEDEBUG", "-all")
+            .arg(exe)
+            .args(args)
+            .output()
+            .expect("run the .exe under wine")
+    }
+
+    /// Parse the PE headers of a built `.exe` in Rust (no
+    /// `objdump`): returns `(dll_names, imported_fn_names)`.
+    /// Asserts the fixed layout the emitter promises — MZ,
+    /// `PE\0\0` at `e_lfanew`, x86-64, 3 sections, PE32+,
+    /// console subsystem, entry point inside `.text`.
+    fn parse_pe_imports(exe: &Path) -> (Vec<String>, Vec<String>) {
+        let b = fs::read(exe).unwrap();
+        assert!(b.len() > 0x40, ".exe too small");
+        assert_eq!(&b[0..2], b"MZ", "missing MZ signature");
+        let e_lfanew = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
+        assert_eq!(&b[e_lfanew..e_lfanew + 4], b"PE\0\0", "missing PE signature");
+        let coff = e_lfanew + 4;
+        let machine = u16::from_le_bytes(b[coff..coff + 2].try_into().unwrap());
+        assert_eq!(machine, 0x8664, "machine is not x86-64");
+        let n_sections = u16::from_le_bytes(b[coff + 2..coff + 4].try_into().unwrap());
+        assert_eq!(n_sections, 3, "expected 3 sections");
+        let opt_size = u16::from_le_bytes(b[coff + 16..coff + 18].try_into().unwrap()) as usize;
+        let opt = coff + 20;
+        let magic = u16::from_le_bytes(b[opt..opt + 2].try_into().unwrap());
+        assert_eq!(magic, 0x20b, "optional header is not PE32+");
+        let entry = u32::from_le_bytes(b[opt + 16..opt + 20].try_into().unwrap());
+        let subsystem = u16::from_le_bytes(b[opt + 68..opt + 70].try_into().unwrap());
+        assert_eq!(subsystem, 3, "subsystem is not Windows CUI (console)");
+        let import_rva = u32::from_le_bytes(b[opt + 120..opt + 124].try_into().unwrap());
+        let import_size = u32::from_le_bytes(b[opt + 124..opt + 128].try_into().unwrap());
+        assert!(import_size > 0, "no import directory");
+        // Section headers: (vaddr, raw_ptr) per section.
+        let mut sections: Vec<(u32, u32)> = Vec::new();
+        let mut text_vaddr = 0u32;
+        let mut text_vsize = 0u32;
+        for i in 0..n_sections as usize {
+            let s = opt + opt_size + i * 40;
+            let vsize = u32::from_le_bytes(b[s + 8..s + 12].try_into().unwrap());
+            let vaddr = u32::from_le_bytes(b[s + 12..s + 16].try_into().unwrap());
+            let raw = u32::from_le_bytes(b[s + 20..s + 24].try_into().unwrap());
+            sections.push((vaddr, raw));
+            if &b[s..s + 5] == b".text" {
+                text_vaddr = vaddr;
+                text_vsize = vsize;
+            }
+        }
+        assert!(
+            entry >= text_vaddr && entry < text_vaddr + text_vsize,
+            "entry point 0x{entry:x} is not inside .text"
+        );
+        let rva_to_off = |rva: u32| -> usize {
+            for (vaddr, raw) in &sections {
+                if rva >= *vaddr && rva < *vaddr + 0x1000 {
+                    return (*raw + (rva - *vaddr)) as usize;
+                }
+            }
+            panic!("RVA 0x{rva:x} is not in any section");
+        };
+        let mut dlls = Vec::new();
+        let mut fns = Vec::new();
+        let mut d = rva_to_off(import_rva);
+        loop {
+            let oft = u32::from_le_bytes(b[d..d + 4].try_into().unwrap());
+            let name_rva = u32::from_le_bytes(b[d + 12..d + 16].try_into().unwrap());
+            if oft == 0 && name_rva == 0 {
+                break;
+            }
+            let no = rva_to_off(name_rva);
+            let end = b[no..].iter().position(|&c| c == 0).unwrap();
+            dlls.push(String::from_utf8(b[no..no + end].to_vec()).unwrap());
+            let mut t = rva_to_off(oft);
+            loop {
+                let thunk = u64::from_le_bytes(b[t..t + 8].try_into().unwrap());
+                if thunk == 0 {
+                    break;
+                }
+                assert_eq!(thunk >> 63, 0, "import by ordinal, not by name");
+                let hn = rva_to_off((thunk & 0x7fff_ffff) as u32) + 2;
+                let end = b[hn..].iter().position(|&c| c == 0).unwrap();
+                fns.push(String::from_utf8(b[hn..hn + end].to_vec()).unwrap());
+                t += 8;
+            }
+            d += 20;
+        }
+        (dlls, fns)
+    }
+
+    #[test]
+    fn win_pe_headers_parse() {
+        // Structural gate: the fib `.exe` must be a valid PE32+
+        // with the import table WINDOWS-MACOS.md §4.1 promises.
+        let (dir, exe) = build_windows_fixture("tests/fib.fer");
+        let (dlls, fns) = parse_pe_imports(&exe);
+        assert_eq!(dlls, ["kernel32.dll", "shell32.dll"], "import DLLs: {dlls:?}");
+        for want in [
+            "AcquireSRWLockExclusive",
+            "CloseHandle",
+            "CreateFileA",
+            "CreateThread",
+            "ExitProcess",
+            "ExitThread",
+            "GetCommandLineW",
+            "GetStdHandle",
+            "LocalFree",
+            "ReadFile",
+            "ReleaseSRWLockExclusive",
+            "SleepConditionVariableSRW",
+            "VirtualAlloc",
+            "VirtualFree",
+            "WaitForSingleObject",
+            "WakeAllConditionVariable",
+            "WakeConditionVariable",
+            "WideCharToMultiByte",
+            "WriteFile",
+            "CommandLineToArgvW",
+        ] {
+            assert!(fns.iter().any(|f| f == want), "import {want} missing: {fns:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn win_fib_under_wine() {
+        if !wine_available() {
+            eprintln!("skipping win_fib_under_wine: wine not installed");
+            return;
+        }
+        let (dir, exe) = build_windows_fixture("tests/fib.fer");
+        let out = run_under_wine(&exe, &[]);
+        assert_eq!(out.status.code(), Some(0), "wine stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "55\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn win_hello_under_wine() {
+        if !wine_available() {
+            eprintln!("skipping win_hello_under_wine: wine not installed");
+            return;
+        }
+        let (dir, exe) = build_windows_fixture("examples/hello.fer");
+        let out = run_under_wine(&exe, &[]);
+        assert_eq!(out.status.code(), Some(0), "wine stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "hello, ferra\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn win_wc_under_wine() {
+        if !wine_available() {
+            eprintln!("skipping win_wc_under_wine: wine not installed");
+            return;
+        }
+        let (dir, exe) = build_windows_fixture("examples/wc.fer");
+        // The input path is relative: run Wine with the repo's
+        // `examples` dir as its working directory so the
+        // `wc_input.txt` argument resolves.
+        let out = Command::new("wine")
+            .env("WINEDEBUG", "-all")
+            .current_dir("examples")
+            .arg(&exe)
+            .arg("wc_input.txt")
+            .output()
+            .expect("run the wc .exe under wine");
+        assert_eq!(out.status.code(), Some(0), "wine stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "4 13 75\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn win_threads_under_wine() {
+        if !wine_available() {
+            eprintln!("skipping win_threads_under_wine: wine not installed");
+            return;
+        }
+        let (dir, exe) = build_windows_fixture("tests/threads_spawn.fer");
+        let out = run_under_wine(&exe, &[]);
+        assert_eq!(out.status.code(), Some(0), "wine stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "5050\n");
+        let _ = fs::remove_dir_all(&dir);
+        let (dir, exe) = build_windows_fixture("tests/threads_mutex.fer");
+        let out = run_under_wine(&exe, &[]);
+        assert_eq!(out.status.code(), Some(0), "wine stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "4000\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn win_channels_under_wine() {
+        if !wine_available() {
+            eprintln!("skipping win_channels_under_wine: wine not installed");
+            return;
+        }
+        let (dir, exe) = build_windows_fixture("tests/channels_mpsc.fer");
+        let out = run_under_wine(&exe, &[]);
+        assert_eq!(out.status.code(), Some(0), "wine stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "1000\n");
+        let _ = fs::remove_dir_all(&dir);
+        let (dir, exe) = build_windows_fixture("tests/channels_pipeline.fer");
+        let out = run_under_wine(&exe, &[]);
+        assert_eq!(out.status.code(), Some(0), "wine stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "110\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn win_unknown_target_errors() {
+        let err = Target::parse("windows-arm64").unwrap_err();
+        assert!(err.contains("unknown target"), "{err}");
+        assert!(err.contains("windows-x86_64"), "{err}");
+        let err = Target::parse("macos-x86_64").unwrap_err();
+        assert!(err.contains("unknown target"), "{err}");
+    }
+
+    #[test]
+    fn win_emit_asm_rejected() {
+        // `--emit-asm` is Linux-only: the Windows build must fail
+        // with the exact message, not silently emit Linux asm.
+        let prog = parse_and_check("tests/fib.fer").unwrap();
+        let flags = Flags {
+            emit_asm: true,
+            target: Target::WindowsX86_64,
+            ..Default::default()
+        };
+        let err = build_program(&prog, "tests/fib.fer", &flags).unwrap_err();
+        assert!(err.contains("--emit-asm"), "{err}");
+        assert!(err.contains("linux-x86_64"), "{err}");
     }
 }

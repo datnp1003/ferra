@@ -1,0 +1,46 @@
+// v1.3: disconnect / drain.
+// Part 1: a producer sends `10, 20, 30` and returns; the
+// receiver drains all three and then sees `None` — values
+// sent before close are NOT lost. Part 2: a sender is
+// dropped without sending anything; `recv` returns `None`
+// at once, without blocking.
+// Expected stdout: `10`, `20`, `30`, `done`, `none`.
+fn producer(tx: Sender<i32>) -> i32 {
+    tx.send(10);
+    tx.send(20);
+    tx.send(30);
+    return 0;
+}
+
+fn drop_tx(tx: Sender<i32>) -> i32 {
+    return 0;
+}
+
+fn main() {
+    let (tx, rx) = std::sync::mpsc::channel(4);
+    let h = std::thread::spawn(producer, tx);
+    let mut done = false;
+    while !done {
+        match rx.recv() {
+            Some(v) => {
+                println!("{}", v);
+            }
+            None => {
+                done = true;
+            }
+        }
+    }
+    h.join();
+    println!("done");
+    let (tx2, rx2) = std::sync::mpsc::channel(4);
+    let h2 = std::thread::spawn(drop_tx, tx2);
+    h2.join();
+    match rx2.recv() {
+        Some(v) => {
+            println!("{}", v);
+        }
+        None => {
+            println!("none");
+        }
+    }
+}

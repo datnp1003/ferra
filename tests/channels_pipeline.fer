@@ -1,0 +1,55 @@
+// v1.3: parallel pipeline. Stage 1 produces `1..=10`; stage 2
+// (`doubler`) receives, doubles, and sends on a second channel;
+// `main` sums the doubled values. The stage creates the
+// downstream channel itself and RETURNS its `Receiver` as the
+// thread's return value (`JoinHandle<Receiver<i32>>`) — the v1.3
+// idiom for a middle stage, forced by one-argument `spawn`.
+// The downstream capacity (16) covers the whole volume (10), so
+// join-before-drain is safe here; the upstream capacity (4) is
+// smaller than the volume, so input-side backpressure is still
+// exercised. Expected stdout: `110` (`2 + 4 + ... + 20`).
+fn producer(tx: Sender<i32>) -> i32 {
+    let mut i = 1;
+    while i <= 10 {
+        tx.send(i);
+        i += 1;
+    }
+    return 0;
+}
+
+fn doubler(rx: Receiver<i32>) -> Receiver<i32> {
+    let (tx, out) = std::sync::mpsc::channel(16);
+    let mut done = false;
+    while !done {
+        match rx.recv() {
+            Some(v) => {
+                tx.send(v * 2);
+            }
+            None => {
+                done = true;
+            }
+        }
+    }
+    return out;
+}
+
+fn main() {
+    let (tx, rx) = std::sync::mpsc::channel(4);
+    let hp = std::thread::spawn(producer, tx);
+    let hd = std::thread::spawn(doubler, rx);
+    let out = hd.join();
+    let mut sum = 0;
+    let mut done = false;
+    while !done {
+        match out.recv() {
+            Some(v) => {
+                sum += v;
+            }
+            None => {
+                done = true;
+            }
+        }
+    }
+    hp.join();
+    println!("{}", sum);
+}

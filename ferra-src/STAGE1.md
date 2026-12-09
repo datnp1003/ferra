@@ -264,22 +264,23 @@ by the new stage-1 (i.e. stage-2 and later): stage-2
 driver 84.88 s → **15.01 s**; a 20,000-iteration
 string/Vec/Box churn program does **3 mmap calls and 0
 munmaps** (was ~80,000 mmap/munmap pairs) with the
-correct result. Stage-1 itself keeps the old allocator
-(it is built by the Rust compiler — see the B0 follow-up
-below), so stage-1's own timings are unchanged by Fix 2.
+correct result. (At B9 time stage-1 itself kept the old
+allocator — it is built by the Rust compiler, which had
+no freelist yet — so stage-1's own timings were unchanged
+by Fix 2. The RAM optimisation later added the freelist
+and the arena to the Rust emitter too; see `RAM-OPT.md`.)
 
-RSS (open, not a correctness gate): the test-driver
-`check` still peaks at ~2.05 GB RSS under stage-2. The
-freelist removed the syscall churn but not the resident
-set: the live data really is ~500k small strings held
+RSS (fixed by the RAM optimisation — see `RAM-OPT.md`): the
+test-driver `check` peaked at ~2.05 GB RSS under stage-2
+because the live data really is ~500k small strings held
 simultaneously (parsed ASTs, type tables, per-occurrence
 token texts), one 4 KiB page each in the page-rounded
-layout. Halving RSS needs sub-page packing (a slab/arena
-allocator that stores several small strings per page) or
-parser interning of token texts — a larger change, listed
-as future work in the B0 follow-up below. The machine has
-8 GB RAM and the wall budget passes with a wide margin,
-so B9 stops here.
+layout. A slab/arena allocator (several small strings per
+4 KiB page, `ferra_free` a no-op for arena blocks) cut it to
+**213 MB** (stage-2 `check` of the 1162-item clean test
+driver, 3.29 s) with no parser interning. The freelist
+removed the syscall churn but not the resident set; the
+arena removes the resident set too.
 
 ## Stage-2 (B9 — done)
 
@@ -308,10 +309,15 @@ so B9 stops here.
   after the check; `stage1-ferra` and `stage2-ferra` are
   kept.
 
-## B0 follow-up (Rust compiler change — NOT done here)
+## B0 follow-up (Rust compiler change — DONE in the RAM
+optimisation, see `RAM-OPT.md`)
 
-`src/*.rs` is frozen in B9, so the two Rust-side mirrors
-of the Ferra-side fixes are documented here for a B0 pass.
+`src/*.rs` was frozen in B9, so the two Rust-side mirrors
+of the Ferra-side fixes were documented here for a B0 pass.
+Both are now done: `src/elf.rs` has the freelist mirror (A)
+and the slab/arena mirror, and the stage binaries were
+re-bootstrapped (clean-stage2 vs clean-stage3 byte-identical,
+test-driver `check` 213 MB RSS).
 
 **A. Freelist mirror in `src/elf.rs`** (gives stage-1
 itself the Fix 2 speedup). Exact minimal change:
@@ -351,25 +357,24 @@ itself the Fix 2 speedup). Exact minimal change:
    The `ferra_freelist` / `ferra_freecount` / `alloc_mmap` /
    `free_munmap` names must not collide with existing
    symbols (they do not, as of this writing).
-   Repro/validation: rebuild stage-1 with the Rust change
-   and re-run `ferra-src/check_driver_outputs.sh` (expect
-   22/22) plus `cargo test` (175) — stage-1 `check` of the
-   test driver should drop from ~35 s toward ~10 s, and
-   stage-2 vs stage-3 must stay byte-identical. Note the
-   Ferra-side freelist (`codegen_runtime.fer`) and this
-   Rust mirror must stay in sync: both emit the same
-   runtime semantics, so a stage-1-built binary and a
-   stage-2-built binary for the same program stay
-   byte-identical.
-**B. RSS below 1 GB (future work).** Needs sub-page
-packing (a slab/arena allocator: several small strings
-per 4 KiB page, with `ferra_free` a no-op for arena
-blocks — the compiler is short-lived, so leaking
-freed arena blocks until exit is acceptable) and/or
-parser interning of per-occurrence token texts. Either
-is a bigger design change than the freelist and needs
-its own validation cycle (fixtures + test driver 56/56 +
-stage-2/stage-3 byte-identity).
+   Repro/validation (done in the RAM optimisation):
+   stage-1 rebuilt with the Rust change, `cargo test`
+   212/212, clean-stage2 vs clean-stage3 byte-identical,
+   stage-1 `check` of the test driver 3.32 s / 213 MB RSS.
+   (The `check_driver_outputs.sh` 22/22 expectation from B9
+   no longer holds — see `RAM-OPT.md`: the clean harness is
+   19/22 and the incremental harness 13/22, all mismatches
+   pre-existing version drift, none from the allocator.)
+   Note the Ferra-side allocator (`codegen_runtime.fer`)
+   and this Rust mirror must stay in sync: both emit the
+   same runtime semantics.
+**B. RSS below 1 GB (DONE in the RAM optimisation).**
+The slab/arena allocator (several small strings per 4 KiB
+page, with `ferra_free` a no-op for arena blocks) cut the
+test-driver `check` from 2055 MB to **213 MB RSS**, with no
+parser interning — the arena alone cleared the goal, so
+interning was not done. Full design + measured numbers in
+`RAM-OPT.md`.
 
 ## What stage-1 does NOT yet do (B10)
 

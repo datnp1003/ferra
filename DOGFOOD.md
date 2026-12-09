@@ -290,3 +290,119 @@ then passed on every rerun (3/3) with the correct output. It was
 not reproducible and no cause was found; it is recorded here only
 so the observation is not lost. Do not treat it as a confirmed bug
 or chase it without a reproducer.
+
+## Step 4 (2026-12-09): two more real CLI tools
+
+Two more tools, written on Ferra v1.2 (Rust compiler
+`./target/release/ferra`, `cargo test` 197/197):
+
+- `examples/srep.fer` (+ `examples/srep_input.txt`) — fixed-string
+  search & replace over a whole file: `srep [-i] <old> <new>
+  <file>`, stdout mode or `-i` in-place with a replacement count,
+  exit 0/2. Verified: `ferra FERRA` replaces exactly the 4
+  lowercase occurrences (1 on line 2, 3 on line 5), `Ferra` is
+  untouched, no-match prints the file unchanged (exit 0), empty
+  search string / missing file / bad usage exit 2, `-i` rewrites
+  the file and reports `srep: replaced 4 occurrences`, empty file
+  is a no-op (exit 0).
+- `examples/sortuniq.fer` (+ `examples/sortuniq_input.txt`) —
+  sort the lines of a file: `sortuniq [-r] [-u] [-i] [--] <file>`,
+  byte-wise, stable, exit 0/2. Verified: default output is
+  byte-identical to system `sort` (C locale); `-u`, `-i`, `-r`,
+  `-i -u`, `-r -u` all match the outputs documented in the file
+  header; missing file exits 2, empty file prints nothing (exit 0).
+
+Both tools build and run identically under all three compilers —
+the Rust compiler, `ferra-src-clean/clean-stage2` and
+`ferra-src-clean/port-stage2` — with byte-identical stdout,
+stderr and exit codes on every case above (default, `-u`,
+`-i`, `-r`, flag combinations, no-match, empty old string,
+missing file, bad usage, empty file, `-i` in-place file and
+report). Gates re-run after writing them: `cargo test` 197/197,
+`fib` = 55, `wc` = 4 13 75, `traits.fer` output unchanged
+(`21, (3,4), 42, (6,8), 42, (2,4), HELLO, 2, 10`),
+`floats.fer` output matches its header (ending `-0`, `1e-9`;
+`err 1.5` on stderr as documented), `threads_spawn` = 5050,
+`threads_mutex` = 4000.
+
+Verification note (a testing trap, not a language gap): the
+first `srep_input.txt` carried header comments that themselves
+contained the search word `ferra`, so `-i` reported 5
+replacements instead of the intended 4. Test fixtures for a
+search tool must not contain the search string in their own
+comments; the fixture was rewritten as plain text.
+
+## 11. (High) The three compilers are not at the same version, so a tool that must build under all three can only use the v1.0 subset
+
+**Hit in:** both step-4 tools, at the first `clean-stage2` build.
+
+The first draft of `srep.fer` used `eprintln!` and of
+`sortuniq.fer` used `.lines()`, `String < String` and
+`.to_lowercase()` — all v1.1 features of the Rust compiler.
+`clean-stage2` rejected them outright:
+
+```text
+error: unknown macro `eprintln!` at examples/srep.fer:64:9
+```
+
+`clean-stage2` is the v1.0 Ferra-written compiler (`ferra
+1.0.0`); `port-stage2` is the v1.1 port and accepts the v1.1
+features. So items 2, 3, 5 and 8 below were already fixed in
+the Rust compiler — but a dogfood tool that has to build under
+all three compilers still pays the full v1.0 tax: hand-written
+byte-wise string comparison (`str_less`, same shape as the
+probe in item 2), hand-written `lower_char` through `char as
+i32` / `i32 as char` casts, `.split("\n")` with the
+trailing-empty-piece skip from `grep.fer`, and errors on stdout
+with `println!`. Until the Ferra-written compiler is re-ported
+past v1.0 (or `clean-stage2` is rebuilt from a newer Rust
+compiler), every shared tool is stuck at the v1.0 feature set,
+and the v1.1/v1.2 stdlib improvements are unusable in dogfood
+code. Either the bootstrap needs a regular re-port cadence, or
+the "build under all three" requirement needs relaxing for
+tools that deliberately use newer features.
+
+## 12. (Medium) A `for` loop variable borrows its element — it cannot be moved out of the loop
+
+**Hit in:** `examples/sortuniq.fer`, building the `lines` vec
+from the `.split("\n")` pieces.
+
+```rust
+for piece in pieces {
+    lines.push(piece);   // move the element into `lines`
+}
+```
+
+```text
+error: cannot move the loop variable `piece` out of the `for` loop; it borrows an element of the collection at examples/sortuniq.fer:115:1
+```
+
+In Rust, `for x in vec` moves each element out by value; in
+Ferra the loop variable only borrows the element, so consuming
+a `Vec<String>` element-by-element in a `for` loop is
+impossible. The workaround is a copy — `lines.push(piece.to_string())`
+— one extra allocation per line, or an index-based `while`
+loop with explicit indexing. The error message is at least
+clear about what happened, but the semantics differ from Rust
+in a way that bites exactly when building a second collection
+out of a first, which is a routine shape. Either `for` over an
+owned `Vec` should move elements (Rust semantics), or the
+difference needs documenting in SPEC §6 — right now nothing
+says the loop variable is a borrow.
+
+## 13. (Low, re-confirmation) Items 2, 3, 5 and 8 are fixed in the Rust compiler but still bite in shared tools
+
+No new repro needed: items 2 (no `String` ordering), 3 (no
+case conversion / char arithmetic), 5 (no `eprintln!`) and 8
+(no `.lines()`) are all fixed in Ferra v1.1/v1.2 as far as the
+Rust compiler goes — `sortuniq`'s first draft used all four
+and ran correctly under `./target/release/ferra`. They are
+re-listed here only because item 11 forces the step-4 tools
+back onto the v1.0 workarounds for every one of them, so the
+fixes do not yet reduce real dogfood code. The day
+`clean-stage2` is re-ported, both tools can drop ~60 lines of
+hand-written comparator / case-folding / line-splitting code
+and switch their errors to stderr. (`ferra run` printing
+`built ...` on stdout, item 6, was also re-hit during
+verification — all output comparisons were done with `ferra
+build` + direct binary runs to keep stdout clean.)

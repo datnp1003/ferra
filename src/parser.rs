@@ -864,6 +864,52 @@ impl Parser {
                 } else {
                     false
                 };
+                // v1.3: `let (a, b) = expr;` destructures a tuple
+                // (see the `Stmt::LetTuple` doc comment in ast.rs).
+                if self.check(&TokenKind::LParen) {
+                    self.advance();
+                    let mut names = Vec::new();
+                    loop {
+                        let (n, _, _) = self.expect_ident()?;
+                        names.push(n);
+                        if self.check(&TokenKind::Comma) {
+                            self.advance();
+                            if self.check(&TokenKind::RParen) {
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    self.expect(&TokenKind::RParen, "')'")?;
+                    if names.is_empty() {
+                        return self.err(
+                            "tuple pattern `let () = ...` is empty; bind at least one name"
+                                .to_string(),
+                        );
+                    }
+                    let ty = if self.check(&TokenKind::Colon) {
+                        self.advance();
+                        Some(self.parse_type()?)
+                    } else {
+                        None
+                    };
+                    if !self.check(&TokenKind::Eq) {
+                        return self.err(
+                            "expected '=' in `let (a, b) = ...`".to_string(),
+                        );
+                    }
+                    self.advance();
+                    let value = self.parse_expr()?;
+                    self.expect(&TokenKind::Semi, "';'")?;
+                    return Ok(Stmt::LetTuple {
+                        names,
+                        mutable,
+                        ty,
+                        value,
+                        line: let_tok.line,
+                    });
+                }
                 let (name, _, _) = self.expect_ident()?;
                 let ty = if self.check(&TokenKind::Colon) {
                     self.advance();
@@ -1646,6 +1692,34 @@ pub fn take(s: String, v: Vec<i32>, a: [i32; 3], sl: &[i32]) -> Option<i32> {
                 assert!(matches!(&f.params[2].ty, Type::Array { size: Some(3), .. }));
                 // &[i32]
                 assert!(matches!(&f.params[3].ty, Type::Ref { mutable: false, .. }));
+            }
+            _ => panic!("expected fn"),
+        }
+    }
+
+    #[test]
+    fn parse_let_tuple_destructure() {
+        // v1.3: `let (a, b) = expr;` (and the annotated form).
+        let prog = parse(
+            "fn main() {\n    let (a, b) = (1, 2);\n    let (x, y): (i32, String) = (3, String::from(\"s\"));\n}\n",
+        )
+        .unwrap();
+        match &prog.items[0] {
+            Item::Fn(f) => {
+                match &f.body[0] {
+                    Stmt::LetTuple { names, ty, .. } => {
+                        assert_eq!(names, &["a".to_string(), "b".to_string()]);
+                        assert!(ty.is_none());
+                    }
+                    other => panic!("expected LetTuple, got {other:?}"),
+                }
+                match &f.body[1] {
+                    Stmt::LetTuple { names, ty, .. } => {
+                        assert_eq!(names, &["x".to_string(), "y".to_string()]);
+                        assert!(ty.is_some());
+                    }
+                    other => panic!("expected LetTuple, got {other:?}"),
+                }
             }
             _ => panic!("expected fn"),
         }

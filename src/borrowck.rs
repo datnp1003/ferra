@@ -290,6 +290,7 @@ struct BChecker<'a> {
 fn stmt_line(stmt: &Stmt) -> Option<usize> {
     match stmt {
         Stmt::Let { line, .. } => Some(*line),
+        Stmt::LetTuple { line, .. } => Some(*line),
         Stmt::Return(_, line) => Some(*line),
         Stmt::Expr(_, _, line) => Some(*line),
         Stmt::Assign { line, .. } => Some(*line),
@@ -825,6 +826,25 @@ impl<'a> BChecker<'a> {
                                 None => Ty::Error,
                             };
                         }
+                        // v1.3: `std::sync::mpsc::channel(cap)` —
+                        // the payload type is unknowable here (it
+                        // comes from the expected type, which the
+                        // borrow checker does not track), so the
+                        // element is `Ty::Error`, like `Vec::new`
+                        // above. Both handles are `Move`, so the
+                        // placeholder never affects move tracking.
+                        "std::sync::mpsc::channel" => {
+                            return Ty::Tuple(vec![
+                                Ty::Named(
+                                    "Sender".to_string(),
+                                    vec![Ty::Error],
+                                ),
+                                Ty::Named(
+                                    "Receiver".to_string(),
+                                    vec![Ty::Error],
+                                ),
+                            ]);
+                        }
                         "Some" => {
                             let t = args
                                 .first()
@@ -888,6 +908,39 @@ impl<'a> BChecker<'a> {
                             }
                             _ => Ty::Error,
                         };
+                    }
+                    // v1.3: `tx.send(v)` returns `()`; `rx.recv()`
+                    // returns `Option<T>`; `tx.clone()` returns a
+                    // second `Sender<T>`.
+                    if name == "send" {
+                        return Ty::Unit;
+                    }
+                    if name == "recv" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, a)
+                                if n == "Receiver" && a.len() == 1 =>
+                            {
+                                Ty::Named(
+                                    "Option".to_string(),
+                                    vec![a[0].clone()],
+                                )
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "clone" {
+                        // v1.3: `tx.clone()` returns a second
+                        // `Sender<T>`; any other base falls through
+                        // to the `String::clone` arm below.
+                        if let Ty::Named(n, a) = strip_refs(self.expr_ty(base))
+                        {
+                            if n == "Sender" && a.len() == 1 {
+                                return Ty::Named(
+                                    "Sender".to_string(),
+                                    vec![a[0].clone()],
+                                );
+                            }
+                        }
                     }
                     if name == "remove" {
                         return Ty::Bool;
@@ -2137,6 +2190,34 @@ impl<'a> BChecker<'a> {
                 self.bind(name, id);
                 Ok(())
             }
+            // v1.3: `let (a, b) = expr;` — declare every name
+            // first (unbound, so the initializer cannot see them),
+            // then move the whole tuple value in. Each name takes
+            // the value's borrow origins (a conservative whole:
+            // the tuple holds no per-element origin tracking, and
+            // channel tuples hold no references at all).
+            Stmt::LetTuple { names, value, .. } => {
+                let ids: Vec<_> =
+                    names.iter().map(|n| self.declare_unbound(n)).collect();
+                let depth = ids
+                    .first()
+                    .and_then(|id| self.vars.get(id).map(|v| v.depth))
+                    .unwrap_or(0);
+                let origins = self.expr_borrow_of(value);
+                if self.mode == Mode::Check {
+                    self.check_origins_store(&origins, depth)?;
+                }
+                for id in &ids {
+                    if let Some(state) = self.vars.get_mut(id) {
+                        state.borrow_of = origins.clone();
+                    }
+                }
+                self.check_expr(value, Ctx::Move, Dest::Transient)?;
+                for (name, id) in names.iter().zip(ids.iter()) {
+                    self.bind(name, *id);
+                }
+                Ok(())
+            }
             Stmt::Return(expr, _) => {
                 if let Some(e) = expr {
                     // The returned value escapes the function: only
@@ -3094,6 +3175,14 @@ impl<'a> BChecker<'a> {
                     }
                     return Ok(());
                 }
+                // v1.3: `std::sync::mpsc::channel(cap)` — the
+                // capacity is only read.
+                "std::sync::mpsc::channel" => {
+                    for arg in args {
+                        self.check_expr(arg, Ctx::Read, Dest::Transient)?;
+                    }
+                    return Ok(());
+                }
                 _ => {}
             }
             if name.ends_with('!') {
@@ -3212,6 +3301,23 @@ impl<'a> BChecker<'a> {
             // v1.2: `h.join()` consumes the handle (a move).
             if name == "join" {
                 self.check_expr(base, Ctx::Move, Dest::Transient)?;
+                return Ok(());
+            }
+            // v1.3: `tx.send(v)` reads the handle (it stays live
+            // for the next send) and moves the value in;
+            // `rx.recv()` reads the handle (it stays live for the
+            // next `recv`); `tx.clone()` reads the handle. No
+            // loans: concurrent sends are the point, and mutual
+            // exclusion is the runtime lock's job.
+            if name == "send" {
+                for arg in args {
+                    self.check_expr(arg, Ctx::Move, Dest::Transient)?;
+                }
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                return Ok(());
+            }
+            if name == "recv" || name == "clone" {
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
                 return Ok(());
             }
             // v1.1: a trait method call — the receiver moves (by

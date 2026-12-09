@@ -1,0 +1,35 @@
+// v1.3: capacity 1, ring wraparound + blocking send. The
+// producer sends `1, 2, 3` through a 1-slot ring (head/tail wrap
+// three times); the second send cannot complete until `main`
+// receives the first. This guards the wraparound path and the
+// block-until-space behaviour. It is NOT a timing proof of
+// backpressure (Ferra has no `sleep` — the observable
+// guarantee is the exact sum).
+// Expected stdout: `6`.
+fn producer(tx: Sender<i32>) -> i32 {
+    let mut i = 1;
+    while i <= 3 {
+        tx.send(i);
+        i += 1;
+    }
+    return 0;
+}
+
+fn main() {
+    let (tx, rx) = std::sync::mpsc::channel(1);
+    let h = std::thread::spawn(producer, tx);
+    let mut sum = 0;
+    let mut done = false;
+    while !done {
+        match rx.recv() {
+            Some(v) => {
+                sum += v;
+            }
+            None => {
+                done = true;
+            }
+        }
+    }
+    h.join();
+    println!("{}", sum);
+}

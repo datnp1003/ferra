@@ -34,3 +34,4 @@ media-generation-*
 *.s
 /release/
 /ferra-src-clean/test_driver
+/ferra-src/stage3-ferra

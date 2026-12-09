@@ -99,6 +99,11 @@ pub fn emit(prog: &IrProgram) -> String {
     writeln!(out, ".Lferra_oom:").unwrap();
     let oom = b"out of memory\n";
     writeln!(out, "    {}", byte_list(oom)).unwrap();
+    // v1.3: channel panics (see V1.3.md §2.4).
+    writeln!(out, ".Lferra_chan_closed:").unwrap();
+    writeln!(out, "    {}", byte_list(b"send on closed channel\n")).unwrap();
+    writeln!(out, ".Lferra_chan_cap:").unwrap();
+    writeln!(out, "    {}", byte_list(b"channel capacity must be positive\n")).unwrap();
     // Phase 7: the `Err` payloads of `std::fs::read_to_string`,
     // length-prefixed like every other string literal.
     writeln!(out, "    .balign 8").unwrap();
@@ -508,6 +513,9 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
                 // v1.2: unlocking stores 0 to the mutex box's lock
                 // word (a null guard is a no-op).
                 DropKind::MutexGuard => "ferra_mutex_unlock",
+                // v1.3: channel handle drops (both null-safe).
+                DropKind::Sender => "ferra_channel_sender_drop",
+                DropKind::Receiver => "ferra_channel_receiver_drop",
             };
             writeln!(out, "    mov {}, %rdi", slot(*src)).unwrap();
             writeln!(out, "    call {helper}").unwrap();
@@ -1800,6 +1808,27 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov $101, %rdi").unwrap();
     writeln!(out, "    syscall").unwrap();
 
+    // v1.3: channel panics: message to stderr, exit 101.
+    writeln!(out, "ferra_panic_chan_closed:").unwrap();
+    writeln!(out, "    mov $1, %rax").unwrap();
+    writeln!(out, "    mov $2, %rdi").unwrap();
+    writeln!(out, "    lea .Lferra_chan_closed(%rip), %rsi").unwrap();
+    writeln!(out, "    mov ${}, %rdx", b"send on closed channel\n".len()).unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov $231, %rax").unwrap();
+    writeln!(out, "    mov $101, %rdi").unwrap();
+    writeln!(out, "    syscall").unwrap();
+
+    writeln!(out, "ferra_panic_chan_cap:").unwrap();
+    writeln!(out, "    mov $1, %rax").unwrap();
+    writeln!(out, "    mov $2, %rdi").unwrap();
+    writeln!(out, "    lea .Lferra_chan_cap(%rip), %rsi").unwrap();
+    writeln!(out, "    mov ${}, %rdx", b"channel capacity must be positive\n".len()).unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov $231, %rax").unwrap();
+    writeln!(out, "    mov $101, %rdi").unwrap();
+    writeln!(out, "    syscall").unwrap();
+
     // v1.2: `ferra_mutex_new(value in %rdi) -> %rax`: malloc a
     // 16-byte box `[lock:8][value:8]`, lock word 0. Mirrors
     // `ferra_box_new` (the push aligns the stack for `malloc`).
@@ -1935,6 +1964,295 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    pop %rax                       # result").unwrap();
     writeln!(out, "    pop %r13").unwrap();
     writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // v1.3: channels (see V1.3.md §5). Mirrors the direct-ELF
+    // helpers in elf.rs exactly, with libc `malloc`/`free` in
+    // place of `ferra_alloc`/`ferra_free` — including the explicit
+    // header initialisation (`malloc` memory is not zeroed).
+    //
+    // ferra_channel_new(cap in %rdi) -> %rax: malloc one channel
+    // box `[lock:8][cap:8][head:8][tail:8][len:8][senders:8]
+    // [closed:8][empty_seq:8][full_seq:8][ring: 8*cap]`; `cap <=
+    // 0` panics. The size `72 + 8 * cap` is computed in 64 bits.
+    writeln!(out, "ferra_channel_new:").unwrap();
+    writeln!(out, "    test %rdi, %rdi               # cap").unwrap();
+    writeln!(out, "    jle ferra_panic_chan_cap").unwrap();
+    writeln!(out, "    push %rbx").unwrap();
+    writeln!(out, "    mov %rdi, %rbx                # cap").unwrap();
+    writeln!(out, "    mov %rdi, %rax").unwrap();
+    writeln!(out, "    shl $3, %rax                  # 8 * cap").unwrap();
+    writeln!(out, "    add $72, %rax                 # header").unwrap();
+    writeln!(out, "    mov %rax, %rdi                # size").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    movq $0, (%rax)               # lock = 0").unwrap();
+    writeln!(out, "    mov %rbx, 8(%rax)              # cap").unwrap();
+    writeln!(out, "    movq $0, 16(%rax)             # head = 0").unwrap();
+    writeln!(out, "    movq $0, 24(%rax)             # tail = 0").unwrap();
+    writeln!(out, "    movq $0, 32(%rax)             # len = 0").unwrap();
+    writeln!(out, "    movq $1, 40(%rax)             # senders = 1").unwrap();
+    writeln!(out, "    movq $0, 48(%rax)             # closed = 0").unwrap();
+    writeln!(out, "    movq $0, 56(%rax)             # empty_seq = 0").unwrap();
+    writeln!(out, "    movq $0, 64(%rax)             # full_seq = 0").unwrap();
+    writeln!(out, "    lea 72(%rax), %r8             # ring").unwrap();
+    writeln!(out, "    mov %rbx, %rcx                # cap").unwrap();
+    writeln!(out, ".Lcn_zero:").unwrap();
+    writeln!(out, "    movq $0, (%r8)                # ring slot = 0").unwrap();
+    writeln!(out, "    add $8, %r8").unwrap();
+    writeln!(out, "    dec %rcx").unwrap();
+    writeln!(out, "    jnz .Lcn_zero").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_channel_send(box in %rdi, value in %rsi): enqueue
+    // (blocking while the queue is full). Check order is
+    // load-bearing: `closed == 1` panics first, then `len < cap`
+    // enqueues. The lock is never held across the futex wait.
+    writeln!(out, "ferra_channel_send:").unwrap();
+    writeln!(out, "    push %rbx").unwrap();
+    writeln!(out, "    push %r13").unwrap();
+    writeln!(out, "    push %r14").unwrap();
+    writeln!(out, "    mov %rdi, %r13                # box").unwrap();
+    writeln!(out, "    mov %rsi, %r14                # value").unwrap();
+    writeln!(out, ".Lcs_loop:").unwrap();
+    writeln!(out, "    mov %r13, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_lock").unwrap();
+    writeln!(out, "    mov 48(%r13), %rax            # closed").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jne .Lcs_closed").unwrap();
+    writeln!(out, "    mov 32(%r13), %rax            # len").unwrap();
+    writeln!(out, "    mov 8(%r13), %rcx             # cap").unwrap();
+    writeln!(out, "    cmp %rcx, %rax").unwrap();
+    writeln!(out, "    jae .Lcs_full").unwrap();
+    writeln!(out, "    mov 24(%r13), %rax            # tail").unwrap();
+    writeln!(out, "    mov 8(%r13), %rcx             # cap").unwrap();
+    writeln!(out, "    xor %edx, %edx").unwrap();
+    writeln!(out, "    div %rcx                      # rdx = tail % cap").unwrap();
+    writeln!(out, "    shl $3, %rdx").unwrap();
+    writeln!(out, "    add %r13, %rdx").unwrap();
+    writeln!(out, "    add $72, %rdx                 # slot addr").unwrap();
+    writeln!(out, "    mov %r14, (%rdx)              # ring[idx] = value").unwrap();
+    writeln!(out, "    mov 24(%r13), %rax            # tail").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    mov %rax, 24(%r13)").unwrap();
+    writeln!(out, "    mov 32(%r13), %rax            # len").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    mov %rax, 32(%r13)").unwrap();
+    writeln!(out, "    mov 56(%r13), %rax            # empty_seq").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    mov %rax, 56(%r13)").unwrap();
+    writeln!(out, "    mov %r13, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_unlock").unwrap();
+    writeln!(out, "    lea 56(%r13), %rdi            # futex uaddr = &empty_seq").unwrap();
+    writeln!(out, "    mov $202, %rax                # futex").unwrap();
+    writeln!(out, "    mov $1, %rsi                  # FUTEX_WAKE").unwrap();
+    writeln!(out, "    mov $1, %rdx                  # wake 1 receiver").unwrap();
+    writeln!(out, "    xor %r10d, %r10d              # timeout = NULL").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    pop %r14").unwrap();
+    writeln!(out, "    pop %r13").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lcs_full:").unwrap();
+    writeln!(out, "    mov 64(%r13), %rax            # full_seq").unwrap();
+    writeln!(out, "    mov %rax, %rbx                # seq").unwrap();
+    writeln!(out, "    mov %r13, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_unlock").unwrap();
+    writeln!(out, "    lea 64(%r13), %rdi            # futex uaddr = &full_seq").unwrap();
+    writeln!(out, "    mov $202, %rax                # futex").unwrap();
+    writeln!(out, "    xor %esi, %esi                # FUTEX_WAIT").unwrap();
+    writeln!(out, "    mov %rbx, %rdx                # expected seq").unwrap();
+    writeln!(out, "    xor %r10d, %r10d              # timeout = NULL").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    jmp .Lcs_loop").unwrap();
+    writeln!(out, ".Lcs_closed:").unwrap();
+    writeln!(out, "    mov %r13, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_unlock").unwrap();
+    writeln!(out, "    jmp ferra_panic_chan_closed   # exits the process").unwrap();
+
+    // ferra_channel_recv(box in %rdi) -> %rax: dequeue (blocking
+    // while the queue is empty) and return the `Option<T>` box
+    // itself (`[tag:8][payload:8]`, tag 1 = `Some`, tag 0 =
+    // `None`). `len > 0` drains BEFORE the `senders == 0` close
+    // check, so values sent before close are not lost.
+    writeln!(out, "ferra_channel_recv:").unwrap();
+    writeln!(out, "    push %rbx").unwrap();
+    writeln!(out, "    push %r13").unwrap();
+    writeln!(out, "    push %r14").unwrap();
+    writeln!(out, "    mov %rdi, %r13                # box").unwrap();
+    writeln!(out, ".Lcr_loop:").unwrap();
+    writeln!(out, "    mov %r13, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_lock").unwrap();
+    writeln!(out, "    mov 32(%r13), %rax            # len").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jne .Lcr_dequeue").unwrap();
+    writeln!(out, "    mov 40(%r13), %rax            # senders").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    je .Lcr_none").unwrap();
+    writeln!(out, "    mov 56(%r13), %rax            # empty_seq").unwrap();
+    writeln!(out, "    mov %rax, %rbx                # seq").unwrap();
+    writeln!(out, "    mov %r13, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_unlock").unwrap();
+    writeln!(out, "    lea 56(%r13), %rdi            # futex uaddr = &empty_seq").unwrap();
+    writeln!(out, "    mov $202, %rax                # futex").unwrap();
+    writeln!(out, "    xor %esi, %esi                # FUTEX_WAIT").unwrap();
+    writeln!(out, "    mov %rbx, %rdx                # expected seq").unwrap();
+    writeln!(out, "    xor %r10d, %r10d              # timeout = NULL").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    jmp .Lcr_loop").unwrap();
+    writeln!(out, ".Lcr_dequeue:").unwrap();
+    writeln!(out, "    mov 16(%r13), %rax            # head").unwrap();
+    writeln!(out, "    mov 8(%r13), %rcx             # cap").unwrap();
+    writeln!(out, "    xor %edx, %edx").unwrap();
+    writeln!(out, "    div %rcx                      # rdx = head % cap").unwrap();
+    writeln!(out, "    shl $3, %rdx").unwrap();
+    writeln!(out, "    add %r13, %rdx").unwrap();
+    writeln!(out, "    add $72, %rdx                 # slot addr").unwrap();
+    writeln!(out, "    mov (%rdx), %r14              # v").unwrap();
+    writeln!(out, "    movq $0, (%rdx)               # zero slot").unwrap();
+    writeln!(out, "    mov 16(%r13), %rax            # head").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    mov %rax, 16(%r13)").unwrap();
+    writeln!(out, "    mov 32(%r13), %rax            # len").unwrap();
+    writeln!(out, "    dec %rax").unwrap();
+    writeln!(out, "    mov %rax, 32(%r13)").unwrap();
+    writeln!(out, "    mov 64(%r13), %rax            # full_seq").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    mov %rax, 64(%r13)").unwrap();
+    writeln!(out, "    mov %r13, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_unlock").unwrap();
+    writeln!(out, "    lea 64(%r13), %rdi            # futex uaddr = &full_seq").unwrap();
+    writeln!(out, "    mov $202, %rax                # futex").unwrap();
+    writeln!(out, "    mov $1, %rsi                  # FUTEX_WAKE").unwrap();
+    writeln!(out, "    mov $1, %rdx                  # wake 1 sender").unwrap();
+    writeln!(out, "    xor %r10d, %r10d              # timeout = NULL").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov %r14, %rsi                # payload = v").unwrap();
+    writeln!(out, "    mov $1, %rdi                  # tag = Some").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    pop %r14").unwrap();
+    writeln!(out, "    pop %r13").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lcr_none:").unwrap();
+    writeln!(out, "    mov %r13, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_unlock").unwrap();
+    writeln!(out, "    xor %esi, %esi                # payload = 0").unwrap();
+    writeln!(out, "    xor %edi, %edi                # tag = None").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    pop %r14").unwrap();
+    writeln!(out, "    pop %r13").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_channel_clone_sender(box in %rdi) -> %rax: increment
+    // the sender count under the box lock and return the box. No
+    // closed check: cloning after the receiver dropped is harmless.
+    writeln!(out, "ferra_channel_clone_sender:").unwrap();
+    writeln!(out, "    call ferra_mutex_lock").unwrap();
+    writeln!(out, "    mov 40(%rdi), %rax            # senders").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    mov %rax, 40(%rdi)").unwrap();
+    writeln!(out, "    call ferra_mutex_unlock").unwrap();
+    writeln!(out, "    mov %rdi, %rax                # return the box").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_channel_sender_drop(box in %rdi): decrement the sender
+    // count; when the last sender drops, bump `empty_seq` and wake
+    // a blocked receiver; free the box when it also observes
+    // `senders == 0 && closed == 1`. A null pointer is a no-op.
+    writeln!(out, "ferra_channel_sender_drop:").unwrap();
+    writeln!(out, "    test %rdi, %rdi").unwrap();
+    writeln!(out, "    jz .Lcsd_done").unwrap();
+    writeln!(out, "    push %rbx").unwrap();
+    writeln!(out, "    mov %rdi, %rbx                # box").unwrap();
+    writeln!(out, "    mov %rbx, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_lock").unwrap();
+    writeln!(out, "    mov 40(%rbx), %rax            # senders").unwrap();
+    writeln!(out, "    dec %rax").unwrap();
+    writeln!(out, "    mov %rax, 40(%rbx)").unwrap();
+    writeln!(out, "    jne .Lcsd_unlock              # not the last sender").unwrap();
+    writeln!(out, "    mov 56(%rbx), %rax            # empty_seq").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    mov %rax, 56(%rbx)").unwrap();
+    writeln!(out, "    mov 48(%rbx), %rax            # closed").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jne .Lcsd_free                # closed == 1: free").unwrap();
+    writeln!(out, "    mov %rbx, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_unlock").unwrap();
+    writeln!(out, "    lea 56(%rbx), %rdi            # futex uaddr = &empty_seq").unwrap();
+    writeln!(out, "    mov $202, %rax                # futex").unwrap();
+    writeln!(out, "    mov $1, %rsi                  # FUTEX_WAKE").unwrap();
+    writeln!(out, "    mov $1, %rdx                  # wake 1 receiver").unwrap();
+    writeln!(out, "    xor %r10d, %r10d              # timeout = NULL").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lcsd_free:").unwrap();
+    writeln!(out, "    mov %rbx, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_unlock").unwrap();
+    writeln!(out, "    lea 56(%rbx), %rdi            # futex uaddr = &empty_seq").unwrap();
+    writeln!(out, "    mov $202, %rax                # futex").unwrap();
+    writeln!(out, "    mov $1, %rsi                  # FUTEX_WAKE").unwrap();
+    writeln!(out, "    mov $1, %rdx                  # wake 1 receiver").unwrap();
+    writeln!(out, "    xor %r10d, %r10d              # timeout = NULL").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov %rbx, %rdi").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lcsd_unlock:").unwrap();
+    writeln!(out, "    mov %rbx, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_unlock").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lcsd_done:").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_channel_receiver_drop(box in %rdi): set `closed`,
+    // bump `full_seq`, wake ALL blocked senders, and free the box
+    // when it also observes `senders == 0`. A null pointer is a
+    // no-op.
+    writeln!(out, "ferra_channel_receiver_drop:").unwrap();
+    writeln!(out, "    test %rdi, %rdi").unwrap();
+    writeln!(out, "    jz .Lcrd_done").unwrap();
+    writeln!(out, "    push %rbx").unwrap();
+    writeln!(out, "    mov %rdi, %rbx                # box").unwrap();
+    writeln!(out, "    mov %rbx, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_lock").unwrap();
+    writeln!(out, "    movq $1, 48(%rbx)             # closed = 1").unwrap();
+    writeln!(out, "    mov 64(%rbx), %rax            # full_seq").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    mov %rax, 64(%rbx)").unwrap();
+    writeln!(out, "    mov 40(%rbx), %rax            # senders").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jne .Lcrd_wake                # senders live: no free").unwrap();
+    writeln!(out, "    mov %rbx, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_unlock").unwrap();
+    writeln!(out, "    lea 64(%rbx), %rdi            # futex uaddr = &full_seq").unwrap();
+    writeln!(out, "    mov $202, %rax                # futex").unwrap();
+    writeln!(out, "    mov $1, %rsi                  # FUTEX_WAKE").unwrap();
+    writeln!(out, "    mov $0x7fffffff, %rdx         # wake all senders").unwrap();
+    writeln!(out, "    xor %r10d, %r10d              # timeout = NULL").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov %rbx, %rdi").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lcrd_wake:").unwrap();
+    writeln!(out, "    mov %rbx, %rdi").unwrap();
+    writeln!(out, "    call ferra_mutex_unlock").unwrap();
+    writeln!(out, "    lea 64(%rbx), %rdi            # futex uaddr = &full_seq").unwrap();
+    writeln!(out, "    mov $202, %rax                # futex").unwrap();
+    writeln!(out, "    mov $1, %rsi                  # FUTEX_WAKE").unwrap();
+    writeln!(out, "    mov $0x7fffffff, %rdx         # wake all senders").unwrap();
+    writeln!(out, "    xor %r10d, %r10d              # timeout = NULL").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lcrd_done:").unwrap();
     writeln!(out, "    ret").unwrap();
 }
 

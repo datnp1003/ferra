@@ -1,0 +1,5 @@
+Ferra compiles straight to machine code.
+ferra is fast and safe.
+Ferra is memory-safe.
+no match here.
+ferra ferra ferra

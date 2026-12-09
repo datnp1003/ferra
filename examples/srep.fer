@@ -1,0 +1,128 @@
+// srep — a fixed-string search-and-replace tool, written entirely in Ferra.
+//
+// Replaces every (non-overlapping) occurrence of a fixed string with
+// another string, in a whole file. The search string is a plain
+// substring, not a regular expression.
+//
+// Usage:
+//   ferra run examples/srep.fer -- [-i] <old> <new> <file>
+//
+//   -i  replace in place: write the result back to <file> instead
+//       of printing it, and report the number of replacements
+//       (e.g. "srep: replaced 4 occurrences")
+//
+// Without -i the replaced text is printed to stdout and the file
+// is left untouched.
+//
+// Exit code: 0 on success, 2 on a usage error, an empty search
+// string, or when the file cannot be read or written.
+//
+// NOTE: like grep.fer and wordfreq.fer, this tool reports errors
+// with println! (on stdout) because Ferra v1.0 has no eprintln!
+// yet — see DOGFOOD.md item 5. It is written to build under the
+// Rust compiler, clean-stage2 and port-stage2 alike, so it uses
+// only v1.0 features.
+//
+// Examples (see examples/srep_input.txt for the input file):
+//   ferra run examples/srep.fer -- ferra FERRA examples/srep_input.txt
+//     -> the file printed back with every lowercase "ferra"
+//        replaced by "FERRA" (4 replacements: 1 on line 2, 3 on
+//        line 5). "Ferra" with a capital F is untouched: the match
+//        is case-sensitive.
+//   ferra run examples/srep.fer -- -i ferra FERRA /tmp/copy.txt
+//     -> /tmp/copy.txt rewritten in place; the tool reports
+//        "srep: replaced 4 occurrences"
+//   ferra run examples/srep.fer -- zzz ZZZ examples/srep_input.txt
+//     -> the file printed back unchanged, exit code 0
+//   ferra run examples/srep.fer -- "" X examples/srep_input.txt
+//     -> "srep: search string must not be empty", exit code 2
+
+// Replace every occurrence of `old` in `s` with `new`.
+// Implemented with `.split(old)` (the pieces between matches)
+// joined back with `new`.
+fn replace_all(s: &str, old: &str, new: &str) -> String {
+    let parts = s.split(old);
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < parts.len() {
+        if i > 0 {
+            out.push_str(new);
+        }
+        out.push_str(&parts[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// Count the (non-overlapping) occurrences of `old` in `s`.
+// `.split(old)` yields one more piece than there are matches.
+fn count_occurrences(s: &str, old: &str) -> i32 {
+    let parts = s.split(old);
+    return parts.len() - 1;
+}
+
+fn run(old: &str, new: &str, path: &str, in_place: bool) -> Result<i32, String> {
+    let content = std::fs::read_to_string(path)?;
+    let replaced = replace_all(&content, old, new);
+    let n = count_occurrences(&content, old);
+    if in_place {
+        std::fs::write(path, &replaced)?;
+        println!("srep: replaced {} occurrences", n);
+    } else {
+        print!("{}", replaced);
+    }
+    return Ok(0);
+}
+
+fn usage() {
+    println!("usage: srep [-i] <old> <new> <file>");
+}
+
+fn main() -> i32 {
+    let args = std::env::args();
+    let mut in_place = false;
+    let mut flags_done = false;
+    let mut old = String::from("");
+    let mut new = String::from("");
+    let mut file = String::from("");
+    let mut have_old = false;
+    let mut have_new = false;
+    let mut have_file = false;
+    let mut bad = false;
+    let mut i = 1;
+    while i < args.len() {
+        let a = &args[i];
+        if !flags_done && a == "--" {
+            flags_done = true;
+        } else if !flags_done && a == "-i" {
+            in_place = true;
+        } else if !have_old {
+            old = args[i].to_string();
+            have_old = true;
+        } else if !have_new {
+            new = args[i].to_string();
+            have_new = true;
+        } else if !have_file {
+            file = args[i].to_string();
+            have_file = true;
+        } else {
+            bad = true;
+        }
+        i += 1;
+    }
+    if bad || !have_old || !have_new || !have_file {
+        usage();
+        return 2;
+    }
+    if old.is_empty() {
+        println!("srep: search string must not be empty");
+        return 2;
+    }
+    match run(&old, &new, &file, in_place) {
+        Ok(code) => { return code; },
+        Err(e) => {
+            println!("srep: {}", e);
+            return 2;
+        }
+    }
+}

@@ -701,6 +701,10 @@ fn rewrite_stmts(stmts: &mut [Stmt], methods: &HashMap<String, (String, SelfKind
                     rewrite_expr(v, methods);
                 }
             }
+            // v1.3: tuple destructuring — rewrite the value only.
+            Stmt::LetTuple { value, .. } => {
+                rewrite_expr(value, methods);
+            }
             Stmt::Return(expr, _) => {
                 if let Some(e) = expr {
                     rewrite_expr(e, methods);

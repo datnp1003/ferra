@@ -227,8 +227,18 @@ pub fn codegen_build_rodata(strs: &Vec<String>, rodata: &mut Vec<i32>, data_name
     data_off.push(argc_off + 16);
     data_names.push("ferra_freecount".to_string());
     data_off.push(argc_off + 24);
+    // Two more writable quads for the slab/arena allocator
+    // (RAM optimisation): `ferra_arena_cur` (bump pointer
+    // into the current arena page) and `ferra_arena_end`
+    // (end of the current arena page), written by
+    // `ferra_alloc`. They live in the same writable tail
+    // and start zeroed (an empty arena).
+    data_names.push("ferra_arena_cur".to_string());
+    data_off.push(argc_off + 32);
+    data_names.push("ferra_arena_end".to_string());
+    data_off.push(argc_off + 40);
     let mut z = 0;
-    while z < 32 {
+    while z < 48 {
         rodata.push(0);
         z += 1;
     }

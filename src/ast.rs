@@ -190,6 +190,21 @@ pub enum Stmt {
         value: Option<Expr>,
         line: usize,
     },
+    /// v1.3 (channels, V1.3.md §9 Q1): tuple destructuring
+    /// `let (a, b) = expr;` — the documented fallback for moving
+    /// two `Move` fields out of one tuple. Moving `t.0` marks the
+    /// whole tuple moved in the borrow checker (and the IR drops
+    /// the sibling field at the move site), so `let tx = ends.0;
+    /// let rx = ends.1;` is a use-after-move error; destructuring
+    /// binds every element at once instead. `mutable` applies to
+    /// all names; `ty` is the whole tuple's annotation, if any.
+    LetTuple {
+        names: Vec<String>,
+        mutable: bool,
+        ty: Option<Type>,
+        value: Expr,
+        line: usize,
+    },
     Return(Option<Expr>, usize), // (expr, line)
     Break,
     Continue,

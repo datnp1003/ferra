@@ -102,6 +102,15 @@ pub enum IrTy {
     /// Dropping it without joining detaches the thread (the box
     /// and the stack leak).
     Handle(Box<IrTy>),
+    /// v1.3: a `Sender<T>` — a single 64-bit slot holding a
+    /// pointer to the channel box (§5.1 of V1.3.md). `Move` +
+    /// explicit `.clone()`; dropping it decrements the box's
+    /// sender count (`DropKind::Sender`).
+    Sender(Box<IrTy>),
+    /// v1.3: a `Receiver<T>` — a single 64-bit slot holding a
+    /// pointer to the channel box. `Move`, never cloned; dropping
+    /// it sets the box's `closed` flag (`DropKind::Receiver`).
+    Receiver(Box<IrTy>),
     Unit,
     /// Heap box `[tag:8][payload:8]` (Phase 7): `None` = tag 0,
     /// `Some` = tag 1. The payload slot is unused for `None`.
@@ -155,6 +164,8 @@ impl fmt::Display for IrTy {
             IrTy::Mutex(inner) => write!(f, "Mutex<{inner}>"),
             IrTy::Guard(inner) => write!(f, "MutexGuard<{inner}>"),
             IrTy::Handle(inner) => write!(f, "JoinHandle<{inner}>"),
+            IrTy::Sender(inner) => write!(f, "Sender<{inner}>"),
+            IrTy::Receiver(inner) => write!(f, "Receiver<{inner}>"),
             IrTy::Unit => write!(f, "()"),
             IrTy::Option(inner) => write!(f, "Option<{inner}>"),
             IrTy::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
@@ -281,6 +292,16 @@ pub enum DropKind {
     /// never freed here — the `Mutex<T>` handle owns it, and a
     /// `Mutex` drop never frees it either (see `IrTy::Mutex`).
     MutexGuard,
+    /// v1.3: a `Sender<T>`: decrement the channel box's sender
+    /// count, waking a blocked receiver when the last sender
+    /// drops; free the box when it also observes `closed == 1`
+    /// (`ferra_channel_sender_drop`, null-safe).
+    Sender,
+    /// v1.3: a `Receiver<T>`: set the channel box's `closed`
+    /// flag and wake all blocked senders; free the box when it
+    /// also observes `senders == 0`
+    /// (`ferra_channel_receiver_drop`, null-safe).
+    Receiver,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -593,6 +614,8 @@ impl fmt::Display for IrInstr {
                     DropKind::Enum => "enum",
                     DropKind::VecStr => "Vec<String>",
                     DropKind::MutexGuard => "MutexGuard",
+                    DropKind::Sender => "Sender",
+                    DropKind::Receiver => "Receiver",
                 };
                 write!(f, "drop[{k}] t{src}")
             }
@@ -1173,6 +1196,34 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                     _ => Ok(IrTy::Handle(Box::new(inner))),
                 }
             }
+            // v1.3: `Sender<T>` / `Receiver<T>` — a channel box
+            // pointer; `T` must fit in one 64-bit slot (the type
+            // checker enforces the full §1.3 rule, so this arm is
+            // a defence in depth for IR built without it, like
+            // the `JoinHandle` arm above).
+            "Sender" | "Receiver" => {
+                if args.len() != 1 {
+                    return err(format!(
+                        "type `{name}` takes 1 type argument, got {}",
+                        args.len()
+                    ));
+                }
+                let inner = resolve_ty(&args[0], tables)?;
+                match inner {
+                    IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Array(_, _) => {
+                        err(format!(
+                            "type `{name}<{inner}>` is not supported in v1.3: only single-slot values can be sent through a channel"
+                        ))
+                    }
+                    _ => {
+                        if name == "Sender" {
+                            Ok(IrTy::Sender(Box::new(inner)))
+                        } else {
+                            Ok(IrTy::Receiver(Box::new(inner)))
+                        }
+                    }
+                }
+            }
             // Phase 7: `Option<T>` / `Result<T, E>` as heap boxes
             // `[tag:8][payload:8]` (see the `IrTy` doc comment).
             // Payload types are the ones that fit in one 64-bit
@@ -1542,6 +1593,12 @@ fn ir_ty_to_ast(ty: &IrTy) -> Type {
         IrTy::Handle(inner) => {
             Type::Named("JoinHandle".to_string(), vec![ir_ty_to_ast(inner)])
         }
+        IrTy::Sender(inner) => {
+            Type::Named("Sender".to_string(), vec![ir_ty_to_ast(inner)])
+        }
+        IrTy::Receiver(inner) => {
+            Type::Named("Receiver".to_string(), vec![ir_ty_to_ast(inner)])
+        }
         IrTy::Slice(inner) => Type::Ref {
             mutable: false,
             inner: Box::new(Type::Slice(Box::new(ir_ty_to_ast(inner)))),
@@ -1694,6 +1751,13 @@ fn subst_in_stmts(stmts: &mut [Stmt], subst: &HashMap<String, Type>) {
                 if let Some(v) = value {
                     subst_in_expr(v, subst);
                 }
+            }
+            // v1.3: tuple destructuring.
+            Stmt::LetTuple { ty, value, .. } => {
+                if let Some(t) = ty {
+                    *t = subst_ast_ty(t, subst);
+                }
+                subst_in_expr(value, subst);
             }
             Stmt::Return(expr, _) => {
                 if let Some(e) = expr {
@@ -2163,7 +2227,10 @@ impl FnLower {
         match ty {
             IrTy::String | IrTy::Box(_) | IrTy::Vec(_) | IrTy::Slice(_)
             | IrTy::Option(_) | IrTy::Result(_, _) | IrTy::Enum { .. }
-            | IrTy::Map(_) | IrTy::Guard(_) => true,
+            | IrTy::Map(_) | IrTy::Guard(_)
+            // v1.3: a live `Sender` / `Receiver` local must be
+            // dropped at scope end (decrement / close).
+            | IrTy::Sender(_) | IrTy::Receiver(_) => true,
             IrTy::Struct { fields, .. } => fields.iter().any(Self::is_heap_ty),
             IrTy::Tuple(elems) => elems.iter().any(Self::is_heap_ty),
             IrTy::Array(elem, _) => Self::is_heap_ty(elem),
@@ -2285,6 +2352,24 @@ impl FnLower {
                 self.emit(IrInstr::Drop {
                     src,
                     kind: DropKind::MutexGuard,
+                });
+            }
+            // v1.3: dropping a sender decrements the channel
+            // box's sender count (`ferra_channel_sender_drop`);
+            // dropping a receiver closes the channel
+            // (`ferra_channel_receiver_drop`). Both helpers are
+            // null-safe, so dropping a moved-from (zeroed) slot
+            // is a no-op — mirroring the guard drop above.
+            IrTy::Sender(_) => {
+                self.emit(IrInstr::Drop {
+                    src,
+                    kind: DropKind::Sender,
+                });
+            }
+            IrTy::Receiver(_) => {
+                self.emit(IrInstr::Drop {
+                    src,
+                    kind: DropKind::Receiver,
                 });
             }
             _ => {
@@ -2699,6 +2784,7 @@ impl FnLower {
         // enclosing statement's.
         match stmt {
             Stmt::Let { line, .. }
+            | Stmt::LetTuple { line, .. }
             | Stmt::Return(_, line)
             | Stmt::Expr(_, _, line)
             | Stmt::Assign { line, .. } => {
@@ -2793,6 +2879,58 @@ impl FnLower {
                         }
                         self.declare_var(name.clone(), dest, ty, false);
                     }
+                }
+                Ok(())
+            }
+            // v1.3: `let (a, b) = expr;` — the value must lower
+            // to a tuple of the same arity (the type checker
+            // guarantees this). Each element is copied to its own
+            // fresh temps and declared under its name, so each
+            // element owns its slots independently: the tuple
+            // value itself is a transient and is never dropped,
+            // and a `Move` element (e.g. a `Sender`) drops exactly
+            // once, through its own name.
+            Stmt::LetTuple {
+                names,
+                value,
+                ty,
+                ..
+            } => {
+                let ann_ty = match ty {
+                    Some(t) => Some(resolve_local_ty(t, &mut self.tables)?),
+                    None => None,
+                };
+                let (vt, vty) = self.with_expected(ann_ty.clone(), |s| {
+                    s.lower_expr_ctx(value, UseCtx::Move)
+                })?;
+                let elems = match &vty {
+                    IrTy::Tuple(elems) if elems.len() == names.len() => {
+                        elems.clone()
+                    }
+                    _ => {
+                        return err(format!(
+                            "cannot destructure a value of type `{vty}` into {} name(s); expected a tuple",
+                            names.len()
+                        ));
+                    }
+                };
+                let offsets = field_offsets(&elems);
+                for (i, (name, ety)) in
+                    names.iter().zip(elems.iter()).enumerate()
+                {
+                    let owned = Self::is_heap_ty(ety);
+                    let dest = self.alloc_for_ty(ety);
+                    self.emit_copy_value(
+                        dest,
+                        vt + offsets[i] as u32,
+                        ety,
+                    );
+                    self.declare_var(
+                        name.clone(),
+                        dest,
+                        ety.clone(),
+                        owned,
+                    );
                 }
                 Ok(())
             }
@@ -7847,6 +7985,60 @@ impl FnLower {
                     _ => err(format!("type `{bty}` has no method `join()`")),
                 };
             }
+            // v1.3: `tx.send(v)` — the value moves into the
+            // channel (`ferra_channel_send` blocks while the
+            // queue is full and panics on a closed channel); the
+            // handle is only read. `rx.recv()` returns the
+            // `Option<T>` box the helper builds itself
+            // (`ferra_channel_recv`), so no branching in the IR.
+            if name == "send" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Sender(_) => {
+                        if args.len() != 1 {
+                            return err(
+                                "`send` takes 1 argument".to_string()
+                            );
+                        }
+                        let (at, _) =
+                            self.lower_expr_ctx(&args[0], UseCtx::Move)?;
+                        self.emit(IrInstr::Call {
+                            dest: None,
+                            name: "ferra_channel_send".to_string(),
+                            args: vec![bt, at],
+                        });
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::Const { dest: t, val: 0 });
+                        Ok((t, IrTy::Unit))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `send()` in codegen v0.1"
+                    )),
+                };
+            }
+            if name == "recv" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Receiver(inner) => {
+                        if !args.is_empty() {
+                            return err(format!(
+                                "`recv` takes 0 arguments, got {}",
+                                args.len()
+                            ));
+                        }
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_channel_recv".to_string(),
+                            args: vec![bt],
+                        });
+                        Ok((dest, IrTy::Option(inner)))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `recv()` in codegen v0.1"
+                    )),
+                };
+            }
             if name == "len" && args.is_empty() {
                 let (bt, bty) = self.lower_expr(base)?;
                 return match bty {
@@ -8279,8 +8471,20 @@ impl FnLower {
                 // v1.1 (DOGFOOD item 9): `.clone()` on a `String`
                 // / `&str` is a heap copy — the same `StrFrom` as
                 // `.to_string()` on a string.
+                // v1.3: `.clone()` on a `Sender<T>` makes a second
+                // sender on the same channel
+                // (`ferra_channel_clone_sender`).
                 let (bt, bty) = self.lower_expr(base)?;
                 return match bty {
+                    IrTy::Sender(inner) => {
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(t),
+                            name: "ferra_channel_clone_sender".to_string(),
+                            args: vec![bt],
+                        });
+                        Ok((t, IrTy::Sender(inner)))
+                    }
                     IrTy::Str | IrTy::String => {
                         let t = self.fresh_temp();
                         self.emit(IrInstr::StrFrom { dest: t, src: bt });
@@ -8576,6 +8780,53 @@ impl FnLower {
                         "`Mutex::new` with a value of type `{ty}` is {NOT_SUPPORTED} (v1.2 supports integer, `bool`, `String` and `f32`/`f64` mutex values only)"
                     )),
                 }
+            }
+            // v1.3: `std::sync::mpsc::channel(cap)` — one
+            // `ferra_channel_new` call, then the 2-slot tuple
+            // `(Sender<T>, Receiver<T>)` with BOTH slots holding
+            // the same box pointer (slot 0 = the `Sender`, slot 1
+            // = the `Receiver`). The sender count starts at 1 and
+            // `closed` at 0. `T` comes from the expected type
+            // (the annotation / call context, else `i32`); the
+            // type checker already validated it.
+            "std::sync::mpsc::channel" => {
+                if args.len() != 1 {
+                    return err(
+                        "`std::sync::mpsc::channel` takes 1 argument"
+                            .to_string(),
+                    );
+                }
+                let inner_expected = match &self.expected {
+                    Some(IrTy::Tuple(elems)) if elems.len() == 2 => {
+                        match &elems[0] {
+                            IrTy::Sender(t) => Some((**t).clone()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let (ct, _) = self.lower_expr(&args[0])?;
+                let boxed = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(boxed),
+                    name: "ferra_channel_new".to_string(),
+                    args: vec![ct],
+                });
+                let inner = inner_expected.unwrap_or(IrTy::Int);
+                let tuple_ty = IrTy::Tuple(vec![
+                    IrTy::Sender(Box::new(inner.clone())),
+                    IrTy::Receiver(Box::new(inner)),
+                ]);
+                let base = self.alloc_for_ty(&tuple_ty);
+                self.emit(IrInstr::Copy {
+                    dest: base,
+                    src: boxed,
+                });
+                self.emit(IrInstr::Copy {
+                    dest: base + 1,
+                    src: boxed,
+                });
+                Ok((base, tuple_ty))
             }
             "Some" | "Ok" | "Err" => {
                 // Phase 7: enum constructors. The full enum type
@@ -9320,7 +9571,24 @@ impl FnLower {
                     "to_ascii_lowercase" | "to_ascii_uppercase" => {
                         Some(IrTy::Int)
                     }
-                    "clone" => Some(IrTy::String),
+                    "clone" => match self.base_ir_ty(base)? {
+                        // v1.3: `tx.clone()` is a second
+                        // `Sender<T>`, not a `String` (any other
+                        // base keeps the `String::clone` type).
+                        Some(IrTy::Sender(inner)) => {
+                            Some(IrTy::Sender(inner))
+                        }
+                        _ => Some(IrTy::String),
+                    },
+                    // v1.3: `tx.send(v)` returns `()`; `rx.recv()`
+                    // returns `Option<T>` for a `Receiver<T>` base.
+                    "send" => Some(IrTy::Unit),
+                    "recv" => match self.base_ir_ty(base)? {
+                        Some(IrTy::Receiver(inner)) => {
+                            Some(IrTy::Option(inner))
+                        }
+                        _ => None,
+                    },
                     "push" | "push_str" | "insert" | "remove" => {
                         Some(IrTy::Unit)
                     }
@@ -9637,7 +9905,9 @@ impl FnLower {
                         | IrTy::Enum { .. }
                         | IrTy::Mutex(_)
                         | IrTy::Guard(_)
-                        | IrTy::Handle(_) => {
+                        | IrTy::Handle(_)
+                        | IrTy::Sender(_)
+                        | IrTy::Receiver(_) => {
                             return err(format!(
                                 "cannot print a value of type `{ty}` with `{{}}` in codegen v0.1 (print its fields (`p.x`, `t.0`) instead)"
                             ))

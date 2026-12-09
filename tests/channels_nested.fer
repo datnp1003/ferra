@@ -1,0 +1,32 @@
+// v1.3 (stretch, §1.4): nested channels — the reply-channel
+// idiom. A channel carries a `Sender<i32>`; moving the handle
+// through the channel transfers it (the sender count does not
+// change). The worker receives the reply sender, answers on it,
+// and `main` reads the answer.
+// Expected stdout: `42`.
+fn worker(rx: Receiver<Sender<i32>>) -> i32 {
+    match rx.recv() {
+        Some(reply) => {
+            reply.send(42);
+        }
+        None => {}
+    }
+    return 0;
+}
+
+fn main() {
+    let (tx, rx): (Sender<Sender<i32>>, Receiver<Sender<i32>>) =
+        std::sync::mpsc::channel(4);
+    let h = std::thread::spawn(worker, rx);
+    let (rtx, rrx) = std::sync::mpsc::channel(4);
+    tx.send(rtx);
+    match rrx.recv() {
+        Some(v) => {
+            println!("{}", v);
+        }
+        None => {
+            println!("none");
+        }
+    }
+    h.join();
+}

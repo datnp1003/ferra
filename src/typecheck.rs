@@ -383,7 +383,9 @@ pub(crate) fn ty_is_send(
             .iter()
             .all(|e| ty_is_send(e, structs, enums, generic_structs)),
         Ty::Named(name, args) => match name.as_str() {
-            "Mutex" | "JoinHandle" => args
+            // v1.3: `Sender<T>` / `Receiver<T>` are `Send` iff
+            // `T: Send` (same recursion as `JoinHandle<T>`).
+            "Mutex" | "JoinHandle" | "Sender" | "Receiver" => args
                 .iter()
                 .all(|a| ty_is_send(a, structs, enums, generic_structs)),
             "MutexGuard" => false,
@@ -449,7 +451,9 @@ pub(crate) fn ty_is_sync(
             "Mutex" => args
                 .iter()
                 .all(|a| ty_is_send(a, structs, enums, generic_structs)),
-            "MutexGuard" | "JoinHandle" => false,
+            // v1.3: `Sender<T>` / `Receiver<T>` are never `Sync`
+            // (like `JoinHandle<T>`).
+            "MutexGuard" | "JoinHandle" | "Sender" | "Receiver" => false,
             "Option" | "Result" | "HashMap" => args
                 .iter()
                 .all(|a| ty_is_sync(a, structs, enums, generic_structs)),
@@ -497,10 +501,41 @@ pub(crate) fn ty_is_single_slot(ty: &Ty) -> bool {
         Ty::Vec(_) | Ty::Box(_) | Ty::Ref { .. } | Ty::Slice(_) => true,
         Ty::Named(name, _) => matches!(
             name.as_str(),
-            "Option" | "Result" | "HashMap" | "Mutex" | "MutexGuard" | "JoinHandle"
+            // v1.3: `Sender<T>` / `Receiver<T>` are one 64-bit
+            // slot (the box pointer).
+            "Option" | "Result" | "HashMap" | "Mutex" | "MutexGuard" | "JoinHandle" | "Sender" | "Receiver"
         ),
         Ty::Never | Ty::Error => true,
         _ => false,
+    }
+}
+
+/// v1.3 (V1.3.md §4.4): the error message for a channel payload
+/// type that fails the (1) reference → (2) `Send` → (3)
+/// single-slot checks, in that order — or `None` when `T` may
+/// cross a channel. The order decides which error a value gets.
+/// Used by `resolve_type` (`Sender<T>` / `Receiver<T>`
+/// annotations) and by the `channel()` call site.
+fn channel_payload_error(
+    inner: &Ty,
+    structs: &std::collections::HashMap<String, Vec<(String, Ty)>>,
+    enums: &std::collections::HashMap<String, Vec<(String, Vec<Ty>)>>,
+    generic_structs: &std::collections::HashMap<String, Vec<String>>,
+) -> Option<String> {
+    if contains_ref(inner) {
+        Some(format!(
+            "cannot send a borrowed value through a channel: type `{inner}` contains a reference"
+        ))
+    } else if !ty_is_send(inner, structs, enums, generic_structs) {
+        Some(format!(
+            "type `{inner}` is not Send and cannot be sent through a channel"
+        ))
+    } else if !ty_is_single_slot(inner) {
+        Some(format!(
+            "type `{inner}` cannot be sent through a channel: only single-slot values can be sent through a channel"
+        ))
+    } else {
+        None
     }
 }
 
@@ -744,6 +779,7 @@ fn item_name(item: &Item) -> &str {
 fn stmt_line(stmt: &Stmt) -> Option<usize> {
     match stmt {
         Stmt::Let { line, .. } => Some(*line),
+        Stmt::LetTuple { line, .. } => Some(*line),
         Stmt::Return(_, line) => Some(*line),
         Stmt::Expr(_, _, line) => Some(*line),
         Stmt::Assign { line, .. } => Some(*line),
@@ -1348,6 +1384,31 @@ impl Checker {
                         }
                         Ok(Ty::Named(name.clone(), vec![inner]))
                     }
+                    // v1.3: `Sender<T>` / `Receiver<T>` (see
+                    // V1.3.md §4.4 site 1). `T` must contain no
+                    // reference, be `Send`, and fit in one slot —
+                    // checked in that order.
+                    "Sender" | "Receiver" => {
+                        if args.len() != 1 {
+                            return Err(TypeError::new(
+                                format!(
+                                    "type `{name}` takes 1 type argument, got {}",
+                                    args.len()
+                                ),
+                                1, 1,
+                            ));
+                        }
+                        let inner = self.resolve_type(&args[0])?;
+                        if let Some(msg) = channel_payload_error(
+                            &inner,
+                            &self.structs,
+                            &self.enums,
+                            &self.generic_structs,
+                        ) {
+                            return Err(TypeError::new(msg, 1, 1));
+                        }
+                        Ok(Ty::Named(name.clone(), vec![inner]))
+                    }
                     _ => {
                         // Phase 8: a type parameter in scope (e.g.
                         // `T` in `fn id<T>(x: T) -> T`) resolves to
@@ -1559,6 +1620,67 @@ impl Checker {
                 };
                 // Shadowing is allowed, as in Rust.
                 self.declare_var(name.clone(), vt, *mutable);
+                Ok(())
+            }
+            // v1.3: `let (a, b) = expr;` — the value must be a
+            // tuple of the same arity; each name is declared with
+            // its element's type. An annotation must be a tuple
+            // type of the same arity.
+            Stmt::LetTuple {
+                names,
+                mutable,
+                ty,
+                value,
+                ..
+            } => {
+                let ann = match ty {
+                    Some(t) => Some(self.resolve_type(t)?),
+                    None => None,
+                };
+                if let Some(a) = &ann {
+                    if contains_bare_str(a) {
+                        return self.err(format!(
+                            "type `{a}` is unsized; use `&str` instead of `str`"
+                        ));
+                    }
+                    if !matches!(a, Ty::Tuple(elems) if elems.len() == names.len()) {
+                        return self.err(format!(
+                            "mismatched types in `let ({})`: expected a tuple of {} element(s), found `{a}`",
+                            names.join(", "),
+                            names.len()
+                        ));
+                    }
+                }
+                let vt = self.infer(value, ann.as_ref())?;
+                if let Some(a) = &ann {
+                    if !types_match_or_coerce(&vt, a) {
+                        return self.err(format!(
+                            "mismatched types in `let ({})`: expected `{a}`, found `{vt}`",
+                            names.join(", ")
+                        ));
+                    }
+                }
+                let elems = match (&vt, &ann) {
+                    (Ty::Tuple(elems), _) if elems.len() == names.len() => {
+                        elems.clone()
+                    }
+                    (_, Some(Ty::Tuple(elems)))
+                        if elems.len() == names.len() =>
+                    {
+                        elems.clone()
+                    }
+                    _ => {
+                        return self.err(format!(
+                            "mismatched types in `let ({})`: expected a tuple of {} element(s), found `{vt}`",
+                            names.join(", "),
+                            names.len()
+                        ));
+                    }
+                };
+                // Shadowing is allowed, as in Rust.
+                for (name, ety) in names.iter().zip(elems.iter()) {
+                    self.declare_var(name.clone(), ety.clone(), *mutable);
+                }
                 Ok(())
             }
             Stmt::Return(expr, _) => {
@@ -3253,6 +3375,56 @@ impl Checker {
                     vec![Ty::Unit, Ty::String],
                 ));
             }
+            // v1.3: `std::sync::mpsc::channel(cap)` creates a
+            // bounded channel, returning the `(Sender<T>,
+            // Receiver<T>)` tuple (see V1.3.md §1–§2). `T` comes
+            // from the expected type (a `let` annotation, a
+            // parameter or a return type) and defaults to `i32`
+            // when unconstrained, like `Vec::new` / `Mutex::new`;
+            // it is validated in the §4.4 order (reference →
+            // `Send` → single-slot).
+            if name == "std::sync::mpsc::channel" {
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`std::sync::mpsc::channel` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let inner_expected = match expected {
+                    Some(Ty::Tuple(elems)) if elems.len() == 2 => {
+                        match &elems[0] {
+                            Ty::Named(n, a)
+                                if n == "Sender" && a.len() == 1 =>
+                            {
+                                Some(a[0].clone())
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let cap_ty =
+                    self.infer(&args[0], Some(&Ty::Int(IntTy::I32)))?;
+                if !types_match_or_coerce(&cap_ty, &Ty::Int(IntTy::I32)) {
+                    return self.err(format!(
+                        "argument to `std::sync::mpsc::channel` has wrong type: expected `i32`, found `{cap_ty}`"
+                    ));
+                }
+                let inner = inner_expected
+                    .unwrap_or_else(|| Ty::Int(IntTy::I32));
+                if let Some(msg) = channel_payload_error(
+                    &inner,
+                    &self.structs,
+                    &self.enums,
+                    &self.generic_structs,
+                ) {
+                    return self.err(msg);
+                }
+                return Ok(Ty::Tuple(vec![
+                    Ty::Named("Sender".to_string(), vec![inner.clone()]),
+                    Ty::Named("Receiver".to_string(), vec![inner]),
+                ]));
+            }
             // v1.2: `std::thread::spawn(f, arg)` spawns a thread
             // running the free function `f` (a bare function name,
             // not a value — Ferra has no closures or function
@@ -3424,6 +3596,58 @@ impl Checker {
                     Ty::Error => Ok(Ty::Error),
                     _ => self.err(format!(
                         "type `{bt}` has no method `join()`"
+                    )),
+                };
+            }
+            // v1.3: `tx.send(v)` moves `v` into the channel (the
+            // handle itself is only read, so repeated sends
+            // typecheck); `rx.recv()` blocks and returns
+            // `Option<T>`. The arms fire on the method name
+            // first, so calling the wrong method on a handle is
+            // the `has no method` error, not the generic one.
+            if name == "send" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, a) if n == "Sender" && a.len() == 1 => {
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`send` takes 1 argument, got {}",
+                                args.len()
+                            ));
+                        }
+                        let at = self.infer(&args[0], Some(&a[0]))?;
+                        if !types_match_or_coerce(&at, &a[0]) {
+                            return self.err(format!(
+                                "argument to 'send' has wrong type: expected '{}', found '{}'",
+                                a[0], at
+                            ));
+                        }
+                        Ok(Ty::Unit)
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `send()`"
+                    )),
+                };
+            }
+            if name == "recv" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, a) if n == "Receiver" && a.len() == 1 => {
+                        if !args.is_empty() {
+                            return self.err(format!(
+                                "`recv` takes 0 arguments, got {}",
+                                args.len()
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Option".to_string(),
+                            vec![a[0].clone()],
+                        ))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `recv()`"
                     )),
                 };
             }
@@ -3718,6 +3942,12 @@ impl Checker {
                 let bt = strip_refs(self.infer(base, None)?);
                 return match bt {
                     Ty::String | Ty::Str => Ok(Ty::String),
+                    // v1.3: `tx.clone()` makes a second sender on
+                    // the same channel (a receiver has no `clone`
+                    // — it falls through to the error below).
+                    Ty::Named(n, a) if n == "Sender" && a.len() == 1 => {
+                        Ok(Ty::Named("Sender".to_string(), vec![a[0].clone()]))
+                    }
                     Ty::Error => Ok(Ty::Error),
                     _ => self.err(format!(
                         "type `{bt}` has no method `clone()`"

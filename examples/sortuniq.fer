@@ -1,0 +1,210 @@
+// sortuniq — sort the lines of a file, written entirely in Ferra.
+//
+// Prints the lines of a file in sorted order, one per line.
+// Sorting is byte-wise (uppercase letters sort before lowercase,
+// like system `sort` in the C locale); an empty line sorts first.
+//
+// Usage:
+//   ferra run examples/sortuniq.fer -- [-r] [-u] [-i] [--] <file>
+//
+//   -r  reverse the sort order
+//   -u  unique: print each distinct line only once
+//   -i  case-insensitive sort (lines that differ only in case
+//       compare equal; their original relative order is kept)
+//
+// Exit code: 0 on success, 2 on a usage error or when the file
+// cannot be read.
+//
+// NOTE: written to build under the Rust compiler, clean-stage2
+// and port-stage2 alike, so it uses only v1.0 features. Ferra
+// v1.0 has no String ordering, no `.lines()` and no case
+// conversion, so the comparator is hand-written byte-wise
+// (see DOGFOOD.md items 2, 3 and 8), lines come from
+// `.split("\n")` with the trailing-empty-piece skip from
+// grep.fer, and errors go to stdout (no eprintln! yet,
+// DOGFOOD.md item 5).
+//
+// Examples (see examples/sortuniq_input.txt for the input file;
+// the default output was verified against system `sort`):
+//   ferra run examples/sortuniq.fer -- examples/sortuniq_input.txt
+//     -> (blank line)
+//        Apple
+//        Banana
+//        apple
+//        apple
+//        banana
+//        banana
+//        cherry
+//   ferra run examples/sortuniq.fer -- -u examples/sortuniq_input.txt
+//     -> (blank line)
+//        Apple
+//        Banana
+//        apple
+//        banana
+//        cherry
+//   ferra run examples/sortuniq.fer -- -i -u examples/sortuniq_input.txt
+//     -> (blank line)
+//        Apple
+//        banana
+//        cherry
+//   ferra run examples/sortuniq.fer -- -r examples/sortuniq_input.txt
+//     -> cherry
+//        banana
+//        banana
+//        apple
+//        apple
+//        Banana
+//        Apple
+//        (blank line)
+
+// Lowercase one ASCII letter; other characters pass through.
+// (v1.0 has no char arithmetic and no to_lowercase, so this goes
+// through `char as i32` / `i32 as char` casts.)
+fn lower_char(c: char) -> char {
+    let code = c as i32;
+    if code >= 65 && code <= 90 {
+        return (code + 32) as char;
+    }
+    return c;
+}
+
+// Compare one character under the active sort key.
+fn key_char(c: char, ignore_case: bool) -> char {
+    if ignore_case {
+        return lower_char(c);
+    }
+    return c;
+}
+
+// Is `a` strictly less than `b`? Byte-wise lexicographic order
+// (v1.0 has no `<` on String): first differing byte decides,
+// the shorter string is less on a common prefix.
+fn str_less(a: &str, b: &str, ignore_case: bool) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        let ca = key_char(a[i], ignore_case);
+        let cb = key_char(b[i], ignore_case);
+        if ca != cb {
+            return ca < cb;
+        }
+        i += 1;
+    }
+    return a.len() < b.len();
+}
+
+// Do `a` and `b` compare equal under the active sort key?
+fn str_equal(a: &str, b: &str, ignore_case: bool) -> bool {
+    return !str_less(a, b, ignore_case) && !str_less(b, a, ignore_case);
+}
+
+fn run(path: &str, reverse: bool, unique: bool, ignore_case: bool) -> Result<(), String> {
+    let content = std::fs::read_to_string(path)?;
+    // `.split("\n")` yields a trailing empty piece for a file
+    // ending in '\n'; that piece is not a real line (same skip
+    // as grep.fer). An empty line in the middle is kept, and an
+    // empty file yields no lines at all.
+    let pieces = content.split("\n");
+    let total = pieces.len();
+    let mut lines: Vec<String> = Vec::new();
+    let mut lineno = 0;
+    for piece in pieces {
+        lineno += 1;
+        if lineno == total && piece.is_empty() {
+            break;
+        }
+        // `piece` only borrows its element, so the line is copied
+        // into `lines` instead of moved.
+        lines.push(piece.to_string());
+    }
+
+    // Stable insertion sort of the line indexes by the sort key.
+    // Only a strictly smaller key swaps, so equal lines keep
+    // their original relative order. (The lines themselves are
+    // never moved: only the Vec<i32> of indexes is shuffled,
+    // like wordfreq's sort.)
+    let mut idx: Vec<i32> = Vec::new();
+    for i in 0..lines.len() {
+        idx.push(i);
+    }
+    let mut i = 1;
+    while i < idx.len() {
+        let mut j = i;
+        while j > 0 && str_less(&lines[idx[j]], &lines[idx[j - 1]], ignore_case) {
+            let t = idx[j];
+            idx[j] = idx[j - 1];
+            idx[j - 1] = t;
+            j -= 1;
+        }
+        i += 1;
+    }
+
+    // Drop adjacent duplicates (under the sort key) when -u.
+    let mut kept: Vec<i32> = Vec::new();
+    let mut k = 0;
+    while k < idx.len() {
+        if !unique || kept.len() == 0 || !str_equal(&lines[idx[k]], &lines[kept[kept.len() - 1]], ignore_case) {
+            kept.push(idx[k]);
+        }
+        k += 1;
+    }
+
+    if reverse {
+        let mut k = kept.len() - 1;
+        while k >= 0 {
+            println!("{}", &lines[kept[k]]);
+            k -= 1;
+        }
+    } else {
+        let mut k = 0;
+        while k < kept.len() {
+            println!("{}", &lines[kept[k]]);
+            k += 1;
+        }
+    }
+    return Ok(());
+}
+
+fn usage() {
+    println!("usage: sortuniq [-r] [-u] [-i] [--] <file>");
+}
+
+fn main() -> i32 {
+    let args = std::env::args();
+    let mut reverse = false;
+    let mut unique = false;
+    let mut ignore_case = false;
+    let mut flags_done = false;
+    let mut file = String::from("");
+    let mut have_file = false;
+    let mut bad = false;
+    let mut i = 1;
+    while i < args.len() {
+        let a = &args[i];
+        if !flags_done && a == "--" {
+            flags_done = true;
+        } else if !flags_done && a == "-r" {
+            reverse = true;
+        } else if !flags_done && a == "-u" {
+            unique = true;
+        } else if !flags_done && a == "-i" {
+            ignore_case = true;
+        } else if !have_file {
+            file = args[i].to_string();
+            have_file = true;
+        } else {
+            bad = true;
+        }
+        i += 1;
+    }
+    if bad || !have_file {
+        usage();
+        return 2;
+    }
+    match run(&file, reverse, unique, ignore_case) {
+        Ok(()) => { return 0; },
+        Err(e) => {
+            println!("sortuniq: {}", e);
+            return 2;
+        }
+    }
+}

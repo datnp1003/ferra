@@ -1,0 +1,18 @@
+// v1.3 (stretch): channel of `Vec<i32>` — a heap payload larger
+// than a `String`, moved in and moved out (the buffer changes
+// owner, never copied).
+// Expected stdout: `3`, `6`.
+fn main() {
+    let (tx, rx): (Sender<Vec<i32>>, Receiver<Vec<i32>>) =
+        std::sync::mpsc::channel(4);
+    tx.send(vec![1, 2, 3]);
+    match rx.recv() {
+        Some(v) => {
+            println!("{}", v.len());
+            println!("{}", v[0] + v[1] + v[2]);
+        }
+        None => {
+            println!("none");
+        }
+    }
+}

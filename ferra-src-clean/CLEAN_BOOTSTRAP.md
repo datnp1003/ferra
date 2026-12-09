@@ -120,12 +120,15 @@ cmp /tmp/fib2 /tmp/fib3                            # exit 0
 
 ## Remaining open items (not fixed in this wave)
 
-1. **RSS ~2.05 GB** (`REBUILD.md` §5.1, `STAGE1.md` B0 follow-up B).
-   The full test-driver `check` peaks at 2055 MB RSS under both
-   clean-stage1 and clean-stage2 — above the 1 GB aim but inside the
-   < 4 GB gate. Halving it needs sub-page packing (slab/arena allocator)
-   and/or parser interning of token texts; a larger change with its own
-   validation cycle. Out of scope for B0–B10.
+1. **RSS ~2.05 GB — FIXED by the RAM optimisation
+   (`RAM-OPT.md`, 2026-12-09).** A slab/arena allocator in
+   both emitters (`src/elf.rs`, `codegen_runtime.fer`) packs
+   several small strings per 4 KiB page. The clean test-driver
+   `check` (1162 items) now peaks at **213 MB RSS** (stage-1,
+   stage-2 and stage-3 all 213 MB), down from 2055 MB, with
+   no parser interning. Re-bootstrap verified: clean-stage2
+   vs clean-stage3 byte-identical (2,081,489 bytes, `cmp`
+   exit 0), fib 55 from both, wc 4 13 75, test driver 56/56.
 2. **HashMap djb2 vs FNV-1a** (`REBUILD.md` §5.4). The Ferra lowerer
    hashes with djb2 (seed 5381, `ir_lower.fer:6310`) because the FNV-1a
    offset basis and prime are `i64` and do not fit this IR's `i32`
@@ -145,7 +148,10 @@ cmp /tmp/fib2 /tmp/fib3                            # exit 0
    not run in Wave 4 because it requires deleting the stage binaries
    this wave was instructed to keep. The rebuild path itself is proven
    (Wave 3 built clean-stage1 from scratch; Wave 4 built clean-stage2/3).
-5. **Rust-side freelist mirror not done** (`STAGE1.md` B0 follow-up A).
-   `src/elf.rs` still has no freelist, so stage-1 binaries (built by
-   Rust) keep the old allocator and are slower than stage-2-built
-   binaries. `src/*.rs` is frozen; this is a separate B0 pass.
+5. **Rust-side freelist mirror — DONE in the RAM optimisation
+   (`RAM-OPT.md`, 2026-12-09).** `src/elf.rs` now has the
+   freelist (`STAGE1.md` B0 follow-up A) and the slab/arena
+   allocator, mirroring `codegen_runtime.fer`, so stage-1
+   binaries get the same allocator as stage-2 binaries
+   (stage-1 test-driver `check` 3.32 s / 213 MB, was 46.02 s /
+   2055 MB).

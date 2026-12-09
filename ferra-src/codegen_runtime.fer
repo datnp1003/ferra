@@ -95,6 +95,20 @@ pub fn runtime_print_helper(kind: i32) -> String {
 // Never returns null: an mmap failure (negative return)
 // panics with exit 101.
 //
+// RAM optimisation (slab/arena): requests with `size + 8
+// <= 4088` are packed several-per-page into a bump arena
+// (`ferra_arena_cur` / `ferra_arena_end` in the writable
+// `.rodata` tail) instead of one string per 4 KiB page.
+// An arena block stores `size + 8` at `[ptr - 8]` (so
+// `ferra_realloc` still reads the usable size as `stored -
+// 8`, and the value is always `< 4096`, which is how
+// `ferra_free` tells an arena block from a mapped region).
+// `ferra_free` is a no-op for arena blocks — the compiler
+// is short-lived, so arena pages leak until exit. When the
+// current page is full a fresh 4 KiB page is mmap'd.
+// Single-threaded programs only (Ferra has no threads).
+// Mirrors `emit_alloc` in `src/elf.rs`.
+//
 // B9 freelist: single-page (4096-byte) blocks are cached
 // in a singly-linked list rooted at the writable
 // `ferra_freelist` quad (`ferra_freecount` counts them,
@@ -103,17 +117,60 @@ pub fn runtime_print_helper(kind: i32) -> String {
 // 4096`; its first 8 bytes hold the next pointer while it
 // is cached, and the size quad 4096 is rewritten when the
 // block is popped. Larger requests mmap fresh as before.
-// Single-threaded programs only (Ferra has no threads).
-// Mirrors nothing in `src/elf.rs` yet — the Rust runtime
-// still mmaps per allocation (B0 follow-up in STAGE1.md),
-// so stage-1-built binaries keep the old allocator and
-// stage-2-built binaries get this one.
 pub fn runtime_alloc(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
     x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_alloc");
-    // Fast path: size + 8 <= 4096 and the freelist is
-    // non-empty -> pop the head block.
+    // Arena fast path: size + 8 <= 4088 packs into the
+    // current arena page. `%rax` keeps size + 8 (the value
+    // stored at `[ptr - 8]`) for the paths below.
     x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX);
     x86_imm8_reg(&mut *code, 0, X86_RAX, 8);
+    x86_mov_imm32_reg(&mut *code, X86_RCX, 4088);
+    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "alloc_big");
+    // Block total = (size + 8 + 7) & ~7, 8-aligned.
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RDX);
+    x86_imm8_reg(&mut *code, 0, X86_RDX, 7);
+    x86_imm8_reg(&mut *code, 4, X86_RDX, 248);
+    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_arena_cur");
+    x86_rr(&mut *code, 137, -1, X86_RCX, X86_RSI);
+    x86_rr(&mut *code, 1, -1, X86_RDX, X86_RCX);
+    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_R8, "ferra_arena_end");
+    x86_rr(&mut *code, 57, -1, X86_R8, X86_RCX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "arena_refill");
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RSI, 0);
+    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_arena_cur");
+    x86_mem_base(&mut *code, 141, -1, X86_RAX, X86_RSI, 8);
+    x86_ret(&mut *code);
+    // Refill: mmap one fresh 4096-byte arena page, then
+    // retry. Blocks start 8 bytes past the page base.
+    x86_local_add(&mut *ln, &mut *lo, &*code, "arena_refill");
+    x86_push_reg(&mut *code, X86_RDI);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 4096);
+    let ab0 = vec![49, 255];
+    x86_raw(&mut *code, &ab0);
+    let ab1 = vec![184, 9, 0, 0, 0];
+    x86_raw(&mut *code, &ab1);
+    let ab2 = vec![186, 3, 0, 0, 0];
+    x86_raw(&mut *code, &ab2);
+    let ab3 = vec![65, 186, 34, 0, 0, 0];
+    x86_raw(&mut *code, &ab3);
+    let ab4 = vec![73, 199, 192, 255, 255, 255, 255];
+    x86_raw(&mut *code, &ab4);
+    let ab5 = vec![69, 49, 201];
+    x86_raw(&mut *code, &ab5);
+    x86_syscall(&mut *code);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "ferra_panic_oom");
+    x86_mem_base(&mut *code, 141, -1, X86_RCX, X86_RAX, 8);
+    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_arena_cur");
+    x86_mem_base(&mut *code, 141, -1, X86_RCX, X86_RAX, 4096);
+    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_arena_end");
+    x86_pop_reg(&mut *code, X86_RDI);
+    x86_jmp_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
+    // Freelist fast path (B9): size + 8 <= 4096 and the
+    // freelist is non-empty -> pop the head block. `%rax`
+    // still holds size + 8 from the arena attempt.
+    x86_local_add(&mut *ln, &mut *lo, &*code, "alloc_big");
     x86_mov_imm32_reg(&mut *code, X86_RCX, 4096);
     x86_rr(&mut *code, 57, -1, X86_RCX, X86_RAX);
     x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "alloc_mmap");
@@ -163,10 +220,13 @@ pub fn runtime_alloc(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, 
 }
 
 // `ferra_free(ptr in %rdi)`: return the region `ptr` came
-// from. A null pointer is a no-op. B9: exactly-4096-byte
-// regions are pushed onto the `ferra_freelist` instead of
-// being munmapped (unless 4096 blocks are already cached);
-// larger regions are munmapped as before.
+// from. A null pointer is a no-op. Arena blocks (stored
+// size < 4096) are never returned — a no-op, since the
+// compiler is short-lived. B9: exactly-4096-byte regions
+// are pushed onto the `ferra_freelist` instead of being
+// munmapped (unless 4096 blocks are already cached);
+// larger regions are munmapped as before. Mirrors
+// `emit_free` in `src/elf.rs`.
 pub fn runtime_free(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
     x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_free");
     x86_rr(&mut *code, 133, -1, X86_RDI, X86_RDI);
@@ -174,6 +234,7 @@ pub fn runtime_free(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, f
     x86_mem_base(&mut *code, 139, -1, X86_RSI, X86_RDI, -8);
     x86_mov_imm32_reg(&mut *code, X86_RCX, 4096);
     x86_rr(&mut *code, 57, -1, X86_RCX, X86_RSI);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "free_done");
     x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "free_munmap");
     x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_freecount");
     x86_mov_imm32_reg(&mut *code, X86_RDX, 4096);

@@ -1,0 +1,29 @@
+// v1.3: producer / consumer, `i32`, close by thread exit.
+// Expected stdout: `15`.
+fn producer(tx: Sender<i32>) -> i32 {
+    let mut i = 1;
+    while i <= 5 {
+        tx.send(i);
+        i += 1;
+    }
+    return 0;
+}
+
+fn main() {
+    let (tx, rx) = std::sync::mpsc::channel(8);
+    let h = std::thread::spawn(producer, tx);
+    let mut sum = 0;
+    let mut done = false;
+    while !done {
+        match rx.recv() {
+            Some(v) => {
+                sum += v;
+            }
+            None => {
+                done = true;
+            }
+        }
+    }
+    h.join();
+    println!("{}", sum);
+}

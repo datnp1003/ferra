@@ -1,6 +1,7 @@
-# Ferra Language Specification — v1.2
+# Ferra Language Specification — v1.3
 > Name confirmed on 2026-12-08: **Ferra** (from *ferrum* = iron, evoking Rust without colliding). Rejected alternative: ByteLang (BL).
 > Goal: a compiler that compiles **straight to x86-64 machine code, as a Linux ELF executable**, and is **memory-safe like Rust** — no GC, no null, no use-after-free, no data race in safe code.
+> v1.3 (2026-12-09): bounded multi-producer / single-consumer channels — `std::sync::mpsc::channel(cap) -> (Sender<T>, Receiver<T>)`, blocking `send` / `recv() -> Option<T>`, `Sender::clone`, close-on-drop (drain then `None`; `send` on a closed channel panics); tuple destructuring `let (a, b) = expr;` (§8 and V1.3.md). Futex-based blocking, no libc, no pthread, in both emitters.
 > v1.1 (2026-12-09): floats (`f32`/`f64`), `String` ordering, char arithmetic and case conversion, `HashMap::keys()`, `.lines()`, `.clone()`, `eprintln!`/`eprint!`, flow-sensitive moves across branches, `return` as a match-arm body, generic methods, `impl` on structs/enums/`f64`/`Vec<f64>`, float compound assignment, real traits (`trait` definitions, `impl Trait for Type`, trait bounds on generic functions, static dispatch — §6).
 > v1.2 (2026-12-09): multithreading — `std::thread::spawn` / `JoinHandle::join`, `Mutex<T>` / `MutexGuard<T>`, compiler-known `Send`/`Sync` predicates enforced by the type checker and borrow checker (no borrowed values cross threads, no data races in safe code — §8 and V1.2.md). Threads run in parallel via raw `clone`/`futex` syscalls; no libc, no pthread. No channels, no async/await, no atomics, no scoped threads.
 
@@ -294,6 +295,11 @@ fn main() {
     - `Mutex<T>` (`Mutex::new(v)`, `Copy` handle to a heap box) and `MutexGuard<T>` (`m.lock() -> MutexGuard<T>`; `*g` is the protected value, unlocked when the guard drops). `Mutex` can only protect an integer, `bool`, `char`, `f32`/`f64` or `String` in v1.2. Only one guard per mutex may be live per function (borrow checker).
     - `Send`/`Sync` are compiler-known predicates, not traits: only owned, single-slot values cross a thread boundary — no `&T`, `&mut T` or `&[T]` at any depth, no `MutexGuard`, no struct/tuple/array/user-enum argument or return value. Violations are compile errors (exact messages in V1.2.md §2.4).
     - Not in v1.2: channels, `async`/`await`, user-facing atomics, thread-local storage, scoped threads, `try_lock`, poisoning, `sleep`/`yield`.
+  - Channels (v1.3, see V1.3.md for the full design):
+    - `std::sync::mpsc::channel(cap: i32) -> (Sender<T>, Receiver<T>)` — a bounded multi-producer, single-consumer channel (one heap box, futex-based blocking, no libc, no pthread). `T` must be an owned, single-slot, `Send` value (no `&T`, no `MutexGuard`, no struct/tuple/array/user-enum); `T` is inferred from the context or from the first `send`, and defaults to `i32` when unknowable. `cap` must be positive — `channel(0)` or a negative capacity panics (`channel capacity must be positive`, exit 101).
+    - `tx.send(v)` blocks when the channel is full and moves `v` into the channel; `rx.recv() -> Option<T>` blocks when the channel is empty and returns `Some(v)`, or `None` once all senders have dropped and the channel is drained. `tx.clone()` returns another `Sender<T>`; `Receiver` cannot be cloned. `Sender` and `Receiver` are `Move` (not `Copy`); `Sender` is `Send` when `T` is `Send`, neither is `Sync`.
+    - Close semantics: dropping the `Receiver` closes the channel — a later `send` panics (`send on closed channel`, exit 101). Dropping all `Sender`s makes a drained `recv` return `None`. Sender/receiver handles may be held in structs and drop with them, but they may not cross a thread boundary (multi-slot).
+    - Not in v1.3: unbounded channels, `try_send`/`try_recv`, `select`, channels of borrowed/multi-slot values, destructuring-free field moves out of tuples (use `let (tx, rx) = ...`).
   - String indexing: `s[i]` returns the `i`-th byte as a `char` (bounds-checked; multi-byte UTF-8 characters yield individual bytes, not a `char`). `&String` coerces to `&str`. Assigning to a byte of a `String`/`&str` is a compile error.
   - String building and methods (B0b, see below).
 
@@ -411,6 +417,14 @@ fn main() {
 ## 9. ABI & Output Format
 
 - First and only v1 target: **Linux x86-64, ELF64, System V ABI**.
+- Second target (Step 3, 2026-12-09): **Windows x86-64, PE32+**
+  (`--target windows-x86_64`; default output `<stem>.exe`). The
+  internal Ferra-to-Ferra ABI stays System V on every target;
+  only calls out to the OS use the Windows x64 convention
+  (arguments in `rcx, rdx, r8, r9`, 32-byte shadow space). Linux
+  stays the primary target: the `--emit-asm` emitter and the
+  Ferra-written compiler are Linux-only. See WINDOWS-MACOS.md.
+  macOS is not a target yet (see WINDOWS-MACOS.md §2.5).
 - Calling convention: arguments in `rdi, rsi, rdx, rcx, r8, r9`, the rest on the stack; return value in `rax`.
 - Small structs (<= 16 bytes) may be passed in registers under System V; larger structs are passed by pointer.
 - `main` is the entry point; the compiler generates `_start` itself, calls `main`, then exits via syscall.
@@ -450,6 +464,19 @@ checker and borrow checker (no borrowed values cross threads, no
 data races in safe code). Runtime: raw `clone`/`futex` syscalls,
 8 MiB stack per thread, no libc, no pthread. What is still
 missing is listed in V1.2.md (channels first in v1.3).
+
+**v1.3:**
+Bounded channels: `std::sync::mpsc::channel(cap) ->
+(Sender<T>, Receiver<T>)`, blocking `send` / `recv() ->
+Option<T>`, `Sender::clone`, close/disconnect semantics
+(drain then `None`; `send` on a closed channel panics).
+`Sender`/`Receiver` are `Move`, `Sender` is `Send` when `T`
+is `Send`, neither is `Sync`; `T` is limited to owned,
+single-slot, `Send` values. Runtime: one heap box per channel,
+futex-based blocking, no libc, no pthread, in both emitters.
+Tuple destructuring `let (a, b) = expr;` is also supported.
+What is still missing is listed in V1.3.md (unbounded
+channels, `try_send`/`try_recv`, `select` first).
 
 ## 11. Branding
 
