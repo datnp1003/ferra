@@ -1,0 +1,8 @@
+// Synthetic: non-exhaustive match on Option.
+fn main() {
+    let o: Option<i32> = Some(1);
+    let x = match o {
+        Some(v) => v,
+    };
+    println!("{}", x);
+}

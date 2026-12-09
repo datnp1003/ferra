@@ -1,0 +1,905 @@
+// expand/expand.fer  (STRUCTURE.md §1.2, §1.4, §2.4, §5 step B4)
+//
+// Flat-layout note: the canonical tree layout is
+// `expand/expand.fer`; the buildable file is the flat
+// `ferra-src/expand_expand.fer` (STRUCTURE.md §1.1) — see the
+// header of `common_span.fer`.
+//
+// Desugaring, run on the loaded program before typechecking.
+// Mirrors `src/expand.rs` exactly in behaviour (including
+// idempotence and every error message):
+//   (1) Inherent `impl` blocks on supported types become free
+//       functions named `__method_<mangled-type>_<name>`
+//       taking the receiver as first parameter; every method
+//       call `recv.method(args)` is rewritten to
+//       `__method_…(recv, args)`, auto-borrowing the receiver
+//       for `&self` / `&mut self` methods (Rust's autoref,
+//       done syntactically). Method names must be unique across
+//       all `impl` blocks. `.len()` / `.push()` and the B0b
+//       `String` methods are builtins, not methods, and are
+//       left alone; an unknown method name is also left alone
+//       so the type checker reports it.
+//   (2) `impl Trait for Type` is rejected.
+//   (3) `trait` declarations are dropped (no effect in v1.0).
+//   (4) `impl` on structs/enums/unsupported types is rejected.
+//   (5) Generic methods, methods without `self`, and a `self`
+//       type that is not the target / `&target` / `&mut target`
+//       are rejected; a generated name colliding with an
+//       existing function is rejected.
+//
+// REPRESENTATION — works on the loader's flat arena
+// (`Program` in `modules_loader.fer`): `expand_program` takes
+// `&Program`, copies the arena into owned locals (the rewrite
+// appends new nodes, so it cannot run on the borrowed arena),
+// validates + rewrites, and returns a new `Program`. Generated
+// method functions are COPIES of the method nodes (same params,
+// return type, body list — the body nodes are shared, not
+// duplicated) with the `text` slot renamed to the mangled name;
+// the `Impl`/`Trait` roots are dropped. Node indices are stable
+// across the copy, so every child reference stays valid.
+// Idempotence: after expansion no `Impl`/`Trait` items and no
+// method calls remain, so a second run appends nothing and
+// returns a bit-identical arena (verified by the test driver).
+//
+// The type helpers (`expand_type_to_string` /
+// `expand_type_mangle` / `expand_method_fn_name`) mirror
+// `ast_ast.fer` but take the raw arena Vecs, because the
+// `Program` arena is not a `ParseResult`.
+//
+// ERROR LOCATIONS use the real column of the `impl`/method
+// node; the Rust compiler hardcodes column 1 for expand errors
+// (STRUCTURE.md §2.7 fix, same as the loader).
+
+mod common_span;
+mod common_diag;
+mod lexer_token;
+mod lexer_lexer;
+mod ast_ast;
+mod parser_parser;
+mod modules_loader;
+
+// How a method receives its `self` (mirrors `SelfKind` in
+// `src/expand.rs`).
+pub const EXPAND_SELF_BYVALUE: i32 = 0;
+pub const EXPAND_SELF_REF: i32 = 1;
+pub const EXPAND_SELF_REFMUT: i32 = 2;
+
+// ---------- small helpers ----------
+
+fn expand_is_int_name(name: &str) -> bool {
+    if name == "i8" || name == "i16" || name == "i32" || name == "i64" || name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "isize" || name == "usize" {
+        return true;
+    }
+    return false;
+}
+
+// The builtin methods (`.len()` / `.push()` / the B0b `String`
+// methods): never rewritten, even when a method of the same
+// name exists.
+fn expand_is_builtin_method(name: &str) -> bool {
+    if name == "len" || name == "push" || name == "push_str" || name == "is_empty" || name == "starts_with" || name == "ends_with" || name == "contains" || name == "find" || name == "trim" || name == "trim_start" || name == "trim_end" || name == "split" || name == "to_string" {
+        return true;
+    }
+    return false;
+}
+
+// Linear membership test on a `Vec<String>` (no `HashSet` in
+// v1.0; the tables here are tiny).
+fn expand_str_in(v: &Vec<String>, s: &str) -> bool {
+    let mut i = 0;
+    while i < v.len() {
+        if v[i] == s {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// The string payload of a node in a raw arena, or "".
+fn expand_node_text(nd: &Vec<i32>, ss: &Vec<String>, node: i32) -> String {
+    let t = ast_text(nd, node);
+    if t < 0 {
+        return String::from("");
+    }
+    return format!("{}", ss[t]);
+}
+
+// ---------- syntactic type helpers (mirror ast_ast.fer) ----------
+
+pub fn expand_type_to_string(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: i32) -> String {
+    let kind = ast_kind(nd, ty);
+    if kind == AST_TYPE_UNIT {
+        return "()".to_string();
+    }
+    if kind == AST_TYPE_NAMED {
+        let t = ast_text(nd, ty);
+        let name = format!("{}", ss[t]);
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        if llen <= 0 {
+            return str_copy(&name);
+        }
+        let mut s = name;
+        s.push_str("<");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let arg = ch[lst + j];
+            let tmp0 = expand_type_to_string(nd, ch, ss, arg);
+            s.push_str(&tmp0);
+            j += 1;
+        }
+        s.push_str(">");
+        return s;
+    }
+    if kind == AST_TYPE_REF {
+        let inner = ast_a(nd, ty);
+        let inner_s = expand_type_to_string(nd, ch, ss, inner);
+        if ast_ch(nd, ty) == 1 {
+            return format!("&mut {}", inner_s);
+        }
+        return format!("&{}", inner_s);
+    }
+    if kind == AST_TYPE_ARRAY {
+        let inner = ast_a(nd, ty);
+        let inner_s = expand_type_to_string(nd, ch, ss, inner);
+        let size = ast_i0(nd, ty);
+        if size >= 0 {
+            return format!("[{}; {}]", inner_s, size);
+        }
+        return format!("[{}]", inner_s);
+    }
+    if kind == AST_TYPE_SLICE {
+        let inner = ast_a(nd, ty);
+        let inner_s = expand_type_to_string(nd, ch, ss, inner);
+        return format!("[{}]", inner_s);
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut s = String::from("(");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let el = ch[lst + j];
+            let tmp1 = expand_type_to_string(nd, ch, ss, el);
+            s.push_str(&tmp1);
+            j += 1;
+        }
+        s.push_str(")");
+        return s;
+    }
+    return format!("?type{}", kind);
+}
+
+pub fn expand_type_mangle(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: i32) -> String {
+    let kind = ast_kind(nd, ty);
+    if kind == AST_TYPE_UNIT {
+        return "unit".to_string();
+    }
+    if kind == AST_TYPE_NAMED {
+        let t = ast_text(nd, ty);
+        let mut s = format!("{}", ss[t]);
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut j = 0;
+        while j < llen {
+            let arg = ch[lst + j];
+            s.push_str("_");
+            let tmp2 = expand_type_mangle(nd, ch, ss, arg);
+            s.push_str(&tmp2);
+            j += 1;
+        }
+        return s;
+    }
+    if kind == AST_TYPE_REF {
+        let inner = ast_a(nd, ty);
+        let inner_s = expand_type_mangle(nd, ch, ss, inner);
+        if ast_ch(nd, ty) == 1 {
+            return format!("refmut_{}", inner_s);
+        }
+        return format!("ref_{}", inner_s);
+    }
+    if kind == AST_TYPE_ARRAY {
+        let inner = ast_a(nd, ty);
+        let inner_s = expand_type_mangle(nd, ch, ss, inner);
+        let size = ast_i0(nd, ty);
+        if size >= 0 {
+            return format!("array_{}_{}", inner_s, size);
+        }
+        return format!("array_{}", inner_s);
+    }
+    if kind == AST_TYPE_SLICE {
+        let inner = ast_a(nd, ty);
+        let inner_s = expand_type_mangle(nd, ch, ss, inner);
+        return format!("slice_{}", inner_s);
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut s = String::from("tuple");
+        let mut j = 0;
+        while j < llen {
+            let el = ch[lst + j];
+            s.push_str("_");
+            let tmp3 = expand_type_mangle(nd, ch, ss, el);
+            s.push_str(&tmp3);
+            j += 1;
+        }
+        return s;
+    }
+    return format!("type{}", kind);
+}
+
+pub fn expand_method_fn_name(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, target: i32, method: &str) -> String {
+    let m = expand_type_mangle(nd, ch, ss, target);
+    return format!("__method_{}_{}", m, method);
+}
+
+// Structural type equality (names compared by value, not by
+// string-table index). A missing list (`llen` -1) counts as
+// empty, like `expand_type_to_string` treats it.
+pub fn expand_type_eq(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, a: i32, b: i32) -> bool {
+    let ka = ast_kind(nd, a);
+    let kb = ast_kind(nd, b);
+    if ka != kb {
+        return false;
+    }
+    if ka == AST_TYPE_UNIT {
+        return true;
+    }
+    if ka == AST_TYPE_NAMED {
+        let ta = ast_text(nd, a);
+        let tb = ast_text(nd, b);
+        let na = format!("{}", ss[ta]);
+        let nb = format!("{}", ss[tb]);
+        if na != nb {
+            return false;
+        }
+        let la = ast_lst(nd, a);
+        let mut lla = ast_llen(nd, a);
+        if lla < 0 {
+            lla = 0;
+        }
+        let lb = ast_lst(nd, b);
+        let mut llb = ast_llen(nd, b);
+        if llb < 0 {
+            llb = 0;
+        }
+        if lla != llb {
+            return false;
+        }
+        let mut j = 0;
+        while j < lla {
+            if !expand_type_eq(nd, ch, ss, ch[la + j], ch[lb + j]) {
+                return false;
+            }
+            j += 1;
+        }
+        return true;
+    }
+    if ka == AST_TYPE_REF {
+        if ast_ch(nd, a) != ast_ch(nd, b) {
+            return false;
+        }
+        return expand_type_eq(nd, ch, ss, ast_a(nd, a), ast_a(nd, b));
+    }
+    if ka == AST_TYPE_ARRAY {
+        if ast_i0(nd, a) != ast_i0(nd, b) {
+            return false;
+        }
+        return expand_type_eq(nd, ch, ss, ast_a(nd, a), ast_a(nd, b));
+    }
+    if ka == AST_TYPE_SLICE {
+        return expand_type_eq(nd, ch, ss, ast_a(nd, a), ast_a(nd, b));
+    }
+    if ka == AST_TYPE_TUPLE {
+        let la = ast_lst(nd, a);
+        let mut lla = ast_llen(nd, a);
+        if lla < 0 {
+            lla = 0;
+        }
+        let lb = ast_lst(nd, b);
+        let mut llb = ast_llen(nd, b);
+        if llb < 0 {
+            llb = 0;
+        }
+        if lla != llb {
+            return false;
+        }
+        let mut j = 0;
+        while j < lla {
+            if !expand_type_eq(nd, ch, ss, ch[la + j], ch[lb + j]) {
+                return false;
+            }
+            j += 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+// How `self_ty` receives the receiver for `impl target`:
+// 0 by value, 1 `&self`, 2 `&mut self`, -1 not allowed.
+pub fn expand_self_kind(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, target: i32, self_ty: i32) -> i32 {
+    if expand_type_eq(nd, ch, ss, target, self_ty) {
+        return EXPAND_SELF_BYVALUE;
+    }
+    if ast_kind(nd, self_ty) == AST_TYPE_REF {
+        let inner = ast_a(nd, self_ty);
+        if expand_type_eq(nd, ch, ss, target, inner) {
+            if ast_ch(nd, self_ty) == 1 {
+                return EXPAND_SELF_REFMUT;
+            }
+            return EXPAND_SELF_REF;
+        }
+    }
+    return -1;
+}
+
+// `impl` target check (mirrors `check_impl_target` in
+// `src/expand.rs`). Returns "" when the target is supported,
+// else the exact error message.
+pub fn expand_check_target(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, target: i32, struct_names: &Vec<String>, enum_names: &Vec<String>) -> String {
+    let kind = ast_kind(nd, target);
+    let tstr = expand_type_to_string(nd, ch, ss, target);
+    if kind != AST_TYPE_NAMED {
+        return format!("impl for type `{}` is not supported in v1.0; methods are supported for i32, bool, String, Vec<i32|bool|String> and Box<i32|bool>", tstr);
+    }
+    let t = ast_text(nd, target);
+    let name = format!("{}", ss[t]);
+    let nargs = ast_llen(nd, target);
+    if expand_is_int_name(&name) || name == "bool" || name == "char" || name == "String" {
+        if nargs <= 0 {
+            return String::from("");
+        }
+        return format!("impl for type `{}` is not supported in v1.0", tstr);
+    }
+    if name == "f32" || name == "f64" {
+        return format!("impl for `{}` is not supported in v1.0: floating-point values are not supported in codegen", name);
+    }
+    if name == "Vec" {
+        if nargs == 1 {
+            let lst = ast_lst(nd, target);
+            let arg = ch[lst];
+            if ast_kind(nd, arg) == AST_TYPE_NAMED && ast_llen(nd, arg) <= 0 {
+                let at = ast_text(nd, arg);
+                let an = format!("{}", ss[at]);
+                if expand_is_int_name(&an) || an == "bool" || an == "String" {
+                    return String::from("");
+                }
+            }
+        }
+        return format!("impl for type `{}` is not supported in v1.0; methods on `Vec` are supported for `Vec<i32>`, `Vec<bool>` and `Vec<String>` only", tstr);
+    }
+    if name == "Box" {
+        if nargs == 1 {
+            let lst = ast_lst(nd, target);
+            let arg = ch[lst];
+            if ast_kind(nd, arg) == AST_TYPE_NAMED && ast_llen(nd, arg) <= 0 {
+                let at = ast_text(nd, arg);
+                let an = format!("{}", ss[at]);
+                if expand_is_int_name(&an) || an == "bool" {
+                    return String::from("");
+                }
+            }
+        }
+        return format!("impl for type `{}` is not supported in v1.0; methods on `Box` are supported for `Box<i32>` and `Box<bool>` only", tstr);
+    }
+    if name == "Option" || name == "Result" {
+        return format!("impl for `{}` is not supported in v1.0", name);
+    }
+    if expand_str_in(struct_names, &name) {
+        return format!("impl for struct `{}` is not supported in v1.0: struct values cannot be built or passed in codegen; use free functions instead", name);
+    }
+    if expand_str_in(enum_names, &name) {
+        return format!("impl for enum `{}` is not supported in v1.0: enum values cannot be built or passed in codegen; use free functions instead", name);
+    }
+    if nargs <= 0 {
+        return format!("unknown type `{}` in `impl` block", name);
+    }
+    return format!("impl for type `{}` is not supported in v1.0", tstr);
+}
+
+// Record the first error at `item`'s span (file from
+// `node_files`, line/col from the node). No-op once an error
+// is already recorded.
+fn expand_fail(es: &mut Vec<i32>, em: &mut Vec<String>, nd: &Vec<i32>, node_files: &Vec<i32>, files: &Vec<String>, item: i32, msg: String) {
+    if es[0] == 0 {
+        return;
+    }
+    es[0] = 0;
+    es[1] = ast_line(nd, item);
+    es[2] = ast_col(nd, item);
+    let fidx = node_files[item];
+    em[0] = msg;
+    em[1] = format!("{}", files[fidx]);
+}
+
+// ---------- method-call rewriting ----------
+
+// Direct node-field reads on a `&mut` arena (the parser's
+// pattern: the shared-borrow `ast_*` accessors cannot take a
+// `&mut` arena without a reborrow at every call site).
+fn exp_kind(nd: &mut Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 0];
+}
+
+fn exp_text(nd: &mut Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 1];
+}
+
+fn exp_a(nd: &mut Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 4];
+}
+
+fn exp_b(nd: &mut Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 5];
+}
+
+fn exp_lst(nd: &mut Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 8];
+}
+
+fn exp_llen(nd: &mut Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 9];
+}
+
+fn exp_line(nd: &mut Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 10];
+}
+
+fn exp_col(nd: &mut Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 11];
+}
+
+fn expand_rewrite_stmts(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, start: i32, len: i32, m_names: &Vec<String>, m_mangled: &Vec<String>, m_kind: &Vec<i32>) {
+    let mut k = 0;
+    while k < len {
+        let stmt = ch[start + k];
+        expand_rewrite_stmt(&mut *nd, &mut *ch, &mut *ss, stmt, m_names, m_mangled, m_kind);
+        k += 1;
+    }
+}
+
+fn expand_rewrite_stmt(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, stmt: i32, m_names: &Vec<String>, m_mangled: &Vec<String>, m_kind: &Vec<i32>) {
+    let kind = exp_kind(&mut *nd, stmt);
+    if kind == AST_STMT_LET {
+        let v = exp_a(&mut *nd, stmt);
+        if v >= 0 {
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind);
+        }
+    } else if kind == AST_STMT_RETURN {
+        let v = exp_a(&mut *nd, stmt);
+        if v >= 0 {
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind);
+        }
+    } else if kind == AST_STMT_EXPR {
+        let v = exp_a(&mut *nd, stmt);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind);
+    } else if kind == AST_STMT_ASSIGN {
+        let t = exp_a(&mut *nd, stmt);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, t, m_names, m_mangled, m_kind);
+        let v = exp_b(&mut *nd, stmt);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind);
+    }
+    // Break / Continue: nothing to rewrite.
+}
+
+// Rewrite one method call, if `call`'s callee is a Field naming
+// a known method: `recv.method(args)` becomes
+// `__method_T_method(recv, args)`, with the receiver wrapped in
+// `&` / `&mut` for `&self` / `&mut self` methods. New nodes
+// (the Ident callee, the autoref Unary, the extended arg list)
+// are appended to the arena; the call node's own index never
+// changes, so the walk that reached it stays valid.
+fn expand_rewrite_call(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, call: i32, m_names: &Vec<String>, m_mangled: &Vec<String>, m_kind: &Vec<i32>) {
+    let callee = exp_a(&mut *nd, call);
+    if exp_kind(&mut *nd, callee) != AST_EXPR_FIELD {
+        return;
+    }
+    let name_idx = exp_text(&mut *nd, callee);
+    let name = format!("{}", ss[name_idx]);
+    if expand_is_builtin_method(&name) {
+        return;
+    }
+    let mut found = -1;
+    let mut j = 0;
+    while j < m_names.len() {
+        if m_names[j] == name {
+            found = j;
+        }
+        j += 1;
+    }
+    if found < 0 {
+        return;
+    }
+    let mangled = format!("{}", m_mangled[found]);
+    let skind = m_kind[found];
+    let recv = exp_a(&mut *nd, callee);
+    let line = exp_line(&mut *nd, call);
+    let col = exp_col(&mut *nd, call);
+    let text_idx = ast_ss_push(&mut *ss, mangled);
+    let ident = ast_node_new(&mut *nd, AST_EXPR_IDENT, text_idx, -1, -1, -1, -1, -1, -1, -1, -1, line, col);
+    let mut recv_node = recv;
+    if skind == EXPAND_SELF_REF {
+        recv_node = ast_node_new(&mut *nd, AST_EXPR_UNARY, -1, -1, AST_UN_REF, recv, -1, -1, -1, -1, -1, line, col);
+    } else if skind == EXPAND_SELF_REFMUT {
+        recv_node = ast_node_new(&mut *nd, AST_EXPR_UNARY, -1, -1, AST_UN_REFMUT, recv, -1, -1, -1, -1, -1, line, col);
+    }
+    let lst = exp_lst(&mut *nd, call);
+    let llen = exp_llen(&mut *nd, call);
+    let mut args2: Vec<i32> = Vec::new();
+    args2.push(recv_node);
+    let mut k = 0;
+    while k < llen {
+        args2.push(ch[lst + k]);
+        k += 1;
+    }
+    let nstart = ast_ch_append(&mut *ch, &args2);
+    let nargs = args2.len();
+    nd[call * AST_STRIDE + 4] = ident;
+    nd[call * AST_STRIDE + 8] = nstart;
+    nd[call * AST_STRIDE + 9] = nargs;
+}
+
+fn expand_rewrite_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, e: i32, m_names: &Vec<String>, m_mangled: &Vec<String>, m_kind: &Vec<i32>) {
+    let kind = exp_kind(&mut *nd, e);
+    if kind == AST_EXPR_BINARY {
+        let l = exp_a(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, l, m_names, m_mangled, m_kind);
+        let r = exp_b(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, r, m_names, m_mangled, m_kind);
+    } else if kind == AST_EXPR_UNARY {
+        let x = exp_a(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, x, m_names, m_mangled, m_kind);
+    } else if kind == AST_EXPR_CALL {
+        let callee = exp_a(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, callee, m_names, m_mangled, m_kind);
+        let lst = exp_lst(&mut *nd, e);
+        let llen = exp_llen(&mut *nd, e);
+        let mut k = 0;
+        while k < llen {
+            let arg = ch[lst + k];
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, arg, m_names, m_mangled, m_kind);
+            k += 1;
+        }
+        expand_rewrite_call(&mut *nd, &mut *ch, &mut *ss, e, m_names, m_mangled, m_kind);
+    } else if kind == AST_EXPR_INDEX {
+        let b = exp_a(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, b, m_names, m_mangled, m_kind);
+        let ix = exp_b(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, ix, m_names, m_mangled, m_kind);
+    } else if kind == AST_EXPR_STRUCT {
+        // (name, value) pairs: rewrite the values.
+        let lst = exp_lst(&mut *nd, e);
+        let llen = exp_llen(&mut *nd, e);
+        let mut k = 1;
+        while k < llen {
+            let v = ch[lst + k];
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind);
+            k += 2;
+        }
+    } else if kind == AST_EXPR_FIELD {
+        let b = exp_a(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, b, m_names, m_mangled, m_kind);
+    } else if kind == AST_EXPR_IF {
+        let c = exp_a(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, c, m_names, m_mangled, m_kind);
+        let lst = exp_lst(&mut *nd, e);
+        let llen = exp_llen(&mut *nd, e);
+        expand_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, m_names, m_mangled, m_kind);
+        let els = exp_b(&mut *nd, e);
+        if els >= 0 {
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, els, m_names, m_mangled, m_kind);
+        }
+    } else if kind == AST_EXPR_BLOCK || kind == AST_EXPR_LOOP {
+        let lst = exp_lst(&mut *nd, e);
+        let llen = exp_llen(&mut *nd, e);
+        expand_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, m_names, m_mangled, m_kind);
+    } else if kind == AST_EXPR_WHILE {
+        let c = exp_a(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, c, m_names, m_mangled, m_kind);
+        let lst = exp_lst(&mut *nd, e);
+        let llen = exp_llen(&mut *nd, e);
+        expand_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, m_names, m_mangled, m_kind);
+    } else if kind == AST_EXPR_FOR {
+        let it = exp_a(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, it, m_names, m_mangled, m_kind);
+        let lst = exp_lst(&mut *nd, e);
+        let llen = exp_llen(&mut *nd, e);
+        expand_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, m_names, m_mangled, m_kind);
+    } else if kind == AST_EXPR_MATCH {
+        let s = exp_a(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, s, m_names, m_mangled, m_kind);
+        // (pattern, body) pairs: rewrite the bodies.
+        let lst = exp_lst(&mut *nd, e);
+        let llen = exp_llen(&mut *nd, e);
+        let mut k = 1;
+        while k < llen {
+            let body = ch[lst + k];
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, body, m_names, m_mangled, m_kind);
+            k += 2;
+        }
+    } else if kind == AST_EXPR_ARRAY || kind == AST_EXPR_TUPLE {
+        let lst = exp_lst(&mut *nd, e);
+        let llen = exp_llen(&mut *nd, e);
+        let mut k = 0;
+        while k < llen {
+            let el = ch[lst + k];
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, el, m_names, m_mangled, m_kind);
+            k += 1;
+        }
+    } else if kind == AST_EXPR_CAST || kind == AST_EXPR_TRY {
+        let x = exp_a(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, x, m_names, m_mangled, m_kind);
+    } else if kind == AST_EXPR_RANGE {
+        let s = exp_a(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, s, m_names, m_mangled, m_kind);
+        let en = exp_b(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, en, m_names, m_mangled, m_kind);
+    }
+    // Int / Float / Str / Char / Bool / Ident: leaves.
+}
+
+// ---------- entry point ----------
+
+// Expand `impl`/`trait` items away. Idempotent: a program with
+// no `impl`/`trait` items and no method calls left is returned
+// with a bit-identical arena. On error the returned `Program`
+// has `ok == false` and the first-error channel set; its arena
+// is the unexpanded copy and must be ignored.
+pub fn expand_program(p: &Program) -> Program {
+    // Copy the arena into owned locals (element-wise; the input
+    // is only borrowed, and the rewrite appends new nodes).
+    let mut roots2: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < p.roots.len() {
+        roots2.push(p.roots[i]);
+        i += 1;
+    }
+    let mut nodes2: Vec<i32> = Vec::new();
+    let mut j = 0;
+    while j < p.nodes.len() {
+        nodes2.push(p.nodes[j]);
+        j += 1;
+    }
+    let mut children2: Vec<i32> = Vec::new();
+    let mut k = 0;
+    while k < p.children.len() {
+        children2.push(p.children[k]);
+        k += 1;
+    }
+    let mut strs2: Vec<String> = Vec::new();
+    let mut m = 0;
+    while m < p.strs.len() {
+        strs2.push(format!("{}", p.strs[m]));
+        m += 1;
+    }
+    let mut files2: Vec<String> = Vec::new();
+    let mut n = 0;
+    while n < p.files.len() {
+        files2.push(format!("{}", p.files[n]));
+        n += 1;
+    }
+    let mut file_modules2: Vec<String> = Vec::new();
+    let mut q = 0;
+    while q < p.file_modules.len() {
+        file_modules2.push(format!("{}", p.file_modules[q]));
+        q += 1;
+    }
+    let mut node_files2: Vec<i32> = Vec::new();
+    let mut s = 0;
+    while s < p.node_files.len() {
+        node_files2.push(p.node_files[s]);
+        s += 1;
+    }
+    let mut vis_names2: Vec<String> = Vec::new();
+    let mut t = 0;
+    while t < p.vis_names.len() {
+        vis_names2.push(format!("{}", p.vis_names[t]));
+        t += 1;
+    }
+    let mut vis_modules2: Vec<String> = Vec::new();
+    let mut u = 0;
+    while u < p.vis_modules.len() {
+        vis_modules2.push(format!("{}", p.vis_modules[u]));
+        u += 1;
+    }
+    let mut vis_public2: Vec<i32> = Vec::new();
+    let mut v = 0;
+    while v < p.vis_public.len() {
+        vis_public2.push(p.vis_public[v]);
+        v += 1;
+    }
+    // Error state: `es` = [ok, line, col], `em` = [message, file].
+    let mut es: Vec<i32> = Vec::new();
+    es.push(1);
+    es.push(0);
+    es.push(0);
+    let mut em: Vec<String> = Vec::new();
+    em.push(String::from(""));
+    em.push(String::from(""));
+    // Struct / enum / fn names (for the `impl` target check and
+    // the mangled-name collision check).
+    let mut struct_names: Vec<String> = Vec::new();
+    let mut enum_names: Vec<String> = Vec::new();
+    let mut fn_names: Vec<String> = Vec::new();
+    let mut a = 0;
+    while a < roots2.len() {
+        let item = roots2[a];
+        let kind = ast_kind(&nodes2, item);
+        if kind == AST_ITEM_STRUCT {
+            let nm = expand_node_text(&nodes2, &strs2, item);
+            struct_names.push(nm);
+        } else if kind == AST_ITEM_ENUM {
+            let nm = expand_node_text(&nodes2, &strs2, item);
+            enum_names.push(nm);
+        } else if kind == AST_ITEM_FN {
+            let nm = expand_node_text(&nodes2, &strs2, item);
+            fn_names.push(nm);
+        }
+        a += 1;
+    }
+    // Method table: name -> (mangled name, self kind).
+    let mut m_names: Vec<String> = Vec::new();
+    let mut m_mangled: Vec<String> = Vec::new();
+    let mut m_kind: Vec<i32> = Vec::new();
+    let mut gen_fns: Vec<i32> = Vec::new();
+    let mut new_roots: Vec<i32> = Vec::new();
+    let mut r = 0;
+    while r < roots2.len() && es[0] == 1 {
+        let item = roots2[r];
+        let kind = ast_kind(&nodes2, item);
+        if kind == AST_ITEM_IMPL {
+            let trait_idx = ast_text(&nodes2, item);
+            if trait_idx >= 0 {
+                let tname = format!("{}", strs2[trait_idx]);
+                let target = ast_a(&nodes2, item);
+                let tstr = expand_type_to_string(&nodes2, &children2, &strs2, target);
+                let msg = format!("impl of trait `{}` for `{}` is not supported in v1.0: traits are parsed but not implemented; use an inherent `impl` block or a free function", tname, tstr);
+                expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+            } else {
+                let target = ast_a(&nodes2, item);
+                let chk = expand_check_target(&nodes2, &children2, &strs2, target, &struct_names, &enum_names);
+                if chk != "" {
+                    expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, chk);
+                } else {
+                    let mstart = ast_lst(&nodes2, item);
+                    let mlen = ast_llen(&nodes2, item);
+                    let mut w = 0;
+                    while w < mlen && es[0] == 1 {
+                        let meth = children2[mstart + w];
+                        let mname = expand_node_text(&nodes2, &strs2, meth);
+                        let tp_len = ast_i0(&nodes2, meth);
+                        if tp_len > 0 {
+                            let msg = format!("generic method `{}` is not supported in v1.0; generic free functions are supported, generic methods are not", mname);
+                            expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
+                        } else {
+                            let plen = ast_llen(&nodes2, meth);
+                            if plen == 0 {
+                                let tstr = expand_type_to_string(&nodes2, &children2, &strs2, target);
+                                let msg = format!("method `{}` in `impl {}` has no `self` parameter; v1.0 methods must take `self`, `&self` or `&mut self`", mname, tstr);
+                                expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
+                            } else {
+                                let pstart = ast_lst(&nodes2, meth);
+                                let pname_idx = children2[pstart];
+                                let pname = format!("{}", strs2[pname_idx]);
+                                if pname != "self" {
+                                    let tstr = expand_type_to_string(&nodes2, &children2, &strs2, target);
+                                    let msg = format!("method `{}` in `impl {}` has no `self` parameter; v1.0 methods must take `self`, `&self` or `&mut self`", mname, tstr);
+                                    expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
+                                } else {
+                                    let self_ty = children2[pstart + 1];
+                                    let sk = expand_self_kind(&nodes2, &children2, &strs2, target, self_ty);
+                                    if sk < 0 {
+                                        let sstr = expand_type_to_string(&nodes2, &children2, &strs2, self_ty);
+                                        let tstr = expand_type_to_string(&nodes2, &children2, &strs2, target);
+                                        let msg = format!("method `{}` declares `self` with type `{}`, but `self` in `impl {}` must be `{}`, `&{}` or `&mut {}`", mname, sstr, tstr, tstr, tstr, tstr);
+                                        expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
+                                    } else if expand_str_in(&m_names, &mname) {
+                                        let msg = format!("method `{}` is defined in more than one `impl` block; v1.0 requires method names to be unique across all `impl` blocks", mname);
+                                        expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
+                                    } else {
+                                        let mangled = expand_method_fn_name(&nodes2, &children2, &strs2, target, &mname);
+                                        if expand_str_in(&fn_names, &mangled) {
+                                            let tstr = expand_type_to_string(&nodes2, &children2, &strs2, target);
+                                            let msg = format!("method `{}` on `{}` conflicts with an existing function named `{}`; rename one of them", mname, tstr, mangled);
+                                            expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
+                                        } else {
+                                            let pubf = ast_ch(&nodes2, item);
+                                            let fidx = node_files2[item];
+                                            let modpath = format!("{}", file_modules2[fidx]);
+                                            m_names.push(format!("{}", mname));
+                                            m_mangled.push(format!("{}", mangled));
+                                            m_kind.push(sk);
+                                            // Visibility of the
+                                            // generated function
+                                            // (already recorded by
+                                            // the loader; add it
+                                            // when missing).
+                                            let mut vi = 0;
+                                            let mut vfound = false;
+                                            while vi < vis_names2.len() {
+                                                if vis_names2[vi] == mangled {
+                                                    vfound = true;
+                                                }
+                                                vi += 1;
+                                            }
+                                            if !vfound {
+                                                vis_names2.push(format!("{}", mangled));
+                                                vis_modules2.push(modpath);
+                                                vis_public2.push(pubf);
+                                            }
+                                            // Generated free
+                                            // function: a copy of
+                                            // the method node,
+                                            // renamed (reads into
+                                            // locals first: the
+                                            // call below borrows
+                                            // `nodes2` mutably).
+                                            let tp = ast_i0(&nodes2, meth);
+                                            let ret = ast_a(&nodes2, meth);
+                                            let bs = ast_b(&nodes2, meth);
+                                            let bl = ast_c(&nodes2, meth);
+                                            let ds = ast_d(&nodes2, meth);
+                                            let ps = ast_lst(&nodes2, meth);
+                                            let pl = ast_llen(&nodes2, meth);
+                                            let mline = ast_line(&nodes2, meth);
+                                            let mcol = ast_col(&nodes2, meth);
+                                            let text_idx = ast_ss_push(&mut strs2, format!("{}", mangled));
+                                            let gen = ast_node_new(&mut nodes2, AST_ITEM_FN, text_idx, pubf, tp, ret, bs, bl, ds, ps, pl, mline, mcol);
+                                            gen_fns.push(gen);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        w += 1;
+                    }
+                }
+            }
+        } else if kind == AST_ITEM_TRAIT {
+            // Trait declarations declare no code; dropped.
+        } else {
+            new_roots.push(item);
+        }
+        r += 1;
+    }
+    // Generated method functions go after the kept items (the
+    // Rust expansion order).
+    let mut g = 0;
+    while g < gen_fns.len() {
+        new_roots.push(gen_fns[g]);
+        g += 1;
+    }
+    // Rewrite method calls in every function body, including
+    // the generated method functions themselves (a method may
+    // call another method). Skipped when an error was found.
+    if es[0] == 1 {
+        let mut f = 0;
+        while f < new_roots.len() {
+            let item = new_roots[f];
+            if ast_kind(&nodes2, item) == AST_ITEM_FN {
+                let bstart = ast_b(&nodes2, item);
+                let blen = ast_c(&nodes2, item);
+                expand_rewrite_stmts(&mut nodes2, &mut children2, &mut strs2, bstart, blen, &m_names, &m_mangled, &m_kind);
+            }
+            f += 1;
+        }
+    }
+    let mut out_ok = true;
+    if es[0] == 0 {
+        out_ok = false;
+    }
+    let emsg = format!("{}", em[0]);
+    let efile = format!("{}", em[1]);
+    let eline = es[1];
+    let ecol = es[2];
+    return program_new(out_ok, emsg, efile, eline, ecol, new_roots, nodes2, children2, strs2, files2, file_modules2, node_files2, vis_names2, vis_modules2, vis_public2);
+}

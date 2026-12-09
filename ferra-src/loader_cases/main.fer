@@ -1,0 +1,7 @@
+mod utils;
+mod math;
+fn main() {
+    let a = greet();
+    let b = add(2, 3);
+    println!("{} {}", a, b);
+}

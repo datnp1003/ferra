@@ -1,0 +1,63 @@
+// B0b: file writing (G-07) — `std::fs::write`,
+// `std::fs::write_bytes` and `std::fs::set_executable`, all
+// returning `Result<(), String>`. Takes the output directory as
+// `args[1]` so the test stays hermetic.
+fn save(path: &str) -> Result<(), String> {
+    let content = format!("n={}", 7);
+    std::fs::write(path, &content)?;
+    return Ok(());
+}
+
+fn main() {
+    let args = std::env::args();
+    let dir = &args[1];
+    let txt = format!("{}/out.txt", dir);
+    match std::fs::write(&txt, "hello\nsecond line\n") {
+        Ok(()) => println!("write ok"),
+        Err(e) => println!("write err: {}", e),
+    }
+    // Overwriting with `?` propagation, then reading back.
+    match save(&txt) {
+        Ok(()) => println!("save ok"),
+        Err(e) => println!("save err: {}", e),
+    }
+    match std::fs::read_to_string(&txt) {
+        Ok(c) => println!("read back: {}", c.trim()),
+        Err(e) => println!("read err: {}", e),
+    }
+
+    // Raw bytes, including NUL and 0xFF, from a `Vec<u8>`.
+    let bytes: Vec<u8> = vec![72, 101, 108, 108, 111, 0, 255, 10];
+    let bin = format!("{}/out.bin", dir);
+    match std::fs::write_bytes(&bin, &bytes) {
+        Ok(()) => println!("bytes ok"),
+        Err(e) => println!("bytes err: {}", e),
+    }
+    // The same bytes through a `&[u8]` slice.
+    let bin2 = format!("{}/out2.bin", dir);
+    match std::fs::write_bytes(&bin2, &bytes[0..3]) {
+        Ok(()) => println!("slice bytes ok"),
+        Err(e) => println!("slice bytes err: {}", e),
+    }
+
+    // A script file, made executable, so it can be run.
+    let script = format!("{}/run.sh", dir);
+    match std::fs::write(&script, "#!/bin/sh\necho script-ran\n") {
+        Ok(()) => println!("script written"),
+        Err(e) => println!("script err: {}", e),
+    }
+    match std::fs::set_executable(&script) {
+        Ok(()) => println!("chmod ok"),
+        Err(e) => println!("chmod err: {}", e),
+    }
+
+    // Failures report `Err` with a message instead of panicking.
+    match std::fs::write("/nonexistent-dir-xyz/out.txt", "x") {
+        Ok(()) => println!("bad write unexpectedly ok"),
+        Err(e) => println!("bad write err: {}", e),
+    }
+    match std::fs::set_executable("/nonexistent-dir-xyz/out.txt") {
+        Ok(()) => println!("bad chmod unexpectedly ok"),
+        Err(e) => println!("bad chmod err: {}", e),
+    }
+}

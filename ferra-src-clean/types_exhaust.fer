@@ -1,0 +1,414 @@
+// types/exhaust.fer  (STRUCTURE.md §1.2, §1.4, §5 step B5)
+//
+// Flat-layout note: the canonical tree layout is
+// `types/exhaust.fer`; the buildable file is the flat
+// `ferra-src/types_exhaust.fer` (STRUCTURE.md §1.1) — see the
+// header of `common_span.fer`.
+//
+// Match exhaustiveness. Pure functions over a scrutinee `Ty`,
+// the enum definitions from the checker's `defs` table, and the
+// arm patterns: they compute the list of missing cases or
+// nothing when exhaustive. Mirrors `check_exhaustive` /
+// `pattern_is_irrefutable` / `bare_unit_variant` in
+// `src/typecheck.rs` (Phase 7 rules, SPEC §6):
+//   - every variant of an enum, both booleans, or a `_` arm;
+//   - an `i32` (or any other) match always requires `_`;
+//   - a variant counts as covered only if its pattern arguments
+//     are all irrefutable (binding, `_`, `()`); a literal
+//     payload such as `Some(0)` does not cover `Some`.
+//
+// This file never records errors itself: `exhaust_check`
+// returns the error MESSAGE ("" when exhaustive) and the
+// caller — the type checker, which owns the error channel —
+// locates it at the `match` node. `exhaust_missing` returns
+// the missing cases as they appear in the message (backticked
+// where the Rust message backticks them); for integer and
+// other scrutinee types the list holds a single `"_"` marker
+// when no wildcard arm is present (the message itself is
+// fixed), and is empty when exhaustive.
+
+mod common_span;
+mod common_diag;
+mod ast_ast;
+mod types_ty;
+mod modules_loader;
+
+// ---------- small helpers ----------
+
+// True when `v` contains `s` (linear scan; the tables here
+// are tiny). Copies via `format!` (BUG-2).
+fn exhaust_str_in(v: &Vec<String>, s: &str) -> bool {
+    let mut i = 0;
+    while i < v.len() {
+        if v[i] == s {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Join `items` with `sep` ("" for an empty list).
+pub fn exhaust_join(items: &Vec<String>, sep: &str) -> String {
+    let mut s = String::from("");
+    let mut i = 0;
+    while i < items.len() {
+        if i > 0 {
+            s.push_str(sep);
+        }
+        let it = format!("{}", items[i]);
+        s.push_str(&it);
+        i += 1;
+    }
+    return s;
+}
+
+// The part of a `Name::Variant` string after the `::`
+// ("Shape::Circle" -> "Circle", "Some" -> "Some").
+pub fn exhaust_after_colon(name: &str) -> String {
+    let mut i = 0;
+    while i + 1 < name.len() {
+        if name[i] == ':' && name[i + 1] == ':' {
+            let mut s = String::from("");
+            let mut j = i + 2;
+            while j < name.len() {
+                s.push(name[j]);
+                j += 1;
+            }
+            return s;
+        }
+        i += 1;
+    }
+    return format!("{}", name);
+}
+
+// The part of a `Name::Variant` string before the `::`
+// ("Shape::Circle" -> "Shape", "Some" -> ""), or "" when there
+// is no `::`.
+pub fn exhaust_before_colon(name: &str) -> String {
+    let mut i = 0;
+    while i + 1 < name.len() {
+        if name[i] == ':' && name[i + 1] == ':' {
+            let mut s = String::from("");
+            let mut j = 0;
+            while j < i {
+                s.push(name[j]);
+                j += 1;
+            }
+            return s;
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+// ---------- defs-table access (enum definitions) ----------
+
+// Index of the def for enum `name_ss` in `defs`, or -1.
+pub fn exhaust_enum_def(defs: &Vec<i32>, name_ss: i32) -> i32 {
+    let n = defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if defs[i * TC_DEFS_STRIDE + 0] == TC_DEF_ENUM && defs[i * TC_DEFS_STRIDE + 1] == name_ss {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Index of the def for enum `name` (by value), or -1.
+pub fn exhaust_enum_def_by_name(defs: &Vec<i32>, ss: &Vec<String>, name: &str) -> i32 {
+    let n = defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if defs[i * TC_DEFS_STRIDE + 0] == TC_DEF_ENUM {
+            if ss[defs[i * TC_DEFS_STRIDE + 1]] == name {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Number of variants of the enum at defs index `e`.
+pub fn exhaust_enum_variant_count(defs: &Vec<i32>, e: i32) -> i32 {
+    return defs[e * TC_DEFS_STRIDE + 3];
+}
+
+// Name of variant `v` (0-based) of the enum at defs index `e`.
+pub fn exhaust_enum_variant_name(defs: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, e: i32, v: i32) -> String {
+    let start = defs[e * TC_DEFS_STRIDE + 2];
+    let name_ss = ch[start + v * 3 + 0];
+    return format!("{}", ss[name_ss]);
+}
+
+// ---------- bare unit variants ----------
+
+// A bare unit variant name (e.g. `Red` for `enum Color { Red }`)
+// that unambiguously names one variant. Returns the enum's defs
+// index, or -1 when the name is not a unit variant of exactly
+// one enum (mirrors `bare_unit_variant` in `src/typecheck.rs`:
+// ambiguous across enums counts as "not a variant" and the
+// identifier is treated as a binding).
+pub fn exhaust_bare_unit_variant(defs: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, name: &str) -> i32 {
+    let mut found = -1;
+    let n = defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if defs[i * TC_DEFS_STRIDE + 0] == TC_DEF_ENUM {
+            let start = defs[i * TC_DEFS_STRIDE + 2];
+            let len = defs[i * TC_DEFS_STRIDE + 3];
+            let mut v = 0;
+            while v < len {
+                let name_ss = ch[start + v * 3 + 0];
+                let flen = ch[start + v * 3 + 2];
+                if flen == 0 {
+                    if ss[name_ss] == name {
+                        if found >= 0 {
+                            return -1;
+                        }
+                        found = i;
+                    }
+                }
+                v += 1;
+            }
+        }
+        i += 1;
+    }
+    return found;
+}
+
+// ---------- pattern predicates ----------
+
+// True when a pattern matches every value it could be applied
+// to: `_`, a binding, or a tuple of such patterns. A literal
+// (`Some(0)`, `true`) or a nested variant pattern is refutable,
+// and an identifier that names a unit variant matches only that
+// variant, not every value (mirrors `pattern_is_irrefutable`).
+pub fn exhaust_pattern_is_irrefutable(p: &Program, defs: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, pat: i32) -> bool {
+    let kind = ast_kind(&p.nodes, pat);
+    if kind == AST_PAT_WILDCARD {
+        return true;
+    }
+    if kind == AST_PAT_IDENT {
+        let name = program_node_text(p, pat);
+        if name == "None" {
+            return false;
+        }
+        if exhaust_bare_unit_variant(defs, ch, ss, &name) >= 0 {
+            return false;
+        }
+        return true;
+    }
+    if kind == AST_PAT_TUPLE {
+        let lst = ast_lst(&p.nodes, pat);
+        let llen = ast_llen(&p.nodes, pat);
+        let mut i = 0;
+        while i < llen {
+            let sub = p.children[lst + i];
+            if !exhaust_pattern_is_irrefutable(p, defs, ch, ss, sub) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+// ---------- missing cases ----------
+
+// The missing cases for a `match` on scrutinee type `scrut`
+// with the arms of `match_node` (pattern/body pairs in the
+// AST child list). Returns the cases as they appear in the
+// error message (backticked where the Rust message backticks
+// them). Empty when exhaustive — including when a wildcard or
+// binding arm covers everything, or when the scrutinee type is
+// the error type. For integer and other scrutinee types the
+// list holds a single `"_"` marker when non-exhaustive (the
+// message is fixed); see the file header.
+pub fn exhaust_missing(p: &Program, tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, defs: &Vec<i32>, ch: &Vec<i32>, scrut: i32, match_node: i32) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    if ty_kind(tys, scrut) == TY_ERROR {
+        return Vec::new();
+    }
+    let mut has_wildcard = false;
+    let mut covered: Vec<String> = Vec::new();
+    let mut bool_vals: Vec<i32> = Vec::new();
+    let lst = ast_lst(&p.nodes, match_node);
+    let llen = ast_llen(&p.nodes, match_node);
+    let mut k = 0;
+    while k < llen {
+        let pat = p.children[lst + k];
+        let kind = ast_kind(&p.nodes, pat);
+        if kind == AST_PAT_WILDCARD {
+            has_wildcard = true;
+        } else if kind == AST_PAT_IDENT {
+            let name = program_node_text(p, pat);
+            if name == "None" {
+                if !exhaust_str_in(&covered, "None") {
+                    covered.push("None".to_string());
+                }
+            } else {
+                let eidx = exhaust_bare_unit_variant(defs, ch, ss, &name);
+                if eidx >= 0 {
+                    if ty_kind(tys, scrut) == TY_NAMED {
+                        let enum_name = format!("{}", ss[defs[eidx * TC_DEFS_STRIDE + 1]]);
+                        let scrut_name = ty_named_name(tys, ss, scrut);
+                        if enum_name == scrut_name {
+                            if !exhaust_str_in(&covered, &name) {
+                                covered.push(format!("{}", name));
+                            }
+                        }
+                    }
+                } else {
+                    // A binding covers everything.
+                    has_wildcard = true;
+                }
+            }
+        } else if kind == AST_PAT_BOOL {
+            let b = ast_ch(&p.nodes, pat);
+            let mut found = false;
+            let mut i = 0;
+            while i < bool_vals.len() {
+                if bool_vals[i] == b {
+                    found = true;
+                }
+                i += 1;
+            }
+            if !found {
+                bool_vals.push(b);
+            }
+        } else if kind == AST_PAT_INT {
+            // One integer literal covers one value only.
+        } else if kind == AST_PAT_TUPLE {
+            // Tuple exhaustiveness is not analysed in v1.
+        } else if kind == AST_PAT_VARIANT {
+            let name = program_node_text(p, pat);
+            let alst = ast_lst(&p.nodes, pat);
+            let allen = ast_llen(&p.nodes, pat);
+            let mut all_irref = true;
+            let mut i = 0;
+            while i < allen {
+                let sub = p.children[alst + i];
+                if !exhaust_pattern_is_irrefutable(p, defs, ch, ss, sub) {
+                    all_irref = false;
+                }
+                i += 1;
+            }
+            if all_irref {
+                let key = exhaust_after_colon(&name);
+                if !exhaust_str_in(&covered, &key) {
+                    covered.push(key);
+                }
+            }
+        }
+        k += 2;
+    }
+    if has_wildcard {
+        return Vec::new();
+    }
+    let sk = ty_kind(tys, scrut);
+    if sk == TY_BOOL {
+        let mut has_true = false;
+        let mut has_false = false;
+        let mut i = 0;
+        while i < bool_vals.len() {
+            if bool_vals[i] == 1 {
+                has_true = true;
+            }
+            if bool_vals[i] == 0 {
+                has_false = true;
+            }
+            i += 1;
+        }
+        if has_true && has_false {
+            // Exhaustive: `missing` stays empty.
+        } else if has_true {
+            missing.push("`false`".to_string());
+        } else {
+            missing.push("`true`".to_string());
+        }
+    } else if sk == TY_NAMED {
+        let name = ty_named_name(tys, ss, scrut);
+        if name == "Option" {
+            if !exhaust_str_in(&covered, "Some") {
+                missing.push("`Some(_)`".to_string());
+            }
+            if !exhaust_str_in(&covered, "None") {
+                missing.push("`None`".to_string());
+            }
+        } else if name == "Result" {
+            if !exhaust_str_in(&covered, "Ok") {
+                missing.push("`Ok(_)`".to_string());
+            }
+            if !exhaust_str_in(&covered, "Err") {
+                missing.push("`Err(_)`".to_string());
+            }
+        } else {
+            let eidx = exhaust_enum_def_by_name(defs, ss, &name);
+            if eidx >= 0 {
+                let nvars = exhaust_enum_variant_count(defs, eidx);
+                let mut v = 0;
+                while v < nvars {
+                    let vname = exhaust_enum_variant_name(defs, ch, ss, eidx, v);
+                    if !exhaust_str_in(&covered, &vname) {
+                        missing.push(format!("`{}`", vname));
+                    }
+                    v += 1;
+                }
+            } else {
+                // Not a known enum: a `_` or binding arm is required.
+                missing.push("_".to_string());
+            }
+        }
+    } else {
+        // Integers and everything else (tuples, strings, ...): a
+        // `_` or binding arm is required.
+        missing.push("_".to_string());
+    }
+    return missing;
+}
+
+// ---------- the check ----------
+
+// The full exhaustiveness check for one `match`: "" when
+// exhaustive, else the exact error message (mirrors
+// `check_exhaustive` in `src/typecheck.rs`). The caller
+// locates the message at the `match` node.
+pub fn exhaust_check(p: &Program, tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, defs: &Vec<i32>, ch: &Vec<i32>, scrut: i32, match_node: i32) -> String {
+    if ty_kind(tys, scrut) == TY_ERROR {
+        return String::from("");
+    }
+    let missing = exhaust_missing(p, tys, tych, ss, defs, ch, scrut, match_node);
+    if missing.len() == 0 {
+        return String::from("");
+    }
+    let sk = ty_kind(tys, scrut);
+    if sk == TY_BOOL {
+        let m0 = format!("{}", missing[0]);
+        return format!("non-exhaustive match on `bool`: missing {} — add an arm for it or a `_` arm", m0);
+    }
+    if sk == TY_NAMED {
+        let name = ty_named_name(tys, ss, scrut);
+        if name == "Option" {
+            let joined = exhaust_join(&missing, " and ");
+            return format!("non-exhaustive match on `Option<T>`: missing {} — add arms for them or a `_` arm", joined);
+        }
+        if name == "Result" {
+            let joined = exhaust_join(&missing, " and ");
+            return format!("non-exhaustive match on `Result<T, E>`: missing {} — add arms for them or a `_` arm", joined);
+        }
+        let eidx = exhaust_enum_def_by_name(defs, ss, &name);
+        if eidx >= 0 {
+            let joined = exhaust_join(&missing, ", ");
+            return format!("non-exhaustive match on `{}`: missing variant(s) {} — add arms for them or a `_` arm", name, joined);
+        }
+    }
+    if sk == TY_INT {
+        return "non-exhaustive match on an integer: add a `_` arm".to_string();
+    }
+    return "non-exhaustive match: add a `_` arm".to_string();
+}

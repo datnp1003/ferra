@@ -1,0 +1,31 @@
+// common/span.fer  (STRUCTURE.md §1.2, §2.7)
+//
+// Flat-layout note: the canonical tree layout is `common/span.fer`;
+// Ferra v1.0 `mod foo;` loads a single `foo.fer` from the declaring
+// file's directory (no directory modules), so the buildable file is
+// the flat `ferra-src/common_span.fer` (STRUCTURE.md §1.1). The
+// canonical path is kept in this header comment.
+//
+// The position type every later stage uses. A span identifies a
+// source file, a line, and a column, so an error can always name all
+// three. Positions are 1-based, at the *start* of the token/node.
+// NOTE: line/column count bytes, not Unicode scalar values (the
+// Ferra lexer indexes source text by byte, `s[i]`); for ASCII
+// sources — every Ferra program in practice — this matches the Rust
+// lexer exactly.
+
+pub struct Span {
+    file: String,
+    line: i32,
+    col: i32,
+}
+
+pub fn span_new(file: String, line: i32, col: i32) -> Span {
+    return Span { file: file, line: line, col: col };
+}
+
+// Span for compiler-synthesised nodes (e.g. desugared methods),
+// which have no real source position.
+pub fn span_unknown(file: String) -> Span {
+    return Span { file: file, line: 1, col: 1 };
+}

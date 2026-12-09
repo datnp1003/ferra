@@ -1,0 +1,69 @@
+str .Lstr0 = "took " (5 bytes)
+str .Lstr1 = "made" (4 bytes)
+str .Lstr2 = "hello" (5 bytes)
+str .Lstr3 = "a" (1 bytes)
+str .Lstr4 = "b" (1 bytes)
+str .Lstr5 = "bye" (3 bytes)
+fn take(s: String in t0) -> ():
+    print[stdout] lit .Lstr0
+    print[stdout] str t0
+    print[stdout] newline
+    t1 = 0
+    drop[String] t0
+    return
+fn make() -> String:
+    t0 = addr .Lstr1
+    t1 = String::from(t0)
+    return t1
+fn main() -> ():
+    t0 = addr .Lstr2
+    t1 = String::from(t0)
+    t2 = t1
+    print[stdout] str t2
+    print[stdout] newline
+    t3 = 0
+    t4 = addr .Lstr2
+    t5 = String::from(t4)
+    t6 = t5
+    t7 = t2 == (str) t6
+    print[stdout] bool t7
+    print[stdout] newline
+    t8 = 0
+    t9 = t2 != (str) t6
+    print[stdout] bool t9
+    print[stdout] newline
+    t10 = 0
+    t11 = t2
+    print[stdout] str t11
+    print[stdout] newline
+    t12 = 0
+    t13 = addr .Lstr3
+    t14 = String::from(t13)
+    t15 = t14
+    t16 = addr .Lstr4
+    t17 = String::from(t16)
+    drop[String] t15
+    t15 = t17
+    print[stdout] str t15
+    print[stdout] newline
+    t18 = 0
+    t19 = addr .Lstr5
+    t20 = String::from(t19)
+    call take(t20)
+    t21 = 0
+    t22 = call make()
+    t23 = t22
+    print[stdout] str t23
+    print[stdout] newline
+    t24 = 0
+    t25 = len(t23)
+    print[stdout] int t25
+    print[stdout] newline
+    t26 = 0
+    drop[String] t23
+    drop[String] t15
+    drop[String] t11
+    drop[String] t6
+    return
+
+ok: parsed 3 items, typechecked ok, borrowchecked ok

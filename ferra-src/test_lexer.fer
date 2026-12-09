@@ -1,0 +1,1052 @@
+// ferra-src/test_lexer.fer — test driver for the Ferra lexer (B1).
+//
+// Canonical location per STRUCTURE.md §5 would be
+// `ferra-src/tests/unit/lexer_*.fer`, but a test file in a
+// subdirectory cannot `mod` the flat `ferra-src/*.fer` modules
+// (`mod` resolves relative to the declaring file's directory), so
+// the driver lives flat in `ferra-src/` next to the modules it
+// tests. The tests themselves follow STRUCTURE.md §5 (B1): unit
+// programs that print PASS/FAIL per case.
+//
+// Usage (run from the repo root, `workspace/work/ferra-lang`):
+//   ferra run ferra-src/test_lexer.fer
+//       Runs every built-in test case, prints PASS/FAIL per case
+//       plus a "<n> passed, <n> failed" summary, exits 0 when all
+//       pass, 1 otherwise.
+//   ferra run ferra-src/test_lexer.fer -- dump <file.fer>
+//       --dump-tokens style driver: prints one token per line,
+//       `<Kind>("<text>") at <file>:<line>:<col>` (text omitted
+//       for kinds without payload; Char prints its code as a
+//       character). A bare path works too:
+//       `ferra run ferra-src/test_lexer.fer -- <file.fer>`.
+//   (With the Rust-built compiler: prefix with
+//   `cargo run -q -- run`.)
+//
+// Test cases:
+//   hello.fer / fib.fer / wc.fer — the real repo fixtures, read
+//     from disk (exact token sequences / key tokens / counts).
+//   all-kinds — one source containing every token kind, checked
+//     as an exact kind-code sequence.
+//   numbers — 5u64 / 5i32 / 2.0f32 / 1_000 / 0x10, plus the
+//     float-vs-range disambiguation (1.5 vs 1..5 vs 1.).
+//   strings — escapes, empty string, unescaped value + length.
+//   chars — 'a', escapes, NUL, space.
+//   comments — line/block/multi-line, non-nested block close,
+//     comment at EOF.
+//   compound-ops — every two-char operator in order.
+//   errors — unterminated string/comment/char (with exact
+//     line:col, including a second-line case), invalid escapes,
+//     unexpected character, raw newline in a string, plus the
+//     `diag_render` rendering of a lex error.
+//   eof-position — Eof line:col with and without trailing newline.
+//   token-api — `lex_token_at`, `token_describe`, kind code
+//     round-trip for every valid code, `token_kind_name`.
+
+mod common_span;
+mod common_diag;
+mod lexer_token;
+mod lexer_lexer;
+
+// ---------- small helpers ----------
+
+fn report(passed: bool, name: &str) -> bool {
+    if passed {
+        println!("PASS {}", name);
+    } else {
+        println!("FAIL {}", name);
+    }
+    return passed;
+}
+
+// Read a whole file; prints the error and returns None on failure.
+fn read_file(path: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(c) => {
+            return Some(c);
+        },
+        Err(e) => {
+            println!("cannot read {}: {}", path, e);
+            return None;
+        },
+    }
+}
+
+// True when the lex succeeded; prints the error otherwise.
+fn expect_ok(r: &LexResult, name: &str) -> bool {
+    if r.ok {
+        return true;
+    }
+    println!("FAIL {}: unexpected lex error: {} at {}:{}:{}", name, r.err_message, r.file, r.err_line, r.err_col);
+    return false;
+}
+
+// Exact kind-code sequence comparison (includes the Eof tail).
+fn expect_kinds(r: &LexResult, expected: Vec<i32>, name: &str) -> bool {
+    if r.kinds.len() != expected.len() {
+        println!("FAIL {}: token count {} != expected {}", name, r.kinds.len(), expected.len());
+        return false;
+    }
+    let mut ok = true;
+    let mut i = 0;
+    while i < expected.len() {
+        if r.kinds[i] != expected[i] {
+            println!("FAIL {}: token {} is {} ({}), expected {} ({})", name, i, r.kinds[i], token_kind_name(r.kinds[i]), expected[i], token_kind_name(expected[i]));
+            ok = false;
+        }
+        i += 1;
+    }
+    return report(ok, name);
+}
+
+fn has_kind(r: &LexResult, code: i32) -> bool {
+    let mut i = 0;
+    while i < r.kinds.len() {
+        if r.kinds[i] == code {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn has_text(r: &LexResult, code: i32, text: &str) -> bool {
+    let mut i = 0;
+    while i < r.kinds.len() {
+        if r.kinds[i] == code && r.texts[i] == text {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn has_char(r: &LexResult, code: i32) -> bool {
+    let mut i = 0;
+    while i < r.kinds.len() {
+        if r.kinds[i] == 5 && r.chars[i] == code {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Expect a lex error with an exact message and position.
+fn expect_err(src: String, msg: &str, line: i32, col: i32, name: &str) -> bool {
+    let r = lex(src, "t.fer".to_string());
+    if r.ok {
+        println!("FAIL {}: expected error, lex succeeded with {} tokens", name, r.kinds.len());
+        return false;
+    }
+    let mut ok = true;
+    if r.err_message != msg {
+        println!("FAIL {}: message \"{}\" != \"{}\"", name, r.err_message, msg);
+        ok = false;
+    }
+    if r.err_line != line {
+        println!("FAIL {}: line {} != {}", name, r.err_line, line);
+        ok = false;
+    }
+    if r.err_col != col {
+        println!("FAIL {}: col {} != {}", name, r.err_col, col);
+        ok = false;
+    }
+    return report(ok, name);
+}
+
+// ---------- --dump-tokens style driver ----------
+
+fn dump_result(r: &LexResult) {
+    let mut idx = 0;
+    while idx < r.kinds.len() {
+        let code = r.kinds[idx];
+        let name = token_kind_name(code);
+        let line = r.lines[idx];
+        let col = r.cols[idx];
+        if code == 5 {
+            let mut s = String::from("Char('");
+            s.push(r.chars[idx] as char);
+            s.push('\'');
+            s.push(')');
+            println!("{} at {}:{}:{}", s, r.file, line, col);
+        } else if token_kind_has_text(code) {
+            println!("{}(\"{}\") at {}:{}:{}", name, r.texts[idx], r.file, line, col);
+        } else {
+            println!("{} at {}:{}:{}", name, r.file, line, col);
+        }
+        idx += 1;
+    }
+}
+
+fn dump_file(path: String) -> i32 {
+    let src = read_file(&path);
+    match src {
+        Some(content) => {
+            let r = lex(content, path);
+            if r.ok {
+                dump_result(&r);
+                return 0;
+            }
+            let e = lex_to_error(&r);
+            println!("{}", diag_render(e));
+            return 1;
+        },
+        None => {
+            return 1;
+        },
+    }
+    return 1;
+}
+
+// ---------- fixture tests (hello / fib / wc) ----------
+
+fn test_hello_src(content: String) -> bool {
+    let name = "hello.fer";
+    let r = lex(content, "examples/hello.fer".to_string());
+    if !expect_ok(&r, name) {
+        return false;
+    }
+    // fn main() { println!("hello, ferra"); }
+    let mut expected: Vec<i32> = Vec::new();
+    expected.push(10);
+    expected.push(1);
+    expected.push(73);
+    expected.push(74);
+    expected.push(75);
+    expected.push(1);
+    expected.push(59);
+    expected.push(73);
+    expected.push(4);
+    expected.push(74);
+    expected.push(72);
+    expected.push(76);
+    expected.push(0);
+    if !expect_kinds(&r, expected, name) {
+        return false;
+    }
+    let mut ok = true;
+    if r.texts[1] != "main" {
+        println!("FAIL {}: texts[1] is \"{}\", expected \"main\"", name, r.texts[1]);
+        ok = false;
+    }
+    if r.texts[5] != "println" {
+        println!("FAIL {}: texts[5] is \"{}\", expected \"println\"", name, r.texts[5]);
+        ok = false;
+    }
+    if r.texts[8] != "hello, ferra" {
+        println!("FAIL {}: texts[8] is \"{}\", expected \"hello, ferra\"", name, r.texts[8]);
+        ok = false;
+    }
+    // Eof after the trailing newline: line 4, col 1.
+    let last = r.kinds.len() - 1;
+    if r.lines[last] != 4 || r.cols[last] != 1 {
+        println!("FAIL {}: Eof at {}:{}, expected 4:1", name, r.lines[last], r.cols[last]);
+        ok = false;
+    }
+    return report(ok, "hello.fer positions");
+}
+
+fn test_hello() -> bool {
+    let src = read_file("examples/hello.fer");
+    match src {
+        Some(content) => {
+            return test_hello_src(content);
+        },
+        None => {
+            println!("FAIL hello.fer: cannot read file");
+            return false;
+        },
+    }
+    return false;
+}
+
+fn test_fib_src(content: String) -> bool {
+    let name = "fib.fer";
+    let r = lex(content, "tests/fib.fer".to_string());
+    if !expect_ok(&r, name) {
+        return false;
+    }
+    let mut ok = true;
+    if r.kinds.len() != 53 {
+        println!("FAIL {}: token count {} != 53", name, r.kinds.len());
+        ok = false;
+    }
+    if r.kinds[0] != 10 || r.texts[1] != "fib" {
+        println!("FAIL {}: first tokens are not `fn fib`", name);
+        ok = false;
+    }
+    if !has_text(&r, 2, "10") {
+        println!("FAIL {}: no Int(\"10\") token", name);
+        ok = false;
+    }
+    if !has_text(&r, 2, "1") {
+        println!("FAIL {}: no Int(\"1\") token", name);
+        ok = false;
+    }
+    if !has_kind(&r, 65) {
+        println!("FAIL {}: no Arrow token", name);
+        ok = false;
+    }
+    if !has_kind(&r, 54) {
+        println!("FAIL {}: no LtEq token", name);
+        ok = false;
+    }
+    let last = r.kinds.len() - 1;
+    if r.kinds[last] != 0 {
+        println!("FAIL {}: last token is not Eof", name);
+        ok = false;
+    }
+    return report(ok, name);
+}
+
+fn test_fib() -> bool {
+    let src = read_file("tests/fib.fer");
+    match src {
+        Some(content) => {
+            return test_fib_src(content);
+        },
+        None => {
+            println!("FAIL fib.fer: cannot read file");
+            return false;
+        },
+    }
+    return false;
+}
+
+fn test_wc_src(content: String) -> bool {
+    let name = "wc.fer";
+    let r = lex(content, "examples/wc.fer".to_string());
+    if !expect_ok(&r, name) {
+        return false;
+    }
+    let mut ok = true;
+    if !has_kind(&r, 79) {
+        println!("FAIL {}: no Question token (?)", name);
+        ok = false;
+    }
+    if !has_kind(&r, 71) {
+        println!("FAIL {}: no ColonColon token (::)", name);
+        ok = false;
+    }
+    if !has_kind(&r, 66) {
+        println!("FAIL {}: no FatArrow token (=>)", name);
+        ok = false;
+    }
+    if !has_kind(&r, 68) {
+        println!("FAIL {}: no DotDot token (..)", name);
+        ok = false;
+    }
+    if !has_kind(&r, 65) {
+        println!("FAIL {}: no Arrow token (->)", name);
+        ok = false;
+    }
+    if !has_char(&r, 10) {
+        println!("FAIL {}: no Char('\\n') token", name);
+        ok = false;
+    }
+    if !has_char(&r, 9) {
+        println!("FAIL {}: no Char('\\t') token", name);
+        ok = false;
+    }
+    if !has_char(&r, 13) {
+        println!("FAIL {}: no Char('\\r') token", name);
+        ok = false;
+    }
+    if !has_char(&r, 32) {
+        println!("FAIL {}: no Char(' ') token", name);
+        ok = false;
+    }
+    if !has_text(&r, 4, "usage: wc <file>") {
+        println!("FAIL {}: no Str(\"usage: wc <file>\") token", name);
+        ok = false;
+    }
+    if !has_text(&r, 4, "error: {}") {
+        println!("FAIL {}: no Str(\"error: {{}}\") token", name);
+        ok = false;
+    }
+    if !has_text(&r, 1, "read_to_string") {
+        println!("FAIL {}: no Ident(\"read_to_string\") token", name);
+        ok = false;
+    }
+    let last = r.kinds.len() - 1;
+    if r.kinds[last] != 0 {
+        println!("FAIL {}: last token is not Eof", name);
+        ok = false;
+    }
+    return report(ok, name);
+}
+
+fn test_wc() -> bool {
+    let src = read_file("examples/wc.fer");
+    match src {
+        Some(content) => {
+            return test_wc_src(content);
+        },
+        None => {
+            println!("FAIL wc.fer: cannot read file");
+            return false;
+        },
+    }
+    return false;
+}
+
+// ---------- every token kind ----------
+
+fn test_all_kinds() -> bool {
+    let name = "all-kinds";
+    let src = "fn let mut const struct enum if else match loop while for in break continue return true false as unsafe pub mod impl trait + - * / % = += -= *= /= %= == != < <= > >= && || ! & | ^ << >> -> => . .. , : :: ; ( ) { } [ ] ? ident 42 2.5 \"str\" 'c'".to_string();
+    let r = lex(src, "all.fer".to_string());
+    if !expect_ok(&r, name) {
+        return false;
+    }
+    let mut expected: Vec<i32> = Vec::new();
+    expected.push(10);
+    expected.push(11);
+    expected.push(12);
+    expected.push(13);
+    expected.push(14);
+    expected.push(15);
+    expected.push(16);
+    expected.push(17);
+    expected.push(18);
+    expected.push(19);
+    expected.push(20);
+    expected.push(21);
+    expected.push(22);
+    expected.push(23);
+    expected.push(24);
+    expected.push(25);
+    expected.push(26);
+    expected.push(27);
+    expected.push(28);
+    expected.push(29);
+    expected.push(30);
+    expected.push(31);
+    expected.push(32);
+    expected.push(33);
+    expected.push(40);
+    expected.push(41);
+    expected.push(42);
+    expected.push(43);
+    expected.push(44);
+    expected.push(45);
+    expected.push(46);
+    expected.push(47);
+    expected.push(48);
+    expected.push(49);
+    expected.push(50);
+    expected.push(51);
+    expected.push(52);
+    expected.push(53);
+    expected.push(54);
+    expected.push(55);
+    expected.push(56);
+    expected.push(57);
+    expected.push(58);
+    expected.push(59);
+    expected.push(60);
+    expected.push(61);
+    expected.push(62);
+    expected.push(63);
+    expected.push(64);
+    expected.push(65);
+    expected.push(66);
+    expected.push(67);
+    expected.push(68);
+    expected.push(69);
+    expected.push(70);
+    expected.push(71);
+    expected.push(72);
+    expected.push(73);
+    expected.push(74);
+    expected.push(75);
+    expected.push(76);
+    expected.push(77);
+    expected.push(78);
+    expected.push(79);
+    expected.push(1);
+    expected.push(2);
+    expected.push(3);
+    expected.push(4);
+    expected.push(5);
+    expected.push(0);
+    if !expect_kinds(&r, expected, name) {
+        return false;
+    }
+    let mut ok = true;
+    // Payloads of the last five tokens (indexes 64..68).
+    if r.texts[64] != "ident" {
+        println!("FAIL {}: Ident text is \"{}\"", name, r.texts[64]);
+        ok = false;
+    }
+    if r.texts[65] != "42" {
+        println!("FAIL {}: Int text is \"{}\"", name, r.texts[65]);
+        ok = false;
+    }
+    if r.texts[66] != "2.5" {
+        println!("FAIL {}: Float text is \"{}\"", name, r.texts[66]);
+        ok = false;
+    }
+    if r.texts[67] != "str" {
+        println!("FAIL {}: Str text is \"{}\"", name, r.texts[67]);
+        ok = false;
+    }
+    if r.chars[68] != 99 {
+        println!("FAIL {}: Char code is {}, expected 99 ('c')", name, r.chars[68]);
+        ok = false;
+    }
+    // The 'c' char literal starts at line 1; check its column
+    // against the source: it is the last token before Eof.
+    if r.lines[68] != 1 {
+        println!("FAIL {}: Char line is {}", name, r.lines[68]);
+        ok = false;
+    }
+    return report(ok, "all-kinds payloads");
+}
+
+// ---------- numbers ----------
+
+fn test_numbers() -> bool {
+    let name = "numbers";
+    let src = "5u64 5i32 2.0f32 42 1_000 0x10".to_string();
+    let r = lex(src, "n.fer".to_string());
+    if !expect_ok(&r, name) {
+        return false;
+    }
+    let mut expected: Vec<i32> = Vec::new();
+    expected.push(2);
+    expected.push(2);
+    expected.push(3);
+    expected.push(2);
+    expected.push(2);
+    expected.push(2);
+    expected.push(0);
+    if !expect_kinds(&r, expected, name) {
+        return false;
+    }
+    let mut ok = true;
+    if r.texts[0] != "5u64" {
+        println!("FAIL {}: texts[0] is \"{}\", expected \"5u64\"", name, r.texts[0]);
+        ok = false;
+    }
+    if r.texts[1] != "5i32" {
+        println!("FAIL {}: texts[1] is \"{}\", expected \"5i32\"", name, r.texts[1]);
+        ok = false;
+    }
+    if r.texts[2] != "2.0f32" {
+        println!("FAIL {}: texts[2] is \"{}\", expected \"2.0f32\"", name, r.texts[2]);
+        ok = false;
+    }
+    if r.texts[3] != "42" {
+        println!("FAIL {}: texts[3] is \"{}\"", name, r.texts[3]);
+        ok = false;
+    }
+    if r.texts[4] != "1_000" {
+        println!("FAIL {}: texts[4] is \"{}\", expected \"1_000\"", name, r.texts[4]);
+        ok = false;
+    }
+    // No hex literals in Ferra: `0x10` lexes as one Int token
+    // with the suffix run attached, exactly like the Rust lexer.
+    if r.texts[5] != "0x10" {
+        println!("FAIL {}: texts[5] is \"{}\", expected \"0x10\"", name, r.texts[5]);
+        ok = false;
+    }
+    return report(ok, "numbers payloads");
+}
+
+fn test_float_vs_range() -> bool {
+    let name = "float-vs-range";
+    let mut ok = true;
+    let r1 = lex("1.5".to_string(), "f.fer".to_string());
+    if !expect_ok(&r1, name) {
+        return false;
+    }
+    let mut e1: Vec<i32> = Vec::new();
+    e1.push(3);
+    e1.push(0);
+    if !expect_kinds(&r1, e1, "float-vs-range 1.5") {
+        ok = false;
+    }
+    if r1.texts[0] != "1.5" {
+        println!("FAIL {}: 1.5 text is \"{}\"", name, r1.texts[0]);
+        ok = false;
+    }
+    let r2 = lex("1..5".to_string(), "f.fer".to_string());
+    if !expect_ok(&r2, name) {
+        return false;
+    }
+    let mut e2: Vec<i32> = Vec::new();
+    e2.push(2);
+    e2.push(68);
+    e2.push(2);
+    e2.push(0);
+    if !expect_kinds(&r2, e2, "float-vs-range 1..5") {
+        ok = false;
+    }
+    let r3 = lex("1.".to_string(), "f.fer".to_string());
+    if !expect_ok(&r3, name) {
+        return false;
+    }
+    let mut e3: Vec<i32> = Vec::new();
+    e3.push(2);
+    e3.push(67);
+    e3.push(0);
+    if !expect_kinds(&r3, e3, "float-vs-range 1.") {
+        ok = false;
+    }
+    return report(ok, name);
+}
+
+// ---------- strings and chars ----------
+
+fn test_strings() -> bool {
+    let name = "strings";
+    // Input source text: "a\nb\tc\rd\\e\"f\0g" (escapes as written).
+    let src = "\"a\\nb\\tc\\rd\\\\e\\\"f\\0g\"".to_string();
+    let r = lex(src, "s.fer".to_string());
+    if !expect_ok(&r, name) {
+        return false;
+    }
+    let mut expected: Vec<i32> = Vec::new();
+    expected.push(4);
+    expected.push(0);
+    if !expect_kinds(&r, expected, name) {
+        return false;
+    }
+    let mut ok = true;
+    let t = format!("{}", r.texts[0]);
+    if t.len() != 13 {
+        println!("FAIL {}: unescaped length {} != 13", name, t.len());
+        ok = false;
+    }
+    if t[0] != 'a' || t[2] != 'b' || t[4] != 'c' || t[6] != 'd' || t[8] != 'e' || t[10] != 'f' || t[12] != 'g' {
+        println!("FAIL {}: unescaped letters wrong", name);
+        ok = false;
+    }
+    if t[1] as i32 != 10 {
+        println!("FAIL {}: escape \\n is {}", name, t[1] as i32);
+        ok = false;
+    }
+    if t[3] as i32 != 9 {
+        println!("FAIL {}: escape \\t is {}", name, t[3] as i32);
+        ok = false;
+    }
+    if t[5] as i32 != 13 {
+        println!("FAIL {}: escape \\r is {}", name, t[5] as i32);
+        ok = false;
+    }
+    if t[7] != '\\' {
+        println!("FAIL {}: escape \\\\ wrong", name);
+        ok = false;
+    }
+    if t[9] != '"' {
+        println!("FAIL {}: escape \\\" wrong", name);
+        ok = false;
+    }
+    if t[11] as i32 != 0 {
+        println!("FAIL {}: escape \\0 is {}", name, t[11] as i32);
+        ok = false;
+    }
+    // Empty string.
+    let r2 = lex("\"\"".to_string(), "s.fer".to_string());
+    if !expect_ok(&r2, name) {
+        return false;
+    }
+    if r2.kinds.len() != 2 || r2.texts[0].len() != 0 {
+        println!("FAIL {}: empty string lexed wrong", name);
+        ok = false;
+    }
+    return report(ok, name);
+}
+
+fn test_chars() -> bool {
+    let name = "chars";
+    // Input source text: 'a' '\n' '\\' '\0' '\'' ' '
+    let src = "'a' '\\n' '\\\\' '\\0' '\\'' ' '".to_string();
+    let r = lex(src, "c.fer".to_string());
+    if !expect_ok(&r, name) {
+        return false;
+    }
+    let mut expected: Vec<i32> = Vec::new();
+    expected.push(5);
+    expected.push(5);
+    expected.push(5);
+    expected.push(5);
+    expected.push(5);
+    expected.push(5);
+    expected.push(0);
+    if !expect_kinds(&r, expected, name) {
+        return false;
+    }
+    let mut ok = true;
+    if r.chars[0] != 97 {
+        println!("FAIL {}: 'a' is {}", name, r.chars[0]);
+        ok = false;
+    }
+    if r.chars[1] != 10 {
+        println!("FAIL {}: '\\n' is {}", name, r.chars[1]);
+        ok = false;
+    }
+    if r.chars[2] != 92 {
+        println!("FAIL {}: '\\\\' is {}", name, r.chars[2]);
+        ok = false;
+    }
+    if r.chars[3] != 0 {
+        println!("FAIL {}: '\\0' is {}", name, r.chars[3]);
+        ok = false;
+    }
+    if r.chars[4] != 39 {
+        println!("FAIL {}: '\\'' is {}", name, r.chars[4]);
+        ok = false;
+    }
+    if r.chars[5] != 32 {
+        println!("FAIL {}: ' ' is {}", name, r.chars[5]);
+        ok = false;
+    }
+    return report(ok, name);
+}
+
+// ---------- comments ----------
+
+fn test_comments() -> bool {
+    let name = "comments";
+    let src = "// hi\nlet x = 1; /* block\nmulti */ let y = 2; // tail".to_string();
+    let r = lex(src, "cm.fer".to_string());
+    if !expect_ok(&r, name) {
+        return false;
+    }
+    let mut expected: Vec<i32> = Vec::new();
+    expected.push(11);
+    expected.push(1);
+    expected.push(45);
+    expected.push(2);
+    expected.push(72);
+    expected.push(11);
+    expected.push(1);
+    expected.push(45);
+    expected.push(2);
+    expected.push(72);
+    expected.push(0);
+    if !expect_kinds(&r, expected, name) {
+        return false;
+    }
+    // `let y` is on line 3 (block comment spans lines 2-3).
+    if r.lines[5] != 3 {
+        println!("FAIL {}: `let y` is on line {}, expected 3", name, r.lines[5]);
+        return report(false, name);
+    }
+    // Block comments are NOT nested: the first */ closes, so the
+    // `c` after it is a real token.
+    let r2 = lex("/* a /* b */ c".to_string(), "cm.fer".to_string());
+    if !expect_ok(&r2, name) {
+        return false;
+    }
+    let mut e2: Vec<i32> = Vec::new();
+    e2.push(1);
+    e2.push(0);
+    if !expect_kinds(&r2, e2, "comments non-nested") {
+        return false;
+    }
+    if r2.texts[0] != "c" {
+        println!("FAIL {}: token after comment is \"{}\"", name, r2.texts[0]);
+        return report(false, name);
+    }
+    // Line comment at EOF without a trailing newline.
+    let r3 = lex("let x = 1; // end".to_string(), "cm.fer".to_string());
+    if !expect_ok(&r3, name) {
+        return false;
+    }
+    if r3.kinds.len() != 6 {
+        println!("FAIL {}: trailing comment left {} tokens, expected 6", name, r3.kinds.len());
+        return report(false, name);
+    }
+    return report(true, name);
+}
+
+// ---------- compound operators ----------
+
+fn test_compound_ops() -> bool {
+    let name = "compound-ops";
+    let src = "x += 1; y -= 2; z *= 3; a /= 4; b %= 5; c == d; e != f; g <= h; i >= j; k && l; m || n; o << p; q >> r; s -> t; u => v; w :: x; y..z;".to_string();
+    let r = lex(src, "op.fer".to_string());
+    if !expect_ok(&r, name) {
+        return false;
+    }
+    let mut expected: Vec<i32> = Vec::new();
+    expected.push(1);
+    expected.push(46);
+    expected.push(2);
+    expected.push(72);
+    expected.push(1);
+    expected.push(47);
+    expected.push(2);
+    expected.push(72);
+    expected.push(1);
+    expected.push(48);
+    expected.push(2);
+    expected.push(72);
+    expected.push(1);
+    expected.push(49);
+    expected.push(2);
+    expected.push(72);
+    expected.push(1);
+    expected.push(50);
+    expected.push(2);
+    expected.push(72);
+    expected.push(1);
+    expected.push(51);
+    expected.push(1);
+    expected.push(72);
+    expected.push(1);
+    expected.push(52);
+    expected.push(1);
+    expected.push(72);
+    expected.push(1);
+    expected.push(54);
+    expected.push(1);
+    expected.push(72);
+    expected.push(1);
+    expected.push(56);
+    expected.push(1);
+    expected.push(72);
+    expected.push(1);
+    expected.push(57);
+    expected.push(1);
+    expected.push(72);
+    expected.push(1);
+    expected.push(58);
+    expected.push(1);
+    expected.push(72);
+    expected.push(1);
+    expected.push(63);
+    expected.push(1);
+    expected.push(72);
+    expected.push(1);
+    expected.push(64);
+    expected.push(1);
+    expected.push(72);
+    expected.push(1);
+    expected.push(65);
+    expected.push(1);
+    expected.push(72);
+    expected.push(1);
+    expected.push(66);
+    expected.push(1);
+    expected.push(72);
+    expected.push(1);
+    expected.push(71);
+    expected.push(1);
+    expected.push(72);
+    expected.push(1);
+    expected.push(68);
+    expected.push(1);
+    expected.push(72);
+    expected.push(0);
+    return expect_kinds(&r, expected, name);
+}
+
+// ---------- errors ----------
+
+fn test_errors() -> bool {
+    let mut ok = true;
+    if !expect_err("\"abc".to_string(), "unterminated string", 1, 1, "error unterminated-string") {
+        ok = false;
+    }
+    // Second-line case: the opening quote is at line 2, col 9.
+    if !expect_err("let x = 1;\nlet s = \"abc".to_string(), "unterminated string", 2, 9, "error unterminated-string-line2") {
+        ok = false;
+    }
+    if !expect_err("/* abc".to_string(), "unterminated block comment", 1, 1, "error unterminated-comment") {
+        ok = false;
+    }
+    if !expect_err("/* abc\ndef".to_string(), "unterminated block comment", 1, 1, "error unterminated-comment-line2") {
+        ok = false;
+    }
+    // "a\q": the offending escape char is at 1:4.
+    if !expect_err("\"a\\q\"".to_string(), "invalid escape in string", 1, 4, "error invalid-escape-string") {
+        ok = false;
+    }
+    if !expect_err("'ab'".to_string(), "unterminated char", 1, 1, "error unterminated-char") {
+        ok = false;
+    }
+    if !expect_err("'a".to_string(), "unterminated char", 1, 1, "error unterminated-char-eof") {
+        ok = false;
+    }
+    // '\q': the offending escape char is at 1:3.
+    if !expect_err("'\\q'".to_string(), "invalid escape in char", 1, 3, "error invalid-escape-char") {
+        ok = false;
+    }
+    if !expect_err("@".to_string(), "unexpected character '@'", 1, 1, "error unexpected-char") {
+        ok = false;
+    }
+    if !expect_err("let @ = 1;".to_string(), "unexpected character '@'", 1, 5, "error unexpected-char-col") {
+        ok = false;
+    }
+    // Raw newline inside a string.
+    if !expect_err("\"abc\ndef\"".to_string(), "unterminated string", 1, 1, "error string-newline") {
+        ok = false;
+    }
+    // Backslash at EOF: the Rust lexer reports an invalid escape
+    // at the position *after* the backslash (1:6).
+    if !expect_err("\"abc\\".to_string(), "invalid escape in string", 1, 6, "error string-backslash-eof") {
+        ok = false;
+    }
+    // diag_render of a lex error renders exactly like the Rust
+    // compiler's error format.
+    let r = lex("\"abc".to_string(), "t.fer".to_string());
+    if r.ok {
+        println!("FAIL error diag-render: expected failure");
+        ok = false;
+    } else {
+        let e = lex_to_error(&r);
+        let rendered = diag_render(e);
+        if rendered != "error: unterminated string at t.fer:1:1" {
+            println!("FAIL error diag-render: got \"{}\"", rendered);
+            ok = false;
+        }
+    }
+    return report(ok, "errors");
+}
+
+// ---------- Eof position ----------
+
+fn test_eof_position() -> bool {
+    let mut ok = true;
+    let r1 = lex("let x = 1;".to_string(), "e.fer".to_string());
+    if !expect_ok(&r1, "eof-position") {
+        return false;
+    }
+    let last1 = r1.kinds.len() - 1;
+    if r1.kinds[last1] != 0 || r1.lines[last1] != 1 || r1.cols[last1] != 11 {
+        println!("FAIL eof-position: Eof at {}:{}, expected 1:11", r1.lines[last1], r1.cols[last1]);
+        ok = false;
+    }
+    let r2 = lex("fn main() {\n}\n".to_string(), "e.fer".to_string());
+    if !expect_ok(&r2, "eof-position") {
+        return false;
+    }
+    let last2 = r2.kinds.len() - 1;
+    if r2.kinds[last2] != 0 || r2.lines[last2] != 3 || r2.cols[last2] != 1 {
+        println!("FAIL eof-position: Eof at {}:{}, expected 3:1", r2.lines[last2], r2.cols[last2]);
+        ok = false;
+    }
+    return report(ok, "eof-position");
+}
+
+// ---------- Token / TokenKind API ----------
+
+fn test_token_api() -> bool {
+    let name = "token-api";
+    let r = lex("fn x".to_string(), "api.fer".to_string());
+    if !expect_ok(&r, name) {
+        return false;
+    }
+    let mut ok = true;
+    // lex_token_at + bind-first rule for matching on a Token.
+    let t0 = lex_token_at(&r, 0);
+    let line0 = t0.span.line;
+    let col0 = t0.span.col;
+    let file0 = format!("{}", t0.span.file);
+    let k0 = t0.kind;
+    let c0 = token_kind_code(k0);
+    if c0 != 10 || line0 != 1 || col0 != 1 || file0 != "api.fer" {
+        println!("FAIL {}: token 0 is code {} at {}:{}:{}", name, c0, file0, line0, col0);
+        ok = false;
+    }
+    // token_describe on freshly built kind + span values.
+    let kind = token_kind_from_code(r.kinds[0], format!("{}", r.texts[0]), r.chars[0]);
+    let span = span_new(format!("{}", r.file), r.lines[0], r.cols[0]);
+    let d = token_describe(kind, span);
+    if d != "KwFn at api.fer:1:1" {
+        println!("FAIL {}: describe is \"{}\"", name, d);
+        ok = false;
+    }
+    let kind1 = token_kind_from_code(r.kinds[1], format!("{}", r.texts[1]), r.chars[1]);
+    let span1 = span_new(format!("{}", r.file), r.lines[1], r.cols[1]);
+    let d1 = token_describe(kind1, span1);
+    if d1 != "Ident(\"x\") at api.fer:1:4" {
+        println!("FAIL {}: describe is \"{}\"", name, d1);
+        ok = false;
+    }
+    // Kind code round-trip for every valid code.
+    let mut codes: Vec<i32> = Vec::new();
+    codes.push(0);
+    codes.push(1);
+    codes.push(2);
+    codes.push(3);
+    codes.push(4);
+    codes.push(5);
+    let mut c = 10;
+    while c <= 33 {
+        codes.push(c);
+        c += 1;
+    }
+    let mut c2 = 40;
+    while c2 <= 79 {
+        codes.push(c2);
+        c2 += 1;
+    }
+    let mut i = 0;
+    while i < codes.len() {
+        let code = codes[i];
+        let k = token_kind_from_code(code, "t".to_string(), 65);
+        if token_kind_code(k) != code {
+            println!("FAIL {}: code {} does not round-trip", name, code);
+            ok = false;
+        }
+        i += 1;
+    }
+    if token_kind_name(10) != "KwFn" {
+        println!("FAIL {}: name(10) is \"{}\"", name, token_kind_name(10));
+        ok = false;
+    }
+    if token_kind_name(79) != "Question" {
+        println!("FAIL {}: name(79) is \"{}\"", name, token_kind_name(79));
+        ok = false;
+    }
+    if token_kind_name(0) != "Eof" {
+        println!("FAIL {}: name(0) is \"{}\"", name, token_kind_name(0));
+        ok = false;
+    }
+    if !token_kind_has_text(1) || !token_kind_has_text(5) || token_kind_has_text(10) || token_kind_has_text(40) {
+        println!("FAIL {}: token_kind_has_text wrong", name);
+        ok = false;
+    }
+    return report(ok, name);
+}
+
+// ---------- main ----------
+
+fn main() -> i32 {
+    let args = std::env::args();
+    if args.len() >= 2 {
+        if args[1] == "dump" {
+            if args.len() >= 3 {
+                return dump_file(format!("{}", args[2]));
+            }
+            println!("usage: test_lexer dump <file.fer>");
+            return 2;
+        }
+        return dump_file(format!("{}", args[1]));
+    }
+    let mut passed = 0;
+    let mut failed = 0;
+    if test_hello() { passed += 1; } else { failed += 1; }
+    if test_fib() { passed += 1; } else { failed += 1; }
+    if test_wc() { passed += 1; } else { failed += 1; }
+    if test_all_kinds() { passed += 1; } else { failed += 1; }
+    if test_numbers() { passed += 1; } else { failed += 1; }
+    if test_float_vs_range() { passed += 1; } else { failed += 1; }
+    if test_strings() { passed += 1; } else { failed += 1; }
+    if test_chars() { passed += 1; } else { failed += 1; }
+    if test_comments() { passed += 1; } else { failed += 1; }
+    if test_compound_ops() { passed += 1; } else { failed += 1; }
+    if test_errors() { passed += 1; } else { failed += 1; }
+    if test_eof_position() { passed += 1; } else { failed += 1; }
+    if test_token_api() { passed += 1; } else { failed += 1; }
+    println!("{} passed, {} failed", passed, failed);
+    if failed == 0 {
+        return 0;
+    }
+    return 1;
+}

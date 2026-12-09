@@ -64,6 +64,20 @@ pub enum IrTy {
     Array(Box<IrTy>, usize),
     /// Heap `Vec<T>` (Phase 5b: `T` is `i32`/`bool` only).
     Vec(Box<IrTy>),
+    /// B0c (G-10): a `HashMap<String, V>` (G-10) — a single 64-bit
+    /// slot holding a pointer to a heap box `[tag:8][buckets:8]`
+    /// `[keys:8][vals:8][next:8][live:8][len:8][cap:8]` (see
+    /// `FnLower::map_new` for the layout). The box is allocated by
+    /// `EnumNewMulti` (tag 0, seven payloads) and freed by
+    /// `emit_drop_value`, which drops the four internal `Vec`s
+    /// first. Buckets are `Vec<i32>` head indices (+1, 0 = empty)
+    /// into the parallel `keys: Vec<String>` / `vals: Vec<V>` /
+    /// `next: Vec<i32>` (next entry +1, 0 = end) / `live:
+    /// Vec<bool>` (tombstones stay chained but are skipped).
+    /// `len` counts live entries; `cap` is the bucket count, always
+    /// a power of two (starts at 16, doubles at load factor 3/4).
+    /// Keys hash with FNV-1a over their bytes (see `map_hash`).
+    Map(Box<IrTy>),
     /// Heap slice `&[T]` (Phase 5b: `T` is `i32`/`bool` only).
     Slice(Box<IrTy>),
     Unit,
@@ -73,6 +87,32 @@ pub enum IrTy {
     /// Heap box `[tag:8][payload:8]` (Phase 7): `Ok` = tag 0,
     /// `Err` = tag 1.
     Result(Box<IrTy>, Box<IrTy>),
+    /// B0a: a struct value — `fields.len()` flattened 64-bit slots
+    /// in declaration order, nested structs/tuples/arrays flattened
+    /// in place (see the B0a ABI note in BOOTSTRAP.md). `name` is
+    /// the struct's name and `args` its concrete type arguments
+    /// (empty for a non-generic struct), so a generic instantiation
+    /// such as `Pair<i32>` round-trips back to an AST type.
+    Struct {
+        name: String,
+        args: Vec<IrTy>,
+        fields: Vec<IrTy>,
+    },
+    /// B0a: a tuple value — flattened slots like a struct, in
+    /// element order. A 0-element tuple is `IrTy::Unit`, never this.
+    Tuple(Vec<IrTy>),
+    /// B0a: a user-enum value — a single 64-bit slot holding a
+    /// pointer to a heap box `[tag:8][payload slots...]`, where the
+    /// tag is the variant's index in declaration order (0-based)
+    /// and the payload is the variant's fields flattened in order;
+    /// the box has `1 + max_payload_slots` slots. `variants` lists
+    /// every variant's field types in declaration order, so dropping
+    /// and matching can find the live payload's layout from the
+    /// type alone.
+    Enum {
+        name: String,
+        variants: Vec<Vec<IrTy>>,
+    },
 }
 
 impl fmt::Display for IrTy {
@@ -87,12 +127,54 @@ impl fmt::Display for IrTy {
             IrTy::Box(inner) => write!(f, "Box<{inner}>"),
             IrTy::Array(inner, n) => write!(f, "[{inner}; {n}]"),
             IrTy::Vec(inner) => write!(f, "Vec<{inner}>"),
+            IrTy::Map(inner) => write!(f, "HashMap<String, {inner}>"),
             IrTy::Slice(inner) => write!(f, "&[{inner}]"),
             IrTy::Unit => write!(f, "()"),
             IrTy::Option(inner) => write!(f, "Option<{inner}>"),
             IrTy::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
+            IrTy::Struct { name, args, .. } => {
+                if args.is_empty() {
+                    write!(f, "{name}")
+                } else {
+                    let parts: Vec<String> =
+                        args.iter().map(|a| format!("{a}")).collect();
+                    write!(f, "{}<{}>", name, parts.join(", "))
+                }
+            }
+            IrTy::Tuple(elems) => {
+                let parts: Vec<String> =
+                    elems.iter().map(|e| format!("{e}")).collect();
+                write!(f, "({})", parts.join(", "))
+            }
+            IrTy::Enum { name, .. } => write!(f, "{name}"),
         }
     }
+}
+
+/// B0a: number of consecutive 64-bit stack slots a value of this
+/// type occupies. Every scalar type is 1; arrays, structs and
+/// tuples flatten their elements/fields; enums are a single heap
+/// pointer regardless of payload size.
+pub fn slot_count(ty: &IrTy) -> usize {
+    match ty {
+        IrTy::Array(elem, n) => slot_count(elem) * n,
+        IrTy::Struct { fields, .. } => fields.iter().map(slot_count).sum(),
+        IrTy::Tuple(elems) => elems.iter().map(slot_count).sum(),
+        _ => 1,
+    }
+}
+
+/// B0a: slot offset of each field/element of a composite type, in
+/// order (field `i` starts at `offsets[i]`). For a struct the
+/// offsets follow declaration order; nested composites flatten.
+pub fn field_offsets(fields: &[IrTy]) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(fields.len());
+    let mut off = 0;
+    for f in fields {
+        offsets.push(off);
+        off += slot_count(f);
+    }
+    offsets
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +261,16 @@ pub enum IrInstr {
     Load { dest: Temp, addr: Temp },
     /// *addr = src (64-bit store through a pointer temp).
     Store { addr: Temp, src: Temp },
+    /// B0a: dest = *(base + offset) — a 64-bit load at a constant
+    /// byte offset from a pointer temp. Used to read a struct field
+    /// out of a by-pointer parameter / return slot, and an enum
+    /// payload field out of its heap box.
+    LoadOff { dest: Temp, base: Temp, offset: i64 },
+    /// B0a: *(base + offset) = src — a 64-bit store at a constant
+    /// byte offset from a pointer temp. Used to write a struct field
+    /// through a pointer, and a struct return value through the
+    /// hidden out-pointer (see the B0a ABI note in BOOTSTRAP.md).
+    StoreOff { base: Temp, offset: i64, src: Temp },
     /// dest = address of src's stack slot.
     AddrOf { dest: Temp, src: Temp },
     /// dest = heap copy of the `&str`/`String` in src: malloc the
@@ -254,6 +346,17 @@ pub enum IrInstr {
     EnumTag { dest: Temp, src: Temp },
     /// dest = the payload quad of the enum box in `src` (Phase 7).
     EnumPayload { dest: Temp, src: Temp },
+    /// B0a: dest = a new user-enum box `[tag:8][payload slots...]`
+    /// with `payloads.len()` payload slots (`tag` is the variant
+    /// index in declaration order). Unlike `EnumNew` (exactly one
+    /// payload slot, for `Option`/`Result`), this allocates
+    /// `8 * (1 + payloads.len())` bytes, so multi-field variants
+    /// (e.g. `Rect(Point, Point)`) fit.
+    EnumNewMulti {
+        dest: Temp,
+        tag: i64,
+        payloads: Vec<Temp>,
+    },
     /// dest = the byte at `index` of the `String`/`&str` in `base`,
     /// zero-extended to a 64-bit value (a `char` code point for
     /// ASCII); panics (exit 101) when `index >= len` (Phase 7).
@@ -324,6 +427,12 @@ impl fmt::Display for IrInstr {
             }
             IrInstr::Load { dest, addr } => write!(f, "t{dest} = *t{addr}"),
             IrInstr::Store { addr, src } => write!(f, "*t{addr} = t{src}"),
+            IrInstr::LoadOff { dest, base, offset } => {
+                write!(f, "t{dest} = *(t{base} + {offset})")
+            }
+            IrInstr::StoreOff { base, offset, src } => {
+                write!(f, "*(t{base} + {offset}) = t{src}")
+            }
             IrInstr::AddrOf { dest, src } => write!(f, "t{dest} = &t{src}"),
             IrInstr::StrFrom { dest, src } => {
                 write!(f, "t{dest} = String::from(t{src})")
@@ -376,6 +485,15 @@ impl fmt::Display for IrInstr {
             IrInstr::EnumTag { dest, src } => write!(f, "t{dest} = tag(t{src})"),
             IrInstr::EnumPayload { dest, src } => {
                 write!(f, "t{dest} = payload(t{src})")
+            }
+            IrInstr::EnumNewMulti {
+                dest,
+                tag,
+                payloads,
+            } => {
+                let p: Vec<String> =
+                    payloads.iter().map(|t| format!("t{t}")).collect();
+                write!(f, "t{dest} = enum_new_multi(tag {tag}, {})", p.join(", "))
             }
             IrInstr::StrIndex { dest, base, index } => {
                 write!(f, "t{dest} = t{base}[t{index}] (byte)")
@@ -469,7 +587,16 @@ pub struct IrFn {
     /// (parameter name, type) in declaration order.
     pub params: Vec<(String, IrTy)>,
     /// Temp holding each parameter, in the same order as `params`.
+    /// For a struct/tuple parameter this is the base temp of its
+    /// multi-slot local; the incoming argument is a pointer to the
+    /// caller's slots, copied in by the function's first
+    /// instructions (see the B0a ABI note in BOOTSTRAP.md).
     pub param_temps: Vec<Temp>,
+    /// B0a: when the function returns a struct/tuple, the temp
+    /// holding the hidden out-pointer — passed by the caller as an
+    /// extra last argument, pointing at the caller's result slots.
+    /// `None` for every other return type.
+    pub ret_ptr_temp: Option<Temp>,
     pub ret: IrTy,
     pub instrs: Vec<IrInstr>,
     pub ntemps: u32,
@@ -483,7 +610,23 @@ impl fmt::Display for IrFn {
             .zip(self.param_temps.iter())
             .map(|((n, t), tmp)| format!("{n}: {t} in t{tmp}"))
             .collect();
-        writeln!(f, "fn {}({}) -> {}:", self.name, params.join(", "), self.ret)?;
+        match self.ret_ptr_temp {
+            Some(t) => writeln!(
+                f,
+                "fn {}({}) -> {} (ret_ptr in t{}):",
+                self.name,
+                params.join(", "),
+                self.ret,
+                t
+            )?,
+            None => writeln!(
+                f,
+                "fn {}({}) -> {}:",
+                self.name,
+                params.join(", "),
+                self.ret
+            )?,
+        }
         for ins in &self.instrs {
             match ins {
                 IrInstr::Label(_) => writeln!(f, "  {ins}")?,
@@ -579,14 +722,57 @@ fn err<T>(msg: impl Into<String>) -> Result<T, String> {
     Err(msg.into())
 }
 
+/// A codegen (IR lowering) failure, with the source location of the
+/// construct that could not be lowered, when it is known (B0c,
+/// G-35). `line == 0` means the location is unknown — e.g. a missing
+/// `fn main`, or a `const` initializer (`ConstItem` carries no line).
+/// The location comes from the enclosing statement's line (every
+/// `Stmt` carries one) or the enclosing function's line for
+/// signature-level rejections; expressions themselves carry no line,
+/// so a rejection inside a nested expression reports its statement's
+/// line. The CLI renders this as
+/// `error: codegen: <message> at <file>:<line>:<col>`, like the
+/// type checker and borrow checker already do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrError {
+    pub message: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+impl IrError {
+    fn new(message: String, line: usize, col: usize) -> Self {
+        IrError { message, line, col }
+    }
+
+    fn unlocated(message: String) -> Self {
+        IrError {
+            message,
+            line: 0,
+            col: 0,
+        }
+    }
+}
+
+impl fmt::Display for IrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
 /// Lower a typechecked program to IR. Fails with a clear message for
 /// any construct codegen v0.1 does not support (the program still
 /// typechecked — this is a codegen limitation, not a type error).
-pub fn lower(prog: &Program) -> Result<IrProgram, String> {
+pub fn lower(prog: &Program) -> Result<IrProgram, IrError> {
     // Phase 8: expand `impl`/`trait` items first (idempotent — the
     // CLI already expanded once in `parse_and_check`).
-    let prog = crate::expand::expand_program(prog).map_err(|e| e.message)?;
+    let prog = crate::expand::expand_program(prog)
+        .map_err(|e| IrError::new(e.message, e.line, e.col))?;
     let prog = &prog;
+    // B0a: collect the user-defined types first — signatures below
+    // resolve struct/enum parameter and return types through them.
+    let mut builder = FnLower::new(HashMap::new());
+    builder.collect_type_defs(prog);
     // Function signatures first (needed for calls). Generic
     // functions get no signature here: each call site instantiates
     // one concrete copy (see `lower_generic_call`).
@@ -596,48 +782,71 @@ pub fn lower(prog: &Program) -> Result<IrProgram, String> {
         if let Item::Fn(f) = item {
             if !f.type_params.is_empty() {
                 if f.name == "main" {
-                    return err("`fn main` cannot be generic");
+                    return Err(IrError::unlocated(
+                        "`fn main` cannot be generic".to_string(),
+                    ));
                 }
                 generic_fns.insert(f.name.clone(), f.clone());
                 continue;
             }
             let mut params = Vec::new();
             for p in &f.params {
-                params.push((p.name.clone(), resolve_ty(&p.ty)?));
+                let ty = resolve_ty(&p.ty, &mut builder.tables)
+                    .map_err(|m| IrError::new(m, f.line, f.col))?;
+                params.push((p.name.clone(), ty));
             }
             let ret = match &f.ret {
-                Some(t) => resolve_ty(t)?,
+                Some(t) => resolve_ty(t, &mut builder.tables)
+                    .map_err(|m| IrError::new(m, f.line, f.col))?,
                 None => IrTy::Unit,
             };
             sigs.insert(f.name.clone(), FnSig { params, ret });
         }
     }
     if !sigs.contains_key("main") && !generic_fns.contains_key("main") {
-        return err("no `fn main` found; every Ferra program needs `fn main()`");
+        return Err(IrError::unlocated(
+            "no `fn main` found; every Ferra program needs `fn main()`".to_string(),
+        ));
     }
     if let Some(main_sig) = sigs.get("main") {
         if !main_sig.params.is_empty() {
-            return err("`fn main` must take no parameters");
+            let line = prog
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Item::Fn(f) if f.name == "main" => Some((f.line, f.col)),
+                    _ => None,
+                })
+                .unwrap_or((0, 0));
+            return Err(IrError::new(
+                "`fn main` must take no parameters".to_string(),
+                line.0,
+                line.1,
+            ));
         }
         // Phase 7: `_start` exits with `main`'s return value in
         // `%rax`; only `()` (exit 0) and `i32` (an exit code) are
         // meaningful there — returning a heap pointer would exit
         // with a garbage code.
         if !matches!(main_sig.ret, IrTy::Unit | IrTy::Int) {
-            return err(format!(
+            return Err(IrError::unlocated(format!(
                 "`fn main` must return `()` or `i32`, not `{}`",
                 main_sig.ret
-            ));
+            )));
         }
     }
 
     // Constants (literal initializers only).
-    let mut builder = FnLower::new(sigs);
+    builder.sigs = sigs;
     builder.generic_fns = generic_fns;
     let mut consts: HashMap<String, ConstVal> = HashMap::new();
     for item in &prog.items {
         if let Item::Const(c) = item {
-            let v = builder.const_eval(&c.value, &consts)?;
+            // `ConstItem` carries no line, so a failing initializer
+            // is unlocated (see `IrError`).
+            let v = builder
+                .const_eval(&c.value, &consts)
+                .map_err(IrError::unlocated)?;
             consts.insert(c.name.clone(), v);
         }
     }
@@ -649,14 +858,21 @@ pub fn lower(prog: &Program) -> Result<IrProgram, String> {
             if !f.type_params.is_empty() {
                 continue;
             }
-            let ir_fn = builder.lower_fn(f)?;
+            // `lower_fn` tracks the failing statement's line in
+            // `builder.cur_line` (see `lower_stmt`); a signature
+            // failure before any statement keeps the fn's line.
+            let ir_fn = builder.lower_fn(f).map_err(|m| {
+                IrError::new(m, builder.cur_line, builder.cur_col)
+            })?;
             fns.push(ir_fn);
         }
     }
     // Drain the monomorphized copies queued while lowering (a mono
     // function's body may queue more of them).
     while let Some((_, f)) = builder.mono_queue.pop() {
-        let ir_fn = builder.lower_fn(&f)?;
+        let ir_fn = builder.lower_fn(&f).map_err(|m| {
+            IrError::new(m, builder.cur_line, builder.cur_col)
+        })?;
         fns.push(ir_fn);
     }
     Ok(IrProgram {
@@ -665,11 +881,48 @@ pub fn lower(prog: &Program) -> Result<IrProgram, String> {
     })
 }
 
+/// B0a: the user-defined types of a program, in AST form, plus the
+/// cache of generic-struct instantiations already resolved to IR
+/// field layouts. `lower()` fills the raw definitions from the
+/// program's items; `FnLower::resolve_ty` resolves field types
+/// lazily (on first use of a struct/enum as a value type) so a
+/// struct/enum is only paid for when it is actually used.
+struct TypeTables {
+    /// Concrete structs: name -> (field name, field AST type).
+    structs: HashMap<String, Vec<(String, Type)>>,
+    /// Generic structs: name -> (type parameter names, fields).
+    generic_structs: HashMap<String, (Vec<String>, Vec<(String, Type)>)>,
+    /// Enums: name -> (variant name, variant field AST types).
+    enums: HashMap<String, Vec<(String, Vec<Type>)>>,
+    /// Generic-struct instantiations already resolved: the full
+    /// AST type as printed by `type_to_string` (e.g. `Pair<i32>`)
+    /// -> (field name, field IR type).
+    instances: HashMap<String, Vec<(String, IrTy)>>,
+    /// Struct/enum names currently being resolved (a re-entry is a
+    /// recursive type used by value — infinitely sized, rejected
+    /// with a clear error; see `resolve_struct_fields`).
+    resolving: HashSet<String>,
+}
+
+impl TypeTables {
+    fn new() -> Self {
+        TypeTables {
+            structs: HashMap::new(),
+            generic_structs: HashMap::new(),
+            enums: HashMap::new(),
+            instances: HashMap::new(),
+            resolving: HashSet::new(),
+        }
+    }
+}
+
 /// An `Option`/`Result` payload must fit in one 64-bit slot and be
 /// droppable: `Int`/`Bool`/`String`/`Box<Int|Bool>`/`Vec<Int|Bool|
-/// `Vec<String>`/`Slice<Int|Bool>`/nested `Option`/`Result`/`Ptr`.
-/// Rejected: floats, tuples, structs/user enums, arrays (they do not
-/// fit in one slot, or cannot be dropped from a box).
+/// `Vec<String>`/`Slice<Int|Bool>`/nested `Option`/`Result`/`Ptr`,
+/// and (B0a) a user enum — which is itself one heap-pointer slot.
+/// Rejected: floats, arrays, and multi-slot structs/tuples (they
+/// do not fit in the box's single payload slot — use an enum
+/// wrapper or a `Result<T, String>` instead; see BOOTSTRAP.md).
 fn check_enum_payload(ty: &IrTy, enum_name: &str) -> Result<(), String> {
     match ty {
         IrTy::Int
@@ -681,15 +934,19 @@ fn check_enum_payload(ty: &IrTy, enum_name: &str) -> Result<(), String> {
         | IrTy::Option(_)
         | IrTy::Result(_, _)
         | IrTy::Ptr(_)
+        | IrTy::Enum { .. }
         | IrTy::Unit => Ok(()),
         _ => err(format!(
-            "type `{ty}` cannot be an `{enum_name}` payload in codegen v0.1; payloads must be i32/bool/String/Box/Vec/slice/&T or a nested Option/Result"
+            "type `{ty}` cannot be an `{enum_name}` payload in codegen v0.1; payloads must be i32/bool/String/Box/Vec/slice/&T, a user enum, or a nested Option/Result"
         )),
     }
 }
 
 /// Map an AST type to the IR type, or reject it for codegen v0.1.
-fn resolve_ty(t: &Type) -> Result<IrTy, String> {
+/// B0a: user structs/enums resolve through `tables` (filled by
+/// `collect_type_defs` in `lower()`); generic structs are
+/// instantiated per concrete argument list and cached there.
+fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
     match t {
         Type::Unit => Ok(IrTy::Unit),
         Type::Named(name, args) => match name.as_str() {
@@ -712,7 +969,7 @@ fn resolve_ty(t: &Type) -> Result<IrTy, String> {
                         args.len()
                     ));
                 }
-                let inner = resolve_ty(&args[0])?;
+                let inner = resolve_ty(&args[0], tables)?;
                 match inner {
                     IrTy::Int | IrTy::Bool => Ok(IrTy::Box(Box::new(inner))),
                     _ => err(format!(
@@ -730,13 +987,41 @@ fn resolve_ty(t: &Type) -> Result<IrTy, String> {
                         args.len()
                     ));
                 }
-                let inner = resolve_ty(&args[0])?;
+                let inner = resolve_ty(&args[0], tables)?;
                 match inner {
                     IrTy::Int | IrTy::Bool | IrTy::String => {
                         Ok(IrTy::Vec(Box::new(inner)))
                     }
                     _ => err(format!(
                         "type `Vec<{inner}>` is {NOT_SUPPORTED} (Phase 7 supports `Vec<i32>`, `Vec<bool>` and `Vec<String>` only)"
+                    )),
+                }
+            }
+            // B0c (G-10): `HashMap<String, V>` — string keys, and
+            // values that fit in one 64-bit slot (`i32`/`bool`/
+            // `String`; the value `Vec` is `Vec<V>`). Anything else
+            // (a `HashMap` of structs, of `Vec`s, of another map)
+            // cannot be stored yet.
+            "HashMap" => {
+                if args.len() != 2 {
+                    return err(format!(
+                        "type `HashMap` takes 2 type arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let key = resolve_ty(&args[0], tables)?;
+                if key != IrTy::String {
+                    return err(format!(
+                        "`HashMap` keys must be `String`, found `{key}`"
+                    ));
+                }
+                let value = resolve_ty(&args[1], tables)?;
+                match value {
+                    IrTy::Int | IrTy::Bool | IrTy::String => {
+                        Ok(IrTy::Map(Box::new(value)))
+                    }
+                    _ => err(format!(
+                        "type `HashMap<String, {value}>` is {NOT_SUPPORTED} (B0c supports integer, `bool` and `String` values only)"
                     )),
                 }
             }
@@ -761,7 +1046,7 @@ fn resolve_ty(t: &Type) -> Result<IrTy, String> {
                         args.len()
                     ));
                 }
-                let inner = resolve_ty(&args[0])?;
+                let inner = resolve_ty(&args[0], tables)?;
                 check_enum_payload(&inner, "Option")?;
                 Ok(IrTy::Option(Box::new(inner)))
             }
@@ -772,17 +1057,52 @@ fn resolve_ty(t: &Type) -> Result<IrTy, String> {
                         args.len()
                     ));
                 }
-                let ok = resolve_ty(&args[0])?;
-                let err_ty = resolve_ty(&args[1])?;
+                let ok = resolve_ty(&args[0], tables)?;
+                let err_ty = resolve_ty(&args[1], tables)?;
                 check_enum_payload(&ok, "Result")?;
                 check_enum_payload(&err_ty, "Result")?;
                 Ok(IrTy::Result(Box::new(ok), Box::new(err_ty)))
             }
             _ => {
-                let _ = args;
-                err(format!(
-                    "type `{name}` (struct/enum) is {NOT_SUPPORTED}; only i32/i64, bool, &str and String values are supported"
-                ))
+                // B0a: a user struct or enum. A concrete struct or
+                // enum resolves to its flattened field / variant
+                // layouts; a generic struct instantiates per
+                // concrete argument list (see
+                // `resolve_user_struct` / `resolve_user_enum`).
+                if tables.structs.contains_key(name) {
+                    if !args.is_empty() {
+                        return err(format!(
+                            "type `{name}` does not take generic arguments"
+                        ));
+                    }
+                    let fields = resolve_struct_fields(name, &[], tables)?;
+                    return Ok(IrTy::Struct {
+                        name: name.clone(),
+                        args: vec![],
+                        fields: fields.into_iter().map(|(_, t)| t).collect(),
+                    });
+                }
+                if tables.generic_structs.contains_key(name) {
+                    let fields = resolve_struct_fields(name, args, tables)?;
+                    let arg_tys: Vec<IrTy> = args
+                        .iter()
+                        .map(|a| resolve_ty(a, tables))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    return Ok(IrTy::Struct {
+                        name: name.clone(),
+                        args: arg_tys,
+                        fields: fields.into_iter().map(|(_, t)| t).collect(),
+                    });
+                }
+                if tables.enums.contains_key(name) {
+                    if !args.is_empty() {
+                        return err(format!(
+                            "enum `{name}` does not take generic arguments"
+                        ));
+                    }
+                    return Ok(resolve_user_enum(name, tables)?);
+                }
+                err(format!("unknown type `{name}`"))
             }
         },
         // Phase 5b: borrowing a Vec or an array always yields a slice
@@ -810,7 +1130,7 @@ fn resolve_ty(t: &Type) -> Result<IrTy, String> {
                             .to_string(),
                     );
                 }
-                let elem = resolve_ty(elem)?;
+                let elem = resolve_ty(elem, tables)?;
                 match elem {
                     IrTy::Int | IrTy::Bool => Ok(IrTy::Slice(Box::new(elem))),
                     _ => err(format!(
@@ -818,28 +1138,193 @@ fn resolve_ty(t: &Type) -> Result<IrTy, String> {
                     )),
                 }
             }
-            Type::Named(name, _) if name == "Vec" => err(
-                "borrowing a `Vec<T>` as `&Vec<T>` (or `&mut Vec<T>`) is not supported in Phase 5b; borrow it as a slice (`&[T]`) instead"
-                    .to_string(),
-            ),
-            _ => Ok(IrTy::Ptr(Box::new(resolve_ty(inner)?))),
+            Type::Named(name, args) if name == "Vec" => {
+                // B0c (G-29): `&Vec<T>` / `&mut Vec<T>` is a pointer
+                // to the Vec value's slot (a pointer to the heap
+                // header pointer), distinct from `&[T]` (a slice
+                // view). The type checker produces it only when the
+                // context expects it (a `&self` / `&mut self`
+                // method receiver); lowering a `&v` in that context
+                // yields this type (see `lower_ref`).
+                if args.len() != 1 {
+                    return err(format!(
+                        "type `Vec` takes 1 type argument, got {}",
+                        args.len()
+                    ));
+                }
+                let inner = match &args[0] {
+                    Type::Named(n, a)
+                        if a.is_empty()
+                            && matches!(
+                                n.as_str(),
+                                "i8" | "i16"
+                                    | "i32"
+                                    | "i64"
+                                    | "u8"
+                                    | "u16"
+                                    | "u32"
+                                    | "u64"
+                                    | "isize"
+                                    | "usize"
+                                    | "bool"
+                                    | "String"
+                            ) =>
+                    {
+                        resolve_ty(&args[0], tables)?
+                    }
+                    _ => {
+                        return err(format!(
+                            "borrowing a `Vec<T>` as `&Vec<T>` (or `&mut Vec<T>`) is not supported in Phase 5b; borrow it as a slice (`&[T]`) instead"
+                        ))
+                    }
+                };
+                Ok(IrTy::Ptr(Box::new(IrTy::Vec(Box::new(inner)))))
+            }
+            // B0a: `&Point` / `&mut Point` is a pointer to the
+            // struct's base slot (its first field); field access
+            // through it loads/stores at a constant offset.
+            // `&T` where `T` is a struct/tuple/enum is a pointer
+            // to a single slot for enums (a heap box) and to the
+            // base slot for structs/tuples.
+            _ => Ok(IrTy::Ptr(Box::new(resolve_ty(inner, tables)?))),
         },
         Type::Array { .. } | Type::Slice(_) => {
             err(format!("array/slice types are {NOT_SUPPORTED}"))
         }
-        Type::Tuple(_) => err(format!("tuple types are {NOT_SUPPORTED}")),
+        // B0a: tuples are flattened multi-slot values, like structs.
+        Type::Tuple(tys) => {
+            let mut elems = Vec::with_capacity(tys.len());
+            for t in tys {
+                elems.push(resolve_field_ty(t, tables)?);
+            }
+            Ok(IrTy::Tuple(elems))
+        }
     }
+}
+
+/// Like `resolve_ty`, but for a field/element position inside a
+/// composite value: stack arrays are allowed there (a struct field
+/// `[i32; 3]` flattens to 3 slots), while a bare slice is not.
+fn resolve_field_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
+    match t {
+        Type::Array { inner, size: Some(n) } => {
+            let elem = resolve_field_ty(inner, tables)?;
+            Ok(IrTy::Array(Box::new(elem), *n))
+        }
+        Type::Array { size: None, .. } => err(format!(
+            "slice type `[T]` is unsized and {NOT_SUPPORTED}; use `[T; N]`"
+        )),
+        _ => resolve_ty(t, tables),
+    }
+}
+
+/// Resolve the fields of a struct named `name` to IR types.
+/// `args` are the concrete type arguments for a generic struct
+/// (empty for a concrete struct); the instantiation is cached by
+/// its full printed type, so `Pair<i32>` resolves once. A struct
+/// that (transitively) contains itself by value is infinitely
+/// sized and is rejected: recursive types need an indirection
+/// (`Box<T>` / an index), which B0a does not yet provide for
+/// structs/enums — see BOOTSTRAP.md.
+fn resolve_struct_fields(
+    name: &str,
+    args: &[Type],
+    tables: &mut TypeTables,
+) -> Result<Vec<(String, IrTy)>, String> {
+    let key = type_to_string(&Type::Named(name.to_string(), args.to_vec()));
+    if let Some(fields) = tables.instances.get(&key) {
+        return Ok(fields.clone());
+    }
+    if !tables.resolving.insert(key.clone()) {
+        return err(format!(
+            "type `{name}` contains itself by value (recursive structs/enums are not supported in B0a); use an index instead of nesting the type directly"
+        ));
+    }
+    let result = resolve_struct_fields_inner(name, args, tables);
+    tables.resolving.remove(&key);
+    let fields = result?;
+    tables.instances.insert(key, fields.clone());
+    Ok(fields)
+}
+
+fn resolve_struct_fields_inner(
+    name: &str,
+    args: &[Type],
+    tables: &mut TypeTables,
+) -> Result<Vec<(String, IrTy)>, String> {
+    if let Some(raw) = tables.structs.get(name).cloned() {
+        let mut out = Vec::with_capacity(raw.len());
+        for (fname, fty) in raw {
+            out.push((fname, resolve_field_ty(&fty, tables)?));
+        }
+        return Ok(out);
+    }
+    let (params, raw) = tables
+        .generic_structs
+        .get(name)
+        .cloned()
+        .ok_or_else(|| format!("unknown struct `{name}`"))?;
+    if params.len() != args.len() {
+        return err(format!(
+            "generic struct `{name}` takes {} type argument(s), got {}",
+            params.len(),
+            args.len()
+        ));
+    }
+    let subst: HashMap<String, Type> = params
+        .iter()
+        .cloned()
+        .zip(args.iter().cloned())
+        .collect();
+    let mut out = Vec::with_capacity(raw.len());
+    for (fname, fty) in raw {
+        let fty = subst_ast_ty(&fty, &subst);
+        out.push((fname, resolve_field_ty(&fty, tables)?));
+    }
+    Ok(out)
+}
+
+/// Resolve a user enum to its IR type: every variant's field types,
+/// in declaration order (the variant index is the runtime tag).
+fn resolve_user_enum(name: &str, tables: &mut TypeTables) -> Result<IrTy, String> {
+    if !tables.resolving.insert(format!("enum:{name}")) {
+        return err(format!(
+            "enum `{name}` contains itself by value (recursive enums are not supported in B0a); use an index instead of nesting the type directly"
+        ));
+    }
+    let result = (|| -> Result<IrTy, String> {
+        let raw = tables
+            .enums
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("unknown enum `{name}`"))?;
+        let mut variants = Vec::with_capacity(raw.len());
+        for (_, fty) in raw {
+            let mut fields = Vec::with_capacity(fty.len());
+            for t in fty {
+                fields.push(resolve_field_ty(&t, tables)?);
+            }
+            variants.push(fields);
+        }
+        Ok(IrTy::Enum {
+            name: name.to_string(),
+            variants,
+        })
+    })();
+    tables.resolving.remove(&format!("enum:{name}"));
+    result
 }
 
 /// Like `resolve_ty`, but also accepts stack arrays — only for `let`
 /// annotations (Phase 5a). Function parameters and return types still
 /// go through `resolve_ty`, which rejects arrays: passing an array by
 /// value would need multi-slot arguments, which the ABI lowering does
-/// not support yet.
-fn resolve_local_ty(t: &Type) -> Result<IrTy, String> {
+/// not support yet. (Struct/tuple parameters and returns DO go
+/// through the B0a by-pointer ABI instead — see BOOTSTRAP.md.)
+fn resolve_local_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
     match t {
         Type::Array { inner, size: Some(n) } => {
-            let elem = resolve_ty(inner)?;
+            let elem = resolve_ty(inner, tables)?;
             match elem {
                 IrTy::Int | IrTy::Bool => Ok(IrTy::Array(Box::new(elem), *n)),
                 _ => err(format!(
@@ -850,7 +1335,7 @@ fn resolve_local_ty(t: &Type) -> Result<IrTy, String> {
         Type::Array { size: None, .. } => err(format!(
             "slice type `[T]` is unsized and {NOT_SUPPORTED}; use `[T; N]`"
         )),
-        _ => resolve_ty(t),
+        _ => resolve_ty(t, tables),
     }
 }
 
@@ -880,6 +1365,13 @@ fn ir_ty_to_ast(ty: &IrTy) -> Type {
             size: Some(*n),
         },
         IrTy::Vec(inner) => Type::Named("Vec".to_string(), vec![ir_ty_to_ast(inner)]),
+        IrTy::Map(inner) => Type::Named(
+            "HashMap".to_string(),
+            vec![
+                Type::Named("String".to_string(), vec![]),
+                ir_ty_to_ast(inner),
+            ],
+        ),
         IrTy::Slice(inner) => Type::Ref {
             mutable: false,
             inner: Box::new(Type::Slice(Box::new(ir_ty_to_ast(inner)))),
@@ -892,6 +1384,14 @@ fn ir_ty_to_ast(ty: &IrTy) -> Type {
             "Result".to_string(),
             vec![ir_ty_to_ast(ok), ir_ty_to_ast(e)],
         ),
+        IrTy::Struct { name, args, .. } => Type::Named(
+            name.clone(),
+            args.iter().map(ir_ty_to_ast).collect(),
+        ),
+        IrTy::Tuple(elems) => {
+            Type::Tuple(elems.iter().map(ir_ty_to_ast).collect())
+        }
+        IrTy::Enum { name, .. } => Type::Named(name.clone(), vec![]),
     }
 }
 
@@ -903,6 +1403,7 @@ fn unify_generic_arg(
     arg: &Type,
     type_params: &[String],
     subst: &mut HashMap<String, Type>,
+    tables: &mut TypeTables,
 ) -> Result<(), String> {
     if let Type::Named(name, args) = param {
         if args.is_empty() && type_params.iter().any(|t| t == name) {
@@ -940,14 +1441,18 @@ fn unify_generic_arg(
     };
     if let Some(pairs) = pairs {
         for (p, a) in pairs {
-            unify_generic_arg(p, a, type_params, subst)?;
+            unify_generic_arg(p, a, type_params, subst, tables)?;
         }
         return Ok(());
     }
     // A concrete parameter type must agree with the argument type
     // (compared in IR space, so `i32` and `i64` agree — both are
-    // one 64-bit slot).
-    if resolve_ty(param)? != resolve_ty(arg)? {
+    // one 64-bit slot). A type parameter left inside `param` here
+    // (e.g. a generic struct's field type) cannot be resolved to
+    // IR, so it is a mismatch, not a resolution error.
+    let pty = resolve_ty(param, tables);
+    let aty = resolve_ty(arg, tables);
+    if pty.is_err() || aty.is_err() || pty.unwrap() != aty.unwrap() {
         return err(format!(
             "internal error: argument type `{}` does not match parameter type `{}`",
             type_to_string(arg),
@@ -1174,8 +1679,22 @@ fn const_int(e: &Expr) -> Option<i64> {
     }
 }
 
+/// B0a: where one field of a struct/tuple value lives.
+#[derive(Debug, Clone, Copy)]
+enum FieldLoc {
+    /// Stack slots starting at this temp (a variable's field,
+    /// a temporary struct value's field, or a nested field).
+    Slot(Temp),
+    /// A pointer value in `ptr` plus a byte offset from it (a
+    /// field of a struct behind `&T` / `&mut T`).
+    Ptr { ptr: Temp, off: i64 },
+}
+
 struct FnLower {
     sigs: HashMap<String, FnSig>,
+    /// B0a: user-defined types (structs, generic structs, enums)
+    /// in AST form; see `TypeTables`.
+    tables: TypeTables,
     consts: HashMap<String, ConstVal>,
     strings: Vec<StrLit>,
     string_ids: HashMap<Vec<u8>, String>,
@@ -1200,6 +1719,11 @@ struct FnLower {
     /// (Phase 7: `?` lowering needs it to build the early-return
     /// value).
     cur_ret: IrTy,
+    /// B0a: the temp holding the hidden out-pointer for a
+    /// struct/tuple return (see the B0a ABI note in BOOTSTRAP.md),
+    /// or `None` when the current function returns any other type.
+    /// Set by `lower_fn`; `emit_return` stores through it.
+    cur_ret_ptr: Option<Temp>,
     /// The type the expression currently being lowered is expected
     /// to have, when the enclosing context determines it (a `let`
     /// annotation, a `return`, or a call argument's parameter type).
@@ -1212,12 +1736,20 @@ struct FnLower {
     /// `None` means "no context": the unknown side defaults to
     /// `Int` (safe — see `resolve_ty`'s `Option`/`Result` note).
     expected: Option<IrTy>,
+    /// B0c (G-35): the source location of the statement currently
+    /// being lowered (its line, column 1), or of the function being
+    /// lowered when no statement has started yet. `lower()` reads
+    /// this when `lower_fn` fails, so a codegen rejection reports
+    /// `file:line:col` like the other stages.
+    cur_line: usize,
+    cur_col: usize,
 }
 
 impl FnLower {
     fn new(sigs: HashMap<String, FnSig>) -> Self {
         FnLower {
             sigs,
+            tables: TypeTables::new(),
             consts: HashMap::new(),
             strings: Vec::new(),
             string_ids: HashMap::new(),
@@ -1230,7 +1762,134 @@ impl FnLower {
             scopes: Vec::new(),
             loops: Vec::new(),
             cur_ret: IrTy::Unit,
+            cur_ret_ptr: None,
             expected: None,
+            cur_line: 0,
+            cur_col: 0,
+        }
+    }
+
+    /// B0a: record every struct / generic struct / enum definition
+    /// of the program in `self.tables` (AST form; field types are
+    /// resolved lazily by `resolve_ty` on first use).
+    fn collect_type_defs(&mut self, prog: &Program) {
+        for item in &prog.items {
+            match item {
+                Item::Struct(s) => {
+                    if s.type_params.is_empty() {
+                        self.tables.structs.insert(s.name.clone(), s.fields.clone());
+                    } else {
+                        self.tables.generic_structs.insert(
+                            s.name.clone(),
+                            (s.type_params.clone(), s.fields.clone()),
+                        );
+                    }
+                }
+                Item::Enum(e) => {
+                    let variants: Vec<(String, Vec<Type>)> = e
+                        .variants
+                        .iter()
+                        .map(|v| (v.name.clone(), v.fields.clone()))
+                        .collect();
+                    self.tables.enums.insert(e.name.clone(), variants);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// B0a: a bare unit-variant name (e.g. `Red` for `enum Color {
+    /// Red }`) that unambiguously names one variant — mirroring
+    /// the type checker's `bare_unit_variant`. Returns
+    /// (enum name, variant index). Ambiguous names return `None`
+    /// (the identifier is then a variable binding, as in the
+    /// type checker).
+    fn bare_unit_variant(&self, name: &str) -> Option<(String, i64)> {
+        let mut found: Option<(String, i64)> = None;
+        for (enum_name, variants) in &self.tables.enums {
+            for (i, (vname, fields)) in variants.iter().enumerate() {
+                if vname == name && fields.is_empty() {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((enum_name.clone(), i as i64));
+                }
+            }
+        }
+        found
+    }
+
+    /// B0a: look a struct definition up by name: (field names,
+    /// field IR types) for the given concrete instantiation.
+    fn struct_fields(&mut self, name: &str, args: &[Type]) -> Result<Vec<(String, IrTy)>, String> {
+        resolve_struct_fields(name, args, &mut self.tables)
+    }
+
+    /// B0a: the IR type of an enum named `name`.
+    fn enum_ty(&mut self, name: &str) -> Result<IrTy, String> {
+        resolve_user_enum(name, &mut self.tables)
+    }
+
+    /// B0a: reserve temps for a value of type `ty` and return the
+    /// base temp (one temp for a scalar, `slot_count(ty)` temps
+    /// for a composite).
+    fn alloc_for_ty(&mut self, ty: &IrTy) -> Temp {
+        let n = slot_count(ty);
+        if n == 1 {
+            self.fresh_temp()
+        } else {
+            self.fresh_temps(n)
+        }
+    }
+
+    /// B0a: copy every slot of a value of type `ty` from `src`
+    /// into the pointer in `ptr` (used for struct/tuple returns
+    /// through the hidden out-pointer).
+    fn emit_store_value_through(&mut self, ptr: Temp, src: Temp, ty: &IrTy) {
+        for i in 0..slot_count(ty) {
+            self.emit(IrInstr::StoreOff {
+                base: ptr,
+                offset: -((i * 8) as i64),
+                src: src + i as u32,
+            });
+        }
+    }
+
+    /// B0a: emit a `Return` for a value in `src` of type `ty`:
+    /// struct/tuple values are stored through the hidden
+    /// out-pointer and return with no value in `%rax`; every other
+    /// type returns its temp in `%rax` as before. Callers must
+    /// already have dropped every other owned value (see
+    /// `drop_scopes_above` at the call sites).
+    fn emit_return(&mut self, src: Option<(Temp, IrTy)>) {
+        match src {
+            Some((t, ty)) if matches!(ty, IrTy::Struct { .. } | IrTy::Tuple(_)) => {
+                let ptr = self.cur_ret_ptr.expect(
+                    "internal error: struct/tuple return without an out-pointer",
+                );
+                self.emit_store_value_through(ptr, t, &ty);
+                self.emit(IrInstr::Return { src: None });
+            }
+            Some((t, _)) => {
+                self.emit(IrInstr::Return { src: Some(t) });
+            }
+            None => {
+                if let Some(ptr) = self.cur_ret_ptr {
+                    // Defensive zero return (unreachable after
+                    // typechecking): zero the out-pointer slots.
+                    let n = slot_count(&self.cur_ret.clone());
+                    for i in 0..n {
+                        let z = self.fresh_temp();
+                        self.emit(IrInstr::Const { dest: z, val: 0 });
+                        self.emit(IrInstr::StoreOff {
+                            base: ptr,
+                            offset: -((i * 8) as i64),
+                            src: z,
+                        });
+                    }
+                }
+                self.emit(IrInstr::Return { src: None });
+            }
         }
     }
 
@@ -1303,12 +1962,20 @@ impl FnLower {
     }
 
     /// True for the Phase 5a/5b/7 heap types, the only ones that
-    /// need a `Drop` when their owner goes away.
+    /// need a `Drop` when their owner goes away. B0a: a struct /
+    /// tuple / array is a heap type when any of its (flattened)
+    /// fields is, and a user enum is always a heap type (its box
+    /// is heap-allocated even for a unit-only enum).
     fn is_heap_ty(ty: &IrTy) -> bool {
-        matches!(
-            ty,
-            IrTy::String | IrTy::Box(_) | IrTy::Vec(_) | IrTy::Slice(_) | IrTy::Option(_) | IrTy::Result(_, _)
-        )
+        match ty {
+            IrTy::String | IrTy::Box(_) | IrTy::Vec(_) | IrTy::Slice(_)
+            | IrTy::Option(_) | IrTy::Result(_, _) | IrTy::Enum { .. }
+            | IrTy::Map(_) => true,
+            IrTy::Struct { fields, .. } => fields.iter().any(Self::is_heap_ty),
+            IrTy::Tuple(elems) => elems.iter().any(Self::is_heap_ty),
+            IrTy::Array(elem, _) => Self::is_heap_ty(elem),
+            _ => false,
+        }
     }
 
     /// The `DropKind` for a heap type. `Vec<String>` drops via
@@ -1324,6 +1991,7 @@ impl FnLower {
             IrTy::Vec(_) => DropKind::Vec,
             IrTy::Slice(_) => DropKind::Slice,
             IrTy::Option(_) | IrTy::Result(_, _) => DropKind::Enum,
+            IrTy::Enum { .. } => DropKind::Enum,
             _ => unreachable!("drop_kind called on a non-heap type"),
         }
     }
@@ -1333,7 +2001,9 @@ impl FnLower {
     /// load the tag once, drop the live payload when it is a heap
     /// value, then free the box exactly once. For `Vec<String>`,
     /// drop each element `String` first. Anything else is a single
-    /// `Drop`.
+    /// `Drop`. B0a: for a struct/tuple/array, drop each heap field
+    /// / element in place; for a user enum, drop the live variant's
+    /// heap payload fields, then free the box.
     fn emit_drop_value(&mut self, src: Temp, ty: &IrTy) {
         match ty {
             IrTy::Option(inner) => {
@@ -1355,6 +2025,65 @@ impl FnLower {
                     kind: DropKind::Enum,
                 });
             }
+            IrTy::Struct { fields, .. } | IrTy::Tuple(fields) => {
+                // Drop each heap field in place, highest slot
+                // first (a field built from another drops after
+                // it, mirroring `drop_scopes_above`).
+                let offsets = field_offsets(fields);
+                for (i, fty) in fields.iter().enumerate().rev() {
+                    if Self::is_heap_ty(fty) {
+                        self.emit_drop_value(src + offsets[i] as u32, fty);
+                    }
+                }
+            }
+            IrTy::Array(elem, n) => {
+                if Self::is_heap_ty(elem) {
+                    for i in (0..*n).rev() {
+                        let base = src + (i * slot_count(elem)) as u32;
+                        self.emit_drop_value(base, elem);
+                    }
+                }
+            }
+            IrTy::Enum { variants, .. } => {
+                // Drop the live variant's heap payload fields,
+                // then free the box exactly once.
+                let tag = self.fresh_temp();
+                self.emit(IrInstr::EnumTag { dest: tag, src });
+                for (i, fields) in variants.iter().enumerate() {
+                    self.emit_drop_enum_payload_if_tag(src, tag, i as i64, fields);
+                }
+                self.emit(IrInstr::Drop {
+                    src,
+                    kind: DropKind::Enum,
+                });
+            }
+            // B0c (G-10): drop a map's four internal `Vec`s (the
+            // keys `Vec<String>` drops its elements too, via
+            // `VecStr`), then free the header box itself (an
+            // `EnumNewMulti` box, freed like any enum box). Field
+            // offsets: buckets 8, keys 16, vals 24, next 32, live
+            // 40 (see the `IrTy::Map` doc comment).
+            IrTy::Map(val_ty) => {
+                for (off, elem) in [
+                    (8, IrTy::Int),
+                    (16, IrTy::String),
+                    (24, (**val_ty).clone()),
+                    (32, IrTy::Int),
+                    (40, IrTy::Bool),
+                ] {
+                    let vec = self.fresh_temp();
+                    self.emit(IrInstr::LoadOff {
+                        dest: vec,
+                        base: src,
+                        offset: off,
+                    });
+                    self.emit_drop_value(vec, &IrTy::Vec(Box::new(elem)));
+                }
+                self.emit(IrInstr::Drop {
+                    src,
+                    kind: DropKind::Enum,
+                });
+            }
             _ => {
                 self.emit(IrInstr::Drop {
                     src,
@@ -1362,6 +2091,58 @@ impl FnLower {
                 });
             }
         }
+    }
+
+    /// B0a: if the user-enum box in `src` has tag `live_tag`
+    /// (already loaded into `tag`), drop the heap fields of that
+    /// variant's payload — each field's slots are loaded out of
+    /// the box (`LoadOff` at `8 + 8 * slot`) into fresh temps and
+    /// dropped there. No-op when the variant has no heap fields.
+    fn emit_drop_enum_payload_if_tag(
+        &mut self,
+        src: Temp,
+        tag: Temp,
+        live_tag: i64,
+        fields: &[IrTy],
+    ) {
+        if !fields.iter().any(Self::is_heap_ty) {
+            return;
+        }
+        let want = self.fresh_temp();
+        self.emit(IrInstr::Const {
+            dest: want,
+            val: live_tag,
+        });
+        let is_live = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: is_live,
+            op: IrBinOp::Eq,
+            lhs: tag,
+            rhs: want,
+        });
+        let drop_label = self.fresh_label();
+        let done_label = self.fresh_label();
+        self.emit(IrInstr::JumpIf {
+            cond: is_live,
+            label: drop_label,
+        });
+        self.emit(IrInstr::Jump { label: done_label });
+        self.emit(IrInstr::Label(drop_label));
+        let offsets = field_offsets(fields);
+        for (i, fty) in fields.iter().enumerate().rev() {
+            if Self::is_heap_ty(fty) {
+                let base = self.alloc_for_ty(fty);
+                for s in 0..slot_count(fty) {
+                    self.emit(IrInstr::LoadOff {
+                        dest: base + s as u32,
+                        base: src,
+                        offset: (8 + (offsets[i] + s) * 8) as i64,
+                    });
+                }
+                self.emit_drop_value(base, fty);
+            }
+        }
+        self.emit(IrInstr::Label(done_label));
     }
 
     /// If the enum box in `src` has tag `live_tag` (already loaded
@@ -1447,12 +2228,21 @@ impl FnLower {
     }
 
     /// Copy a value from `src` (base temp) to `dest` (base temp). For
-    /// an array this copies every element slot; anything else is one
-    /// slot. No-op when source and destination are the same temp.
+    /// an array, a struct or a tuple this copies every slot; anything
+    /// else is one slot. No-op when source and destination are the
+    /// same temp.
     fn emit_copy_value(&mut self, dest: Temp, src: Temp, ty: &IrTy) {
         match ty {
             IrTy::Array(_, n) => {
                 for i in 0..*n {
+                    let (d, s) = (dest + i as u32, src + i as u32);
+                    if d != s {
+                        self.emit(IrInstr::Copy { dest: d, src: s });
+                    }
+                }
+            }
+            IrTy::Struct { .. } | IrTy::Tuple(_) => {
+                for i in 0..slot_count(ty) {
                     let (d, s) = (dest + i as u32, src + i as u32);
                     if d != s {
                         self.emit(IrInstr::Copy { dest: d, src: s });
@@ -1549,6 +2339,10 @@ impl FnLower {
     // ---------- functions and blocks ----------
 
     fn lower_fn(&mut self, f: &FnItem) -> Result<IrFn, String> {
+        // B0c (G-35): the function's own line until a statement
+        // sets a closer one (see `lower_stmt`).
+        self.cur_line = f.line;
+        self.cur_col = f.col;
         let sig = self
             .sigs
             .get(&f.name)
@@ -1559,25 +2353,67 @@ impl FnLower {
         self.scopes = vec![HashMap::new()];
         self.loops = Vec::new();
         self.cur_ret = sig.ret.clone();
+        self.cur_ret_ptr = None;
         self.expected = None;
         // NOTE: `labels` is intentionally NOT reset per function, so
         // label ids stay unique across the whole program.
+        // B0a: a struct/tuple return uses a hidden out-pointer,
+        // passed by the caller as an extra last argument; its temp
+        // is allocated here so `emit_return` can store through it.
+        let mut ret_ptr_temp = None;
+        if matches!(sig.ret, IrTy::Struct { .. } | IrTy::Tuple(_)) {
+            ret_ptr_temp = Some(self.fresh_temp());
+            self.cur_ret_ptr = ret_ptr_temp;
+        }
         let mut param_temps = Vec::new();
         for (pname, pty) in &sig.params {
-            let t = self.fresh_temp();
+            // B0a: a struct/tuple parameter occupies one temp per
+            // slot; the incoming argument is a pointer to the
+            // caller's slots (see the B0a ABI note in BOOTSTRAP.md).
+            let t = if matches!(pty, IrTy::Struct { .. } | IrTy::Tuple(_)) {
+                self.fresh_temps(slot_count(pty))
+            } else {
+                self.fresh_temp()
+            };
             param_temps.push(t);
             // A heap-typed parameter is owned by this function and is
             // dropped when it returns (unless it is moved out first).
             let owned = Self::is_heap_ty(pty);
             self.declare_var(pname.clone(), t, pty.clone(), owned);
         }
+        // B0a: copy each by-pointer struct/tuple parameter's fields
+        // out of the caller's slots into this function's own slots.
+        // The pointer arrives in the parameter's base slot; save it
+        // in a fresh temp first, then load every field through it.
+        for (i, (_, pty)) in sig.params.iter().enumerate() {
+            if matches!(pty, IrTy::Struct { .. } | IrTy::Tuple(_)) {
+                let base = param_temps[i];
+                let ptr = self.fresh_temp();
+                self.emit(IrInstr::Copy { dest: ptr, src: base });
+                for s in 0..slot_count(pty) {
+                    self.emit(IrInstr::LoadOff {
+                        dest: base + s as u32,
+                        base: ptr,
+                        // Stack slots grow down from the base slot.
+                        offset: -((s * 8) as i64),
+                    });
+                }
+            }
+        }
         let tail = self.lower_block_stmts(&f.body, UseCtx::Move)?;
         match tail {
-            Some((t, _)) => {
+            Some((t, ty)) => {
+                // B0c (G-29): a `&Vec<T>` tail value coerces to a
+                // `&[T]` return type.
+                let (t, ty) = if matches!(sig.ret, IrTy::Slice(_)) {
+                    self.coerce_vec_ptr_to_slice(t, &ty)
+                } else {
+                    (t, ty)
+                };
                 // The tail value moves out to the caller: drop every
                 // other owned value, but not the returned temp itself.
                 self.drop_scopes_above(0, Some(t));
-                self.emit(IrInstr::Return { src: Some(t) });
+                self.emit_return(Some((t, ty)));
             }
             None => {
                 if sig.ret == IrTy::Unit {
@@ -1589,9 +2425,13 @@ impl FnLower {
                     // Emit a defensive zero return so codegen always
                     // has a defined value in %rax.
                     self.drop_scopes_above(0, None);
-                    let t = self.fresh_temp();
-                    self.emit(IrInstr::Const { dest: t, val: 0 });
-                    self.emit(IrInstr::Return { src: Some(t) });
+                    if matches!(sig.ret, IrTy::Struct { .. } | IrTy::Tuple(_)) {
+                        self.emit_return(None);
+                    } else {
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::Const { dest: t, val: 0 });
+                        self.emit(IrInstr::Return { src: Some(t) });
+                    }
                 }
             }
         }
@@ -1599,6 +2439,7 @@ impl FnLower {
             name: f.name.clone(),
             params: sig.params,
             param_temps,
+            ret_ptr_temp,
             ret: sig.ret,
             instrs: std::mem::take(&mut self.instrs),
             ntemps: self.temps,
@@ -1648,6 +2489,21 @@ impl FnLower {
     // ---------- statements ----------
 
     fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+        // B0c (G-35): record the statement's line, so a codegen
+        // rejection inside it (including inside a nested expression,
+        // which carries no line of its own) reports this line.
+        // `break` / `continue` carry no line; they keep the
+        // enclosing statement's.
+        match stmt {
+            Stmt::Let { line, .. }
+            | Stmt::Return(_, line)
+            | Stmt::Expr(_, _, line)
+            | Stmt::Assign { line, .. } => {
+                self.cur_line = *line;
+                self.cur_col = 1;
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
         match stmt {
             Stmt::Let {
                 name,
@@ -1659,7 +2515,7 @@ impl FnLower {
                 // type must fail even if the initializer is a literal.
                 // Array annotations are accepted (Phase 5a).
                 let ann_ty = match ty {
-                    Some(t) => Some(resolve_local_ty(t)?),
+                    Some(t) => Some(resolve_local_ty(t, &mut self.tables)?),
                     None => None,
                 };
                 match value {
@@ -1673,6 +2529,14 @@ impl FnLower {
                         let (vt, vty) = self.with_expected(ann_ty.clone(), |s| {
                             s.lower_expr_ctx(v, UseCtx::Move)
                         })?;
+                        // B0c (G-29): a `&Vec<T>` initializer coerces
+                        // to an annotated `&[T]` type.
+                        let (vt, vty) = match &ann_ty {
+                            Some(IrTy::Slice(_)) => {
+                                self.coerce_vec_ptr_to_slice(vt, &vty)
+                            }
+                            _ => (vt, vty),
+                        };
                         // Phase 5b/7: an empty `vec![]` / `Vec::new()`
                         // has no elements to infer from, so lowering
                         // defaults its element type to `i32`; an
@@ -1686,6 +2550,12 @@ impl FnLower {
                             (Some(IrTy::Vec(ann)), IrTy::Vec(_)) => {
                                 IrTy::Vec(ann.clone())
                             }
+                            // B0c (G-10): a `HashMap::new()` without
+                            // context defaults its value type to
+                            // `i32`; an annotation wins, as for `Vec`.
+                            (Some(ann @ IrTy::Map(_)), IrTy::Map(_)) => {
+                                ann.clone()
+                            }
                             (Some(ann @ IrTy::Option(_)), IrTy::Option(_)) => {
                                 ann.clone()
                             }
@@ -1695,10 +2565,7 @@ impl FnLower {
                             _ => vty,
                         };
                         let owned = Self::is_heap_ty(&vty);
-                        let dest = match &vty {
-                            IrTy::Array(_, n) => self.fresh_temps(*n),
-                            _ => self.fresh_temp(),
-                        };
+                        let dest = self.alloc_for_ty(&vty);
                         self.emit_copy_value(dest, vt, &vty);
                         self.declare_var(name.clone(), dest, vty, owned);
                     }
@@ -1712,23 +2579,16 @@ impl FnLower {
                         let ty = ann_ty.ok_or_else(|| {
                             "cannot infer the type of a `let` without an initializer or annotation".to_string()
                         })?;
-                        match &ty {
-                            IrTy::Array(_, n) => {
-                                let dest = self.fresh_temps(*n);
-                                for i in 0..*n {
-                                    self.emit(IrInstr::Const {
-                                        dest: dest + i as u32,
-                                        val: 0,
-                                    });
-                                }
-                                self.declare_var(name.clone(), dest, ty, false);
-                            }
-                            _ => {
-                                let t = self.fresh_temp();
-                                self.emit(IrInstr::Const { dest: t, val: 0 });
-                                self.declare_var(name.clone(), t, ty, false);
-                            }
+                        // Zero-init every slot (a struct/tuple/array
+                        // has more than one).
+                        let dest = self.alloc_for_ty(&ty);
+                        for i in 0..slot_count(&ty) {
+                            self.emit(IrInstr::Const {
+                                dest: dest + i as u32,
+                                val: 0,
+                            });
                         }
+                        self.declare_var(name.clone(), dest, ty, false);
                     }
                 }
                 Ok(())
@@ -1742,15 +2602,22 @@ impl FnLower {
                         // expected type, so `Ok(x)`/`Err(e)` recover
                         // their full type from it.
                         let ret = self.cur_ret.clone();
-                        let (t, _) = self.with_expected(Some(ret), |s| {
+                        let (t, ty) = self.with_expected(Some(ret.clone()), |s| {
                             s.lower_expr_ctx(e, UseCtx::Move)
                         })?;
+                        // B0c (G-29): a `&Vec<T>` return value coerces
+                        // to a `&[T]` return type.
+                        let (t, ty) = if matches!(ret, IrTy::Slice(_)) {
+                            self.coerce_vec_ptr_to_slice(t, &ty)
+                        } else {
+                            (t, ty)
+                        };
                         self.drop_scopes_above(0, Some(t));
-                        self.emit(IrInstr::Return { src: Some(t) });
+                        self.emit_return(Some((t, ty)));
                     }
                     None => {
                         self.drop_scopes_above(0, None);
-                        self.emit(IrInstr::Return { src: None })
+                        self.emit_return(None);
                     }
                 }
                 Ok(())
@@ -1790,7 +2657,19 @@ impl FnLower {
             Stmt::Assign { target, op, value, .. } => {
                 match op {
                     AssignOp::Assign => {
-                        let (vt, _) = self.lower_expr_ctx(value, UseCtx::Move)?;
+                        let (vt, vty) = self.lower_expr_ctx(value, UseCtx::Move)?;
+                        // B0c (G-29): assigning a `&Vec<T>` value
+                        // into a `&[T]` variable coerces it to a
+                        // slice box first.
+                        let vt = match target.as_ref() {
+                            Expr::Ident(name) => match self.lookup_var(name) {
+                                Some(slot) if matches!(slot.ty, IrTy::Slice(_)) => {
+                                    self.coerce_vec_ptr_to_slice(vt, &vty).0
+                                }
+                                _ => vt,
+                            },
+                            _ => vt,
+                        };
                         self.lower_store(target, vt)
                     }
                     AssignOp::AddAssign
@@ -1798,6 +2677,28 @@ impl FnLower {
                     | AssignOp::MulAssign
                     | AssignOp::DivAssign
                     | AssignOp::ModAssign => {
+                        // B0b: `s += x` on a `String` concatenates
+                        // (`x` is `&str` or `String`) and stores the
+                        // result back; `lower_store` drops the old
+                        // buffer. The RHS is only read.
+                        if *op == AssignOp::AddAssign {
+                            let (tt, tty) = self.lower_place_load(target)?;
+                            if tty == IrTy::String {
+                                let (vt, vty) = self.lower_expr(value)?;
+                                if !matches!(vty, IrTy::Str | IrTy::String) {
+                                    return err(format!(
+                                        "cannot apply `+=` to `String` and `{vty}` in codegen v0.1"
+                                    ));
+                                }
+                                let dest = self.fresh_temp();
+                                self.emit(IrInstr::Call {
+                                    dest: Some(dest),
+                                    name: "ferra_str_concat".to_string(),
+                                    args: vec![tt, vt],
+                                });
+                                return self.lower_store(target, dest);
+                            }
+                        }
                         let (tt, tty) = self.lower_place_load(target)?;
                         if tty != IrTy::Int {
                             return err(format!(
@@ -1825,6 +2726,223 @@ impl FnLower {
                 }
             }
         }
+    }
+
+    /// B0a: the root variable name of a place expression, if it is
+    /// a variable or a field chain rooted at one (`p`, `p.inner`).
+    fn root_var_name(e: &Expr) -> Option<String> {
+        match e {
+            Expr::Ident(name) => Some(name.clone()),
+            Expr::Field { base, .. } => Self::root_var_name(base),
+            _ => None,
+        }
+    }
+
+    /// B0a: resolve `base.name` to its location and type. Returns
+    /// (location, field type, root variable name if the base is a
+    /// variable or a field chain on one, base temp + base field
+    /// types for a stack (non-pointer) base — the siblings needed
+    /// to drop the rest of a struct when one heap field moves out).
+    /// Struct fields are found by name (via the struct definition
+    /// in `self.tables`), tuple fields by index (`t.0`).
+    fn field_loc(
+        &mut self,
+        base: &Expr,
+        name: &str,
+    ) -> Result<(FieldLoc, IrTy, Option<String>, Option<(Temp, Vec<IrTy>)>), String> {
+        let (bt, bty) = self.lower_expr(base)?;
+        // (field types in order, field names for structs, pointer?)
+        let (field_tys, field_names, is_ptr): (Vec<IrTy>, Option<Vec<String>>, bool) =
+            match &bty {
+                IrTy::Struct { name: sname, args: ty_args, .. } => {
+                    let ast_args: Vec<Type> =
+                        ty_args.iter().map(ir_ty_to_ast).collect();
+                    let def = self.struct_fields(sname, &ast_args)?;
+                    (
+                        def.iter().map(|(_, t)| t.clone()).collect(),
+                        Some(def.iter().map(|(n, _)| n.clone()).collect()),
+                        false,
+                    )
+                }
+                IrTy::Tuple(elems) => (elems.clone(), None, false),
+                IrTy::Ptr(inner) => match inner.as_ref() {
+                    IrTy::Struct { name: sname, args: ty_args, .. } => {
+                        let ast_args: Vec<Type> =
+                            ty_args.iter().map(ir_ty_to_ast).collect();
+                        let def = self.struct_fields(sname, &ast_args)?;
+                        (
+                            def.iter().map(|(_, t)| t.clone()).collect(),
+                            Some(def.iter().map(|(n, _)| n.clone()).collect()),
+                            true,
+                        )
+                    }
+                    IrTy::Tuple(elems) => (elems.clone(), None, true),
+                    _ => {
+                        return err(format!(
+                            "type `{bty}` has no field `{name}`"
+                        ))
+                    }
+                },
+                _ => {
+                    return err(format!(
+                        "type `{bty}` has no field `{name}`"
+                    ))
+                }
+            };
+        let idx = match &field_names {
+            Some(names) => names.iter().position(|n| n == name).ok_or_else(|| {
+                format!("type `{bty}` has no field `{name}`")
+            })?,
+            None => name.parse::<usize>().map_err(|_| {
+                format!(
+                    "tuple field `{name}` is not a valid index; use `.0`, `.1`, ..."
+                )
+            })?,
+        };
+        let fty = field_tys.get(idx).cloned().ok_or_else(|| {
+            format!("type `{bty}` has no field `{name}`")
+        })?;
+        let offsets = field_offsets(&field_tys);
+        let off = offsets[idx];
+        let root = Self::root_var_name(base);
+        if is_ptr {
+            Ok((
+                FieldLoc::Ptr {
+                    ptr: bt,
+                    // Stack slots grow down from the base slot, so
+                    // field `idx` sits at a *negative* byte offset.
+                    off: -((off * 8) as i64),
+                },
+                fty,
+                root,
+                None,
+            ))
+        } else {
+            Ok((
+                FieldLoc::Slot(bt + off as u32),
+                fty,
+                root,
+                Some((bt, field_tys)),
+            ))
+        }
+    }
+
+    /// B0a: load the value at a field location into fresh temps
+    /// (pointer fields) or return the slot itself (stack fields,
+    /// an alias — the caller copies it out when it needs an owned
+    /// value).
+    fn load_field_value(&mut self, loc: FieldLoc, ty: &IrTy) -> Result<Temp, String> {
+        match loc {
+            FieldLoc::Slot(t) => Ok(t),
+            FieldLoc::Ptr { ptr, off } => {
+                let dest = self.alloc_for_ty(ty);
+                for s in 0..slot_count(ty) {
+                    self.emit(IrInstr::LoadOff {
+                        dest: dest + s as u32,
+                        base: ptr,
+                        offset: off - (s * 8) as i64,
+                    });
+                }
+                Ok(dest)
+            }
+        }
+    }
+
+    /// B0a: store the value in `src` (base temp) into a field
+    /// location, slot by slot.
+    fn store_field_value(&mut self, loc: FieldLoc, src: Temp, ty: &IrTy) {
+        match loc {
+            FieldLoc::Slot(t) => self.emit_copy_value(t, src, ty),
+            FieldLoc::Ptr { ptr, off } => {
+                for s in 0..slot_count(ty) {
+                    self.emit(IrInstr::StoreOff {
+                        base: ptr,
+                        offset: off - (s * 8) as i64,
+                        src: src + s as u32,
+                    });
+                }
+            }
+        }
+    }
+
+    /// B0a: drop the heap value at a field location (the old value
+    /// before an assignment, or a sibling field when one heap field
+    /// moves out of a struct).
+    fn drop_field_value(&mut self, loc: FieldLoc, ty: &IrTy) {
+        if !Self::is_heap_ty(ty) {
+            return;
+        }
+        match loc {
+            FieldLoc::Slot(t) => self.emit_drop_value(t, ty),
+            FieldLoc::Ptr { ptr, off } => {
+                let tmp = self.alloc_for_ty(ty);
+                for s in 0..slot_count(ty) {
+                    self.emit(IrInstr::LoadOff {
+                        dest: tmp + s as u32,
+                        base: ptr,
+                        offset: off - (s * 8) as i64,
+                    });
+                }
+                self.emit_drop_value(tmp, ty);
+            }
+        }
+    }
+
+    /// B0a: mark a variable as owning a heap value (e.g. after a
+    /// heap value is assigned into one of its fields).
+    fn set_owned(&mut self, name: &str, owned: bool) {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(s) = scope.get_mut(name) {
+                s.owned = owned;
+                return;
+            }
+        }
+    }
+
+    /// B0a: lower a struct/tuple field access `base.name` in
+    /// `ctx`. In a `Move` context with a heap field, the field
+    /// moves out of its struct: the struct's other heap fields are
+    /// dropped here (the borrow checker already moved the whole
+    /// struct, so they would otherwise leak), and the root variable
+    /// is marked moved. Moving a field out of a borrowed struct
+    /// (`&T`) is rejected — the borrow checker forbids it.
+    fn lower_field(
+        &mut self,
+        base: &Expr,
+        name: &str,
+        ctx: UseCtx,
+    ) -> Result<(Temp, IrTy), String> {
+        let (loc, fty, root, base_info) = self.field_loc(base, name)?;
+        if ctx == UseCtx::Move && Self::is_heap_ty(&fty) {
+            match loc {
+                FieldLoc::Ptr { .. } => {
+                    return err(
+                        "cannot move a field out of a borrowed struct in codegen v0.1"
+                            .to_string(),
+                    );
+                }
+                FieldLoc::Slot(field_temp) => {
+                    // Drop the struct's other heap fields: they
+                    // belonged to the struct, which the borrow
+                    // checker has now moved as a whole.
+                    if let Some((base_temp, field_tys)) = base_info {
+                        let offsets = field_offsets(&field_tys);
+                        for (i, sib_ty) in field_tys.iter().enumerate() {
+                            let sib = base_temp + offsets[i] as u32;
+                            if sib != field_temp && Self::is_heap_ty(sib_ty) {
+                                self.emit_drop_value(sib, sib_ty);
+                            }
+                        }
+                    }
+                    if let Some(root) = root {
+                        self.mark_moved(&root);
+                    }
+                    return Ok((field_temp, fty));
+                }
+            }
+        }
+        let t = self.load_field_value(loc, &fty)?;
+        Ok((t, fty))
     }
 
     /// Store `src` into the place `target` (variable, `*ptr`, or
@@ -1863,6 +2981,21 @@ impl FnLower {
                 self.emit(IrInstr::Store { addr: at, src });
                 Ok(())
             }
+            // B0a: `p.x = v` / `t.0 = v` — drop the old heap field
+            // value first, then store slot by slot. Storing a heap
+            // value into a field makes the root variable an owner
+            // (it may have been zero-initialised before).
+            Expr::Field { base, name } => {
+                let (loc, fty, root, _) = self.field_loc(base, name)?;
+                self.drop_field_value(loc, &fty);
+                self.store_field_value(loc, src, &fty);
+                if Self::is_heap_ty(&fty) {
+                    if let Some(root) = root {
+                        self.set_owned(&root, true);
+                    }
+                }
+                Ok(())
+            }
             Expr::Index { base, index } => {
                 let (bt, bty) = self.lower_expr(base)?;
                 let (it, _) = self.lower_expr(index)?;
@@ -1891,13 +3024,31 @@ impl FnLower {
                         self.emit(IrInstr::Store { addr, src });
                         Ok(())
                     }
+                    // B0c (G-29): `self[i] = x` through a
+                    // `&mut Vec<T>` receiver — load the Vec first.
+                    IrTy::Ptr(inner) => match inner.as_ref() {
+                        IrTy::Vec(_) => {
+                            let vec = self.load_vec_ptr(bt);
+                            let addr = self.fresh_temp();
+                            self.emit(IrInstr::VecIndexAddr {
+                                dest: addr,
+                                base: vec,
+                                index: it,
+                            });
+                            self.emit(IrInstr::Store { addr, src });
+                            Ok(())
+                        }
+                        _ => err(format!(
+                            "cannot index a value of type `&{inner}` in codegen v0.1"
+                        )),
+                    },
                     _ => err(format!(
                         "cannot index a value of type `{bty}` in codegen v0.1"
                     )),
                 }
             }
             _ => err(
-                "assignment to this target is not supported in codegen v0.1 (only variables, `*ptr` and `arr[i]`)",
+                "assignment to this target is not supported in codegen v0.1 (only variables, `*ptr`, `arr[i]` and struct/tuple fields)",
             ),
         }
     }
@@ -1969,6 +3120,25 @@ impl FnLower {
                         self.emit(IrInstr::Load { dest, addr });
                         Ok((dest, *elem))
                     }
+                    // B0c (G-29): `self[i]` through a `&Vec<T>` /
+                    // `&mut Vec<T>` receiver — load the Vec first.
+                    IrTy::Ptr(inner) => match inner.as_ref() {
+                        IrTy::Vec(elem) => {
+                            let vec = self.load_vec_ptr(bt);
+                            let addr = self.fresh_temp();
+                            self.emit(IrInstr::VecIndexAddr {
+                                dest: addr,
+                                base: vec,
+                                index: it,
+                            });
+                            let dest = self.fresh_temp();
+                            self.emit(IrInstr::Load { dest, addr });
+                            Ok((dest, (**elem).clone()))
+                        }
+                        _ => err(format!(
+                            "cannot index a value of type `&{inner}` in codegen v0.1"
+                        )),
+                    },
                     // Phase 7: `s[i]` / `r[i]` on a `String`/`&str`
                     // is the byte at `i`, zero-extended (a `char`
                     // code point for ASCII); bounds-checked at
@@ -1987,8 +3157,15 @@ impl FnLower {
                     )),
                 }
             }
+            // B0a: `p.x` / `t.0` as a compound-assignment target
+            // (`p.x += 1`): load the field's current value.
+            Expr::Field { base, name } => {
+                let (loc, fty, _, _) = self.field_loc(base, name)?;
+                let t = self.load_field_value(loc, &fty)?;
+                Ok((t, fty))
+            }
             _ => err(
-                "reading this assignment target is not supported in codegen v0.1 (only variables, `*ptr` and `arr[i]`)",
+                "reading this assignment target is not supported in codegen v0.1 (only variables, `*ptr`, `arr[i]` and struct/tuple fields)",
             ),
         }
     }
@@ -2074,6 +3251,20 @@ impl FnLower {
                     }
                     return Ok((slot.temp, slot.ty));
                 }
+                // B0a: a bare unit variant (`Color::Red` is a call;
+                // a bare `Red` is this) constructs its enum box.
+                // A variable shadows it (checked above), and an
+                // ambiguous name is a binding, not a variant.
+                if let Some((enum_name, tag)) = self.bare_unit_variant(name) {
+                    let dest = self.fresh_temp();
+                    self.emit(IrInstr::EnumNewMulti {
+                        dest,
+                        tag,
+                        payloads: vec![],
+                    });
+                    let ty = self.enum_ty(&enum_name)?;
+                    return Ok((dest, ty));
+                }
                 if let Some(c) = self.consts.get(name).cloned() {
                     let t = self.fresh_temp();
                     match c {
@@ -2094,8 +3285,45 @@ impl FnLower {
                         }
                     }
                 }
+                // B0a: a qualified unit variant used as a value
+                // (`Color::Red` without parens) constructs its
+                // enum box. Variants with payloads must be called.
+                if let Some((enum_name, variant)) = name.split_once("::") {
+                    if self.tables.enums.contains_key(enum_name) {
+                        let variants = self
+                            .tables
+                            .enums
+                            .get(enum_name)
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some((tag, fields)) = variants
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (v, _))| v == variant)
+                            .map(|(i, (_, f))| (i as i64, f.clone()))
+                        {
+                            if fields.is_empty() {
+                                let dest = self.fresh_temp();
+                                self.emit(IrInstr::EnumNewMulti {
+                                    dest,
+                                    tag,
+                                    payloads: vec![],
+                                });
+                                let ty = self.enum_ty(enum_name)?;
+                                return Ok((dest, ty));
+                            }
+                            return err(format!(
+                                "enum variant `{name}` takes {} argument(s); call it like `{name}(...)`",
+                                fields.len()
+                            ));
+                        }
+                        return err(format!(
+                            "enum `{enum_name}` has no variant `{variant}`"
+                        ));
+                    }
+                }
                 err(format!(
-                    "identifier `{name}` is not a variable or constant; bare enum variants other than `None` are {NOT_SUPPORTED} (general enum codegen, later phase)"
+                    "identifier `{name}` is not a variable or constant; a non-unit enum variant must be called like `Enum::Variant(...)`"
                 ))
             }
             Expr::Binary { op, left, right } => self.lower_binary(*op, left, right),
@@ -2227,6 +3455,25 @@ impl FnLower {
                         self.emit(IrInstr::Load { dest, addr });
                         Ok((dest, *elem))
                     }
+                    // B0c (G-29): `self[i]` through a `&Vec<T>` /
+                    // `&mut Vec<T>` receiver — load the Vec first.
+                    IrTy::Ptr(inner) => match inner.as_ref() {
+                        IrTy::Vec(elem) => {
+                            let vec = self.load_vec_ptr(bt);
+                            let addr = self.fresh_temp();
+                            self.emit(IrInstr::VecIndexAddr {
+                                dest: addr,
+                                base: vec,
+                                index: it,
+                            });
+                            let dest = self.fresh_temp();
+                            self.emit(IrInstr::Load { dest, addr });
+                            Ok((dest, (**elem).clone()))
+                        }
+                        _ => err(format!(
+                            "cannot index a value of type `&{inner}` in codegen v0.1"
+                        )),
+                    },
                     // Phase 7: `s[i]` / `r[i]` on a `String`/`&str`
                     // is the byte at `i`, zero-extended (a `char`
                     // code point for ASCII); bounds-checked at
@@ -2245,12 +3492,146 @@ impl FnLower {
                     )),
                 }
             }
-            Expr::Struct { name, .. } => err(format!(
-                "struct literal `{name}` is {NOT_SUPPORTED}"
-            )),
-            Expr::Field { .. } => err(format!(
-                "field access is {NOT_SUPPORTED} (structs, Phase 5)"
-            )),
+            Expr::Struct { name, fields } => {
+                // B0a: struct literal. The instantiation comes from
+                // the expected type when there is one (a `let`
+                // annotation, a return type, a call argument); for
+                // a generic struct without context it is inferred
+                // from the field values (like a generic call).
+                // Fields are stored in declaration order, whatever
+                // order the literal lists them in.
+                let expected_args: Option<Vec<Type>> = match &self.expected {
+                    Some(IrTy::Struct {
+                        name: en, args, ..
+                    }) if en == name => {
+                        Some(args.iter().map(ir_ty_to_ast).collect())
+                    }
+                    _ => None,
+                };
+                let is_generic = self.tables.generic_structs.contains_key(name);
+                if !self.tables.structs.contains_key(name) && !is_generic {
+                    return err(format!("unknown struct `{name}`"));
+                }
+                let mut lowered: Vec<(String, Temp, IrTy)> = Vec::new();
+                let defs: Vec<(String, IrTy)>;
+                let mut arg_tys: Vec<IrTy> = Vec::new();
+                match &expected_args {
+                    Some(args) => {
+                        defs = self.struct_fields(name, args)?;
+                        arg_tys = args
+                            .iter()
+                            .map(|a| resolve_ty(a, &mut self.tables))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        for (fname, fexpr) in fields {
+                            let fty = defs
+                                .iter()
+                                .find(|(n, _)| n == fname)
+                                .map(|(_, t)| t.clone());
+                            let (t, ty) = match fty {
+                                Some(ft) => self.with_expected(Some(ft), |s| {
+                                    s.lower_expr_ctx(fexpr, UseCtx::Move)
+                                })?,
+                                None => self.lower_expr_ctx(fexpr, UseCtx::Move)?,
+                            };
+                            lowered.push((fname.clone(), t, ty));
+                        }
+                    }
+                    None if !is_generic => {
+                        defs = self.struct_fields(name, &[])?;
+                        for (fname, fexpr) in fields {
+                            let fty = defs
+                                .iter()
+                                .find(|(n, _)| n == fname)
+                                .map(|(_, t)| t.clone());
+                            let (t, ty) = match fty {
+                                Some(ft) => self.with_expected(Some(ft), |s| {
+                                    s.lower_expr_ctx(fexpr, UseCtx::Move)
+                                })?,
+                                None => self.lower_expr_ctx(fexpr, UseCtx::Move)?,
+                            };
+                            lowered.push((fname.clone(), t, ty));
+                        }
+                    }
+                    None => {
+                        // Generic struct, no context: lower the
+                        // fields, then infer the type arguments
+                        // from their types.
+                        for (fname, fexpr) in fields {
+                            let (t, ty) =
+                                self.lower_expr_ctx(fexpr, UseCtx::Move)?;
+                            lowered.push((fname.clone(), t, ty));
+                        }
+                        let (params, raw) = self
+                            .tables
+                            .generic_structs
+                            .get(name)
+                            .cloned()
+                            .ok_or_else(|| format!("unknown struct `{name}`"))?;
+                        let mut subst: HashMap<String, Type> = HashMap::new();
+                        for (fname, _, fty) in &lowered {
+                            if let Some((_, decl)) =
+                                raw.iter().find(|(n, _)| n == fname)
+                            {
+                                unify_generic_arg(
+                                    decl,
+                                    &ir_ty_to_ast(fty),
+                                    &params,
+                                    &mut subst,
+                                    &mut self.tables,
+                                )?;
+                            }
+                        }
+                        let mut args: Vec<Type> = Vec::new();
+                        for tp in &params {
+                            match subst.get(tp) {
+                                Some(t) => args.push(t.clone()),
+                                None => {
+                                    return err(format!(
+                                        "cannot infer type argument `{tp}` for generic struct `{name}`; annotate the type"
+                                    ))
+                                }
+                            }
+                        }
+                        defs = self.struct_fields(name, &args)?;
+                        arg_tys = args
+                            .iter()
+                            .map(|a| resolve_ty(a, &mut self.tables))
+                            .collect::<Result<Vec<_>, _>>()?;
+                    }
+                }
+                let field_tys: Vec<IrTy> =
+                    defs.iter().map(|(_, t)| t.clone()).collect();
+                let offsets = field_offsets(&field_tys);
+                let base = self.alloc_for_ty(&IrTy::Struct {
+                    name: name.clone(),
+                    args: arg_tys.clone(),
+                    fields: field_tys.clone(),
+                });
+                for (fname, t, ty) in &lowered {
+                    let idx = defs
+                        .iter()
+                        .position(|(n, _)| n == fname)
+                        .ok_or_else(|| {
+                            format!("struct `{name}` has no field `{fname}`")
+                        })?;
+                    if defs[idx].1 != *ty {
+                        return err(format!(
+                            "field `{fname}` of struct `{name}` has wrong type: expected `{}`, found `{ty}`",
+                            defs[idx].1
+                        ));
+                    }
+                    self.emit_copy_value(base + offsets[idx] as u32, *t, ty);
+                }
+                Ok((
+                    base,
+                    IrTy::Struct {
+                        name: name.clone(),
+                        args: arg_tys,
+                        fields: field_tys,
+                    },
+                ))
+            }
+            Expr::Field { base, name } => self.lower_field(base, name, ctx),
             Expr::If {
                 cond,
                 then_branch,
@@ -2347,13 +3728,28 @@ impl FnLower {
                 self.emit(IrInstr::Const { dest: t, val: 0 });
                 Ok((t, IrTy::Unit))
             }
-            Expr::Tuple(_) => err(format!("tuples are {NOT_SUPPORTED}")),
+            Expr::Tuple(elems) => {
+                // B0a: tuple literal — flattened slots in element
+                // order, like a struct with anonymous fields.
+                let mut lowered: Vec<(Temp, IrTy)> = Vec::new();
+                for elem in elems {
+                    lowered.push(self.lower_expr_ctx(elem, UseCtx::Move)?);
+                }
+                let elem_tys: Vec<IrTy> =
+                    lowered.iter().map(|(_, t)| t.clone()).collect();
+                let offsets = field_offsets(&elem_tys);
+                let base = self.alloc_for_ty(&IrTy::Tuple(elem_tys.clone()));
+                for (i, (t, ty)) in lowered.iter().enumerate() {
+                    self.emit_copy_value(base + offsets[i] as u32, *t, ty);
+                }
+                Ok((base, IrTy::Tuple(elem_tys)))
+            }
             Expr::Range { .. } => err(format!(
                 "a range value is {NOT_SUPPORTED}; ranges are only supported as `for` iterators"
             )),
             Expr::Cast { expr, ty } => {
                 let (t, sty) = self.lower_expr(expr)?;
-                let tty = resolve_ty(ty)?;
+                let tty = resolve_ty(ty, &mut self.tables)?;
                 match (&sty, &tty) {
                     (IrTy::Int, IrTy::Int) => Ok((t, IrTy::Int)),
                     // `char as i32` / `bool as i32`: same representation.
@@ -2498,6 +3894,47 @@ impl FnLower {
         }
     }
 
+    /// B0c (G-29): load the `Vec<T>` value behind a `&Vec<T>` /
+    /// `&mut Vec<T>` pointer temp (the pointer points at the Vec
+    /// value's slot, which holds the heap header pointer).
+    fn load_vec_ptr(&mut self, ptr: Temp) -> Temp {
+        let vec = self.fresh_temp();
+        self.emit(IrInstr::Load { dest: vec, addr: ptr });
+        vec
+    }
+
+    /// B0c (G-29): convert a `&Vec<T>` value (temp `t` of type
+    /// `ty`) into a real `&[T]` slice box — a `[data, len]` view of
+    /// the Vec's buffer — for the positions where the type checker
+    /// allows the coercion (call arguments, `let` annotations,
+    /// returns, assignments). Any other type passes through
+    /// unchanged. The slice box is freshly allocated and owned by
+    /// the consumer (it drops like any other slice); the Vec itself
+    /// is untouched.
+    fn coerce_vec_ptr_to_slice(&mut self, t: Temp, ty: &IrTy) -> (Temp, IrTy) {
+        let (vec, elem) = match ty {
+            IrTy::Ptr(inner) => match inner.as_ref() {
+                IrTy::Vec(elem) => (self.load_vec_ptr(t), (**elem).clone()),
+                _ => return (t, ty.clone()),
+            },
+            _ => return (t, ty.clone()),
+        };
+        let data = self.fresh_temp();
+        self.emit(IrInstr::VecData { dest: data, src: vec });
+        let len = self.fresh_temp();
+        self.emit(IrInstr::VecLen { dest: len, src: vec });
+        let zero = self.const_val(0);
+        let dest = self.fresh_temp();
+        self.emit(IrInstr::SliceNew {
+            dest,
+            data,
+            len,
+            start: zero,
+            end: len,
+        });
+        (dest, IrTy::Slice(Box::new(elem)))
+    }
+
     /// Address of element `index` of the array/Vec/slice `base`,
     /// plus the element type (Phase 7: shared by `&v[i]` in
     /// `lower_ref`). Bounds-checked at runtime by the `*IndexAddr`
@@ -2543,6 +3980,23 @@ impl FnLower {
                 });
                 Ok((addr, *elem))
             }
+            // B0c (G-29): indexing through a `&Vec<T>` /
+            // `&mut Vec<T>` — load the Vec first, then index it.
+            IrTy::Ptr(inner) => match inner.as_ref() {
+                IrTy::Vec(elem) => {
+                    let vec = self.load_vec_ptr(bt);
+                    let addr = self.fresh_temp();
+                    self.emit(IrInstr::VecIndexAddr {
+                        dest: addr,
+                        base: vec,
+                        index: it,
+                    });
+                    Ok((addr, (**elem).clone()))
+                }
+                _ => err(format!(
+                    "cannot index a value of type `&{inner}` in codegen v0.1"
+                )),
+            },
             _ => err(format!(
                 "cannot index a value of type `{bty}` in codegen v0.1"
             )),
@@ -2559,8 +4013,18 @@ impl FnLower {
                 let slot = self.lookup_var(name).ok_or_else(|| {
                     format!("internal error: unknown variable `{name}` reached codegen")
                 })?;
+                // B0c (G-29): when the context expects a `&Vec<T>`
+                // / `&mut Vec<T>` (a method receiver — see
+                // `resolve_ty`), `&v` / `&mut v` is a pointer to
+                // the Vec value's slot, not a slice view.
+                let want_vec_ptr = matches!(
+                    &self.expected,
+                    Some(IrTy::Ptr(inner))
+                        if matches!(inner.as_ref(), IrTy::Vec(_))
+                );
                 if mutable
                     && matches!(slot.ty, IrTy::Vec(_) | IrTy::Array(..) | IrTy::Slice(_))
+                    && !(want_vec_ptr && matches!(slot.ty, IrTy::Vec(_)))
                 {
                     return err(format!(
                         "cannot borrow a `{}` as mutable in Phase 5b; index the Vec or array directly",
@@ -2568,6 +4032,17 @@ impl FnLower {
                     ));
                 }
                 match &slot.ty {
+                    // B0c (G-29): `&v` / `&mut v` where a `&Vec<T>`
+                    // is expected — the address of the Vec's slot
+                    // (which holds the heap header pointer).
+                    IrTy::Vec(_) if want_vec_ptr => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::AddrOf {
+                            dest,
+                            src: slot.temp,
+                        });
+                        Ok((dest, IrTy::Ptr(Box::new(slot.ty))))
+                    }
                     // Phase 5b: `&v` is a slice view of the Vec's
                     // buffer (see `resolve_ty`).
                     IrTy::Vec(_) => {
@@ -2713,6 +4188,35 @@ impl FnLower {
                     }
                 }
             }
+            // B0a: `&p.x` / `&mut p.x` / `&t.0` — the address of a
+            // field. For a stack field it is the address of its
+            // slot; for a field behind a pointer it is the pointer
+            // plus the field offset.
+            Expr::Field { base, name } => {
+                let (loc, fty, _, _) = self.field_loc(base, name)?;
+                match loc {
+                    FieldLoc::Slot(t) => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::AddrOf { dest, src: t });
+                        Ok((dest, IrTy::Ptr(Box::new(fty))))
+                    }
+                    FieldLoc::Ptr { ptr, off } => {
+                        let off_t = self.fresh_temp();
+                        self.emit(IrInstr::Const {
+                            dest: off_t,
+                            val: off,
+                        });
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Bin {
+                            dest,
+                            op: IrBinOp::Add,
+                            lhs: ptr,
+                            rhs: off_t,
+                        });
+                        Ok((dest, IrTy::Ptr(Box::new(fty))))
+                    }
+                }
+            }
             Expr::Unary {
                 op: UnOp::Deref,
                 expr: inner,
@@ -2721,6 +4225,14 @@ impl FnLower {
                 // a `&T`, not the box itself.
                 let (t, ty) = self.lower_expr(inner)?;
                 match ty {
+                    // B0c (G-29): `&*self` where a `&[T]` is expected
+                    // is a slice view of the Vec, not the `&Vec<T>`.
+                    IrTy::Ptr(ref inner_ty)
+                        if matches!(inner_ty.as_ref(), IrTy::Vec(_))
+                            && matches!(self.expected, Some(IrTy::Slice(_))) =>
+                    {
+                        Ok(self.coerce_vec_ptr_to_slice(t, &ty))
+                    }
                     IrTy::Ptr(_) => Ok((t, ty)),
                     IrTy::Box(inner_ty) => Ok((t, IrTy::Ptr(inner_ty))),
                     // Phase 5b: `&*s` is the slice `s` itself.
@@ -2798,6 +4310,22 @@ impl FnLower {
         }
         let (lt, lty) = self.lower_expr(left)?;
         let (rt, rty) = self.lower_expr(right)?;
+        // B0b: `String`/`&str` concatenation — `+` borrows both
+        // operands (the borrow checker treats binary operands as
+        // reads) and returns a fresh `String`. Any combination of
+        // `String` and `&str` works.
+        if op == BinOp::Add
+            && matches!(lty, IrTy::Str | IrTy::String)
+            && matches!(rty, IrTy::Str | IrTy::String)
+        {
+            let dest = self.fresh_temp();
+            self.emit(IrInstr::Call {
+                dest: Some(dest),
+                name: "ferra_str_concat".to_string(),
+                args: vec![lt, rt],
+            });
+            return Ok((dest, IrTy::String));
+        }
         // Phase 5a has no array equality and no `Box<T>` equality
         // (comparing pointers would be silently wrong): compare the
         // elements or the dereferenced values instead. Phase 5b adds
@@ -2812,6 +4340,9 @@ impl FnLower {
                 | IrTy::Slice(_)
                 | IrTy::Option(_)
                 | IrTy::Result(_, _)
+                | IrTy::Struct { .. }
+                | IrTy::Tuple(_)
+                | IrTy::Enum { .. }
         ) || matches!(
             rty,
             IrTy::Array(..)
@@ -2820,9 +4351,12 @@ impl FnLower {
                 | IrTy::Slice(_)
                 | IrTy::Option(_)
                 | IrTy::Result(_, _)
+                | IrTy::Struct { .. }
+                | IrTy::Tuple(_)
+                | IrTy::Enum { .. }
         ) {
             return err(format!(
-                "equality on `{lty}` is {NOT_SUPPORTED} in codegen v0.1; compare the elements (`arr[i]`, `v[i]`) or the dereferenced values (`*a == *b`) instead"
+                "equality on `{lty}` is {NOT_SUPPORTED} in codegen v0.1; compare the fields (`p.x`, `t.0`) or the elements (`arr[i]`, `v[i]`) or the dereferenced values (`*a == *b`) instead"
             ));
         }
         let dest = self.fresh_temp();
@@ -2921,10 +4455,7 @@ impl FnLower {
         let mut result: Option<(Temp, IrTy)> = None;
         if let Some((t, ty)) = then_val {
             if ty != IrTy::Unit {
-                let r = match &ty {
-                    IrTy::Array(_, n) => self.fresh_temps(*n),
-                    _ => self.fresh_temp(),
-                };
+                let r = self.alloc_for_ty(&ty);
                 self.emit_copy_value(r, t, &ty);
                 result = Some((r, ty));
             }
@@ -2939,10 +4470,7 @@ impl FnLower {
                         self.emit_copy_value(r, et, &ety);
                     }
                     None => {
-                        let r = match &ety {
-                            IrTy::Array(_, n) => self.fresh_temps(*n),
-                            _ => self.fresh_temp(),
-                        };
+                        let r = self.alloc_for_ty(&ety);
                         self.emit_copy_value(r, et, &ety);
                         result = Some((r, ety));
                     }
@@ -3048,6 +4576,15 @@ impl FnLower {
         body: &[Stmt],
     ) -> Result<(Temp, IrTy), String> {
         let (it, ity) = self.lower_expr(iter)?;
+        // B0c (G-29): `for x in self` over a `&Vec<T>` receiver —
+        // load the Vec and iterate it like a plain Vec.
+        let (it, ity) = match &ity {
+            IrTy::Ptr(inner) if matches!(inner.as_ref(), IrTy::Vec(_)) => {
+                let vec = self.load_vec_ptr(it);
+                (vec, (**inner).clone())
+            }
+            _ => (it, ity),
+        };
         let (elem_ty, len_temp) = match &ity {
             IrTy::Array(elem, n) => {
                 let lt = self.fresh_temp();
@@ -3173,6 +4710,15 @@ impl FnLower {
         if matches!(sty, IrTy::Option(_) | IrTy::Result(_, _)) {
             return self.lower_match_enum(st, &sty, scrutinee, arms, ctx);
         }
+        // B0a: user enums match by tag + payload extraction; a
+        // struct/tuple scrutinee only supports binding / wildcard
+        // / tuple patterns (no literal or variant patterns).
+        if matches!(sty, IrTy::Enum { .. }) {
+            return self.lower_match_user_enum(st, &sty, scrutinee, arms, ctx);
+        }
+        if matches!(sty, IrTy::Struct { .. } | IrTy::Tuple(_)) {
+            return self.lower_match_composite(st, &sty, scrutinee, arms, ctx);
+        }
         if sty != IrTy::Int && sty != IrTy::Bool {
             return err(format!(
                 "`match` on `{sty}` is {NOT_SUPPORTED}; only integers, bools and Option/Result are supported in codegen v0.1"
@@ -3260,10 +4806,7 @@ impl FnLower {
                         self.emit_copy_value(r, bt, &bty);
                     }
                     None => {
-                        let r = match &bty {
-                            IrTy::Array(_, n) => self.fresh_temps(*n),
-                            _ => self.fresh_temp(),
-                        };
+                        let r = self.alloc_for_ty(&bty);
                         self.emit_copy_value(r, bt, &bty);
                         result = Some((r, bty));
                     }
@@ -3569,10 +5112,7 @@ impl FnLower {
                         self.emit_copy_value(r, bt, &bty);
                     }
                     None => {
-                        let r = match &bty {
-                            IrTy::Array(_, n) => self.fresh_temps(*n),
-                            _ => self.fresh_temp(),
-                        };
+                        let r = self.alloc_for_ty(&bty);
                         self.emit_copy_value(r, bt, &bty);
                         result = Some((r, bty));
                     }
@@ -3582,6 +5122,666 @@ impl FnLower {
             // heap payload binding the body did not return) — except
             // the body's own value, which now lives in the result
             // temp.
+            self.drop_scopes_above(arm_depth, Some(bt));
+            self.scopes.pop();
+            self.emit(IrInstr::Jump { label: end });
+        }
+        self.emit(IrInstr::Label(end));
+        match result {
+            Some(v) => Ok(v),
+            None => {
+                let t = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: t, val: 0 });
+                Ok((t, IrTy::Unit))
+            }
+        }
+    }
+
+    /// B0a: (tag, field types) for the variant named `name`
+    /// (qualified `Enum::Variant` or bare `Variant`) of the enum
+    /// type `sty`. Field types are resolved from the definition
+    /// in the type tables.
+    fn user_enum_variant(
+        &mut self,
+        sty: &IrTy,
+        name: &str,
+    ) -> Result<(i64, Vec<IrTy>), String> {
+        let short = name.split("::").last().unwrap_or(name);
+        let enum_name = match sty {
+            IrTy::Enum { name, .. } => name.clone(),
+            _ => unreachable!(),
+        };
+        let def = self
+            .tables
+            .enums
+            .get(&enum_name)
+            .cloned()
+            .ok_or_else(|| format!("unknown enum `{enum_name}`"))?;
+        let (tag, raw_fields) = def
+            .iter()
+            .enumerate()
+            .find(|(_, (v, _))| v == short)
+            .map(|(i, (_, f))| (i as i64, f.clone()))
+            .ok_or_else(|| format!("enum `{enum_name}` has no variant `{short}`"))?;
+        let mut fields = Vec::with_capacity(raw_fields.len());
+        for t in &raw_fields {
+            fields.push(resolve_field_ty(t, &mut self.tables)?);
+        }
+        Ok((tag, fields))
+    }
+
+    /// B0a: the variant a bare `Ident` pattern names, if it is one
+    /// — (tag, field types) — or `None` when the identifier is a
+    /// whole-enum binding.
+    fn bare_user_enum_variant(
+        &mut self,
+        sty: &IrTy,
+        name: &str,
+    ) -> Result<Option<(i64, Vec<IrTy>)>, String> {
+        let enum_name = match sty {
+            IrTy::Enum { name, .. } => name.clone(),
+            _ => unreachable!(),
+        };
+        let def = self
+            .tables
+            .enums
+            .get(&enum_name)
+            .cloned()
+            .ok_or_else(|| format!("unknown enum `{enum_name}`"))?;
+        match def.iter().enumerate().find(|(_, (v, _))| v == name) {
+            Some((i, (_, raw))) => {
+                let mut fields = Vec::with_capacity(raw.len());
+                for t in raw {
+                    fields.push(resolve_field_ty(t, &mut self.tables)?);
+                }
+                Ok(Some((i as i64, fields)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// B0a: whether a pattern binds a heap (non-`Copy`) value out
+    /// of a value of type `ty` — used to decide whether a `match`
+    /// moves its scrutinee (mirroring the borrow checker's
+    /// `check_match_bindings`).
+    fn pattern_binds_heap(pat: &Pattern, ty: &IrTy) -> bool {
+        match pat {
+            Pattern::Ident(_) => Self::is_heap_ty(ty),
+            Pattern::Tuple(pats) => {
+                if let IrTy::Tuple(elems) = ty {
+                    pats.iter()
+                        .zip(elems.iter())
+                        .any(|(p, t)| Self::pattern_binds_heap(p, t))
+                } else {
+                    false
+                }
+            }
+            Pattern::EnumVariant { args, .. } => {
+                if let IrTy::Enum { variants, .. } = ty {
+                    // The variant is unknown here (no name in the
+                    // pattern's type position); be conservative: a
+                    // heap field anywhere in any variant counts.
+                    args.iter().any(|p| {
+                        matches!(p, Pattern::Ident(_))
+                            && variants
+                                .iter()
+                                .flatten()
+                                .any(Self::is_heap_ty)
+                    })
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// B0a: `match` on a user enum (tag + payload extraction).
+    /// Mirrors `lower_match_enum` (`Option`/`Result`) with two
+    /// differences: a variant has an arbitrary number of payload
+    /// fields (each bound separately, at its flattened slot offset
+    /// in the box), and the tag is the variant's declaration index.
+    /// Ownership mirrors the borrow checker: the scrutinee moves
+    /// when some arm binds the whole enum or a heap payload field;
+    /// a temporary scrutinee's box is freed in the arms regardless.
+    /// Supported arm patterns: `_`, a whole-enum binding, a bare
+    /// unit variant, and `Enum::Variant(...)` with one pattern per
+    /// payload field (binding, `_`, a tuple pattern over a tuple
+    /// field, or — for a single-field variant — an int/bool
+    /// literal). Nested enum patterns and literal payloads in a
+    /// multi-field variant are rejected: bind the payload and
+    /// match on it separately.
+    fn lower_match_user_enum(
+        &mut self,
+        st: Temp,
+        sty: &IrTy,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        ctx: UseCtx,
+    ) -> Result<(Temp, IrTy), String> {
+        let mut consumes = false;
+        for arm in arms {
+            match &arm.pattern {
+                Pattern::Ident(name) => {
+                    match self.bare_user_enum_variant(sty, name)? {
+                        Some((_, fields)) => {
+                            if fields.iter().any(Self::is_heap_ty) {
+                                consumes = true;
+                            }
+                        }
+                        // A binding of the whole (Move) enum.
+                        None => consumes = true,
+                    }
+                }
+                Pattern::EnumVariant { name, args } => {
+                    let (_, fields) = self.user_enum_variant(sty, name)?;
+                    if args.len() != fields.len() {
+                        return err(format!(
+                            "pattern `{name}` takes {} argument(s), got {}",
+                            fields.len(),
+                            args.len()
+                        ));
+                    }
+                    for (pat, fty) in args.iter().zip(fields.iter()) {
+                        if Self::pattern_binds_heap(pat, fty) {
+                            consumes = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let is_place_scrut = matches!(
+            scrutinee,
+            Expr::Ident(_)
+                | Expr::Unary {
+                    op: UnOp::Deref,
+                    ..
+                }
+                | Expr::Field { .. }
+                | Expr::Index { .. }
+        );
+        let free_in_arms = consumes || !is_place_scrut;
+        if consumes {
+            if let Expr::Ident(name) = scrutinee {
+                self.mark_moved(name);
+            }
+        }
+        // Load the tag once; every arm's test compares against it.
+        let tag = self.fresh_temp();
+        self.emit(IrInstr::EnumTag { dest: tag, src: st });
+        let end = self.fresh_label();
+        let arm_labels: Vec<LabelId> = arms.iter().map(|_| self.fresh_label()).collect();
+        for (i, arm) in arms.iter().enumerate() {
+            match &arm.pattern {
+                Pattern::Wildcard => {
+                    self.emit(IrInstr::Jump {
+                        label: arm_labels[i],
+                    });
+                }
+                Pattern::Ident(name) => match self.bare_user_enum_variant(sty, name)? {
+                    // A bare unit variant: tag test.
+                    Some((variant_tag, fields)) if fields.is_empty() => {
+                        self.emit_tag_test(tag, variant_tag, arm_labels[i]);
+                    }
+                    // A bare variant with payloads: must be called.
+                    Some(_) => {
+                        return err(format!(
+                            "pattern `{name}` without a payload is not supported in codegen v0.1; write `{name}(x)` or `{name}(_)`"
+                        ));
+                    }
+                    // A binding (whole enum): always matches.
+                    None => {
+                        self.emit(IrInstr::Jump {
+                            label: arm_labels[i],
+                        });
+                    }
+                },
+                Pattern::EnumVariant { name, args } => {
+                    let (variant_tag, fields) = self.user_enum_variant(sty, name)?;
+                    if args.len() != fields.len() {
+                        return err(format!(
+                            "pattern `{name}` takes {} argument(s), got {}",
+                            fields.len(),
+                            args.len()
+                        ));
+                    }
+                    // A single-field variant with an int/bool
+                    // literal payload: the tag AND the payload must
+                    // both match.
+                    let literal = if fields.len() == 1
+                        && matches!(args[0], Pattern::Int(_) | Pattern::Bool(_))
+                    {
+                        Some(match &args[0] {
+                            Pattern::Int(s) => parse_int_literal(s)?,
+                            Pattern::Bool(b) => {
+                                if *b { 1 } else { 0 }
+                            }
+                            _ => unreachable!(),
+                        })
+                    } else {
+                        None
+                    };
+                    match literal {
+                        Some(lit) => {
+                            let payload = self.fresh_temp();
+                            self.emit(IrInstr::EnumPayload {
+                                dest: payload,
+                                src: st,
+                            });
+                            let want = self.fresh_temp();
+                            self.emit(IrInstr::Const {
+                                dest: want,
+                                val: lit,
+                            });
+                            let want_tag = self.fresh_temp();
+                            self.emit(IrInstr::Const {
+                                dest: want_tag,
+                                val: variant_tag,
+                            });
+                            let tag_cmp = self.fresh_temp();
+                            self.emit(IrInstr::Bin {
+                                dest: tag_cmp,
+                                op: IrBinOp::Eq,
+                                lhs: tag,
+                                rhs: want_tag,
+                            });
+                            let pay_cmp = self.fresh_temp();
+                            self.emit(IrInstr::Bin {
+                                dest: pay_cmp,
+                                op: IrBinOp::Eq,
+                                lhs: payload,
+                                rhs: want,
+                            });
+                            let both = self.fresh_temp();
+                            self.emit(IrInstr::Bin {
+                                dest: both,
+                                op: IrBinOp::BitAnd,
+                                lhs: tag_cmp,
+                                rhs: pay_cmp,
+                            });
+                            self.emit(IrInstr::JumpIf {
+                                cond: both,
+                                label: arm_labels[i],
+                            });
+                        }
+                        None => {
+                            // Reject literal / nested-enum payload
+                            // patterns that a tag test cannot decide;
+                            // anything else is decided by the tag.
+                            for pat in args {
+                                match pat {
+                                    Pattern::Int(_)
+                                    | Pattern::Bool(_)
+                                    | Pattern::EnumVariant { .. } => {
+                                        return err(
+                                            "this `match` pattern is not supported in codegen v0.1; bind the payload and match on it separately".to_string()
+                                        );
+                                    }
+                                    Pattern::Tuple(pats) => {
+                                        for p in pats {
+                                            if matches!(
+                                                p,
+                                                Pattern::Int(_)
+                                                    | Pattern::Bool(_)
+                                                    | Pattern::EnumVariant { .. }
+                                            ) {
+                                                return err(
+                                                    "this `match` pattern is not supported in codegen v0.1; bind the payload and match on it separately".to_string()
+                                                );
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            self.emit_tag_test(tag, variant_tag, arm_labels[i]);
+                        }
+                    }
+                }
+                Pattern::Int(_) | Pattern::Bool(_) | Pattern::Tuple(_) => {
+                    return err(format!(
+                        "pattern `{}` cannot match a value of type `{sty}` in codegen v0.1",
+                        match &arm.pattern {
+                            Pattern::Int(s) => s.clone(),
+                            Pattern::Bool(b) => b.to_string(),
+                            _ => "()".to_string(),
+                        }
+                    ));
+                }
+            }
+        }
+        // No arm matched: unreachable after typecheck (the match is
+        // exhaustive), so fall through to the end with a zero result.
+        self.emit(IrInstr::Jump { label: end });
+        let mut result: Option<(Temp, IrTy)> = None;
+        for (i, arm) in arms.iter().enumerate() {
+            self.emit(IrInstr::Label(arm_labels[i]));
+            let arm_depth = self.scopes.len();
+            self.scopes.push(HashMap::new());
+            let whole_binding = matches!(&arm.pattern, Pattern::Ident(name) if self.bare_user_enum_variant(sty, name).map(|v| v.is_none()).unwrap_or(false));
+            if whole_binding {
+                let Pattern::Ident(name) = &arm.pattern else {
+                    unreachable!()
+                };
+                // The binding aliases the box itself and owns it:
+                // it drops at the arm's scope end.
+                self.declare_var(name.clone(), st, sty.clone(), true);
+            } else {
+                // Bind each payload field the arm's pattern names.
+                let bindings = self.user_enum_arm_bindings(&arm.pattern, sty)?;
+                for (bname, bty, slot_off) in bindings {
+                    let base = self.alloc_for_ty(&bty);
+                    for s in 0..slot_count(&bty) {
+                        self.emit(IrInstr::LoadOff {
+                            dest: base + s as u32,
+                            base: st,
+                            offset: (8 + (slot_off + s) * 8) as i64,
+                        });
+                    }
+                    let owned = Self::is_heap_ty(&bty);
+                    self.declare_var(bname, base, bty, owned);
+                }
+                if free_in_arms {
+                    self.emit(IrInstr::Drop {
+                        src: st,
+                        kind: DropKind::Enum,
+                    });
+                }
+            }
+            let (bt, bty) = self.lower_expr_ctx(&arm.body, ctx)?;
+            if bty != IrTy::Unit {
+                match result {
+                    Some((r, _)) => {
+                        self.emit_copy_value(r, bt, &bty);
+                    }
+                    None => {
+                        let r = self.alloc_for_ty(&bty);
+                        self.emit_copy_value(r, bt, &bty);
+                        result = Some((r, bty));
+                    }
+                }
+            }
+            // Drop the arm's owned values (a whole-enum binding, a
+            // heap payload binding the body did not return) — except
+            // the body's own value, which now lives in the result
+            // temp.
+            self.drop_scopes_above(arm_depth, Some(bt));
+            self.scopes.pop();
+            self.emit(IrInstr::Jump { label: end });
+        }
+        self.emit(IrInstr::Label(end));
+        match result {
+            Some(v) => Ok(v),
+            None => {
+                let t = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: t, val: 0 });
+                Ok((t, IrTy::Unit))
+            }
+        }
+    }
+
+    /// B0a: the payload bindings an enum-match arm declares:
+    /// (name, field type, flattened payload-slot offset) per bound
+    /// field. Tuple patterns over a tuple-typed field bind its
+    /// elements individually. Field types come from `sty`'s
+    /// variant layouts (same declaration order as the tables).
+    fn user_enum_arm_bindings(
+        &self,
+        pat: &Pattern,
+        sty: &IrTy,
+    ) -> Result<Vec<(String, IrTy, usize)>, String> {
+        let mut out = Vec::new();
+        if let Pattern::EnumVariant { name, args } = pat {
+            let short = name.split("::").last().unwrap_or(name);
+            let enum_name = match sty {
+                IrTy::Enum { name, .. } => name.clone(),
+                _ => unreachable!(),
+            };
+            let IrTy::Enum { variants, .. } = sty.clone() else {
+                unreachable!()
+            };
+            let def = self
+                .tables
+                .enums
+                .get(&enum_name)
+                .cloned()
+                .ok_or_else(|| format!("unknown enum `{enum_name}`"))?;
+            let idx = def
+                .iter()
+                .position(|(v, _)| v == short)
+                .ok_or_else(|| {
+                    format!("enum `{enum_name}` has no variant `{short}`")
+                })?;
+            let fields = variants[idx].clone();
+            if args.len() != fields.len() {
+                return err(format!(
+                    "pattern `{name}` takes {} argument(s), got {}",
+                    fields.len(),
+                    args.len()
+                ));
+            }
+            let offsets = field_offsets(&fields);
+            for (i, (arg_pat, fty)) in args.iter().zip(fields.iter()).enumerate() {
+                match arg_pat {
+                    Pattern::Ident(bname) => {
+                        out.push((bname.clone(), fty.clone(), offsets[i]));
+                    }
+                    Pattern::Wildcard
+                    | Pattern::Int(_)
+                    | Pattern::Bool(_) => {}
+                    Pattern::Tuple(pats) => {
+                        let IrTy::Tuple(elems) = fty else {
+                            return err(format!(
+                                "tuple pattern cannot match a payload of type `{fty}`"
+                            ));
+                        };
+                        if pats.len() != elems.len() {
+                            return err(format!(
+                                "tuple pattern has {} element(s), but the payload is a tuple of {} element(s)",
+                                pats.len(),
+                                elems.len()
+                            ));
+                        }
+                        let eoffsets = field_offsets(elems);
+                        for (j, (p, ety)) in pats.iter().zip(elems.iter()).enumerate() {
+                            if let Pattern::Ident(bname) = p {
+                                out.push((
+                                    bname.clone(),
+                                    ety.clone(),
+                                    offsets[i] + eoffsets[j],
+                                ));
+                            }
+                        }
+                    }
+                    Pattern::EnumVariant { .. } => {
+                        return err(
+                            "nested enum patterns are not supported in codegen v0.1; bind the payload and match on it separately"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// B0a: `match` on a struct/tuple value. Only binding,
+    /// wildcard and (for tuples) tuple patterns are supported —
+    /// a struct has no literal form to test against, and a tuple
+    /// pattern's literal elements are compared slot by slot.
+    /// A whole-value binding (or a heap element binding) moves the
+    /// scrutinee, like a field move out of a struct.
+    fn lower_match_composite(
+        &mut self,
+        st: Temp,
+        sty: &IrTy,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        ctx: UseCtx,
+    ) -> Result<(Temp, IrTy), String> {
+        let elem_tys: Vec<IrTy> = match sty {
+            IrTy::Struct { fields, .. } => fields.clone(),
+            IrTy::Tuple(elems) => elems.clone(),
+            _ => unreachable!(),
+        };
+        let offsets = field_offsets(&elem_tys);
+        // Does any arm bind a non-Copy value? Then the scrutinee
+        // moves (the borrow checker already decided this).
+        let mut consumes = false;
+        for arm in arms {
+            match &arm.pattern {
+                Pattern::Ident(_) => {
+                    if Self::is_heap_ty(sty) {
+                        consumes = true;
+                    }
+                }
+                Pattern::Tuple(pats) => {
+                    for (p, t) in pats.iter().zip(elem_tys.iter()) {
+                        if Self::pattern_binds_heap(p, t) {
+                            consumes = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if consumes {
+            if let Expr::Ident(name) = scrutinee {
+                self.mark_moved(name);
+            }
+        }
+        let end = self.fresh_label();
+        let arm_labels: Vec<LabelId> = arms.iter().map(|_| self.fresh_label()).collect();
+        // Emit the tests first: a tuple pattern with literal
+        // elements compares each literal slot; a failing comparison
+        // falls through to the next arm's test.
+        for (i, arm) in arms.iter().enumerate() {
+            match &arm.pattern {
+                Pattern::Wildcard | Pattern::Ident(_) => {
+                    self.emit(IrInstr::Jump {
+                        label: arm_labels[i],
+                    });
+                }
+                Pattern::Tuple(pats) => {
+                    if !matches!(sty, IrTy::Tuple(_)) {
+                        return err(
+                            "tuple pattern cannot match a value of this type in codegen v0.1"
+                                .to_string(),
+                        );
+                    }
+                    if pats.len() != elem_tys.len() {
+                        return err(format!(
+                            "tuple pattern has {} element(s), but the matched value is a tuple of {} element(s)",
+                            pats.len(),
+                            elem_tys.len()
+                        ));
+                    }
+                    let fail = self.fresh_label();
+                    for (j, p) in pats.iter().enumerate() {
+                        match p {
+                            Pattern::Int(_) | Pattern::Bool(_) => {
+                                let lit = match p {
+                                    Pattern::Int(s) => parse_int_literal(s)?,
+                                    Pattern::Bool(b) => {
+                                        if *b { 1 } else { 0 }
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                let want = self.fresh_temp();
+                                self.emit(IrInstr::Const {
+                                    dest: want,
+                                    val: lit,
+                                });
+                                let cmp = self.fresh_temp();
+                                self.emit(IrInstr::Bin {
+                                    dest: cmp,
+                                    op: IrBinOp::Eq,
+                                    lhs: st + offsets[j] as u32,
+                                    rhs: want,
+                                });
+                                self.emit(IrInstr::JumpIfNot {
+                                    cond: cmp,
+                                    label: fail,
+                                });
+                            }
+                            Pattern::Tuple(_) | Pattern::EnumVariant { .. } => {
+                                return err(
+                                    "nested patterns in a tuple pattern are not supported in codegen v0.1; bind the elements and match on them separately"
+                                        .to_string(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.emit(IrInstr::Jump {
+                        label: arm_labels[i],
+                    });
+                    self.emit(IrInstr::Label(fail));
+                }
+                _ => {
+                    return err(format!(
+                        "this `match` pattern is not supported for a value of type `{sty}` in codegen v0.1; only bindings, `_` and tuple patterns are"
+                    ));
+                }
+            }
+        }
+        // No arm matched: unreachable after typecheck (the match is
+        // exhaustive), so fall through to the end with a zero result.
+        self.emit(IrInstr::Jump { label: end });
+        let mut result: Option<(Temp, IrTy)> = None;
+        for (i, arm) in arms.iter().enumerate() {
+            self.emit(IrInstr::Label(arm_labels[i]));
+            let arm_depth = self.scopes.len();
+            self.scopes.push(HashMap::new());
+            match &arm.pattern {
+                Pattern::Ident(name) => {
+                    // The binding aliases the scrutinee's slots and
+                    // owns them (the scrutinee moved, above).
+                    self.declare_var(name.clone(), st, sty.clone(), Self::is_heap_ty(sty));
+                }
+                Pattern::Tuple(pats) => {
+                    // Bind each named element to its slot; drop the
+                    // heap elements this arm does not bind (the
+                    // scrutinee moved as a whole, so they would
+                    // otherwise leak).
+                    let mut bound: Vec<bool> = vec![false; pats.len()];
+                    for (j, p) in pats.iter().enumerate() {
+                        if let Pattern::Ident(bname) = p {
+                            bound[j] = true;
+                            let ety = &elem_tys[j];
+                            self.declare_var(
+                                bname.clone(),
+                                st + offsets[j] as u32,
+                                ety.clone(),
+                                Self::is_heap_ty(ety),
+                            );
+                        }
+                    }
+                    for (j, ety) in elem_tys.iter().enumerate() {
+                        // Only when the scrutinee moved: otherwise
+                        // it still owns its unbound heap elements
+                        // and drops them at scope end.
+                        if consumes && !bound[j] && Self::is_heap_ty(ety) {
+                            self.emit_drop_value(st + offsets[j] as u32, ety);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let (bt, bty) = self.lower_expr_ctx(&arm.body, ctx)?;
+            if bty != IrTy::Unit {
+                match result {
+                    Some((r, _)) => {
+                        self.emit_copy_value(r, bt, &bty);
+                    }
+                    None => {
+                        let r = self.alloc_for_ty(&bty);
+                        self.emit_copy_value(r, bt, &bty);
+                        result = Some((r, bty));
+                    }
+                }
+            }
             self.drop_scopes_above(arm_depth, Some(bt));
             self.scopes.pop();
             self.emit(IrInstr::Jump { label: end });
@@ -3618,6 +5818,546 @@ impl FnLower {
         });
     }
 
+    /// B0a: the temp to pass as a call argument for a value in `t`
+    /// of type `ty`: struct/tuple values are passed by pointer
+    /// (the address of the value's base slot), everything else by
+    /// its single temp (see the B0a ABI note in BOOTSTRAP.md).
+    fn call_arg_temp(&mut self, t: Temp, ty: &IrTy) -> Temp {
+        if matches!(ty, IrTy::Struct { .. } | IrTy::Tuple(_)) {
+            let addr = self.fresh_temp();
+            self.emit(IrInstr::AddrOf { dest: addr, src: t });
+            addr
+        } else {
+            t
+        }
+    }
+
+    /// B0a: emit a `Call` whose callee returns `ret`: a struct /
+    /// tuple return allocates the caller's result slots and passes
+    /// their address as a hidden last argument (the `Call` itself
+    /// has no destination — `%rax` is ignored); a unit return has
+    /// no destination; any other return lands in a fresh temp.
+    /// Returns (result temp, result type) or `None` for `()`.
+    fn emit_call_with_ret(
+        &mut self,
+        name: &str,
+        args: &mut Vec<Temp>,
+        ret: &IrTy,
+    ) -> Option<(Temp, IrTy)> {
+        match ret {
+            IrTy::Unit => {
+                self.emit(IrInstr::Call {
+                    dest: None,
+                    name: name.to_string(),
+                    args: std::mem::take(args),
+                });
+                None
+            }
+            IrTy::Struct { .. } | IrTy::Tuple(_) => {
+                let dest = self.alloc_for_ty(ret);
+                let addr = self.fresh_temp();
+                self.emit(IrInstr::AddrOf { dest: addr, src: dest });
+                args.push(addr);
+                self.emit(IrInstr::Call {
+                    dest: None,
+                    name: name.to_string(),
+                    args: std::mem::take(args),
+                });
+                Some((dest, ret.clone()))
+            }
+            _ => {
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: name.to_string(),
+                    args: std::mem::take(args),
+                });
+                Some((dest, ret.clone()))
+            }
+        }
+    }
+
+    // ---------- B0b: string building / string methods ----------
+
+    /// B0b: call a `ferra_*` runtime helper, returning its result
+    /// in a fresh temp. Both emitters (`codegen.rs`, `elf.rs`)
+    /// implement every helper used here.
+    fn call_runtime(&mut self, name: &str, args: Vec<Temp>) -> Temp {
+        let dest = self.fresh_temp();
+        self.emit(IrInstr::Call {
+            dest: Some(dest),
+            name: name.to_string(),
+            args,
+        });
+        dest
+    }
+
+    /// B0b: a fresh temp holding the constant `v`.
+    fn const_val(&mut self, v: i64) -> Temp {
+        let dest = self.fresh_temp();
+        self.emit(IrInstr::Const { dest, val: v });
+        dest
+    }
+
+    /// B0b: `result = result + piece`, freeing the old `result`
+    /// buffer. `result` must hold an owned `String`.
+    fn append_str(&mut self, result: Temp, piece: Temp) {
+        let new = self.call_runtime("ferra_str_concat", vec![result, piece]);
+        self.emit_drop_value(result, &IrTy::String);
+        self.emit(IrInstr::Copy {
+            dest: result,
+            src: new,
+        });
+    }
+
+    /// B0b: lower `format!(fmt, args...)` to a `String`. The format
+    /// string is parsed with the same `parse_format` as
+    /// `println!` (only `{}` placeholders, `{{`/`}}` escapes).
+    /// Each argument is converted to a `String` first — integers
+    /// and `bool` via runtime helpers, `String`/`&str` used
+    /// directly, a `char` *literal* as the character itself — and
+    /// appended to an accumulating result. A `char` *variable*
+    /// cannot be told apart from an integer at IR level (both are
+    /// `IrTy::Int`), so it formats as its numeric code, exactly
+    /// like `println!`; build a one-character string with
+    /// `String::push(c)` instead.
+    fn lower_format(&mut self, args: &[Expr]) -> Result<(Temp, IrTy), String> {
+        let fmt = match args.first() {
+            Some(Expr::Str(s)) => s.clone(),
+            _ => {
+                return err(
+                    "first argument to `format!` must be a string literal".to_string(),
+                )
+            }
+        };
+        let segments = parse_format(&fmt)?;
+        if segments.placeholder_count != args.len() - 1 {
+            return err(format!(
+                "format string has {} `{{}}` placeholder(s) but {} argument(s) were given",
+                segments.placeholder_count,
+                args.len() - 1
+            ));
+        }
+        // Start from an empty owned `String`.
+        let empty_label = self.intern_str("");
+        let empty = self.fresh_temp();
+        self.emit(IrInstr::StrConst {
+            dest: empty,
+            label: empty_label,
+        });
+        let result = self.fresh_temp();
+        self.emit(IrInstr::StrFrom {
+            dest: result,
+            src: empty,
+        });
+        let mut arg_iter = args[1..].iter();
+        for seg in &segments.parts {
+            match seg {
+                FormatPart::Lit(text) => {
+                    if !text.is_empty() {
+                        let label = self.intern_str(text);
+                        let piece = self.fresh_temp();
+                        self.emit(IrInstr::StrConst {
+                            dest: piece,
+                            label,
+                        });
+                        self.append_str(result, piece);
+                    }
+                }
+                FormatPart::Arg => {
+                    let arg = arg_iter.next().ok_or_else(|| {
+                        "internal error: format argument missing".to_string()
+                    })?;
+                    // A `char` literal formats as the character.
+                    let (piece, owned) = if let Expr::Char(c) = arg {
+                        let code = self.const_val(*c as i64);
+                        (
+                            self.call_runtime("ferra_string_from_char", vec![code]),
+                            true,
+                        )
+                    } else {
+                        let (t, ty) = self.lower_expr(arg)?;
+                        match ty {
+                            IrTy::Int => (
+                                self.call_runtime("ferra_int_to_string", vec![t]),
+                                true,
+                            ),
+                            IrTy::Bool => (
+                                self.call_runtime("ferra_bool_to_string", vec![t]),
+                                true,
+                            ),
+                            // A `String` produced by a call (e.g.
+                            // `String::from`, another `format!`,
+                            // `.trim()`) is a fresh heap value with
+                            // no owner, so drop it once its bytes
+                            // have been copied into the result. A
+                            // variable or a `&str` is borrowed, never
+                            // dropped. Any other value type cannot
+                            // be formatted, like in `println!`.
+                            IrTy::Str | IrTy::String => {
+                                let owned = ty == IrTy::String
+                                    && matches!(arg, Expr::Call { .. });
+                                (t, owned)
+                            }
+                            _ => {
+                                return err(format!(
+                                    "cannot print a value of type `{ty}` with `{{}}` in codegen v0.1"
+                                ))
+                            }
+                        }
+                    };
+                    self.append_str(result, piece);
+                    if owned {
+                        self.emit_drop_value(piece, &IrTy::String);
+                    }
+                }
+            }
+        }
+        Ok((result, IrTy::String))
+    }
+
+    /// B0b: `1` if the byte in `byte` is ASCII whitespace
+    /// (`' '`, `'\t'`, `'\n'`, `0x0B`, `0x0C`, `'\r'`), else `0`.
+    /// Computed as `(b == 32) | (b >= 9 & b <= 13)`; booleans are
+    /// 0/1 integers, so bitwise ops are the logical ones.
+    fn str_is_ws(&mut self, byte: Temp) -> Temp {
+        let c32 = self.const_val(32);
+        let eq32 = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: eq32,
+            op: IrBinOp::Eq,
+            lhs: byte,
+            rhs: c32,
+        });
+        let c9 = self.const_val(9);
+        let ge9 = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: ge9,
+            op: IrBinOp::Ge,
+            lhs: byte,
+            rhs: c9,
+        });
+        let c13 = self.const_val(13);
+        let le13 = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: le13,
+            op: IrBinOp::Le,
+            lhs: byte,
+            rhs: c13,
+        });
+        let range = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: range,
+            op: IrBinOp::BitAnd,
+            lhs: ge9,
+            rhs: le13,
+        });
+        let is_ws = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: is_ws,
+            op: IrBinOp::BitOr,
+            lhs: eq32,
+            rhs: range,
+        });
+        is_ws
+    }
+
+    /// B0b: `s.trim()` / `.trim_start()` / `.trim_end()` — find
+    /// the first/last non-whitespace byte with index loops, then
+    /// return the slice between them. Returns a fresh `String`.
+    fn lower_str_trim(
+        &mut self,
+        base: Temp,
+        trim_start: bool,
+        trim_end: bool,
+    ) -> Result<(Temp, IrTy), String> {
+        let len = self.fresh_temp();
+        self.emit(IrInstr::StrLen { dest: len, src: base });
+        let start = self.const_val(0);
+        let end = self.fresh_temp();
+        self.emit(IrInstr::Copy { dest: end, src: len });
+        if trim_start {
+            let top = self.fresh_label();
+            let done = self.fresh_label();
+            self.emit(IrInstr::Label(top));
+            let cond = self.fresh_temp();
+            self.emit(IrInstr::Bin {
+                dest: cond,
+                op: IrBinOp::Lt,
+                lhs: start,
+                rhs: end,
+            });
+            self.emit(IrInstr::JumpIfNot { cond, label: done });
+            let byte = self.fresh_temp();
+            self.emit(IrInstr::StrIndex {
+                dest: byte,
+                base,
+                index: start,
+            });
+            let is_ws = self.str_is_ws(byte);
+            self.emit(IrInstr::JumpIfNot {
+                cond: is_ws,
+                label: done,
+            });
+            let one = self.const_val(1);
+            let next = self.fresh_temp();
+            self.emit(IrInstr::Bin {
+                dest: next,
+                op: IrBinOp::Add,
+                lhs: start,
+                rhs: one,
+            });
+            self.emit(IrInstr::Copy {
+                dest: start,
+                src: next,
+            });
+            self.emit(IrInstr::Jump { label: top });
+            self.emit(IrInstr::Label(done));
+        }
+        if trim_end {
+            let top = self.fresh_label();
+            let done = self.fresh_label();
+            self.emit(IrInstr::Label(top));
+            let cond = self.fresh_temp();
+            self.emit(IrInstr::Bin {
+                dest: cond,
+                op: IrBinOp::Gt,
+                lhs: end,
+                rhs: start,
+            });
+            self.emit(IrInstr::JumpIfNot { cond, label: done });
+            let one = self.const_val(1);
+            let last = self.fresh_temp();
+            self.emit(IrInstr::Bin {
+                dest: last,
+                op: IrBinOp::Sub,
+                lhs: end,
+                rhs: one,
+            });
+            let byte = self.fresh_temp();
+            self.emit(IrInstr::StrIndex {
+                dest: byte,
+                base,
+                index: last,
+            });
+            let is_ws = self.str_is_ws(byte);
+            self.emit(IrInstr::JumpIfNot {
+                cond: is_ws,
+                label: done,
+            });
+            self.emit(IrInstr::Copy {
+                dest: end,
+                src: last,
+            });
+            self.emit(IrInstr::Jump { label: top });
+            self.emit(IrInstr::Label(done));
+        }
+        let dest = self.call_runtime("ferra_str_slice", vec![base, start, end]);
+        Ok((dest, IrTy::String))
+    }
+
+    /// B0b: `s.starts_with(p)` / `s.ends_with(p)` — `false` when
+    /// the affix is longer than `s`, else compare the matching
+    /// slice with `StrEq`. The slice is dropped after the compare.
+    fn lower_str_affix(
+        &mut self,
+        base: Temp,
+        affix: Temp,
+        suffix: bool,
+    ) -> Result<(Temp, IrTy), String> {
+        let result = self.const_val(0);
+        let done = self.fresh_label();
+        let len = self.fresh_temp();
+        self.emit(IrInstr::StrLen { dest: len, src: base });
+        let alen = self.fresh_temp();
+        self.emit(IrInstr::StrLen {
+            dest: alen,
+            src: affix,
+        });
+        let too_long = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: too_long,
+            op: IrBinOp::Gt,
+            lhs: alen,
+            rhs: len,
+        });
+        self.emit(IrInstr::JumpIf {
+            cond: too_long,
+            label: done,
+        });
+        let (slice_start, slice_end) = if suffix {
+            let s = self.fresh_temp();
+            self.emit(IrInstr::Bin {
+                dest: s,
+                op: IrBinOp::Sub,
+                lhs: len,
+                rhs: alen,
+            });
+            (s, len)
+        } else {
+            (self.const_val(0), alen)
+        };
+        let piece = self.call_runtime(
+            "ferra_str_slice",
+            vec![base, slice_start, slice_end],
+        );
+        let eq = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: eq,
+            op: IrBinOp::StrEq,
+            lhs: piece,
+            rhs: affix,
+        });
+        self.emit_drop_value(piece, &IrTy::String);
+        self.emit(IrInstr::Copy {
+            dest: result,
+            src: eq,
+        });
+        self.emit(IrInstr::Label(done));
+        Ok((result, IrTy::Bool))
+    }
+
+    /// B0b: `s.split(sep)` -> `Vec<String>`. Scans `s` left to
+    /// right for `sep` (compared as a slice, so a multi-byte
+    /// separator works), pushing the text between matches; the
+    /// tail after the last match is always pushed, so `"a,"`
+    /// splits to `["a", ""]` and `""` to `[""]`, like Rust. An
+    /// empty separator splits into one-character strings (the
+    /// empty string then gives an empty `Vec`, a documented
+    /// deviation from Rust's `["", ""]`).
+    fn lower_str_split(
+        &mut self,
+        base: Temp,
+        sep: Temp,
+    ) -> Result<(Temp, IrTy), String> {
+        let dest = self.fresh_temp();
+        self.emit(IrInstr::VecNew { dest });
+        let len = self.fresh_temp();
+        self.emit(IrInstr::StrLen { dest: len, src: base });
+        let sep_len = self.fresh_temp();
+        self.emit(IrInstr::StrLen {
+            dest: sep_len,
+            src: sep,
+        });
+        let zero = self.const_val(0);
+        let one = self.const_val(1);
+        let sep_empty = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: sep_empty,
+            op: IrBinOp::Eq,
+            lhs: sep_len,
+            rhs: zero,
+        });
+        let empty_label = self.fresh_label();
+        let end_label = self.fresh_label();
+        self.emit(IrInstr::JumpIf {
+            cond: sep_empty,
+            label: empty_label,
+        });
+        // Main loop: `start` is the start of the current piece,
+        // `i` the scan position.
+        let start = self.const_val(0);
+        let i = self.const_val(0);
+        let top = self.fresh_label();
+        let done = self.fresh_label();
+        let next = self.fresh_label();
+        self.emit(IrInstr::Label(top));
+        let i_plus = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: i_plus,
+            op: IrBinOp::Add,
+            lhs: i,
+            rhs: sep_len,
+        });
+        let past_end = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: past_end,
+            op: IrBinOp::Gt,
+            lhs: i_plus,
+            rhs: len,
+        });
+        self.emit(IrInstr::JumpIf {
+            cond: past_end,
+            label: done,
+        });
+        let cand = self.call_runtime("ferra_str_slice", vec![base, i, i_plus]);
+        let is_sep = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: is_sep,
+            op: IrBinOp::StrEq,
+            lhs: cand,
+            rhs: sep,
+        });
+        self.emit_drop_value(cand, &IrTy::String);
+        self.emit(IrInstr::JumpIfNot {
+            cond: is_sep,
+            label: next,
+        });
+        // Match at `i`: push `s[start..i]`, skip past the separator.
+        let piece = self.call_runtime("ferra_str_slice", vec![base, start, i]);
+        self.emit(IrInstr::VecPush { vec: dest, elem: piece });
+        self.emit(IrInstr::Copy {
+            dest: start,
+            src: i_plus,
+        });
+        self.emit(IrInstr::Copy {
+            dest: i,
+            src: i_plus,
+        });
+        self.emit(IrInstr::Jump { label: top });
+        self.emit(IrInstr::Label(next));
+        let i_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: i_next,
+            op: IrBinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy {
+            dest: i,
+            src: i_next,
+        });
+        self.emit(IrInstr::Jump { label: top });
+        self.emit(IrInstr::Label(done));
+        let tail = self.call_runtime("ferra_str_slice", vec![base, start, len]);
+        self.emit(IrInstr::VecPush { vec: dest, elem: tail });
+        self.emit(IrInstr::Jump { label: end_label });
+        // Empty separator: one string per byte.
+        self.emit(IrInstr::Label(empty_label));
+        let ei = self.const_val(0);
+        let etop = self.fresh_label();
+        let edone = self.fresh_label();
+        self.emit(IrInstr::Label(etop));
+        let econd = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: econd,
+            op: IrBinOp::Lt,
+            lhs: ei,
+            rhs: len,
+        });
+        self.emit(IrInstr::JumpIfNot {
+            cond: econd,
+            label: edone,
+        });
+        let ei_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: ei_next,
+            op: IrBinOp::Add,
+            lhs: ei,
+            rhs: one,
+        });
+        let ch = self.call_runtime("ferra_str_slice", vec![base, ei, ei_next]);
+        self.emit(IrInstr::VecPush { vec: dest, elem: ch });
+        self.emit(IrInstr::Copy {
+            dest: ei,
+            src: ei_next,
+        });
+        self.emit(IrInstr::Jump { label: etop });
+        self.emit(IrInstr::Label(edone));
+        self.emit(IrInstr::Label(end_label));
+        Ok((dest, IrTy::Vec(Box::new(IrTy::String))))
+    }
+
     // ---------- calls / macros ----------
 
     /// Lower a call to a generic function (Phase 8): instantiate
@@ -3649,7 +6389,13 @@ impl FnLower {
         }
         let mut subst: HashMap<String, Type> = HashMap::new();
         for (param, arg_ty) in gf.params.iter().zip(arg_tys.iter()) {
-            unify_generic_arg(&param.ty, &ir_ty_to_ast(arg_ty), &gf.type_params, &mut subst)?;
+            unify_generic_arg(
+                &param.ty,
+                &ir_ty_to_ast(arg_ty),
+                &gf.type_params,
+                &mut subst,
+                &mut self.tables,
+            )?;
         }
         for tp in &gf.type_params {
             if !subst.contains_key(tp) {
@@ -3670,14 +6416,14 @@ impl FnLower {
                 .join("_")
         );
         let ret_ty = match &mono.ret {
-            Some(t) => resolve_ty(t)?,
+            Some(t) => resolve_ty(t, &mut self.tables)?,
             None => IrTy::Unit,
         };
         if !self.mono_seen.contains(&mono_name) {
             self.mono_seen.insert(mono_name.clone());
             let mut sig_params = Vec::new();
             for (p, aty) in mono.params.iter().zip(arg_tys.iter()) {
-                let pty = resolve_ty(&p.ty)?;
+                let pty = resolve_ty(&p.ty, &mut self.tables)?;
                 if pty != *aty {
                     return err(format!(
                         "internal error: argument type `{aty}` does not match monomorphized parameter type `{pty}` for `{}`",
@@ -3697,24 +6443,671 @@ impl FnLower {
             mono_named.name = mono_name.clone();
             self.mono_queue.push((mono_name.clone(), mono_named));
         }
-        let dest = if ret_ty == IrTy::Unit {
-            None
-        } else {
-            Some(self.fresh_temp())
-        };
-        self.emit(IrInstr::Call {
-            dest,
-            name: mono_name,
-            args: arg_temps,
-        });
-        match dest {
-            Some(d) => Ok((d, ret_ty)),
+        // B0a: struct/tuple arguments are passed by pointer and a
+        // struct/tuple return uses the hidden out-pointer (see
+        // `emit_call_with_ret`).
+        let mut call_args: Vec<Temp> = arg_temps
+            .into_iter()
+            .zip(arg_tys.iter())
+            .map(|(t, ty)| self.call_arg_temp(t, ty))
+            .collect();
+        match self.emit_call_with_ret(&mono_name, &mut call_args, &ret_ty) {
+            Some(v) => Ok(v),
             None => {
                 let t = self.fresh_temp();
                 self.emit(IrInstr::Const { dest: t, val: 0 });
                 Ok((t, IrTy::Unit))
             }
         }
+    }
+
+    // ---------- B0c (G-10): `HashMap<String, V>` lowering ----------
+    //
+    // A map value is one temp holding a pointer to a heap header box
+    // (allocated by `EnumNewMulti`, tag 0 — see the `IrTy::Map` doc
+    // comment for the layout). All operations below are IR
+    // instruction sequences over the header's four internal `Vec`s,
+    // so both emitters support them with no new instructions.
+    // Field offsets in the header box (payload `i` is at `8 + 8*i`):
+    const MAP_BUCKETS_OFF: i64 = 8;
+    const MAP_KEYS_OFF: i64 = 16;
+    const MAP_VALS_OFF: i64 = 24;
+    const MAP_NEXT_OFF: i64 = 32;
+    const MAP_LIVE_OFF: i64 = 40;
+    const MAP_LEN_OFF: i64 = 48;
+    const MAP_CAP_OFF: i64 = 56;
+    /// Initial bucket count (a power of two); doubles at load
+    /// factor 3/4 (see `map_insert`).
+    const MAP_INIT_CAP: i64 = 16;
+
+    /// Load one field of a map header box.
+    fn map_load(&mut self, map: Temp, offset: i64) -> Temp {
+        let t = self.fresh_temp();
+        self.emit(IrInstr::LoadOff {
+            dest: t,
+            base: map,
+            offset,
+        });
+        t
+    }
+
+    /// Store one field of a map header box.
+    fn map_store(&mut self, map: Temp, offset: i64, src: Temp) {
+        self.emit(IrInstr::StoreOff {
+            base: map,
+            offset,
+            src,
+        });
+    }
+
+    /// Load element `idx` of the `Vec` in `vec` (bounds-checked).
+    fn map_vec_elem(&mut self, vec: Temp, idx: Temp) -> Temp {
+        let addr = self.fresh_temp();
+        self.emit(IrInstr::VecIndexAddr {
+            dest: addr,
+            base: vec,
+            index: idx,
+        });
+        let dest = self.fresh_temp();
+        self.emit(IrInstr::Load { dest, addr });
+        dest
+    }
+
+    /// Store `src` into element `idx` of the `Vec` in `vec`.
+    fn map_vec_set(&mut self, vec: Temp, idx: Temp, src: Temp) {
+        let addr = self.fresh_temp();
+        self.emit(IrInstr::VecIndexAddr {
+            dest: addr,
+            base: vec,
+            index: idx,
+        });
+        self.emit(IrInstr::Store { addr, src });
+    }
+
+    /// Push `elem` onto the `Vec` stored in map field `offset` of
+    /// `map`, storing the possibly-moved `Vec` back into the field
+    /// (`VecPush` may realloc, so the field must be updated).
+    fn map_vec_push(&mut self, map: Temp, offset: i64, elem: Temp) {
+        let vec = self.map_load(map, offset);
+        self.emit(IrInstr::VecPush { vec, elem });
+        self.map_store(map, offset, vec);
+    }
+
+    /// FNV-1a 64-bit hash of the `String`/`&str` in `key`: `h =
+    /// 14695981039346656037`; for each byte `b`: `h ^= b; h *=
+    /// 1099511628211` (wrapping 64-bit arithmetic, like all Ferra
+    /// integers). The bucket index is `h & (cap - 1)` (cap is a
+    /// power of two), so only the low bits of the hash matter —
+    /// FNV-1a's low bits are well distributed for short strings.
+    fn map_hash(&mut self, key: Temp) -> Temp {
+        let len = self.fresh_temp();
+        self.emit(IrInstr::StrLen { dest: len, src: key });
+        // The FNV offset basis, as a signed 64-bit value.
+        let h = self.const_val(14695981039346656037u64 as i64);
+        let prime = self.const_val(1099511628211);
+        let i = self.const_val(0);
+        let one = self.const_val(1);
+        let top = self.fresh_label();
+        let done = self.fresh_label();
+        self.emit(IrInstr::Label(top));
+        let cond = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: cond,
+            op: IrBinOp::Lt,
+            lhs: i,
+            rhs: len,
+        });
+        self.emit(IrInstr::JumpIfNot { cond, label: done });
+        let byte = self.fresh_temp();
+        self.emit(IrInstr::StrIndex {
+            dest: byte,
+            base: key,
+            index: i,
+        });
+        let x = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: x,
+            op: IrBinOp::BitXor,
+            lhs: h,
+            rhs: byte,
+        });
+        self.emit(IrInstr::Copy { dest: h, src: x });
+        let m = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: m,
+            op: IrBinOp::Mul,
+            lhs: h,
+            rhs: prime,
+        });
+        self.emit(IrInstr::Copy { dest: h, src: m });
+        let ni = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: ni,
+            op: IrBinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy { dest: i, src: ni });
+        self.emit(IrInstr::Jump { label: top });
+        self.emit(IrInstr::Label(done));
+        h
+    }
+
+    /// Walk the chain for `key` in `map`, whose hash is `h`:
+    /// returns `(found, idx)` where `found` is 1/0 and `idx` is the
+    /// entry index when found (0 otherwise). Tombstones (`live ==
+    /// 0`) are skipped but stay chained, so the walk follows their
+    /// `next` links. The bucket index is recomputed here from the
+    /// header's current `cap`, so callers must not reuse a bucket
+    /// computed before a `map_grow`.
+    fn map_find(&mut self, map: Temp, key: Temp, h: Temp) -> (Temp, Temp) {
+        let zero = self.const_val(0);
+        let one = self.const_val(1);
+        let cap = self.map_load(map, Self::MAP_CAP_OFF);
+        let capm1 = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: capm1,
+            op: IrBinOp::Sub,
+            lhs: cap,
+            rhs: one,
+        });
+        let bucket = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: bucket,
+            op: IrBinOp::BitAnd,
+            lhs: h,
+            rhs: capm1,
+        });
+        let buckets = self.map_load(map, Self::MAP_BUCKETS_OFF);
+        let keys = self.map_load(map, Self::MAP_KEYS_OFF);
+        let next = self.map_load(map, Self::MAP_NEXT_OFF);
+        let live = self.map_load(map, Self::MAP_LIVE_OFF);
+        let found = self.const_val(0);
+        let idx = self.const_val(0);
+        let e = self.map_vec_elem(buckets, bucket);
+        let top = self.fresh_label();
+        let done = self.fresh_label();
+        self.emit(IrInstr::Label(top));
+        // End of chain (`e == 0`): not found.
+        let is_end = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: is_end,
+            op: IrBinOp::Eq,
+            lhs: e,
+            rhs: zero,
+        });
+        self.emit(IrInstr::JumpIf {
+            cond: is_end,
+            label: done,
+        });
+        // `idx = e - 1`; tombstones are skipped.
+        let idx_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: idx_next,
+            op: IrBinOp::Sub,
+            lhs: e,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy { dest: idx, src: idx_next });
+        let is_live = self.map_vec_elem(live, idx);
+        let is_dead = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: is_dead,
+            op: IrBinOp::Eq,
+            lhs: is_live,
+            rhs: zero,
+        });
+        let skip = self.fresh_label();
+        self.emit(IrInstr::JumpIfNot {
+            cond: is_dead,
+            label: skip,
+        });
+        let e_next = self.map_vec_elem(next, idx);
+        self.emit(IrInstr::Copy { dest: e, src: e_next });
+        self.emit(IrInstr::Jump { label: top });
+        self.emit(IrInstr::Label(skip));
+        // Live entry: compare keys by contents (`StrEq`).
+        let cand = self.map_vec_elem(keys, idx);
+        let eq = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: eq,
+            op: IrBinOp::StrEq,
+            lhs: cand,
+            rhs: key,
+        });
+        let hit = self.fresh_label();
+        self.emit(IrInstr::JumpIfNot {
+            cond: eq,
+            label: hit,
+        });
+        self.emit(IrInstr::Copy {
+            dest: found,
+            src: one,
+        });
+        self.emit(IrInstr::Jump { label: done });
+        self.emit(IrInstr::Label(hit));
+        let e_next = self.map_vec_elem(next, idx);
+        self.emit(IrInstr::Copy { dest: e, src: e_next });
+        self.emit(IrInstr::Jump { label: top });
+        self.emit(IrInstr::Label(done));
+        (found, idx)
+    }
+
+    /// Double the bucket array of `map` and rehash every live entry
+    /// into it (tombstones are dropped: the entry `Vec`s are not
+    /// rebuilt, only the bucket heads and `next` links change, so
+    /// entry indices stay valid). The old buckets `Vec` is freed.
+    /// Callers must recompute any bucket index afterwards: `cap`
+    /// has changed.
+    fn map_grow(&mut self, map: Temp) {
+        let old_buckets = self.map_load(map, Self::MAP_BUCKETS_OFF);
+        let keys = self.map_load(map, Self::MAP_KEYS_OFF);
+        let next = self.map_load(map, Self::MAP_NEXT_OFF);
+        let live = self.map_load(map, Self::MAP_LIVE_OFF);
+        let cap = self.map_load(map, Self::MAP_CAP_OFF);
+        let two = self.const_val(2);
+        let new_cap = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: new_cap,
+            op: IrBinOp::Mul,
+            lhs: cap,
+            rhs: two,
+        });
+        // New buckets, all zero.
+        let new_buckets = self.fresh_temp();
+        self.emit(IrInstr::VecNew { dest: new_buckets });
+        let zero = self.const_val(0);
+        let one = self.const_val(1);
+        let i = self.const_val(0);
+        let top = self.fresh_label();
+        let done = self.fresh_label();
+        self.emit(IrInstr::Label(top));
+        let cond = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: cond,
+            op: IrBinOp::Lt,
+            lhs: i,
+            rhs: new_cap,
+        });
+        self.emit(IrInstr::JumpIfNot { cond, label: done });
+        self.emit(IrInstr::VecPush {
+            vec: new_buckets,
+            elem: zero,
+        });
+        let ni = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: ni,
+            op: IrBinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy { dest: i, src: ni });
+        self.emit(IrInstr::Jump { label: top });
+        self.emit(IrInstr::Label(done));
+        // Rehash every live entry.
+        let n = self.fresh_temp();
+        self.emit(IrInstr::VecLen { dest: n, src: keys });
+        let j = self.const_val(0);
+        let top2 = self.fresh_label();
+        let done2 = self.fresh_label();
+        self.emit(IrInstr::Label(top2));
+        let cond2 = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: cond2,
+            op: IrBinOp::Lt,
+            lhs: j,
+            rhs: n,
+        });
+        self.emit(IrInstr::JumpIfNot {
+            cond: cond2,
+            label: done2,
+        });
+        let is_live = self.map_vec_elem(live, j);
+        let is_dead = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: is_dead,
+            op: IrBinOp::Eq,
+            lhs: is_live,
+            rhs: zero,
+        });
+        let live_label = self.fresh_label();
+        self.emit(IrInstr::JumpIfNot {
+            cond: is_dead,
+            label: live_label,
+        });
+        let nj = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: nj,
+            op: IrBinOp::Add,
+            lhs: j,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy { dest: j, src: nj });
+        self.emit(IrInstr::Jump { label: top2 });
+        self.emit(IrInstr::Label(live_label));
+        let key_j = self.map_vec_elem(keys, j);
+        let h = self.map_hash(key_j);
+        let capm1 = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: capm1,
+            op: IrBinOp::Sub,
+            lhs: new_cap,
+            rhs: one,
+        });
+        let b = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: b,
+            op: IrBinOp::BitAnd,
+            lhs: h,
+            rhs: capm1,
+        });
+        let head = self.map_vec_elem(new_buckets, b);
+        self.map_vec_set(next, j, head);
+        let entry = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: entry,
+            op: IrBinOp::Add,
+            lhs: j,
+            rhs: one,
+        });
+        self.map_vec_set(new_buckets, b, entry);
+        let nj = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: nj,
+            op: IrBinOp::Add,
+            lhs: j,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy { dest: j, src: nj });
+        self.emit(IrInstr::Jump { label: top2 });
+        self.emit(IrInstr::Label(done2));
+        // Install the new buckets and cap; free the old buckets.
+        self.map_store(map, Self::MAP_BUCKETS_OFF, new_buckets);
+        self.map_store(map, Self::MAP_CAP_OFF, new_cap);
+        self.emit_drop_value(old_buckets, &IrTy::Vec(Box::new(IrTy::Int)));
+    }
+
+    /// `HashMap::new()` with value type `val_ty`: an empty map —
+    /// 16 zero buckets, empty entry `Vec`s, `len` 0, `cap` 16.
+    fn map_new(&mut self, val_ty: &IrTy) -> (Temp, IrTy) {
+        let _ = val_ty;
+        let buckets = self.fresh_temp();
+        self.emit(IrInstr::VecNew { dest: buckets });
+        let zero = self.const_val(0);
+        let cap = self.const_val(Self::MAP_INIT_CAP);
+        let i = self.const_val(0);
+        let one = self.const_val(1);
+        let top = self.fresh_label();
+        let done = self.fresh_label();
+        self.emit(IrInstr::Label(top));
+        let cond = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: cond,
+            op: IrBinOp::Lt,
+            lhs: i,
+            rhs: cap,
+        });
+        self.emit(IrInstr::JumpIfNot { cond, label: done });
+        self.emit(IrInstr::VecPush {
+            vec: buckets,
+            elem: zero,
+        });
+        let ni = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: ni,
+            op: IrBinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy { dest: i, src: ni });
+        self.emit(IrInstr::Jump { label: top });
+        self.emit(IrInstr::Label(done));
+        let keys = self.fresh_temp();
+        self.emit(IrInstr::VecNew { dest: keys });
+        let vals = self.fresh_temp();
+        self.emit(IrInstr::VecNew { dest: vals });
+        let next = self.fresh_temp();
+        self.emit(IrInstr::VecNew { dest: next });
+        let live = self.fresh_temp();
+        self.emit(IrInstr::VecNew { dest: live });
+        let len = self.const_val(0);
+        let dest = self.fresh_temp();
+        self.emit(IrInstr::EnumNewMulti {
+            dest,
+            tag: 0,
+            payloads: vec![buckets, keys, vals, next, live, len, cap],
+        });
+        (dest, IrTy::Map(Box::new(val_ty.clone())))
+    }
+
+    /// `m.insert(key, value)`: `key` is a `String`/`&str` temp of
+    /// type `key_ty` (a `&str` key is copied into the map first —
+    /// the map owns its keys); `value` moves in. An existing key
+    /// keeps its entry and its value is replaced (the old `String`
+    /// value is freed); a new key appends an entry, growing the
+    /// buckets first when the load factor would pass 3/4.
+    fn map_insert(
+        &mut self,
+        map: Temp,
+        key: Temp,
+        key_ty: &IrTy,
+        val: Temp,
+        val_ty: &IrTy,
+    ) {
+        let key = match key_ty {
+            IrTy::Str => {
+                let owned = self.fresh_temp();
+                self.emit(IrInstr::StrFrom {
+                    dest: owned,
+                    src: key,
+                });
+                owned
+            }
+            _ => key,
+        };
+        let h = self.map_hash(key);
+        let (found, idx) = self.map_find(map, key, h);
+        let found_label = self.fresh_label();
+        let done_label = self.fresh_label();
+        self.emit(IrInstr::JumpIf {
+            cond: found,
+            label: found_label,
+        });
+        // Not found: grow when (len + 1) * 4 > cap * 3.
+        let len = self.map_load(map, Self::MAP_LEN_OFF);
+        let cap = self.map_load(map, Self::MAP_CAP_OFF);
+        let one = self.const_val(1);
+        let four = self.const_val(4);
+        let three = self.const_val(3);
+        let len1 = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: len1,
+            op: IrBinOp::Add,
+            lhs: len,
+            rhs: one,
+        });
+        let lhs = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: lhs,
+            op: IrBinOp::Mul,
+            lhs: len1,
+            rhs: four,
+        });
+        let rhs = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: rhs,
+            op: IrBinOp::Mul,
+            lhs: cap,
+            rhs: three,
+        });
+        let need_grow = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: need_grow,
+            op: IrBinOp::Gt,
+            lhs,
+            rhs,
+        });
+        let grow_label = self.fresh_label();
+        let grown_label = self.fresh_label();
+        self.emit(IrInstr::JumpIf {
+            cond: need_grow,
+            label: grow_label,
+        });
+        self.emit(IrInstr::Jump { label: grown_label });
+        self.emit(IrInstr::Label(grow_label));
+        self.map_grow(map);
+        self.emit(IrInstr::Label(grown_label));
+        // Recompute the bucket with the (possibly new) cap, then
+        // append the entry: the new entry's `next` is the old head
+        // of its chain, and the bucket head becomes the new entry.
+        let cap2 = self.map_load(map, Self::MAP_CAP_OFF);
+        let capm1 = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: capm1,
+            op: IrBinOp::Sub,
+            lhs: cap2,
+            rhs: one,
+        });
+        let bucket = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: bucket,
+            op: IrBinOp::BitAnd,
+            lhs: h,
+            rhs: capm1,
+        });
+        let buckets = self.map_load(map, Self::MAP_BUCKETS_OFF);
+        let keys = self.map_load(map, Self::MAP_KEYS_OFF);
+        let count = self.fresh_temp();
+        self.emit(IrInstr::VecLen {
+            dest: count,
+            src: keys,
+        });
+        let head = self.map_vec_elem(buckets, bucket);
+        self.map_vec_push(map, Self::MAP_KEYS_OFF, key);
+        self.map_vec_push(map, Self::MAP_VALS_OFF, val);
+        self.map_vec_push(map, Self::MAP_NEXT_OFF, head);
+        self.map_vec_push(map, Self::MAP_LIVE_OFF, one);
+        let entry = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: entry,
+            op: IrBinOp::Add,
+            lhs: count,
+            rhs: one,
+        });
+        self.map_vec_set(buckets, bucket, entry);
+        let new_len = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: new_len,
+            op: IrBinOp::Add,
+            lhs: len,
+            rhs: one,
+        });
+        self.map_store(map, Self::MAP_LEN_OFF, new_len);
+        self.emit(IrInstr::Jump { label: done_label });
+        // Found: replace the value in place (freeing the old
+        // `String` value first, so it does not leak).
+        self.emit(IrInstr::Label(found_label));
+        let vals = self.map_load(map, Self::MAP_VALS_OFF);
+        if *val_ty == IrTy::String {
+            let old = self.map_vec_elem(vals, idx);
+            self.emit_drop_value(old, &IrTy::String);
+        }
+        self.map_vec_set(vals, idx, val);
+        self.emit(IrInstr::Label(done_label));
+    }
+
+    /// `m.get(key)` -> `Option<V>`: a found `String` value is
+    /// cloned into the `Some` (the map keeps its own copy); an
+    /// `i32`/`bool` value is copied.
+    fn map_get(
+        &mut self,
+        map: Temp,
+        key: Temp,
+        val_ty: &IrTy,
+    ) -> (Temp, IrTy) {
+        let h = self.map_hash(key);
+        let (found, idx) = self.map_find(map, key, h);
+        let dest = self.fresh_temp();
+        let some_label = self.fresh_label();
+        let done_label = self.fresh_label();
+        self.emit(IrInstr::JumpIf {
+            cond: found,
+            label: some_label,
+        });
+        let payload0 = self.const_val(0);
+        self.emit(IrInstr::EnumNew {
+            dest,
+            tag: 0,
+            payload: payload0,
+        });
+        self.emit(IrInstr::Jump { label: done_label });
+        self.emit(IrInstr::Label(some_label));
+        let vals = self.map_load(map, Self::MAP_VALS_OFF);
+        let v = self.map_vec_elem(vals, idx);
+        let payload = if *val_ty == IrTy::String {
+            let cloned = self.fresh_temp();
+            self.emit(IrInstr::StrFrom {
+                dest: cloned,
+                src: v,
+            });
+            cloned
+        } else {
+            v
+        };
+        self.emit(IrInstr::EnumNew {
+            dest,
+            tag: 1,
+            payload,
+        });
+        self.emit(IrInstr::Label(done_label));
+        (dest, IrTy::Option(Box::new(val_ty.clone())))
+    }
+
+    /// `m.remove(key)` -> `bool`: a found entry is tombstoned
+    /// (`live = 0`) and its `String` key/value are freed and their
+    /// slots zeroed, so the later `Vec<String>` drop of the keys /
+    /// values does not free them twice; `len` drops by one.
+    fn map_remove(&mut self, map: Temp, key: Temp, val_ty: &IrTy) -> Temp {
+        let h = self.map_hash(key);
+        let (found, idx) = self.map_find(map, key, h);
+        let result = self.const_val(0);
+        let one = self.const_val(1);
+        let found_label = self.fresh_label();
+        let done_label = self.fresh_label();
+        self.emit(IrInstr::JumpIf {
+            cond: found,
+            label: found_label,
+        });
+        self.emit(IrInstr::Jump { label: done_label });
+        self.emit(IrInstr::Label(found_label));
+        let live = self.map_load(map, Self::MAP_LIVE_OFF);
+        let zero = self.const_val(0);
+        self.map_vec_set(live, idx, zero);
+        let keys = self.map_load(map, Self::MAP_KEYS_OFF);
+        let old_key = self.map_vec_elem(keys, idx);
+        self.emit_drop_value(old_key, &IrTy::String);
+        self.map_vec_set(keys, idx, zero);
+        if *val_ty == IrTy::String {
+            let vals = self.map_load(map, Self::MAP_VALS_OFF);
+            let old_val = self.map_vec_elem(vals, idx);
+            self.emit_drop_value(old_val, &IrTy::String);
+            self.map_vec_set(vals, idx, zero);
+        }
+        let len = self.map_load(map, Self::MAP_LEN_OFF);
+        let new_len = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: new_len,
+            op: IrBinOp::Sub,
+            lhs: len,
+            rhs: one,
+        });
+        self.map_store(map, Self::MAP_LEN_OFF, new_len);
+        self.emit(IrInstr::Copy {
+            dest: result,
+            src: one,
+        });
+        self.emit(IrInstr::Label(done_label));
+        result
     }
 
     fn lower_call(
@@ -3756,6 +7149,31 @@ impl FnLower {
                         self.emit(IrInstr::VecLen { dest: t, src: bt });
                         Ok((t, IrTy::Int))
                     }
+                    // B0c (G-29): `.len()` through a `&Vec<T>` /
+                    // `&mut Vec<T>` receiver — load the Vec first.
+                    IrTy::Ptr(inner)
+                        if matches!(inner.as_ref(), IrTy::Vec(_)) =>
+                    {
+                        let vec = self.load_vec_ptr(bt);
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::VecLen { dest: t, src: vec });
+                        Ok((t, IrTy::Int))
+                    }
+                    // B0c (G-10): `.len()` on a map is its live
+                    // entry count (the header's `len` field); through
+                    // a `&HashMap` / `&mut HashMap`, load the map
+                    // pointer first.
+                    IrTy::Map(_) => {
+                        let t = self.map_load(bt, Self::MAP_LEN_OFF);
+                        Ok((t, IrTy::Int))
+                    }
+                    IrTy::Ptr(inner)
+                        if matches!(inner.as_ref(), IrTy::Map(_)) =>
+                    {
+                        let map = self.load_vec_ptr(bt);
+                        let t = self.map_load(map, Self::MAP_LEN_OFF);
+                        Ok((t, IrTy::Int))
+                    }
                     IrTy::Slice(_) => {
                         let t = self.fresh_temp();
                         self.emit(IrInstr::SliceLen { dest: t, src: bt });
@@ -3790,6 +7208,46 @@ impl FnLower {
                         self.emit(IrInstr::Const { dest: t, val: 0 });
                         return Ok((t, IrTy::Unit));
                     }
+                    // B0c (G-29): `self.push(x)` through a
+                    // `&mut Vec<T>` receiver — load the Vec, push
+                    // (which may move it), and store the possibly
+                    // moved Vec back through the pointer.
+                    IrTy::Ptr(inner)
+                        if matches!(inner.as_ref(), IrTy::Vec(_)) =>
+                    {
+                        let vec = self.load_vec_ptr(bt);
+                        let (at, _) =
+                            self.lower_expr_ctx(&args[0], UseCtx::Move)?;
+                        self.emit(IrInstr::VecPush { vec, elem: at });
+                        self.emit(IrInstr::Store { addr: bt, src: vec });
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::Const { dest: t, val: 0 });
+                        return Ok((t, IrTy::Unit));
+                    }
+                    // B0b: `s.push(c)` appends one `char` to a
+                    // `String` — convert the char to a one-byte
+                    // string, concatenate, store back (which drops
+                    // the old buffer), and drop the one-byte string.
+                    IrTy::String => {
+                        let (at, _) = self.lower_expr(&args[0])?;
+                        let one =
+                            self.call_runtime("ferra_string_from_char", vec![at]);
+                        let new =
+                            self.call_runtime("ferra_str_concat", vec![bt, one]);
+                        self.emit_drop_value(one, &IrTy::String);
+                        if matches!(
+                            base.as_ref(),
+                            Expr::Ident(_) | Expr::Field { .. } | Expr::Index { .. }
+                        ) {
+                            self.lower_store(base, new)?;
+                        } else {
+                            self.emit_drop_value(new, &IrTy::String);
+                            self.emit_drop_value(bt, &IrTy::String);
+                        }
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::Const { dest: t, val: 0 });
+                        return Ok((t, IrTy::Unit));
+                    }
                     _ => {
                         return err(format!(
                             "type `{bty}` has no method `push()` in Phase 5b (only `Vec<T>` does)"
@@ -3797,8 +7255,284 @@ impl FnLower {
                     }
                 }
             }
+            // B0c (G-10): `HashMap` methods. The base is a map value
+            // or a `&HashMap` / `&mut HashMap` (a free function
+            // taking one, or a `&mut self` receiver) — either way
+            // the header box is mutated through its pointer, never
+            // moved, so a reference base needs only a load first.
+            // A non-map base (e.g. a `String` for `.contains()`)
+            // falls through to the string methods below.
+            if matches!(name.as_str(), "insert" | "get" | "contains" | "remove") {
+                let (bt, bty) = self.lower_expr(base)?;
+                let map_and_val: Option<(Temp, IrTy)> = match &bty {
+                    IrTy::Map(v) => Some((bt, (**v).clone())),
+                    IrTy::Ptr(inner) => match inner.as_ref() {
+                        IrTy::Map(v) => Some((self.load_vec_ptr(bt), (**v).clone())),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((map, val_ty)) = map_and_val {
+                if name == "insert" {
+                    if args.len() != 2 {
+                        return err(format!(
+                            "`insert` takes 2 arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    let (kt, kty) = self.lower_expr_ctx(&args[0], UseCtx::Move)?;
+                    if !matches!(kty, IrTy::Str | IrTy::String) {
+                        return err(format!(
+                            "`insert` expects a `String` or `&str` key, found `{kty}`"
+                        ));
+                    }
+                    let (vt, vty) = self.lower_expr_ctx(&args[1], UseCtx::Move)?;
+                    if vty != val_ty {
+                        return err(format!(
+                            "`insert` argument has wrong type: expected `{val_ty}`, found `{vty}`"
+                        ));
+                    }
+                    self.map_insert(map, kt, &kty, vt, &val_ty);
+                    let t = self.fresh_temp();
+                    self.emit(IrInstr::Const { dest: t, val: 0 });
+                    return Ok((t, IrTy::Unit));
+                }
+                if args.len() != 1 {
+                    return err(format!(
+                        "`{name}` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (kt, kty) = self.lower_expr(&args[0])?;
+                if !matches!(kty, IrTy::Str | IrTy::String) {
+                    return err(format!(
+                        "`{name}` expects a `String` or `&str` key, found `{kty}`"
+                    ));
+                }
+                if name == "get" {
+                    return Ok(self.map_get(map, kt, &val_ty));
+                }
+                if name == "contains" {
+                    let h = self.map_hash(kt);
+                    let (found, _) = self.map_find(map, kt, h);
+                    return Ok((found, IrTy::Bool));
+                }
+                // `remove`
+                let removed = self.map_remove(map, kt, &val_ty);
+                return Ok((removed, IrTy::Bool));
+                }
+            }
+            // B0b: `s.push_str(x)` appends `&str`/`String` `x` to a
+            // `String` in place — concatenate and store back (which
+            // drops the old buffer). A temporary base (not a place)
+            // is concatenated and then dropped, like `Vec::push`.
+            if name == "push_str" {
+                if args.len() != 1 {
+                    return err(format!(
+                        "`push_str` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (bt, bty) = self.lower_expr(base)?;
+                match bty {
+                    IrTy::String => {
+                        let (at, _) = self.lower_expr(&args[0])?;
+                        let new =
+                            self.call_runtime("ferra_str_concat", vec![bt, at]);
+                        if matches!(
+                            base.as_ref(),
+                            Expr::Ident(_) | Expr::Field { .. } | Expr::Index { .. }
+                        ) {
+                            self.lower_store(base, new)?;
+                        } else {
+                            self.emit_drop_value(new, &IrTy::String);
+                            self.emit_drop_value(bt, &IrTy::String);
+                        }
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::Const { dest: t, val: 0 });
+                        return Ok((t, IrTy::Unit));
+                    }
+                    _ => {
+                        return err(format!(
+                            "type `{bty}` has no method `push_str()` in codegen v0.1 (only `String` does)"
+                        ))
+                    }
+                }
+            }
+            // B0b: read-only `String`/`&str` methods. The base is
+            // only borrowed.
+            if name == "is_empty" && args.is_empty() {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Str | IrTy::String => {
+                        let len = self.fresh_temp();
+                        self.emit(IrInstr::StrLen { dest: len, src: bt });
+                        let zero = self.const_val(0);
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::Bin {
+                            dest: t,
+                            op: IrBinOp::Eq,
+                            lhs: len,
+                            rhs: zero,
+                        });
+                        Ok((t, IrTy::Bool))
+                    }
+                    IrTy::Ptr(inner)
+                        if matches!(inner.as_ref(), IrTy::String) =>
+                    {
+                        let len = self.fresh_temp();
+                        self.emit(IrInstr::StrLen { dest: len, src: bt });
+                        let zero = self.const_val(0);
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::Bin {
+                            dest: t,
+                            op: IrBinOp::Eq,
+                            lhs: len,
+                            rhs: zero,
+                        });
+                        Ok((t, IrTy::Bool))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `is_empty()` in codegen v0.1"
+                    )),
+                };
+            }
+            if matches!(name.as_str(), "starts_with" | "ends_with") {
+                if args.len() != 1 {
+                    return err(format!(
+                        "`{name}` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Str | IrTy::String => {
+                        let (at, _) = self.lower_expr(&args[0])?;
+                        self.lower_str_affix(bt, at, name == "ends_with")
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `{name}()` in codegen v0.1"
+                    )),
+                }
+            } else if name == "contains" {
+                if args.len() != 1 {
+                    return err(format!(
+                        "`contains` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Str | IrTy::String => {
+                        let (at, _) = self.lower_expr(&args[0])?;
+                        let t = self.call_runtime(
+                            "ferra_str_contains",
+                            vec![bt, at],
+                        );
+                        Ok((t, IrTy::Bool))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `contains()` in codegen v0.1"
+                    )),
+                }
+            } else if name == "find" {
+                if args.len() != 1 {
+                    return err(format!(
+                        "`find` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Str | IrTy::String => {
+                        let (at, _) = self.lower_expr(&args[0])?;
+                        let t =
+                            self.call_runtime("ferra_str_find", vec![bt, at]);
+                        Ok((t, IrTy::Int))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `find()` in codegen v0.1"
+                    )),
+                }
+            } else if matches!(name.as_str(), "trim" | "trim_start" | "trim_end")
+                && args.is_empty()
+            {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Str | IrTy::String => self.lower_str_trim(
+                        bt,
+                        name == "trim" || name == "trim_start",
+                        name == "trim" || name == "trim_end",
+                    ),
+                    _ => err(format!(
+                        "type `{bty}` has no method `{name}()` in codegen v0.1"
+                    )),
+                }
+            } else if name == "split" {
+                if args.len() != 1 {
+                    return err(format!(
+                        "`split` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Str | IrTy::String => {
+                        let (at, _) = self.lower_expr(&args[0])?;
+                        self.lower_str_split(bt, at)
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `split()` in codegen v0.1"
+                    )),
+                }
+            } else if name == "to_string" && args.is_empty() {
+                // A `char` *literal* receiver converts to the
+                // character itself; a `char` variable is `IrTy::Int`
+                // here, so it converts as its numeric code (like
+                // `println!` — see `lower_format`).
+                if let Expr::Char(c) = base.as_ref() {
+                    let code = self.const_val(*c as i64);
+                    let t = self.call_runtime(
+                        "ferra_string_from_char",
+                        vec![code],
+                    );
+                    return Ok((t, IrTy::String));
+                }
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Int => {
+                        let t = self.call_runtime(
+                            "ferra_int_to_string",
+                            vec![bt],
+                        );
+                        Ok((t, IrTy::String))
+                    }
+                    IrTy::Bool => {
+                        let t = self.call_runtime(
+                            "ferra_bool_to_string",
+                            vec![bt],
+                        );
+                        Ok((t, IrTy::String))
+                    }
+                    IrTy::Str | IrTy::String => {
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::StrFrom { dest: t, src: bt });
+                        Ok((t, IrTy::String))
+                    }
+                    IrTy::Ptr(inner)
+                        if matches!(inner.as_ref(), IrTy::String) =>
+                    {
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::StrFrom { dest: t, src: bt });
+                        Ok((t, IrTy::String))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `to_string()` in codegen v0.1"
+                    )),
+                };
+            }
             return err(format!(
-                "no method `{name}` for this type in codegen v0.1 (only `.len()` on arrays, strings, Vecs and slices, `.push()` on Vecs, and methods defined in `impl` blocks on i32, bool, String, Vec<T> and Box<T>)"
+                "no method `{name}` for this type in codegen v0.1 (only `.len()` on arrays, strings, Vecs and slices, `.push()` on Vecs, `.push_str()`/`.push()` on `String`, and the `String` methods `.is_empty()`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.trim()`/`.trim_start()`/`.trim_end()`, `.split()`, `.to_string()`, and methods defined in `impl` blocks on i32, bool, String, Vec<T> and Box<T>)"
             ));
         }
         let Expr::Ident(name) = callee else {
@@ -3874,6 +7608,24 @@ impl FnLower {
                 let dest = self.fresh_temp();
                 self.emit(IrInstr::VecNew { dest });
                 Ok((dest, IrTy::Vec(Box::new(IrTy::Int))))
+            }
+            // B0c (G-10): `HashMap::new()` — the value type comes
+            // from the expected type when there is one (a `let`
+            // annotation, a parameter or a return type) and
+            // defaults to `i32`, like `Vec::new`; a `let`
+            // annotation overrides it (see Stmt::Let).
+            "HashMap::new" => {
+                if !args.is_empty() {
+                    return err(format!(
+                        "`HashMap::new` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let val_ty = match &self.expected {
+                    Some(IrTy::Map(v)) => (**v).clone(),
+                    _ => IrTy::Int,
+                };
+                Ok(self.map_new(&val_ty))
             }
             "String::from" => {
                 if args.len() != 1 {
@@ -4012,6 +7764,137 @@ impl FnLower {
                 });
                 Ok((dest, IrTy::Vec(Box::new(IrTy::String))))
             }
+            "format!" => {
+                // B0b: `format!("...", args)` builds a `String`
+                // (see `lower_format`).
+                let (t, _) = self.lower_format(args)?;
+                Ok((t, IrTy::String))
+            }
+            "std::fs::write" => {
+                // B0b: `std::fs::write(path, content)` -> the
+                // `ferra_write_to_string` helper, which returns a
+                // `Result<(), String>` box directly (`Ok` tag 0 with
+                // an unused payload, `Err` tag 1 with the message).
+                // The path and the content are only borrowed.
+                if args.len() != 2 {
+                    return err(format!(
+                        "`std::fs::write` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let (pt, pty) = self.lower_expr(&args[0])?;
+                match pty {
+                    IrTy::Str | IrTy::String => {}
+                    _ => {
+                        return err(format!(
+                            "`std::fs::write` expects `&str`, found `{pty}`"
+                        ))
+                    }
+                }
+                let (ct, cty) = self.lower_expr(&args[1])?;
+                match cty {
+                    IrTy::Str | IrTy::String => {}
+                    _ => {
+                        return err(format!(
+                            "`std::fs::write` expects `&str` or `String`, found `{cty}`"
+                        ))
+                    }
+                }
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_write_to_string".to_string(),
+                    args: vec![pt, ct],
+                });
+                Ok((
+                    dest,
+                    IrTy::Result(Box::new(IrTy::Unit), Box::new(IrTy::String)),
+                ))
+            }
+            "std::fs::write_bytes" => {
+                // B0b: `std::fs::write_bytes(path, bytes)` writes
+                // the low byte of each element of a `Vec<u8>` (any
+                // integer element type) or a `&[u8]` slice, via
+                // `ferra_write_bytes(path, data, len)`. Returns a
+                // `Result<(), String>` box.
+                if args.len() != 2 {
+                    return err(format!(
+                        "`std::fs::write_bytes` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let (pt, pty) = self.lower_expr(&args[0])?;
+                match pty {
+                    IrTy::Str | IrTy::String => {}
+                    _ => {
+                        return err(format!(
+                            "`std::fs::write_bytes` expects `&str`, found `{pty}`"
+                        ))
+                    }
+                }
+                let (bt, bty) = self.lower_expr(&args[1])?;
+                let (data, len) = match &bty {
+                    IrTy::Vec(inner) if **inner == IrTy::Int => {
+                        let data = self.fresh_temp();
+                        self.emit(IrInstr::VecData { dest: data, src: bt });
+                        let len = self.fresh_temp();
+                        self.emit(IrInstr::VecLen { dest: len, src: bt });
+                        (data, len)
+                    }
+                    IrTy::Slice(inner) if **inner == IrTy::Int => {
+                        let data = self.fresh_temp();
+                        self.emit(IrInstr::SliceData { dest: data, src: bt });
+                        let len = self.fresh_temp();
+                        self.emit(IrInstr::SliceLen { dest: len, src: bt });
+                        (data, len)
+                    }
+                    _ => {
+                        return err(format!(
+                            "`std::fs::write_bytes` expects `Vec<u8>` or `&[u8]`, found `{bty}`"
+                        ))
+                    }
+                };
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_write_bytes".to_string(),
+                    args: vec![pt, data, len],
+                });
+                Ok((
+                    dest,
+                    IrTy::Result(Box::new(IrTy::Unit), Box::new(IrTy::String)),
+                ))
+            }
+            "std::fs::set_executable" => {
+                // B0b: `std::fs::set_executable(path)` -> the
+                // `ferra_set_executable` helper (chmod 0o755),
+                // returning a `Result<(), String>` box.
+                if args.len() != 1 {
+                    return err(format!(
+                        "`std::fs::set_executable` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (pt, pty) = self.lower_expr(&args[0])?;
+                match pty {
+                    IrTy::Str | IrTy::String => {}
+                    _ => {
+                        return err(format!(
+                            "`std::fs::set_executable` expects `&str`, found `{pty}`"
+                        ))
+                    }
+                }
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_set_executable".to_string(),
+                    args: vec![pt],
+                });
+                Ok((
+                    dest,
+                    IrTy::Result(Box::new(IrTy::Unit), Box::new(IrTy::String)),
+                ))
+            }
             "std::fs::read_to_string" => {
                 // Phase 7: `std::fs::read_to_string(path: &str)` ->
                 // `Result<String, String>` via the
@@ -4049,10 +7932,69 @@ impl FnLower {
                 if name.ends_with('!') {
                     return err(format!("unknown macro `{name}`"));
                 }
+                // B0a: a user-enum variant constructor
+                // (`Shape::Circle(5)`, `Color::Red()`): the tag is
+                // the variant's index, the payload is the variant's
+                // fields flattened into the box (see the B0a ABI
+                // note in BOOTSTRAP.md).
                 if name.contains("::") {
-                    return err(format!(
-                        "`{name}` (enum variant) is {NOT_SUPPORTED}"
-                    ));
+                    let (enum_name, variant) = name
+                        .split_once("::")
+                        .ok_or_else(|| format!("internal error: bad variant name `{name}`"))?;
+                    let variants = self
+                        .tables
+                        .enums
+                        .get(enum_name)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown enum `{enum_name}`"))?;
+                    let (tag, field_tys) = variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (v, _))| v == variant)
+                        .map(|(i, (_, f))| (i as i64, f.clone()))
+                        .ok_or_else(|| {
+                            format!("enum `{enum_name}` has no variant `{variant}`")
+                        })?;
+                    if args.len() != field_tys.len() {
+                        return err(format!(
+                            "enum variant `{name}` takes {} argument(s), got {}",
+                            field_tys.len(),
+                            args.len()
+                        ));
+                    }
+                    // Resolve the variant's field types to IR (the
+                    // definition is in AST form).
+                    let mut payload_tys: Vec<IrTy> = Vec::new();
+                    for ft in &field_tys {
+                        payload_tys.push(resolve_field_ty(ft, &mut self.tables)?);
+                    }
+                    let mut payloads: Vec<Temp> = Vec::new();
+                    for (i, arg) in args.iter().enumerate() {
+                        let (t, aty) = self.with_expected(
+                            Some(payload_tys[i].clone()),
+                            |s| s.lower_expr_ctx(arg, UseCtx::Move),
+                        )?;
+                        if aty != payload_tys[i] {
+                            return err(format!(
+                                "enum variant `{name}` argument {} has wrong type: expected `{}`, found `{aty}`",
+                                i + 1,
+                                payload_tys[i]
+                            ));
+                        }
+                        // A multi-slot payload field (a struct, a
+                        // tuple) contributes all of its slots.
+                        for s in 0..slot_count(&aty) {
+                            payloads.push(t + s as u32);
+                        }
+                    }
+                    let dest = self.fresh_temp();
+                    self.emit(IrInstr::EnumNewMulti {
+                        dest,
+                        tag,
+                        payloads,
+                    });
+                    let ty = self.enum_ty(enum_name)?;
+                    return Ok((dest, ty));
                 }
                 // Phase 8: a generic function is monomorphized for
                 // this call's argument types.
@@ -4075,23 +8017,24 @@ impl FnLower {
                     // the argument, so `Ok(x)`/`Err(e)`/`None` in
                     // argument position recover their full type.
                     let expected = sig.params.get(i).map(|(_, t)| t.clone());
-                    let (t, _) = self.with_expected(expected, |s| {
+                    let (t, ty) = self.with_expected(expected.clone(), |s| {
                         s.lower_expr_ctx(arg, UseCtx::Move)
                     })?;
-                    arg_temps.push(t);
+                    // B0c (G-29): a `&Vec<T>` argument coerces to a
+                    // `&[T]` parameter (see `coerce_vec_ptr_to_slice`).
+                    let (t, ty) = match &expected {
+                        Some(IrTy::Slice(_)) => {
+                            self.coerce_vec_ptr_to_slice(t, &ty)
+                        }
+                        _ => (t, ty),
+                    };
+                    // B0a: struct/tuple arguments are passed by
+                    // pointer (see `call_arg_temp`).
+                    arg_temps.push(self.call_arg_temp(t, &ty));
                 }
-                let dest = if sig.ret == IrTy::Unit {
-                    None
-                } else {
-                    Some(self.fresh_temp())
-                };
-                self.emit(IrInstr::Call {
-                    dest,
-                    name: name.clone(),
-                    args: arg_temps,
-                });
-                match dest {
-                    Some(d) => Ok((d, sig.ret)),
+                let ret = sig.ret.clone();
+                match self.emit_call_with_ret(&name, &mut arg_temps, &ret) {
+                    Some(v) => Ok(v),
                     None => {
                         let t = self.fresh_temp();
                         self.emit(IrInstr::Const { dest: t, val: 0 });
@@ -4156,11 +8099,15 @@ impl FnLower {
                         IrTy::Box(_)
                         | IrTy::Array(..)
                         | IrTy::Vec(_)
+                        | IrTy::Map(_)
                         | IrTy::Slice(_)
                         | IrTy::Option(_)
-                        | IrTy::Result(_, _) => {
+                        | IrTy::Result(_, _)
+                        | IrTy::Struct { .. }
+                        | IrTy::Tuple(_)
+                        | IrTy::Enum { .. } => {
                             return err(format!(
-                                "cannot print a value of type `{ty}` with `{{}}` in codegen v0.1 (print `*b`, `arr[i]` or `v[i]` instead)"
+                                "cannot print a value of type `{ty}` with `{{}}` in codegen v0.1 (print its fields (`p.x`, `t.0`) instead)"
                             ))
                         }
                     };
@@ -4335,7 +8282,7 @@ mod tests {
 
     fn lower_src(src: &str) -> Result<IrProgram, String> {
         let prog = parser::parse(src).unwrap();
-        lower(&prog)
+        lower(&prog).map_err(|e| e.message)
     }
 
     #[test]
@@ -4389,6 +8336,65 @@ mod tests {
             .iter()
             .any(|i| matches!(i, IrInstr::PrintNewline { stderr: false })));
         assert_eq!(ir.strings.len(), 2); // "a=" and " b="
+    }
+
+    // B0b: string concatenation lowers to a `ferra_str_concat`
+    // call, and `format!` lowers to int/bool conversions plus
+    // concatenations.
+    #[test]
+    fn string_concat_and_format_lower_to_runtime_calls() {
+        let ir = lower_src(
+            "fn main() { let a = String::from(\"x\"); let b = a + \"y\"; let f = format!(\"n={}\", 42); println!(\"{}{}\", b, f); }",
+        )
+        .unwrap();
+        let main = &ir.fns[0];
+        let calls: Vec<&str> = main
+            .instrs
+            .iter()
+            .filter_map(|i| match i {
+                IrInstr::Call { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(calls.contains(&"ferra_str_concat"), "{calls:?}");
+        assert!(calls.contains(&"ferra_int_to_string"), "{calls:?}");
+        assert_eq!(main.ret, IrTy::Unit);
+        // A placeholder/argument mismatch is a lowering error.
+        assert!(lower_src("fn main() { let f = format!(\"{}\", 1, 2); }").is_err());
+    }
+
+    // B0b: `split` lowers to a `Vec::new` plus slice/push
+    // instructions, and `std::fs::write` lowers to a
+    // `ferra_write_to_string` call returning `Result<(), String>`.
+    #[test]
+    fn string_split_and_fs_write_lower() {
+        let ir = lower_src(
+            "fn main() { let s = String::from(\"a,b\"); let v = s.split(\",\"); println!(\"{}\", v.len()); }",
+        )
+        .unwrap();
+        let main = &ir.fns[0];
+        assert!(main
+            .instrs
+            .iter()
+            .any(|i| matches!(i, IrInstr::VecNew { .. })));
+        assert!(main.instrs.iter().any(|i| matches!(
+            i,
+            IrInstr::Call { name, .. } if name == "ferra_str_slice"
+        )));
+        assert!(main.instrs.iter().any(|i| matches!(
+            i,
+            IrInstr::VecPush { .. }
+        )));
+        let ir = lower_src(
+            "fn main() { let r = std::fs::write(\"o.txt\", \"hi\"); match r { Ok(()) => {}, Err(e) => println!(\"{}\", e), } }",
+        )
+        .unwrap();
+        let main = &ir.fns[0];
+        assert_eq!(main.ret, IrTy::Unit);
+        assert!(main.instrs.iter().any(|i| matches!(
+            i,
+            IrInstr::Call { name, .. } if name == "ferra_write_to_string"
+        )));
     }
 
     #[test]
@@ -4467,9 +8473,15 @@ mod tests {
     fn unsupported_constructs_fail_with_clear_errors() {
         let err = lower_src("fn main() { let x = 1.5; }").unwrap_err();
         assert!(err.contains("floating-point"), "{err}");
-        let err = lower_src("struct P { x: i32 } fn main() { let p = P { x: 1 }; }")
-            .unwrap_err();
-        assert!(err.contains("struct literal"), "{err}");
+        // B0a supports struct literals (fields are stored in
+        // declaration order regardless of literal order).
+        let ir =
+            lower_src("struct P { x: i32, y: i32 } fn main() { let p = P { y: 2, x: 1 }; }")
+                .unwrap();
+        assert!(ir.fns[0]
+            .instrs
+            .iter()
+            .any(|i| matches!(i, IrInstr::Const { val: 1, .. })));
         // Phase 5b supports `vec![...]` of i32/bool...
         let ir = lower_src("fn main() { let v = vec![1, 2]; }").unwrap();
         assert!(ir.fns[0]
@@ -4603,14 +8615,77 @@ fn main() {
     }
 
     #[test]
-    fn match_on_user_enum_and_heap_main_are_clear_errors() {
-        let err = lower_src(
-            "enum Shape { Circle(f64), Rect(i32, i32) }\nfn a(s: Shape) -> i32 { match s { Shape::Circle(_) => 1, Shape::Rect(_, _) => 2, } }\nfn main() {}",
+    fn user_enum_match_lowers_and_heap_main_is_a_clear_error() {
+        // B0a: match on a user enum lowers to tag tests
+        // (`EnumTag` + `JumpIf`); the payload is extracted per arm.
+        let ir = lower_src(
+            "enum Shape { Circle(i32), Rect(i32, i32) }\nfn a(s: Shape) -> i32 { match s { Shape::Circle(r) => r, Shape::Rect(_, _) => 2, } }\nfn main() {}",
         )
-        .unwrap_err();
-        assert!(err.contains("Shape"), "{err}");
+        .unwrap();
+        let all: Vec<&IrInstr> = ir
+            .fns
+            .iter()
+            .flat_map(|f| f.instrs.iter())
+            .collect();
+        assert!(
+            all.iter().any(|i| matches!(i, IrInstr::EnumTag { .. })),
+            "no EnumTag"
+        );
+        // The payload is read with `LoadOff` (offset 8 past the
+        // tag), not `EnumPayload`: a user-enum payload may occupy
+        // several slots.
+        assert!(
+            all.iter().any(|i| matches!(i, IrInstr::LoadOff { .. })),
+            "no LoadOff"
+        );
         let err = lower_src("fn main() -> String { String::from(\"x\") }").unwrap_err();
         assert!(err.contains("fn main"), "{err}");
+    }
+
+    #[test]
+    fn struct_tuple_and_enum_construction_lower() {
+        // B0a: a struct is passed by pointer and returned through
+        // the hidden out-pointer (`ret_ptr_temp` is set, fields
+        // move through `LoadOff`/`StoreOff`); a tuple literal
+        // flattens to consecutive slots; a user-enum constructor
+        // emits `EnumNewMulti` with the variant's index as tag.
+        let ir = lower_src(
+            "struct P { x: i32, y: i32 }
+             enum E { A(i32), B(i32, i32) }
+             fn mk(p: P) -> P { return P { x: p.x + 1, y: p.y }; }
+             fn main() { let t = (1, 2); let e = E::B(t.0, t.1); let q = mk(P { x: 1, y: 2 }); }",
+        )
+        .unwrap();
+        let mk = ir.fns.iter().find(|f| f.name == "mk").unwrap();
+        assert!(mk.ret_ptr_temp.is_some(), "mk has no out-pointer");
+        assert!(
+            mk.instrs
+                .iter()
+                .any(|i| matches!(i, IrInstr::LoadOff { .. })),
+            "no LoadOff in mk"
+        );
+        assert!(
+            mk.instrs
+                .iter()
+                .any(|i| matches!(i, IrInstr::StoreOff { .. })),
+            "no StoreOff in mk"
+        );
+        let all: Vec<&IrInstr> = ir
+            .fns
+            .iter()
+            .flat_map(|f| f.instrs.iter())
+            .collect();
+        assert!(
+            all.iter().any(|i| matches!(
+                i,
+                IrInstr::EnumNewMulti { tag: 1, .. }
+            )),
+            "no EnumNewMulti for E::B"
+        );
+        assert!(
+            all.iter().any(|i| matches!(i, IrInstr::Call { .. })),
+            "no Call for mk"
+        );
     }
 
     #[test]
@@ -4767,6 +8842,89 @@ fn main() {
     }
 
     #[test]
+    fn hashmap_lowers_to_header_box_and_chain_ops() {
+        // B0c (G-10): a map lowers to an `EnumNewMulti` header box
+        // with `VecNew` buckets, and its operations lower to IR
+        // sequences over the header's `Vec`s (no new instructions).
+        let ir = lower_src(
+            "fn main() {
+                let mut m: HashMap<String, i32> = HashMap::new();
+                m.insert(\"a\", 1);
+                let v = m.get(\"a\");
+                let c = m.contains(\"a\");
+                let r = m.remove(\"a\");
+                println!(\"{} {} {}\", m.len(), c, r);
+            }",
+        )
+        .unwrap();
+        let main = ir.fns.iter().find(|f| f.name == "main").unwrap();
+        assert!(main.instrs.iter().any(|i| matches!(
+            i,
+            IrInstr::EnumNewMulti { .. }
+        )));
+        assert!(main.instrs.iter().any(|i| matches!(
+            i,
+            IrInstr::Bin {
+                op: IrBinOp::StrEq,
+                ..
+            }
+        )));
+        assert!(main.instrs.iter().any(|i| matches!(
+            i,
+            IrInstr::EnumNew { tag: 1, .. }
+        )));
+        // A `HashMap` of an unsupported value type is a clear
+        // codegen error, not a miscompile.
+        let err = lower_src(
+            "fn main() { let m: HashMap<String, Vec<i32>> = HashMap::new(); }",
+        )
+        .unwrap_err();
+        assert!(err.contains("HashMap<String, Vec"), "{err}");
+        let err = lower_src(
+            "fn main() { let m: HashMap<i32, i32> = HashMap::new(); }",
+        )
+        .unwrap_err();
+        assert!(err.contains("keys must be `String`"), "{err}");
+    }
+
+    #[test]
+    fn codegen_errors_carry_source_locations() {
+        // B0c (G-35): a codegen rejection reports the enclosing
+        // statement's line (and the function's line for a
+        // signature-level rejection), not just the message.
+        let lower_loc = |src: &str| {
+            let prog = parser::parse(src).unwrap();
+            lower(&prog).unwrap_err()
+        };
+        // Unsupported type in a `let` on line 2.
+        let err = lower_loc("fn main() {\n    let v: Vec<Vec<i32>> = Vec::new();\n}");
+        assert_eq!(err.line, 2, "{err:?}");
+        assert_eq!(err.col, 1, "{err:?}");
+        assert!(err.message.contains("Vec<Vec"), "{err:?}");
+        // A float literal on line 3, inside a nested block.
+        let err = lower_loc(
+            "fn main() {\n    if true {\n        let x = 1.5;\n    }\n}",
+        );
+        assert_eq!(err.line, 3, "{err:?}");
+        assert!(err.message.contains("floating-point"), "{err:?}");
+        // An unsupported construct in a helper fn on line 5, not in
+        // `main` — the location is the construct's, not the entry
+        // point's.
+        let err = lower_loc(
+            "fn helper() -> i32 {\n    let a = [1, 2, 3];\n    a[0]\n}\nfn main() {\n    let v: Vec<Vec<i32>> = Vec::new();\n}",
+        );
+        assert_eq!(err.line, 6, "{err:?}");
+        // A signature-level rejection reports the fn's line.
+        let err = lower_loc("fn f(x: f64) -> i32 { 0 }\nfn main() {}");
+        assert_eq!(err.line, 1, "{err:?}");
+        assert!(err.message.contains("f64"), "{err:?}");
+        // A missing `fn main` has no location (line 0).
+        let err = lower_loc("fn f() {}");
+        assert_eq!(err.line, 0, "{err:?}");
+        assert!(err.message.contains("no `fn main`"), "{err:?}");
+    }
+
+    #[test]
     fn slice_from_vec_and_array_lowers() {
         let ir = lower_src(
             "fn sum(s: &[i32]) -> i32 { s[0] }
@@ -4801,9 +8959,22 @@ fn main() {
             "{}",
             format!("{ir}")
         );
-        // `&Vec<T>` as a written type is rejected, not miscompiled.
-        let err = lower_src("fn f(v: &Vec<i32>) -> i32 { 0 } fn main() {}").unwrap_err();
-        assert!(err.contains("&Vec<T>"), "{err}");
+        // B0c (G-29): `&Vec<T>` as a written type is supported now
+        // (a `&self` / `&mut self` method receiver): it lowers to a
+        // pointer to the Vec value's slot.
+        let ir = lower_src("fn f(v: &Vec<i32>) -> i32 { v[0] } fn main() {}").unwrap();
+        let f = ir.fns.iter().find(|f| f.name == "f").unwrap();
+        assert_eq!(
+            f.params,
+            vec![(
+                "v".to_string(),
+                IrTy::Ptr(Box::new(IrTy::Vec(Box::new(IrTy::Int))))
+            )]
+        );
+        assert!(f.instrs.iter().any(|i| matches!(
+            i,
+            IrInstr::VecIndexAddr { .. }
+        )));
     }
 
     #[test]

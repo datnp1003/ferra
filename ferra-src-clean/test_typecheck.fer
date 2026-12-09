@@ -1,0 +1,366 @@
+// Test driver for the B4 Ferra typechecker + exhaustiveness
+// (types_ty.fer, types_typecheck.fer, types_exhaust.fer).
+//
+// Runs the Ferra typechecker over:
+//   - the 14 valid programs (must typecheck OK),
+//   - ProgramInfo spot-checks (fn signatures, struct/enum
+//     definitions, var types),
+//   - the 3 tests/type_errors fixtures (message + line must
+//     match the Rust compiler oracle; the Ferra checker also
+//     reports the real column, where the Rust checker always
+//     reports column 1),
+//   - the 21 tests/ownership_errors files (borrow errors, not
+//     type errors — they must all PASS typechecking),
+//   - 15 synthetic error cases in ferra-src/typecheck_cases/
+//     (message + line must match the Rust oracle) and 2 valid
+//     `?` cases.
+//
+// Usage: `ferra run ferra-src/test_typecheck.fer`
+// Exit code 0 when every case passes, 1 otherwise.
+mod modules_loader;
+mod types_typecheck;
+
+// Load a program and typecheck it. A load failure is reported
+// as a failed ProgramInfo carrying the load error.
+fn check_path(path: String) -> ProgramInfo {
+    let prog = loader_load_program(path);
+    if !prog.ok {
+        let em = format!("{}", prog.err_message);
+        let ef = format!("{}", prog.err_file);
+        let el = prog.err_line;
+        let ec = prog.err_col;
+        let tys: Vec<i32> = Vec::new();
+        let tych: Vec<i32> = Vec::new();
+        let ss: Vec<String> = Vec::new();
+        let ch: Vec<i32> = Vec::new();
+        let defs: Vec<i32> = Vec::new();
+        let vartypes: Vec<i32> = Vec::new();
+        return tc_info_new(false, em, ef, el, ec, tys, tych, ss, ch, defs, vartypes);
+    }
+    return typecheck_check_with_info(&prog);
+}
+
+// Join a list of names for a failure message (codegen v0.1
+// supports only `{}` placeholders, so there is no `{:?}`).
+fn join_names(names: &Vec<String>) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < names.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let part = format!("{}", names[i]);
+        out.push_str(&part);
+        i += 1;
+    }
+    return out;
+}
+
+fn expect_ok(path: String, test_name: &str) -> bool {
+    let info = check_path(path);
+    if info.ok {
+        println!("PASS {}", test_name);
+        return true;
+    }
+    println!("FAIL {}: expected ok, got {} at {}:{}:{}", test_name, info.err_message, info.err_file, info.err_line, info.err_col);
+    return false;
+}
+
+// The expected message and line must match the Rust compiler
+// oracle (`ferra check`). The column is only printed, not
+// compared: the Rust checker always reports column 1, while
+// the Ferra checker reports the real column.
+fn expect_err(path: String, msg: &str, line: i32, test_name: &str) -> bool {
+    let info = check_path(path);
+    if info.ok {
+        println!("FAIL {}: expected error, got ok", test_name);
+        return false;
+    }
+    let mut ok = true;
+    if info.err_message != msg {
+        println!("FAIL {}: message \"{}\" != \"{}\"", test_name, info.err_message, msg);
+        ok = false;
+    }
+    if info.err_line != line {
+        println!("FAIL {}: line {} != {}", test_name, info.err_line, line);
+        ok = false;
+    }
+    if ok {
+        println!("PASS {} (col {})", test_name, info.err_col);
+        return true;
+    }
+    return false;
+}
+
+// fib: `fn fib(n: i32) -> i32`, param `n: i32` at depth 1.
+fn check_fib_info() -> bool {
+    let info = check_path("tests/fib.fer".to_string());
+    if !info.ok {
+        println!("FAIL info-fib: unexpected error {}", info.err_message);
+        return false;
+    }
+    let f = tc_info_fn(&info, "fib");
+    if f < 0 {
+        println!("FAIL info-fib: no fn fib");
+        return false;
+    }
+    let mut ok = true;
+    if tc_info_fn_nparams(&info, f) != 1 {
+        println!("FAIL info-fib: nparams {} != 1", tc_info_fn_nparams(&info, f));
+        ok = false;
+    }
+    if tc_info_fn_param_name(&info, f, 0) != "n" {
+        println!("FAIL info-fib: param 0 name {}", tc_info_fn_param_name(&info, f, 0));
+        ok = false;
+    }
+    let pty = tc_info_fn_param_ty(&info, f, 0);
+    if tc_info_ty_string(&info, pty) != "i32" {
+        println!("FAIL info-fib: param 0 type {}", tc_info_ty_string(&info, pty));
+        ok = false;
+    }
+    let rt = tc_info_fn_ret(&info, f);
+    if tc_info_ty_string(&info, rt) != "i32" {
+        println!("FAIL info-fib: return type {}", tc_info_ty_string(&info, rt));
+        ok = false;
+    }
+    let vt = tc_info_var_ty(&info, "fib", "n", 1);
+    if vt < 0 {
+        println!("FAIL info-fib: no var type for fib::n at depth 1");
+        ok = false;
+    } else if tc_info_ty_string(&info, vt) != "i32" {
+        println!("FAIL info-fib: var n type {}", tc_info_ty_string(&info, vt));
+        ok = false;
+    }
+    if ok {
+        println!("PASS info-fib");
+    }
+    return ok;
+}
+
+// struct_values: Point { x: i32, y: i32 }; sum_p(p: &Point).
+fn check_struct_values_info() -> bool {
+    let info = check_path("tests/struct_values.fer".to_string());
+    if !info.ok {
+        println!("FAIL info-struct-values: unexpected error {}", info.err_message);
+        return false;
+    }
+    let mut ok = true;
+    let fields = tc_info_struct_fields(&info, "Point");
+    if fields.len() != 2 || format!("{}", fields[0]) != "x" || format!("{}", fields[1]) != "y" {
+        println!("FAIL info-struct-values: Point fields [{}]", join_names(&fields));
+        ok = false;
+    }
+    let xt = tc_info_struct_field_ty(&info, "Point", "x");
+    if xt < 0 || tc_info_ty_string(&info, xt) != "i32" {
+        println!("FAIL info-struct-values: Point.x type");
+        ok = false;
+    }
+    let f = tc_info_fn(&info, "sum_p");
+    if f < 0 {
+        println!("FAIL info-struct-values: no fn sum_p");
+        ok = false;
+    } else {
+        let pty = tc_info_fn_param_ty(&info, f, 0);
+        if tc_info_ty_string(&info, pty) != "&Point" {
+            println!("FAIL info-struct-values: sum_p param type {}", tc_info_ty_string(&info, pty));
+            ok = false;
+        }
+    }
+    if ok {
+        println!("PASS info-struct-values");
+    }
+    return ok;
+}
+
+// generic_structs: Pair<T> { a: T, b: T }; make_pair -> Pair<i32>.
+fn check_generic_structs_info() -> bool {
+    let info = check_path("tests/generic_structs.fer".to_string());
+    if !info.ok {
+        println!("FAIL info-generic-structs: unexpected error {}", info.err_message);
+        return false;
+    }
+    let mut ok = true;
+    let fields = tc_info_struct_fields(&info, "Pair");
+    if fields.len() != 2 || format!("{}", fields[0]) != "a" || format!("{}", fields[1]) != "b" {
+        println!("FAIL info-generic-structs: Pair fields [{}]", join_names(&fields));
+        ok = false;
+    }
+    let at = tc_info_struct_field_ty(&info, "Pair", "a");
+    if at < 0 || tc_info_ty_string(&info, at) != "T" {
+        println!("FAIL info-generic-structs: Pair.a type");
+        ok = false;
+    }
+    let f = tc_info_fn(&info, "make_pair");
+    if f < 0 {
+        println!("FAIL info-generic-structs: no fn make_pair");
+        ok = false;
+    } else {
+        let rt = tc_info_fn_ret(&info, f);
+        if tc_info_ty_string(&info, rt) != "Pair<i32>" {
+            println!("FAIL info-generic-structs: make_pair return type {}", tc_info_ty_string(&info, rt));
+            ok = false;
+        }
+    }
+    if ok {
+        println!("PASS info-generic-structs");
+    }
+    return ok;
+}
+
+// user_enums: Shape { Circle, Rect, Named }; color_code(c: Color).
+fn check_user_enums_info() -> bool {
+    let info = check_path("tests/user_enums.fer".to_string());
+    if !info.ok {
+        println!("FAIL info-user-enums: unexpected error {}", info.err_message);
+        return false;
+    }
+    let mut ok = true;
+    let variants = tc_info_enum_variants(&info, "Shape");
+    if variants.len() != 3 || format!("{}", variants[0]) != "Circle" || format!("{}", variants[1]) != "Rect" || format!("{}", variants[2]) != "Named" {
+        println!("FAIL info-user-enums: Shape variants [{}]", join_names(&variants));
+        ok = false;
+    }
+    let f = tc_info_fn(&info, "color_code");
+    if f < 0 {
+        println!("FAIL info-user-enums: no fn color_code");
+        ok = false;
+    } else {
+        let pty = tc_info_fn_param_ty(&info, f, 0);
+        if tc_info_ty_string(&info, pty) != "Color" {
+            println!("FAIL info-user-enums: color_code param type {}", tc_info_ty_string(&info, pty));
+            ok = false;
+        }
+    }
+    if ok {
+        println!("PASS info-user-enums");
+    }
+    return ok;
+}
+
+// hashmap: lookup(m: &HashMap<String, i32>); main's `m` is a
+// HashMap<String, i32> at depth 2; make_map -> HashMap<String, String>.
+fn check_hashmap_info() -> bool {
+    let info = check_path("tests/hashmap.fer".to_string());
+    if !info.ok {
+        println!("FAIL info-hashmap: unexpected error {}", info.err_message);
+        return false;
+    }
+    let mut ok = true;
+    let f = tc_info_fn(&info, "lookup");
+    if f < 0 {
+        println!("FAIL info-hashmap: no fn lookup");
+        ok = false;
+    } else {
+        let pty = tc_info_fn_param_ty(&info, f, 0);
+        if tc_info_ty_string(&info, pty) != "&HashMap<String, i32>" {
+            println!("FAIL info-hashmap: lookup param type {}", tc_info_ty_string(&info, pty));
+            ok = false;
+        }
+    }
+    let vt = tc_info_var_ty(&info, "main", "m", 2);
+    if vt < 0 {
+        println!("FAIL info-hashmap: no var type for main::m at depth 2");
+        ok = false;
+    } else if tc_info_ty_string(&info, vt) != "HashMap<String, i32>" {
+        println!("FAIL info-hashmap: main::m type {}", tc_info_ty_string(&info, vt));
+        ok = false;
+    }
+    let g = tc_info_fn(&info, "make_map");
+    if g < 0 {
+        println!("FAIL info-hashmap: no fn make_map");
+        ok = false;
+    } else {
+        let rt = tc_info_fn_ret(&info, g);
+        if tc_info_ty_string(&info, rt) != "HashMap<String, String>" {
+            println!("FAIL info-hashmap: make_map return type {}", tc_info_ty_string(&info, rt));
+            ok = false;
+        }
+    }
+    if ok {
+        println!("PASS info-hashmap");
+    }
+    return ok;
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+    let mut failed = 0;
+
+    // Valid programs (must typecheck OK).
+    if expect_ok("tests/fib.fer".to_string(), "valid-fib") { passed += 1; } else { failed += 1; }
+    if expect_ok("examples/hello.fer".to_string(), "valid-hello") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/fizzbuzz.fer".to_string(), "valid-fizzbuzz") { passed += 1; } else { failed += 1; }
+    if expect_ok("examples/wc.fer".to_string(), "valid-wc") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/struct_values.fer".to_string(), "valid-struct-values") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/user_enums.fer".to_string(), "valid-user-enums") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/tuples.fer".to_string(), "valid-tuples") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/generic_structs.fer".to_string(), "valid-generic-structs") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/hashmap.fer".to_string(), "valid-hashmap") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/string_build.fer".to_string(), "valid-string-build") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/string_methods.fer".to_string(), "valid-string-methods") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/impl_methods.fer".to_string(), "valid-impl-methods") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/generics.fer".to_string(), "valid-generics") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership.fer".to_string(), "valid-ownership") { passed += 1; } else { failed += 1; }
+
+    // ProgramInfo spot-checks.
+    if check_fib_info() { passed += 1; } else { failed += 1; }
+    if check_struct_values_info() { passed += 1; } else { failed += 1; }
+    if check_generic_structs_info() { passed += 1; } else { failed += 1; }
+    if check_user_enums_info() { passed += 1; } else { failed += 1; }
+    if check_hashmap_info() { passed += 1; } else { failed += 1; }
+
+    // Rust oracle: tests/type_errors (message + line match).
+    if expect_err("tests/type_errors/assign_immutable.fer".to_string(), "cannot assign to immutable variable `x`", 3, "oracle-assign-immutable") { passed += 1; } else { failed += 1; }
+    if expect_err("tests/type_errors/mismatch.fer".to_string(), "mismatched types in `let x`: expected `i32`, found `&str`", 2, "oracle-mismatch") { passed += 1; } else { failed += 1; }
+    if expect_err("tests/type_errors/unknown_var.fer".to_string(), "unknown variable `nosuchvar`", 2, "oracle-unknown-var") { passed += 1; } else { failed += 1; }
+
+    // Borrow errors, not type errors: all must PASS typechecking.
+    if expect_ok("tests/ownership_errors/assign_while_borrowed.fer".to_string(), "own-assign-while-borrowed") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/borrow_of_moved.fer".to_string(), "own-borrow-of-moved") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/borrow_outlives_owner.fer".to_string(), "own-borrow-outlives-owner") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/dangling_return.fer".to_string(), "own-dangling-return") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/dangling_return_stmt.fer".to_string(), "own-dangling-return-stmt") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/double_mut_borrow.fer".to_string(), "own-double-mut-borrow") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/immut_and_mut.fer".to_string(), "own-immut-and-mut") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/move_in_loop.fer".to_string(), "own-move-in-loop") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/move_out_of_borrow.fer".to_string(), "own-move-out-of-borrow") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/move_out_of_index.fer".to_string(), "own-move-out-of-index") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/move_while_borrowed.fer".to_string(), "own-move-while-borrowed") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/mut_and_immut.fer".to_string(), "own-mut-and-immut") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/push_while_borrowed.fer".to_string(), "own-push-while-borrowed") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/return_borrow_of_local.fer".to_string(), "own-return-borrow-of-local") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/return_slice_of_vec.fer".to_string(), "own-return-slice-of-vec") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/slice_use_after_move.fer".to_string(), "own-slice-use-after-move") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/store_temporary_borrow.fer".to_string(), "own-store-temporary-borrow") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/use_after_move.fer".to_string(), "own-use-after-move") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/use_after_move_call.fer".to_string(), "own-use-after-move-call") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/use_while_mut_borrowed.fer".to_string(), "own-use-while-mut-borrowed") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership_errors/vec_use_after_move.fer".to_string(), "own-vec-use-after-move") { passed += 1; } else { failed += 1; }
+
+    // Synthetic error cases (message + line match the Rust oracle).
+    if expect_err("ferra-src/typecheck_cases/mismatch.fer".to_string(), "mismatched types in `let x`: expected `i32`, found `&str`", 3, "synth-mismatch") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/unknown_var.fer".to_string(), "unknown variable `nosuchvar`", 3, "synth-unknown-var") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/unknown_fn.fer".to_string(), "unknown function `nosuchfn`", 3, "synth-unknown-fn") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/wrong_arg_count.fer".to_string(), "function `add` takes 2 argument(s), got 1", 7, "synth-wrong-arg-count") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/wrong_arg_type.fer".to_string(), "argument to `add` has wrong type: expected `i32`, found `&str`", 7, "synth-wrong-arg-type") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/if_not_bool.fer".to_string(), "`if` condition must be `bool`, found `i32`", 3, "synth-if-not-bool") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/return_mismatch.fer".to_string(), "return type mismatch: expected `i32`, found `&str`", 3, "synth-return-mismatch") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/no_field.fer".to_string(), "struct `Point` has no field `z`", 6, "synth-no-field") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/bad_index.fer".to_string(), "cannot index a value of type `i32`", 4, "synth-bad-index") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/bad_deref.fer".to_string(), "cannot dereference a value of type `i32`; only references and `Box<T>` can be dereferenced", 4, "synth-bad-deref") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/nonexhaust_enum.fer".to_string(), "non-exhaustive match on `Color`: missing variant(s) `Blue` — add arms for them or a `_` arm", 6, "synth-nonexhaust-enum") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/nonexhaust_bool.fer".to_string(), "non-exhaustive match on `bool`: missing `false` — add an arm for it or a `_` arm", 4, "synth-nonexhaust-bool") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/nonexhaust_option.fer".to_string(), "non-exhaustive match on `Option<T>`: missing `None` — add arms for them or a `_` arm", 4, "synth-nonexhaust-option") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/try_in_main.fer".to_string(), "cannot use `?` on `Result<T, E>` in a function returning `()`; `?` needs the enclosing function to return `Result<_, E>` with the same error type", 4, "synth-try-in-main") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/try_wrong_result.fer".to_string(), "cannot use `?` on `Result<T, i32>` in a function returning `Result<U, String>`; the error types must match", 5, "synth-try-wrong-result") { passed += 1; } else { failed += 1; }
+
+    // Synthetic valid cases: `?` in a compatible Result/Option fn.
+    if expect_ok("ferra-src/typecheck_cases/try_ok.fer".to_string(), "synth-try-ok") { passed += 1; } else { failed += 1; }
+    if expect_ok("ferra-src/typecheck_cases/try_option_ok.fer".to_string(), "synth-try-option-ok") { passed += 1; } else { failed += 1; }
+
+    println!("typecheck tests: {} passed, {} failed", passed, failed);
+    if failed > 0 {
+        return 1;
+    }
+    return 0;
+}

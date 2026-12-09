@@ -1,0 +1,709 @@
+// ast/ast.fer  (STRUCTURE.md §1.2, §1.4)
+//
+// Flat-layout note: the canonical tree layout is `ast/ast.fer`;
+// the buildable file is the flat `ferra-src/ast_ast.fer`
+// (STRUCTURE.md §1.1) — see the header of `common_span.fer`.
+//
+// The AST. Every node type of the language, each carrying a Span
+// (file, line, col) — the rebuild's fix for the Rust AST, which
+// stores a line on most nodes, a column only on `FnItem`, and no
+// file at all. This file mirrors `src/ast.rs` node for node
+// (Item / FnItem / Param / StructItem / EnumItem / ConstItem /
+// Type / Stmt / AssignOp / Expr / MatchArm / Pattern / BinOp /
+// UnOp) plus the `type_to_string` / `type_mangle` /
+// `method_fn_name` helpers.
+//
+// REPRESENTATION — FLAT ARENA, NOT ENUMS (B2 design decision,
+// forced by verified v1.1 codegen limits; see BOOTSTRAP.md
+// B0a/B0b/B0c and the B1 report):
+//   * Recursive enums are rejected by codegen: `enum Expr {
+//     Bin(Expr, Expr) }` fails with "recursive enums are not
+//     supported in B0a; use an index instead of nesting the type
+//     directly" (verified 2026-12-08, /tmp/cap/p4.fer).
+//   * `Vec<Enum>` / `Vec<Struct>` are rejected by codegen:
+//     `Vec<E>` fails with "type `Vec<E>` is not supported in
+//     codegen v0.1 (Phase 7 supports `Vec<i32>`, `Vec<bool>` and
+//     `Vec<String>` only)" (verified, /tmp/cap/p6.fer).
+//   * A struct cannot be a `Result` payload, so stages return a
+//     result struct with an embedded first-error channel
+//     (`ParseResult`, exactly like B1's `LexResult`), never
+//     `Result<Program, CompileError>`.
+//   Hence the AST is ONE flat node table (`nodes: Vec<i32>`,
+//   fixed stride of 12 `i32` slots per node) plus a shared child
+//   list (`children: Vec<i32>`) and a shared string table
+//   (`strs: Vec<String>`). A node is identified by its INDEX in
+//   the table; child nodes are referenced by index, never nested.
+//   Node kinds are `i32` discriminant codes (ranges below), and
+//   every node carries its span (line/col; the file lives once
+//   in `ParseResult.file`, as in B1's `LexResult`).
+//   `Vec<struct>` is avoided everywhere: `FnItem.params` is a
+//   list of (name-string, type-node) PAIRS in `children`, not a
+//   `Vec<Param>`; `StructItem.fields`, `EnumItem` variants,
+//   `MatchArm`s and struct-literal fields are the same kind of
+//   flat pair/triple list. `Option<Type>` / `Option<Expr>` are
+//   `-1` node indices, never `Option<struct/enum>` values.
+//
+// ARENA MUTATION RULES (verified against the v1.1 compiler,
+// 2026-12-08 — do NOT "simplify" these away):
+//   * The arena Vecs are plain LOCAL variables in the driver,
+//     threaded through parser functions as `&mut Vec<i32>` /
+//     `&mut Vec<String>` parameters. A `&mut` parameter MOVES
+//     when passed on as a plain argument, so every forwarding
+//     call site MUST use an explicit reborrow (`&mut *v`);
+//     `inner(v, ...)` twice in one function is a borrowck error
+//     ("use of moved value `v`", /tmp/cap/p12.fer), while
+//     `inner(&mut *v, ...)` works (/tmp/cap/p14.fer).
+//   * NEVER store the arena Vecs in a struct and mutate them
+//     through it: `Vec::push` on a struct's `Vec` field corrupts
+//     the field (the push itself runs, but a later read of the
+//     field segfaults — /tmp/cap/p11k.fer). This is BUG-4 (new,
+//     reported in the B2 report with a minimal repro).
+//   * NEVER mutate through a `&mut Struct` parameter: a direct
+//     field store is a compile error ("cannot assign to
+//     immutable variable `a`", /tmp/cap/p8a.fer), and rebinding
+//     it (`let mut b = a;`) then reading/mutating through `b`
+//     segfaults at runtime (/tmp/cap/p8b.fer, p10.fer). This is
+//     BUG-3 (new, reported in the B2 report).
+//   * `match` on a struct's enum field segfaults (BUG-1, B1
+//     report): bind the field to a local first. This file has
+//     no enums in structs, so the rule bites only in consumers
+//     that match on a node's kind — they must use the `i32`
+//     kind code accessors below, never a match on an enum.
+//   * `&` of a `String` field through a borrowed struct
+//     miscompiles (BUG-2, B1 report): copy such fields with
+//     `format!("{}", r.field)`, never `str_copy(&r.field)`.
+//   * The borrow checker rejects a move on any path followed by
+//     later use: parse functions use single-exit-point style
+//     (one `return` per function where a move is involved) and
+//     check the error flag in the state Vec (`st[1]`) after
+//     every sub-call instead of early-returning a moved value.
+//
+// PARSER STATE (`st: &mut Vec<i32>`, 7 slots, owned by the
+// driver; slot constants below):
+//   0 pos — index of the next token in the LexResult stream.
+//   1 ok — 1 while parsing succeeds, 0 after the first error.
+//   2 err_line, 3 err_col — position of the first error.
+//   4 gt_pending — 1 when a `>>` token was split and one
+//     synthetic `>` is still pending (see `parse_expect_gt`).
+//   5 gt_line, 6 gt_col — position of the pending `>`.
+// The first-error MESSAGE lives in `strs[0]` (reserved slot:
+// the driver pushes `""` there before parsing; node string
+// payloads therefore always have index >= 1). `st` reads/writes
+// go through `Vec` indexing, which works through `&mut` params
+// (verified, /tmp/cap/p15.fer).
+//
+// NODE LAYOUT — one node = 12 consecutive `i32` slots in
+// `nodes` (stride `AST_STRIDE`):
+//   [0] kind   — node kind code (ranges below)
+//   [1] text   — index into `strs`, or -1 (name / literal text)
+//   [2] ch     — char code (Char expr), bool 0/1 (Bool expr,
+//              Let mutable, public flag), or -1
+//   [3] i0     — operator code (Binary/Unary/Assign), array
+//              size (-1 = none), Range inclusive 0/1,
+//              type-params length (Fn/Struct items)
+//   [4] a      — first child node index, or -1
+//   [5] b      — second child node index, or -1
+//   [6] c      — third child node index / body-list length
+//              (Fn items), or -1
+//   [7] d      — body-list start (Fn items) / type-params
+//              start (Fn/Struct items), or -1
+//   [8] lst    — start of this node's child list in `children`
+//   [9] llen   — length of that child list
+//   [10] line  — span line (1-based, start of the node)
+//   [11] col   — span column (1-based, start of the node)
+// Per-kind field use (mirrors `src/ast.rs`):
+//   Expr Int/Float/Str/Ident: text = literal/name.
+//   Expr Char: ch = code. Expr Bool: ch = 0/1.
+//   Expr Binary: i0 = BinOp code, a = left, b = right.
+//   Expr Unary: i0 = UnOp code, a = expr.
+//   Expr Call: a = callee, lst/llen = arg node indices.
+//   Expr Index: a = base, b = index.
+//   Expr StructLit: text = name, lst/llen = PAIRS (name
+//     `strs` idx, value node idx).
+//   Expr Field: a = base, text = field name.
+//   Expr If: a = cond, lst/llen = then stmts, b = else expr
+//     (-1 = none).
+//   Expr Block/Loop: lst/llen = stmt node indices.
+//   Expr While: a = cond, lst/llen = stmts.
+//   Expr For: text = var name, a = iter, lst/llen = stmts.
+//   Expr Match: a = scrutinee, lst/llen = PAIRS (pattern node
+//     idx, body expr node idx).
+//   Expr Array/Tuple: lst/llen = element node indices.
+//   Expr Cast: a = expr, b = type node idx.
+//   Expr Try: a = expr.
+//   Expr Range: a = start, b = end, i0 = inclusive 0/1.
+//   Stmt Let: text = name, ch = mutable 0/1, a = value expr
+//     (-1 = none), b = type node (-1 = none).
+//   Stmt Return: a = expr (-1 = none).
+//   Stmt Break/Continue: no payload.
+//   Stmt ExprStmt: a = expr, ch = has_semicolon 0/1.
+//   Stmt Assign: a = target expr, b = value expr,
+//     i0 = AssignOp code.
+//   Type Unit: no payload.
+//   Type Named: text = name, lst/llen = arg type node indices.
+//   Type Ref: ch = mutable 0/1, a = inner type node idx.
+//   Type Array: a = inner, i0 = size (-1 = no size — never
+//     used; unsized arrays are Type Slice).
+//   Type Slice: a = inner.
+//   Type Tuple: lst/llen = element type node indices.
+//   Pattern Wildcard: no payload.
+//   Pattern Ident: text = name.
+//   Pattern Int: text = literal.
+//   Pattern Bool: ch = 0/1.
+//   Pattern Tuple: lst/llen = pattern node indices.
+//   Pattern EnumVariant: text = name, lst/llen = arg pattern
+//     node indices.
+//   Item Fn: text = name, ch = public 0/1, a = return type
+//     node (-1 = none), lst/llen = param PAIRS (name `strs`
+//     idx, type node idx), b = body-list start, c = body-list
+//     len, d = type-params start, i0 = type-params len.
+//   Item Struct: text = name, ch = public, lst/llen = field
+//     PAIRS (name `strs` idx, type node idx), d = type-params
+//     start, i0 = type-params len.
+//   Item Enum: text = name, ch = public, lst/llen = variant
+//     TRIPLES (name `strs` idx, fields start in `children`,
+//     fields len).
+//   Item Const: text = name, ch = public, a = value expr,
+//     b = type node (-1 = none).
+//   Item Mod: text = name, ch = public.
+//   Item Impl: text = trait-name `strs` idx (-1 = none),
+//     ch = public, a = target type node, lst/llen = method
+//     item node indices.
+//   Item Trait: text = name, ch = public, lst/llen = method
+//     item node indices (kind TraitMethod).
+//   Item TraitMethod: same layout as Item Fn, body empty
+//     (b = 0, c = 0).
+
+mod common_span;
+mod common_diag;
+mod lexer_token;
+mod lexer_lexer;
+
+// ---------- constants ----------
+
+pub const AST_STRIDE: i32 = 12;
+
+// Parser state slots in `st` (see header).
+pub const AST_ST_POS: i32 = 0;
+pub const AST_ST_OK: i32 = 1;
+pub const AST_ST_ERR_LINE: i32 = 2;
+pub const AST_ST_ERR_COL: i32 = 3;
+pub const AST_ST_GT_PENDING: i32 = 4;
+pub const AST_ST_GT_LINE: i32 = 5;
+pub const AST_ST_GT_COL: i32 = 6;
+
+// Expr kind codes.
+pub const AST_EXPR_INT: i32 = 0;
+pub const AST_EXPR_FLOAT: i32 = 1;
+pub const AST_EXPR_STR: i32 = 2;
+pub const AST_EXPR_CHAR: i32 = 3;
+pub const AST_EXPR_BOOL: i32 = 4;
+pub const AST_EXPR_IDENT: i32 = 5;
+pub const AST_EXPR_BINARY: i32 = 6;
+pub const AST_EXPR_UNARY: i32 = 7;
+pub const AST_EXPR_CALL: i32 = 8;
+pub const AST_EXPR_INDEX: i32 = 9;
+pub const AST_EXPR_STRUCT: i32 = 10;
+pub const AST_EXPR_FIELD: i32 = 11;
+pub const AST_EXPR_IF: i32 = 12;
+pub const AST_EXPR_BLOCK: i32 = 13;
+pub const AST_EXPR_LOOP: i32 = 14;
+pub const AST_EXPR_WHILE: i32 = 15;
+pub const AST_EXPR_FOR: i32 = 16;
+pub const AST_EXPR_MATCH: i32 = 17;
+pub const AST_EXPR_ARRAY: i32 = 18;
+pub const AST_EXPR_TUPLE: i32 = 19;
+pub const AST_EXPR_CAST: i32 = 20;
+pub const AST_EXPR_TRY: i32 = 21;
+pub const AST_EXPR_RANGE: i32 = 22;
+
+// Stmt kind codes.
+pub const AST_STMT_LET: i32 = 100;
+pub const AST_STMT_RETURN: i32 = 101;
+pub const AST_STMT_BREAK: i32 = 102;
+pub const AST_STMT_CONTINUE: i32 = 103;
+pub const AST_STMT_EXPR: i32 = 104;
+pub const AST_STMT_ASSIGN: i32 = 105;
+
+// Type kind codes.
+pub const AST_TYPE_UNIT: i32 = 200;
+pub const AST_TYPE_NAMED: i32 = 201;
+pub const AST_TYPE_REF: i32 = 202;
+pub const AST_TYPE_ARRAY: i32 = 203;
+pub const AST_TYPE_SLICE: i32 = 204;
+pub const AST_TYPE_TUPLE: i32 = 205;
+
+// Pattern kind codes.
+pub const AST_PAT_WILDCARD: i32 = 300;
+pub const AST_PAT_IDENT: i32 = 301;
+pub const AST_PAT_INT: i32 = 302;
+pub const AST_PAT_BOOL: i32 = 303;
+pub const AST_PAT_TUPLE: i32 = 304;
+pub const AST_PAT_VARIANT: i32 = 305;
+
+// Item kind codes.
+pub const AST_ITEM_FN: i32 = 400;
+pub const AST_ITEM_STRUCT: i32 = 401;
+pub const AST_ITEM_ENUM: i32 = 402;
+pub const AST_ITEM_CONST: i32 = 403;
+pub const AST_ITEM_MOD: i32 = 404;
+pub const AST_ITEM_IMPL: i32 = 405;
+pub const AST_ITEM_TRAIT: i32 = 406;
+pub const AST_ITEM_TRAIT_METHOD: i32 = 407;
+
+// BinOp codes (mirrors `src/ast.rs` BinOp order).
+pub const AST_BIN_ADD: i32 = 0;
+pub const AST_BIN_SUB: i32 = 1;
+pub const AST_BIN_MUL: i32 = 2;
+pub const AST_BIN_DIV: i32 = 3;
+pub const AST_BIN_MOD: i32 = 4;
+pub const AST_BIN_EQ: i32 = 5;
+pub const AST_BIN_NOTEQ: i32 = 6;
+pub const AST_BIN_LT: i32 = 7;
+pub const AST_BIN_LTEQ: i32 = 8;
+pub const AST_BIN_GT: i32 = 9;
+pub const AST_BIN_GTEQ: i32 = 10;
+pub const AST_BIN_AND: i32 = 11;
+pub const AST_BIN_OR: i32 = 12;
+pub const AST_BIN_BITAND: i32 = 13;
+pub const AST_BIN_BITOR: i32 = 14;
+pub const AST_BIN_BITXOR: i32 = 15;
+pub const AST_BIN_SHL: i32 = 16;
+pub const AST_BIN_SHR: i32 = 17;
+
+// UnOp codes (mirrors `src/ast.rs` UnOp order).
+pub const AST_UN_NEG: i32 = 0;
+pub const AST_UN_NOT: i32 = 1;
+pub const AST_UN_DEREF: i32 = 2;
+pub const AST_UN_REF: i32 = 3;
+pub const AST_UN_REFMUT: i32 = 4;
+
+// AssignOp codes (mirrors `src/ast.rs` AssignOp order).
+pub const AST_ASSIGN: i32 = 0;
+pub const AST_ASSIGN_ADD: i32 = 1;
+pub const AST_ASSIGN_SUB: i32 = 2;
+pub const AST_ASSIGN_MUL: i32 = 3;
+pub const AST_ASSIGN_DIV: i32 = 4;
+pub const AST_ASSIGN_MOD: i32 = 5;
+
+// ---------- the parse result (like B1's LexResult) ----------
+
+// The whole parsed program: the flat node table plus the
+// root item indices, and the first-error channel. On success
+// (`ok == true`) `roots` lists every top-level item node in
+// source order. On failure `err_message`/`err_line`/`err_col`
+// describe the first parse error (stage "parse").
+pub struct ParseResult {
+    file: String,
+    ok: bool,
+    err_message: String,
+    err_line: i32,
+    err_col: i32,
+    roots: Vec<i32>,
+    nodes: Vec<i32>,
+    children: Vec<i32>,
+    strs: Vec<String>,
+}
+
+pub fn ast_parse_result_new(file: String, ok: bool, err_message: String, err_line: i32, err_col: i32, roots: Vec<i32>, nodes: Vec<i32>, children: Vec<i32>, strs: Vec<String>) -> ParseResult {
+    return ParseResult { file: file, ok: ok, err_message: err_message, err_line: err_line, err_col: err_col, roots: roots, nodes: nodes, children: children, strs: strs };
+}
+
+// Convert a failed result to the shared error type (stage
+// "parse"). Only call this when `r.ok` is false. Copies via
+// `format!` (not `str_copy`): see the BUG-2 note in
+// `lexer_token.fer`.
+pub fn ast_parse_to_error(r: &ParseResult) -> CompileError {
+    return diag_at(format!("{}", r.err_message), format!("{}", r.file), r.err_line, r.err_col, "parse".to_string());
+}
+
+// ---------- string table ----------
+
+// Push a string into the shared string table; returns its index.
+// Callers pass owned Strings (literals via `.to_string()`, token
+// text via `format!` copies — never `&` of a field through a
+// borrowed struct, BUG-2).
+// Append a locally collected child list to the shared child
+// list `ch` and return its start position. Every list in the
+// AST is built this way: collect in a LOCAL `Vec<i32>` first,
+// then append contiguously at the end. Appending inline while
+// nested parses run would interleave the nested parse's own
+// child entries (call arguments, inner block statements,
+// generic arguments) into the list and corrupt its start/len
+// — `ch.len() - start` is NOT a valid length when anything
+// else appends to `ch` in between (found 2026-12-08: fib
+// main's body read as 4 statements instead of 1).
+pub fn ast_ch_append(ch: &mut Vec<i32>, items: &Vec<i32>) -> i32 {
+    let start = ch.len();
+    let mut i = 0;
+    while i < items.len() {
+        ch.push(items[i]);
+        i += 1;
+    }
+    return start;
+}
+
+pub fn ast_ss_push(ss: &mut Vec<String>, s: String) -> i32 {
+    let idx = ss.len();
+    ss.push(s);
+    return idx;
+}
+
+// ---------- node construction ----------
+
+// Append one node (12 slots) to the table; returns its node
+// index. All node constructors go through here.
+pub fn ast_node_new(nd: &mut Vec<i32>, kind: i32, text: i32, ch: i32, i0: i32, a: i32, b: i32, c: i32, d: i32, lst: i32, llen: i32, line: i32, col: i32) -> i32 {
+    let idx = nd.len() / AST_STRIDE;
+    nd.push(kind);
+    nd.push(text);
+    nd.push(ch);
+    nd.push(i0);
+    nd.push(a);
+    nd.push(b);
+    nd.push(c);
+    nd.push(d);
+    nd.push(lst);
+    nd.push(llen);
+    nd.push(line);
+    nd.push(col);
+    return idx;
+}
+
+// ---------- node accessors (shared borrow; see BUG-1/BUG-2) ----------
+
+pub fn ast_node_count(nd: &Vec<i32>) -> i32 {
+    return nd.len() / AST_STRIDE;
+}
+
+pub fn ast_kind(nd: &Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 0];
+}
+
+pub fn ast_text(nd: &Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 1];
+}
+
+pub fn ast_ch(nd: &Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 2];
+}
+
+pub fn ast_i0(nd: &Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 3];
+}
+
+pub fn ast_a(nd: &Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 4];
+}
+
+pub fn ast_b(nd: &Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 5];
+}
+
+pub fn ast_c(nd: &Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 6];
+}
+
+pub fn ast_d(nd: &Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 7];
+}
+
+pub fn ast_lst(nd: &Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 8];
+}
+
+pub fn ast_llen(nd: &Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 9];
+}
+
+pub fn ast_line(nd: &Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 10];
+}
+
+pub fn ast_col(nd: &Vec<i32>, i: i32) -> i32 {
+    return nd[i * AST_STRIDE + 11];
+}
+
+// The string payload of a node (`text` slot), or "" when the node
+// has no text. Copies via `format!` (BUG-2).
+pub fn ast_text_str(r: &ParseResult, i: i32) -> String {
+    let t = ast_text(&r.nodes, i);
+    if t < 0 {
+        return String::from("");
+    }
+    return format!("{}", r.strs[t]);
+}
+
+// ---------- operator names ----------
+
+pub fn ast_binop_name(op: i32) -> String {
+    match op {
+        0 => { return "+".to_string(); },
+        1 => { return "-".to_string(); },
+        2 => { return "*".to_string(); },
+        3 => { return "/".to_string(); },
+        4 => { return "%".to_string(); },
+        5 => { return "==".to_string(); },
+        6 => { return "!=".to_string(); },
+        7 => { return "<".to_string(); },
+        8 => { return "<=".to_string(); },
+        9 => { return ">".to_string(); },
+        10 => { return ">=".to_string(); },
+        11 => { return "&&".to_string(); },
+        12 => { return "||".to_string(); },
+        13 => { return "&".to_string(); },
+        14 => { return "|".to_string(); },
+        15 => { return "^".to_string(); },
+        16 => { return "<<".to_string(); },
+        17 => { return ">>".to_string(); },
+        _ => { return format!("op{}", op); },
+    }
+}
+
+pub fn ast_unop_name(op: i32) -> String {
+    match op {
+        0 => { return "-".to_string(); },
+        1 => { return "!".to_string(); },
+        2 => { return "*".to_string(); },
+        3 => { return "&".to_string(); },
+        4 => { return "&mut ".to_string(); },
+        _ => { return format!("unop{}", op); },
+    }
+}
+
+pub fn ast_assignop_name(op: i32) -> String {
+    match op {
+        0 => { return "=".to_string(); },
+        1 => { return "+=".to_string(); },
+        2 => { return "-=".to_string(); },
+        3 => { return "*=".to_string(); },
+        4 => { return "/=".to_string(); },
+        5 => { return "%=".to_string(); },
+        _ => { return format!("assignop{}", op); },
+    }
+}
+
+pub fn ast_kind_name(kind: i32) -> String {
+    match kind {
+        0 => { return "Int".to_string(); },
+        1 => { return "Float".to_string(); },
+        2 => { return "Str".to_string(); },
+        3 => { return "Char".to_string(); },
+        4 => { return "Bool".to_string(); },
+        5 => { return "Ident".to_string(); },
+        6 => { return "Binary".to_string(); },
+        7 => { return "Unary".to_string(); },
+        8 => { return "Call".to_string(); },
+        9 => { return "Index".to_string(); },
+        10 => { return "Struct".to_string(); },
+        11 => { return "Field".to_string(); },
+        12 => { return "If".to_string(); },
+        13 => { return "Block".to_string(); },
+        14 => { return "Loop".to_string(); },
+        15 => { return "While".to_string(); },
+        16 => { return "For".to_string(); },
+        17 => { return "Match".to_string(); },
+        18 => { return "Array".to_string(); },
+        19 => { return "Tuple".to_string(); },
+        20 => { return "Cast".to_string(); },
+        21 => { return "Try".to_string(); },
+        22 => { return "Range".to_string(); },
+        100 => { return "Let".to_string(); },
+        101 => { return "Return".to_string(); },
+        102 => { return "Break".to_string(); },
+        103 => { return "Continue".to_string(); },
+        104 => { return "ExprStmt".to_string(); },
+        105 => { return "Assign".to_string(); },
+        200 => { return "Unit".to_string(); },
+        201 => { return "Named".to_string(); },
+        202 => { return "Ref".to_string(); },
+        203 => { return "Array".to_string(); },
+        204 => { return "Slice".to_string(); },
+        205 => { return "TupleType".to_string(); },
+        300 => { return "Wildcard".to_string(); },
+        301 => { return "PatIdent".to_string(); },
+        302 => { return "PatInt".to_string(); },
+        303 => { return "PatBool".to_string(); },
+        304 => { return "PatTuple".to_string(); },
+        305 => { return "PatVariant".to_string(); },
+        400 => { return "Fn".to_string(); },
+        401 => { return "Struct".to_string(); },
+        402 => { return "Enum".to_string(); },
+        403 => { return "Const".to_string(); },
+        404 => { return "Mod".to_string(); },
+        405 => { return "Impl".to_string(); },
+        406 => { return "Trait".to_string(); },
+        407 => { return "TraitMethod".to_string(); },
+        _ => { return format!("Kind{}", kind); },
+    }
+}
+
+// ---------- syntactic type rendering (mirrors src/ast.rs) ----------
+
+// A short, human-readable rendering of an AST type node, for
+// error messages and --dump-ast. Recursive over type node
+// indices; `r` is only borrowed, never moved.
+pub fn ast_type_to_string(r: &ParseResult, ty: i32) -> String {
+    let kind = ast_kind(&r.nodes, ty);
+    if kind == AST_TYPE_UNIT {
+        return "()".to_string();
+    }
+    if kind == AST_TYPE_NAMED {
+        let name = ast_text_str(r, ty);
+        let lst = ast_lst(&r.nodes, ty);
+        let llen = ast_llen(&r.nodes, ty);
+        // `llen <= 0` (not `== 0`): a node built with lst/llen
+        // -1 (no list) must render like an empty list.
+        if llen <= 0 {
+            // Copy, not `return name;`: returning would move `name`
+            // on this path while `let mut s = name;` below uses it
+            // on the other path, which the borrow checker rejects.
+            return str_copy(&name);
+        }
+        let mut s = name;
+        s.push_str("<");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let arg = r.children[lst + j];
+            let tmp0 = ast_type_to_string(r, arg);
+            s.push_str(&tmp0);
+            j += 1;
+        }
+        s.push_str(">");
+        return s;
+    }
+    if kind == AST_TYPE_REF {
+        let inner = ast_a(&r.nodes, ty);
+        let inner_s = ast_type_to_string(r, inner);
+        if ast_ch(&r.nodes, ty) == 1 {
+            return format!("&mut {}", inner_s);
+        }
+        return format!("&{}", inner_s);
+    }
+    if kind == AST_TYPE_ARRAY {
+        let inner = ast_a(&r.nodes, ty);
+        let inner_s = ast_type_to_string(r, inner);
+        let size = ast_i0(&r.nodes, ty);
+        if size >= 0 {
+            return format!("[{}; {}]", inner_s, size);
+        }
+        return format!("[{}]", inner_s);
+    }
+    if kind == AST_TYPE_SLICE {
+        let inner = ast_a(&r.nodes, ty);
+        let inner_s = ast_type_to_string(r, inner);
+        return format!("[{}]", inner_s);
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(&r.nodes, ty);
+        let llen = ast_llen(&r.nodes, ty);
+        let mut s = String::from("(");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let el = r.children[lst + j];
+            let tmp1 = ast_type_to_string(r, el);
+            s.push_str(&tmp1);
+            j += 1;
+        }
+        s.push_str(")");
+        return s;
+    }
+    return format!("?type{}", kind);
+}
+
+// A mangled, identifier-safe rendering of a type node, for
+// generated function names (`__method_i32_double`,
+// `__mono_id_i32`). Mirrors `src/ast.rs::type_mangle`.
+pub fn ast_type_mangle(r: &ParseResult, ty: i32) -> String {
+    let kind = ast_kind(&r.nodes, ty);
+    if kind == AST_TYPE_UNIT {
+        return "unit".to_string();
+    }
+    if kind == AST_TYPE_NAMED {
+        let mut s = ast_text_str(r, ty);
+        let lst = ast_lst(&r.nodes, ty);
+        let llen = ast_llen(&r.nodes, ty);
+        let mut j = 0;
+        while j < llen {
+            let arg = r.children[lst + j];
+            s.push_str("_");
+            let tmp2 = ast_type_mangle(r, arg);
+            s.push_str(&tmp2);
+            j += 1;
+        }
+        return s;
+    }
+    if kind == AST_TYPE_REF {
+        let inner = ast_a(&r.nodes, ty);
+        let inner_s = ast_type_mangle(r, inner);
+        if ast_ch(&r.nodes, ty) == 1 {
+            return format!("refmut_{}", inner_s);
+        }
+        return format!("ref_{}", inner_s);
+    }
+    if kind == AST_TYPE_ARRAY {
+        let inner = ast_a(&r.nodes, ty);
+        let inner_s = ast_type_mangle(r, inner);
+        let size = ast_i0(&r.nodes, ty);
+        if size >= 0 {
+            return format!("array_{}_{}", inner_s, size);
+        }
+        return format!("array_{}", inner_s);
+    }
+    if kind == AST_TYPE_SLICE {
+        let inner = ast_a(&r.nodes, ty);
+        let inner_s = ast_type_mangle(r, inner);
+        return format!("slice_{}", inner_s);
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(&r.nodes, ty);
+        let llen = ast_llen(&r.nodes, ty);
+        let mut s = String::from("tuple");
+        let mut j = 0;
+        while j < llen {
+            let el = r.children[lst + j];
+            s.push_str("_");
+            let tmp3 = ast_type_mangle(r, el);
+            s.push_str(&tmp3);
+            j += 1;
+        }
+        return s;
+    }
+    return format!("type{}", kind);
+}
+
+// The internal free-function name for a method `method` on
+// `target` (a type node index). Mirrors
+// `src/ast.rs::method_fn_name`.
+pub fn ast_method_fn_name(r: &ParseResult, target: i32, method: &str) -> String {
+    let m = ast_type_mangle(r, target);
+    return format!("__method_{}_{}", m, method);
+}
+
+// Parse a non-negative decimal integer (array size literal).
+// Returns -1 when the text is not all digits (or empty). The
+// caller reports "invalid array size '<text>'" in that case,
+// mirroring the Rust parser.
+pub fn ast_parse_int(text: &str) -> i32 {
+    let n = text.len();
+    if n == 0 {
+        return -1;
+    }
+    let mut v = 0;
+    let mut i = 0;
+    while i < n {
+        let c = text[i];
+        if c < '0' || c > '9' {
+            return -1;
+        }
+        v = v * 10 + (c as i32 - '0' as i32);
+        i += 1;
+    }
+    return v;
+}

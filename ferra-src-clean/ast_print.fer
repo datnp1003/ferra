@@ -1,0 +1,752 @@
+// ast/print.fer  (STRUCTURE.md §1.2, §1.4)
+//
+// Flat-layout note: the canonical tree layout is `ast/print.fer`;
+// the buildable file is the flat `ferra-src/ast_print.fer`
+// (STRUCTURE.md §1.1) — see the header of `common_span.fer`.
+//
+// `--dump-ast` output. A pure pretty-printer: `ParseResult ->
+// String`. Used by the driver for `--dump-ast` and by parser
+// tests. It prints spans (`file:line:col`) on every node so a
+// dumped AST is debuggable.
+//
+// FORMAT NOTE (STRUCTURE.md §1.4): the Rust `--dump-ast` prints
+// `{prog:#?}` (Rust `Debug`), which has no Ferra equivalent —
+// this file replaces it with a hand-written indented printer,
+// it does not transliterate `Debug`. The printer is designed so
+// the ORACLE still works: it visits nodes in exactly the same
+// pre-order as the Rust `Debug` struct fields (item name, type
+// params, params, return type, body; `let` name, type, value;
+// `Binary` left then right; …), and it prints every string
+// payload double-quoted and escaped like Rust `Debug` (names,
+// literals, type names), with `char` payloads single-quoted
+// like `Char('x')` and operators/bools/numbers unquoted. The
+// test driver (`test_parser.fer`) plus an external script can
+// therefore compare the ORDERED SEQUENCE of double-quoted
+// strings in the Rust `--dump-ast` output against this
+// printer's output on the same file and report a structural
+// match count. Byte-identical output is impossible by design
+// (a hand-written printer is not `Debug`), and is not the goal.
+
+mod common_span;
+mod common_diag;
+mod lexer_token;
+mod lexer_lexer;
+mod ast_ast;
+
+// ---------- helpers ----------
+
+fn astp_indent(depth: i32) -> String {
+    let mut s = String::from("");
+    let mut i = 0;
+    while i < depth {
+        s.push_str("  ");
+        i += 1;
+    }
+    return s;
+}
+
+// Escape a string the way Rust `Debug` does for `&str`/`String`
+// (only the cases that occur in Ferra sources: `"`, `\`,
+// newline, tab, carriage return). The result includes the
+// surrounding double quotes.
+pub fn ast_print_quoted(s: &str) -> String {
+    let mut out = String::from("\"");
+    let n = s.len();
+    let mut i = 0;
+    while i < n {
+        let c = s[i];
+        if c == '"' {
+            out.push_str("\\\"");
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else if c == '\n' {
+            out.push_str("\\n");
+        } else if c == '\t' {
+            out.push_str("\\t");
+        } else if c == '\r' {
+            out.push_str("\\r");
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out.push_str("\"");
+    return out;
+}
+
+// ` @ file:line:col` suffix for a node.
+fn astp_at(r: &ParseResult, node: i32) -> String {
+    let line = ast_line(&r.nodes, node);
+    let col = ast_col(&r.nodes, node);
+    return format!(" @ {}:{}:{}", r.file, line, col);
+}
+
+// Render a type node with every name double-quoted (so the
+// oracle's quoted-string sequence matches Rust `Debug`, where
+// `Named("Vec", [Named("i32", [])])` contributes "Vec", "i32"
+// in order). Operators/punctuation are unquoted.
+pub fn ast_print_type(r: &ParseResult, ty: i32) -> String {
+    let kind = ast_kind(&r.nodes, ty);
+    if kind == AST_TYPE_UNIT {
+        return "()".to_string();
+    }
+    if kind == AST_TYPE_NAMED {
+        let name = ast_text_str(r, ty);
+        let mut s = ast_print_quoted(&name);
+        let lst = ast_lst(&r.nodes, ty);
+        let llen = ast_llen(&r.nodes, ty);
+        if llen > 0 {
+            s.push_str("<");
+            let mut j = 0;
+            while j < llen {
+                if j > 0 {
+                    s.push_str(", ");
+                }
+                let arg = r.children[lst + j];
+                let tmp0 = ast_print_type(r, arg);
+                s.push_str(&tmp0);
+                j += 1;
+            }
+            s.push_str(">");
+        }
+        // The Named branch builds `s` and returns it here: the
+        // fall-through below is only for the other kinds (a
+        // missing return here printed every named type as the
+        // unquoted `?type201` fallback — found 2026-12-08).
+        return s;
+    } else if kind == AST_TYPE_REF {
+        let inner = ast_a(&r.nodes, ty);
+        let inner_s = ast_print_type(r, inner);
+        if ast_ch(&r.nodes, ty) == 1 {
+            return format!("&mut {}", inner_s);
+        }
+        return format!("&{}", inner_s);
+    }
+    if kind == AST_TYPE_ARRAY {
+        let inner = ast_a(&r.nodes, ty);
+        let inner_s = ast_print_type(r, inner);
+        let size = ast_i0(&r.nodes, ty);
+        if size >= 0 {
+            return format!("[{}; {}]", inner_s, size);
+        }
+        return format!("[{}]", inner_s);
+    }
+    if kind == AST_TYPE_SLICE {
+        let inner = ast_a(&r.nodes, ty);
+        let inner_s = ast_print_type(r, inner);
+        return format!("[{}]", inner_s);
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(&r.nodes, ty);
+        let llen = ast_llen(&r.nodes, ty);
+        let mut s = String::from("(");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let el = r.children[lst + j];
+            let tmp1 = ast_print_type(r, el);
+            s.push_str(&tmp1);
+            j += 1;
+        }
+        s.push_str(")");
+        return s;
+    }
+    return format!("?type{}", kind);
+}
+
+// ---------- whole program ----------
+
+pub fn ast_print(r: &ParseResult) -> String {
+    // Copy the file name via format! first (BUG-2): passing
+    // `&r.file` to a function miscompiles.
+    let fname = format!("{}", r.file);
+    let mut s = format!("Program {} ({} items)\n", ast_print_quoted(&fname), r.roots.len());
+    let mut i = 0;
+    while i < r.roots.len() {
+        let item = r.roots[i];
+        let tmp2 = ast_print_item(r, item, 1);
+        s.push_str(&tmp2);
+        i += 1;
+    }
+    return s;
+}
+
+// ---------- items ----------
+
+pub fn ast_print_item(r: &ParseResult, item: i32, depth: i32) -> String {
+    let kind = ast_kind(&r.nodes, item);
+    let ind = astp_indent(depth);
+    let at = astp_at(r, item);
+    let name = ast_text_str(r, item);
+    let mut s = String::from("");
+    if kind == AST_ITEM_FN || kind == AST_ITEM_TRAIT_METHOD {
+        let label = "Fn";
+        if kind == AST_ITEM_TRAIT_METHOD {
+            let label2 = "TraitMethod";
+            let tmp3 = format!("{}{} {}{}\n", ind, label2, ast_print_quoted(&name), at);
+            s.push_str(&tmp3);
+        } else {
+            if ast_ch(&r.nodes, item) == 1 {
+                let tmp4 = format!("{}pub {} {}{}\n", ind, label, ast_print_quoted(&name), at);
+                s.push_str(&tmp4);
+            } else {
+                let tmp5 = format!("{}{} {}{}\n", ind, label, ast_print_quoted(&name), at);
+                s.push_str(&tmp5);
+            }
+        }
+        // type params (in order, like Rust Debug)
+        let d = ast_d(&r.nodes, item);
+        let tp_len = ast_i0(&r.nodes, item);
+        let tmp6 = format!("{}  type_params:", ind);
+        s.push_str(&tmp6);
+        let mut j = 0;
+        while j < tp_len {
+            let tp = r.children[d + j];
+            let tp_s = format!("{}", r.strs[tp]);
+            let tmp7 = format!(" {}", ast_print_quoted(&tp_s));
+            s.push_str(&tmp7);
+            j += 1;
+        }
+        s.push_str("\n");
+        // params: (name, type) pairs
+        let lst = ast_lst(&r.nodes, item);
+        let llen = ast_llen(&r.nodes, item);
+        let tmp8 = format!("{}  params:\n", ind);
+        s.push_str(&tmp8);
+        let mut k = 0;
+        while k < llen {
+            let pname = r.children[lst + k];
+            let pty = r.children[lst + k + 1];
+            let pname_s = format!("{}", r.strs[pname]);
+            let pty_s = ast_print_type(r, pty);
+            let tmp9 = format!("{}    {}: {}\n", ind, ast_print_quoted(&pname_s), pty_s);
+            s.push_str(&tmp9);
+            k += 2;
+        }
+        // return type
+        let ret = ast_a(&r.nodes, item);
+        if ret >= 0 {
+            let ret_s = ast_print_type(r, ret);
+            let tmp10 = format!("{}  ret: {}\n", ind, ret_s);
+            s.push_str(&tmp10);
+        }
+        // body
+        let bstart = ast_b(&r.nodes, item);
+        let blen = ast_c(&r.nodes, item);
+        let tmp11 = format!("{}  body:\n", ind);
+        s.push_str(&tmp11);
+        let mut m = 0;
+        while m < blen {
+            let stmt = r.children[bstart + m];
+            let tmp12 = ast_print_stmt(r, stmt, depth + 2);
+            s.push_str(&tmp12);
+            m += 1;
+        }
+    } else if kind == AST_ITEM_STRUCT {
+        let tmp13 = format!("{}Struct {}{}\n", ind, ast_print_quoted(&name), at);
+        s.push_str(&tmp13);
+        let d = ast_d(&r.nodes, item);
+        let tp_len = ast_i0(&r.nodes, item);
+        let tmp14 = format!("{}  type_params:", ind);
+        s.push_str(&tmp14);
+        let mut j = 0;
+        while j < tp_len {
+            let tp = r.children[d + j];
+            let tp_s = format!("{}", r.strs[tp]);
+            let tmp15 = format!(" {}", ast_print_quoted(&tp_s));
+            s.push_str(&tmp15);
+            j += 1;
+        }
+        s.push_str("\n");
+        let lst = ast_lst(&r.nodes, item);
+        let llen = ast_llen(&r.nodes, item);
+        let tmp16 = format!("{}  fields:\n", ind);
+        s.push_str(&tmp16);
+        let mut k = 0;
+        while k < llen {
+            let fname = r.children[lst + k];
+            let fty = r.children[lst + k + 1];
+            let fname_s = format!("{}", r.strs[fname]);
+            let fty_s = ast_print_type(r, fty);
+            let tmp17 = format!("{}    {}: {}\n", ind, ast_print_quoted(&fname_s), fty_s);
+            s.push_str(&tmp17);
+            k += 2;
+        }
+    } else if kind == AST_ITEM_ENUM {
+        let tmp18 = format!("{}Enum {}{}\n", ind, ast_print_quoted(&name), at);
+        s.push_str(&tmp18);
+        let lst = ast_lst(&r.nodes, item);
+        let llen = ast_llen(&r.nodes, item);
+        let tmp19 = format!("{}  variants:\n", ind);
+        s.push_str(&tmp19);
+        let mut k = 0;
+        while k < llen {
+            let vname = r.children[lst + k];
+            let fstart = r.children[lst + k + 1];
+            let flen = r.children[lst + k + 2];
+            let vname_s = format!("{}", r.strs[vname]);
+            let tmp20 = format!("{}    {}(", ind, ast_print_quoted(&vname_s));
+            s.push_str(&tmp20);
+            let mut j = 0;
+            while j < flen {
+                if j > 0 {
+                    s.push_str(", ");
+                }
+                let fty = r.children[fstart + j];
+                let tmp21 = ast_print_type(r, fty);
+                s.push_str(&tmp21);
+                j += 1;
+            }
+            s.push_str(")\n");
+            k += 3;
+        }
+    } else if kind == AST_ITEM_CONST {
+        let value = ast_a(&r.nodes, item);
+        let ty = ast_b(&r.nodes, item);
+        let tmp22 = format!("{}Const {}{}\n", ind, ast_print_quoted(&name), at);
+        s.push_str(&tmp22);
+        if ty >= 0 {
+            let ty_s = ast_print_type(r, ty);
+            let tmp23 = format!("{}  type: {}\n", ind, ty_s);
+            s.push_str(&tmp23);
+        }
+        let tmp24 = format!("{}  value:\n", ind);
+        s.push_str(&tmp24);
+        let tmp25 = ast_print_expr(r, value, depth + 2);
+        s.push_str(&tmp25);
+    } else if kind == AST_ITEM_MOD {
+        let tmp26 = format!("{}Mod {}{}\n", ind, ast_print_quoted(&name), at);
+        s.push_str(&tmp26);
+    } else if kind == AST_ITEM_IMPL {
+        let target = ast_a(&r.nodes, item);
+        let target_s = ast_print_type(r, target);
+        let tmp27 = format!("{}Impl {}{}\n", ind, target_s, at);
+        s.push_str(&tmp27);
+        let trait_name = ast_text(&r.nodes, item);
+        if trait_name >= 0 {
+            let tname = format!("{}", r.strs[trait_name]);
+            let tmp28 = format!("{}  trait: {}\n", ind, ast_print_quoted(&tname));
+            s.push_str(&tmp28);
+        }
+        let lst = ast_lst(&r.nodes, item);
+        let llen = ast_llen(&r.nodes, item);
+        let tmp29 = format!("{}  methods:\n", ind);
+        s.push_str(&tmp29);
+        let mut k = 0;
+        while k < llen {
+            let m = r.children[lst + k];
+            let tmp30 = ast_print_item(r, m, depth + 2);
+            s.push_str(&tmp30);
+            k += 1;
+        }
+    } else if kind == AST_ITEM_TRAIT {
+        let tmp31 = format!("{}Trait {}{}\n", ind, ast_print_quoted(&name), at);
+        s.push_str(&tmp31);
+        let lst = ast_lst(&r.nodes, item);
+        let llen = ast_llen(&r.nodes, item);
+        let tmp32 = format!("{}  methods:\n", ind);
+        s.push_str(&tmp32);
+        let mut k = 0;
+        while k < llen {
+            let m = r.children[lst + k];
+            let tmp33 = ast_print_item(r, m, depth + 2);
+            s.push_str(&tmp33);
+            k += 1;
+        }
+    } else {
+        let tmp34 = format!("{}?item{}{}\n", ind, ast_kind_name(kind), at);
+        s.push_str(&tmp34);
+    }
+    return s;
+}
+
+// ---------- statements ----------
+
+pub fn ast_print_stmt(r: &ParseResult, stmt: i32, depth: i32) -> String {
+    let kind = ast_kind(&r.nodes, stmt);
+    let ind = astp_indent(depth);
+    let at = astp_at(r, stmt);
+    let mut s = String::from("");
+    if kind == AST_STMT_LET {
+        let name = ast_text_str(r, stmt);
+        let mut hdr = format!("{}Let {}", ind, ast_print_quoted(&name));
+        if ast_ch(&r.nodes, stmt) == 1 {
+            hdr.push_str(" mut");
+        }
+        let ty = ast_b(&r.nodes, stmt);
+        if ty >= 0 {
+            let ty_s = ast_print_type(r, ty);
+            let tmp35 = format!(": {}", ty_s);
+            hdr.push_str(&tmp35);
+        }
+        let tmp36 = format!("{}\n", at);
+        hdr.push_str(&tmp36);
+        s.push_str(&hdr);
+        let value = ast_a(&r.nodes, stmt);
+        if value >= 0 {
+            let tmp37 = ast_print_expr(r, value, depth + 1);
+            s.push_str(&tmp37);
+        }
+    } else if kind == AST_STMT_RETURN {
+        let tmp38 = format!("{}Return{}\n", ind, at);
+        s.push_str(&tmp38);
+        let value = ast_a(&r.nodes, stmt);
+        if value >= 0 {
+            let tmp39 = ast_print_expr(r, value, depth + 1);
+            s.push_str(&tmp39);
+        }
+    } else if kind == AST_STMT_BREAK {
+        let tmp40 = format!("{}Break{}\n", ind, at);
+        s.push_str(&tmp40);
+    } else if kind == AST_STMT_CONTINUE {
+        let tmp41 = format!("{}Continue{}\n", ind, at);
+        s.push_str(&tmp41);
+    } else if kind == AST_STMT_EXPR {
+        let tmp42 = format!("{}ExprStmt{}\n", ind, at);
+        s.push_str(&tmp42);
+        let value = ast_a(&r.nodes, stmt);
+        let tmp43 = ast_print_expr(r, value, depth + 1);
+        s.push_str(&tmp43);
+    } else if kind == AST_STMT_ASSIGN {
+        let op = ast_i0(&r.nodes, stmt);
+        let op_s = ast_assignop_name(op);
+        let tmp44 = format!("{}Assign {}{}\n", ind, op_s, at);
+        s.push_str(&tmp44);
+        let target = ast_a(&r.nodes, stmt);
+        let tmp45 = ast_print_expr(r, target, depth + 1);
+        s.push_str(&tmp45);
+        let value = ast_b(&r.nodes, stmt);
+        let tmp46 = ast_print_expr(r, value, depth + 1);
+        s.push_str(&tmp46);
+    } else {
+        let tmp47 = format!("{}?stmt{}{}\n", ind, ast_kind_name(kind), at);
+        s.push_str(&tmp47);
+    }
+    return s;
+}
+
+// ---------- patterns ----------
+
+pub fn ast_print_pattern(r: &ParseResult, pat: i32, depth: i32) -> String {
+    let kind = ast_kind(&r.nodes, pat);
+    let ind = astp_indent(depth);
+    let at = astp_at(r, pat);
+    let mut s = String::from("");
+    if kind == AST_PAT_WILDCARD {
+        let tmp48 = format!("{}Wildcard{}\n", ind, at);
+        s.push_str(&tmp48);
+    } else if kind == AST_PAT_IDENT {
+        let name = ast_text_str(r, pat);
+        let tmp49 = format!("{}Ident {}{}\n", ind, ast_print_quoted(&name), at);
+        s.push_str(&tmp49);
+    } else if kind == AST_PAT_INT {
+        let text = ast_text_str(r, pat);
+        let tmp50 = format!("{}Int {}{}\n", ind, ast_print_quoted(&text), at);
+        s.push_str(&tmp50);
+    } else if kind == AST_PAT_BOOL {
+        if ast_ch(&r.nodes, pat) == 1 {
+            let tmp51 = format!("{}Bool true{}\n", ind, at);
+            s.push_str(&tmp51);
+        } else {
+            let tmp52 = format!("{}Bool false{}\n", ind, at);
+            s.push_str(&tmp52);
+        }
+    } else if kind == AST_PAT_TUPLE {
+        let tmp53 = format!("{}Tuple{}\n", ind, at);
+        s.push_str(&tmp53);
+        let lst = ast_lst(&r.nodes, pat);
+        let llen = ast_llen(&r.nodes, pat);
+        let mut j = 0;
+        while j < llen {
+            let el = r.children[lst + j];
+            let tmp54 = ast_print_pattern(r, el, depth + 1);
+            s.push_str(&tmp54);
+            j += 1;
+        }
+    } else if kind == AST_PAT_VARIANT {
+        let name = ast_text_str(r, pat);
+        let tmp55 = format!("{}Variant {}{}\n", ind, ast_print_quoted(&name), at);
+        s.push_str(&tmp55);
+        let lst = ast_lst(&r.nodes, pat);
+        let llen = ast_llen(&r.nodes, pat);
+        let mut j = 0;
+        while j < llen {
+            let el = r.children[lst + j];
+            let tmp56 = ast_print_pattern(r, el, depth + 1);
+            s.push_str(&tmp56);
+            j += 1;
+        }
+    } else {
+        let tmp57 = format!("{}?pat{}{}\n", ind, ast_kind_name(kind), at);
+        s.push_str(&tmp57);
+    }
+    return s;
+}
+
+// ---------- expressions ----------
+
+pub fn ast_print_expr(r: &ParseResult, expr: i32, depth: i32) -> String {
+    let kind = ast_kind(&r.nodes, expr);
+    let ind = astp_indent(depth);
+    let at = astp_at(r, expr);
+    let mut s = String::from("");
+    if kind == AST_EXPR_INT {
+        let text = ast_text_str(r, expr);
+        let tmp58 = format!("{}Int {}{}\n", ind, ast_print_quoted(&text), at);
+        s.push_str(&tmp58);
+    } else if kind == AST_EXPR_FLOAT {
+        let text = ast_text_str(r, expr);
+        let tmp59 = format!("{}Float {}{}\n", ind, ast_print_quoted(&text), at);
+        s.push_str(&tmp59);
+    } else if kind == AST_EXPR_STR {
+        let text = ast_text_str(r, expr);
+        let tmp60 = format!("{}Str {}{}\n", ind, ast_print_quoted(&text), at);
+        s.push_str(&tmp60);
+    } else if kind == AST_EXPR_CHAR {
+        let mut lit = String::from("'");
+        lit.push(ast_ch(&r.nodes, expr) as char);
+        lit.push('\'');
+        let tmp61 = format!("{}Char {}{}\n", ind, lit, at);
+        s.push_str(&tmp61);
+    } else if kind == AST_EXPR_BOOL {
+        if ast_ch(&r.nodes, expr) == 1 {
+            let tmp62 = format!("{}Bool true{}\n", ind, at);
+            s.push_str(&tmp62);
+        } else {
+            let tmp63 = format!("{}Bool false{}\n", ind, at);
+            s.push_str(&tmp63);
+        }
+    } else if kind == AST_EXPR_IDENT {
+        let text = ast_text_str(r, expr);
+        let tmp64 = format!("{}Ident {}{}\n", ind, ast_print_quoted(&text), at);
+        s.push_str(&tmp64);
+    } else if kind == AST_EXPR_BINARY {
+        let op = ast_i0(&r.nodes, expr);
+        let op_s = ast_binop_name(op);
+        let tmp65 = format!("{}Binary {}{}\n", ind, op_s, at);
+        s.push_str(&tmp65);
+        let left = ast_a(&r.nodes, expr);
+        let tmp66 = ast_print_expr(r, left, depth + 1);
+        s.push_str(&tmp66);
+        let right = ast_b(&r.nodes, expr);
+        let tmp67 = ast_print_expr(r, right, depth + 1);
+        s.push_str(&tmp67);
+    } else if kind == AST_EXPR_UNARY {
+        let op = ast_i0(&r.nodes, expr);
+        let op_s = ast_unop_name(op);
+        let tmp68 = format!("{}Unary {}{}\n", ind, op_s, at);
+        s.push_str(&tmp68);
+        let inner = ast_a(&r.nodes, expr);
+        let tmp69 = ast_print_expr(r, inner, depth + 1);
+        s.push_str(&tmp69);
+    } else if kind == AST_EXPR_CALL {
+        let tmp70 = format!("{}Call{}\n", ind, at);
+        s.push_str(&tmp70);
+        let callee = ast_a(&r.nodes, expr);
+        let tmp71 = ast_print_expr(r, callee, depth + 1);
+        s.push_str(&tmp71);
+        let lst = ast_lst(&r.nodes, expr);
+        let llen = ast_llen(&r.nodes, expr);
+        let mut j = 0;
+        while j < llen {
+            let arg = r.children[lst + j];
+            let tmp72 = ast_print_expr(r, arg, depth + 1);
+            s.push_str(&tmp72);
+            j += 1;
+        }
+    } else if kind == AST_EXPR_INDEX {
+        let tmp73 = format!("{}Index{}\n", ind, at);
+        s.push_str(&tmp73);
+        let base = ast_a(&r.nodes, expr);
+        let tmp74 = ast_print_expr(r, base, depth + 1);
+        s.push_str(&tmp74);
+        let index = ast_b(&r.nodes, expr);
+        let tmp75 = ast_print_expr(r, index, depth + 1);
+        s.push_str(&tmp75);
+    } else if kind == AST_EXPR_STRUCT {
+        let name = ast_text_str(r, expr);
+        let tmp76 = format!("{}Struct {}{}\n", ind, ast_print_quoted(&name), at);
+        s.push_str(&tmp76);
+        let lst = ast_lst(&r.nodes, expr);
+        let llen = ast_llen(&r.nodes, expr);
+        let mut k = 0;
+        while k < llen {
+            let fname = r.children[lst + k];
+            let fval = r.children[lst + k + 1];
+            let fname_s = format!("{}", r.strs[fname]);
+            let tmp77 = format!("{}  {}:\n", ind, ast_print_quoted(&fname_s));
+            s.push_str(&tmp77);
+            let tmp78 = ast_print_expr(r, fval, depth + 2);
+            s.push_str(&tmp78);
+            k += 2;
+        }
+    } else if kind == AST_EXPR_FIELD {
+        let name = ast_text_str(r, expr);
+        let tmp79 = format!("{}Field{}\n", ind, at);
+        s.push_str(&tmp79);
+        let base = ast_a(&r.nodes, expr);
+        let tmp80 = ast_print_expr(r, base, depth + 1);
+        s.push_str(&tmp80);
+        let tmp81 = format!("{}  name: {}\n", ind, ast_print_quoted(&name));
+        s.push_str(&tmp81);
+    } else if kind == AST_EXPR_IF {
+        let tmp82 = format!("{}If{}\n", ind, at);
+        s.push_str(&tmp82);
+        let cond = ast_a(&r.nodes, expr);
+        let tmp83 = ast_print_expr(r, cond, depth + 1);
+        s.push_str(&tmp83);
+        let lst = ast_lst(&r.nodes, expr);
+        let llen = ast_llen(&r.nodes, expr);
+        let tmp84 = format!("{}  then:\n", ind);
+        s.push_str(&tmp84);
+        let mut j = 0;
+        while j < llen {
+            let stmt = r.children[lst + j];
+            let tmp85 = ast_print_stmt(r, stmt, depth + 2);
+            s.push_str(&tmp85);
+            j += 1;
+        }
+        let els = ast_b(&r.nodes, expr);
+        if els >= 0 {
+            let tmp86 = format!("{}  else:\n", ind);
+            s.push_str(&tmp86);
+            let tmp87 = ast_print_expr(r, els, depth + 2);
+            s.push_str(&tmp87);
+        }
+    } else if kind == AST_EXPR_BLOCK {
+        let tmp88 = format!("{}Block{}\n", ind, at);
+        s.push_str(&tmp88);
+        let lst = ast_lst(&r.nodes, expr);
+        let llen = ast_llen(&r.nodes, expr);
+        let mut j = 0;
+        while j < llen {
+            let stmt = r.children[lst + j];
+            let tmp89 = ast_print_stmt(r, stmt, depth + 1);
+            s.push_str(&tmp89);
+            j += 1;
+        }
+    } else if kind == AST_EXPR_LOOP {
+        let tmp90 = format!("{}Loop{}\n", ind, at);
+        s.push_str(&tmp90);
+        let lst = ast_lst(&r.nodes, expr);
+        let llen = ast_llen(&r.nodes, expr);
+        let mut j = 0;
+        while j < llen {
+            let stmt = r.children[lst + j];
+            let tmp91 = ast_print_stmt(r, stmt, depth + 1);
+            s.push_str(&tmp91);
+            j += 1;
+        }
+    } else if kind == AST_EXPR_WHILE {
+        let tmp92 = format!("{}While{}\n", ind, at);
+        s.push_str(&tmp92);
+        let cond = ast_a(&r.nodes, expr);
+        let tmp93 = ast_print_expr(r, cond, depth + 1);
+        s.push_str(&tmp93);
+        let lst = ast_lst(&r.nodes, expr);
+        let llen = ast_llen(&r.nodes, expr);
+        let mut j = 0;
+        while j < llen {
+            let stmt = r.children[lst + j];
+            let tmp94 = ast_print_stmt(r, stmt, depth + 1);
+            s.push_str(&tmp94);
+            j += 1;
+        }
+    } else if kind == AST_EXPR_FOR {
+        let var = ast_text_str(r, expr);
+        let tmp95 = format!("{}For {}{}\n", ind, ast_print_quoted(&var), at);
+        s.push_str(&tmp95);
+        let iter = ast_a(&r.nodes, expr);
+        let tmp96 = ast_print_expr(r, iter, depth + 1);
+        s.push_str(&tmp96);
+        let lst = ast_lst(&r.nodes, expr);
+        let llen = ast_llen(&r.nodes, expr);
+        let mut j = 0;
+        while j < llen {
+            let stmt = r.children[lst + j];
+            let tmp97 = ast_print_stmt(r, stmt, depth + 1);
+            s.push_str(&tmp97);
+            j += 1;
+        }
+    } else if kind == AST_EXPR_MATCH {
+        let tmp98 = format!("{}Match{}\n", ind, at);
+        s.push_str(&tmp98);
+        let scrut = ast_a(&r.nodes, expr);
+        let tmp99 = ast_print_expr(r, scrut, depth + 1);
+        s.push_str(&tmp99);
+        let lst = ast_lst(&r.nodes, expr);
+        let llen = ast_llen(&r.nodes, expr);
+        let mut k = 0;
+        while k < llen {
+            let pat = r.children[lst + k];
+            let body = r.children[lst + k + 1];
+            let tmp100 = format!("{}  arm:\n", ind);
+            s.push_str(&tmp100);
+            let tmp101 = ast_print_pattern(r, pat, depth + 2);
+            s.push_str(&tmp101);
+            let tmp102 = ast_print_expr(r, body, depth + 2);
+            s.push_str(&tmp102);
+            k += 2;
+        }
+    } else if kind == AST_EXPR_ARRAY {
+        let tmp103 = format!("{}Array{}\n", ind, at);
+        s.push_str(&tmp103);
+        let lst = ast_lst(&r.nodes, expr);
+        let llen = ast_llen(&r.nodes, expr);
+        let mut j = 0;
+        while j < llen {
+            let el = r.children[lst + j];
+            let tmp104 = ast_print_expr(r, el, depth + 1);
+            s.push_str(&tmp104);
+            j += 1;
+        }
+    } else if kind == AST_EXPR_TUPLE {
+        let tmp105 = format!("{}Tuple{}\n", ind, at);
+        s.push_str(&tmp105);
+        let lst = ast_lst(&r.nodes, expr);
+        let llen = ast_llen(&r.nodes, expr);
+        let mut j = 0;
+        while j < llen {
+            let el = r.children[lst + j];
+            let tmp106 = ast_print_expr(r, el, depth + 1);
+            s.push_str(&tmp106);
+            j += 1;
+        }
+    } else if kind == AST_EXPR_CAST {
+        let tmp107 = format!("{}Cast{}\n", ind, at);
+        s.push_str(&tmp107);
+        let inner = ast_a(&r.nodes, expr);
+        let tmp108 = ast_print_expr(r, inner, depth + 1);
+        s.push_str(&tmp108);
+        let ty = ast_b(&r.nodes, expr);
+        let ty_s = ast_print_type(r, ty);
+        let tmp109 = format!("{}  to: {}\n", ind, ty_s);
+        s.push_str(&tmp109);
+    } else if kind == AST_EXPR_TRY {
+        let tmp110 = format!("{}Try{}\n", ind, at);
+        s.push_str(&tmp110);
+        let inner = ast_a(&r.nodes, expr);
+        let tmp111 = ast_print_expr(r, inner, depth + 1);
+        s.push_str(&tmp111);
+    } else if kind == AST_EXPR_RANGE {
+        if ast_i0(&r.nodes, expr) == 1 {
+            let tmp112 = format!("{}Range ..={}\n", ind, at);
+            s.push_str(&tmp112);
+        } else {
+            let tmp113 = format!("{}Range ..{}\n", ind, at);
+            s.push_str(&tmp113);
+        }
+        let start = ast_a(&r.nodes, expr);
+        let tmp114 = ast_print_expr(r, start, depth + 1);
+        s.push_str(&tmp114);
+        let end = ast_b(&r.nodes, expr);
+        let tmp115 = ast_print_expr(r, end, depth + 1);
+        s.push_str(&tmp115);
+    } else {
+        let tmp116 = format!("{}?expr{}{}\n", ind, ast_kind_name(kind), at);
+        s.push_str(&tmp116);
+    }
+    return s;
+}

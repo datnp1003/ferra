@@ -1,0 +1,8 @@
+// Synthetic: return type mismatch.
+fn f() -> i32 {
+    return "hi";
+}
+
+fn main() {
+    println!("{}", f());
+}

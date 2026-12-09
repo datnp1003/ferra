@@ -1,0 +1,1351 @@
+// ir/ir.fer  (STRUCTURE.md §1.2, §1.4, §5 step B6)
+//
+// Flat-layout note: the canonical tree layout is `ir/ir.fer`;
+// the buildable file is the flat `ferra-src/ir_ir.fer`
+// (STRUCTURE.md §1.1) — see the header of `common_span.fer`.
+//
+// The IR vocabulary + printer. A simple 3-address IR, close to
+// Rust's MIR in spirit but deliberately small: every value lives
+// in a 64-bit temp (a stack slot in codegen), control flow is
+// explicit jumps and labels. The IR has no types on instructions
+// themselves — lowering decides, from the typechecked AST, which
+// variant to emit. Also owns the string-literal table. Mirrors
+// `IrTy`, `IrBinOp`, `IrUnOp`, `DropKind`, `PrintKind`,
+// `IrInstr`, `StrLit`, `IrFn`, `IrProgram` and their `Display`
+// impls in `src/ir.rs`.
+//
+// REPRESENTATION — FLAT ARENAS, NOT ENUMS (same B2/B3 design
+// decision as the AST, see `ast_ast.fer`): recursive enums and
+// `Vec<Enum>` / `Vec<Struct>` are rejected by codegen, so:
+//   * An `IrTy` is an INDEX into one flat table (`irt:
+//     Vec<i32>`, fixed stride `IR_TY_STRIDE` = 6) plus a shared
+//     child list (`irch: Vec<i32>`) for tuple elements / struct
+//     fields / enum-variant field lists, and a shared string
+//     table (`iss: Vec<String>`) for struct/enum names.
+//   * An `IrInstr` is a ROW in one flat table (`ins: Vec<i32>`,
+//     fixed stride `IR_INS_STRIDE` = 8) plus a shared child list
+//     (`ich: Vec<i32>`) for call arguments and `EnumNewMulti`
+//     payloads.
+//   * An `IrProgram` is a struct of parallel Vecs (function
+//     names + one flat meta table + the arenas above). The
+//     arenas are built as plain LOCALS by lowering / the
+//     optimiser and assembled into the struct once, at the end
+//     (never `Vec::push` on a struct's `Vec` field — BUG-4).
+//
+// IRTY LAYOUT — one type = 6 consecutive `i32` slots in `irt`:
+//   [0] kind   — IR_TY_* code (below)
+//   [1] a      — inner type index (Ptr/Box/Vec/Map/Slice/
+//               Option/Result-ok), array size is in [2],
+//               struct/enum name `iss` index, or -1
+//   [2] b      — array size, Result err type index, or -1
+//   [3] c      — child-list start in `irch` (Tuple elems,
+//               Struct fields, Enum variant pairs), or -1
+//   [4] d      — child-list length (Tuple/Struct: field count;
+//               Enum: variant count), or -1
+//   [5] -      — unused, always -1
+// Struct fields in `irch` are a run of type indices (in
+// declaration order). Enum variants in `irch` are PAIRS
+// `(fields_start, fields_len)`, where each field list is
+// itself a run of type indices in `irch`.
+//
+// IRINS LAYOUT — one instruction = 8 consecutive `i32` slots:
+//   [0] kind   — IR_* code (below)
+//   [1] dest   — destination temp, or -1 (no dest)
+//   [2] a      — first operand / op code / tag / label / str idx
+//   [3] b      — second operand / src / index / stderr flag
+//   [4] c      — third operand / len / end / offset
+//   [5] d      — fourth operand / start
+//   [6] lst    — child-list start in `ich` (Call args,
+//               EnumNewMulti payloads), or -1
+//   [7] llen   — child-list length, or 0
+// The exact meaning of a/b/c/d per kind is documented on the
+// `IR_*` constant it belongs to (see `ir_ins_push`).
+//
+// STRING LITERALS — `strs: Vec<String>` in `IrProgram` holds
+// the literal CONTENTS; the label is derived from the index:
+// literal `i` is `.Lstr{i}`, exactly as `src/ir.rs::intern`
+// names them. Layout in `.rodata` (see `src/elf.rs`): an
+// 8-byte length quad immediately before the bytes, so a string
+// value is just its pointer and its length is `*(ptr - 8)`.
+//
+// LIMITS (documented, mirroring v1.0): instruction `Const`
+// values are `i32` here (the Rust IR uses `i64`); programs
+// whose folded constants exceed the `i32` range are out of
+// scope for this port (all fixtures fit).
+
+// ---------- IrTy kind codes ----------
+
+pub const IR_TY_STRIDE: i32 = 6;
+
+pub const IR_TY_INT: i32 = 0;
+pub const IR_TY_BOOL: i32 = 1;
+pub const IR_TY_STR: i32 = 2;
+pub const IR_TY_STRING: i32 = 3;
+pub const IR_TY_PTR: i32 = 4;
+pub const IR_TY_BOX: i32 = 5;
+pub const IR_TY_ARRAY: i32 = 6;
+pub const IR_TY_VEC: i32 = 7;
+pub const IR_TY_MAP: i32 = 8;
+pub const IR_TY_SLICE: i32 = 9;
+pub const IR_TY_UNIT: i32 = 10;
+pub const IR_TY_OPTION: i32 = 11;
+pub const IR_TY_RESULT: i32 = 12;
+pub const IR_TY_STRUCT: i32 = 13;
+pub const IR_TY_TUPLE: i32 = 14;
+pub const IR_TY_ENUM: i32 = 15;
+
+// ---------- IrBinOp codes ----------
+
+pub const IR_BIN_ADD: i32 = 0;
+pub const IR_BIN_SUB: i32 = 1;
+pub const IR_BIN_MUL: i32 = 2;
+pub const IR_BIN_DIV: i32 = 3;
+pub const IR_BIN_MOD: i32 = 4;
+pub const IR_BIN_EQ: i32 = 5;
+pub const IR_BIN_NE: i32 = 6;
+pub const IR_BIN_LT: i32 = 7;
+pub const IR_BIN_LE: i32 = 8;
+pub const IR_BIN_GT: i32 = 9;
+pub const IR_BIN_GE: i32 = 10;
+pub const IR_BIN_BITAND: i32 = 11;
+pub const IR_BIN_BITOR: i32 = 12;
+pub const IR_BIN_BITXOR: i32 = 13;
+pub const IR_BIN_SHL: i32 = 14;
+pub const IR_BIN_SHR: i32 = 15;
+pub const IR_BIN_STREQ: i32 = 16;
+pub const IR_BIN_STRNE: i32 = 17;
+
+// ---------- IrUnOp codes ----------
+
+pub const IR_UN_NEG: i32 = 0;
+pub const IR_UN_NOTBOOL: i32 = 1;
+pub const IR_UN_NOTINT: i32 = 2;
+
+// ---------- DropKind codes ----------
+
+pub const IR_DROP_STRING: i32 = 0;
+pub const IR_DROP_BOX: i32 = 1;
+pub const IR_DROP_VEC: i32 = 2;
+pub const IR_DROP_SLICE: i32 = 3;
+pub const IR_DROP_ENUM: i32 = 4;
+pub const IR_DROP_VECSTR: i32 = 5;
+
+// ---------- PrintKind codes ----------
+
+pub const IR_PRINT_INT: i32 = 0;
+pub const IR_PRINT_BOOL: i32 = 1;
+pub const IR_PRINT_STR: i32 = 2;
+
+// ---------- IrInstr kind codes ----------
+//
+// Operand slots (a/b/c/d, lst/llen) per kind — `dest` is slot
+// [1] unless noted:
+//   CONST       a = value
+//   STRCONST    a = string-literal index (label `.Lstr{a}`)
+//   COPY        a = src
+//   BIN         a = IrBinOp, b = lhs, c = rhs
+//   UN          a = IrUnOp, b = src
+//   LOAD        a = addr
+//   STORE       a = addr, b = src (dest = -1)
+//   LOADOFF     a = base, b = byte offset
+//   STOREOFF    a = base, b = byte offset, c = src (dest = -1)
+//   ADDROF      a = src
+//   STRFROM     a = src
+//   BOXNEW      a = src
+//   INDEXADDR   a = base, b = index, c = len
+//   STRLEN      a = src
+//   VECNEW      (no operands)
+//   VECPUSH     a = vec, b = elem (dest = -1)
+//   VECLEN      a = src
+//   VECDATA     a = src
+//   VECINDEXADDR a = base, b = index
+//   SLICENEW    a = data, b = len, c = start, d = end
+//   SLICELEN    a = src
+//   SLICEDATA   a = src
+//   SLICEINDEXADDR a = base, b = index
+//   ENUMNEW     a = tag, b = payload
+//   ENUMTAG     a = src
+//   ENUMPAYLOAD a = src
+//   ENUMNEWMULTI a = tag, lst/llen = payload temps
+//   STRINDEX    a = base, b = index
+//   SLICEOFARRAY a = data, b = len, c = start, d = end
+//   DROP        a = DropKind, b = src temp (dest = -1; the
+//               dropped temp is in b, not dest, so a Drop row
+//               never looks like a definition)
+//   CALL        a = callee name index into `call_names`
+//               (kept in `ich`? no — see below), lst/llen = args
+//   PRINT       a = PrintKind, b = src, c = stderr 0/1
+//               (dest = -1)
+//   PRINTLIT    a = string-literal index, b = stderr 0/1
+//   PRINTNEWLINE a = stderr 0/1
+//   JUMP        a = label
+//   JUMPIF      a = label, b = cond
+//   JUMPIFNOT   a = label, b = cond
+//   LABEL       a = label
+//   RETURN      a = src temp, or -1 (dest = -1)
+//   EXIT        a = code
+//
+// CALL callee names: a call's callee is a String, not an
+// `i32`, so callee names live in a parallel `Vec<String>`
+// (`call_names`), one entry per CALL instruction row, in
+// emission order; slot a of a CALL row is the index into
+// that table. The printer takes `call_names` as a parameter.
+
+pub const IR_INS_STRIDE: i32 = 8;
+
+pub const IR_CONST: i32 = 0;
+pub const IR_STRCONST: i32 = 1;
+pub const IR_COPY: i32 = 2;
+pub const IR_BIN: i32 = 3;
+pub const IR_UN: i32 = 4;
+pub const IR_LOAD: i32 = 5;
+pub const IR_STORE: i32 = 6;
+pub const IR_LOADOFF: i32 = 7;
+pub const IR_STOREOFF: i32 = 8;
+pub const IR_ADDROF: i32 = 9;
+pub const IR_STRFROM: i32 = 10;
+pub const IR_BOXNEW: i32 = 11;
+pub const IR_INDEXADDR: i32 = 12;
+pub const IR_STRLEN: i32 = 13;
+pub const IR_VECNEW: i32 = 14;
+pub const IR_VECPUSH: i32 = 15;
+pub const IR_VECLEN: i32 = 16;
+pub const IR_VECDATA: i32 = 17;
+pub const IR_VECINDEXADDR: i32 = 18;
+pub const IR_SLICENEW: i32 = 19;
+pub const IR_SLICELEN: i32 = 20;
+pub const IR_SLICEDATA: i32 = 21;
+pub const IR_SLICEINDEXADDR: i32 = 22;
+pub const IR_ENUMNEW: i32 = 23;
+pub const IR_ENUMTAG: i32 = 24;
+pub const IR_ENUMPAYLOAD: i32 = 25;
+pub const IR_ENUMNEWMULTI: i32 = 26;
+pub const IR_STRINDEX: i32 = 27;
+pub const IR_SLICEOFARRAY: i32 = 28;
+pub const IR_DROP: i32 = 29;
+pub const IR_CALL: i32 = 30;
+pub const IR_PRINT: i32 = 31;
+pub const IR_PRINTLIT: i32 = 32;
+pub const IR_PRINTNEWLINE: i32 = 33;
+pub const IR_JUMP: i32 = 34;
+pub const IR_JUMPIF: i32 = 35;
+pub const IR_JUMPIFNOT: i32 = 36;
+pub const IR_LABEL: i32 = 37;
+pub const IR_RETURN: i32 = 38;
+pub const IR_EXIT: i32 = 39;
+
+// ---------- IrFn meta ----------
+//
+// One function = one row of `fn_meta` (stride
+// `IR_FN_STRIDE` = 9):
+//   [0] ret        — IrTy index of the return type
+//   [1] ret_ptr    — temp holding the hidden out-pointer, or -1
+//   [2] ins_start  — first instr row in `ins`
+//   [3] ins_len    — number of instr rows
+//   [4] ntemps     — number of temps allocated
+//   [5] params_start — first param pair in `fnch`
+//   [6] params_len   — number of param pairs * 2 (pairs are
+//                      (name index into `fn_strs`, IrTy))
+//   [7] ptemps_start — first param temp in `fnch`
+//   [8] ptemps_len   — number of param temps
+// Function names live in `fn_names: Vec<String>` (one per fn,
+// same order as `fn_meta` rows). Parameter names live in
+// `fn_strs: Vec<String>` (interned by index).
+
+pub const IR_FN_STRIDE: i32 = 9;
+
+// ---------- IrTy construction ----------
+
+pub fn ir_ty_new(irt: &mut Vec<i32>, kind: i32, a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let idx = irt.len() / IR_TY_STRIDE;
+    irt.push(kind);
+    irt.push(a);
+    irt.push(b);
+    irt.push(c);
+    irt.push(d);
+    irt.push(-1);
+    return idx;
+}
+
+pub fn ir_ty_int(irt: &mut Vec<i32>) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_INT, -1, -1, -1, -1);
+}
+
+pub fn ir_ty_bool(irt: &mut Vec<i32>) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_BOOL, -1, -1, -1, -1);
+}
+
+pub fn ir_ty_str(irt: &mut Vec<i32>) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_STR, -1, -1, -1, -1);
+}
+
+pub fn ir_ty_string(irt: &mut Vec<i32>) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_STRING, -1, -1, -1, -1);
+}
+
+pub fn ir_ty_unit(irt: &mut Vec<i32>) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_UNIT, -1, -1, -1, -1);
+}
+
+pub fn ir_ty_ptr(irt: &mut Vec<i32>, inner: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_PTR, inner, -1, -1, -1);
+}
+
+pub fn ir_ty_box(irt: &mut Vec<i32>, inner: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_BOX, inner, -1, -1, -1);
+}
+
+pub fn ir_ty_array(irt: &mut Vec<i32>, inner: i32, n: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_ARRAY, inner, n, -1, -1);
+}
+
+pub fn ir_ty_vec(irt: &mut Vec<i32>, inner: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_VEC, inner, -1, -1, -1);
+}
+
+pub fn ir_ty_map(irt: &mut Vec<i32>, inner: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_MAP, inner, -1, -1, -1);
+}
+
+pub fn ir_ty_slice(irt: &mut Vec<i32>, inner: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_SLICE, inner, -1, -1, -1);
+}
+
+pub fn ir_ty_option(irt: &mut Vec<i32>, inner: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_OPTION, inner, -1, -1, -1);
+}
+
+pub fn ir_ty_result(irt: &mut Vec<i32>, ok: i32, err: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_RESULT, ok, err, -1, -1);
+}
+
+pub fn ir_ty_tuple(irt: &mut Vec<i32>, irch: &mut Vec<i32>, elems: &Vec<i32>) -> i32 {
+    let start = irch.len();
+    let mut i = 0;
+    while i < elems.len() {
+        irch.push(elems[i]);
+        i += 1;
+    }
+    return ir_ty_new(&mut *irt, IR_TY_TUPLE, -1, -1, start, elems.len());
+}
+
+// A struct type: `name` is interned in `iss`; `fields` is the
+// run of field type indices (declaration order).
+// A struct type. Type arguments (empty for a non-generic
+// struct) are stored in `irch` immediately before the field
+// types, so the printer and the mangler can render `Pair<i32>`
+// (Rust `Display` / `type_mangle` for `IrTy::Struct`).
+// Row layout: [STRUCT, name_idx, args_len, fields_start,
+// fields_len, -1]; args live at `fields_start - args_len`.
+pub fn ir_ty_struct(irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, name: &str, args: &Vec<i32>, fields: &Vec<i32>) -> i32 {
+    let nidx = ir_ss_intern(&mut *iss, name);
+    let mut i = 0;
+    while i < args.len() {
+        irch.push(args[i]);
+        i += 1;
+    }
+    let start = irch.len();
+    let mut j = 0;
+    while j < fields.len() {
+        irch.push(fields[j]);
+        j += 1;
+    }
+    return ir_ty_new(&mut *irt, IR_TY_STRUCT, nidx, args.len(), start, fields.len());
+}
+
+// Number of type arguments of a struct type.
+pub fn ir_ty_struct_nargs(irt: &Vec<i32>, t: i32) -> i32 {
+    return ir_ty_b(irt, t);
+}
+
+// The i-th type argument of a struct type.
+pub fn ir_ty_struct_arg(irt: &Vec<i32>, irch: &Vec<i32>, t: i32, i: i32) -> i32 {
+    let start = ir_ty_c(irt, t);
+    let nargs = ir_ty_b(irt, t);
+    return irch[start - nargs + i];
+}
+
+// A user-enum type: `pairs` is a flat list of
+// (fields_start, fields_len) pairs in `irch`, one pair per
+// variant in declaration order; the field-type runs must
+// already have been appended to `irch` by the caller.
+pub fn ir_ty_enum(irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, name: &str, pairs: &Vec<i32>) -> i32 {
+    let nidx = ir_ss_intern(&mut *iss, name);
+    let start = irch.len();
+    let mut i = 0;
+    while i < pairs.len() {
+        irch.push(pairs[i]);
+        i += 1;
+    }
+    return ir_ty_new(&mut *irt, IR_TY_ENUM, nidx, -1, start, pairs.len() / 2);
+}
+
+// Intern `s` in a string table (same idiom as `ty_ss_intern`).
+pub fn ir_ss_intern(ss: &mut Vec<String>, s: &str) -> i32 {
+    let mut i = 0;
+    while i < ss.len() {
+        if ss[i] == s {
+            return i;
+        }
+        i += 1;
+    }
+    let idx = ss.len();
+    ss.push(format!("{}", s));
+    return idx;
+}
+
+// ---------- IrTy accessors ----------
+
+pub fn ir_ty_kind(irt: &Vec<i32>, t: i32) -> i32 {
+    return irt[t * IR_TY_STRIDE + 0];
+}
+
+pub fn ir_ty_a(irt: &Vec<i32>, t: i32) -> i32 {
+    return irt[t * IR_TY_STRIDE + 1];
+}
+
+pub fn ir_ty_b(irt: &Vec<i32>, t: i32) -> i32 {
+    return irt[t * IR_TY_STRIDE + 2];
+}
+
+pub fn ir_ty_c(irt: &Vec<i32>, t: i32) -> i32 {
+    return irt[t * IR_TY_STRIDE + 3];
+}
+
+pub fn ir_ty_d(irt: &Vec<i32>, t: i32) -> i32 {
+    return irt[t * IR_TY_STRIDE + 4];
+}
+
+pub fn ir_ty_count(irt: &Vec<i32>) -> i32 {
+    return irt.len() / IR_TY_STRIDE;
+}
+
+// Number of fields/elements (Struct/Tuple), variants (Enum).
+pub fn ir_ty_nfields(irt: &Vec<i32>, t: i32) -> i32 {
+    let k = ir_ty_kind(irt, t);
+    if k == IR_TY_STRUCT || k == IR_TY_TUPLE || k == IR_TY_ENUM {
+        let d = ir_ty_d(irt, t);
+        if d < 0 {
+            return 0;
+        }
+        return d;
+    }
+    return 0;
+}
+
+// The i-th field/element type (Struct/Tuple).
+pub fn ir_ty_field(irt: &Vec<i32>, irch: &Vec<i32>, t: i32, i: i32) -> i32 {
+    let c = ir_ty_c(irt, t);
+    return irch[c + i];
+}
+
+// The i-th variant's field-type list start/len (Enum).
+pub fn ir_ty_variant_start(irt: &Vec<i32>, irch: &Vec<i32>, t: i32, i: i32) -> i32 {
+    let c = ir_ty_c(irt, t);
+    return irch[c + i * 2 + 0];
+}
+
+pub fn ir_ty_variant_len(irt: &Vec<i32>, irch: &Vec<i32>, t: i32, i: i32) -> i32 {
+    let c = ir_ty_c(irt, t);
+    return irch[c + i * 2 + 1];
+}
+
+pub fn ir_ty_variant_field(irt: &Vec<i32>, irch: &Vec<i32>, t: i32, v: i32, i: i32) -> i32 {
+    let start = ir_ty_variant_start(irt, irch, t, v);
+    return irch[start + i];
+}
+
+// Name of a Struct/Enum type ("" otherwise). Copies via
+// `format!` (BUG-2).
+pub fn ir_ty_name(irt: &Vec<i32>, iss: &Vec<String>, t: i32) -> String {
+    let k = ir_ty_kind(irt, t);
+    if k == IR_TY_STRUCT || k == IR_TY_ENUM {
+        return format!("{}", iss[ir_ty_a(irt, t)]);
+    }
+    return String::from("");
+}
+
+// ---------- IrTy predicates (mirror `src/ir.rs`) ----------
+
+// Number of consecutive 64-bit stack slots a value of this
+// type occupies (B0a ABI). Every scalar type is 1; arrays,
+// structs and tuples flatten; enums are a single heap pointer.
+pub fn ir_ty_slot_count(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> i32 {
+    let k = ir_ty_kind(irt, t);
+    if k == IR_TY_ARRAY {
+        let elem = ir_ty_a(irt, t);
+        let n = ir_ty_b(irt, t);
+        return ir_ty_slot_count(irt, irch, elem) * n;
+    }
+    if k == IR_TY_STRUCT || k == IR_TY_TUPLE {
+        let n = ir_ty_nfields(irt, t);
+        let mut total = 0;
+        let mut i = 0;
+        while i < n {
+            total += ir_ty_slot_count(irt, irch, ir_ty_field(irt, irch, t, i));
+            i += 1;
+        }
+        return total;
+    }
+    return 1;
+}
+
+// Slot offset of each field/element of a composite type, in
+// order. Returned as a fresh Vec<i32> of offsets.
+pub fn ir_ty_field_offsets(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let n = ir_ty_nfields(irt, t);
+    let mut off = 0;
+    let mut i = 0;
+    while i < n {
+        out.push(off);
+        off += ir_ty_slot_count(irt, irch, ir_ty_field(irt, irch, t, i));
+        i += 1;
+    }
+    return out;
+}
+
+pub fn ir_ty_is_heap(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> bool {
+    let k = ir_ty_kind(irt, t);
+    if k == IR_TY_STRING || k == IR_TY_BOX || k == IR_TY_VEC || k == IR_TY_SLICE || k == IR_TY_OPTION || k == IR_TY_RESULT || k == IR_TY_ENUM || k == IR_TY_MAP {
+        return true;
+    }
+    if k == IR_TY_STRUCT || k == IR_TY_TUPLE {
+        let n = ir_ty_nfields(irt, t);
+        let mut i = 0;
+        while i < n {
+            if ir_ty_is_heap(irt, irch, ir_ty_field(irt, irch, t, i)) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    if k == IR_TY_ARRAY {
+        return ir_ty_is_heap(irt, irch, ir_ty_a(irt, t));
+    }
+    return false;
+}
+
+// The DropKind for a heap type (-1 for a non-heap type).
+pub fn ir_ty_drop_kind(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> i32 {
+    let k = ir_ty_kind(irt, t);
+    if k == IR_TY_STRING {
+        return IR_DROP_STRING;
+    }
+    if k == IR_TY_BOX {
+        return IR_DROP_BOX;
+    }
+    if k == IR_TY_VEC {
+        let inner = ir_ty_a(irt, t);
+        if ir_ty_kind(irt, inner) == IR_TY_STRING {
+            return IR_DROP_VECSTR;
+        }
+        return IR_DROP_VEC;
+    }
+    if k == IR_TY_SLICE {
+        return IR_DROP_SLICE;
+    }
+    if k == IR_TY_OPTION || k == IR_TY_RESULT || k == IR_TY_ENUM {
+        return IR_DROP_ENUM;
+    }
+    return -1;
+}
+
+// Structural type equality (mirrors `IrTy: PartialEq`).
+pub fn ir_ty_eq(irt: &Vec<i32>, irch: &Vec<i32>, a: i32, b: i32) -> bool {
+    let ka = ir_ty_kind(irt, a);
+    let kb = ir_ty_kind(irt, b);
+    if ka != kb {
+        return false;
+    }
+    if ka == IR_TY_INT || ka == IR_TY_BOOL || ka == IR_TY_STR || ka == IR_TY_STRING || ka == IR_TY_UNIT {
+        return true;
+    }
+    if ka == IR_TY_PTR || ka == IR_TY_BOX || ka == IR_TY_VEC || ka == IR_TY_MAP || ka == IR_TY_SLICE || ka == IR_TY_OPTION {
+        return ir_ty_eq(irt, irch, ir_ty_a(irt, a), ir_ty_a(irt, b));
+    }
+    if ka == IR_TY_ARRAY {
+        if ir_ty_b(irt, a) != ir_ty_b(irt, b) {
+            return false;
+        }
+        return ir_ty_eq(irt, irch, ir_ty_a(irt, a), ir_ty_a(irt, b));
+    }
+    if ka == IR_TY_RESULT {
+        if !ir_ty_eq(irt, irch, ir_ty_a(irt, a), ir_ty_a(irt, b)) {
+            return false;
+        }
+        return ir_ty_eq(irt, irch, ir_ty_b(irt, a), ir_ty_b(irt, b));
+    }
+    if ka == IR_TY_STRUCT {
+        if ir_ty_a(irt, a) != ir_ty_a(irt, b) {
+            return false;
+        }
+        let na = ir_ty_nfields(irt, a);
+        let nb = ir_ty_nfields(irt, b);
+        if na != nb {
+            return false;
+        }
+        let mut i = 0;
+        while i < na {
+            if !ir_ty_eq(irt, irch, ir_ty_field(irt, irch, a, i), ir_ty_field(irt, irch, b, i)) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    if ka == IR_TY_TUPLE {
+        let na = ir_ty_nfields(irt, a);
+        let nb = ir_ty_nfields(irt, b);
+        if na != nb {
+            return false;
+        }
+        let mut i = 0;
+        while i < na {
+            if !ir_ty_eq(irt, irch, ir_ty_field(irt, irch, a, i), ir_ty_field(irt, irch, b, i)) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    if ka == IR_TY_ENUM {
+        if ir_ty_a(irt, a) != ir_ty_a(irt, b) {
+            return false;
+        }
+        let na = ir_ty_nfields(irt, a);
+        let nb = ir_ty_nfields(irt, b);
+        if na != nb {
+            return false;
+        }
+        let mut v = 0;
+        while v < na {
+            let la = ir_ty_variant_len(irt, irch, a, v);
+            let lb = ir_ty_variant_len(irt, irch, b, v);
+            if la != lb {
+                return false;
+            }
+            let mut i = 0;
+            while i < la {
+                if !ir_ty_eq(irt, irch, ir_ty_variant_field(irt, irch, a, v, i), ir_ty_variant_field(irt, irch, b, v, i)) {
+                    return false;
+                }
+                i += 1;
+            }
+            v += 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+// ---------- IrTy display (mirrors `Display for IrTy`) ----------
+
+pub fn ir_ty_to_string(irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, t: i32) -> String {
+    let k = ir_ty_kind(irt, t);
+    if k == IR_TY_INT {
+        return "int".to_string();
+    }
+    if k == IR_TY_BOOL {
+        return "bool".to_string();
+    }
+    if k == IR_TY_STR {
+        return "&str".to_string();
+    }
+    if k == IR_TY_STRING {
+        return "String".to_string();
+    }
+    if k == IR_TY_PTR {
+        let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("&{}", inner);
+    }
+    if k == IR_TY_BOX {
+        let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("Box<{}>", inner);
+    }
+    if k == IR_TY_ARRAY {
+        let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        let n = ir_ty_b(irt, t);
+        return format!("[{}; {}]", inner, n);
+    }
+    if k == IR_TY_VEC {
+        let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("Vec<{}>", inner);
+    }
+    if k == IR_TY_MAP {
+        let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("HashMap<String, {}>", inner);
+    }
+    if k == IR_TY_SLICE {
+        let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("&[{}]", inner);
+    }
+    if k == IR_TY_UNIT {
+        return "()".to_string();
+    }
+    if k == IR_TY_OPTION {
+        let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("Option<{}>", inner);
+    }
+    if k == IR_TY_RESULT {
+        let ok = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        let err = ir_ty_to_string(irt, irch, iss, ir_ty_b(irt, t));
+        return format!("Result<{}, {}>", ok, err);
+    }
+    if k == IR_TY_STRUCT {
+        let nm = ir_ty_name(irt, iss, t);
+        let na = ir_ty_struct_nargs(irt, t);
+        if na == 0 {
+            // `format!` copies: a plain `return nm` here would
+            // be treated as a move by the flow-insensitive
+            // borrow checker and reject the use below.
+            return format!("{}", nm);
+        }
+        let mut s = nm;
+        s.push_str("<");
+        let mut i = 0;
+        while i < na {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            let a = ir_ty_to_string(irt, irch, iss, ir_ty_struct_arg(irt, irch, t, i));
+            s.push_str(&a);
+            i += 1;
+        }
+        s.push_str(">");
+        return s;
+    }
+    if k == IR_TY_TUPLE {
+        let n = ir_ty_nfields(irt, t);
+        let mut s = String::from("(");
+        let mut i = 0;
+        while i < n {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            let el = ir_ty_to_string(irt, irch, iss, ir_ty_field(irt, irch, t, i));
+            s.push_str(&el);
+            i += 1;
+        }
+        s.push_str(")");
+        return s;
+    }
+    if k == IR_TY_ENUM {
+        return ir_ty_name(irt, iss, t);
+    }
+    return format!("?irty{}", k);
+}
+
+// Mangled, identifier-safe rendering of an IrTy, for generated
+// function names (`__mono_id_i32`). Mirrors `ty_mangle` in
+// `types_ty.fer`, but over IrTy indices.
+pub fn ir_ty_mangle(irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, t: i32) -> String {
+    let k = ir_ty_kind(irt, t);
+    if k == IR_TY_INT {
+        return "i32".to_string();
+    }
+    if k == IR_TY_BOOL {
+        return "bool".to_string();
+    }
+    if k == IR_TY_STR {
+        return "str".to_string();
+    }
+    if k == IR_TY_STRING {
+        return "String".to_string();
+    }
+    if k == IR_TY_PTR {
+        let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("ref_{}", inner);
+    }
+    if k == IR_TY_BOX {
+        let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("Box_{}", inner);
+    }
+    if k == IR_TY_ARRAY {
+        let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        let n = ir_ty_b(irt, t);
+        return format!("array_{}_{}", inner, n);
+    }
+    if k == IR_TY_VEC {
+        let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("Vec_{}", inner);
+    }
+    if k == IR_TY_MAP {
+        let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("HashMap_{}", inner);
+    }
+    if k == IR_TY_SLICE {
+        let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("slice_{}", inner);
+    }
+    if k == IR_TY_UNIT {
+        return "unit".to_string();
+    }
+    if k == IR_TY_OPTION {
+        let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("Option_{}", inner);
+    }
+    if k == IR_TY_RESULT {
+        let ok = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        let err = ir_ty_mangle(irt, irch, iss, ir_ty_b(irt, t));
+        return format!("Result_{}_{}", ok, err);
+    }
+    if k == IR_TY_STRUCT || k == IR_TY_ENUM {
+        let nm = ir_ty_name(irt, iss, t);
+        if k == IR_TY_ENUM {
+            return format!("{}", nm);
+        }
+        let na = ir_ty_struct_nargs(irt, t);
+        if na == 0 {
+            return format!("{}", nm);
+        }
+        let mut s = nm;
+        let mut i = 0;
+        while i < na {
+            s.push_str("_");
+            let a = ir_ty_mangle(irt, irch, iss, ir_ty_struct_arg(irt, irch, t, i));
+            s.push_str(&a);
+            i += 1;
+        }
+        return s;
+    }
+    if k == IR_TY_TUPLE {
+        let n = ir_ty_nfields(irt, t);
+        let mut s = String::from("tuple");
+        let mut i = 0;
+        while i < n {
+            s.push_str("_");
+            let el = ir_ty_mangle(irt, irch, iss, ir_ty_field(irt, irch, t, i));
+            s.push_str(&el);
+            i += 1;
+        }
+        return s;
+    }
+    return format!("ty{}", k);
+}
+
+// ---------- IrInstr construction ----------
+
+// Append one instruction row; returns its row index.
+pub fn ir_ins_push(ins: &mut Vec<i32>, kind: i32, dest: i32, a: i32, b: i32, c: i32, d: i32, lst: i32, llen: i32) -> i32 {
+    let idx = ins.len() / IR_INS_STRIDE;
+    ins.push(kind);
+    ins.push(dest);
+    ins.push(a);
+    ins.push(b);
+    ins.push(c);
+    ins.push(d);
+    ins.push(lst);
+    ins.push(llen);
+    return idx;
+}
+
+// Append a child list (call args / EnumNewMulti payloads) to
+// `ich` and return its start (local-accumulator pattern, as in
+// `ast_ch_append`).
+pub fn ir_ich_append(ich: &mut Vec<i32>, items: &Vec<i32>) -> i32 {
+    let start = ich.len();
+    let mut i = 0;
+    while i < items.len() {
+        ich.push(items[i]);
+        i += 1;
+    }
+    return start;
+}
+
+pub fn ir_ins_count(ins: &Vec<i32>) -> i32 {
+    return ins.len() / IR_INS_STRIDE;
+}
+
+pub fn ir_ins_kind(ins: &Vec<i32>, i: i32) -> i32 {
+    return ins[i * IR_INS_STRIDE + 0];
+}
+
+pub fn ir_ins_dest(ins: &Vec<i32>, i: i32) -> i32 {
+    return ins[i * IR_INS_STRIDE + 1];
+}
+
+pub fn ir_ins_a(ins: &Vec<i32>, i: i32) -> i32 {
+    return ins[i * IR_INS_STRIDE + 2];
+}
+
+pub fn ir_ins_b(ins: &Vec<i32>, i: i32) -> i32 {
+    return ins[i * IR_INS_STRIDE + 3];
+}
+
+pub fn ir_ins_c(ins: &Vec<i32>, i: i32) -> i32 {
+    return ins[i * IR_INS_STRIDE + 4];
+}
+
+pub fn ir_ins_d(ins: &Vec<i32>, i: i32) -> i32 {
+    return ins[i * IR_INS_STRIDE + 5];
+}
+
+pub fn ir_ins_lst(ins: &Vec<i32>, i: i32) -> i32 {
+    return ins[i * IR_INS_STRIDE + 6];
+}
+
+pub fn ir_ins_llen(ins: &Vec<i32>, i: i32) -> i32 {
+    return ins[i * IR_INS_STRIDE + 7];
+}
+
+// Write one slot of an instruction row in place (used by the
+// optimiser to rewrite an instruction kind / operand).
+pub fn ir_ins_set(ins: &mut Vec<i32>, i: i32, slot: i32, v: i32) {
+    ins[i * IR_INS_STRIDE + slot] = v;
+}
+
+// ---------- emit helpers ----------
+
+pub fn ir_emit(ins: &mut Vec<i32>, kind: i32, dest: i32, a: i32, b: i32, c: i32, d: i32) {
+    ir_ins_push(&mut *ins, kind, dest, a, b, c, d, -1, 0);
+}
+
+pub fn ir_emit_const(ins: &mut Vec<i32>, dest: i32, val: i32) {
+    ir_emit(&mut *ins, IR_CONST, dest, val, -1, -1, -1);
+}
+
+pub fn ir_emit_copy(ins: &mut Vec<i32>, dest: i32, src: i32) {
+    ir_emit(&mut *ins, IR_COPY, dest, src, -1, -1, -1);
+}
+
+pub fn ir_emit_call(ins: &mut Vec<i32>, ich: &mut Vec<i32>, cnames: &mut Vec<String>, dest: i32, name: &str, args: &Vec<i32>) {
+    let nidx = ir_ss_intern(&mut *cnames, name);
+    let lst = ir_ich_append(&mut *ich, args);
+    ir_ins_push(&mut *ins, IR_CALL, dest, nidx, -1, -1, -1, lst, args.len());
+}
+
+// Emit an instruction carrying a child list (call args,
+// EnumNewMulti payloads).
+pub fn ir_emit_multi(ins: &mut Vec<i32>, ich: &mut Vec<i32>, kind: i32, dest: i32, a: i32, items: &Vec<i32>) {
+    let lst = ir_ich_append(&mut *ich, items);
+    ir_ins_push(&mut *ins, kind, dest, a, -1, -1, -1, lst, items.len());
+}
+
+// ---------- IrInstr display (mirrors `Display for IrInstr`) ----------
+
+pub fn ir_binop_str(op: i32) -> String {
+    if op == IR_BIN_ADD {
+        return "+".to_string();
+    }
+    if op == IR_BIN_SUB {
+        return "-".to_string();
+    }
+    if op == IR_BIN_MUL {
+        return "*".to_string();
+    }
+    if op == IR_BIN_DIV {
+        return "/".to_string();
+    }
+    if op == IR_BIN_MOD {
+        return "%".to_string();
+    }
+    if op == IR_BIN_EQ {
+        return "==".to_string();
+    }
+    if op == IR_BIN_NE {
+        return "!=".to_string();
+    }
+    if op == IR_BIN_LT {
+        return "<".to_string();
+    }
+    if op == IR_BIN_LE {
+        return "<=".to_string();
+    }
+    if op == IR_BIN_GT {
+        return ">".to_string();
+    }
+    if op == IR_BIN_GE {
+        return ">=".to_string();
+    }
+    if op == IR_BIN_BITAND {
+        return "&".to_string();
+    }
+    if op == IR_BIN_BITOR {
+        return "|".to_string();
+    }
+    if op == IR_BIN_BITXOR {
+        return "^".to_string();
+    }
+    if op == IR_BIN_SHL {
+        return "<<".to_string();
+    }
+    if op == IR_BIN_SHR {
+        return ">>".to_string();
+    }
+    if op == IR_BIN_STREQ {
+        return "== (str)".to_string();
+    }
+    if op == IR_BIN_STRNE {
+        return "!= (str)".to_string();
+    }
+    return format!("?binop{}", op);
+}
+
+pub fn ir_drop_kind_str(kind: i32) -> String {
+    if kind == IR_DROP_STRING {
+        return "String".to_string();
+    }
+    if kind == IR_DROP_BOX {
+        return "Box".to_string();
+    }
+    if kind == IR_DROP_VEC {
+        return "Vec".to_string();
+    }
+    if kind == IR_DROP_SLICE {
+        return "slice".to_string();
+    }
+    if kind == IR_DROP_ENUM {
+        return "enum".to_string();
+    }
+    if kind == IR_DROP_VECSTR {
+        return "Vec<String>".to_string();
+    }
+    return format!("?drop{}", kind);
+}
+
+pub fn ir_print_kind_str(kind: i32) -> String {
+    if kind == IR_PRINT_INT {
+        return "int".to_string();
+    }
+    if kind == IR_PRINT_BOOL {
+        return "bool".to_string();
+    }
+    return "str".to_string();
+}
+
+// One instruction, rendered exactly like the Rust `--dump-ir`
+// output. `ich` is the shared child list, `call_names` the
+// callee-name table (CALL rows index into it via slot a).
+pub fn ir_instr_to_string(ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, i: i32) -> String {
+    let kind = ir_ins_kind(ins, i);
+    let dest = ir_ins_dest(ins, i);
+    let a = ir_ins_a(ins, i);
+    let b = ir_ins_b(ins, i);
+    let c = ir_ins_c(ins, i);
+    let d = ir_ins_d(ins, i);
+    if kind == IR_CONST {
+        return format!("t{} = {}", dest, a);
+    }
+    if kind == IR_STRCONST {
+        return format!("t{} = addr .Lstr{}", dest, a);
+    }
+    if kind == IR_COPY {
+        return format!("t{} = t{}", dest, a);
+    }
+    if kind == IR_BIN {
+        let op = ir_binop_str(a);
+        return format!("t{} = t{} {} t{}", dest, b, op, c);
+    }
+    if kind == IR_UN {
+        let mut s = String::from("-");
+        if a == IR_UN_NOTBOOL {
+            s = "!".to_string();
+        }
+        if a == IR_UN_NOTINT {
+            s = "~".to_string();
+        }
+        return format!("t{} = {}t{}", dest, s, b);
+    }
+    if kind == IR_LOAD {
+        return format!("t{} = *t{}", dest, a);
+    }
+    if kind == IR_STORE {
+        return format!("*t{} = t{}", a, b);
+    }
+    if kind == IR_LOADOFF {
+        return format!("t{} = *(t{} + {})", dest, a, b);
+    }
+    if kind == IR_STOREOFF {
+        return format!("*(t{} + {}) = t{}", a, b, c);
+    }
+    if kind == IR_ADDROF {
+        return format!("t{} = &t{}", dest, a);
+    }
+    if kind == IR_STRFROM {
+        return format!("t{} = String::from(t{})", dest, a);
+    }
+    if kind == IR_BOXNEW {
+        return format!("t{} = Box::new(t{})", dest, a);
+    }
+    if kind == IR_INDEXADDR {
+        return format!("t{} = &t{}[t{}] (len {})", dest, a, b, c);
+    }
+    if kind == IR_STRLEN {
+        return format!("t{} = len(t{})", dest, a);
+    }
+    if kind == IR_VECNEW {
+        return format!("t{} = Vec::new()", dest);
+    }
+    if kind == IR_VECPUSH {
+        return format!("t{}.push(t{})", a, b);
+    }
+    if kind == IR_VECLEN {
+        return format!("t{} = len(t{})", dest, a);
+    }
+    if kind == IR_VECDATA {
+        return format!("t{} = data(t{})", dest, a);
+    }
+    if kind == IR_VECINDEXADDR {
+        return format!("t{} = &t{}[t{}] (vec)", dest, a, b);
+    }
+    if kind == IR_SLICENEW {
+        return format!("t{} = slice(t{}, t{})[t{}..t{}]", dest, a, b, c, d);
+    }
+    if kind == IR_SLICELEN {
+        return format!("t{} = len(t{})", dest, a);
+    }
+    if kind == IR_SLICEDATA {
+        return format!("t{} = data(t{})", dest, a);
+    }
+    if kind == IR_SLICEINDEXADDR {
+        return format!("t{} = &t{}[t{}] (slice)", dest, a, b);
+    }
+    if kind == IR_ENUMNEW {
+        return format!("t{} = enum_new(tag {}, t{})", dest, a, b);
+    }
+    if kind == IR_ENUMTAG {
+        return format!("t{} = tag(t{})", dest, a);
+    }
+    if kind == IR_ENUMPAYLOAD {
+        return format!("t{} = payload(t{})", dest, a);
+    }
+    if kind == IR_ENUMNEWMULTI {
+        let lst = ir_ins_lst(ins, i);
+        let llen = ir_ins_llen(ins, i);
+        let mut s = format!("t{} = enum_new_multi(tag {}, ", dest, a);
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let part = format!("t{}", ich[lst + j]);
+            s.push_str(&part);
+            j += 1;
+        }
+        s.push_str(")");
+        return s;
+    }
+    if kind == IR_STRINDEX {
+        return format!("t{} = t{}[t{}] (byte)", dest, a, b);
+    }
+    if kind == IR_SLICEOFARRAY {
+        return format!("t{} = slice_of_array(t{}, t{})[t{}..t{}]", dest, a, b, c, d);
+    }
+    if kind == IR_DROP {
+        let k = ir_drop_kind_str(a);
+        return format!("drop[{}] t{}", k, b);
+    }
+    if kind == IR_CALL {
+        let name = format!("{}", call_names[a]);
+        let lst = ir_ins_lst(ins, i);
+        let llen = ir_ins_llen(ins, i);
+        let mut s = String::from("");
+        if dest >= 0 {
+            s = format!("t{} = call {}(", dest, name);
+        } else {
+            s = format!("call {}(", name);
+        }
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let part = format!("t{}", ich[lst + j]);
+            s.push_str(&part);
+            j += 1;
+        }
+        s.push_str(")");
+        return s;
+    }
+    if kind == IR_PRINT {
+        let mut fd = "stdout".to_string();
+        if c == 1 {
+            fd = "stderr".to_string();
+        }
+        let k = ir_print_kind_str(a);
+        return format!("print[{}] {} t{}", fd, k, b);
+    }
+    if kind == IR_PRINTLIT {
+        let mut fd = "stdout".to_string();
+        if b == 1 {
+            fd = "stderr".to_string();
+        }
+        return format!("print[{}] lit .Lstr{}", fd, a);
+    }
+    if kind == IR_PRINTNEWLINE {
+        let mut fd = "stdout".to_string();
+        if a == 1 {
+            fd = "stderr".to_string();
+        }
+        return format!("print[{}] newline", fd);
+    }
+    if kind == IR_JUMP {
+        return format!("jump L{}", a);
+    }
+    if kind == IR_JUMPIF {
+        return format!("jump L{} if t{}", a, b);
+    }
+    if kind == IR_JUMPIFNOT {
+        return format!("jump L{} if !t{}", a, b);
+    }
+    if kind == IR_LABEL {
+        return format!("L{}:", a);
+    }
+    if kind == IR_RETURN {
+        if a >= 0 {
+            return format!("return t{}", a);
+        }
+        return "return".to_string();
+    }
+    if kind == IR_EXIT {
+        return format!("exit {}", a);
+    }
+    return format!("?instr{}", kind);
+}
+
+// ---------- IrProgram ----------
+
+// The whole lowered program. See the `IR_FN_STRIDE` note
+// above for `fn_meta` / `fnch`; `call_names` holds every
+// CALL callee name (CALL rows index into it via slot a).
+pub struct IrProgram {
+    fn_names: Vec<String>,
+    fn_meta: Vec<i32>,
+    fnch: Vec<i32>,
+    fn_strs: Vec<String>,
+    ins: Vec<i32>,
+    ich: Vec<i32>,
+    call_names: Vec<String>,
+    irt: Vec<i32>,
+    irch: Vec<i32>,
+    iss: Vec<String>,
+    strs: Vec<String>,
+}
+
+pub fn ir_program_new(fn_names: Vec<String>, fn_meta: Vec<i32>, fnch: Vec<i32>, fn_strs: Vec<String>, ins: Vec<i32>, ich: Vec<i32>, call_names: Vec<String>, irt: Vec<i32>, irch: Vec<i32>, iss: Vec<String>, strs: Vec<String>) -> IrProgram {
+    return IrProgram { fn_names: fn_names, fn_meta: fn_meta, fnch: fnch, fn_strs: fn_strs, ins: ins, ich: ich, call_names: call_names, irt: irt, irch: irch, iss: iss, strs: strs };
+}
+
+pub fn ir_program_fn_count(prog: &IrProgram) -> i32 {
+    return prog.fn_names.len();
+}
+
+pub fn ir_program_fn_name(prog: &IrProgram, f: i32) -> String {
+    return format!("{}", prog.fn_names[f]);
+}
+
+pub fn ir_program_str_count(prog: &IrProgram) -> i32 {
+    return prog.strs.len();
+}
+
+// Byte length of the interned string with this label
+// (".LstrN"), or -1 when unknown. Mirrors `IrProgram::str_len`.
+pub fn ir_program_str_len(prog: &IrProgram, label: &str) -> i32 {
+    let mut i = 0;
+    while i < prog.strs.len() {
+        let cand = format!(".Lstr{}", i);
+        if cand == label {
+            return format!("{}", prog.strs[i]).len();
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Render one string literal the way Rust's `{:?}` renders it
+// for ASCII text (quotes + backslash / newline / tab /
+// carriage-return escapes). Non-ASCII bytes are outside the
+// fixtures' scope and are rendered as-is.
+pub fn ir_quote_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == '"' {
+            out.push_str("\\\"");
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else if c == '\n' {
+            out.push_str("\\n");
+        } else if c == '\t' {
+            out.push_str("\\t");
+        } else if c == '\r' {
+            out.push_str("\\r");
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out.push_str("\"");
+    return out;
+}
+
+// The `--dump-ir` printer (mirrors `Display for IrProgram` +
+// `Display for IrFn` in `src/ir.rs`): the string table first,
+// then every function with its header and indented
+// instructions (labels at two spaces, everything else at four).
+pub fn ir_print(prog: &IrProgram) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < prog.strs.len() {
+        let body = format!("{}", prog.strs[i]);
+        let q = ir_quote_str(&body);
+        let line = format!("str .Lstr{} = {} ({} bytes)\n", i, q, body.len());
+        out.push_str(&line);
+        i += 1;
+    }
+    let mut f = 0;
+    while f < prog.fn_names.len() {
+        let name = format!("{}", prog.fn_names[f]);
+        let base = f * IR_FN_STRIDE;
+        let ret = prog.fn_meta[base + 0];
+        let ret_ptr = prog.fn_meta[base + 1];
+        let ins_start = prog.fn_meta[base + 2];
+        let ins_len = prog.fn_meta[base + 3];
+        let params_start = prog.fn_meta[base + 5];
+        let params_len = prog.fn_meta[base + 6];
+        let ptemps_start = prog.fn_meta[base + 7];
+        let ret_s = ir_ty_to_string(&prog.irt, &prog.irch, &prog.iss, ret);
+        let mut header = format!("fn {}(", name);
+        let mut p = 0;
+        while p * 2 < params_len {
+            if p > 0 {
+                header.push_str(", ");
+            }
+            let pname = format!("{}", prog.fn_strs[prog.fnch[params_start + p * 2 + 0]]);
+            let pty = prog.fnch[params_start + p * 2 + 1];
+            let pty_s = ir_ty_to_string(&prog.irt, &prog.irch, &prog.iss, pty);
+            let ptemp = prog.fnch[ptemps_start + p];
+            let part = format!("{}: {} in t{}", pname, pty_s, ptemp);
+            header.push_str(&part);
+            p += 1;
+        }
+        header.push_str(") -> ");
+        header.push_str(&ret_s);
+        if ret_ptr >= 0 {
+            let tail = format!(" (ret_ptr in t{}):\n", ret_ptr);
+            header.push_str(&tail);
+        } else {
+            header.push_str(":\n");
+        }
+        out.push_str(&header);
+        let mut j = 0;
+        while j < ins_len {
+            let row = ins_start + j;
+            let text = ir_instr_to_string(&prog.ins, &prog.ich, &prog.call_names, row);
+            let kind = ir_ins_kind(&prog.ins, row);
+            if kind == IR_LABEL {
+                let line = format!("  {}\n", text);
+                out.push_str(&line);
+            } else {
+                let line = format!("    {}\n", text);
+                out.push_str(&line);
+            }
+            j += 1;
+        }
+        f += 1;
+    }
+    return out;
+}

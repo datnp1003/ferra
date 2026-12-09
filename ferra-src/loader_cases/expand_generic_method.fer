@@ -1,0 +1,6 @@
+impl i32 {
+    fn id<T>(self, x: T) -> T {
+        x
+    }
+}
+fn main() {}

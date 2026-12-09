@@ -1,0 +1,4 @@
+// Synthetic: let with a mismatched initializer type.
+fn main() {
+    let x: i32 = "hi";
+}

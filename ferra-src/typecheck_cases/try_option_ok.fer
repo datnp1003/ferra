@@ -1,0 +1,14 @@
+// Synthetic (valid): `?` on an Option in a function returning
+// an Option.
+fn f() -> Option<i32> {
+    let o: Option<i32> = Some(1);
+    let x = o?;
+    return Some(x + 1);
+}
+
+fn main() {
+    match f() {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+}

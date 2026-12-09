@@ -1,0 +1,9 @@
+trait Greet {
+    fn greet(&self) -> i32;
+}
+impl Greet for i32 {
+    fn greet(&self) -> i32 {
+        1
+    }
+}
+fn main() {}

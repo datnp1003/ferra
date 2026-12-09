@@ -1,2 +1,15 @@
 /target
 media-generation-*
+/ferra-src/stage1-ferra
+/ferra-src/stage2-ferra
+/ferra-src/test_lexer
+/ferra-src/test_codegen
+/ferra-src/test_driver
+/ferra-src/codegen_out/
+/ferra-src/driver_out/
+/ferra-src-clean/clean-stage1
+/ferra-src-clean/clean-stage2
+/ferra-src-clean/clean-stage3
+/ferra-src-clean/test_lexer
+*.png
+*.ico

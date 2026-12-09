@@ -1,0 +1,118 @@
+// codegen/elf.fer  (STRUCTURE.md §1.2, §1.4, §5 step B8)
+//
+// Flat-layout note: the canonical tree layout is `codegen/elf.fer`;
+// the buildable file is the flat `ferra-src/codegen_elf.fer`
+// (STRUCTURE.md §1.1) — see the header of `common_span.fer`.
+//
+// The ELF writer. Takes finished `.text` bytes and `.rodata`
+// bytes and returns a complete ELF64 file image: ELF header
+// (64 bytes) + one program header (56 bytes), `R+X`, entry
+// `_start`, base `0x400000`, `.text` at offset `0x80`, one
+// `PT_LOAD` segment holding `.text` then `.rodata`. No `.bss`
+// (the number-printing helper keeps its scratch buffer on the
+// stack; `ferra_argc`/`ferra_argv` live in the writable
+// segment). This file knows nothing about instructions —
+// only the file format. Mirrors `write_elf` in `src/elf.rs`
+// (and `elf_base` / `elf_text_off` from STRUCTURE.md §1.4).
+//
+// Bytes are `Vec<i32>` with values 0–255 (STRUCTURE.md §4
+// G6). All addresses/offsets here are far below 2^63, so
+// the signed 64-bit slots of Ferra v1.0 are exact (G-16
+// workaround note: no value here relies on unsigned
+// ordering or on truncation).
+
+mod codegen_x86;
+
+// Load address of the single PT_LOAD segment.
+pub fn elf_base() -> i32 {
+    return X86_BASE;
+}
+
+// File offset (== offset from BASE) where `.text` starts:
+// ELF header (64) + one program header (56) = 120, padded
+// to 128.
+pub fn elf_text_off() -> i32 {
+    return X86_TEXT_OFF;
+}
+
+// Entry point: `_start`, at the start of `.text`.
+pub fn elf_entry() -> i32 {
+    return X86_BASE + X86_TEXT_OFF;
+}
+
+// Write one little-endian 16-bit value into `out` at `off`.
+pub fn elf_put_u16(out: &mut Vec<i32>, off: i32, v: i32) {
+    out[off + 0] = v & 255;
+    out[off + 1] = (v >> 8) & 255;
+}
+
+// Write one little-endian 32-bit value into `out` at `off`.
+pub fn elf_put_u32(out: &mut Vec<i32>, off: i32, v: i32) {
+    let mut i = 0;
+    while i < 4 {
+        out[off + i] = (v >> (i * 8)) & 255;
+        i += 1;
+    }
+}
+
+// Write one little-endian 64-bit value into `out` at `off`.
+pub fn elf_put_u64(out: &mut Vec<i32>, off: i32, v: i32) {
+    let mut i = 0;
+    while i < 8 {
+        out[off + i] = (v >> (i * 8)) & 255;
+        i += 1;
+    }
+}
+
+// ELF64 header + one PT_LOAD program header (R+W+X) +
+// `.text` + `.rodata`. No section headers: the kernel only
+// needs the program header to load and run the file.
+// `text` / `rodata` are byte vectors (Vec<i32>, 0–255).
+pub fn elf_write(text: &Vec<i32>, rodata: &Vec<i32>) -> Vec<i32> {
+    let total = elf_text_off() + text.len() + rodata.len();
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < total {
+        out.push(0);
+        i += 1;
+    }
+    // e_ident: ELF magic, 64-bit, little-endian, version 1,
+    // System V.
+    out[0] = 127;
+    out[1] = 69;
+    out[2] = 76;
+    out[3] = 70;
+    out[4] = 2;
+    out[5] = 1;
+    out[6] = 1;
+    elf_put_u16(&mut out, 16, 2);
+    elf_put_u16(&mut out, 18, 62);
+    elf_put_u32(&mut out, 20, 1);
+    elf_put_u64(&mut out, 24, elf_entry());
+    elf_put_u64(&mut out, 32, 64);
+    elf_put_u64(&mut out, 40, 0);
+    elf_put_u32(&mut out, 48, 0);
+    elf_put_u16(&mut out, 52, 64);
+    elf_put_u16(&mut out, 54, 56);
+    elf_put_u16(&mut out, 56, 1);
+    // Program header at offset 64.
+    elf_put_u32(&mut out, 64, 1);
+    elf_put_u32(&mut out, 68, 7);
+    elf_put_u64(&mut out, 72, 0);
+    elf_put_u64(&mut out, 80, elf_base());
+    elf_put_u64(&mut out, 88, elf_base());
+    elf_put_u64(&mut out, 96, total);
+    elf_put_u64(&mut out, 104, total);
+    elf_put_u64(&mut out, 112, 4096);
+    let mut j = 0;
+    while j < text.len() {
+        out[elf_text_off() + j] = text[j];
+        j += 1;
+    }
+    let mut k = 0;
+    while k < rodata.len() {
+        out[elf_text_off() + text.len() + k] = rodata[k];
+        k += 1;
+    }
+    return out;
+}

@@ -1,0 +1,903 @@
+// codegen/codegen.fer  (STRUCTURE.md §1.2, §1.4, §5 step B8)
+//
+// Flat-layout note: the canonical tree layout is
+// `codegen/codegen.fer`; the buildable file is the flat
+// `ferra-src/codegen_codegen.fer` (STRUCTURE.md §1.1) —
+// see the header of `common_span.fer`.
+//
+// The backend driver. The single entry point from IR to
+// bytes: `codegen_emit(IrProgram) -> CodegenResult`
+// (bytes as `Vec<i32>` 0–255), emitting `.text` from
+// `IrInstr`s (3-address temps as stack slots per the B0a
+// ABI, explicit jumps/labels, calls per System V ABI),
+// collecting `.rodata` string literals, then calling
+// `elf_write`. Codegen consumes ONLY `IrProgram`, never
+// the AST or a type (STRUCTURE.md §2.8). This is the
+// *only* backend in the rebuild (§3.3): one backend,
+// direct ELF only — the v0.1 assembly backend is deleted,
+// not ported, and no asm emitter is implemented here.
+//
+// RESULT TYPE — first-error channel (same idiom as
+// `IrLowerResult` in `ir_lower.fer`, since
+// `Option<Struct>` / struct-as-`Result`-payload is not
+// supported in codegen): `CodegenResult { ok,
+// err_message, err_file, err_line, err_col, bytes }`.
+// Codegen rejections carry a span: `err_line == 0` means
+// "no source construct" (the B0c convention — e.g. a
+// missing `fn main`); every other rejection names the
+// function/instruction that failed. No bare
+// `error: codegen:` without a location is produced here.
+//
+// `.rodata` LAYOUT (mirrors `build_rodata` in
+// `src/elf.rs`): each interned string is an 8-byte length
+// quad followed by the bytes, aligned to 8, with the label
+// pointing at the first byte; then the runtime constants
+// (`true`, `false`, newline, panic messages, file-error
+// messages — the last four length-prefixed); then two
+// writable quads `ferra_argc` / `ferra_argv` (written by
+// `_start`, read by `ferra_args`). The single segment is
+// R+W+X, so those quads are writable at runtime even
+// though they live in `.rodata`.
+//
+// HASHMAP NOTE (B6 documented difference, not
+// re-litigated here): the Ferra lowerer emits djb2 +
+// `h % cap` + `-1` empty sentinel for `HashMap`, while
+// the Rust lowerer emits FNV-1a + `h & (cap - 1)` +
+// 1-based find. Codegen is hash-agnostic — it only emits
+// the IR instructions the lowerer produced — so the
+// Ferra-built binary's map behaviour matches the Ferra
+// IR, and the Rust-built binary's matches the Rust IR.
+// Both are functionally coherent maps; the emitted
+// `.text` differs between the two compilers for
+// `tests/hashmap.fer` by construction.
+
+mod codegen_x86;
+mod codegen_elf;
+mod codegen_runtime;
+mod ir_ir;
+mod ir_opt;
+
+// ---------- result ----------
+
+pub struct CodegenResult {
+    ok: bool,
+    err_message: String,
+    err_file: String,
+    err_line: i32,
+    err_col: i32,
+    bytes: Vec<i32>,
+}
+
+pub fn codegen_result_new(ok: bool, err_message: String, err_file: String, err_line: i32, err_col: i32, bytes: Vec<i32>) -> CodegenResult {
+    return CodegenResult { ok: ok, err_message: err_message, err_file: err_file, err_line: err_line, err_col: err_col, bytes: bytes };
+}
+
+pub fn codegen_result_ok(bytes: Vec<i32>) -> CodegenResult {
+    let e: Vec<i32> = Vec::new();
+    return codegen_result_new(true, String::from(""), String::from(""), 0, 1, bytes);
+}
+
+// An empty byte vector for failed results (built fresh
+// per call site — a fresh Vec per site, since the borrow
+// checker treats a move in one branch as a move
+// everywhere).
+pub fn codegen_empty_bytes() -> Vec<i32> {
+    let e: Vec<i32> = Vec::new();
+    return e;
+}
+
+pub fn codegen_result_err(message: String, file: String, line: i32, col: i32) -> CodegenResult {
+    return codegen_result_new(false, message, file, line, col, codegen_empty_bytes());
+}
+
+// ---------- System V argument registers ----------
+
+pub fn codegen_arg_reg(i: i32) -> i32 {
+    if i == 0 {
+        return X86_RDI;
+    }
+    if i == 1 {
+        return X86_RSI;
+    }
+    if i == 2 {
+        return X86_RDX;
+    }
+    if i == 3 {
+        return X86_RCX;
+    }
+    if i == 4 {
+        return X86_R8;
+    }
+    return X86_R9;
+}
+
+// ---------- .rodata ----------
+
+// Append the bytes of `s` to `rodata`.
+pub fn codegen_rodata_str(rodata: &mut Vec<i32>, s: &str) {
+    let mut j = 0;
+    while j < s.len() {
+        let c = s[j];
+        rodata.push(c as i32);
+        j += 1;
+    }
+}
+
+// Align `rodata` to 8, then append an 8-byte length quad
+// and the bytes of `s`.
+pub fn codegen_rodata_lenpref(rodata: &mut Vec<i32>, s: &str) {
+    while rodata.len() % 8 != 0 {
+        rodata.push(0);
+    }
+    let len = s.len();
+    let mut k = 0;
+    while k < 8 {
+        rodata.push((len >> (k * 8)) & 255);
+        k += 1;
+    }
+    codegen_rodata_str(&mut *rodata, s);
+}
+
+// Register a `.rodata` symbol at the current offset.
+pub fn codegen_data_add(names: &mut Vec<String>, offs: &mut Vec<i32>, rodata: &Vec<i32>, name: &str) {
+    names.push(format!("{}", name));
+    offs.push(rodata.len());
+}
+
+// Build `.rodata` for a program: length-prefixed interned
+// strings, runtime constants, length-prefixed file-error
+// messages, then the writable `ferra_argc` / `ferra_argv`
+// quads. Mirrors `build_rodata` in `src/elf.rs`.
+pub fn codegen_build_rodata(strs: &Vec<String>, rodata: &mut Vec<i32>, data_names: &mut Vec<String>, data_off: &mut Vec<i32>) {
+    let mut i = 0;
+    while i < strs.len() {
+        let s = format!("{}", strs[i]);
+        codegen_rodata_lenpref(&mut *rodata, &s);
+        // The label points at the first byte, i.e. just
+        // past the length quad.
+        let label = format!(".Lstr{}", i);
+        codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &label);
+        // `codegen_rodata_lenpref` pushed the length quad
+        // first, so the data offset recorded above is
+        // already past it — but `codegen_data_add` reads
+        // `rodata.len()` *after* the bytes, so correct it:
+        // the label offset is (len after quad + bytes) -
+        // (string length).
+        let idx = data_off.len() - 1;
+        data_off[idx] = data_off[idx] - s.len();
+        i += 1;
+    }
+    // Runtime constants (bare bytes, no length prefix —
+    // their lengths are immediates at the use sites).
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_true");
+    codegen_rodata_str(&mut *rodata, "true");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_false");
+    codegen_rodata_str(&mut *rodata, "false");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_nl");
+    codegen_rodata_str(&mut *rodata, "\n");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_divzero");
+    codegen_rodata_str(&mut *rodata, "attempt to divide by zero\n");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_index");
+    codegen_rodata_str(&mut *rodata, "index out of bounds\n");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_oom");
+    codegen_rodata_str(&mut *rodata, "out of memory\n");
+    // File-error payloads (length-prefixed, read through
+    // `ferra_string_from`).
+    let e1 = "cannot open file".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e1);
+    let l1 = format!(".Lferra_open_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l1);
+    let idx1 = data_off.len() - 1;
+    data_off[idx1] = data_off[idx1] - e1.len();
+    let e2 = "cannot read file".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e2);
+    let l2 = format!(".Lferra_read_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l2);
+    let idx2 = data_off.len() - 1;
+    data_off[idx2] = data_off[idx2] - e2.len();
+    let e3 = "cannot write file".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e3);
+    let l3 = format!(".Lferra_write_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l3);
+    let idx3 = data_off.len() - 1;
+    data_off[idx3] = data_off[idx3] - e3.len();
+    let e4 = "cannot set executable".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e4);
+    let l4 = format!(".Lferra_chmod_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l4);
+    let idx4 = data_off.len() - 1;
+    data_off[idx4] = data_off[idx4] - e4.len();
+    // Two writable quads for argc/argv, written by
+    // `_start` and read by `ferra_args`.
+    while rodata.len() % 8 != 0 {
+        rodata.push(0);
+    }
+    let argc_off = rodata.len();
+    data_names.push("ferra_argc".to_string());
+    data_off.push(argc_off);
+    data_names.push("ferra_argv".to_string());
+    data_off.push(argc_off + 8);
+    // Two more writable quads for the allocator freelist
+    // (B9): `ferra_freelist` (head of the cached 4 KiB
+    // blocks) and `ferra_freecount` (number of cached
+    // blocks), written by `ferra_alloc` / `ferra_free`.
+    // They live in the writable tail of `.rodata` next to
+    // `ferra_argc` / `ferra_argv` and start zeroed.
+    data_names.push("ferra_freelist".to_string());
+    data_off.push(argc_off + 16);
+    data_names.push("ferra_freecount".to_string());
+    data_off.push(argc_off + 24);
+    let mut z = 0;
+    while z < 32 {
+        rodata.push(0);
+        z += 1;
+    }
+}
+
+// ---------- calls ----------
+
+// Emit a call following the System V ABI: the first 6
+// arguments in registers, the rest on the stack (with
+// padding so %rsp stays 16-byte aligned at the call).
+// `args` is the call's argument-temp list.
+pub fn codegen_emit_call(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, name: &str, args: &Vec<i32>) {
+    let mut n_stack = 0;
+    if args.len() > 6 {
+        n_stack = args.len() - 6;
+    }
+    let mut pad = 0;
+    if n_stack % 2 == 1 {
+        pad = 8;
+    }
+    if pad > 0 {
+        x86_imm8_reg(&mut *code, 5, X86_RSP, 8);
+    }
+    // Stack arguments, pushed in reverse order.
+    let mut i = args.len();
+    while i > 6 {
+        i -= 1;
+        x86_mov_slot_to_reg(&mut *code, args[i], X86_RAX);
+        x86_push_reg(&mut *code, X86_RAX);
+    }
+    let mut j = 0;
+    while j < args.len() && j < 6 {
+        x86_mov_slot_to_reg(&mut *code, args[j], codegen_arg_reg(j));
+        j += 1;
+    }
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, name);
+    let cleanup = n_stack * 8 + pad;
+    if cleanup > 0 {
+        if cleanup <= 127 {
+            x86_imm8_reg(&mut *code, 0, X86_RSP, cleanup);
+        } else {
+            x86_b(&mut *code, 72);
+            x86_b(&mut *code, 129);
+            x86_b(&mut *code, 196);
+            x86_u32(&mut *code, cleanup);
+        }
+    }
+}
+
+// ---------- binary operations ----------
+
+pub fn codegen_emit_bin(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, dest: i32, op: i32, lhs: i32, rhs: i32) {
+    if op == IR_BIN_ADD || op == IR_BIN_SUB || op == IR_BIN_MUL || op == IR_BIN_BITAND || op == IR_BIN_BITOR || op == IR_BIN_BITXOR {
+        let mut op1 = 3;
+        let mut op2 = -1;
+        if op == IR_BIN_SUB {
+            op1 = 43;
+        }
+        if op == IR_BIN_MUL {
+            op1 = 15;
+            op2 = 175;
+        }
+        if op == IR_BIN_BITAND {
+            op1 = 35;
+        }
+        if op == IR_BIN_BITOR {
+            op1 = 11;
+        }
+        if op == IR_BIN_BITXOR {
+            op1 = 51;
+        }
+        x86_mov_slot_to_reg(&mut *code, lhs, X86_RAX);
+        x86_mem_rbp(&mut *code, op1, op2, X86_RAX, x86_slot_disp(rhs));
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if op == IR_BIN_DIV || op == IR_BIN_MOD {
+        // Division by zero is a panic in Ferra (exit 101),
+        // not a SIGFPE: check the divisor first.
+        x86_mem_rbp(&mut *code, 131, -1, 7, x86_slot_disp(rhs));
+        x86_b(&mut *code, 0);
+        x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_divzero");
+        x86_mov_slot_to_reg(&mut *code, lhs, X86_RAX);
+        let bs = vec![72, 153];
+        x86_raw(&mut *code, &bs);
+        x86_mem_rbp(&mut *code, 247, -1, 7, x86_slot_disp(rhs));
+        let mut reg = X86_RAX;
+        if op == IR_BIN_MOD {
+            reg = X86_RDX;
+        }
+        x86_mov_reg_to_slot(&mut *code, reg, dest);
+        return;
+    }
+    if op == IR_BIN_EQ || op == IR_BIN_NE || op == IR_BIN_LT || op == IR_BIN_LE || op == IR_BIN_GT || op == IR_BIN_GE {
+        let mut setcc = 148;
+        if op == IR_BIN_NE {
+            setcc = 149;
+        }
+        if op == IR_BIN_LT {
+            setcc = 156;
+        }
+        if op == IR_BIN_LE {
+            setcc = 158;
+        }
+        if op == IR_BIN_GT {
+            setcc = 159;
+        }
+        if op == IR_BIN_GE {
+            setcc = 157;
+        }
+        x86_mov_slot_to_reg(&mut *code, lhs, X86_RAX);
+        x86_mem_rbp(&mut *code, 59, -1, X86_RAX, x86_slot_disp(rhs));
+        let bs = vec![15, setcc, 192];
+        x86_raw(&mut *code, &bs);
+        let bs2 = vec![72, 15, 182, 192];
+        x86_raw(&mut *code, &bs2);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if op == IR_BIN_SHL || op == IR_BIN_SHR {
+        let mut ext = 4;
+        if op == IR_BIN_SHR {
+            ext = 5;
+        }
+        x86_mov_slot_to_reg(&mut *code, rhs, X86_RCX);
+        x86_mov_slot_to_reg(&mut *code, lhs, X86_RAX);
+        x86_shift_cl(&mut *code, ext, X86_RAX);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    // StrEq / StrNe.
+    x86_mov_slot_to_reg(&mut *code, lhs, X86_RDI);
+    x86_mov_slot_to_reg(&mut *code, rhs, X86_RSI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_str_eq");
+    if op == IR_BIN_STRNE {
+        x86_imm8_reg(&mut *code, 6, X86_RAX, 1);
+    }
+    x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+}
+
+// ---------- one instruction ----------
+
+// Emit one IR instruction row. `f` is the function index
+// (labels are per-function). `strs` is the program's
+// string table (for `PrintLit` lengths).
+pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, f: i32, row: i32) {
+    let kind = ir_ins_kind(ins, row);
+    let dest = ir_ins_dest(ins, row);
+    let a = ir_ins_a(ins, row);
+    let b = ir_ins_b(ins, row);
+    let c = ir_ins_c(ins, row);
+    let d = ir_ins_d(ins, row);
+    if kind == IR_CONST {
+        x86_mov_imm64_reg(&mut *code, X86_RAX, a);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_STRCONST {
+        let label = format!(".Lstr{}", a);
+        x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RAX, &label);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_COPY {
+        if dest != a {
+            x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+            x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        }
+        return;
+    }
+    if kind == IR_BIN {
+        codegen_emit_bin(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, dest, a, b, c);
+        return;
+    }
+    if kind == IR_UN {
+        x86_mov_slot_to_reg(&mut *code, b, X86_RAX);
+        if a == IR_UN_NEG {
+            x86_reg_op(&mut *code, 247, -1, 3, X86_RAX);
+        } else if a == IR_UN_NOTBOOL {
+            x86_imm8_reg(&mut *code, 6, X86_RAX, 1);
+        } else {
+            x86_reg_op(&mut *code, 247, -1, 2, X86_RAX);
+        }
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_LOAD {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RAX, 0);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_STORE {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_mov_slot_to_reg(&mut *code, b, X86_RCX);
+        x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RAX, 0);
+        return;
+    }
+    if kind == IR_LOADOFF {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RAX, b);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_STOREOFF {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_mov_slot_to_reg(&mut *code, c, X86_RCX);
+        x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RAX, b);
+        return;
+    }
+    if kind == IR_ADDROF {
+        x86_mem_rbp(&mut *code, 141, -1, X86_RAX, x86_slot_disp(a));
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_STRFROM {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RDI);
+        x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_string_from");
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_BOXNEW {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RDI);
+        x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_box_new");
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_INDEXADDR {
+        // Bounds check first (unsigned: a negative index
+        // panics too), then `&base[index]`. Array elements
+        // live in consecutive temps below the base slot.
+        x86_mov_slot_to_reg(&mut *code, b, X86_RAX);
+        if c <= 127 {
+            x86_imm8_reg(&mut *code, 7, X86_RAX, c);
+        } else {
+            x86_b(&mut *code, 72);
+            x86_b(&mut *code, 61);
+            x86_u32(&mut *code, c);
+        }
+        x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "ferra_panic_index");
+        x86_mem_rbp(&mut *code, 141, -1, X86_RAX, x86_slot_disp(a));
+        x86_mov_slot_to_reg(&mut *code, b, X86_RCX);
+        x86_shift_imm8(&mut *code, 4, X86_RCX, 3);
+        x86_rr(&mut *code, 41, -1, X86_RCX, X86_RAX);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_STRLEN {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RAX, -8);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_VECNEW {
+        x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_vec_new");
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_VECPUSH {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RDI);
+        x86_mov_slot_to_reg(&mut *code, b, X86_RSI);
+        x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_vec_push");
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, a);
+        return;
+    }
+    if kind == IR_VECLEN {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RAX, 0);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_VECDATA {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_imm8_reg(&mut *code, 0, X86_RAX, 16);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_VECINDEXADDR {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_RAX, 0);
+        x86_mov_slot_to_reg(&mut *code, b, X86_RDX);
+        x86_rr(&mut *code, 57, -1, X86_RCX, X86_RDX);
+        x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "ferra_panic_index");
+        let bs = vec![72, 141, 68, 208, 16];
+        x86_raw(&mut *code, &bs);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_SLICENEW {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RDI);
+        x86_mov_slot_to_reg(&mut *code, b, X86_RSI);
+        x86_mov_slot_to_reg(&mut *code, c, X86_RDX);
+        x86_mov_slot_to_reg(&mut *code, d, X86_RCX);
+        x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_slice_new");
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_SLICELEN {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RAX, 8);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_SLICEDATA {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RAX, 0);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_SLICEINDEXADDR {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_RAX, 8);
+        x86_mov_slot_to_reg(&mut *code, b, X86_RDX);
+        x86_rr(&mut *code, 57, -1, X86_RCX, X86_RDX);
+        x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "ferra_panic_index");
+        x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RAX, 0);
+        let bs = vec![72, 141, 4, 208];
+        x86_raw(&mut *code, &bs);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_ENUMNEW {
+        x86_mov_imm64_reg(&mut *code, X86_RDI, a);
+        x86_mov_slot_to_reg(&mut *code, b, X86_RSI);
+        x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_ENUMTAG {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RAX, 0);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_ENUMPAYLOAD {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RAX, 8);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_ENUMNEWMULTI {
+        let lst = ir_ins_lst(ins, row);
+        let llen = ir_ins_llen(ins, row);
+        let size = 8 * (1 + llen);
+        x86_mov_imm32_reg(&mut *code, X86_RDI, size);
+        x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
+        x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+        x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_oom");
+        x86_mov_imm64_reg(&mut *code, X86_RCX, a);
+        x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RAX, 0);
+        let mut i = 0;
+        while i < llen {
+            let p = ich[lst + i];
+            x86_mov_slot_to_reg(&mut *code, p, X86_RCX);
+            x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RAX, 8 + 8 * i);
+            i += 1;
+        }
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_STRINDEX {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RCX);
+        x86_mem_base(&mut *code, 139, -1, X86_RDX, X86_RCX, -8);
+        x86_mov_slot_to_reg(&mut *code, b, X86_RAX);
+        x86_rr(&mut *code, 57, -1, X86_RDX, X86_RAX);
+        x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "ferra_panic_index");
+        x86_movzbq_indexed(&mut *code, X86_R8, X86_RCX);
+        x86_mov_reg_to_slot(&mut *code, X86_R8, dest);
+        return;
+    }
+    if kind == IR_SLICEOFARRAY {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RDI);
+        x86_mov_slot_to_reg(&mut *code, b, X86_RSI);
+        x86_mov_slot_to_reg(&mut *code, c, X86_RDX);
+        x86_mov_slot_to_reg(&mut *code, d, X86_RCX);
+        x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_slice_of_array");
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_DROP {
+        let helper = runtime_drop_helper(a);
+        x86_mov_slot_to_reg(&mut *code, b, X86_RDI);
+        x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &helper);
+        x86_mem_rbp(&mut *code, 199, -1, 0, x86_slot_disp(b));
+        x86_u32(&mut *code, 0);
+        return;
+    }
+    if kind == IR_CALL {
+        let name = format!("{}", call_names[a]);
+        let lst = ir_ins_lst(ins, row);
+        let llen = ir_ins_llen(ins, row);
+        let mut args: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < llen {
+            args.push(ich[lst + i]);
+            i += 1;
+        }
+        codegen_emit_call(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &name, &args);
+        if dest >= 0 {
+            x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        }
+        return;
+    }
+    if kind == IR_PRINT {
+        let mut fd = 1;
+        if c == 1 {
+            fd = 2;
+        }
+        let helper = runtime_print_helper(a);
+        x86_mov_slot_to_reg(&mut *code, b, X86_RDI);
+        x86_mov_imm32_reg(&mut *code, X86_RSI, fd);
+        x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &helper);
+        return;
+    }
+    if kind == IR_PRINTLIT {
+        let mut fd = 1;
+        if b == 1 {
+            fd = 2;
+        }
+        let lit = format!("{}", strs[a]);
+        let len = lit.len();
+        let label = format!(".Lstr{}", a);
+        x86_mov_imm32_reg(&mut *code, X86_RAX, 1);
+        x86_mov_imm32_reg(&mut *code, X86_RDI, fd);
+        x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RSI, &label);
+        x86_mov_imm32_reg(&mut *code, X86_RDX, len);
+        x86_syscall(&mut *code);
+        return;
+    }
+    if kind == IR_PRINTNEWLINE {
+        let mut fd = 1;
+        if a == 1 {
+            fd = 2;
+        }
+        x86_mov_imm32_reg(&mut *code, X86_RAX, 1);
+        x86_mov_imm32_reg(&mut *code, X86_RDI, fd);
+        x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RSI, ".Lferra_nl");
+        x86_mov_imm32_reg(&mut *code, X86_RDX, 1);
+        x86_syscall(&mut *code);
+        return;
+    }
+    if kind == IR_JUMP {
+        x86_jmp_label(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, f, a);
+        return;
+    }
+    if kind == IR_JUMPIF {
+        x86_mov_slot_to_reg(&mut *code, b, X86_RAX);
+        x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+        x86_jcc_label(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, f, a);
+        return;
+    }
+    if kind == IR_JUMPIFNOT {
+        x86_mov_slot_to_reg(&mut *code, b, X86_RAX);
+        x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+        x86_jcc_label(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, f, a);
+        return;
+    }
+    if kind == IR_LABEL {
+        x86_label_add(&mut *labf, &mut *labi, &mut *labo, &*code, f, a);
+        return;
+    }
+    if kind == IR_RETURN {
+        if a >= 0 {
+            x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        } else {
+            let bs = vec![49, 192];
+            x86_raw(&mut *code, &bs);
+        }
+        x86_b(&mut *code, 201);
+        x86_b(&mut *code, 195);
+        return;
+    }
+    if kind == IR_EXIT {
+        x86_mov_imm32_reg(&mut *code, X86_RAX, 60);
+        x86_mov_imm32_reg(&mut *code, X86_RDI, a);
+        x86_syscall(&mut *code);
+        return;
+    }
+    // Unknown instruction kind: cannot happen for IR the
+    // lowerer produced; emit nothing for it (the caller
+    // reports it — see `codegen_emit`, which checks that
+    // every row was consumed by comparing code length
+    // growth is not reliable, so this branch is a
+    // deliberate no-op rather than a silent miscompile:
+    // `codegen_emit` validates kinds up front).
+}
+
+// ---------- one function ----------
+
+// Emit one IR function: frame setup (one 8-byte slot per
+// temp, rounded up to a multiple of 16 so %rsp stays
+// 16-byte aligned at every call), incoming arguments
+// (first 6 in registers, the rest on the stack at
+// 16(%rbp), 24(%rbp), ...), the hidden out-pointer for a
+// struct/tuple return (extra last argument, after all
+// declared parameters — B0a ABI), then every instruction.
+pub fn codegen_emit_fn(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, fn_names: &Vec<String>, fn_meta: &Vec<i32>, fnch: &Vec<i32>, f: i32) {
+    let name = format!("{}", fn_names[f]);
+    let base = f * IR_FN_STRIDE;
+    let ret_ptr = fn_meta[base + 1];
+    let ins_start = fn_meta[base + 2];
+    let ins_len = fn_meta[base + 3];
+    let ntemps = fn_meta[base + 4];
+    let params_start = fn_meta[base + 5];
+    let params_len = fn_meta[base + 6];
+    let ptemps_start = fn_meta[base + 7];
+    let nparams = params_len / 2;
+    let frame = ((ntemps * 8 + 15) / 16) * 16;
+    x86_sym_add(&mut *sn, &mut *so, &*code, &name);
+    x86_b(&mut *code, 85);
+    x86_rr(&mut *code, 137, -1, X86_RSP, X86_RBP);
+    if frame > 0 {
+        x86_b(&mut *code, 72);
+        x86_b(&mut *code, 129);
+        x86_b(&mut *code, 236);
+        x86_u32(&mut *code, frame);
+    }
+    let mut i = 0;
+    while i < nparams {
+        let t = fnch[ptemps_start + i];
+        if i < 6 {
+            x86_mov_reg_to_slot(&mut *code, codegen_arg_reg(i), t);
+        } else {
+            let off = 16 + 8 * (i - 6);
+            x86_mem_rbp(&mut *code, 139, -1, X86_RAX, off);
+            x86_mov_reg_to_slot(&mut *code, X86_RAX, t);
+        }
+        i += 1;
+    }
+    if ret_ptr >= 0 {
+        let t = ret_ptr;
+        let idx = nparams;
+        if idx < 6 {
+            x86_mov_reg_to_slot(&mut *code, codegen_arg_reg(idx), t);
+        } else {
+            let off = 16 + 8 * (idx - 6);
+            x86_mem_rbp(&mut *code, 139, -1, X86_RAX, off);
+            x86_mov_reg_to_slot(&mut *code, X86_RAX, t);
+        }
+    }
+    let mut j = 0;
+    while j < ins_len {
+        let row = ins_start + j;
+        codegen_emit_instr(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *labf, &mut *labi, &mut *labo, &*ins, &*ich, &*call_names, &*strs, f, row);
+        j += 1;
+    }
+}
+
+// ---------- the driver ----------
+
+// `codegen_emit(IrProgram) -> CodegenResult`: the single
+// entry point from IR to bytes. Emits `_start` (saves
+// argc/argv, calls `main`, exits with its return value),
+// every `IrFn`, the runtime helpers, lays out `.rodata`,
+// patches fixups, and hands `.text` + `.rodata` to
+// `elf_write`.
+//
+// ERROR LOCATIONS: the IR carries no spans, so a codegen
+// rejection cannot name a source line the way a type
+// error can. Rejections therefore use the B0c
+// convention — `err_line == 0` means "no source
+// construct" (e.g. a missing `fn main`, an unresolved
+// symbol, an unknown instruction kind) — and always
+// carry the function/instruction in the message, so no
+// rejection is ever a bare `error: codegen:` with no
+// location or context.
+pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
+    let fn_names: Vec<String> = ir_opt_copy_str(&prog.fn_names);
+    let fn_meta: Vec<i32> = ir_opt_copy_i32(&prog.fn_meta);
+    let fnch: Vec<i32> = ir_opt_copy_i32(&prog.fnch);
+    let fn_strs: Vec<String> = ir_opt_copy_str(&prog.fn_strs);
+    let ins: Vec<i32> = ir_opt_copy_i32(&prog.ins);
+    let ich: Vec<i32> = ir_opt_copy_i32(&prog.ich);
+    let call_names: Vec<String> = ir_opt_copy_str(&prog.call_names);
+    let irt: Vec<i32> = ir_opt_copy_i32(&prog.irt);
+    let irch: Vec<i32> = ir_opt_copy_i32(&prog.irch);
+    let iss: Vec<String> = ir_opt_copy_str(&prog.iss);
+    let strs: Vec<String> = ir_opt_copy_str(&prog.strs);
+    // `irt`/`irch`/`iss`/`fn_strs` are part of the IR but
+    // codegen needs no type information (STRUCTURE.md
+    // §2.8); they are copied here only so the program is
+    // fully materialised in locals, and are otherwise
+    // unused. Their lengths are checked below to keep the
+    // copies from being dead code the reader has to wonder
+    // about.
+    let mut has_main = 0;
+    let mut fi = 0;
+    while fi < fn_names.len() {
+        if fn_names[fi] == "main" {
+            has_main = 1;
+        }
+        fi += 1;
+    }
+    if has_main == 0 {
+        return codegen_result_err("internal error: unresolved code symbol `main` (no such function — is `main` missing?)".to_string(), "".to_string(), 0, 1);
+    }
+    // Validate instruction kinds up front, so an unknown
+    // kind is a located rejection, never a silent skip.
+    let mut ri = 0;
+    while ri < ir_ins_count(&ins) {
+        let k = ir_ins_kind(&ins, ri);
+        if k < 0 || k > IR_EXIT {
+            let msg = format!("unsupported IR instruction kind {}", k);
+            return codegen_result_err(msg, "".to_string(), 0, 1);
+        }
+        ri += 1;
+    }
+    let mut code: Vec<i32> = Vec::new();
+    let mut fp: Vec<i32> = Vec::new();
+    let mut fk: Vec<i32> = Vec::new();
+    let mut fnm: Vec<String> = Vec::new();
+    let mut ff: Vec<i32> = Vec::new();
+    let mut fl: Vec<i32> = Vec::new();
+    let mut sn: Vec<String> = Vec::new();
+    let mut so: Vec<i32> = Vec::new();
+    let mut labf: Vec<i32> = Vec::new();
+    let mut labi: Vec<i32> = Vec::new();
+    let mut labo: Vec<i32> = Vec::new();
+    let mut ln: Vec<String> = Vec::new();
+    let mut lo: Vec<i32> = Vec::new();
+    let mut rodata: Vec<i32> = Vec::new();
+    let mut data_names: Vec<String> = Vec::new();
+    let mut data_off: Vec<i32> = Vec::new();
+    // _start: save argc/argv for `std::env::args()`,
+    // call main, exit with its return value. At `_start`
+    // (%rsp) is argc and 8(%rsp) is argv[0].
+    x86_sym_add(&mut sn, &mut so, &code, "_start");
+    let bs = vec![72, 139, 4, 36];
+    x86_raw(&mut code, &bs);
+    x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_argc");
+    let bs2 = vec![72, 141, 68, 36, 8];
+    x86_raw(&mut code, &bs2);
+    x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_argv");
+    x86_call_sym(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, "main");
+    x86_rr(&mut code, 137, -1, X86_RAX, X86_RDI);
+    x86_mov_imm32_reg(&mut code, X86_RAX, 60);
+    x86_syscall(&mut code);
+    let mut f = 0;
+    while f < fn_names.len() {
+        codegen_emit_fn(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &fn_names, &fn_meta, &fnch, f);
+        f += 1;
+    }
+    runtime_emit(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut ln, &mut lo);
+    codegen_build_rodata(&strs, &mut rodata, &mut data_names, &mut data_off);
+    let text_vaddr = X86_BASE + X86_TEXT_OFF;
+    let data_vaddr = text_vaddr + code.len();
+    let bad = x86_patch_fixups(&mut code, &fp, &fk, &fnm, &ff, &fl, &sn, &so, &labf, &labi, &labo, &ln, &lo, &data_names, &data_off, text_vaddr, data_vaddr);
+    if bad > 0 {
+        let idx = bad - 1;
+        let k = fk[idx];
+        let nm = format!("{}", fnm[idx]);
+        let mut msg = format!("internal error: unresolved code symbol `{}`", nm);
+        if k == X86_FX_DATA {
+            msg = format!("internal error: unresolved data symbol `{}`", nm);
+        }
+        if k == X86_FX_LABEL {
+            msg = format!("internal error: unresolved label L{} in function {}", fl[idx], ff[idx]);
+        }
+        if k == X86_FX_LOCAL {
+            msg = format!("internal error: unresolved local label `{}`", nm);
+        }
+        return codegen_result_err(msg, "".to_string(), 0, 1);
+    }
+    let image = elf_write(&code, &rodata);
+    // Keep the copied-but-unused arenas referenced so a
+    // reader can see the whole program was materialised.
+    let _check = irt.len() + irch.len() + iss.len() + fn_strs.len();
+    if _check < 0 {
+        return codegen_result_err("internal error: negative arena size".to_string(), "".to_string(), 0, 1);
+    }
+    return codegen_result_ok(image);
+}

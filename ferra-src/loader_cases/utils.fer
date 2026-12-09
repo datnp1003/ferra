@@ -1,0 +1,6 @@
+pub fn greet() -> i32 {
+    7
+}
+fn secret() -> i32 {
+    8
+}

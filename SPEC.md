@@ -230,18 +230,115 @@ fn main() {
 - No GC, no default reference counting. `Rc<T>` is a v2 idea if needed.
 - Strings are UTF-8, `&str` is a slice. Indexing `s[i]` returns the `i`-th byte as a `char` (bounds-checked, runtime panic on out-of-bounds); indexing a multi-byte UTF-8 character yields its individual bytes, not a `char`.
 - `Vec<T>` (Phase 5b, `T` is `i32`/`bool`/`String`) is a heap header `[len][cap]` followed by one 8-byte slot per element; `push` grows it with `realloc`, doubling capacity. Indexing bounds-checks at runtime (panic, exit 101). An unannotated `Vec::new()` defaults to `Vec<i32>`, like an integer literal defaults to `i32`; `Vec<bool>` and `Vec<String>` need an annotation. `Vec<String>` drops its elements before freeing the header.
-- A slice `&[T]` (Phase 5b) is a heap `[ptr, len]` box viewing a Vec's buffer or a stack array (array slices are copied into the box — unobservable, since a borrowed array cannot be mutated). Slices are **Move** in v1, unlike Rust where `&[T]` is Copy: assigning a slice moves it, so its box is freed exactly once. `&v` / `&arr` always produce a slice; there is no `&Vec<T>` value type. Supported slice forms: `&v`, `&arr`, `&v[a..b]`, `&arr[a..b]`, `&s[a..b]`, `&s` (reborrow). Not supported: open-ended ranges (`&v[..]`, `&v[..b]`, `&v[a..]`), inclusive ranges (`a..=b`), `&mut` slices, returning a slice borrowed from an owned Vec/array (it would dangle).
+- A slice `&[T]` (Phase 5b) is a heap `[ptr, len]` box viewing a Vec's buffer or a stack array (array slices are copied into the box — unobservable, since a borrowed array cannot be mutated). Slices are **Move** in v1, unlike Rust where `&[T]` is Copy: assigning a slice moves it, so its box is freed exactly once. `&v` / `&arr` produce a slice by default; a `&Vec<T>` value type also exists (B0c, G-29): it is a pointer to the Vec value's slot, produced when the context expects it — a `&self` / `&mut self` receiver on `Vec<T>`, a `&Vec<T>` parameter, annotation or return type — and it coerces to `&[T]` at value positions (call arguments, `let` annotations, returns, assignments). Supported slice forms: `&v`, `&arr`, `&v[a..b]`, `&arr[a..b]`, `&s[a..b]`, `&s` (reborrow). Not supported: open-ended ranges (`&v[..]`, `&v[..b]`, `&v[a..]`), inclusive ranges (`a..=b`), `&mut` slices, returning a slice borrowed from an owned Vec/array (it would dangle).
+- A `HashMap<String, V>` (B0c, G-10) is a heap value, **Move** like `Vec<T>`. Keys are always `String`; values are integers, `bool` or `String`. See §8.
 
 ## 8. Modules & Minimal Standard Library (v1)
 
 - One file = one module, `mod foo;` loads `foo.fer` from the same directory as the file that declares it (relative to the source file, never the working directory). Nested modules resolve relative to their own file. Each file is loaded at most once; a circular `mod` chain is a compile error naming the files. `pub` exports items; non-`pub` items are visible only inside their own module (a private type can still leak opaquely through a `pub` signature, but it cannot be named from another module). All modules are merged into a single flat namespace, so item names must be unique across the whole program.
 - v1 stdlib (implemented as compiler builtins / runtime helpers, not Ferra source):
   - `println!`, `print!`, `panic!`
-  - `String`, `Vec`, `Box`, `Option`, `Result`
+  - `format!` (B0b, see below)
+  - `String`, `Vec`, `Box`, `Option`, `Result`, `HashMap<String, V>`
+    (B0c, see below)
   - `std::env::args() -> Vec<String>` — the OS argv (program name first, then the arguments; arguments passed to the program follow `--` on the `ferra run` command line, e.g. `ferra run examples/wc.fer -- input.txt`).
   - `std::fs::read_to_string(path: &str) -> Result<String, String>` — reads a whole file as a `String`; on failure returns `Err("cannot open file")` or `Err("cannot read file")`.
+  - `std::fs::write(path: &str, content: &str) -> Result<(), String>` (B0b) — creates or truncates the file and writes the whole content; on failure returns `Err("cannot open file")` or `Err("cannot write file")`. The content is only borrowed.
+  - `std::fs::write_bytes(path: &str, bytes) -> Result<(), String>` (B0b) — writes raw bytes, where `bytes` is a `Vec<u8>` (any `Vec` of integers works — each element's low byte is written) or a `&[u8]` slice (`&v`, `&v[a..b]`). This is the form a compiler uses to write ELF output. Same `Err` messages as `write`.
+  - `std::fs::set_executable(path: &str) -> Result<(), String>` (B0b) — marks a file executable (mode `0o755`); on failure returns `Err("cannot set executable")`. A compiler writes its output with `write_bytes` and then calls this.
   - String indexing: `s[i]` returns the `i`-th byte as a `char` (bounds-checked; multi-byte UTF-8 characters yield individual bytes, not a `char`). `&String` coerces to `&str`. Assigning to a byte of a `String`/`&str` is a compile error.
+  - String building and methods (B0b, see below).
+
+### String building and string methods (B0b)
+
+- Concatenation: `String + String`, `String + &str`, `&str + String`,
+  `&str + &str` all return a fresh `String` and borrow both operands
+  (so `let c = a + b;` leaves `a` and `b` usable). `s += x` works for
+  `x: &str` or `x: String` (the right-hand side is only read).
+- `format!("...", args)` returns a `String`. The format string uses
+  the same syntax as `println!`: only `{}` placeholders, with
+  `{{`/`}}` escaping to literal braces; anything else in braces
+  (`{:x}`, `{0}`, …) is a compile error. Arguments may be integers,
+  `bool`, `String`/`&str`, or a `char` literal (which formats as the
+  character itself). A `char` *variable* formats as its numeric code,
+  exactly like `println!` — a `char` is an integer at IR level — so
+  build a one-character string with `String::push(c)` instead.
+  `format!` with no placeholders and no arguments returns a copy of
+  the literal.
+- `s.push_str(x: &str)` / `s.push_str(x: String)` appends in place
+  (the `String` must be in a mutable place); `s.push(c: char)`
+  appends one character. Both also work on a struct field
+  (`p.name.push_str("…")`).
+- `x.to_string() -> String` on integers, `bool`, `String` and `&str`
+  (decimal for integers, `"true"`/`"false"` for `bool`). On a `char`
+  *literal* it gives the one-character string; on a `char` variable
+  it gives the numeric code, as with `format!`.
+- Read-only methods on `String` and `&str`: `.len()` (exists),
+  `.is_empty() -> bool`, `.starts_with(p: &str) -> bool`,
+  `.ends_with(p: &str) -> bool`, `.contains(n: &str) -> bool`,
+  `.find(n: &str) -> i32` (byte index of the first occurrence, or
+  `-1`; an empty needle is found at `0`), `.trim()`,
+  `.trim_start()`, `.trim_end() -> String` (ASCII whitespace:
+  space, tab, newline, `0x0B`, `0x0C`, carriage return),
+  `.split(sep: &str) -> Vec<String>` (empty pieces are kept, so
+  `"a,".split(",")` is `["a", ""]` and `"".split(",")` is `[""]`;
+  an empty separator splits into one-character strings, except that
+  `"".split("")` gives an empty `Vec` rather than Rust's `["", ""]`).
+- `String == &str` and `String != &str` compare by contents in
+  either order (previously both were rejected).
+- Known limitations (B0b): `push_str`/`push` on a `Vec<String>`
+  element stores the new string but leaks the old element's buffer
+  (no double free, just a leak); `.chars()` is not provided — iterate
+  with `for i in 0..s.len() { let c = s[i]; … }`; `.join()`,
+  `.replace()`, `.lines()` are not provided — all three are
+  expressible in Ferra with `+`/`push_str` and a loop. There is no
+  `String` capacity: every concatenation allocates a fresh buffer.
 - No networking, regex, or JSON library in v1.
+
+### HashMap (B0c)
+
+- `HashMap<String, V>` is a string-keyed map with `V` an integer,
+  `bool` or `String` (a single 64-bit slot per value). It is the
+  builtin the Ferra compiler itself needs for its symbol tables
+  (G-10). Iteration order is insertion order of live entries.
+- Construction: `HashMap::new()` — the value type comes from the
+  annotation or the expected type; without either it defaults to
+  `HashMap<String, i32>`, like an unannotated `Vec::new()` defaults
+  to `Vec<i32>`. A map is **Move**: passing it by value moves it.
+- Methods:
+  - `m.insert(key, value)` — `key` is `String` or `&str` (a `&str`
+    key is copied into the map); `value` moves in. Replacing an
+    existing key frees the old `String` value. The map must be in a
+    mutable place, or behind a `&mut` reference. Returns `()`.
+  - `m.get(key) -> Option<V>` — `key` is `String` or `&str` and is
+    only borrowed. A `String` value is cloned into the `Some`, so
+    the map keeps its own copy.
+  - `m.contains(key) -> bool` — `key` is `String` or `&str`.
+  - `m.remove(key) -> bool` — `true` if the key was present. The
+    map must be in a mutable place, or behind a `&mut` reference.
+    A removed `String` key/value is freed and its slot zeroed.
+  - `m.len() -> i32` — the number of live entries.
+- Maps work as `&HashMap<String, V>` / `&mut HashMap<String, V>`
+  parameters and as a return type, and drop their entries when
+  they go out of scope.
+- Implementation (not observable, except for performance):
+  a chained hash table, FNV-1a over the key bytes, power-of-two
+  buckets starting at 16 and doubling at load factor 3/4, with
+  tombstones for removed entries. A 1000-entry map inserts and
+  looks up in well under a tenth of a second (see
+  `tests/hashmap.fer`).
+- Not supported: keys other than `String`; values other than
+  integers / `bool` / `String` (no `Vec` or struct values); no
+  iteration over a map (use `.get()` / `.contains()` with known
+  keys); no `HashSet`.
+
+### Diagnostics — codegen error locations (B0c)
+
+- Errors from the codegen stage (IR lowering) now carry the source
+  location of the enclosing statement, like type errors do:
+  `error: codegen: <message> at <file>:<line>:<col>`. Errors with
+  no source construct (for example a missing `fn main`) still
+  print without a location. See `tests/codegen_error_loc.fer`.
 
 ## 9. ABI & Output Format
 

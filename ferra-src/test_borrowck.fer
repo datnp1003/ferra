@@ -1,0 +1,204 @@
+// Test driver for the B5 Ferra borrow checker
+// (borrowck_liveness.fer, borrowck_borrowck.fer).
+//
+// Runs the Ferra borrow checker over:
+//   - the 14 valid programs (must pass typechecking AND
+//     borrow checking),
+//   - the 3 tests/type_errors fixtures (must already have
+//     failed typechecking; borrow checking is not run),
+//   - the 21 tests/ownership_errors files (message + line
+//     must match the Rust compiler oracle; the Ferra checker
+//     reports the real column, where the Rust checker always
+//     reports column 1),
+//   - 12 synthetic cases in ferra-src/borrowck_cases/
+//     (9 error cases with oracle message + line, 3 valid).
+//
+// Usage: `ferra run ferra-src/test_borrowck.fer`
+// Exit code 0 when every case passes, 1 otherwise.
+mod modules_loader;
+mod types_typecheck;
+mod expand_expand;
+mod borrowck_borrowck;
+
+// Load a program and typecheck it. A load failure is reported
+// as a failed ProgramInfo carrying the load error.
+fn check_path(path: String) -> ProgramInfo {
+    let prog = loader_load_program(path);
+    if !prog.ok {
+        let em = format!("{}", prog.err_message);
+        let ef = format!("{}", prog.err_file);
+        let el = prog.err_line;
+        let ec = prog.err_col;
+        let tys: Vec<i32> = Vec::new();
+        let tych: Vec<i32> = Vec::new();
+        let ss: Vec<String> = Vec::new();
+        let ch: Vec<i32> = Vec::new();
+        let defs: Vec<i32> = Vec::new();
+        let vartypes: Vec<i32> = Vec::new();
+        return tc_info_new(false, em, ef, el, ec, tys, tych, ss, ch, defs, vartypes);
+    }
+    return typecheck_check_with_info(&prog);
+}
+
+// Load, expand, typecheck, then borrow-check a program.
+// A load or typecheck failure is reported as a failed
+// BorrowckResult so the caller can see what went wrong.
+fn bc_path(path: String) -> BorrowckResult {
+    let prog = loader_load_program(path);
+    if !prog.ok {
+        let em = format!("{}", prog.err_message);
+        let ef = format!("{}", prog.err_file);
+        return borrowck_result_new(false, em, ef, prog.err_line, prog.err_col);
+    }
+    let expanded = expand_program(&prog);
+    let info = typecheck_check_with_info(&prog);
+    if !info.ok {
+        let em = format!("typecheck failed: {}", info.err_message);
+        let ef = format!("{}", info.err_file);
+        return borrowck_result_new(false, em, ef, info.err_line, info.err_col);
+    }
+    return borrowck_check(&expanded, &info);
+}
+
+fn expect_ok(path: String, test_name: &str) -> bool {
+    let path2 = format!("{}", path);
+    let info = check_path(path);
+    if !info.ok {
+        println!("FAIL {}: expected ok, typecheck failed: {} at {}:{}:{}", test_name, info.err_message, info.err_file, info.err_line, info.err_col);
+        return false;
+    }
+    let r = bc_path(path2);
+    if r.ok {
+        println!("PASS {}", test_name);
+        return true;
+    }
+    println!("FAIL {}: expected ok, borrowck failed: {} at {}:{}:{}", test_name, r.err_message, r.err_file, r.err_line, r.err_col);
+    return false;
+}
+
+// The expected message and line must match the Rust compiler
+// oracle (`ferra check`). The column is only printed, not
+// compared: the Rust checker always reports column 1, while
+// the Ferra checker reports the real column.
+fn expect_borrow_err(path: String, msg: &str, line: i32, test_name: &str) -> bool {
+    let path2 = format!("{}", path);
+    let info = check_path(path);
+    if !info.ok {
+        println!("FAIL {}: expected borrow error, typecheck failed first: {} at {}:{}:{}", test_name, info.err_message, info.err_file, info.err_line, info.err_col);
+        return false;
+    }
+    let r = bc_path(path2);
+    if r.ok {
+        println!("FAIL {}: expected borrow error, got ok", test_name);
+        return false;
+    }
+    let mut ok = true;
+    if r.err_message != msg {
+        println!("FAIL {}: message \"{}\" != \"{}\"", test_name, r.err_message, msg);
+        ok = false;
+    }
+    if r.err_line != line {
+        println!("FAIL {}: line {} != {}", test_name, r.err_line, line);
+        ok = false;
+    }
+    if ok {
+        println!("PASS {} (col {})", test_name, r.err_col);
+        return true;
+    }
+    return false;
+}
+
+// Type errors must already have failed typechecking; the
+// borrow checker is never run on them.
+fn expect_type_err(path: String, msg: &str, line: i32, test_name: &str) -> bool {
+    let info = check_path(path);
+    if info.ok {
+        println!("FAIL {}: expected type error, got ok", test_name);
+        return false;
+    }
+    let mut ok = true;
+    if info.err_message != msg {
+        println!("FAIL {}: message \"{}\" != \"{}\"", test_name, info.err_message, msg);
+        ok = false;
+    }
+    if info.err_line != line {
+        println!("FAIL {}: line {} != {}", test_name, info.err_line, line);
+        ok = false;
+    }
+    if ok {
+        println!("PASS {} (col {})", test_name, info.err_col);
+        return true;
+    }
+    return false;
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+    let mut failed = 0;
+
+    // Valid programs (must pass typechecking + borrow checking).
+    if expect_ok("tests/fib.fer".to_string(), "valid-fib") { passed += 1; } else { failed += 1; }
+    if expect_ok("examples/hello.fer".to_string(), "valid-hello") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/fizzbuzz.fer".to_string(), "valid-fizzbuzz") { passed += 1; } else { failed += 1; }
+    if expect_ok("examples/wc.fer".to_string(), "valid-wc") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/struct_values.fer".to_string(), "valid-struct-values") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/user_enums.fer".to_string(), "valid-user-enums") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/tuples.fer".to_string(), "valid-tuples") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/generic_structs.fer".to_string(), "valid-generic-structs") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/hashmap.fer".to_string(), "valid-hashmap") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/string_build.fer".to_string(), "valid-string-build") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/string_methods.fer".to_string(), "valid-string-methods") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/impl_methods.fer".to_string(), "valid-impl-methods") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/generics.fer".to_string(), "valid-generics") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/ownership.fer".to_string(), "valid-ownership") { passed += 1; } else { failed += 1; }
+
+    // Rust oracle: tests/type_errors (must fail typechecking).
+    if expect_type_err("tests/type_errors/assign_immutable.fer".to_string(), "cannot assign to immutable variable `x`", 3, "oracle-assign-immutable") { passed += 1; } else { failed += 1; }
+    if expect_type_err("tests/type_errors/mismatch.fer".to_string(), "mismatched types in `let x`: expected `i32`, found `&str`", 2, "oracle-mismatch") { passed += 1; } else { failed += 1; }
+    if expect_type_err("tests/type_errors/unknown_var.fer".to_string(), "unknown variable `nosuchvar`", 2, "oracle-unknown-var") { passed += 1; } else { failed += 1; }
+
+    // Rust oracle: tests/ownership_errors (message + line match).
+    if expect_borrow_err("tests/ownership_errors/assign_while_borrowed.fer".to_string(), "cannot assign to `s` because it is borrowed", 4, "oracle-assign-while-borrowed") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/borrow_of_moved.fer".to_string(), "borrow of moved value `s`", 4, "oracle-borrow-of-moved") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/borrow_outlives_owner.fer".to_string(), "borrowed value `x` does not live long enough", 5, "oracle-borrow-outlives-owner") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/dangling_return.fer".to_string(), "cannot return a reference to local variable `x`", 3, "oracle-dangling-return") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/dangling_return_stmt.fer".to_string(), "cannot return a reference to local variable `x`", 3, "oracle-dangling-return-stmt") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/double_mut_borrow.fer".to_string(), "cannot borrow `x` as mutable more than once at a time (first borrowed at line 3)", 4, "oracle-double-mut-borrow") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/immut_and_mut.fer".to_string(), "cannot borrow `x` as immutable because it is also borrowed as mutable (borrowed at line 3)", 4, "oracle-immut-and-mut") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/move_in_loop.fer".to_string(), "cannot borrow `x` as mutable because it is also borrowed as immutable (borrowed at line 3)", 6, "oracle-move-in-loop") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/move_out_of_borrow.fer".to_string(), "cannot move out of borrowed content", 4, "oracle-move-out-of-borrow") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/move_out_of_index.fer".to_string(), "cannot move out of index of `v`", 3, "oracle-move-out-of-index") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/move_while_borrowed.fer".to_string(), "cannot move out of `s` because it is borrowed", 4, "oracle-move-while-borrowed") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/mut_and_immut.fer".to_string(), "cannot borrow `x` as mutable because it is also borrowed as immutable (borrowed at line 3)", 4, "oracle-mut-and-immut") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/push_while_borrowed.fer".to_string(), "cannot assign to `v` because it is borrowed", 4, "oracle-push-while-borrowed") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/return_borrow_of_local.fer".to_string(), "cannot return a reference to local variable `x`", 4, "oracle-return-borrow-of-local") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/return_slice_of_vec.fer".to_string(), "cannot return a reference into `v` because it is owned by this function and dropped when the function returns; return an owned value instead", 1, "oracle-return-slice-of-vec") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/slice_use_after_move.fer".to_string(), "use of moved value `s` (moved at line 5)", 6, "oracle-slice-use-after-move") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/store_temporary_borrow.fer".to_string(), "cannot store a reference to a temporary value; the temporary is dropped at the end of this statement", 2, "oracle-store-temporary-borrow") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/use_after_move.fer".to_string(), "use of moved value `s` (moved at line 3)", 4, "oracle-use-after-move") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/use_after_move_call.fer".to_string(), "use of moved value `s` (moved at line 4)", 5, "oracle-use-after-move-call") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/use_while_mut_borrowed.fer".to_string(), "cannot use `x` because it is mutably borrowed", 4, "oracle-use-while-mut-borrowed") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("tests/ownership_errors/vec_use_after_move.fer".to_string(), "use of moved value `v` (moved at line 3)", 4, "oracle-vec-use-after-move") { passed += 1; } else { failed += 1; }
+
+    // Synthetic error cases (message + line match the Rust oracle).
+    if expect_borrow_err("ferra-src/borrowck_cases/use_after_move_call2.fer".to_string(), "use of moved value `v` (moved at line 4)", 5, "synth-use-after-move-call2") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/move_while_mut.fer".to_string(), "cannot move out of `s` because it is borrowed", 4, "synth-move-while-mut") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/borrow_outlives2.fer".to_string(), "borrowed value `y` does not live long enough", 5, "synth-borrow-outlives2") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/store_temp2.fer".to_string(), "cannot store a reference to a temporary value; the temporary is dropped at the end of this statement", 2, "synth-store-temp2") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/slice_use_after_move2.fer".to_string(), "use of moved value `s` (moved at line 5)", 6, "synth-slice-use-after-move2") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/vec_use_after_move2.fer".to_string(), "use of moved value `v` (moved at line 3)", 4, "synth-vec-use-after-move2") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/push_while_borrowed2.fer".to_string(), "cannot assign to `v` because it is borrowed", 4, "synth-push-while-borrowed2") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/reborrow_freeze.fer".to_string(), "cannot move out of `m` because it is borrowed", 5, "synth-reborrow-freeze") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/move_in_loop2.fer".to_string(), "use of moved value `s` (moved at line 5)", 8, "synth-move-in-loop2") { passed += 1; } else { failed += 1; }
+
+    // Synthetic valid cases.
+    if expect_ok("ferra-src/borrowck_cases/valid_reborrow.fer".to_string(), "synth-valid-reborrow") { passed += 1; } else { failed += 1; }
+    if expect_ok("ferra-src/borrowck_cases/valid_nll.fer".to_string(), "synth-valid-nll") { passed += 1; } else { failed += 1; }
+    if expect_ok("ferra-src/borrowck_cases/valid_move_after_last_use.fer".to_string(), "synth-valid-move-after-last-use") { passed += 1; } else { failed += 1; }
+
+    println!("borrowck tests: {} passed, {} failed", passed, failed);
+    if failed > 0 {
+        return 1;
+    }
+    return 0;
+}

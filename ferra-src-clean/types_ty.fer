@@ -1,0 +1,1050 @@
+// types/ty.fer  (STRUCTURE.md §1.2, §1.4, §5 step B5)
+//
+// Flat-layout note: the canonical tree layout is `types/ty.fer`;
+// the buildable file is the flat `ferra-src/types_ty.fer`
+// (STRUCTURE.md §1.1) — see the header of `common_span.fer`.
+//
+// The *resolved* type system. `Ty` is distinct from the AST's
+// syntactic `Type`: `Ty` is what the checker computes (integer
+// widths resolved, `Option`/`Result` recognised, `Range` /
+// `Never` / `Error` as internal types). This file owns the type
+// vocabulary and pure predicates, and nothing else — no scopes,
+// no checking. Mirrors the `Ty` / `IntTy` / `FloatTy` types and
+// the pure helpers (`is_copy`, `contains_ref`, `strip_refs`,
+// `subst_ty`, `Display`) of `src/typecheck.rs`.
+//
+// REPRESENTATION — FLAT ARENA, NOT ENUMS (same B2/B3 design
+// decision as the AST, see `ast_ast.fer`): recursive enums are
+// rejected by codegen, so a `Ty` is an INDEX into one flat
+// table (`tys: Vec<i32>`, fixed stride of 6 `i32` slots per
+// type) plus a shared child list for type arguments
+// (`tych: Vec<i32>`) and a shared string table for type names
+// (`ss: Vec<String>`, interned — the same table the checker's
+// symbol tables use, so a `Ty::Named` name index and a symbol
+// name index are comparable). The checker owns these Vecs as
+// plain locals and threads them as `&mut` params; this file
+// only defines the layout, the constructors, and pure
+// functions over a borrowed arena. No `Ty` value is ever a
+// Ferra `enum` or `struct` value.
+//
+// TY LAYOUT — one type = 6 consecutive `i32` slots in `tys`
+// (stride `TY_STRIDE`):
+//   [0] kind   — Ty kind code (below)
+//   [1] a      — IntTy/FloatTy code, inner type index
+//               (Array/Slice/Vec/Box/Ref/Range), or the name
+//               `ss` index (Named), or -1
+//   [2] b      — mutable 0/1 (Ref), array size (-1 = none), or -1
+//   [3] c      — type-argument list start in `tych`
+//               (Tuple/Named), or -1
+//   [4] d      — type-argument list length (Tuple/Named), or -1
+//   [5] -      — unused, always -1
+// A type index is stable once created: the arena only appends,
+// so a `Ty` index stays valid while later types are built.
+//
+// INT LITERAL RANGES: Ferra integers are 64-bit signed slots,
+// so a `u64` literal's max (`18446744073709551615`) does not
+// fit in an `i32`. Range checks compare DIGIT STRINGS instead
+// of parsed values (`ty_int_in_range`): strip `_` and leading
+// zeros, then compare by length, then lexicographically,
+// against the decimal maximum for the width (mirrors
+// `IntTy::max_literal` / `check_int_range` in
+// `src/typecheck.rs`).
+
+mod common_span;
+mod common_diag;
+
+// ---------- layout ----------
+
+pub const TY_STRIDE: i32 = 6;
+
+// Ty kind codes.
+pub const TY_INT: i32 = 0;
+pub const TY_FLOAT: i32 = 1;
+pub const TY_BOOL: i32 = 2;
+pub const TY_CHAR: i32 = 3;
+pub const TY_UNIT: i32 = 4;
+pub const TY_STR: i32 = 5;
+pub const TY_STRING: i32 = 6;
+pub const TY_ARRAY: i32 = 7;
+pub const TY_SLICE: i32 = 8;
+pub const TY_VEC: i32 = 9;
+pub const TY_BOX: i32 = 10;
+pub const TY_REF: i32 = 11;
+pub const TY_TUPLE: i32 = 12;
+pub const TY_NAMED: i32 = 13;
+pub const TY_RANGE: i32 = 14;
+pub const TY_NEVER: i32 = 15;
+pub const TY_ERROR: i32 = 16;
+
+// IntTy codes (mirror `IntTy` in `src/typecheck.rs`).
+pub const TY_I8: i32 = 0;
+pub const TY_I16: i32 = 1;
+pub const TY_I32: i32 = 2;
+pub const TY_I64: i32 = 3;
+pub const TY_U8: i32 = 4;
+pub const TY_U16: i32 = 5;
+pub const TY_U32: i32 = 6;
+pub const TY_U64: i32 = 7;
+pub const TY_ISIZE: i32 = 8;
+pub const TY_USIZE: i32 = 9;
+
+// FloatTy codes.
+pub const TY_F32: i32 = 0;
+pub const TY_F64: i32 = 1;
+
+// ---------- string table (interning) ----------
+
+// Intern `s` in the shared string table: return the index of an
+// existing equal entry, or append `s` and return its new index.
+// Names are compared by VALUE, so two equal names always share
+// one index and `Ty::Named` name equality is an index compare.
+pub fn ty_ss_intern(ss: &mut Vec<String>, s: &str) -> i32 {
+    let mut i = 0;
+    while i < ss.len() {
+        if ss[i] == s {
+            return i;
+        }
+        i += 1;
+    }
+    let idx = ss.len();
+    ss.push(format!("{}", s));
+    return idx;
+}
+
+// The string at `ss` index `i` (copy via `format!`, BUG-2).
+pub fn ty_ss_get(ss: &Vec<String>, i: i32) -> String {
+    return format!("{}", ss[i]);
+}
+
+// ---------- construction ----------
+
+pub fn ty_new(tys: &mut Vec<i32>, kind: i32, a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let idx = tys.len() / TY_STRIDE;
+    tys.push(kind);
+    tys.push(a);
+    tys.push(b);
+    tys.push(c);
+    tys.push(d);
+    tys.push(-1);
+    return idx;
+}
+
+pub fn ty_int(tys: &mut Vec<i32>, code: i32) -> i32 {
+    return ty_new(&mut *tys, TY_INT, code, -1, -1, -1);
+}
+
+pub fn ty_float(tys: &mut Vec<i32>, code: i32) -> i32 {
+    return ty_new(&mut *tys, TY_FLOAT, code, -1, -1, -1);
+}
+
+pub fn ty_bool(tys: &mut Vec<i32>) -> i32 {
+    return ty_new(&mut *tys, TY_BOOL, -1, -1, -1, -1);
+}
+
+pub fn ty_char(tys: &mut Vec<i32>) -> i32 {
+    return ty_new(&mut *tys, TY_CHAR, -1, -1, -1, -1);
+}
+
+pub fn ty_unit(tys: &mut Vec<i32>) -> i32 {
+    return ty_new(&mut *tys, TY_UNIT, -1, -1, -1, -1);
+}
+
+pub fn ty_str(tys: &mut Vec<i32>) -> i32 {
+    return ty_new(&mut *tys, TY_STR, -1, -1, -1, -1);
+}
+
+pub fn ty_string(tys: &mut Vec<i32>) -> i32 {
+    return ty_new(&mut *tys, TY_STRING, -1, -1, -1, -1);
+}
+
+pub fn ty_array(tys: &mut Vec<i32>, inner: i32, size: i32) -> i32 {
+    return ty_new(&mut *tys, TY_ARRAY, inner, size, -1, -1);
+}
+
+pub fn ty_slice(tys: &mut Vec<i32>, inner: i32) -> i32 {
+    return ty_new(&mut *tys, TY_SLICE, inner, -1, -1, -1);
+}
+
+pub fn ty_vec(tys: &mut Vec<i32>, inner: i32) -> i32 {
+    return ty_new(&mut *tys, TY_VEC, inner, -1, -1, -1);
+}
+
+pub fn ty_box(tys: &mut Vec<i32>, inner: i32) -> i32 {
+    return ty_new(&mut *tys, TY_BOX, inner, -1, -1, -1);
+}
+
+pub fn ty_ref(tys: &mut Vec<i32>, mutable: i32, inner: i32) -> i32 {
+    return ty_new(&mut *tys, TY_REF, inner, mutable, -1, -1);
+}
+
+pub fn ty_tuple(tys: &mut Vec<i32>, tych: &mut Vec<i32>, elems: &Vec<i32>) -> i32 {
+    let start = tych.len();
+    let mut i = 0;
+    while i < elems.len() {
+        tych.push(elems[i]);
+        i += 1;
+    }
+    return ty_new(&mut *tys, TY_TUPLE, -1, -1, start, elems.len());
+}
+
+pub fn ty_named(tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, name: &str, args: &Vec<i32>) -> i32 {
+    let nidx = ty_ss_intern(&mut *ss, name);
+    let start = tych.len();
+    let mut i = 0;
+    while i < args.len() {
+        tych.push(args[i]);
+        i += 1;
+    }
+    return ty_new(&mut *tys, TY_NAMED, nidx, -1, start, args.len());
+}
+
+// A named type with no arguments (user struct/enum, type
+// parameter placeholder, `Option`/`Result` never built this
+// way — use `ty_named` with args).
+pub fn ty_named0(tys: &mut Vec<i32>, ss: &mut Vec<String>, name: &str) -> i32 {
+    let nidx = ty_ss_intern(&mut *ss, name);
+    return ty_new(&mut *tys, TY_NAMED, nidx, -1, -1, 0);
+}
+
+pub fn ty_range(tys: &mut Vec<i32>, inner: i32) -> i32 {
+    return ty_new(&mut *tys, TY_RANGE, inner, -1, -1, -1);
+}
+
+pub fn ty_never(tys: &mut Vec<i32>) -> i32 {
+    return ty_new(&mut *tys, TY_NEVER, -1, -1, -1, -1);
+}
+
+pub fn ty_error(tys: &mut Vec<i32>) -> i32 {
+    return ty_new(&mut *tys, TY_ERROR, -1, -1, -1, -1);
+}
+
+// ---------- accessors (shared borrow) ----------
+
+pub fn ty_kind(tys: &Vec<i32>, t: i32) -> i32 {
+    return tys[t * TY_STRIDE + 0];
+}
+
+pub fn ty_a(tys: &Vec<i32>, t: i32) -> i32 {
+    return tys[t * TY_STRIDE + 1];
+}
+
+pub fn ty_b(tys: &Vec<i32>, t: i32) -> i32 {
+    return tys[t * TY_STRIDE + 2];
+}
+
+pub fn ty_c(tys: &Vec<i32>, t: i32) -> i32 {
+    return tys[t * TY_STRIDE + 3];
+}
+
+pub fn ty_d(tys: &Vec<i32>, t: i32) -> i32 {
+    return tys[t * TY_STRIDE + 4];
+}
+
+pub fn ty_count(tys: &Vec<i32>) -> i32 {
+    return tys.len() / TY_STRIDE;
+}
+
+// Number of type arguments (Tuple / Named), 0 otherwise.
+pub fn ty_nargs(tys: &Vec<i32>, t: i32) -> i32 {
+    let k = ty_kind(tys, t);
+    if k == TY_TUPLE || k == TY_NAMED {
+        let d = ty_d(tys, t);
+        if d < 0 {
+            return 0;
+        }
+        return d;
+    }
+    return 0;
+}
+
+// The i-th type argument (Tuple / Named).
+pub fn ty_arg(tys: &Vec<i32>, tych: &Vec<i32>, t: i32, i: i32) -> i32 {
+    let c = ty_c(tys, t);
+    return tych[c + i];
+}
+
+// The name of a Named type ("" for any other kind). Copies via
+// `format!` (BUG-2).
+pub fn ty_named_name(tys: &Vec<i32>, ss: &Vec<String>, t: i32) -> String {
+    if ty_kind(tys, t) != TY_NAMED {
+        return String::from("");
+    }
+    return format!("{}", ss[ty_a(tys, t)]);
+}
+
+// True when `t` is `Named(name, ...)` with any arguments.
+pub fn ty_is_named(tys: &Vec<i32>, ss: &Vec<String>, t: i32, name: &str) -> bool {
+    if ty_kind(tys, t) != TY_NAMED {
+        return false;
+    }
+    let n = format!("{}", ss[ty_a(tys, t)]);
+    return n == name;
+}
+
+// ---------- checker symbol tables (shared layout) ----------
+
+// The type checker keeps its symbol tables in ONE flat table
+// (`defs: Vec<i32>`, stride `TC_DEFS_STRIDE`), using the same
+// arena idiom as the AST and the Ty arena: function signatures,
+// struct/enum definitions and const types are all "def" nodes
+// distinguished by a kind code, with pair/triple lists in the
+// shared child list `ch` and names as `ss` indices. This layout
+// is shared by `types_typecheck.fer` (which builds the table)
+// and `types_exhaust.fer` (which reads enum definitions), so
+// the constants live here, in the base types module, to avoid
+// a circular dependency between those two files.
+//
+// One def = 8 consecutive `i32` slots in `defs`:
+//   [0] kind   — TC_DEF_FN / STRUCT / ENUM / CONST
+//   [1] name   — `ss` index of the item name
+//   [2] a      — FN: params list start in `ch`;
+//               STRUCT: fields list start in `ch`;
+//               ENUM: variants list start in `ch`;
+//               CONST: the const's type index
+//   [3] b      — FN: params list length;
+//               STRUCT: fields list length;
+//               ENUM: variants list length; CONST: -1
+//   [4] c      — FN: return type index;
+//               STRUCT: type-params list start in `ch`;
+//               ENUM/CONST: -1
+//   [5] d      — FN: type-params list start in `ch`;
+//               STRUCT: type-params list length;
+//               ENUM/CONST: -1
+//   [6] e      — FN: type-params list length; else -1
+//   [7] f      — unused, -1
+// Pair lists in `ch`: fn params and struct fields are
+// `(name_ss, ty_idx)` pairs; enum variants are triples
+// `(name_ss, fields_start, fields_len)` where the field-type
+// list is itself a run of type indices in `ch`; type-params
+// lists are runs of name `ss` indices.
+
+pub const TC_DEFS_STRIDE: i32 = 8;
+pub const TC_DEF_FN: i32 = 0;
+pub const TC_DEF_STRUCT: i32 = 1;
+pub const TC_DEF_ENUM: i32 = 2;
+pub const TC_DEF_CONST: i32 = 3;
+
+pub fn ty_int_name(code: i32) -> String {
+    if code == TY_I8 {
+        return "i8".to_string();
+    }
+    if code == TY_I16 {
+        return "i16".to_string();
+    }
+    if code == TY_I32 {
+        return "i32".to_string();
+    }
+    if code == TY_I64 {
+        return "i64".to_string();
+    }
+    if code == TY_U8 {
+        return "u8".to_string();
+    }
+    if code == TY_U16 {
+        return "u16".to_string();
+    }
+    if code == TY_U32 {
+        return "u32".to_string();
+    }
+    if code == TY_U64 {
+        return "u64".to_string();
+    }
+    if code == TY_ISIZE {
+        return "isize".to_string();
+    }
+    if code == TY_USIZE {
+        return "usize".to_string();
+    }
+    return format!("int{}", code);
+}
+
+// IntTy code for a name, or -1 (mirrors `IntTy::from_name`).
+pub fn ty_int_from_name(name: &str) -> i32 {
+    if name == "i8" {
+        return TY_I8;
+    }
+    if name == "i16" {
+        return TY_I16;
+    }
+    if name == "i32" {
+        return TY_I32;
+    }
+    if name == "i64" {
+        return TY_I64;
+    }
+    if name == "u8" {
+        return TY_U8;
+    }
+    if name == "u16" {
+        return TY_U16;
+    }
+    if name == "u32" {
+        return TY_U32;
+    }
+    if name == "u64" {
+        return TY_U64;
+    }
+    if name == "isize" {
+        return TY_ISIZE;
+    }
+    if name == "usize" {
+        return TY_USIZE;
+    }
+    return -1;
+}
+
+pub fn ty_float_name(code: i32) -> String {
+    if code == TY_F32 {
+        return "f32".to_string();
+    }
+    if code == TY_F64 {
+        return "f64".to_string();
+    }
+    return format!("float{}", code);
+}
+
+// FloatTy code for a name, or -1 (mirrors `FloatTy::from_name`).
+pub fn ty_float_from_name(name: &str) -> i32 {
+    if name == "f32" {
+        return TY_F32;
+    }
+    if name == "f64" {
+        return TY_F64;
+    }
+    return -1;
+}
+
+// Largest value a non-negative literal of this int type may
+// hold, as a decimal string (mirrors `IntTy::max_literal`).
+pub fn ty_int_max_str(code: i32) -> String {
+    if code == TY_I8 {
+        return "127".to_string();
+    }
+    if code == TY_I16 {
+        return "32767".to_string();
+    }
+    if code == TY_I32 {
+        return "2147483647".to_string();
+    }
+    if code == TY_I64 || code == TY_ISIZE {
+        return "9223372036854775807".to_string();
+    }
+    if code == TY_U8 {
+        return "255".to_string();
+    }
+    if code == TY_U16 {
+        return "65535".to_string();
+    }
+    if code == TY_U32 {
+        return "4294967295".to_string();
+    }
+    if code == TY_U64 || code == TY_USIZE {
+        return "18446744073709551615".to_string();
+    }
+    return "0".to_string();
+}
+
+// True when the digit string `digits` (which may contain `_`
+// separators) is in range for the int type `code`: compare by
+// length, then lexicographically, against the decimal maximum.
+// A non-digit character (or an empty string) is out of range.
+pub fn ty_int_in_range(digits: &str, code: i32) -> bool {
+    let mut clean = String::from("");
+    let mut i = 0;
+    while i < digits.len() {
+        let c = digits[i];
+        if c == '_' {
+            i += 1;
+        } else if c >= '0' && c <= '9' {
+            clean.push(c);
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    // Strip leading zeros ("007" is 7).
+    let mut start = 0;
+    while start + 1 < clean.len() && clean[start] == '0' {
+        start += 1;
+    }
+    let mut norm = String::from("");
+    let mut j = start;
+    while j < clean.len() {
+        norm.push(clean[j]);
+        j += 1;
+    }
+    if norm.len() == 0 {
+        return false;
+    }
+    let max = ty_int_max_str(code);
+    if norm.len() < max.len() {
+        return true;
+    }
+    if norm.len() > max.len() {
+        return false;
+    }
+    // Same length: lexicographic compare (digits only).
+    let mut k = 0;
+    while k < norm.len() {
+        let a = norm[k];
+        let b = max[k];
+        if a < b {
+            return true;
+        }
+        if a > b {
+            return false;
+        }
+        k += 1;
+    }
+    return true;
+}
+
+// Index of the first alphabetic character in a numeric literal
+// (`"5u64"` -> 1, `"42"` -> 2, `""` -> 0); the suffix starts
+// there, the digits end there (mirrors `split_suffix` in
+// `src/typecheck.rs`).
+pub fn ty_split_suffix(lit: &str) -> i32 {
+    let mut i = 0;
+    while i < lit.len() {
+        let c = lit[i];
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            return i;
+        }
+        i += 1;
+    }
+    return lit.len();
+}
+
+// Substring `s[start..end]` (byte indices, `end` exclusive).
+// Built char by char: Ferra has no string slicing primitive
+// that returns an owned `String` (BOOTSTRAP.md G-26).
+pub fn ty_substr(s: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end && i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// ---------- predicates ----------
+
+pub fn ty_is_int(tys: &Vec<i32>, t: i32) -> bool {
+    return ty_kind(tys, t) == TY_INT;
+}
+
+pub fn ty_is_float(tys: &Vec<i32>, t: i32) -> bool {
+    return ty_kind(tys, t) == TY_FLOAT;
+}
+
+pub fn ty_is_numeric(tys: &Vec<i32>, t: i32) -> bool {
+    let k = ty_kind(tys, t);
+    return k == TY_INT || k == TY_FLOAT;
+}
+
+// Structural type equality (mirrors `Ty: PartialEq` in Rust).
+// `Never` and `Error` are equal only to themselves here; the
+// unifying comparison is `ty_match`.
+pub fn ty_eq(tys: &Vec<i32>, tych: &Vec<i32>, a: i32, b: i32) -> bool {
+    let ka = ty_kind(tys, a);
+    let kb = ty_kind(tys, b);
+    if ka != kb {
+        return false;
+    }
+    if ka == TY_INT || ka == TY_FLOAT {
+        return ty_a(tys, a) == ty_a(tys, b);
+    }
+    if ka == TY_BOOL || ka == TY_CHAR || ka == TY_UNIT || ka == TY_STR || ka == TY_STRING || ka == TY_NEVER || ka == TY_ERROR {
+        return true;
+    }
+    if ka == TY_ARRAY {
+        if ty_b(tys, a) != ty_b(tys, b) {
+            return false;
+        }
+        return ty_eq(tys, tych, ty_a(tys, a), ty_a(tys, b));
+    }
+    if ka == TY_SLICE || ka == TY_VEC || ka == TY_BOX || ka == TY_RANGE {
+        return ty_eq(tys, tych, ty_a(tys, a), ty_a(tys, b));
+    }
+    if ka == TY_REF {
+        if ty_b(tys, a) != ty_b(tys, b) {
+            return false;
+        }
+        return ty_eq(tys, tych, ty_a(tys, a), ty_a(tys, b));
+    }
+    if ka == TY_TUPLE {
+        let na = ty_nargs(tys, a);
+        let nb = ty_nargs(tys, b);
+        if na != nb {
+            return false;
+        }
+        let mut i = 0;
+        while i < na {
+            if !ty_eq(tys, tych, ty_arg(tys, tych, a, i), ty_arg(tys, tych, b, i)) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    if ka == TY_NAMED {
+        if ty_a(tys, a) != ty_a(tys, b) {
+            return false;
+        }
+        let na = ty_nargs(tys, a);
+        let nb = ty_nargs(tys, b);
+        if na != nb {
+            return false;
+        }
+        let mut i = 0;
+        while i < na {
+            if !ty_eq(tys, tych, ty_arg(tys, tych, a, i), ty_arg(tys, tych, b, i)) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Two types are compatible where it matters: equal, or either
+// side is `!` or the error-recovery type (mirrors
+// `types_match` in `src/typecheck.rs`).
+pub fn ty_match(tys: &Vec<i32>, tych: &Vec<i32>, a: i32, b: i32) -> bool {
+    if ty_eq(tys, tych, a, b) {
+        return true;
+    }
+    let ka = ty_kind(tys, a);
+    let kb = ty_kind(tys, b);
+    if ka == TY_NEVER || kb == TY_NEVER || ka == TY_ERROR || kb == TY_ERROR {
+        return true;
+    }
+    return false;
+}
+
+// `ty_match`, plus the B0c `&Vec<T>` -> `&[T]` coercion at value
+// positions (mirrors `types_match_or_coerce`).
+pub fn ty_match_or_coerce(tys: &Vec<i32>, tych: &Vec<i32>, actual: i32, expected: i32) -> bool {
+    if ty_match(tys, tych, actual, expected) {
+        return true;
+    }
+    // actual `&Vec<X>`, expected `&[X]` (both immutable).
+    if ty_kind(tys, actual) != TY_REF || ty_kind(tys, expected) != TY_REF {
+        return false;
+    }
+    if ty_b(tys, actual) != 0 || ty_b(tys, expected) != 0 {
+        return false;
+    }
+    let ai = ty_a(tys, actual);
+    let ei = ty_a(tys, expected);
+    if ty_kind(tys, ai) != TY_VEC || ty_kind(tys, ei) != TY_SLICE {
+        return false;
+    }
+    return ty_eq(tys, tych, ty_a(tys, ai), ty_a(tys, ei));
+}
+
+// True if values of this type are `Copy` (mirrors `is_copy` in
+// `src/typecheck.rs`, including the v1 simplifications: `&[T]`
+// is Move, `Option`/`Result` are Move even when their payload
+// is `Copy`, `!` and the error type count as `Copy`).
+pub fn ty_is_copy(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -> bool {
+    let k = ty_kind(tys, t);
+    if k == TY_INT || k == TY_FLOAT || k == TY_BOOL || k == TY_CHAR || k == TY_UNIT {
+        return true;
+    }
+    if k == TY_REF {
+        if ty_b(tys, t) == 1 {
+            return false;
+        }
+        let inner = ty_a(tys, t);
+        if ty_kind(tys, inner) == TY_SLICE {
+            return false;
+        }
+        return true;
+    }
+    if k == TY_ARRAY {
+        return ty_is_copy(tys, tych, ss, ty_a(tys, t));
+    }
+    if k == TY_TUPLE {
+        let n = ty_nargs(tys, t);
+        let mut i = 0;
+        while i < n {
+            if !ty_is_copy(tys, tych, ss, ty_arg(tys, tych, t, i)) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    if k == TY_NAMED {
+        let name = format!("{}", ss[ty_a(tys, t)]);
+        if name == "Option" || name == "Result" {
+            return false;
+        }
+        return false;
+    }
+    if k == TY_RANGE {
+        return ty_is_copy(tys, tych, ss, ty_a(tys, t));
+    }
+    if k == TY_NEVER || k == TY_ERROR {
+        return true;
+    }
+    return false;
+}
+
+// True if the type contains a reference anywhere, including
+// nested inside `Vec`, `Box`, tuples and arrays (SPEC §5.5:
+// no struct/enum may hold a reference in v1).
+pub fn ty_contains_ref(tys: &Vec<i32>, tych: &Vec<i32>, t: i32) -> bool {
+    let k = ty_kind(tys, t);
+    if k == TY_REF {
+        return true;
+    }
+    if k == TY_ARRAY || k == TY_SLICE || k == TY_VEC || k == TY_BOX || k == TY_RANGE {
+        return ty_contains_ref(tys, tych, ty_a(tys, t));
+    }
+    if k == TY_TUPLE || k == TY_NAMED {
+        let n = ty_nargs(tys, t);
+        let mut i = 0;
+        while i < n {
+            if ty_contains_ref(tys, tych, ty_arg(tys, tych, t, i)) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    return false;
+}
+
+// True if a bare `str` occurs anywhere it is not behind a
+// reference. `&str` is fine; `str`, `Vec<str>`, `[str; 2]` are
+// unsized and rejected (mirrors `contains_bare_str`).
+pub fn ty_contains_bare_str(tys: &Vec<i32>, tych: &Vec<i32>, t: i32) -> bool {
+    let k = ty_kind(tys, t);
+    if k == TY_STR {
+        return true;
+    }
+    if k == TY_REF {
+        return false;
+    }
+    if k == TY_ARRAY || k == TY_SLICE || k == TY_VEC || k == TY_BOX || k == TY_RANGE {
+        return ty_contains_bare_str(tys, tych, ty_a(tys, t));
+    }
+    if k == TY_TUPLE || k == TY_NAMED {
+        let n = ty_nargs(tys, t);
+        let mut i = 0;
+        while i < n {
+            if ty_contains_bare_str(tys, tych, ty_arg(tys, tych, t, i)) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    return false;
+}
+
+// Strip `&`/`Box` layers for field access and indexing, which
+// auto-deref as in Rust (mirrors `strip_refs`).
+pub fn ty_strip_refs(tys: &Vec<i32>, t: i32) -> i32 {
+    let mut cur = t;
+    while true {
+        let k = ty_kind(tys, cur);
+        if k == TY_REF || k == TY_BOX {
+            cur = ty_a(tys, cur);
+        } else {
+            return cur;
+        }
+    }
+    return cur;
+}
+
+// ---------- substitution ----------
+
+// Substitute type parameters in a type: every bare
+// `Named(name, [])` whose name is a key of `subst` is replaced
+// by the mapped type, recursively (mirrors `subst_ty`).
+// `subst` is a flat pair list `[name_ss, ty_idx, ...]` owned by
+// the caller (a local `Vec<i32>`).
+pub fn ty_subst(tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, t: i32, subst: &Vec<i32>) -> i32 {
+    // Shared reads of the `&mut` arena params go through `&*`
+    // reborrows (a bare `tys` would keep the `&mut` type and not
+    // match a `&Vec` parameter — see the B4 probe).
+    let k = ty_kind(&*tys, t);
+    if k == TY_NAMED {
+        let n = ty_nargs(&*tys, t);
+        if n == 0 {
+            let name_ss = ty_a(&*tys, t);
+            let mut i = 0;
+            while i + 1 < subst.len() {
+                if subst[i] == name_ss {
+                    return subst[i + 1];
+                }
+                i += 2;
+            }
+            return t;
+        }
+        let mut new_args: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let a = ty_arg(&*tys, &*tych, t, i);
+            let sa = ty_subst(&mut *tys, &mut *tych, &mut *ss, a, subst);
+            new_args.push(sa);
+            i += 1;
+        }
+        let name = format!("{}", ss[ty_a(&*tys, t)]);
+        return ty_named(&mut *tys, &mut *tych, &mut *ss, &name, &new_args);
+    }
+    if k == TY_ARRAY {
+        let inner = ty_a(&*tys, t);
+        let si = ty_subst(&mut *tys, &mut *tych, &mut *ss, inner, subst);
+        let size = ty_b(&*tys, t);
+        return ty_array(&mut *tys, si, size);
+    }
+    if k == TY_SLICE {
+        let inner = ty_a(&*tys, t);
+        let si = ty_subst(&mut *tys, &mut *tych, &mut *ss, inner, subst);
+        return ty_slice(&mut *tys, si);
+    }
+    if k == TY_VEC {
+        let inner = ty_a(&*tys, t);
+        let si = ty_subst(&mut *tys, &mut *tych, &mut *ss, inner, subst);
+        return ty_vec(&mut *tys, si);
+    }
+    if k == TY_BOX {
+        let inner = ty_a(&*tys, t);
+        let si = ty_subst(&mut *tys, &mut *tych, &mut *ss, inner, subst);
+        return ty_box(&mut *tys, si);
+    }
+    if k == TY_REF {
+        let inner = ty_a(&*tys, t);
+        let si = ty_subst(&mut *tys, &mut *tych, &mut *ss, inner, subst);
+        let m = ty_b(&*tys, t);
+        return ty_ref(&mut *tys, m, si);
+    }
+    if k == TY_TUPLE {
+        let n = ty_nargs(&*tys, t);
+        let mut new_elems: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let e = ty_arg(&*tys, &*tych, t, i);
+            let se = ty_subst(&mut *tys, &mut *tych, &mut *ss, e, subst);
+            new_elems.push(se);
+            i += 1;
+        }
+        return ty_tuple(&mut *tys, &mut *tych, &new_elems);
+    }
+    if k == TY_RANGE {
+        let inner = ty_a(&*tys, t);
+        let si = ty_subst(&mut *tys, &mut *tych, &mut *ss, inner, subst);
+        return ty_range(&mut *tys, si);
+    }
+    return t;
+}
+
+// ---------- display ----------
+
+// A short, human-readable rendering of a resolved type, for
+// error messages (mirrors `Display for Ty` in
+// `src/typecheck.rs`). Recursive over type indices; the arena
+// is only borrowed, never moved.
+pub fn ty_to_string(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -> String {
+    let k = ty_kind(tys, t);
+    if k == TY_INT {
+        return ty_int_name(ty_a(tys, t));
+    }
+    if k == TY_FLOAT {
+        return ty_float_name(ty_a(tys, t));
+    }
+    if k == TY_BOOL {
+        return "bool".to_string();
+    }
+    if k == TY_CHAR {
+        return "char".to_string();
+    }
+    if k == TY_UNIT {
+        return "()".to_string();
+    }
+    if k == TY_STR {
+        return "str".to_string();
+    }
+    if k == TY_STRING {
+        return "String".to_string();
+    }
+    if k == TY_ARRAY {
+        let inner = ty_to_string(tys, tych, ss, ty_a(tys, t));
+        let size = ty_b(tys, t);
+        if size >= 0 {
+            return format!("[{}; {}]", inner, size);
+        }
+        return format!("[{}]", inner);
+    }
+    if k == TY_SLICE {
+        let inner = ty_to_string(tys, tych, ss, ty_a(tys, t));
+        return format!("[{}]", inner);
+    }
+    if k == TY_VEC {
+        let inner = ty_to_string(tys, tych, ss, ty_a(tys, t));
+        return format!("Vec<{}>", inner);
+    }
+    if k == TY_BOX {
+        let inner = ty_to_string(tys, tych, ss, ty_a(tys, t));
+        return format!("Box<{}>", inner);
+    }
+    if k == TY_REF {
+        let inner = ty_to_string(tys, tych, ss, ty_a(tys, t));
+        if ty_b(tys, t) == 1 {
+            return format!("&mut {}", inner);
+        }
+        return format!("&{}", inner);
+    }
+    if k == TY_TUPLE {
+        let n = ty_nargs(tys, t);
+        if n == 0 {
+            return "()".to_string();
+        }
+        let mut s = String::from("(");
+        let mut i = 0;
+        while i < n {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            let el = ty_to_string(tys, tych, ss, ty_arg(tys, tych, t, i));
+            s.push_str(&el);
+            i += 1;
+        }
+        if n == 1 {
+            s.push_str(",");
+        }
+        s.push_str(")");
+        return s;
+    }
+    if k == TY_NAMED {
+        let name = format!("{}", ss[ty_a(tys, t)]);
+        let n = ty_nargs(tys, t);
+        if n == 0 {
+            // Copy, not `return name;`: returning would move `name`
+            // on this path while `let mut s = name;` below uses it
+            // on the other path, which the borrow checker rejects
+            // (same pattern as `ast_type_to_string`).
+            return format!("{}", name);
+        }
+        let mut s = name;
+        s.push_str("<");
+        let mut i = 0;
+        while i < n {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            let arg = ty_to_string(tys, tych, ss, ty_arg(tys, tych, t, i));
+            s.push_str(&arg);
+            i += 1;
+        }
+        s.push_str(">");
+        return s;
+    }
+    if k == TY_RANGE {
+        let inner = ty_to_string(tys, tych, ss, ty_a(tys, t));
+        return format!("Range<{}>", inner);
+    }
+    if k == TY_NEVER {
+        return "!".to_string();
+    }
+    if k == TY_ERROR {
+        return "<error>".to_string();
+    }
+    return format!("?ty{}", k);
+}
+
+// Mangled, identifier-safe rendering of a resolved type, for
+// generated function names (`__mono_id_i32`). Mirrors the
+// syntactic `ast_type_mangle`, but over resolved types.
+pub fn ty_mangle(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -> String {
+    let k = ty_kind(tys, t);
+    if k == TY_INT {
+        return ty_int_name(ty_a(tys, t));
+    }
+    if k == TY_FLOAT {
+        return ty_float_name(ty_a(tys, t));
+    }
+    if k == TY_BOOL {
+        return "bool".to_string();
+    }
+    if k == TY_CHAR {
+        return "char".to_string();
+    }
+    if k == TY_UNIT {
+        return "unit".to_string();
+    }
+    if k == TY_STR {
+        return "str".to_string();
+    }
+    if k == TY_STRING {
+        return "String".to_string();
+    }
+    if k == TY_ARRAY {
+        let inner = ty_mangle(tys, tych, ss, ty_a(tys, t));
+        let size = ty_b(tys, t);
+        if size >= 0 {
+            return format!("array_{}_{}", inner, size);
+        }
+        return format!("array_{}", inner);
+    }
+    if k == TY_SLICE {
+        let inner = ty_mangle(tys, tych, ss, ty_a(tys, t));
+        return format!("slice_{}", inner);
+    }
+    if k == TY_VEC {
+        let inner = ty_mangle(tys, tych, ss, ty_a(tys, t));
+        return format!("vec_{}", inner);
+    }
+    if k == TY_BOX {
+        let inner = ty_mangle(tys, tych, ss, ty_a(tys, t));
+        return format!("box_{}", inner);
+    }
+    if k == TY_REF {
+        let inner = ty_mangle(tys, tych, ss, ty_a(tys, t));
+        if ty_b(tys, t) == 1 {
+            return format!("refmut_{}", inner);
+        }
+        return format!("ref_{}", inner);
+    }
+    if k == TY_TUPLE {
+        let n = ty_nargs(tys, t);
+        let mut s = String::from("tuple");
+        let mut i = 0;
+        while i < n {
+            s.push_str("_");
+            let el = ty_mangle(tys, tych, ss, ty_arg(tys, tych, t, i));
+            s.push_str(&el);
+            i += 1;
+        }
+        return s;
+    }
+    if k == TY_NAMED {
+        let mut s = format!("{}", ss[ty_a(tys, t)]);
+        let n = ty_nargs(tys, t);
+        let mut i = 0;
+        while i < n {
+            s.push_str("_");
+            let arg = ty_mangle(tys, tych, ss, ty_arg(tys, tych, t, i));
+            s.push_str(&arg);
+            i += 1;
+        }
+        return s;
+    }
+    if k == TY_RANGE {
+        let inner = ty_mangle(tys, tych, ss, ty_a(tys, t));
+        return format!("range_{}", inner);
+    }
+    if k == TY_NEVER {
+        return "never".to_string();
+    }
+    if k == TY_ERROR {
+        return "error".to_string();
+    }
+    return format!("ty{}", k);
+}

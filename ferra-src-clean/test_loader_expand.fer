@@ -1,0 +1,1175 @@
+// ferra-src/test_loader_expand.fer — test driver for the Ferra
+// loader + expand (B3, STRUCTURE.md §5 step B4).
+//
+// Canonical location per STRUCTURE.md §5 would be
+// `ferra-src/tests/unit/loader_*.fer` / `expand_*.fer`, but a
+// test file in a subdirectory cannot `mod` the flat
+// `ferra-src/*.fer` modules (`mod` resolves relative to the
+// declaring file's directory), so the driver lives flat in
+// `ferra-src/` next to the modules it tests, like
+// `test_lexer.fer` (B1) and `test_parser.fer` (B2). The tests
+// themselves follow STRUCTURE.md §5 (B4): unit programs that
+// print PASS/FAIL per case. Fixture files live in
+// `ferra-src/loader_cases/` (multi-file programs, error cases).
+//
+// Usage (run from the repo root, `workspace/work/ferra-lang`):
+//   ferra run ferra-src/test_loader_expand.fer
+//       Runs every built-in test case, prints PASS/FAIL per case
+//       plus a "<n> passed, <n> failed" summary, exits 0 when all
+//       pass, 1 otherwise.
+//   ferra run ferra-src/test_loader_expand.fer -- dump <file.fer>
+//       Load + expand driver: prints the hand-written AST dump
+//       of the EXPANDED program (compare against the Rust
+//       `ferra check <file> --dump-ast`, which is also
+//       post-expand — see `ast_print.fer` for the format note).
+//       A bare path works too.
+//   (With the Rust-built compiler: prefix with
+//   `cargo run -q -- run`.)
+//
+// Test cases:
+//   Loader (fixtures in `ferra-src/loader_cases/`):
+//     multi (main + utils + math, pub/private visibility,
+//     per-item files), nested (mod resolves relative to its own
+//     file, `sub::inner` module path), once (module loaded
+//     once), cycle (named located error), missing (named located
+//     error), root-missing, `mod a::b;` (parser rejects),
+//     lex error inside a module (propagates with the module's
+//     file), modimpl (`pub impl` in a module: mangled-name
+//     visibility, expand rewrites the call).
+//   Expand (fixtures + `tests/*.fer`):
+//     impl_methods (5 -> 9 items, exact names, call rewrites
+//     with ByValue / &self / &mut self autoref, self param
+//     types, builtin `.len()` calls kept), vec_self_methods
+//     (6 -> 12 items, `&self` / `&mut self` on `Vec`, plain
+//     `first_of(&w)` / `bump(&mut w)` calls untouched, builtin
+//     `.push()` kept), trait dropped, 10 rejection cases with
+//     exact messages, idempotence (expand twice = expand once,
+//     arena-equal), generics untouched (arena-equal), e2e item
+//     counts for hello / fib / wc / hashmap matching the Rust
+//     compiler's `check` counts.
+//
+// NOTE on error columns: expand/loader errors use the REAL
+// column of the `impl`/method/`mod` node; the Rust compiler
+// hardcodes column 1 for expand errors and for the missing-
+// module location (STRUCTURE.md §2.7 fix). Expected columns
+// below are the real ones (e.g. an indented `fn` is col 5);
+// the messages and lines match the Rust compiler exactly.
+// NOTE on paths: Ferra has no `fs::canonicalize`, so the
+// loader keeps paths exactly as given (relative); the Rust
+// loader prints absolute paths. Expected messages below use
+// the relative paths the driver passes in.
+
+mod common_span;
+mod common_diag;
+mod lexer_token;
+mod lexer_lexer;
+mod ast_ast;
+mod ast_print;
+mod parser_parser;
+mod modules_loader;
+mod expand_expand;
+
+// ---------- small helpers ----------
+
+fn report(passed: bool, name: &str) -> bool {
+    if passed {
+        println!("PASS {}", name);
+    } else {
+        println!("FAIL {}", name);
+    }
+    return passed;
+}
+
+fn load_prog(path: String) -> Program {
+    return loader_load_program(path);
+}
+
+// Expect a program to be ok with the given item kind/name
+// sequence (`names` are joined with ","; a kind is the
+// one-letter code F/S/E/C/M/I/T for Fn/Struct/Enum/Const/
+// Mod/Impl/Trait, so the sequence is one short string).
+fn expect_prog_items(p: &Program, kinds: &str, names: &str, test_name: &str) -> bool {
+    if true {
+        if !p.ok {
+            println!("FAIL {}: unexpected error: {} at {}:{}:{}", test_name, p.err_message, p.err_file, p.err_line, p.err_col);
+            return false;
+        }
+        let mut got_kinds = String::from("");
+        let mut got_names = String::from("");
+        let mut i = 0;
+        while i < p.roots.len() {
+            let k = program_item_kind(p, i);
+            if k == AST_ITEM_FN {
+                got_kinds.push('F');
+            } else if k == AST_ITEM_STRUCT {
+                got_kinds.push('S');
+            } else if k == AST_ITEM_ENUM {
+                got_kinds.push('E');
+            } else if k == AST_ITEM_CONST {
+                got_kinds.push('C');
+            } else if k == AST_ITEM_MOD {
+                got_kinds.push('M');
+            } else if k == AST_ITEM_IMPL {
+                got_kinds.push('I');
+            } else if k == AST_ITEM_TRAIT {
+                got_kinds.push('T');
+            } else {
+                got_kinds.push('?');
+            }
+            if i > 0 {
+                got_names.push(',');
+            }
+            let nm = program_item_name(p, i);
+            got_names.push_str(&nm);
+            i += 1;
+        }
+        let mut ok = true;
+        if got_kinds != kinds {
+            println!("FAIL {}: item kinds \"{}\" != \"{}\"", test_name, got_kinds, kinds);
+            ok = false;
+        }
+        if got_names != names {
+            println!("FAIL {}: item names \"{}\" != \"{}\"", test_name, got_names, names);
+            ok = false;
+        }
+        return report(ok, test_name);
+    }
+    return report(false, test_name);
+}
+
+fn expect_load_items(path: String, kinds: &str, names: &str, test_name: &str) -> bool {
+    let p = load_prog(path);
+    return expect_prog_items(&p, kinds, names, test_name);
+}
+
+fn expect_expand_items(path: String, kinds: &str, names: &str, test_name: &str) -> bool {
+    let p = load_prog(path);
+    if !p.ok {
+        println!("FAIL {}: unexpected load error: {} at {}:{}:{}", test_name, p.err_message, p.err_file, p.err_line, p.err_col);
+        return false;
+    }
+    let e = expand_program(&p);
+    return expect_prog_items(&e, kinds, names, test_name);
+}
+
+// Expect a failed program: exact message, file ending, line, col.
+fn expect_prog_err(p: &Program, msg: &str, file_suffix: &str, line: i32, col: i32, test_name: &str) -> bool {
+    if p.ok {
+        println!("FAIL {}: expected error, got {} items", test_name, p.roots.len());
+        return false;
+    }
+    let mut ok = true;
+    if p.err_message != msg {
+        println!("FAIL {}: message \"{}\" != \"{}\"", test_name, p.err_message, msg);
+        ok = false;
+    }
+    let f = format!("{}", p.err_file);
+    if !f.ends_with(file_suffix) {
+        println!("FAIL {}: file \"{}\" does not end with \"{}\"", test_name, f, file_suffix);
+        ok = false;
+    }
+    if p.err_line != line {
+        println!("FAIL {}: line {} != {}", test_name, p.err_line, line);
+        ok = false;
+    }
+    if p.err_col != col {
+        println!("FAIL {}: col {} != {}", test_name, p.err_col, col);
+        ok = false;
+    }
+    return report(ok, test_name);
+}
+
+fn expect_load_err(path: String, msg: &str, file_suffix: &str, line: i32, col: i32, test_name: &str) -> bool {
+    let p = load_prog(path);
+    return expect_prog_err(&p, msg, file_suffix, line, col, test_name);
+}
+
+fn expect_expand_err(path: String, msg: &str, file_suffix: &str, line: i32, col: i32, test_name: &str) -> bool {
+    let p = load_prog(path);
+    if !p.ok {
+        println!("FAIL {}: unexpected load error: {} at {}:{}:{}", test_name, p.err_message, p.err_file, p.err_line, p.err_col);
+        return false;
+    }
+    let e = expand_program(&p);
+    return expect_prog_err(&e, msg, file_suffix, line, col, test_name);
+}
+
+// Arena equality (roots / nodes / children / strings / files /
+// visibility): used for idempotence and "untouched" checks.
+fn prog_arena_eq(a: &Program, b: &Program) -> bool {
+    if a.roots.len() != b.roots.len() {
+        return false;
+    }
+    if a.nodes.len() != b.nodes.len() {
+        return false;
+    }
+    if a.children.len() != b.children.len() {
+        return false;
+    }
+    if a.strs.len() != b.strs.len() {
+        return false;
+    }
+    if a.files.len() != b.files.len() {
+        return false;
+    }
+    if a.node_files.len() != b.node_files.len() {
+        return false;
+    }
+    if a.vis_names.len() != b.vis_names.len() {
+        return false;
+    }
+    if a.vis_modules.len() != b.vis_modules.len() {
+        return false;
+    }
+    if a.vis_public.len() != b.vis_public.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.roots.len() {
+        if a.roots[i] != b.roots[i] {
+            return false;
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < a.nodes.len() {
+        if a.nodes[j] != b.nodes[j] {
+            return false;
+        }
+        j += 1;
+    }
+    let mut k = 0;
+    while k < a.children.len() {
+        if a.children[k] != b.children[k] {
+            return false;
+        }
+        k += 1;
+    }
+    let mut m = 0;
+    while m < a.node_files.len() {
+        if a.node_files[m] != b.node_files[m] {
+            return false;
+        }
+        m += 1;
+    }
+    let mut n = 0;
+    while n < a.vis_public.len() {
+        if a.vis_public[n] != b.vis_public[n] {
+            return false;
+        }
+        n += 1;
+    }
+    let mut s = 0;
+    while s < a.strs.len() {
+        let sa = format!("{}", a.strs[s]);
+        let sb = format!("{}", b.strs[s]);
+        if sa != sb {
+            return false;
+        }
+        s += 1;
+    }
+    let mut t = 0;
+    while t < a.files.len() {
+        let fa = format!("{}", a.files[t]);
+        let fb = format!("{}", b.files[t]);
+        if fa != fb {
+            return false;
+        }
+        t += 1;
+    }
+    let mut u = 0;
+    while u < a.vis_names.len() {
+        let va = format!("{}", a.vis_names[u]);
+        let vb = format!("{}", b.vis_names[u]);
+        if va != vb {
+            return false;
+        }
+        u += 1;
+    }
+    let mut v = 0;
+    while v < a.vis_modules.len() {
+        let wa = format!("{}", a.vis_modules[v]);
+        let wb = format!("{}", b.vis_modules[v]);
+        if wa != wb {
+            return false;
+        }
+        v += 1;
+    }
+    return true;
+}
+
+// Find a root Fn item by name; returns its node index, or -1.
+fn find_fn(p: &Program, name: &str) -> i32 {
+    let mut i = 0;
+    while i < p.roots.len() {
+        let item = p.roots[i];
+        if ast_kind(&p.nodes, item) == AST_ITEM_FN {
+            let nm = program_node_text(p, item);
+            if nm == name {
+                return item;
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// ---------- call collection (read-only walk over &Program) ----------
+
+// Collect every Call node under `e` (pre-order: the call itself
+// first, then callee, then args left to right).
+fn collect_calls_expr(p: &Program, e: i32, out: &mut Vec<i32>) {
+    let kind = ast_kind(&p.nodes, e);
+    if kind == AST_EXPR_CALL {
+        out.push(e);
+        let callee = ast_a(&p.nodes, e);
+        collect_calls_expr(p, callee, &mut *out);
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut k = 0;
+        while k < llen {
+            let arg = p.children[lst + k];
+            collect_calls_expr(p, arg, &mut *out);
+            k += 1;
+        }
+    } else if kind == AST_EXPR_BINARY {
+        let l = ast_a(&p.nodes, e);
+        collect_calls_expr(p, l, &mut *out);
+        let r = ast_b(&p.nodes, e);
+        collect_calls_expr(p, r, &mut *out);
+    } else if kind == AST_EXPR_UNARY {
+        let x = ast_a(&p.nodes, e);
+        collect_calls_expr(p, x, &mut *out);
+    } else if kind == AST_EXPR_INDEX {
+        let b = ast_a(&p.nodes, e);
+        collect_calls_expr(p, b, &mut *out);
+        let ix = ast_b(&p.nodes, e);
+        collect_calls_expr(p, ix, &mut *out);
+    } else if kind == AST_EXPR_STRUCT {
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut k = 1;
+        while k < llen {
+            let v = p.children[lst + k];
+            collect_calls_expr(p, v, &mut *out);
+            k += 2;
+        }
+    } else if kind == AST_EXPR_FIELD {
+        let b = ast_a(&p.nodes, e);
+        collect_calls_expr(p, b, &mut *out);
+    } else if kind == AST_EXPR_IF {
+        let c = ast_a(&p.nodes, e);
+        collect_calls_expr(p, c, &mut *out);
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        collect_calls_stmts(p, lst, llen, &mut *out);
+        let els = ast_b(&p.nodes, e);
+        if els >= 0 {
+            collect_calls_expr(p, els, &mut *out);
+        }
+    } else if kind == AST_EXPR_BLOCK || kind == AST_EXPR_LOOP {
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        collect_calls_stmts(p, lst, llen, &mut *out);
+    } else if kind == AST_EXPR_WHILE {
+        let c = ast_a(&p.nodes, e);
+        collect_calls_expr(p, c, &mut *out);
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        collect_calls_stmts(p, lst, llen, &mut *out);
+    } else if kind == AST_EXPR_FOR {
+        let it = ast_a(&p.nodes, e);
+        collect_calls_expr(p, it, &mut *out);
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        collect_calls_stmts(p, lst, llen, &mut *out);
+    } else if kind == AST_EXPR_MATCH {
+        let s = ast_a(&p.nodes, e);
+        collect_calls_expr(p, s, &mut *out);
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut k = 1;
+        while k < llen {
+            let body = p.children[lst + k];
+            collect_calls_expr(p, body, &mut *out);
+            k += 2;
+        }
+    } else if kind == AST_EXPR_ARRAY || kind == AST_EXPR_TUPLE {
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut k = 0;
+        while k < llen {
+            let el = p.children[lst + k];
+            collect_calls_expr(p, el, &mut *out);
+            k += 1;
+        }
+    } else if kind == AST_EXPR_CAST || kind == AST_EXPR_TRY {
+        let x = ast_a(&p.nodes, e);
+        collect_calls_expr(p, x, &mut *out);
+    } else if kind == AST_EXPR_RANGE {
+        let s = ast_a(&p.nodes, e);
+        collect_calls_expr(p, s, &mut *out);
+        let en = ast_b(&p.nodes, e);
+        collect_calls_expr(p, en, &mut *out);
+    }
+}
+
+fn collect_calls_stmt(p: &Program, stmt: i32, out: &mut Vec<i32>) {
+    let kind = ast_kind(&p.nodes, stmt);
+    if kind == AST_STMT_LET {
+        let v = ast_a(&p.nodes, stmt);
+        if v >= 0 {
+            collect_calls_expr(p, v, &mut *out);
+        }
+    } else if kind == AST_STMT_RETURN {
+        let v = ast_a(&p.nodes, stmt);
+        if v >= 0 {
+            collect_calls_expr(p, v, &mut *out);
+        }
+    } else if kind == AST_STMT_EXPR {
+        let v = ast_a(&p.nodes, stmt);
+        collect_calls_expr(p, v, &mut *out);
+    } else if kind == AST_STMT_ASSIGN {
+        let t = ast_a(&p.nodes, stmt);
+        collect_calls_expr(p, t, &mut *out);
+        let v = ast_b(&p.nodes, stmt);
+        collect_calls_expr(p, v, &mut *out);
+    }
+}
+
+fn collect_calls_stmts(p: &Program, start: i32, len: i32, out: &mut Vec<i32>) {
+    let mut k = 0;
+    while k < len {
+        let stmt = p.children[start + k];
+        collect_calls_stmt(p, stmt, &mut *out);
+        k += 1;
+    }
+}
+
+// Calls in a function's body (by root Fn name).
+fn collect_calls_in_fn(p: &Program, name: &str) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let f = find_fn(p, name);
+    if f >= 0 {
+        let bstart = ast_b(&p.nodes, f);
+        let blen = ast_c(&p.nodes, f);
+        collect_calls_stmts(p, bstart, blen, &mut out);
+    }
+    return out;
+}
+
+// Callee name of a call: the Ident text, or the Field name for
+// a method call ("" for anything else).
+fn call_callee_name(p: &Program, call: i32) -> String {
+    let callee = ast_a(&p.nodes, call);
+    return program_node_text(p, callee);
+}
+
+fn call_callee_kind(p: &Program, call: i32) -> i32 {
+    let callee = ast_a(&p.nodes, call);
+    return ast_kind(&p.nodes, callee);
+}
+
+fn call_arg(p: &Program, call: i32, k: i32) -> i32 {
+    let lst = ast_lst(&p.nodes, call);
+    return p.children[lst + k];
+}
+
+fn call_arg_count(p: &Program, call: i32) -> i32 {
+    return ast_llen(&p.nodes, call);
+}
+
+// ---------- --dump-ast style driver (load + expand) ----------
+
+fn dump_file(path: String) -> i32 {
+    let p = load_prog(path);
+    if !p.ok {
+        let e = program_to_error(&p, "load".to_string());
+        println!("{}", diag_render(e));
+        return 1;
+    }
+    let e = expand_program(&p);
+    if !e.ok {
+        let err = program_to_error(&e, "expand".to_string());
+        println!("{}", diag_render(err));
+        return 1;
+    }
+    let r = program_to_parse_result(&e);
+    println!("{}", ast_print(&r));
+    return 0;
+}
+
+// ---------- loader checks ----------
+
+fn check_loader_multi_vis() -> bool {
+    let p = load_prog("ferra-src/loader_cases/main.fer".to_string());
+    if !p.ok {
+        println!("FAIL loader-multi-vis: unexpected error: {}", p.err_message);
+        return false;
+    }
+    let mut ok = true;
+    let mut names: Vec<String> = Vec::new();
+    names.push("greet".to_string());
+    names.push("secret".to_string());
+    names.push("add".to_string());
+    names.push("main".to_string());
+    let mut mods: Vec<String> = Vec::new();
+    mods.push("utils".to_string());
+    mods.push("utils".to_string());
+    mods.push("math".to_string());
+    mods.push("".to_string());
+    let mut pubs: Vec<i32> = Vec::new();
+    pubs.push(1);
+    pubs.push(0);
+    pubs.push(1);
+    pubs.push(0);
+    let mut i = 0;
+    while i < 4 {
+        let idx = program_vis_lookup(&p, &names[i]);
+        if idx < 0 {
+            println!("FAIL loader-multi-vis: no visibility entry for \"{}\"", names[i]);
+            ok = false;
+        } else {
+            let m = program_vis_module(&p, idx);
+            if m != mods[i] {
+                println!("FAIL loader-multi-vis: vis module \"{}\" != \"{}\" for \"{}\"", m, mods[i], names[i]);
+                ok = false;
+            }
+            let pubf = program_vis_public(&p, idx);
+            if pubf != pubs[i] {
+                println!("FAIL loader-multi-vis: vis public {} != {} for \"{}\"", pubf, pubs[i], names[i]);
+                ok = false;
+            }
+        }
+        i += 1;
+    }
+    return report(ok, "loader-multi-vis");
+}
+
+// Bodies of merged module fns: the dump-AST oracle caught a
+// remap bug here (a parameterless `fn` in a non-root file had
+// its body entries left in the file's own coordinates, so
+// `greet`'s body read as main.fer's `greet` call instead of the
+// literal `7`).
+fn check_loader_multi_bodies() -> bool {
+    let p = load_prog("ferra-src/loader_cases/main.fer".to_string());
+    if !p.ok {
+        println!("FAIL loader-multi-bodies: unexpected error: {}", p.err_message);
+        return false;
+    }
+    let mut ok = true;
+    // `greet` (utils.fer): body is one ExprStmt holding Int "7".
+    let g = find_fn(&p, "greet");
+    if g < 0 {
+        println!("FAIL loader-multi-bodies: greet not found");
+        ok = false;
+    } else if ast_c(&p.nodes, g) != 1 {
+        println!("FAIL loader-multi-bodies: greet body len {} != 1", ast_c(&p.nodes, g));
+        ok = false;
+    } else {
+        let stmt = p.children[ast_b(&p.nodes, g)];
+        let expr = ast_a(&p.nodes, stmt);
+        if ast_kind(&p.nodes, stmt) != AST_STMT_EXPR || ast_kind(&p.nodes, expr) != AST_EXPR_INT {
+            println!("FAIL loader-multi-bodies: greet body is not a bare Int");
+            ok = false;
+        } else if program_node_text(&p, expr) != "7" {
+            println!("FAIL loader-multi-bodies: greet body is \"{}\", expected \"7\"", program_node_text(&p, expr));
+            ok = false;
+        }
+    }
+    // `secret` (utils.fer, private): body is one ExprStmt Int "8".
+    let s = find_fn(&p, "secret");
+    if s < 0 {
+        println!("FAIL loader-multi-bodies: secret not found");
+        ok = false;
+    } else {
+        let stmt = p.children[ast_b(&p.nodes, s)];
+        let expr = ast_a(&p.nodes, stmt);
+        if program_node_text(&p, expr) != "8" {
+            println!("FAIL loader-multi-bodies: secret body is \"{}\", expected \"8\"", program_node_text(&p, expr));
+            ok = false;
+        }
+    }
+    // `add` (math.fer): body is one ExprStmt `x + y`.
+    let a = find_fn(&p, "add");
+    if a < 0 {
+        println!("FAIL loader-multi-bodies: add not found");
+        ok = false;
+    } else {
+        let stmt = p.children[ast_b(&p.nodes, a)];
+        let expr = ast_a(&p.nodes, stmt);
+        if ast_kind(&p.nodes, expr) != AST_EXPR_BINARY || ast_i0(&p.nodes, expr) != AST_BIN_ADD {
+            println!("FAIL loader-multi-bodies: add body is not `x + y`");
+            ok = false;
+        } else {
+            let l = ast_a(&p.nodes, expr);
+            let r = ast_b(&p.nodes, expr);
+            if program_node_text(&p, l) != "x" || program_node_text(&p, r) != "y" {
+                println!("FAIL loader-multi-bodies: add body operands are \"{}\" and \"{}\", expected \"x\" and \"y\"", program_node_text(&p, l), program_node_text(&p, r));
+                ok = false;
+            }
+        }
+    }
+    return report(ok, "loader-multi-bodies");
+}
+
+fn check_loader_multi_files() -> bool {
+    let p = load_prog("ferra-src/loader_cases/main.fer".to_string());
+    if !p.ok {
+        println!("FAIL loader-multi-files: unexpected error: {}", p.err_message);
+        return false;
+    }
+    let mut ok = true;
+    let mut want: Vec<String> = Vec::new();
+    want.push("main.fer".to_string());
+    want.push("utils.fer".to_string());
+    want.push("utils.fer".to_string());
+    want.push("math.fer".to_string());
+    let mut i = 0;
+    while i < 4 {
+        let f = program_item_file(&p, i);
+        if !f.ends_with(&want[i]) {
+            println!("FAIL loader-multi-files: item {} file \"{}\" does not end with \"{}\"", i, f, want[i]);
+            ok = false;
+        }
+        i += 1;
+    }
+    return report(ok, "loader-multi-files");
+}
+
+fn check_loader_nested_vis() -> bool {
+    let p = load_prog("ferra-src/loader_cases/nested/main.fer".to_string());
+    if !p.ok {
+        println!("FAIL loader-nested-vis: unexpected error: {}", p.err_message);
+        return false;
+    }
+    let mut ok = true;
+    let gi = program_vis_lookup(&p, "gi");
+    if gi < 0 {
+        println!("FAIL loader-nested-vis: no visibility entry for \"gi\"");
+        ok = false;
+    } else {
+        let m = program_vis_module(&p, gi);
+        if m != "sub::inner" {
+            println!("FAIL loader-nested-vis: gi module \"{}\" != \"sub::inner\"", m);
+            ok = false;
+        }
+        if program_vis_public(&p, gi) != 1 {
+            println!("FAIL loader-nested-vis: gi is not public");
+            ok = false;
+        }
+    }
+    let fs = program_vis_lookup(&p, "fsub");
+    if fs < 0 {
+        println!("FAIL loader-nested-vis: no visibility entry for \"fsub\"");
+        ok = false;
+    } else {
+        let m = program_vis_module(&p, fs);
+        if m != "sub" {
+            println!("FAIL loader-nested-vis: fsub module \"{}\" != \"sub\"", m);
+            ok = false;
+        }
+        if program_vis_public(&p, fs) != 1 {
+            println!("FAIL loader-nested-vis: fsub is not public");
+            ok = false;
+        }
+    }
+    return report(ok, "loader-nested-vis");
+}
+
+fn check_loader_modimpl_vis() -> bool {
+    let p = load_prog("ferra-src/loader_cases/modimpl/main.fer".to_string());
+    if !p.ok {
+        println!("FAIL loader-modimpl-vis: unexpected error: {}", p.err_message);
+        return false;
+    }
+    let idx = program_vis_lookup(&p, "__method_i32_dbl2");
+    if idx < 0 {
+        println!("FAIL loader-modimpl-vis: no visibility entry for \"__method_i32_dbl2\"");
+        return false;
+    }
+    let mut ok = true;
+    let m = program_vis_module(&p, idx);
+    if m != "utils" {
+        println!("FAIL loader-modimpl-vis: module \"{}\" != \"utils\"", m);
+        ok = false;
+    }
+    if program_vis_public(&p, idx) != 1 {
+        println!("FAIL loader-modimpl-vis: __method_i32_dbl2 is not public");
+        ok = false;
+    }
+    return report(ok, "loader-modimpl-vis");
+}
+
+fn check_loader_modimpl_call() -> bool {
+    let p = load_prog("ferra-src/loader_cases/modimpl/main.fer".to_string());
+    if !p.ok {
+        println!("FAIL loader-modimpl-call: unexpected load error: {}", p.err_message);
+        return false;
+    }
+    let e = expand_program(&p);
+    if !e.ok {
+        println!("FAIL loader-modimpl-call: unexpected expand error: {}", e.err_message);
+        return false;
+    }
+    let calls = collect_calls_in_fn(&e, "main");
+    if calls.len() != 2 {
+        println!("FAIL loader-modimpl-call: {} calls in main, expected 2", calls.len());
+        return false;
+    }
+    let mut ok = true;
+    let c1 = call_callee_name(&e, calls[1]);
+    if c1 != "__method_i32_dbl2" {
+        println!("FAIL loader-modimpl-call: second call is \"{}\", expected \"__method_i32_dbl2\"", c1);
+        ok = false;
+    }
+    let a0 = call_arg(&e, calls[1], 0);
+    if ast_kind(&e.nodes, a0) != AST_EXPR_IDENT {
+        println!("FAIL loader-modimpl-call: receiver is not a plain Ident (by-value self)");
+        ok = false;
+    }
+    return report(ok, "loader-modimpl-call");
+}
+
+// ---------- expand checks ----------
+
+fn check_impl_methods_calls() -> bool {
+    let p = load_prog("tests/impl_methods.fer".to_string());
+    if !p.ok {
+        println!("FAIL expand-impl-methods-calls: unexpected load error: {}", p.err_message);
+        return false;
+    }
+    let e = expand_program(&p);
+    if !e.ok {
+        println!("FAIL expand-impl-methods-calls: unexpected expand error: {}", e.err_message);
+        return false;
+    }
+    let mut ok = true;
+    let calls = collect_calls_in_fn(&e, "main");
+    // 8 println! + 8 method calls + String::from + vec! +
+    // Box::new.
+    if calls.len() != 19 {
+        println!("FAIL expand-impl-methods-calls: {} calls in main, expected 19", calls.len());
+        ok = false;
+    }
+    let mut want: Vec<String> = Vec::new();
+    want.push("__method_i32_double".to_string());
+    want.push("__method_i32_is_zero".to_string());
+    want.push("__method_i32_inc".to_string());
+    want.push("__method_i32_plus".to_string());
+    want.push("__method_String_shout_len".to_string());
+    want.push("__method_String_into_len".to_string());
+    want.push("__method_Vec_i32_total".to_string());
+    want.push("__method_Box_i32_get".to_string());
+    // First-argument shape: Ident (by value) or Unary
+    // Ref / RefMut (&self / &mut self autoref).
+    let mut want_kind: Vec<i32> = Vec::new();
+    want_kind.push(AST_EXPR_IDENT);
+    want_kind.push(AST_EXPR_UNARY);
+    want_kind.push(AST_EXPR_UNARY);
+    want_kind.push(AST_EXPR_IDENT);
+    want_kind.push(AST_EXPR_UNARY);
+    want_kind.push(AST_EXPR_IDENT);
+    want_kind.push(AST_EXPR_IDENT);
+    want_kind.push(AST_EXPR_IDENT);
+    let mut want_op: Vec<i32> = Vec::new();
+    want_op.push(-1);
+    want_op.push(AST_UN_REF);
+    want_op.push(AST_UN_REFMUT);
+    want_op.push(-1);
+    want_op.push(AST_UN_REF);
+    want_op.push(-1);
+    want_op.push(-1);
+    want_op.push(-1);
+    let mut got: Vec<String> = Vec::new();
+    let mut got_kind: Vec<i32> = Vec::new();
+    let mut got_op: Vec<i32> = Vec::new();
+    let mut got_nargs: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < calls.len() {
+        let c = calls[i];
+        let cn = call_callee_name(&e, c);
+        if cn.starts_with("__method_") {
+            got.push(format!("{}", cn));
+            let a0 = call_arg(&e, c, 0);
+            let ak = ast_kind(&e.nodes, a0);
+            got_kind.push(ak);
+            if ak == AST_EXPR_UNARY {
+                got_op.push(ast_i0(&e.nodes, a0));
+            } else {
+                got_op.push(-1);
+            }
+            got_nargs.push(call_arg_count(&e, c));
+        }
+        // No unrewritten method call may remain.
+        if call_callee_kind(&e, c) == AST_EXPR_FIELD {
+            let fname = call_callee_name(&e, c);
+            if fname == "double" || fname == "is_zero" || fname == "inc" || fname == "plus" || fname == "shout_len" || fname == "into_len" || fname == "total" || fname == "get" {
+                println!("FAIL expand-impl-methods-calls: unrewritten method call .{} remains", fname);
+                ok = false;
+            }
+        }
+        i += 1;
+    }
+    if got.len() != 8 {
+        println!("FAIL expand-impl-methods-calls: {} __method_ calls, expected 8", got.len());
+        ok = false;
+    } else {
+        let mut k = 0;
+        while k < 8 {
+            if got[k] != want[k] {
+                println!("FAIL expand-impl-methods-calls: method call {} is \"{}\", expected \"{}\"", k, got[k], want[k]);
+                ok = false;
+            }
+            if got_kind[k] != want_kind[k] {
+                println!("FAIL expand-impl-methods-calls: {} first-arg kind {} != {}", want[k], got_kind[k], want_kind[k]);
+                ok = false;
+            }
+            if got_op[k] != want_op[k] {
+                println!("FAIL expand-impl-methods-calls: {} first-arg op {} != {}", want[k], got_op[k], want_op[k]);
+                ok = false;
+            }
+            k += 1;
+        }
+        if got_nargs[3] != 2 {
+            println!("FAIL expand-impl-methods-calls: plus takes {} args, expected 2", got_nargs[3]);
+            ok = false;
+        }
+    }
+    return report(ok, "expand-impl-methods-calls");
+}
+
+fn check_impl_methods_params() -> bool {
+    let p = load_prog("tests/impl_methods.fer".to_string());
+    if !p.ok {
+        println!("FAIL expand-impl-methods-params: unexpected load error: {}", p.err_message);
+        return false;
+    }
+    let e = expand_program(&p);
+    if !e.ok {
+        println!("FAIL expand-impl-methods-params: unexpected expand error: {}", e.err_message);
+        return false;
+    }
+    let mut want: Vec<String> = Vec::new();
+    want.push("i32".to_string());
+    want.push("&i32".to_string());
+    want.push("&mut i32".to_string());
+    want.push("i32".to_string());
+    want.push("&String".to_string());
+    want.push("String".to_string());
+    want.push("Vec<i32>".to_string());
+    want.push("Box<i32>".to_string());
+    let mut ok = true;
+    let mut i = 0;
+    while i < 8 {
+        let item = e.roots[1 + i];
+        let pstart = ast_lst(&e.nodes, item);
+        let pname_idx = e.children[pstart];
+        let pname = format!("{}", e.strs[pname_idx]);
+        if pname != "self" {
+            println!("FAIL expand-impl-methods-params: method {} first param is \"{}\", expected \"self\"", i, pname);
+            ok = false;
+        }
+        let pty = e.children[pstart + 1];
+        let ts = expand_type_to_string(&e.nodes, &e.children, &e.strs, pty);
+        if ts != want[i] {
+            println!("FAIL expand-impl-methods-params: method {} self type \"{}\" != \"{}\"", i, ts, want[i]);
+            ok = false;
+        }
+        i += 1;
+    }
+    return report(ok, "expand-impl-methods-params");
+}
+
+fn check_builtins_kept() -> bool {
+    let p = load_prog("tests/impl_methods.fer".to_string());
+    if !p.ok {
+        println!("FAIL expand-builtins-kept: unexpected load error: {}", p.err_message);
+        return false;
+    }
+    let e = expand_program(&p);
+    if !e.ok {
+        println!("FAIL expand-builtins-kept: unexpected expand error: {}", e.err_message);
+        return false;
+    }
+    let mut ok = true;
+    let mut names: Vec<String> = Vec::new();
+    names.push("__method_Vec_i32_total".to_string());
+    names.push("__method_String_shout_len".to_string());
+    names.push("__method_String_into_len".to_string());
+    let mut i = 0;
+    while i < 3 {
+        let calls = collect_calls_in_fn(&e, &names[i]);
+        if calls.len() != 1 {
+            println!("FAIL expand-builtins-kept: {} has {} calls, expected 1", names[i], calls.len());
+            ok = false;
+        } else {
+            let c = calls[0];
+            if call_callee_kind(&e, c) != AST_EXPR_FIELD || call_callee_name(&e, c) != "len" {
+                println!("FAIL expand-builtins-kept: {} call is not .len()", names[i]);
+                ok = false;
+            }
+        }
+        i += 1;
+    }
+    return report(ok, "expand-builtins-kept");
+}
+
+fn check_vec_self_calls() -> bool {
+    let p = load_prog("tests/vec_self_methods.fer".to_string());
+    if !p.ok {
+        println!("FAIL expand-vec-self-calls: unexpected load error: {}", p.err_message);
+        return false;
+    }
+    let e = expand_program(&p);
+    if !e.ok {
+        println!("FAIL expand-vec-self-calls: unexpected expand error: {}", e.err_message);
+        return false;
+    }
+    let mut ok = true;
+    let calls = collect_calls_in_fn(&e, "main");
+    let mut want: Vec<String> = Vec::new();
+    want.push("__method_Vec_i32_first".to_string());
+    want.push("__method_Vec_i32_count".to_string());
+    want.push("__method_Vec_i32_total_self".to_string());
+    want.push("__method_Vec_i32_total_slice".to_string());
+    want.push("__method_Vec_i32_set_first".to_string());
+    want.push("__method_Vec_i32_append".to_string());
+    want.push("__method_Vec_i32_append_two".to_string());
+    want.push("__method_Vec_i32_total_self".to_string());
+    want.push("__method_Vec_String_first_str_len".to_string());
+    let mut want_op: Vec<i32> = Vec::new();
+    want_op.push(AST_UN_REF);
+    want_op.push(AST_UN_REF);
+    want_op.push(AST_UN_REF);
+    want_op.push(AST_UN_REF);
+    want_op.push(AST_UN_REFMUT);
+    want_op.push(AST_UN_REFMUT);
+    want_op.push(AST_UN_REFMUT);
+    want_op.push(AST_UN_REF);
+    want_op.push(AST_UN_REF);
+    let mut got: Vec<String> = Vec::new();
+    let mut got_op: Vec<i32> = Vec::new();
+    let mut plain_first_of = false;
+    let mut plain_bump = false;
+    let mut i = 0;
+    while i < calls.len() {
+        let c = calls[i];
+        let cn = call_callee_name(&e, c);
+        if cn.starts_with("__method_") {
+            got.push(format!("{}", cn));
+            let a0 = call_arg(&e, c, 0);
+            if ast_kind(&e.nodes, a0) == AST_EXPR_UNARY {
+                got_op.push(ast_i0(&e.nodes, a0));
+            } else {
+                got_op.push(-1);
+            }
+        } else if cn == "first_of" {
+            // Plain call, untouched: first arg is the
+            // user-written `&w`.
+            let a0 = call_arg(&e, c, 0);
+            if ast_kind(&e.nodes, a0) == AST_EXPR_UNARY && ast_i0(&e.nodes, a0) == AST_UN_REF {
+                plain_first_of = true;
+            }
+        } else if cn == "bump" {
+            let a0 = call_arg(&e, c, 0);
+            if ast_kind(&e.nodes, a0) == AST_EXPR_UNARY && ast_i0(&e.nodes, a0) == AST_UN_REFMUT {
+                plain_bump = true;
+            }
+        }
+        i += 1;
+    }
+    if got.len() != 9 {
+        println!("FAIL expand-vec-self-calls: {} __method_ calls, expected 9", got.len());
+        ok = false;
+    } else {
+        let mut k = 0;
+        while k < 9 {
+            if got[k] != want[k] {
+                println!("FAIL expand-vec-self-calls: method call {} is \"{}\", expected \"{}\"", k, got[k], want[k]);
+                ok = false;
+            }
+            if got_op[k] != want_op[k] {
+                println!("FAIL expand-vec-self-calls: {} autoref op {} != {}", want[k], got_op[k], want_op[k]);
+                ok = false;
+            }
+            k += 1;
+        }
+    }
+    if !plain_first_of {
+        println!("FAIL expand-vec-self-calls: first_of(&w) call missing or changed");
+        ok = false;
+    }
+    if !plain_bump {
+        println!("FAIL expand-vec-self-calls: bump(&mut w) call missing or changed");
+        ok = false;
+    }
+    // Builtin `.push()` inside the &mut self method bodies
+    // stays a Field call.
+    let ap = collect_calls_in_fn(&e, "__method_Vec_i32_append");
+    if ap.len() != 1 || call_callee_kind(&e, ap[0]) != AST_EXPR_FIELD || call_callee_name(&e, ap[0]) != "push" {
+        println!("FAIL expand-vec-self-calls: append body does not keep exactly one .push() call");
+        ok = false;
+    }
+    let ap2 = collect_calls_in_fn(&e, "__method_Vec_i32_append_two");
+    if ap2.len() != 2 {
+        println!("FAIL expand-vec-self-calls: append_two body has {} calls, expected 2", ap2.len());
+        ok = false;
+    }
+    return report(ok, "expand-vec-self-calls");
+}
+
+fn check_idempotent(path: String, test_name: &str) -> bool {
+    let p = load_prog(path);
+    if !p.ok {
+        println!("FAIL {}: unexpected load error: {}", test_name, p.err_message);
+        return false;
+    }
+    let e1 = expand_program(&p);
+    if !e1.ok {
+        println!("FAIL {}: unexpected expand error: {}", test_name, e1.err_message);
+        return false;
+    }
+    let e2 = expand_program(&e1);
+    if !e2.ok {
+        println!("FAIL {}: second expand failed: {}", test_name, e2.err_message);
+        return false;
+    }
+    if !prog_arena_eq(&e1, &e2) {
+        println!("FAIL {}: expand twice differs from expand once", test_name);
+        return false;
+    }
+    return report(true, test_name);
+}
+
+fn check_generics_untouched() -> bool {
+    let p = load_prog("tests/generics.fer".to_string());
+    if !p.ok {
+        println!("FAIL expand-generics-untouched: unexpected load error: {}", p.err_message);
+        return false;
+    }
+    let e = expand_program(&p);
+    if !e.ok {
+        println!("FAIL expand-generics-untouched: unexpected expand error: {}", e.err_message);
+        return false;
+    }
+    if !prog_arena_eq(&p, &e) {
+        println!("FAIL expand-generics-untouched: expand changed a program with no impl/trait/method calls");
+        return false;
+    }
+    return report(true, "expand-generics-untouched");
+}
+
+fn check_expand_vis() -> bool {
+    let p = load_prog("tests/impl_methods.fer".to_string());
+    if !p.ok {
+        println!("FAIL expand-vis: unexpected load error: {}", p.err_message);
+        return false;
+    }
+    let e = expand_program(&p);
+    if !e.ok {
+        println!("FAIL expand-vis: unexpected expand error: {}", e.err_message);
+        return false;
+    }
+    let idx = program_vis_lookup(&e, "__method_i32_double");
+    if idx < 0 {
+        println!("FAIL expand-vis: no visibility entry for \"__method_i32_double\"");
+        return false;
+    }
+    let mut ok = true;
+    let m = program_vis_module(&e, idx);
+    if m != "" {
+        println!("FAIL expand-vis: module \"{}\" != \"\"", m);
+        ok = false;
+    }
+    if program_vis_public(&e, idx) != 0 {
+        println!("FAIL expand-vis: __method_i32_double is public");
+        ok = false;
+    }
+    return report(ok, "expand-vis");
+}
+
+// ---------- main ----------
+
+fn main() -> i32 {
+    let args = std::env::args();
+    // dump mode: `test_loader_expand.fer -- dump <file>` or `-- <file>`
+    if args.len() >= 2 {
+        let a1 = format!("{}", args[1]);
+        if a1 == "--" {
+            if args.len() >= 4 {
+                let a2 = format!("{}", args[2]);
+                if a2 == "dump" {
+                    return dump_file(format!("{}", args[3]));
+                }
+            }
+            if args.len() >= 3 {
+                return dump_file(format!("{}", args[2]));
+            }
+        }
+        if a1 == "dump" {
+            if args.len() >= 3 {
+                return dump_file(format!("{}", args[2]));
+            }
+        }
+        return dump_file(a1);
+    }
+    let mut passed = 0;
+    let mut failed = 0;
+    // Loader.
+    if expect_load_items("ferra-src/loader_cases/main.fer".to_string(), "FFFF", "main,greet,secret,add", "loader-multi") { passed += 1; } else { failed += 1; }
+    if check_loader_multi_vis() { passed += 1; } else { failed += 1; }
+    if check_loader_multi_files() { passed += 1; } else { failed += 1; }
+    if check_loader_multi_bodies() { passed += 1; } else { failed += 1; }
+    if expect_load_items("ferra-src/loader_cases/nested/main.fer".to_string(), "FFF", "main,fsub,gi", "loader-nested") { passed += 1; } else { failed += 1; }
+    if check_loader_nested_vis() { passed += 1; } else { failed += 1; }
+    if expect_load_items("ferra-src/loader_cases/once/main.fer".to_string(), "FFF", "main,g,fs", "loader-once") { passed += 1; } else { failed += 1; }
+    if expect_load_err("ferra-src/loader_cases/cycle/a.fer".to_string(), "circular module dependency: a.fer -> b.fer -> a.fer", "cycle/b.fer", 1, 5, "loader-cycle") { passed += 1; } else { failed += 1; }
+    if expect_load_err("ferra-src/loader_cases/missing/main.fer".to_string(), "cannot find module `nope` (looked for ferra-src/loader_cases/missing/nope.fer)", "missing/main.fer", 1, 5, "loader-missing") { passed += 1; } else { failed += 1; }
+    if expect_load_err("ferra-src/loader_cases/nope.fer".to_string(), "cannot read ferra-src/loader_cases/nope.fer", "loader_cases/nope.fer", 1, 1, "loader-root-missing") { passed += 1; } else { failed += 1; }
+    if expect_load_err("ferra-src/loader_cases/bad_mod_path.fer".to_string(), "expected ';', found '::'", "bad_mod_path.fer", 1, 6, "loader-bad-mod-path") { passed += 1; } else { failed += 1; }
+    if expect_load_err("ferra-src/loader_cases/badlex/main.fer".to_string(), "unterminated string", "badlex/bad.fer", 2, 13, "loader-badlex") { passed += 1; } else { failed += 1; }
+    if expect_load_items("ferra-src/loader_cases/modimpl/main.fer".to_string(), "FI", "main,", "loader-modimpl-items") { passed += 1; } else { failed += 1; }
+    if check_loader_modimpl_vis() { passed += 1; } else { failed += 1; }
+    if expect_expand_items("ferra-src/loader_cases/modimpl/main.fer".to_string(), "FF", "main,__method_i32_dbl2", "loader-modimpl-expand") { passed += 1; } else { failed += 1; }
+    if check_loader_modimpl_call() { passed += 1; } else { failed += 1; }
+    // Expand: impl desugaring.
+    if expect_expand_items("tests/impl_methods.fer".to_string(), "FFFFFFFFF", "main,__method_i32_double,__method_i32_is_zero,__method_i32_inc,__method_i32_plus,__method_String_shout_len,__method_String_into_len,__method_Vec_i32_total,__method_Box_i32_get", "expand-impl-methods") { passed += 1; } else { failed += 1; }
+    if check_impl_methods_calls() { passed += 1; } else { failed += 1; }
+    if check_impl_methods_params() { passed += 1; } else { failed += 1; }
+    if check_builtins_kept() { passed += 1; } else { failed += 1; }
+    if expect_load_items("tests/vec_self_methods.fer".to_string(), "FFFIIF", "sum_slice,first_of,bump,,,main", "expand-vec-self-load") { passed += 1; } else { failed += 1; }
+    if expect_expand_items("tests/vec_self_methods.fer".to_string(), "FFFFFFFFFFFF", "sum_slice,first_of,bump,main,__method_Vec_i32_first,__method_Vec_i32_count,__method_Vec_i32_total_self,__method_Vec_i32_total_slice,__method_Vec_i32_set_first,__method_Vec_i32_append,__method_Vec_i32_append_two,__method_Vec_String_first_str_len", "expand-vec-self") { passed += 1; } else { failed += 1; }
+    if check_vec_self_calls() { passed += 1; } else { failed += 1; }
+    // Expand: trait dropped.
+    if expect_expand_items("ferra-src/loader_cases/expand_trait.fer".to_string(), "F", "main", "expand-trait-dropped") { passed += 1; } else { failed += 1; }
+    // Expand: rejections (exact messages; columns are the real
+    // node columns, see the file header).
+    if expect_expand_err("ferra-src/loader_cases/expand_trait_impl.fer".to_string(), "impl of trait `Greet` for `i32` is not supported in v1.0: traits are parsed but not implemented; use an inherent `impl` block or a free function", "expand_trait_impl.fer", 4, 1, "expand-trait-impl-rejected") { passed += 1; } else { failed += 1; }
+    if expect_expand_err("ferra-src/loader_cases/expand_struct_impl.fer".to_string(), "impl for struct `P` is not supported in v1.0: struct values cannot be built or passed in codegen; use free functions instead", "expand_struct_impl.fer", 4, 1, "expand-struct-impl-rejected") { passed += 1; } else { failed += 1; }
+    if expect_expand_err("ferra-src/loader_cases/expand_dup_method.fer".to_string(), "method `dbl` is defined in more than one `impl` block; v1.0 requires method names to be unique across all `impl` blocks", "expand_dup_method.fer", 7, 5, "expand-dup-method") { passed += 1; } else { failed += 1; }
+    if expect_expand_err("ferra-src/loader_cases/expand_generic_method.fer".to_string(), "generic method `id` is not supported in v1.0; generic free functions are supported, generic methods are not", "expand_generic_method.fer", 2, 5, "expand-generic-method") { passed += 1; } else { failed += 1; }
+    if expect_expand_err("ferra-src/loader_cases/expand_no_self.fer".to_string(), "method `bad` in `impl i32` has no `self` parameter; v1.0 methods must take `self`, `&self` or `&mut self`", "expand_no_self.fer", 2, 5, "expand-no-self") { passed += 1; } else { failed += 1; }
+    if expect_expand_err("ferra-src/loader_cases/expand_bad_self.fer".to_string(), "method `bad` declares `self` with type `bool`, but `self` in `impl i32` must be `i32`, `&i32` or `&mut i32`", "expand_bad_self.fer", 2, 5, "expand-bad-self") { passed += 1; } else { failed += 1; }
+    if expect_expand_err("ferra-src/loader_cases/expand_mangled_collision.fer".to_string(), "method `double` on `i32` conflicts with an existing function named `__method_i32_double`; rename one of them", "expand_mangled_collision.fer", 5, 5, "expand-mangled-collision") { passed += 1; } else { failed += 1; }
+    if expect_expand_err("ferra-src/loader_cases/expand_float_impl.fer".to_string(), "impl for `f32` is not supported in v1.0: floating-point values are not supported in codegen", "expand_float_impl.fer", 1, 1, "expand-float-impl") { passed += 1; } else { failed += 1; }
+    if expect_expand_err("ferra-src/loader_cases/expand_unknown_impl.fer".to_string(), "unknown type `Nope` in `impl` block", "expand_unknown_impl.fer", 1, 1, "expand-unknown-impl") { passed += 1; } else { failed += 1; }
+    if expect_expand_err("ferra-src/loader_cases/expand_vec_bad.fer".to_string(), "impl for type `Vec<Vec<i32>>` is not supported in v1.0; methods on `Vec` are supported for `Vec<i32>`, `Vec<bool>` and `Vec<String>` only", "expand_vec_bad.fer", 1, 1, "expand-vec-bad") { passed += 1; } else { failed += 1; }
+    // Expand: idempotence + generics untouched.
+    if check_idempotent("tests/impl_methods.fer".to_string(), "expand-idempotent-impl-methods") { passed += 1; } else { failed += 1; }
+    if check_idempotent("tests/vec_self_methods.fer".to_string(), "expand-idempotent-vec-self") { passed += 1; } else { failed += 1; }
+    if check_idempotent("tests/generics.fer".to_string(), "expand-idempotent-generics") { passed += 1; } else { failed += 1; }
+    if check_generics_untouched() { passed += 1; } else { failed += 1; }
+    // Expand: visibility of generated functions.
+    if check_expand_vis() { passed += 1; } else { failed += 1; }
+    // End-to-end item counts (match the Rust `check` counts).
+    if expect_expand_items("examples/hello.fer".to_string(), "F", "main", "e2e-hello") { passed += 1; } else { failed += 1; }
+    if expect_expand_items("tests/fib.fer".to_string(), "FF", "fib,main", "e2e-fib") { passed += 1; } else { failed += 1; }
+    if expect_expand_items("examples/wc.fer".to_string(), "FF", "run,main", "e2e-wc") { passed += 1; } else { failed += 1; }
+    if expect_expand_items("tests/hashmap.fer".to_string(), "FFFF", "lookup,add_one,make_map,main", "e2e-hashmap") { passed += 1; } else { failed += 1; }
+    println!("{} passed, {} failed", passed, failed);
+    if failed > 0 {
+        return 1;
+    }
+    return 0;
+}

@@ -1,0 +1,562 @@
+// lexer/lexer.fer  (STRUCTURE.md §1.2, §2.2)
+//
+// Flat-layout note: the canonical tree layout is `lexer/lexer.fer`;
+// the buildable file is the flat `ferra-src/lexer_lexer.fer`
+// (STRUCTURE.md §1.1) — see the header of `common_span.fer`.
+//
+// The lexer. Scans source text into tokens, tracking line/column
+// on every token. Keywords, identifiers, numbers (including
+// suffixes: `5u64`, `2.0f32` are one token), strings (escapes
+// `\n \t \r \\ \" \0`, unterminated-string error), chars,
+// `//` and `/* ... */` comments, two-character operators first
+// (`==`, `+=`, `&&`, `->`, `=>`, `::`, `..`, `<<`, `>>`, ...).
+// No other stage reads source text.
+//
+// This mirrors `src/lexer.rs` behaviour exactly, including error
+// messages and error positions:
+//   - "unterminated string" at the opening quote
+//   - "unterminated block comment" at the opening `/*`
+//   - "unterminated char" at the opening quote
+//   - "invalid escape in string" / "invalid escape in char" at
+//     the offending escape character
+//   - "unexpected character '<c>'" at the character
+// Block comments are NOT nested (the first `*/` closes), exactly
+// like the Rust lexer.
+//
+// WORKAROUNDS (B0 gaps, v1.1 codegen) — see also `lexer_token.fer`:
+//   1. `lex` cannot return `Result<Vec<Token>, CompileError>`
+//      (STRUCTURE.md §2.2): `Vec<Token>` is not supported in
+//      codegen, and a struct cannot be a `Result` payload either
+//      (both verified against the v1.1 compiler). It returns
+//      `LexResult` instead — a struct holding the token stream as
+//      parallel `Vec`s (`kinds: Vec<i32>` discriminant codes,
+//      `texts: Vec<String>` payloads, `chars: Vec<i32>` char
+//      payloads as codes, `lines`/`cols: Vec<i32>`) plus an
+//      embedded first-error channel (`ok`, `err_message`,
+//      `err_line`, `err_col`). On success the last token is
+//      always `Eof`. `lex_to_error` converts a failed result to
+//      a `CompileError` (stage "lex"); callers must check `ok`
+//      first. When `Vec<Token>` / struct `Result` payloads land
+//      in a later B0 follow-up, `lex` should become
+//      `lex(src, file) -> Result<Vec<Token>, CompileError>` and
+//      `LexResult` should be deleted.
+//   2. Positions count bytes, not Unicode scalar values: the
+//      Ferra lexer indexes source text by byte (`s[i]`), while
+//      the Rust lexer iterates `char`s. For ASCII sources this
+//      is identical; a non-ASCII character shifts later columns
+//      by its extra bytes.
+//   3. Whitespace is ASCII whitespace only (space, tab, newline,
+//      carriage return, VT, FF). The Rust lexer also skips
+//      Unicode whitespace; such a character here is an
+//      "unexpected character" error instead.
+
+mod common_span;
+mod common_diag;
+mod lexer_token;
+
+// The token stream plus the first lex error, if any.
+// Invariant: on success (`ok == true`) `kinds.len()` is the token
+// count and the last kind is `Eof` (code 0). On failure (`ok ==
+// false`) `err_message`/`err_line`/`err_col` describe the first
+// error and the `Vec`s hold the tokens scanned before it.
+pub struct LexResult {
+    file: String,
+    kinds: Vec<i32>,
+    texts: Vec<String>,
+    chars: Vec<i32>,
+    lines: Vec<i32>,
+    cols: Vec<i32>,
+    ok: bool,
+    err_message: String,
+    err_line: i32,
+    err_col: i32,
+}
+
+fn lex_make(file: &str, kinds: Vec<i32>, texts: Vec<String>, chars: Vec<i32>, lines: Vec<i32>, cols: Vec<i32>, ok: bool, err_message: String, err_line: i32, err_col: i32) -> LexResult {
+    return LexResult { file: String::from(file), kinds: kinds, texts: texts, chars: chars, lines: lines, cols: cols, ok: ok, err_message: err_message, err_line: err_line, err_col: err_col };
+}
+
+fn lex_is_alpha(c: char) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+fn lex_is_digit(c: char) -> bool {
+    return c >= '0' && c <= '9';
+}
+
+fn lex_is_alnum(c: char) -> bool {
+    return lex_is_alpha(c) || lex_is_digit(c);
+}
+
+fn lex_is_space(c: char) -> bool {
+    let code = c as i32;
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || code == 11 || code == 12;
+}
+
+// Keyword discriminant code for a word, or 1 (Ident) when the word
+// is not a keyword. Keywords are matched on `&str` (G-19: Ferra
+// has no string patterns in `match`, so this is an if-chain).
+pub fn lex_keyword_code(word: &str) -> i32 {
+    if word == "fn" { return 10; }
+    if word == "let" { return 11; }
+    if word == "mut" { return 12; }
+    if word == "const" { return 13; }
+    if word == "struct" { return 14; }
+    if word == "enum" { return 15; }
+    if word == "if" { return 16; }
+    if word == "else" { return 17; }
+    if word == "match" { return 18; }
+    if word == "loop" { return 19; }
+    if word == "while" { return 20; }
+    if word == "for" { return 21; }
+    if word == "in" { return 22; }
+    if word == "break" { return 23; }
+    if word == "continue" { return 24; }
+    if word == "return" { return 25; }
+    if word == "true" { return 26; }
+    if word == "false" { return 27; }
+    if word == "as" { return 28; }
+    if word == "unsafe" { return 29; }
+    if word == "pub" { return 30; }
+    if word == "mod" { return 31; }
+    if word == "impl" { return 32; }
+    if word == "trait" { return 33; }
+    return 1;
+}
+
+pub fn lex(src: String, file: String) -> LexResult {
+    let mut kinds: Vec<i32> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    let mut chars: Vec<i32> = Vec::new();
+    let mut lines: Vec<i32> = Vec::new();
+    let mut cols: Vec<i32> = Vec::new();
+    let mut i = 0;
+    let mut line = 1;
+    let mut col = 1;
+    let n = src.len();
+    // First-error channel. NOTE: errors are recorded here and the
+    // loop is left with `break`, never with an early `return`:
+    // the borrow checker rejects moving the accumulator Vecs on
+    // one path (an early `return lex_fail(...)`) and using them
+    // again later, even though the return never falls through.
+    // A single exit point at the end of this function builds the
+    // result exactly once.
+    let mut ok = true;
+    let mut err_message = String::from("");
+    let mut err_line = 0;
+    let mut err_col = 0;
+    while i < n {
+        let c = src[i];
+        let start_line = line;
+        let start_col = col;
+
+        // whitespace
+        if lex_is_space(c) {
+            i += 1;
+            if c == '\n' { line += 1; col = 1; } else { col += 1; }
+            continue;
+        }
+        // line comment //
+        if c == '/' && i + 1 < n && src[i + 1] == '/' {
+            while i < n && src[i] != '\n' {
+                i += 1;
+                col += 1;
+            }
+            continue;
+        }
+        // block comment /* */ (not nested: first */ closes)
+        if c == '/' && i + 1 < n && src[i + 1] == '*' {
+            i += 2;
+            col += 2;
+            let mut closed = false;
+            while i < n {
+                if src[i] == '*' && i + 1 < n && src[i + 1] == '/' {
+                    i += 2;
+                    col += 2;
+                    closed = true;
+                    break;
+                }
+                let d = src[i];
+                i += 1;
+                if d == '\n' { line += 1; col = 1; } else { col += 1; }
+            }
+            if !closed {
+                ok = false;
+                err_message = "unterminated block comment".to_string();
+                err_line = start_line;
+                err_col = start_col;
+                break;
+            }
+            continue;
+        }
+
+        // identifier / keyword
+        if lex_is_alpha(c) {
+            let mut word = String::from("");
+            while i < n && lex_is_alnum(src[i]) {
+                word.push(src[i]);
+                i += 1;
+                col += 1;
+            }
+            let code = lex_keyword_code(&word);
+            let mut text = String::from("");
+            if code == 1 { text = word; }
+            kinds.push(code);
+            texts.push(text);
+            chars.push(0);
+            lines.push(start_line);
+            cols.push(start_col);
+            continue;
+        }
+
+        // number (int or float, with suffixes like 5u64 / 2.0f32)
+        if lex_is_digit(c) {
+            let mut s = String::from("");
+            let mut is_float = false;
+            while i < n && (lex_is_digit(src[i]) || src[i] == '_') {
+                s.push(src[i]);
+                i += 1;
+                col += 1;
+            }
+            if i < n && src[i] == '.' && i + 1 < n && lex_is_digit(src[i + 1]) {
+                is_float = true;
+                s.push('.');
+                i += 1;
+                col += 1;
+                while i < n && (lex_is_digit(src[i]) || src[i] == '_') {
+                    s.push(src[i]);
+                    i += 1;
+                    col += 1;
+                }
+            }
+            // Suffix: a leading alphabetic run plus following
+            // digits, so `5u64` is one token, not `5u` + `64`.
+            if i < n && lex_is_alpha(src[i]) {
+                while i < n && lex_is_alnum(src[i]) {
+                    s.push(src[i]);
+                    i += 1;
+                    col += 1;
+                }
+            }
+            let mut code = 2;
+            if is_float { code = 3; }
+            kinds.push(code);
+            texts.push(s);
+            chars.push(0);
+            lines.push(start_line);
+            cols.push(start_col);
+            continue;
+        }
+
+        // string
+        if c == '"' {
+            i += 1;
+            col += 1;
+            let mut s = String::from("");
+            let mut closed = false;
+            while i < n {
+                let ch = src[i];
+                if ch == '"' {
+                    i += 1;
+                    col += 1;
+                    closed = true;
+                    break;
+                }
+                if ch == '\\' {
+                    i += 1;
+                    col += 1;
+                    if i >= n {
+                        ok = false;
+                        err_message = "invalid escape in string".to_string();
+                        err_line = line;
+                        err_col = col;
+                        break;
+                    }
+                    let e = src[i];
+                    if e == 'n' {
+                        s.push('\n');
+                        i += 1;
+                        col += 1;
+                    } else if e == 't' {
+                        s.push('\t');
+                        i += 1;
+                        col += 1;
+                    } else if e == 'r' {
+                        s.push('\r');
+                        i += 1;
+                        col += 1;
+                    } else if e == '\\' {
+                        s.push('\\');
+                        i += 1;
+                        col += 1;
+                    } else if e == '"' {
+                        s.push('"');
+                        i += 1;
+                        col += 1;
+                    } else if e == '0' {
+                        s.push('\0');
+                        i += 1;
+                        col += 1;
+                    } else {
+                        ok = false;
+                        err_message = "invalid escape in string".to_string();
+                        err_line = line;
+                        err_col = col;
+                        break;
+                    }
+                    continue;
+                }
+                if ch == '\n' {
+                    ok = false;
+                    err_message = "unterminated string".to_string();
+                    err_line = start_line;
+                    err_col = start_col;
+                    break;
+                }
+                s.push(ch);
+                i += 1;
+                col += 1;
+            }
+            if !ok {
+                break;
+            }
+            if !closed {
+                ok = false;
+                err_message = "unterminated string".to_string();
+                err_line = start_line;
+                err_col = start_col;
+                break;
+            }
+            kinds.push(4);
+            texts.push(s);
+            chars.push(0);
+            lines.push(start_line);
+            cols.push(start_col);
+            continue;
+        }
+
+        // char: 'a' (no lifetimes in Ferra, so ' always starts
+        // a char literal here)
+        if c == '\'' {
+            i += 1;
+            col += 1;
+            if i >= n {
+                ok = false;
+                err_message = "unterminated char".to_string();
+                err_line = start_line;
+                err_col = start_col;
+                break;
+            }
+            let mut chv = '\0';
+            if src[i] == '\\' {
+                i += 1;
+                col += 1;
+                if i >= n {
+                    ok = false;
+                    err_message = "invalid escape in char".to_string();
+                    err_line = line;
+                    err_col = col;
+                    break;
+                }
+                let e = src[i];
+                if e == 'n' {
+                    chv = '\n';
+                } else if e == 't' {
+                    chv = '\t';
+                } else if e == 'r' {
+                    chv = '\r';
+                } else if e == '\\' {
+                    chv = '\\';
+                } else if e == '\'' {
+                    chv = '\'';
+                } else if e == '0' {
+                    chv = '\0';
+                } else {
+                    ok = false;
+                    err_message = "invalid escape in char".to_string();
+                    err_line = line;
+                    err_col = col;
+                    break;
+                }
+                i += 1;
+                col += 1;
+            } else {
+                chv = src[i];
+                i += 1;
+                if chv == '\n' { line += 1; col = 1; } else { col += 1; }
+            }
+            if i >= n || src[i] != '\'' {
+                ok = false;
+                err_message = "unterminated char".to_string();
+                err_line = start_line;
+                err_col = start_col;
+                break;
+            }
+            i += 1;
+            col += 1;
+            kinds.push(5);
+            texts.push(String::from(""));
+            chars.push(chv as i32);
+            lines.push(start_line);
+            cols.push(start_col);
+            continue;
+        }
+
+        // two-char operators first
+        let mut two = 0;
+        if i + 1 < n {
+            if c == '=' && src[i + 1] == '=' {
+                two = 51;
+            } else if c == '+' && src[i + 1] == '=' {
+                two = 46;
+            } else if c == '-' && src[i + 1] == '=' {
+                two = 47;
+            } else if c == '*' && src[i + 1] == '=' {
+                two = 48;
+            } else if c == '/' && src[i + 1] == '=' {
+                two = 49;
+            } else if c == '%' && src[i + 1] == '=' {
+                two = 50;
+            } else if c == '!' && src[i + 1] == '=' {
+                two = 52;
+            } else if c == '<' && src[i + 1] == '=' {
+                two = 54;
+            } else if c == '>' && src[i + 1] == '=' {
+                two = 56;
+            } else if c == '&' && src[i + 1] == '&' {
+                two = 57;
+            } else if c == '|' && src[i + 1] == '|' {
+                two = 58;
+            } else if c == '<' && src[i + 1] == '<' {
+                two = 63;
+            } else if c == '>' && src[i + 1] == '>' {
+                two = 64;
+            } else if c == '-' && src[i + 1] == '>' {
+                two = 65;
+            } else if c == '=' && src[i + 1] == '>' {
+                two = 66;
+            } else if c == ':' && src[i + 1] == ':' {
+                two = 71;
+            } else if c == '.' && src[i + 1] == '.' {
+                two = 68;
+            }
+        }
+        if two != 0 {
+            i += 2;
+            col += 2;
+            kinds.push(two);
+            texts.push(String::from(""));
+            chars.push(0);
+            lines.push(start_line);
+            cols.push(start_col);
+            continue;
+        }
+
+        // single-char symbols
+        let mut one = 0;
+        if c == '+' {
+            one = 40;
+        } else if c == '-' {
+            one = 41;
+        } else if c == '*' {
+            one = 42;
+        } else if c == '/' {
+            one = 43;
+        } else if c == '%' {
+            one = 44;
+        } else if c == '=' {
+            one = 45;
+        } else if c == '<' {
+            one = 53;
+        } else if c == '>' {
+            one = 55;
+        } else if c == '!' {
+            one = 59;
+        } else if c == '&' {
+            one = 60;
+        } else if c == '|' {
+            one = 61;
+        } else if c == '^' {
+            one = 62;
+        } else if c == '.' {
+            one = 67;
+        } else if c == ',' {
+            one = 69;
+        } else if c == ':' {
+            one = 70;
+        } else if c == ';' {
+            one = 72;
+        } else if c == '(' {
+            one = 73;
+        } else if c == ')' {
+            one = 74;
+        } else if c == '{' {
+            one = 75;
+        } else if c == '}' {
+            one = 76;
+        } else if c == '[' {
+            one = 77;
+        } else if c == ']' {
+            one = 78;
+        } else if c == '?' {
+            one = 79;
+        }
+        if one != 0 {
+            i += 1;
+            col += 1;
+            kinds.push(one);
+            texts.push(String::from(""));
+            chars.push(0);
+            lines.push(start_line);
+            cols.push(start_col);
+            continue;
+        }
+
+        // unexpected character (built with push so the char
+        // itself is printed, not its numeric code: format! of a
+        // char variable prints the code)
+        let mut msg = String::from("unexpected character '");
+        msg.push(c);
+        msg.push('\'');
+        ok = false;
+        err_message = msg;
+        err_line = start_line;
+        err_col = start_col;
+        break;
+    }
+
+    // Eof terminator at the final position (success only: on
+    // failure the partial token stream is returned as-is).
+    if ok {
+        kinds.push(0);
+        texts.push(String::from(""));
+        chars.push(0);
+        lines.push(line);
+        cols.push(col);
+    }
+    return lex_make(&file, kinds, texts, chars, lines, cols, ok, err_message, err_line, err_col);
+}
+
+// Rebuild the token at index `i` as a `Token` value (vocabulary
+// type; the stream itself lives in the parallel Vecs because
+// `Vec<Token>` is not supported in codegen — see header).
+pub fn lex_token_at(r: &LexResult, i: i32) -> Token {
+    let code = r.kinds[i];
+    let ch = r.chars[i];
+    let line = r.lines[i];
+    let col = r.cols[i];
+    // Copies via format! (not str_copy): taking `&` of a String
+    // field through a borrowed struct miscompiles (see the
+    // compiler-bug note on str_copy in lexer_token.fer).
+    let text = format!("{}", r.texts[i]);
+    let file = format!("{}", r.file);
+    let kind = token_kind_from_code(code, text, ch);
+    return Token { kind: kind, span: Span { file: file, line: line, col: col } };
+}
+
+// Convert a failed result to the shared error type (stage "lex").
+// Only call this when `r.ok` is false. Copies via format! (not
+// str_copy): see the note on `lex_token_at` above.
+pub fn lex_to_error(r: &LexResult) -> CompileError {
+    return diag_at(format!("{}", r.err_message), format!("{}", r.file), r.err_line, r.err_col, "lex".to_string());
+}

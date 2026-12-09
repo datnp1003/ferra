@@ -1,0 +1,847 @@
+// borrowck/liveness.fer  (STRUCTURE.md §1.2, §1.4, §5 step B6)
+//
+// Flat-layout note: the canonical tree layout is
+// `borrowck/liveness.fer`; the buildable file is the flat
+// `ferra-src/borrowck_liveness.fer` (STRUCTURE.md §1.1).
+//
+// Use analysis: the first half of `src/borrowck.rs`, split out
+// so the checking half (`borrowck_borrowck.fer`) can be read and
+// tested without it. For one function at a time, computes the
+// last use of every variable, at statement granularity:
+// `bc_liveness_compute(p, info, fn_node)` returns a `Vec<i32>`
+// indexed by variable id (declaration order) holding the last
+// statement sequence number at which that variable was used
+// (0 = never used). A use inside an `if`/`match` branch is
+// attributed to the enclosing statement; a use inside a loop
+// body is live until the end of the loop (a use in one
+// iteration may run after a later statement in the same body,
+// on the next iteration). A borrow whose holder is never used
+// therefore ends immediately after its creation statement —
+// the non-lexical liveness the Rust checker implements.
+//
+// This file also owns the checker state shared by both passes:
+// the scalar state vector (`bc`), the variable table, the
+// scope stack, the loop-use stack, and the declare/lookup
+// helpers. Both passes declare variables in exactly the same
+// order (parameters, then statements in AST order, `let`
+// initialisers before the new binding, `for` variables after
+// the iterator, match bindings before the arm body), so a
+// variable id means the same variable in the analysis pass and
+// in the checking pass, and the `live` vector lines up.
+//
+// REPRESENTATION — flat arena, same B2/B3/B4 design (see
+// `ast_ast.fer`): plain LOCAL `Vec<i32>`s threaded as `&mut`
+// params (never struct fields, never `&mut Struct` params —
+// BUG-3/BUG-4), one `&mut *v` reborrow per forwarding call.
+//   `bc`: scalar state, 14 slots (constants below).
+//   `vars`: variable table, stride 8:
+//     [0] name — `strs` index of the name (Program table)
+//     [1] ty   — resolved type index (ProgramInfo arena, -1 unknown)
+//     [2] depth — scope depth at declaration (params 1, body 2, ...)
+//     [3] moved 0/1, [4] moved_line
+//     [5] no_move 0/1 (for-loop variable over non-`Copy` elements)
+//     [6] borrow_of start (entry index into `origins`, -1 none)
+//     [7] borrow_of length (entries)
+//   `scopes`: scope stack, stride 3: [name `strs` idx, var id,
+//     depth]. Logical length in `bc[BC_SCOPE_LEN]`; entries past
+//     it are stale. A scope pop truncates the entries whose
+//     depth equals the current depth.
+//   `origins`: borrow-origin arena, stride 4: [kind, root var
+//     id, path start, path length]. Kinds: 0 Local, 1 Temp,
+//     2 Unknown. Paths live in the shared `paths` arena (see
+//     `borrowck_borrowck.fer`): one `i32` per step, 0 = Deref,
+//     1 = Index, 2 + name `strs` idx = Field(name).
+//   `loopused`: per-loop used variables, stride 2: [var id,
+//     loop level]. Logical length in `bc[BC_LOOP_LEN]`.
+//   `live`: last-use vector, indexed by var id (append-only,
+//     one entry per declared variable, in declaration order).
+//
+// WORKAROUNDS (Ferra limitations found while building this
+// pass; see also `borrowck_borrowck.fer`):
+// - Name lookup compares by string content (`bc_lookup_var`),
+//   not by `strs` index: the parser interns each identifier
+//   occurrence separately (`ast_ss_push` never dedupes), so two
+//   occurrences of one name have different indices and index
+//   equality can never match. B4 avoids this by interning names
+//   into its own `ss` table (`ty_ss_intern`); this pass compares
+//   the strings directly instead.
+// - `bc_node_file` guards `node_files`: the B3 expander appends
+//   generated nodes (method functions, rewritten call idents)
+//   to `nodes` without extending `node_files`, so a generated
+//   node has no file entry and a direct index panics. The guard
+//   falls back to file 0 (correct for single-file programs).
+// - `+ 0` on some RHS values (see `bc_live_check_expr`): the
+//   Ferra checker's `finish_assign` unions a plain-ident RHS's
+//   borrow origins into the target root, which falsely links two
+//   `&mut` arenas (compiler bug, repro `t16.fer` in the B5
+//   report). A Binary RHS has empty origins, so `x + 0` breaks
+//   the false link.
+
+mod common_span;
+mod common_diag;
+mod ast_ast;
+mod types_ty;
+mod types_typecheck;
+mod modules_loader;
+
+// ---------- scalar state (`bc`) ----------
+
+pub const BC_MODE: i32 = 0;
+pub const BC_SEQ: i32 = 1;
+pub const BC_STMT_DEPTH: i32 = 2;
+pub const BC_CUR_LINE: i32 = 3;
+pub const BC_CUR_COL: i32 = 4;
+pub const BC_CUR_FILE: i32 = 5;
+pub const BC_NEXT_VAR: i32 = 6;
+pub const BC_OK: i32 = 7;
+pub const BC_ERR_LINE: i32 = 8;
+pub const BC_ERR_COL: i32 = 9;
+pub const BC_SCOPE_LEN: i32 = 10;
+pub const BC_DEPTH: i32 = 11;
+pub const BC_LOOP_LEN: i32 = 12;
+pub const BC_LOOP_DEPTH: i32 = 13;
+pub const BC_LOAN_LEN: i32 = 14;
+pub const BC_NSLOTS: i32 = 15;
+
+// Modes: 0 = Analyze (use analysis, never errors), 1 = Check.
+pub const BC_ANALYZE: i32 = 0;
+pub const BC_CHECK: i32 = 1;
+
+// Variable table stride and slots.
+pub const BC_VAR_STRIDE: i32 = 8;
+pub const BC_VAR_NAME: i32 = 0;
+pub const BC_VAR_TY: i32 = 1;
+pub const BC_VAR_DEPTH: i32 = 2;
+pub const BC_VAR_MOVED: i32 = 3;
+pub const BC_VAR_MOVED_LINE: i32 = 4;
+pub const BC_VAR_NO_MOVE: i32 = 5;
+pub const BC_VAR_BSTART: i32 = 6;
+pub const BC_VAR_BLEN: i32 = 7;
+
+// Scope entry stride.
+pub const BC_SCOPE_STRIDE: i32 = 3;
+
+// Origin arena stride and kinds.
+pub const BC_ORIGIN_STRIDE: i32 = 4;
+pub const BC_ORG_LOCAL: i32 = 0;
+pub const BC_ORG_TEMP: i32 = 1;
+pub const BC_ORG_UNKNOWN: i32 = 2;
+
+// Loop-use entry stride.
+pub const BC_LOOP_STRIDE: i32 = 2;
+
+// Path step codes (shared with `borrowck_borrowck.fer`).
+pub const BC_STEP_DEREF: i32 = 0;
+pub const BC_STEP_INDEX: i32 = 1;
+
+pub fn bc_state_new() -> Vec<i32> {
+    let mut bc: Vec<i32> = Vec::new();
+    bc.push(BC_ANALYZE);
+    bc.push(0);
+    bc.push(1);
+    bc.push(1);
+    bc.push(1);
+    bc.push(0);
+    bc.push(0);
+    bc.push(1);
+    bc.push(1);
+    bc.push(1);
+    bc.push(0);
+    bc.push(0);
+    bc.push(0);
+    bc.push(0);
+    bc.push(0);
+    return bc;
+}
+
+// ---------- error channel ----------
+
+// File index of `node`, or 0 when the node has none. The
+// expander appends generated nodes (method functions, rewritten
+// call idents) to `nodes` without extending `node_files`, so a
+// generated node has no file entry (B3 gap: `expand_program`
+// copies `node_files` element-wise but never pushes for the
+// nodes it creates). File 0 is the main file, correct for
+// single-file programs; for a multi-file program an error
+// inside a generated method may be attributed to the wrong
+// file rather than panicking.
+pub fn bc_node_file(p: &Program, node: i32) -> i32 {
+    if node >= 0 && node < p.node_files.len() {
+        return p.node_files[node];
+    }
+    return 0;
+}
+
+// Record the first error at `node`'s span. No-op once an error
+// is already recorded (first error wins). `em` is the
+// two-element channel [message, file].
+pub fn bc_fail_at(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>, node: i32, msg: String) {
+    if bc[BC_OK] == 0 {
+        return;
+    }
+    bc[BC_OK] = 0;
+    bc[BC_ERR_LINE] = ast_line(&p.nodes, node);
+    bc[BC_ERR_COL] = ast_col(&p.nodes, node);
+    let fidx = bc_node_file(p, node);
+    em[0] = msg;
+    em[1] = format!("{}", p.files[fidx]);
+}
+
+// Record the first error at the current statement's position
+// (the line/col `stmt_preamble` last set).
+pub fn bc_fail_cur(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>, msg: String) {
+    if bc[BC_OK] == 0 {
+        return;
+    }
+    bc[BC_OK] = 0;
+    bc[BC_ERR_LINE] = bc[BC_CUR_LINE];
+    bc[BC_ERR_COL] = bc[BC_CUR_COL];
+    em[0] = msg;
+    em[1] = format!("{}", p.files[bc[BC_CUR_FILE]]);
+}
+
+// ---------- scopes / variables ----------
+
+pub fn bc_push_scope(bc: &mut Vec<i32>) {
+    bc[BC_DEPTH] = bc[BC_DEPTH] + 1;
+}
+
+// Pop the innermost scope: truncate scope entries of the
+// current depth and drop one depth level. (Loan checks on pop
+// live in `borrowck_borrowck.fer`'s `bc_pop_scope`.)
+pub fn bc_scopes_pop(bc: &mut Vec<i32>, scopes: &mut Vec<i32>) {
+    let d = bc[BC_DEPTH];
+    let mut len = bc[BC_SCOPE_LEN];
+    while len > 0 {
+        if scopes[(len - 1) * BC_SCOPE_STRIDE + 2] == d {
+            len -= 1;
+        } else {
+            break;
+        }
+    }
+    bc[BC_SCOPE_LEN] = len;
+    bc[BC_DEPTH] = d - 1;
+}
+
+fn bc_scope_append(bc: &mut Vec<i32>, scopes: &mut Vec<i32>, name_ss: i32, id: i32) {
+    let pos = bc[BC_SCOPE_LEN];
+    let entries = scopes.len() / BC_SCOPE_STRIDE;
+    let d = bc[BC_DEPTH];
+    if entries == pos {
+        scopes.push(name_ss);
+        scopes.push(id);
+        scopes.push(d);
+    } else {
+        scopes[pos * BC_SCOPE_STRIDE + 0] = name_ss;
+        scopes[pos * BC_SCOPE_STRIDE + 1] = id;
+        scopes[pos * BC_SCOPE_STRIDE + 2] = d;
+    }
+    bc[BC_SCOPE_LEN] = pos + 1;
+}
+
+// Innermost live binding of `name_ss`, or -1.
+// Compares by string content, not by `strs` index: the parser
+// interns each identifier occurrence separately (`ast_ss_push`
+// never dedupes), so two occurrences of one name have different
+// indices. B4 avoids this by interning names into its own `ss`
+// table (`ty_ss_intern`); the borrow checker instead compares
+// the strings directly here.
+pub fn bc_lookup_var(p: &Program, scopes: &Vec<i32>, bc: &Vec<i32>, name_ss: i32) -> i32 {
+    if name_ss < 0 {
+        return -1;
+    }
+    let want = format!("{}", p.strs[name_ss]);
+    let mut i = bc[BC_SCOPE_LEN] - 1;
+    while i >= 0 {
+        if p.strs[scopes[i * BC_SCOPE_STRIDE + 0]] == want {
+            return scopes[i * BC_SCOPE_STRIDE + 1];
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+// The type checker's recorded type for a declaration, by
+// (function, name, scope depth), with the Rust checker's
+// fallback: exact depth, then the deepest declaration at or
+// above it, then any depth. Returns -1 when unknown. NOTE:
+// this is only the fallback for `bc_declare_unbound` now
+// (used when the ordinal lookup misses): a (name, depth) key
+// cannot tell apart two same-name `let`s at the same depth in
+// different branches, so it can return the wrong type for a
+// shadowed variable (see `tc_info_var_ty_by_ordinal`).
+pub fn bc_var_ty(info: &ProgramInfo, fname: &str, var_name: &str, depth: i32) -> i32 {
+    let t = tc_info_var_ty(info, fname, var_name, depth);
+    if t >= 0 {
+        return t;
+    }
+    let mut d = depth - 1;
+    while d >= 1 {
+        let t2 = tc_info_var_ty(info, fname, var_name, d);
+        if t2 >= 0 {
+            return t2;
+        }
+        d -= 1;
+    }
+    let mut d2 = depth + 1;
+    while d2 <= 12 {
+        let t3 = tc_info_var_ty(info, fname, var_name, d2);
+        if t3 >= 0 {
+            return t3;
+        }
+        d2 += 1;
+    }
+    return -1;
+}
+
+// Declare a variable (fresh id) without binding its name yet.
+// `let` uses this so the initializer is checked before the new
+// name comes into scope (shadowing: `let x = x + 1;` reads the
+// outer `x`). A reference-typed variable starts with an
+// `Unknown` origin.
+pub fn bc_declare_unbound(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &str, vars: &mut Vec<i32>, origins: &mut Vec<i32>, name_ss: i32) -> i32 {
+    let depth = bc[BC_DEPTH];
+    let id = bc[BC_NEXT_VAR];
+    bc[BC_NEXT_VAR] = id + 1;
+    // The variable's resolved type, by declaration ordinal:
+    // the type checker records variable types in declaration
+    // order and this pass declares in exactly the same order,
+    // so the per-function variable id IS the ordinal. A (name,
+    // depth) lookup cannot tell apart two same-name `let`s at
+    // the same depth in different branches (see
+    // `tc_info_var_ty_by_ordinal`); the ordinal can. Fall back
+    // to the name lookup when the ordinal is unavailable.
+    let mut ty = tc_info_var_ty_by_ordinal(info, fname, id);
+    if ty < 0 {
+        let name = format!("{}", p.strs[name_ss]);
+        ty = bc_var_ty(info, fname, &name, depth);
+    }
+    let mut bstart = -1;
+    let mut blen = 0;
+    if ty >= 0 && tc_info_ty_contains_ref(info, ty) {
+        bstart = origins.len() / BC_ORIGIN_STRIDE;
+        origins.push(BC_ORG_UNKNOWN);
+        origins.push(-1);
+        origins.push(-1);
+        origins.push(0);
+        blen = 1;
+    }
+    vars.push(name_ss);
+    vars.push(ty);
+    vars.push(depth);
+    vars.push(0);
+    vars.push(0);
+    vars.push(0);
+    vars.push(bstart);
+    vars.push(blen);
+    return id;
+}
+
+// Declare and bind immediately (parameters, `for` variables,
+// match bindings).
+pub fn bc_declare(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, origins: &mut Vec<i32>, name_ss: i32) -> i32 {
+    let id = bc_declare_unbound(p,  info, &mut *bc,  fname, &mut *vars, &mut *origins,  name_ss);
+    bc_scope_append(&mut *bc, &mut *scopes,  name_ss,  id);
+    return id;
+}
+
+// Bind an already-declared variable id to a name.
+pub fn bc_bind(bc: &mut Vec<i32>, scopes: &mut Vec<i32>, name_ss: i32, id: i32) {
+    bc_scope_append(&mut *bc, &mut *scopes,  name_ss,  id);
+}
+
+// Replace a variable's borrow origins with `new_origins`
+// (stride-4 entries, paths referencing the shared `paths`
+// arena, copied verbatim into the `origins` arena).
+pub fn bc_set_var_borrow(vars: &mut Vec<i32>, origins: &mut Vec<i32>, id: i32, new_origins: &Vec<i32>) {
+    let start = origins.len() / BC_ORIGIN_STRIDE;
+    let n = new_origins.len() / BC_ORIGIN_STRIDE;
+    let mut i = 0;
+    while i < n {
+        origins.push(new_origins[i * BC_ORIGIN_STRIDE + 0]);
+        origins.push(new_origins[i * BC_ORIGIN_STRIDE + 1]);
+        origins.push(new_origins[i * BC_ORIGIN_STRIDE + 2]);
+        origins.push(new_origins[i * BC_ORIGIN_STRIDE + 3]);
+        i += 1;
+    }
+    vars[id * BC_VAR_STRIDE + BC_VAR_BSTART] = start;
+    vars[id * BC_VAR_STRIDE + BC_VAR_BLEN] = n;
+}
+
+// The name of variable `id` (copied out of the Program string
+// table, BUG-2).
+pub fn bc_var_name(p: &Program, vars: &Vec<i32>, id: i32) -> String {
+    let nss = vars[id * BC_VAR_STRIDE + BC_VAR_NAME];
+    return format!("{}", p.strs[nss]);
+}
+
+// ---------- liveness recording ----------
+
+// Record a use of a variable (Analyze pass only). The use
+// counts towards the enclosing loops too, so a use inside a
+// loop body keeps the variable live until the end of the loop.
+pub fn bc_record_use(bc: &mut Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>, id: i32) {
+    if bc[BC_MODE] != BC_ANALYZE {
+        return;
+    }
+    if id < 0 || id >= live.len() {
+        return;
+    }
+    if bc[BC_SEQ] > live[id] {
+        live[id] = bc[BC_SEQ] + 0;
+    }
+    if bc[BC_LOOP_DEPTH] > 0 {
+        let lvl = bc[BC_LOOP_DEPTH];
+        let mut found = false;
+        let mut i = 0;
+        while i < bc[BC_LOOP_LEN] {
+            if loopused[i * BC_LOOP_STRIDE + 0] == id && loopused[i * BC_LOOP_STRIDE + 1] == lvl {
+                found = true;
+            }
+            i += 1;
+        }
+        if !found {
+            let pos = bc[BC_LOOP_LEN];
+            let entries = loopused.len() / BC_LOOP_STRIDE;
+            if entries == pos {
+                loopused.push(id);
+                loopused.push(lvl);
+            } else {
+                loopused[pos * BC_LOOP_STRIDE + 0] = id;
+                loopused[pos * BC_LOOP_STRIDE + 1] = lvl;
+            }
+            bc[BC_LOOP_LEN] = pos + 1;
+        }
+    }
+}
+
+pub fn bc_enter_loop(bc: &mut Vec<i32>) {
+    bc[BC_LOOP_DEPTH] = bc[BC_LOOP_DEPTH] + 1;
+}
+
+// Pop the innermost loop level (truncate its used entries).
+pub fn bc_exit_loop(bc: &mut Vec<i32>, loopused: &mut Vec<i32>) {
+    let lvl = bc[BC_LOOP_DEPTH];
+    let mut len = bc[BC_LOOP_LEN];
+    while len > 0 {
+        if loopused[(len - 1) * BC_LOOP_STRIDE + 1] == lvl {
+            len -= 1;
+        } else {
+            break;
+        }
+    }
+    bc[BC_LOOP_LEN] = len;
+    bc[BC_LOOP_DEPTH] = lvl - 1;
+}
+
+// Analyze-mode loop exit: a use inside a loop body may run
+// again on the next iteration, after a later statement in the
+// same body — keep every variable used in the body live until
+// the end of the loop (bump its last use to the current
+// statement), and propagate the set to the enclosing loop.
+fn bc_live_exit_loop(bc: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>) {
+    let lvl = bc[BC_LOOP_DEPTH];
+    let seq = bc[BC_SEQ];
+    let mut used: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < bc[BC_LOOP_LEN] {
+        if loopused[i * BC_LOOP_STRIDE + 1] == lvl {
+            let v = loopused[i * BC_LOOP_STRIDE + 0];
+            if v >= 0 && v < live.len() && seq > live[v] {
+                live[v] = seq;
+            }
+            used.push(v);
+        }
+        i += 1;
+    }
+    bc_exit_loop(&mut *bc, &mut *loopused);
+    if lvl > 1 {
+        let outer = lvl - 1;
+        let mut j = 0;
+        while j < used.len() {
+            let v = used[j];
+            let mut found = false;
+            let mut k = 0;
+            while k < bc[BC_LOOP_LEN] {
+                if loopused[k * BC_LOOP_STRIDE + 0] == v && loopused[k * BC_LOOP_STRIDE + 1] == outer {
+                    found = true;
+                }
+                k += 1;
+            }
+            if !found {
+                let pos = bc[BC_LOOP_LEN];
+                let entries = loopused.len() / BC_LOOP_STRIDE;
+                if entries == pos {
+                    loopused.push(v);
+                    loopused.push(outer);
+                } else {
+                    loopused[pos * BC_LOOP_STRIDE + 0] = v;
+                    loopused[pos * BC_LOOP_STRIDE + 1] = outer;
+                }
+                bc[BC_LOOP_LEN] = pos + 1;
+            }
+            j += 1;
+        }
+    }
+}
+
+// ---------- the analysis walk ----------
+
+// Start-of-statement bookkeeping for the analysis pass: a
+// fresh sequence number and the current line/col. (`break` /
+// `continue` carry no line in the Rust AST, so they do not
+// move the current line.)
+fn bc_live_stmt_preamble(p: &Program, bc: &mut Vec<i32>, stmt: i32) {
+    bc[BC_SEQ] = bc[BC_SEQ] + 1;
+    let kind = ast_kind(&p.nodes, stmt);
+    if kind != AST_STMT_BREAK && kind != AST_STMT_CONTINUE {
+        bc[BC_CUR_LINE] = ast_line(&p.nodes, stmt);
+        bc[BC_CUR_COL] = ast_col(&p.nodes, stmt);
+    }
+    bc[BC_STMT_DEPTH] = bc[BC_DEPTH];
+}
+
+fn bc_live_check_block(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>, origins: &mut Vec<i32>, start: i32, len: i32) {
+    bc_push_scope(&mut *bc);
+    bc_live_check_stmts(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  start,  len);
+    bc_scopes_pop(&mut *bc, &mut *scopes);
+}
+
+fn bc_live_check_stmts(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>, origins: &mut Vec<i32>, start: i32, len: i32) {
+    let mut i = 0;
+    while i < len {
+        let stmt = p.children[start + i];
+        bc_live_stmt_preamble(p, &mut *bc,  stmt);
+        let kind = ast_kind(&p.nodes, stmt);
+        if kind == AST_STMT_LET {
+            let name_ss = ast_text(&p.nodes, stmt);
+            let id = bc_declare_unbound(p,  info, &mut *bc,  fname, &mut *vars, &mut *origins,  name_ss);
+            live.push(0);
+            let value = ast_a(&p.nodes, stmt);
+            if value >= 0 {
+                bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  value);
+            }
+            bc_bind(&mut *bc, &mut *scopes,  name_ss,  id);
+        } else if kind == AST_STMT_RETURN {
+            let e = ast_a(&p.nodes, stmt);
+            if e >= 0 {
+                bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  e);
+            }
+        } else if kind == AST_STMT_EXPR {
+            let e = ast_a(&p.nodes, stmt);
+            bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  e);
+        } else if kind == AST_STMT_ASSIGN {
+            let target = ast_a(&p.nodes, stmt);
+            let value = ast_b(&p.nodes, stmt);
+            bc_live_check_assign_target(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  target);
+            bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  value);
+        }
+        i += 1;
+    }
+}
+
+// Uses in an assignment target: a plain variable is used; a
+// field/index target uses its place parts (index expressions
+// and the base); a deref target uses the inner expression.
+fn bc_live_check_assign_target(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>, origins: &mut Vec<i32>, target: i32) {
+    let kind = ast_kind(&p.nodes, target);
+    if kind == AST_EXPR_IDENT {
+        let name_ss = ast_text(&p.nodes, target);
+        let id = bc_lookup_var(p, &*scopes, &*bc,  name_ss);
+        bc_record_use(&mut *bc, &mut *live, &mut *loopused,  id);
+    } else if kind == AST_EXPR_FIELD || kind == AST_EXPR_INDEX {
+        bc_live_walk_place_parts(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  target);
+    } else if kind == AST_EXPR_UNARY {
+        let inner = ast_a(&p.nodes, target);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  inner);
+    }
+}
+
+// Walk the value sub-expressions of a place (array indices)
+// and record a use of the place's root variable.
+fn bc_live_walk_place_parts(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>, origins: &mut Vec<i32>, e: i32) {
+    let kind = ast_kind(&p.nodes, e);
+    if kind == AST_EXPR_IDENT {
+        let name_ss = ast_text(&p.nodes, e);
+        let id = bc_lookup_var(p, &*scopes, &*bc,  name_ss);
+        bc_record_use(&mut *bc, &mut *live, &mut *loopused,  id);
+    } else if kind == AST_EXPR_FIELD {
+        let base = ast_a(&p.nodes, e);
+        bc_live_walk_place_parts(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  base);
+    } else if kind == AST_EXPR_INDEX {
+        let base = ast_a(&p.nodes, e);
+        let index = ast_b(&p.nodes, e);
+        bc_live_walk_place_parts(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  base);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  index);
+    } else if kind == AST_EXPR_UNARY {
+        let inner = ast_a(&p.nodes, e);
+        let inner_kind = ast_kind(&p.nodes, inner);
+        if inner_kind == AST_EXPR_IDENT {
+            let name_ss = ast_text(&p.nodes, inner);
+            let id = bc_lookup_var(p, &*scopes, &*bc,  name_ss);
+            bc_record_use(&mut *bc, &mut *live, &mut *loopused,  id);
+        } else {
+            bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  inner);
+        }
+    } else {
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  e);
+    }
+}
+
+// True when `name` is a unit variant of exactly one enum
+// (mirrors `bare_unit_variant` in `src/borrowck.rs`, which
+// returns `None` when the name is ambiguous). An Ident pattern
+// with such a name is a variant pattern, not a binding.
+fn bc_live_is_bare_unit_variant(info: &ProgramInfo, name: &str) -> bool {
+    let enums = tc_info_enum_names(info);
+    let mut found = 0;
+    let mut i = 0;
+    while i < enums.len() {
+        let ename = format!("{}", enums[i]);
+        let variants = tc_info_enum_variants(info, &ename);
+        let mut j = 0;
+        while j < variants.len() {
+            let vname = format!("{}", variants[j]);
+            if vname == name {
+                let ftys = tc_info_enum_variant_field_tys(info, &ename, &vname);
+                if ftys.len() == 0 {
+                    found += 1;
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return found == 1;
+}
+
+fn bc_live_bind_pattern(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, live: &mut Vec<i32>, origins: &mut Vec<i32>, pat: i32) {
+    let kind = ast_kind(&p.nodes, pat);
+    if kind == AST_PAT_IDENT {
+        let name = program_node_text(p, pat);
+        if name == "None" {
+            return;
+        }
+        if bc_live_is_bare_unit_variant(info,  &name) {
+            return;
+        }
+        let name_ss = ast_text(&p.nodes, pat);
+        let _id = bc_declare(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *origins,  name_ss);
+        live.push(0);
+    } else if kind == AST_PAT_TUPLE {
+        let lst = ast_lst(&p.nodes, pat);
+        let llen = ast_llen(&p.nodes, pat);
+        let mut i = 0;
+        while i < llen {
+            bc_live_bind_pattern(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *origins,  p.children[lst + i]);
+            i += 1;
+        }
+    } else if kind == AST_PAT_VARIANT {
+        let lst = ast_lst(&p.nodes, pat);
+        let llen = ast_llen(&p.nodes, pat);
+        let mut i = 0;
+        while i < llen {
+            bc_live_bind_pattern(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *origins,  p.children[lst + i]);
+            i += 1;
+        }
+    }
+}
+
+fn bc_live_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>, origins: &mut Vec<i32>, e: i32) {
+    let kind = ast_kind(&p.nodes, e);
+    if kind == AST_EXPR_INT || kind == AST_EXPR_FLOAT || kind == AST_EXPR_STR || kind == AST_EXPR_CHAR || kind == AST_EXPR_BOOL {
+        return;
+    }
+    if kind == AST_EXPR_IDENT {
+        let name_ss = ast_text(&p.nodes, e);
+        let id = bc_lookup_var(p, &*scopes, &*bc,  name_ss);
+        bc_record_use(&mut *bc, &mut *live, &mut *loopused,  id);
+        return;
+    }
+    if kind == AST_EXPR_TUPLE || kind == AST_EXPR_ARRAY {
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut i = 0;
+        while i < llen {
+            bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  p.children[lst + i]);
+            i += 1;
+        }
+        return;
+    }
+    if kind == AST_EXPR_UNARY {
+        let op = ast_i0(&p.nodes, e);
+        let inner = ast_a(&p.nodes, e);
+        if op == AST_UN_REF || op == AST_UN_REFMUT {
+            bc_live_walk_place_parts(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  inner);
+        } else {
+            bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  inner);
+        }
+        return;
+    }
+    if kind == AST_EXPR_BINARY {
+        let left = ast_a(&p.nodes, e);
+        let right = ast_b(&p.nodes, e);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  left);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  right);
+        return;
+    }
+    if kind == AST_EXPR_CALL {
+        let callee = ast_a(&p.nodes, e);
+        let callee_kind = ast_kind(&p.nodes, callee);
+        if callee_kind != AST_EXPR_IDENT {
+            bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  callee);
+        }
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut i = 0;
+        while i < llen {
+            bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  p.children[lst + i]);
+            i += 1;
+        }
+        return;
+    }
+    if kind == AST_EXPR_INDEX {
+        let base = ast_a(&p.nodes, e);
+        let index = ast_b(&p.nodes, e);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  index);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  base);
+        return;
+    }
+    if kind == AST_EXPR_STRUCT {
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut j = 0;
+        while j + 1 < llen {
+            bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  p.children[lst + j + 1]);
+            j += 2;
+        }
+        return;
+    }
+    if kind == AST_EXPR_FIELD {
+        let base = ast_a(&p.nodes, e);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  base);
+        return;
+    }
+    if kind == AST_EXPR_IF {
+        let cond = ast_a(&p.nodes, e);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  cond);
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        bc_live_check_block(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  lst,  llen);
+        let els = ast_b(&p.nodes, e);
+        if els >= 0 {
+            bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  els);
+        }
+        return;
+    }
+    if kind == AST_EXPR_BLOCK {
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        bc_live_check_block(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  lst,  llen);
+        return;
+    }
+    if kind == AST_EXPR_LOOP {
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        bc_enter_loop(&mut *bc);
+        bc_live_check_block(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  lst,  llen);
+        bc_live_exit_loop(&mut *bc, &mut *loopused, &mut *live);
+        return;
+    }
+    if kind == AST_EXPR_WHILE {
+        let cond = ast_a(&p.nodes, e);
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        bc_enter_loop(&mut *bc);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  cond);
+        bc_live_check_block(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  lst,  llen);
+        bc_live_exit_loop(&mut *bc, &mut *loopused, &mut *live);
+        return;
+    }
+    if kind == AST_EXPR_FOR {
+        let iter = ast_a(&p.nodes, e);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  iter);
+        bc_push_scope(&mut *bc);
+        let name_ss = ast_text(&p.nodes, e);
+        let id = bc_declare(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *origins,  name_ss);
+        live.push(0);
+        bc_enter_loop(&mut *bc);
+        bc_record_use(&mut *bc, &mut *live, &mut *loopused,  id);
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        bc_live_check_block(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  lst,  llen);
+        bc_live_exit_loop(&mut *bc, &mut *loopused, &mut *live);
+        bc_scopes_pop(&mut *bc, &mut *scopes);
+        return;
+    }
+    if kind == AST_EXPR_MATCH {
+        let scrut = ast_a(&p.nodes, e);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  scrut);
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut k = 0;
+        while k + 1 < llen {
+            let pat = p.children[lst + k];
+            let body = p.children[lst + k + 1];
+            bc_push_scope(&mut *bc);
+            bc_live_bind_pattern(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *origins,  pat);
+            bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  body);
+            bc_scopes_pop(&mut *bc, &mut *scopes);
+            k += 2;
+        }
+        return;
+    }
+    if kind == AST_EXPR_RANGE {
+        let start = ast_a(&p.nodes, e);
+        let end = ast_b(&p.nodes, e);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  start);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  end);
+        return;
+    }
+    if kind == AST_EXPR_CAST {
+        let inner = ast_a(&p.nodes, e);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  inner);
+        return;
+    }
+    if kind == AST_EXPR_TRY {
+        let inner = ast_a(&p.nodes, e);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  inner);
+        return;
+    }
+}
+
+// ---------- entry point ----------
+
+// Last-use vector for one function: `live[var_id]` is the last
+// statement sequence number at which the variable was used
+// (0 = never used). Variables are declared in the same order
+// as the checking pass declares them, so ids line up.
+pub fn bc_liveness_compute(p: &Program, info: &ProgramInfo, fn_node: i32) -> Vec<i32> {
+    let mut bc = bc_state_new();
+    let mut vars: Vec<i32> = Vec::new();
+    let mut scopes: Vec<i32> = Vec::new();
+    let mut loopused: Vec<i32> = Vec::new();
+    let mut origins: Vec<i32> = Vec::new();
+    let mut live: Vec<i32> = Vec::new();
+    let fname = program_node_text(p, fn_node);
+    bc[BC_CUR_FILE] = bc_node_file(p, fn_node) + 0;
+    bc[BC_CUR_LINE] = ast_line(&p.nodes, fn_node);
+    bc[BC_CUR_COL] = ast_col(&p.nodes, fn_node);
+    bc_push_scope(&mut bc);
+    let fidx = tc_info_fn(info, &fname);
+    if fidx >= 0 {
+        let nparams = tc_info_fn_nparams(info, fidx);
+        let lst = ast_lst(&p.nodes, fn_node);
+        let mut i = 0;
+        while i < nparams {
+            let name_ss = p.children[lst + i * 2];
+            let _id = bc_declare(p,  info,  &mut bc,  &fname,  &mut vars,  &mut scopes,  &mut origins,  name_ss);
+            live.push(0);
+            i += 1;
+        }
+    }
+    let bstart = ast_b(&p.nodes, fn_node);
+    let blen = ast_c(&p.nodes, fn_node);
+    bc_live_check_block(p,  info,  &mut bc,  &fname,  &mut vars,  &mut scopes,  &mut live,  &mut loopused,  &mut origins,  bstart,  blen);
+    return live;
+}

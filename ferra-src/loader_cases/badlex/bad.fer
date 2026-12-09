@@ -1,0 +1,4 @@
+fn oops() -> i32 {
+    let s = "unterminated;
+    1
+}

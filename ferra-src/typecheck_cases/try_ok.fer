@@ -1,0 +1,14 @@
+// Synthetic (valid): `?` on a Result in a function returning
+// a compatible Result.
+fn f() -> Result<i32, String> {
+    let r: Result<i32, String> = Ok(1);
+    let x = r?;
+    return Ok(x + 1);
+}
+
+fn main() {
+    match f() {
+        Ok(v) => println!("{}", v),
+        Err(e) => println!("{}", e),
+    }
+}

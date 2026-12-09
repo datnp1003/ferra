@@ -68,13 +68,21 @@ fn print_help() {
     println!("and match on them, modules (`mod foo;` loads foo.fer, `pub`");
     println!("exports items), Vec<String> (incl. std::env::args()),");
     println!("std::fs::read_to_string(&str) -> Result<String, String>, and");
-    println!("indexing a String/&str by byte (`s[i]` gives a char). NOT");
-    println!("supported yet: floats, tuples, structs/enums in codegen (they");
-    println!("typecheck, and match on them is exhaustiveness-checked, but");
-    println!("values of struct/user-enum type cannot be built or run yet),");
-    println!("traits (`trait` parses, `impl Trait for Type` is an error),");
-    println!("generic structs (parse, but cannot be used as a type), generic");
-    println!("methods, `impl` on structs/enums, raw pointers, String growth,");
+    println!("indexing a String/&str by byte (`s[i]` gives a char). B0a adds:");
+    println!("struct values (literals, fields, args/returns), user enums");
+    println!("(unit and payload variants, exhaustive match, args/returns),");
+    println!("tuples (literals, .0/.1, args/returns, match patterns), and");
+    println!("generic structs with concrete type arguments (e.g. Pair<i32>).");
+    println!("B0b adds: String concatenation, format!, String methods");
+    println!("(push_str/push, trim/split/contains/find/to_string, ...),");
+    println!("std::fs::write/write_bytes/set_executable. B0c adds:");
+    println!("HashMap<String, V> (new/insert/get/contains/remove/len,");
+    println!("V = integers/bool/String), &self/&mut self methods on");
+    println!("Vec<T> (&Vec<T> coerces to &[T]), and file:line:col");
+    println!("locations on codegen errors.");
+    println!("NOT supported yet: floats, traits (`trait` parses, `impl Trait");
+    println!("for Type` is an error), generic methods, `impl` on");
+    println!("structs/enums, raw pointers, String growth,");
     println!("Vec<Vec<_>>/Vec of non-String heap types, &mut slices — these");
     println!("fail with a clear \"not supported\" error instead of miscompiling.");
     println!("Method names must be unique across all `impl` blocks, and a");
@@ -155,9 +163,24 @@ fn temp_path(suffix: &str) -> PathBuf {
     env::temp_dir().join(format!("ferra-{}-{n}.{suffix}", std::process::id()))
 }
 
+/// B0c (G-35): render a codegen failure like the other stages'
+/// located errors — `error: codegen: <message> at <file>:<line>:<col>`
+/// when the location is known, plain `error: codegen: <message>`
+/// when it is not (see `ir::IrError`).
+fn codegen_error(file: &str, e: &ir::IrError) -> String {
+    if e.line > 0 {
+        format!(
+            "error: codegen: {} at {}:{}:{}",
+            e.message, file, e.line, e.col
+        )
+    } else {
+        format!("error: codegen: {}", e.message)
+    }
+}
+
 /// Lower a checked program to IR + assembly text.
-fn compile_to_asm(prog: &ast::Program) -> Result<(ir::IrProgram, String), String> {
-    let ir_prog = ir::lower(prog).map_err(|e| format!("error: codegen: {e}"))?;
+fn compile_to_asm(prog: &ast::Program, file: &str) -> Result<(ir::IrProgram, String), String> {
+    let ir_prog = ir::lower(prog).map_err(|e| codegen_error(file, &e))?;
     let asm = codegen::emit(&ir_prog);
     Ok((ir_prog, asm))
 }
@@ -187,6 +210,7 @@ fn run_tool(tool: &str, args: &[&str], what: &str) -> Result<(), String> {
     ))
 }
 
+#[derive(Debug)]
 struct BuildResult {
     output: PathBuf,
 }
@@ -203,7 +227,7 @@ fn build_program(
     file: &str,
     flags: &Flags,
 ) -> Result<BuildResult, String> {
-    let ir_prog = ir::lower(prog).map_err(|e| format!("error: codegen: {e}"))?;
+    let ir_prog = ir::lower(prog).map_err(|e| codegen_error(file, &e))?;
     if flags.dump_ir {
         println!("{ir_prog}");
     }
@@ -366,7 +390,7 @@ fn main() -> ExitCode {
             }
             if action == "check" {
                 if flags.dump_ir {
-                    match compile_to_asm(&prog) {
+                    match compile_to_asm(&prog, file) {
                         Ok((ir_prog, _)) => println!("{ir_prog}"),
                         Err(e) => {
                             eprintln!("{e}");
@@ -813,6 +837,245 @@ mod tests {
     }
 
     #[test]
+    fn e2e_struct_values() {
+        // B0a: struct literals (out-of-order fields), field
+        // access/assignment, nested structs, `String` fields,
+        // structs as fn args/returns, `&p` / `&p.x`, `p.x += 1`.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/struct_values.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "3\n11\n14\n6\n20\n11\nhi\n14\n6\n");
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_emit_asm_struct_values() {
+        // B0a: the same fixture through the v0.1 `as` + `ld` path.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/struct_values.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "3\n11\n14\n6\n20\n11\nhi\n14\n6\n");
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_string_build() {
+        // B0b: `+` concatenation (borrowing both operands), `+=`,
+        // `push_str` / `push`, `format!`, `.to_string()`, and
+        // `String` vs `&str` comparison.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/string_build.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "hello world\nhello\n \nfoobar\nfoobar\nabc!\nabc! more\nabc! more!\n!\nx=42 b=true s=hi c=Z\n1-2-3\nno args\n-7\nhello ferra\nferra\nxy!\n42\n-123\n0\ntrue\nfalse\nabc\nferra\ntrue\ntrue\nfalse\ntrue\naaa\n3\n"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_emit_asm_string_build() {
+        // B0b: the same fixture through the v0.1 `as` + `ld` path
+        // (the string runtime helpers exist in both emitters).
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/string_build.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "hello world\nhello\n \nfoobar\nfoobar\nabc!\nabc! more\nabc! more!\n!\nx=42 b=true s=hi c=Z\n1-2-3\nno args\n-7\nhello ferra\nferra\nxy!\n42\n-123\n0\ntrue\nfalse\nabc\nferra\ntrue\ntrue\nfalse\ntrue\naaa\n3\n"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_string_methods() {
+        // B0b: `.is_empty()`, `.starts_with()`, `.ends_with()`,
+        // `.contains()`, `.find()`, `.trim()` variants, `.split()`.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/string_methods.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "15\nfalse\ntrue\nhello world\nhello world  \n  hello world\ntrue\nhi\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\n8\n-1\n0\n0\n2\nhello\nworld\n5\na\nb\ntrue\ntrue\n1\ntrue\n3\na\nb\nc\ntrue\ntrue\n2\nx\n3\nthree\na,b,,c,\n7\n"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_fs_write() {
+        // B0b: `std::fs::write` / `write_bytes` /
+        // `set_executable` write real files; the test runs the
+        // fixture with a temp dir as `args[1]` and checks the
+        // files afterwards, including the executable bit (and
+        // running the written script).
+        use std::os::unix::fs::PermissionsExt;
+        let dir = env::temp_dir().join(format!(
+            "ferra-e2e-{}-fs-write",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let prog = parse_and_check("tests/fs_write.fer").unwrap();
+        let flags = Flags {
+            output: Some(dir.join("prog").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let built = build_program(&prog, "tests/fs_write.fer", &flags).unwrap();
+        let output = run_built_args(
+            &built.output,
+            &[&dir.to_string_lossy()],
+        );
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stdout,
+            "write ok\nsave ok\nread back: n=7\nbytes ok\nslice bytes ok\nscript written\nchmod ok\nbad write err: cannot open file\nbad chmod err: cannot set executable\n"
+        );
+        assert!(stderr.is_empty());
+        assert_eq!(
+            fs::read(dir.join("out.txt")).unwrap(),
+            b"n=7".as_slice()
+        );
+        assert_eq!(
+            fs::read(dir.join("out.bin")).unwrap(),
+            [72u8, 101, 108, 108, 111, 0, 255, 10].as_slice()
+        );
+        assert_eq!(
+            fs::read(dir.join("out2.bin")).unwrap(),
+            [72u8, 101, 108].as_slice()
+        );
+        let mode = fs::metadata(dir.join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111, "run.sh must be executable");
+        let script_out = Command::new(dir.join("run.sh")).output().unwrap();
+        assert_eq!(script_out.status.code(), Some(0));
+        assert_eq!(String::from_utf8(script_out.stdout).unwrap(), "script-ran\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e2e_user_enums() {
+        // B0a: unit, single- and multi-payload variants, exhaustive
+        // match, enums as fn args/returns, `Result<i32, Color>`.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/user_enums.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1\n3\n12\n25\n7\n42\n1\n9\n");
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_tuples() {
+        // B0a: tuple literals, `.0`/`.1` access, tuples as fn
+        // args/returns, tuple patterns in `match`, nested tuples,
+        // tuples holding a `String`, field assignment.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/tuples.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "3\n4\n7\n30\n5\n15\nhi\n9\n6\n");
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_hashmap() {
+        // B0c (G-10): `HashMap<String, V>` — insert/get/contains/
+        // remove/len, 1000 entries (growth + rehash), overwrite,
+        // tombstones, String/bool values, maps through `&`/`&mut`
+        // parameters and as a return value.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/hashmap.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "3\ntrue\nfalse\n2\nnone\n3\n22\ntrue\nfalse\n2\nfalse\n1000\n0\n1000\n1998\n-1\ntrue\n777\ntrue\n-1\n999\ntrue\ntrue\n997\n2\n1996\n500\n998\nworld\ntrue\nfalse\n2\n42\n1\nempty\nv49\ntrue\nfalse\n1\n1\nalpha\ndone\n1\n"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_emit_asm_hashmap() {
+        // B0c (G-10): the same fixture through the v0.1 `as` + `ld`
+        // path (the map lowers to plain IR instructions, so both
+        // emitters support it).
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/hashmap.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "3\ntrue\nfalse\n2\nnone\n3\n22\ntrue\nfalse\n2\nfalse\n1000\n0\n1000\n1998\n-1\ntrue\n777\ntrue\n-1\n999\ntrue\ntrue\n997\n2\n1996\n500\n998\nworld\ntrue\nfalse\n2\n42\n1\nempty\nv49\ntrue\nfalse\n1\n1\nalpha\ndone\n1\n"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_codegen_error_has_location() {
+        // B0c (G-35): `tests/codegen_error_loc.fer` passes `check`
+        // but fails codegen; the build error must name the file and
+        // the offending statement's line (6), like type errors do.
+        let prog = parse_and_check("tests/codegen_error_loc.fer").unwrap();
+        let dir = env::temp_dir().join(format!(
+            "ferra-e2e-{}-cg-loc",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let flags = Flags {
+            output: Some(dir.join("prog").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let err = build_program(&prog, "tests/codegen_error_loc.fer", &flags)
+            .unwrap_err();
+        assert!(
+            err.contains("error: codegen:"),
+            "{err}"
+        );
+        assert!(
+            err.contains("tests/codegen_error_loc.fer:6:1"),
+            "{err}"
+        );
+        assert!(err.contains("Vec<Vec"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e2e_vec_self_methods() {
+        // B0c (G-29): `&self` / `&mut self` methods on `Vec<T>`
+        // (`.len()` and indexing on a borrowed Vec, `for` over
+        // `self`, `&Vec<T>` -> `&[T]` coercion, `push` / index
+        // assignment through `&mut self`), plus free functions
+        // taking `&Vec<T>` / `&mut Vec<T>`.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/vec_self_methods.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "10\n3\n60\n60\n99\n6\n60\n299\n5\n3\n7\n2\n"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_generic_structs() {
+        // B0a: `Pair<T>` instantiated as `Pair<i32>`,
+        // `Pair<String>`, `Pair<Vec<i32>>`, nested
+        // `Pair<Pair<i32>>`, plus a generic struct with a non-`T`
+        // field (`Labeled<T>`).
+        let (stdout, stderr, code) = build_and_run_fixture("tests/generic_structs.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "3\n30\n12\nhi\nyo\n4\n5\n49\nx\n");
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
     fn e2e_const_fold_runs() {
         // Phase 8: integer-literal arithmetic folds (see the IR
         // unit test for the folded instructions themselves).
@@ -853,9 +1116,15 @@ mod tests {
             "struct Point { x: i32 }\nimpl Point { fn get_x(self) -> i32 { self.x } }\nfn main() {}",
             "impl for struct `Point` is not supported in v1.0",
         );
+        // B0a: a generic struct *with* type arguments works now
+        // (see `e2e_generic_structs`); a bare one still fails.
         check_fails_with(
-            "struct Box2<T> { value: T }\nfn main() { let b: Box2<i32> = Box2 { value: 5 }; }",
-            "generic struct `Box2` is parsed but not supported in v1.0",
+            "struct Box2<T> { value: T }\nfn main() { let b: Box2 = Box2 { value: 5 }; }",
+            "generic struct `Box2` requires type arguments",
+        );
+        check_fails_with(
+            "struct Pair<T> { a: T, b: T }\nfn main() { let p = Pair { a: 1, b: \"x\" }; }",
+            "type argument `T` is `i32` in one field but `&str` in another",
         );
         check_fails_with(
             "fn get<T>(x: i32) -> T { panic!(\"no\"); }\nfn main() { let v = get(1); }",

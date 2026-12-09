@@ -1,0 +1,4 @@
+trait Shout {
+    fn shout(&self) -> i32;
+}
+fn main() {}

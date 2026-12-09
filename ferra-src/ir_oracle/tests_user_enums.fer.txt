@@ -1,0 +1,253 @@
+str .Lstr0 = "x" (1 bytes)
+fn color_code(c: Color in t0) -> int:
+    t1 = tag(t0)
+    t2 = 0
+    t3 = t1 == t2
+    jump L1 if t3
+    t4 = 1
+    t5 = t1 == t4
+    jump L2 if t5
+    t6 = 2
+    t7 = t1 == t6
+    jump L3 if t7
+    jump L0
+  L1:
+    t8 = 1
+    t9 = t8
+    jump L0
+  L2:
+    t10 = 2
+    t9 = t10
+    jump L0
+  L3:
+    t11 = 3
+    t9 = t11
+    jump L0
+  L0:
+    t12 = tag(t0)
+    drop[enum] t0
+    return t9
+fn area(s: Shape in t0) -> int:
+    t1 = tag(t0)
+    t2 = 0
+    t3 = t1 == t2
+    jump L5 if t3
+    t4 = 1
+    t5 = t1 == t4
+    jump L6 if t5
+    t6 = 2
+    t7 = t1 == t6
+    jump L7 if t7
+    jump L4
+  L5:
+    t8 = *(t0 + 8)
+    t9 = t8 * t8
+    t10 = t9
+    jump L4
+  L6:
+    t11 = *(t0 + 8)
+    t12 = *(t0 + 16)
+    t13 = t11 * t12
+    t10 = t13
+    jump L4
+  L7:
+    t14 = *(t0 + 16)
+    t10 = t14
+    jump L4
+  L4:
+    t15 = tag(t0)
+    t16 = 2
+    t17 = t15 == t16
+    jump L8 if t17
+    jump L9
+  L8:
+    t18 = *(t0 + 8)
+    drop[String] t18
+  L9:
+    drop[enum] t0
+    return t10
+fn make_circle(r: int in t0) -> Shape:
+    t1 = enum_new_multi(tag 0, t0)
+    return t1
+    t2 = 0
+    return t2
+fn describe(s: Shape in t0) -> int:
+    t1 = tag(t0)
+    t2 = 0
+    t3 = t1 == t2
+    jump L11 if t3
+    t4 = 1
+    t5 = t1 == t4
+    jump L12 if t5
+    t6 = 2
+    t7 = t1 == t6
+    jump L13 if t7
+    jump L10
+  L11:
+    drop[enum] t0
+    t8 = 10
+    t9 = t8
+    jump L10
+  L12:
+    drop[enum] t0
+    t10 = 20
+    t9 = t10
+    jump L10
+  L13:
+    t11 = *(t0 + 8)
+    t12 = *(t0 + 16)
+    drop[enum] t0
+    t9 = t12
+    drop[String] t11
+    jump L10
+  L10:
+    return t9
+fn read_num(ok: bool in t0) -> Result<int, Color>:
+    jump L14 if !t0
+    t1 = 42
+    t2 = enum_new(tag 0, t1)
+    return t2
+    jump L15
+  L14:
+  L15:
+    t3 = 0
+    t4 = enum_new_multi(tag 0, )
+    t5 = enum_new(tag 1, t4)
+    return t5
+    t6 = 0
+    return t6
+fn main() -> ():
+    t0 = enum_new_multi(tag 0, )
+    t1 = t0
+    t2 = call color_code(t1)
+    print[stdout] int t2
+    print[stdout] newline
+    t3 = 0
+    t4 = enum_new_multi(tag 2, )
+    t5 = call color_code(t4)
+    print[stdout] int t5
+    print[stdout] newline
+    t6 = 0
+    t7 = 3
+    t8 = 4
+    t9 = enum_new_multi(tag 1, t7, t8)
+    t10 = t9
+    t11 = call area(t10)
+    print[stdout] int t11
+    print[stdout] newline
+    t12 = 0
+    t13 = 5
+    t14 = call make_circle(t13)
+    t15 = t14
+    t16 = call area(t15)
+    print[stdout] int t16
+    print[stdout] newline
+    t17 = 0
+    t18 = addr .Lstr0
+    t19 = String::from(t18)
+    t20 = 7
+    t21 = enum_new_multi(tag 2, t19, t20)
+    t22 = call describe(t21)
+    print[stdout] int t22
+    print[stdout] newline
+    t23 = 0
+    t24 = 1
+    t25 = call read_num(t24)
+    t26 = tag(t25)
+    t27 = 0
+    t28 = t26 == t27
+    jump L17 if t28
+    t29 = 1
+    t30 = t26 == t29
+    jump L18 if t30
+    jump L16
+  L17:
+    t31 = payload(t25)
+    drop[enum] t25
+    print[stdout] int t31
+    print[stdout] newline
+    t32 = 0
+    jump L16
+  L18:
+    drop[enum] t25
+    t33 = 0
+    print[stdout] int t33
+    print[stdout] newline
+    t34 = 0
+    jump L16
+  L16:
+    t35 = 0
+    t36 = 0
+    t37 = call read_num(t36)
+    t38 = tag(t37)
+    t39 = 0
+    t40 = t38 == t39
+    jump L20 if t40
+    t41 = 1
+    t42 = t38 == t41
+    jump L21 if t42
+    jump L19
+  L20:
+    t43 = payload(t37)
+    drop[enum] t37
+    print[stdout] int t43
+    print[stdout] newline
+    t44 = 0
+    jump L19
+  L21:
+    t45 = payload(t37)
+    drop[enum] t37
+    t46 = call color_code(t45)
+    print[stdout] int t46
+    print[stdout] newline
+    t47 = 0
+    jump L19
+  L19:
+    t48 = 0
+    t49 = 9
+    t50 = enum_new_multi(tag 0, t49)
+    t51 = t50
+    t52 = tag(t51)
+    t53 = 0
+    t54 = t52 == t53
+    jump L23 if t54
+    t55 = 1
+    t56 = t52 == t55
+    jump L24 if t56
+    t57 = 2
+    t58 = t52 == t57
+    jump L25 if t58
+    jump L22
+  L23:
+    t59 = *(t51 + 8)
+    print[stdout] int t59
+    print[stdout] newline
+    t60 = 0
+    jump L22
+  L24:
+    t61 = 0
+    print[stdout] int t61
+    print[stdout] newline
+    t62 = 0
+    jump L22
+  L25:
+    t63 = 0
+    print[stdout] int t63
+    print[stdout] newline
+    t64 = 0
+    jump L22
+  L22:
+    t65 = 0
+    t66 = tag(t51)
+    t67 = 2
+    t68 = t66 == t67
+    jump L26 if t68
+    jump L27
+  L26:
+    t69 = *(t51 + 8)
+    drop[String] t69
+  L27:
+    drop[enum] t51
+    return t65
+
+ok: parsed 8 items, typechecked ok, borrowchecked ok

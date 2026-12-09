@@ -1,0 +1,99 @@
+str .Lstr0 = "hi" (2 bytes)
+str .Lstr1 = "none" (4 bytes)
+fn main() -> ():
+    t0 = 5
+    t1 = call __mono_id_i32(t0)
+    print[stdout] int t1
+    print[stdout] newline
+    t2 = 0
+    t3 = 1
+    t4 = 0
+    t5 = call __mono_first_bool_bool(t3, t4)
+    print[stdout] bool t5
+    print[stdout] newline
+    t6 = 0
+    t7 = addr .Lstr0
+    t8 = String::from(t7)
+    t9 = call __mono_id_String(t8)
+    t10 = t9
+    print[stdout] str t10
+    print[stdout] newline
+    t11 = 0
+    t12 = Vec::new()
+    t13 = 10
+    t12.push(t13)
+    t14 = 20
+    t12.push(t14)
+    t15 = t12
+    t16 = call __mono_id_Vec_i32(t15)
+    t17 = t16
+    t18 = len(t17)
+    print[stdout] int t18
+    print[stdout] newline
+    t19 = 0
+    t20 = 7
+    t21 = 3
+    t22 = call __mono_count_i32_i32(t20, t21)
+    print[stdout] int t22
+    print[stdout] newline
+    t23 = 0
+    t24 = 42
+    t25 = call __mono_wrap_i32(t24)
+    t26 = t25
+    t27 = tag(t26)
+    t28 = 1
+    t29 = t27 == t28
+    jump L1 if t29
+    t30 = 0
+    t31 = t27 == t30
+    jump L2 if t31
+    jump L0
+  L1:
+    t32 = payload(t26)
+    print[stdout] int t32
+    print[stdout] newline
+    t33 = 0
+    jump L0
+  L2:
+    print[stdout] lit .Lstr1
+    print[stdout] newline
+    t34 = 0
+    jump L0
+  L0:
+    t35 = 0
+    t36 = tag(t26)
+    drop[enum] t26
+    drop[Vec] t17
+    drop[String] t10
+    return t35
+fn __mono_wrap_i32(x: int in t0) -> Option<int>:
+    t1 = enum_new(tag 1, t0)
+    return t1
+fn __mono_count_i32_i32(x: int in t0, n: int in t1) -> int:
+    t2 = 0
+    t3 = t1 <= t2
+    jump L3 if !t3
+    t4 = 0
+    return t4
+    jump L4
+  L3:
+  L4:
+    t5 = 0
+    t6 = 1
+    t7 = 1
+    t8 = t1 - t7
+    t9 = call __mono_count_i32_i32(t0, t8)
+    t10 = t6 + t9
+    return t10
+    t11 = 0
+    return t11
+fn __mono_id_Vec_i32(x: Vec<int> in t0) -> Vec<int>:
+    return t0
+fn __mono_id_String(x: String in t0) -> String:
+    return t0
+fn __mono_first_bool_bool(x: bool in t0, y: bool in t1) -> bool:
+    return t0
+fn __mono_id_i32(x: int in t0) -> int:
+    return t0
+
+ok: parsed 5 items, typechecked ok, borrowchecked ok

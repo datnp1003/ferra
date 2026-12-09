@@ -1,0 +1,590 @@
+// codegen/x86.fer  (STRUCTURE.md §1.2, §1.4, §5 step B8)
+//
+// Flat-layout note: the canonical tree layout is `codegen/x86.fer`;
+// the buildable file is the flat `ferra-src/codegen_x86.fer`
+// (STRUCTURE.md §1.1) — see the header of `common_span.fer`.
+//
+// The machine-code encoder. The only file that knows x86-64
+// opcode bytes. Mirrors the `Emitter` encoding half of
+// `src/elf.rs` (REX prefixes, ModR/M, immediates, RIP-relative
+// addressing, SIB forms for indexed addressing, rel32 fixups).
+// It encodes exactly the instruction set the compiler emits —
+// it is deliberately *not* a general assembler.
+//
+// REPRESENTATION — PARALLEL VECS, NOT A STRUCT (same B1–B6
+// design decision as the IR arenas, see `ir_ir.fer`):
+//   * Bytes are `Vec<i32>` with values 0–255 (STRUCTURE.md
+//     §4 G6); `Vec<u8>` is not a supported codegen type.
+//   * The encoder state is a bundle of plain local Vecs
+//     threaded as `&mut` parameters (never a struct holding
+//     Vec fields — BUG-4: `Vec::push` on a struct's `Vec`
+//     field corrupts the field). The bundle is:
+//       code     — emitted `.text` bytes
+//       fx_pos   — fixup positions (offset of the rel32 field)
+//       fx_kind  — fixup kind (X86_FX_CODE / DATA / LABEL /
+//                  LOCAL, below)
+//       fx_name  — fixup symbol name (Code/Data/Local; "" for
+//                  Label)
+//       fx_fn    — fixup function index (Label only)
+//       fx_label — fixup IR label id (Label only)
+//       sym_names / sym_off — code symbol name -> offset in
+//                  `code` (user functions + runtime helpers)
+//       lab_fn / lab_id / lab_off — (function, IR label) ->
+//                  offset in `code`
+//       loc_names / loc_off — runtime-helper-local label ->
+//                  offset in `code`
+//   * `.rodata` lives in `codegen_codegen.fer` (built there,
+//     patched there); the encoder only records Data fixups
+//     against it by name. Data symbol offsets are resolved
+//     by the patcher in `codegen_codegen.fer`, which owns the
+//     `data_names` / `data_off` tables.
+//   * Fixups are patched once, after the final layout is
+//     known, by `x86_patch_fixups` in this file.
+//
+// BUG NOTES (from the task brief, respected here):
+//   * BUG-1..BUG-4 do not apply to the encoder directly, but
+//     the arena discipline they forced (locals, never struct
+//     fields; bind to a local before `&` / `match`) is used
+//     throughout: every table is a local Vec, every string
+//     read from a table is copied with `format!` (BUG-2).
+//   * One `&mut *x` reborrow per statement; callers pass
+//     locals as `&mut code` (a fresh borrow, not a reborrow).
+//
+// KNOWN DIFFERENCE vs the Rust encoder: none intended. The
+// byte sequences below are a line-for-line mirror of
+// `src/elf.rs`; the encoder golden tests in `test_codegen.fer`
+// check the exact bytes for `mov $42, %rax; ret`, the
+// disp8/disp32 stack-slot boundary, and an add sequence
+// (the same three cases as `src/elf.rs`'s unit tests).
+
+// ---------- registers ----------
+
+pub const X86_RAX: i32 = 0;
+pub const X86_RCX: i32 = 1;
+pub const X86_RDX: i32 = 2;
+pub const X86_RBX: i32 = 3;
+pub const X86_RSP: i32 = 4;
+pub const X86_RBP: i32 = 5;
+pub const X86_RSI: i32 = 6;
+pub const X86_RDI: i32 = 7;
+pub const X86_R8: i32 = 8;
+pub const X86_R9: i32 = 9;
+pub const X86_R10: i32 = 10;
+pub const X86_R12: i32 = 12;
+pub const X86_R13: i32 = 13;
+pub const X86_R14: i32 = 14;
+
+// ---------- condition codes for 0F 8x ----------
+
+pub const X86_CC_JB: i32 = 130;
+pub const X86_CC_JAE: i32 = 131;
+pub const X86_CC_JE: i32 = 132;
+pub const X86_CC_JNE: i32 = 133;
+pub const X86_CC_JBE: i32 = 134;
+pub const X86_CC_JA: i32 = 135;
+pub const X86_CC_JS: i32 = 136;
+pub const X86_CC_JNS: i32 = 137;
+pub const X86_CC_JLE: i32 = 142;
+
+// ---------- target layout (mirrors `src/elf.rs`) ----------
+
+pub const X86_BASE: i32 = 4194304;
+pub const X86_TEXT_OFF: i32 = 128;
+
+// ---------- fixup kinds ----------
+
+pub const X86_FX_CODE: i32 = 0;
+pub const X86_FX_DATA: i32 = 1;
+pub const X86_FX_LABEL: i32 = 2;
+pub const X86_FX_LOCAL: i32 = 3;
+
+// ---------- pure helpers ----------
+
+// REX prefix: W + R (reg field extended) + B (r/m field
+// extended). The X bit is never needed: no SIB index is ever
+// extended here. `w`, `r`, `b` are 0/1.
+pub fn x86_rex(w: i32, r: i32, b: i32) -> i32 {
+    let mut v = 64;
+    if w == 1 {
+        v += 8;
+    }
+    if r == 1 {
+        v += 4;
+    }
+    if b == 1 {
+        v += 1;
+    }
+    return v;
+}
+
+pub fn x86_modrm(mode: i32, reg: i32, rm: i32) -> i32 {
+    return (mode * 64) + ((reg & 7) * 8) + (rm & 7);
+}
+
+// Stack slot of a temp: temp `t` lives at `-8*(t+1)(%rbp)`
+// (B0a ABI).
+pub fn x86_slot_disp(t: i32) -> i32 {
+    return 0 - 8 * (t + 1);
+}
+
+// ---------- raw output ----------
+
+pub fn x86_b(code: &mut Vec<i32>, v: i32) {
+    code.push(v & 255);
+}
+
+// Emit a raw byte sequence given as a Vec<i32>.
+pub fn x86_raw(code: &mut Vec<i32>, bs: &Vec<i32>) {
+    let mut i = 0;
+    while i < bs.len() {
+        code.push(bs[i] & 255);
+        i += 1;
+    }
+}
+
+pub fn x86_u32(code: &mut Vec<i32>, v: i32) {
+    let mut i = 0;
+    while i < 4 {
+        code.push((v >> (i * 8)) & 255);
+        i += 1;
+    }
+}
+
+pub fn x86_u64(code: &mut Vec<i32>, v: i32) {
+    let mut i = 0;
+    while i < 8 {
+        code.push((v >> (i * 8)) & 255);
+        i += 1;
+    }
+}
+
+// Write 4 little-endian bytes of `v` into `code` at `pos`
+// (used by the fixup patcher; `pos` must already exist).
+pub fn x86_put_u32_at(code: &mut Vec<i32>, pos: i32, v: i32) {
+    let mut i = 0;
+    while i < 4 {
+        code[pos + i] = (v >> (i * 8)) & 255;
+        i += 1;
+    }
+}
+
+pub fn x86_syscall(code: &mut Vec<i32>) {
+    x86_b(&mut *code, 15);
+    x86_b(&mut *code, 5);
+}
+
+pub fn x86_ret(code: &mut Vec<i32>) {
+    x86_b(&mut *code, 195);
+}
+
+// ---------- symbol / label tables ----------
+
+// Linear-scan lookup: code symbol name -> offset, or -1.
+pub fn x86_sym_find(names: &Vec<String>, offs: &Vec<i32>, name: &str) -> i32 {
+    let mut i = 0;
+    while i < names.len() {
+        if names[i] == name {
+            return offs[i];
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Register the current position as a code symbol.
+pub fn x86_sym_add(names: &mut Vec<String>, offs: &mut Vec<i32>, code: &Vec<i32>, name: &str) {
+    names.push(format!("{}", name));
+    offs.push(code.len());
+}
+
+// (function, label) -> offset, or -1.
+pub fn x86_label_find(fns: &Vec<i32>, ids: &Vec<i32>, offs: &Vec<i32>, f: i32, label: i32) -> i32 {
+    let mut i = 0;
+    while i < fns.len() {
+        if fns[i] == f && ids[i] == label {
+            return offs[i];
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn x86_label_add(fns: &mut Vec<i32>, ids: &mut Vec<i32>, offs: &mut Vec<i32>, code: &Vec<i32>, f: i32, label: i32) {
+    fns.push(f);
+    ids.push(label);
+    offs.push(code.len());
+}
+
+// Runtime-local label name -> offset, or -1.
+pub fn x86_local_find(names: &Vec<String>, offs: &Vec<i32>, name: &str) -> i32 {
+    let mut i = 0;
+    while i < names.len() {
+        if names[i] == name {
+            return offs[i];
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn x86_local_add(names: &mut Vec<String>, offs: &mut Vec<i32>, code: &Vec<i32>, name: &str) {
+    names.push(format!("{}", name));
+    offs.push(code.len());
+}
+
+// `.rodata` symbol name -> offset, or -1 (owned by the
+// codegen driver, which builds `.rodata`).
+pub fn x86_data_find(names: &Vec<String>, offs: &Vec<i32>, name: &str) -> i32 {
+    let mut i = 0;
+    while i < names.len() {
+        if names[i] == name {
+            return offs[i];
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// ---------- fixups ----------
+
+// Record a rel32 fixup at the current position (4 zero
+// bytes are emitted as the placeholder).
+pub fn x86_fixup_add(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec<i32>, fx_name: &mut Vec<String>, fx_fn: &mut Vec<i32>, fx_label: &mut Vec<i32>, kind: i32, name: &str, f: i32, label: i32) {
+    fx_pos.push(code.len());
+    fx_kind.push(kind);
+    fx_name.push(format!("{}", name));
+    fx_fn.push(f);
+    fx_label.push(label);
+    x86_u32(&mut *code, 0);
+}
+
+// ---------- encoding primitives ----------
+
+// `push %reg` / `pop %reg`.
+pub fn x86_push_reg(code: &mut Vec<i32>, reg: i32) {
+    if reg >= 8 {
+        x86_b(&mut *code, 65);
+    }
+    x86_b(&mut *code, 80 + (reg & 7));
+}
+
+pub fn x86_pop_reg(code: &mut Vec<i32>, reg: i32) {
+    if reg >= 8 {
+        x86_b(&mut *code, 65);
+    }
+    x86_b(&mut *code, 88 + (reg & 7));
+}
+
+// `mov $imm32, %reg` (32-bit immediate).
+pub fn x86_mov_imm32_reg(code: &mut Vec<i32>, reg: i32, imm: i32) {
+    if reg >= 8 {
+        x86_b(&mut *code, 73);
+    } else {
+        x86_b(&mut *code, 72);
+    }
+    x86_b(&mut *code, 199);
+    x86_b(&mut *code, 192 + (reg & 7));
+    x86_u32(&mut *code, imm);
+}
+
+// `mov $imm64, %reg` (full 64-bit immediate).
+pub fn x86_mov_imm64_reg(code: &mut Vec<i32>, reg: i32, imm: i32) {
+    if reg >= 8 {
+        x86_b(&mut *code, 73);
+    } else {
+        x86_b(&mut *code, 72);
+    }
+    x86_b(&mut *code, 184 + (reg & 7));
+    x86_u64(&mut *code, imm);
+}
+
+// `opcode /r %reg, %rm` with mod=11 (both operands
+// registers). `op2` is -1 for a one-byte opcode.
+pub fn x86_rr(code: &mut Vec<i32>, op1: i32, op2: i32, reg: i32, rm: i32) {
+    let mut r = 0;
+    if reg >= 8 {
+        r = 1;
+    }
+    let mut b = 0;
+    if rm >= 8 {
+        b = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, r, b));
+    x86_b(&mut *code, op1);
+    if op2 >= 0 {
+        x86_b(&mut *code, op2);
+    }
+    x86_b(&mut *code, x86_modrm(3, reg, rm));
+}
+
+// `opcode /ext %reg` with mod=11 (F7/FF group).
+pub fn x86_reg_op(code: &mut Vec<i32>, op1: i32, op2: i32, ext: i32, reg: i32) {
+    let mut b = 0;
+    if reg >= 8 {
+        b = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, 0, b));
+    x86_b(&mut *code, op1);
+    if op2 >= 0 {
+        x86_b(&mut *code, op2);
+    }
+    x86_b(&mut *code, x86_modrm(3, ext, reg));
+}
+
+// `op $imm8, %reg` with opcode 0x83: ext 0 = add, 5 = sub,
+// 6 = xor, 7 = cmp.
+pub fn x86_imm8_reg(code: &mut Vec<i32>, ext: i32, reg: i32, imm: i32) {
+    let mut b = 0;
+    if reg >= 8 {
+        b = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, 0, b));
+    x86_b(&mut *code, 131);
+    x86_b(&mut *code, x86_modrm(3, ext, reg));
+    x86_b(&mut *code, imm);
+}
+
+// `shl/shr $imm8, %reg` (opcode 0xC1): ext 4 = shl, 5 = shr.
+pub fn x86_shift_imm8(code: &mut Vec<i32>, ext: i32, reg: i32, imm: i32) {
+    let mut b = 0;
+    if reg >= 8 {
+        b = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, 0, b));
+    x86_b(&mut *code, 193);
+    x86_b(&mut *code, x86_modrm(3, ext, reg));
+    x86_b(&mut *code, imm);
+}
+
+// `shl/shr %cl, %reg` (opcode 0xD3): ext 4 = shl, 5 = shr.
+pub fn x86_shift_cl(code: &mut Vec<i32>, ext: i32, reg: i32) {
+    let mut b = 0;
+    if reg >= 8 {
+        b = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, 0, b));
+    x86_b(&mut *code, 211);
+    x86_b(&mut *code, x86_modrm(3, ext, reg));
+}
+
+// `opcode /r` with a `[rbp+disp]` memory operand; `reg` is
+// the reg field. Picks disp8 when the displacement fits,
+// else disp32.
+pub fn x86_mem_rbp(code: &mut Vec<i32>, op1: i32, op2: i32, reg: i32, disp: i32) {
+    let mut r = 0;
+    if reg >= 8 {
+        r = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, r, 0));
+    x86_b(&mut *code, op1);
+    if op2 >= 0 {
+        x86_b(&mut *code, op2);
+    }
+    if disp >= -128 && disp < 128 {
+        x86_b(&mut *code, x86_modrm(1, reg, X86_RBP));
+        x86_b(&mut *code, disp);
+    } else {
+        x86_b(&mut *code, x86_modrm(2, reg, X86_RBP));
+        x86_u32(&mut *code, disp);
+    }
+}
+
+// `opcode /r` with a `[base+disp]` memory operand (`base` is
+// never rsp or rbp here, so no SIB is needed). `reg` is the
+// reg field.
+pub fn x86_mem_base(code: &mut Vec<i32>, op1: i32, op2: i32, reg: i32, base: i32, disp: i32) {
+    let mut r = 0;
+    if reg >= 8 {
+        r = 1;
+    }
+    let mut b = 0;
+    if base >= 8 {
+        b = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, r, b));
+    x86_b(&mut *code, op1);
+    if op2 >= 0 {
+        x86_b(&mut *code, op2);
+    }
+    if disp == 0 {
+        x86_b(&mut *code, x86_modrm(0, reg, base));
+    } else if disp >= -128 && disp < 128 {
+        x86_b(&mut *code, x86_modrm(1, reg, base));
+        x86_b(&mut *code, disp);
+    } else {
+        x86_b(&mut *code, x86_modrm(2, reg, base));
+        x86_u32(&mut *code, disp);
+    }
+}
+
+// `movzbq (%base,%rax), %dst` — `dst` is r8/r9/r10 in the
+// runtime helpers. REX is W+R (the reg field is extended;
+// the SIB base is not, so no B bit).
+pub fn x86_movzbq_indexed(code: &mut Vec<i32>, dst: i32, base: i32) {
+    x86_b(&mut *code, 76);
+    x86_b(&mut *code, 15);
+    x86_b(&mut *code, 182);
+    x86_b(&mut *code, x86_modrm(0, dst, 4));
+    // SIB: scale 1, index rax, base.
+    x86_b(&mut *code, base & 7);
+}
+
+// `movzbq (%base), %dst` — a single byte at the address in
+// `base`, zero-extended. `base` is a low register here;
+// `dst` may be an extended register (r8/r9/r10).
+pub fn x86_movzbq_base(code: &mut Vec<i32>, dst: i32, base: i32) {
+    let mut r = 0;
+    if dst >= 8 {
+        r = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, r, 0));
+    x86_b(&mut *code, 15);
+    x86_b(&mut *code, 182);
+    x86_b(&mut *code, x86_modrm(0, dst, base));
+}
+
+// `lea <data symbol>(%rip), %reg`.
+pub fn x86_lea_rip(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec<i32>, fx_name: &mut Vec<String>, fx_fn: &mut Vec<i32>, fx_label: &mut Vec<i32>, reg: i32, symbol: &str) {
+    let mut r = 0;
+    if reg >= 8 {
+        r = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, r, 0));
+    x86_b(&mut *code, 141);
+    x86_b(&mut *code, x86_modrm(0, reg, 5));
+    x86_fixup_add(&mut *code, &mut *fx_pos, &mut *fx_kind, &mut *fx_name, &mut *fx_fn, &mut *fx_label, X86_FX_DATA, symbol, -1, -1);
+}
+
+// `mov %reg, <data symbol>(%rip)` (store to a `.rodata`
+// quad — `_start` writes `ferra_argc`/`ferra_argv`).
+pub fn x86_store_rip(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec<i32>, fx_name: &mut Vec<String>, fx_fn: &mut Vec<i32>, fx_label: &mut Vec<i32>, reg: i32, symbol: &str) {
+    let mut r = 0;
+    if reg >= 8 {
+        r = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, r, 0));
+    x86_b(&mut *code, 137);
+    x86_b(&mut *code, x86_modrm(0, reg, 5));
+    x86_fixup_add(&mut *code, &mut *fx_pos, &mut *fx_kind, &mut *fx_name, &mut *fx_fn, &mut *fx_label, X86_FX_DATA, symbol, -1, -1);
+}
+
+// `mov <data symbol>(%rip), %reg` (load a `.rodata` quad —
+// `ferra_args` reads `ferra_argc`/`ferra_argv`).
+pub fn x86_load_rip(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec<i32>, fx_name: &mut Vec<String>, fx_fn: &mut Vec<i32>, fx_label: &mut Vec<i32>, reg: i32, symbol: &str) {
+    let mut r = 0;
+    if reg >= 8 {
+        r = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, r, 0));
+    x86_b(&mut *code, 139);
+    x86_b(&mut *code, x86_modrm(0, reg, 5));
+    x86_fixup_add(&mut *code, &mut *fx_pos, &mut *fx_kind, &mut *fx_name, &mut *fx_fn, &mut *fx_label, X86_FX_DATA, symbol, -1, -1);
+}
+
+// `call <code symbol>`.
+pub fn x86_call_sym(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec<i32>, fx_name: &mut Vec<String>, fx_fn: &mut Vec<i32>, fx_label: &mut Vec<i32>, name: &str) {
+    x86_b(&mut *code, 232);
+    x86_fixup_add(&mut *code, &mut *fx_pos, &mut *fx_kind, &mut *fx_name, &mut *fx_fn, &mut *fx_label, X86_FX_CODE, name, -1, -1);
+}
+
+// `jmp <code symbol>` (near, rel32).
+pub fn x86_jmp_code(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec<i32>, fx_name: &mut Vec<String>, fx_fn: &mut Vec<i32>, fx_label: &mut Vec<i32>, name: &str) {
+    x86_b(&mut *code, 233);
+    x86_fixup_add(&mut *code, &mut *fx_pos, &mut *fx_kind, &mut *fx_name, &mut *fx_fn, &mut *fx_label, X86_FX_CODE, name, -1, -1);
+}
+
+// `jmp <IR label>` (near, rel32).
+pub fn x86_jmp_label(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec<i32>, fx_name: &mut Vec<String>, fx_fn: &mut Vec<i32>, fx_label: &mut Vec<i32>, f: i32, label: i32) {
+    x86_b(&mut *code, 233);
+    x86_fixup_add(&mut *code, &mut *fx_pos, &mut *fx_kind, &mut *fx_name, &mut *fx_fn, &mut *fx_label, X86_FX_LABEL, "", f, label);
+}
+
+// `j<cc> <IR label>` (near, rel32).
+pub fn x86_jcc_label(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec<i32>, fx_name: &mut Vec<String>, fx_fn: &mut Vec<i32>, fx_label: &mut Vec<i32>, cc: i32, f: i32, label: i32) {
+    x86_b(&mut *code, 15);
+    x86_b(&mut *code, cc);
+    x86_fixup_add(&mut *code, &mut *fx_pos, &mut *fx_kind, &mut *fx_name, &mut *fx_fn, &mut *fx_label, X86_FX_LABEL, "", f, label);
+}
+
+// `j<cc> <code symbol>` (near, rel32).
+pub fn x86_jcc_code(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec<i32>, fx_name: &mut Vec<String>, fx_fn: &mut Vec<i32>, fx_label: &mut Vec<i32>, cc: i32, name: &str) {
+    x86_b(&mut *code, 15);
+    x86_b(&mut *code, cc);
+    x86_fixup_add(&mut *code, &mut *fx_pos, &mut *fx_kind, &mut *fx_name, &mut *fx_fn, &mut *fx_label, X86_FX_CODE, name, -1, -1);
+}
+
+// `jmp <runtime-local label>` (near, rel32).
+pub fn x86_jmp_local(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec<i32>, fx_name: &mut Vec<String>, fx_fn: &mut Vec<i32>, fx_label: &mut Vec<i32>, name: &str) {
+    x86_b(&mut *code, 233);
+    x86_fixup_add(&mut *code, &mut *fx_pos, &mut *fx_kind, &mut *fx_name, &mut *fx_fn, &mut *fx_label, X86_FX_LOCAL, name, -1, -1);
+}
+
+// `j<cc> <runtime-local label>` (near, rel32).
+pub fn x86_jcc_local(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec<i32>, fx_name: &mut Vec<String>, fx_fn: &mut Vec<i32>, fx_label: &mut Vec<i32>, cc: i32, name: &str) {
+    x86_b(&mut *code, 15);
+    x86_b(&mut *code, cc);
+    x86_fixup_add(&mut *code, &mut *fx_pos, &mut *fx_kind, &mut *fx_name, &mut *fx_fn, &mut *fx_label, X86_FX_LOCAL, name, -1, -1);
+}
+
+// ---------- stack slots ----------
+
+pub fn x86_mov_reg_to_slot(code: &mut Vec<i32>, reg: i32, t: i32) {
+    x86_mem_rbp(&mut *code, 137, -1, reg, x86_slot_disp(t));
+}
+
+pub fn x86_mov_slot_to_reg(code: &mut Vec<i32>, t: i32, reg: i32) {
+    x86_mem_rbp(&mut *code, 139, -1, reg, x86_slot_disp(t));
+}
+
+// ---------- fixup patching ----------
+
+// Resolve all fixups against the final layout and patch the
+// rel32 fields in `code` in place. `text_vaddr` is the
+// virtual address of `.text` (BASE + TEXT_OFF);
+// `data_vaddr` is the virtual address of `.rodata`.
+// Returns 0 on success, or the index of the first
+// unresolved fixup + 1 (its name/kind are returned through
+// the `err_*` out-params, which the caller copies before
+// any further use). A return of 0 means every fixup
+// resolved; the patcher never leaves a placeholder behind.
+pub fn x86_patch_fixups(code: &mut Vec<i32>, fx_pos: &Vec<i32>, fx_kind: &Vec<i32>, fx_name: &Vec<String>, fx_fn: &Vec<i32>, fx_label: &Vec<i32>, sym_names: &Vec<String>, sym_off: &Vec<i32>, lab_fn: &Vec<i32>, lab_id: &Vec<i32>, lab_off: &Vec<i32>, loc_names: &Vec<String>, loc_off: &Vec<i32>, data_names: &Vec<String>, data_off: &Vec<i32>, text_vaddr: i32, data_vaddr: i32) -> i32 {
+    let mut i = 0;
+    while i < fx_pos.len() {
+        let pos = fx_pos[i];
+        let kind = fx_kind[i];
+        let mut target = -1;
+        if kind == X86_FX_CODE {
+            let nm = format!("{}", fx_name[i]);
+            let off = x86_sym_find(sym_names, sym_off, &nm);
+            if off < 0 {
+                return i + 1;
+            }
+            target = text_vaddr + off;
+        } else if kind == X86_FX_DATA {
+            let nm = format!("{}", fx_name[i]);
+            let off = x86_data_find(data_names, data_off, &nm);
+            if off < 0 {
+                return i + 1;
+            }
+            target = data_vaddr + off;
+        } else if kind == X86_FX_LABEL {
+            let off = x86_label_find(lab_fn, lab_id, lab_off, fx_fn[i], fx_label[i]);
+            if off < 0 {
+                return i + 1;
+            }
+            target = text_vaddr + off;
+        } else {
+            let nm = format!("{}", fx_name[i]);
+            let off = x86_local_find(loc_names, loc_off, &nm);
+            if off < 0 {
+                return i + 1;
+            }
+            target = text_vaddr + off;
+        }
+        // rel32 is relative to the address just past the field.
+        let rel = target - (text_vaddr + pos + 4);
+        x86_put_u32_at(&mut *code, pos, rel);
+        i += 1;
+    }
+    return 0;
+}

@@ -1,0 +1,67 @@
+// B0b: `String`/`&str` methods (G-15) — `.is_empty()`,
+// `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`,
+// `.trim()` / `.trim_start()` / `.trim_end()`, `.split()`.
+fn main() {
+    let s = String::from("  hello world  ");
+    println!("{}", s.len());
+    println!("{}", s.is_empty());
+    println!("{}", "".is_empty());
+    println!("{}", s.trim());
+    println!("{}", s.trim_start());
+    println!("{}", s.trim_end());
+    println!("{}", "  ".trim().is_empty());
+    println!("{}", "\t\n hi \r\n".trim());
+    println!("{}", s.starts_with("  he"));
+    println!("{}", s.starts_with("he"));
+    println!("{}", s.starts_with(""));
+    println!("{}", s.ends_with("ld  "));
+    println!("{}", s.ends_with("ld"));
+    println!("{}", s.ends_with(""));
+    println!("{}", s.contains("lo wo"));
+    println!("{}", s.contains("xyz"));
+    println!("{}", s.contains(""));
+    println!("{}", s.find("world"));
+    println!("{}", s.find("xyz"));
+    println!("{}", s.find(""));
+    println!("{}", s.find("  "));
+
+    // `split` on a trimmed string.
+    let parts = s.trim().split(" ");
+    println!("{}", parts.len());
+    println!("{}", parts[0]);
+    println!("{}", parts[1]);
+
+    // Empty pieces are kept, including a trailing one.
+    let csv = String::from("a,b,,c,");
+    let v = csv.split(",");
+    println!("{}", v.len());
+    println!("{}", v[0]);
+    println!("{}", v[1]);
+    println!("{}", v[2].is_empty());
+    println!("{}", v[4].is_empty());
+
+    // Splitting the empty string gives one empty piece; splitting
+    // on the empty separator gives one string per byte.
+    let e = String::from("").split(",");
+    println!("{}", e.len());
+    println!("{}", e[0].is_empty());
+    let chars = String::from("abc").split("");
+    println!("{}", chars.len());
+    println!("{}", chars[0]);
+    println!("{}", chars[1]);
+    println!("{}", chars[2]);
+
+    // The methods also work on `&str` literals directly, and a
+    // multi-byte separator works too.
+    println!("{}", "hello".starts_with("he"));
+    println!("{}", "hello".contains("ell"));
+    println!("{}", "hello".find("ll"));
+    println!("{}", "  x  ".trim());
+    let w = "one--two--three".split("--");
+    println!("{}", w.len());
+    println!("{}", w[2]);
+
+    // `split` does not move its receiver.
+    println!("{}", csv);
+    println!("{}", csv.len());
+}

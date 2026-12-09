@@ -1,0 +1,18 @@
+// main.fer  (STRUCTURE.md §1.2, §1.4, §5 steps B0/B9)
+//
+// Entry point only: declares `mod driver;`, then `fn main`
+// reads the command-line arguments, calls the driver, and
+// returns its exit code. Contains no pipeline logic, no flag
+// parsing, no file I/O — all of that lives in `driver.fer`.
+//
+// `run` note: the Ferra driver builds the program and prints
+// the built binary's path, but cannot execute it (Ferra v1.0
+// has no process spawning); see the `driver.fer` header.
+
+mod driver;
+
+fn main() -> i32 {
+    let args = std::env::args();
+    let code = driver_run(args);
+    return code;
+}

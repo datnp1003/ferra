@@ -1,0 +1,8 @@
+str .Lstr0 = "hello, ferra" (12 bytes)
+fn main() -> ():
+    print[stdout] lit .Lstr0
+    print[stdout] newline
+    t0 = 0
+    return
+
+ok: parsed 1 items, typechecked ok, borrowchecked ok

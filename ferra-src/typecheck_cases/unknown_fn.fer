@@ -1,0 +1,4 @@
+// Synthetic: unknown function.
+fn main() {
+    nosuchfn(1);
+}

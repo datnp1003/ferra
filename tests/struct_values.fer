@@ -1,0 +1,29 @@
+struct Point { x: i32, y: i32 }
+struct Named { name: String, p: Point }
+
+fn add(p: Point, q: Point) -> Point {
+    return Point { x: p.x + q.x, y: p.y + q.y };
+}
+
+fn sum_p(p: &Point) -> i32 {
+    return p.x + p.y;
+}
+
+fn main() {
+    let mut a = Point { y: 2, x: 1 };
+    println!("{}", a.x + a.y);
+    a.x += 10;
+    println!("{}", a.x);
+    let b = Point { x: 3, y: 4 };
+    let c = add(a, b);
+    println!("{}", c.x);
+    println!("{}", c.y);
+    println!("{}", sum_p(&c));
+    let n = Named { name: String::from("hi"), p: Point { x: 5, y: 6 } };
+    println!("{}", n.p.x + n.p.y);
+    println!("{}", n.name);
+    let px = &c.x;
+    println!("{}", *px);
+    let q = &c;
+    println!("{}", q.y);
+}

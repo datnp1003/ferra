@@ -1,0 +1,30 @@
+struct Pair<T> { a: T, b: T }
+struct Labeled<T> { tag: i32, val: T }
+
+fn sum_pair(p: Pair<i32>) -> i32 {
+    return p.a + p.b;
+}
+
+fn make_pair(a: i32, b: i32) -> Pair<i32> {
+    return Pair { a: a, b: b };
+}
+
+fn main() {
+    let p = Pair { a: 1, b: 2 };
+    println!("{}", p.a + p.b);
+    let q: Pair<i32> = Pair { b: 20, a: 10 };
+    println!("{}", sum_pair(q));
+    let r = make_pair(3, 4);
+    println!("{}", r.a * r.b);
+    let s = Pair { a: String::from("hi"), b: String::from("yo") };
+    println!("{}", s.a);
+    println!("{}", s.b);
+    let v = Pair { a: vec![1, 2], b: vec![3] };
+    println!("{}", v.a[0] + v.b[0]);
+    let n = Pair { a: Pair { a: 1, b: 2 }, b: Pair { a: 3, b: 4 } };
+    println!("{}", n.a.a + n.b.b);
+    let l = Labeled { tag: 7, val: 42 };
+    println!("{}", l.tag + l.val);
+    let ls = Labeled { tag: 1, val: String::from("x") };
+    println!("{}", ls.val);
+}

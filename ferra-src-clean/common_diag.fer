@@ -1,0 +1,35 @@
+// common/diag.fer  (STRUCTURE.md §1.2, §2.7)
+//
+// Flat-layout note: the canonical tree layout is `common/diag.fer`;
+// the buildable file is the flat `ferra-src/common_diag.fer`
+// (STRUCTURE.md §1.1) — see the header of `common_span.fer`.
+//
+// The one error/diagnostic type for the whole compiler, and its
+// rendering. Replaces the Rust per-stage error types (`LexError`,
+// `ParseError`, ...) with a single type, so the driver has one
+// error path. Rendered form is exactly:
+//
+//     error: <message> at <file>:<line>:<col>
+//
+// `stage` ("lex", "parse", ...) is recorded for debugging and for
+// tests, but is *not* printed in the v1.0 rendering.
+
+mod common_span;
+
+pub struct CompileError {
+    message: String,
+    span: Span,
+    stage: String,
+}
+
+pub fn diag_new(message: String, span: Span, stage: String) -> CompileError {
+    return CompileError { message: message, span: span, stage: stage };
+}
+
+pub fn diag_at(message: String, file: String, line: i32, col: i32, stage: String) -> CompileError {
+    return CompileError { message: message, span: span_new(file, line, col), stage: stage };
+}
+
+pub fn diag_render(e: CompileError) -> String {
+    return format!("error: {} at {}:{}:{}", e.message, e.span.file, e.span.line, e.span.col);
+}

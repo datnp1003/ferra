@@ -1,0 +1,8 @@
+fn main() {
+    let mut r: &i32;
+    {
+        let y = 7;
+        r = &y;
+    }
+    println!("{}", *r);
+}

@@ -1,0 +1,12 @@
+// B0c (G-35): codegen error locations — this program passes
+// `ferra check` but cannot lower: `Vec<Vec<i32>>` is not supported
+// in codegen. Building it must fail with the location of the
+// offending statement (line 6), not a bare `error: codegen: ...`.
+fn helper() -> i32 {
+    let v: Vec<Vec<i32>> = Vec::new();
+    v.len()
+}
+
+fn main() {
+    println!("{}", helper());
+}

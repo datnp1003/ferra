@@ -1,0 +1,7 @@
+fn first(s: &[i32]) -> i32 { s[0] }
+fn main() {
+    let v = vec![10, 20];
+    let s = &v;
+    let a = first(s);
+    println!("{}", s[1]);
+}

@@ -1,0 +1,11 @@
+// Synthetic: non-exhaustive match on a user enum.
+enum Color { Red, Green, Blue }
+
+fn main() {
+    let c = Color::Red;
+    let x = match c {
+        Color::Red => 1,
+        Color::Green => 2,
+    };
+    println!("{}", x);
+}

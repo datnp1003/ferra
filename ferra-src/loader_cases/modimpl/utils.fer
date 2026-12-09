@@ -1,0 +1,5 @@
+pub impl i32 {
+    fn dbl2(self) -> i32 {
+        self * 2
+    }
+}

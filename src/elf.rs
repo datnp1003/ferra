@@ -62,6 +62,9 @@ const CC_JBE: u8 = 0x86;
 const CC_JA: u8 = 0x87;
 const CC_JS: u8 = 0x88;
 const CC_JNS: u8 = 0x89;
+/// B0b: `jle` (signed <=), used by the file-writing helpers to
+/// catch a `write` syscall returning 0 or a negative errno.
+const CC_JLE: u8 = 0x8E;
 
 /// System V argument registers, in order.
 const ARG_REGS: [u8; 6] = [RDI, RSI, RDX, RCX, R8, R9];
@@ -286,6 +289,17 @@ impl Emitter {
         self.b(base & 7);
     }
 
+    /// B0b: `movzbq (%base), %dst` — a single byte at the address
+    /// in `base`, zero-extended. `base` is a low register here
+    /// (`%rax` in the `contains`/`find` helpers); `dst` may be an
+    /// extended register (r8/r9/r10).
+    fn movzbq_base(&mut self, dst: u8, base: u8) {
+        debug_assert!(base < 8);
+        self.b(rex(true, dst >= 8, false));
+        self.bytes(&[0x0F, 0xB6]);
+        self.b(modrm(0, dst, base));
+    }
+
     /// `lea <data symbol>(%rip), %reg`.
     fn lea_rip(&mut self, reg: u8, symbol: &str) {
         self.b(rex(true, reg >= 8, false));
@@ -401,10 +415,16 @@ impl Emitter {
         }
         // Phase 7: the `Err` payloads of `std::fs::read_to_string`,
         // length-prefixed like the interned strings (they are read
-        // through `ferra_string_from`).
+        // through `ferra_string_from`). B0b adds the `Err` payloads
+        // of `std::fs::write` / `write_bytes` and `set_executable`.
         for (label, bytes) in [
             (".Lferra_open_err", b"cannot open file".as_slice()),
             (".Lferra_read_err", b"cannot read file".as_slice()),
+            (".Lferra_write_err", b"cannot write file".as_slice()),
+            (
+                ".Lferra_chmod_err",
+                b"cannot set executable".as_slice(),
+            ),
         ] {
             while self.rodata.len() % 8 != 0 {
                 self.rodata.push(0);
@@ -586,6 +606,18 @@ impl Emitter {
                 self.mov_reg_to_slot(RAX, *t);
             }
         }
+        // B0a: a struct/tuple return's hidden out-pointer arrives as
+        // an extra last argument, after all declared parameters.
+        if let Some(t) = f.ret_ptr_temp {
+            let i = f.param_temps.len();
+            if i < 6 {
+                self.mov_reg_to_slot(ARG_REGS[i], t);
+            } else {
+                let off = 16 + 8 * (i - 6);
+                self.mem_rbp(&[0x8B], RAX, off as i32);
+                self.mov_reg_to_slot(RAX, t);
+            }
+        }
         for ins in &f.instrs {
             self.emit_instr(prog, idx, ins);
         }
@@ -639,6 +671,18 @@ impl Emitter {
                 self.mov_slot_to_reg(*addr, RAX);
                 self.mov_slot_to_reg(*src, RCX);
                 self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax)
+            }
+            IrInstr::LoadOff { dest, base, offset } => {
+                // B0a: dest = *(base + offset).
+                self.mov_slot_to_reg(*base, RAX);
+                self.mem_base(&[0x8B], RAX, RAX, *offset as i32);
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::StoreOff { base, offset, src } => {
+                // B0a: *(base + offset) = src.
+                self.mov_slot_to_reg(*base, RAX);
+                self.mov_slot_to_reg(*src, RCX);
+                self.mem_base(&[0x89], RCX, RAX, *offset as i32);
             }
             IrInstr::AddrOf { dest, src } => {
                 self.mem_rbp(&[0x8D], RAX, Self::slot_disp(*src));
@@ -792,6 +836,28 @@ impl Emitter {
                 // The payload is the box's second quad.
                 self.mov_slot_to_reg(*src, RAX);
                 self.mem_base(&[0x8B], RAX, RAX, 8);
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::EnumNewMulti {
+                dest,
+                tag,
+                payloads,
+            } => {
+                // B0a: a new user-enum box `[tag:8][payload
+                // slots...]` via `ferra_alloc` (`8 * (1 +
+                // payloads.len())` bytes). Payloads are stack slots,
+                // so they survive the call.
+                let size = 8 * (1 + payloads.len());
+                self.mov_imm32_reg(RDI, size as u32);
+                self.call_sym("ferra_alloc");
+                self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+                self.jcc_code(CC_JE, "ferra_panic_oom");
+                self.mov_imm64_reg(RCX, *tag as u64);
+                self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax) (tag)
+                for (i, p) in payloads.iter().enumerate() {
+                    self.mov_slot_to_reg(*p, RCX);
+                    self.mem_base(&[0x89], RCX, RAX, (8 + 8 * i) as i32);
+                }
                 self.mov_reg_to_slot(RAX, *dest);
             }
             IrInstr::StrIndex {
@@ -1035,6 +1101,18 @@ impl Emitter {
         self.emit_enum_new();
         self.emit_drop_vec_string();
         self.emit_string_from_cstr();
+        self.emit_string_from_bytes();
+        self.emit_str_concat();
+        self.emit_str_slice();
+        self.emit_string_from_char();
+        self.emit_int_to_string();
+        self.emit_bool_to_string();
+        self.emit_str_contains();
+        self.emit_str_find();
+        self.emit_path_to_cstr();
+        self.emit_write_to_string();
+        self.emit_write_bytes();
+        self.emit_set_executable();
         self.emit_args();
         self.emit_read_to_string();
         self.emit_panic(
@@ -1503,6 +1581,464 @@ impl Emitter {
         self.ret();
     }
 
+    /// B0b string-building helpers (mirroring `codegen.rs`).
+    ///
+    /// `ferra_string_from_bytes(src ptr in %rdi, len in %rsi) ->
+    /// %rax`: heap-allocate a length-prefixed copy of `len` bytes
+    /// at `src` and return the data pointer. The shared primitive
+    /// behind `ferra_int_to_string`, `ferra_bool_to_string` and
+    /// `ferra_string_from_char`.
+    fn emit_string_from_bytes(&mut self) {
+        self.sym("ferra_string_from_bytes");
+        self.push_reg(RDI); // save src
+        self.push_reg(RSI); // save len
+        self.rr(&[0x89], RSI, RAX); // mov %rsi, %rax (len)
+        self.mem_base(&[0x8D], RDI, RAX, 8); // lea 8(%rax), %rdi (alloc len+8)
+        self.call_sym("ferra_alloc");
+        self.pop_reg(RCX); // len
+        self.pop_reg(RSI); // src
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax) (length prefix)
+        self.mem_base(&[0x8D], RDI, RAX, 8); // lea 8(%rax), %rdi (dst)
+        self.bytes(&[0xF3, 0xA4]); // rep movsb (copy len bytes)
+        self.mem_base(&[0x8D], RAX, RAX, 8); // lea 8(%rax), %rax (data pointer)
+        self.ret();
+    }
+
+    /// `ferra_str_concat(a in %rdi, b in %rsi) -> %rax`: a fresh
+    /// `String` holding `a` followed by `b`. Neither input is
+    /// freed (both are only borrowed).
+    fn emit_str_concat(&mut self) {
+        self.sym("ferra_str_concat");
+        self.mem_base(&[0x8B], RAX, RDI, -8); // mov -8(%rdi), %rax (len_a)
+        self.mem_base(&[0x03], RAX, RSI, -8); // add -8(%rsi), %rax (total)
+        self.push_reg(RDI); // save a
+        self.push_reg(RSI); // save b
+        self.push_reg(RAX); // save total
+        self.mem_base(&[0x8D], RDI, RAX, 8); // lea 8(%rax), %rdi (alloc total+8)
+        self.call_sym("ferra_alloc");
+        self.pop_reg(RCX); // total
+        self.pop_reg(RSI); // b
+        self.pop_reg(RDI); // a
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax) (length prefix)
+        self.mem_base(&[0x8B], R8, RDI, -8); // len_a
+        self.mem_base(&[0x8B], R9, RSI, -8); // len_b
+        self.rr(&[0x89], RSI, R10); // save b
+        self.rr(&[0x89], RDI, RSI); // mov %rdi, %rsi (src = a)
+        self.mem_base(&[0x8D], RDI, RAX, 8); // lea 8(%rax), %rdi (dst)
+        self.rr(&[0x89], R8, RCX); // len_a
+        self.bytes(&[0xF3, 0xA4]); // rep movsb (copy a)
+        self.rr(&[0x89], R10, RSI); // src = b
+        self.rr(&[0x89], R9, RCX); // len_b
+        self.bytes(&[0xF3, 0xA4]); // rep movsb (copy b)
+        self.mem_base(&[0x8D], RAX, RAX, 8); // lea 8(%rax), %rax
+        self.ret();
+    }
+
+    /// `ferra_str_slice(s in %rdi, start in %rsi, end in %rdx) ->
+    /// %rax`: a fresh `String` holding `s[start..end]`. The caller
+    /// guarantees `start <= end <= len(s)`.
+    fn emit_str_slice(&mut self) {
+        self.sym("ferra_str_slice");
+        self.rr(&[0x89], RDX, RAX); // mov %rdx, %rax
+        self.rr(&[0x29], RSI, RAX); // sub %rsi, %rax (n = end - start)
+        self.push_reg(RDI); // save s
+        self.push_reg(RSI); // save start
+        self.push_reg(RAX); // save n
+        self.mem_base(&[0x8D], RDI, RAX, 8); // lea 8(%rax), %rdi (alloc n+8)
+        self.call_sym("ferra_alloc");
+        self.pop_reg(RCX); // n
+        self.pop_reg(RSI); // start
+        self.pop_reg(RDI); // s
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax) (length prefix)
+        self.rr(&[0x01], RDI, RSI); // add %rdi, %rsi (src = s + start)
+        self.mem_base(&[0x8D], RDI, RAX, 8); // lea 8(%rax), %rdi (dst)
+        self.bytes(&[0xF3, 0xA4]); // rep movsb (copy n bytes)
+        self.mem_base(&[0x8D], RAX, RAX, 8); // lea 8(%rax), %rax
+        self.ret();
+    }
+
+    /// `ferra_string_from_char(c in %rdi) -> %rax`: a one-byte
+    /// `String` holding the low byte of `c`.
+    fn emit_string_from_char(&mut self) {
+        self.sym("ferra_string_from_char");
+        self.imm8_reg(5, RSP, 8); // sub $8, %rsp (1-byte buffer)
+        // movb %dil, (%rsp).
+        self.bytes(&[0x40, 0x88, 0x3C, 0x24]);
+        self.rr(&[0x89], RSP, RDI); // mov %rsp, %rdi
+        self.mov_imm32_reg(RSI, 1);
+        self.call_sym("ferra_string_from_bytes");
+        self.imm8_reg(0, RSP, 8); // add $8, %rsp
+        self.ret();
+    }
+
+    /// `ferra_int_to_string(value in %rdi) -> %rax`: the signed
+    /// decimal rendering of the value as a fresh `String` (same
+    /// digits as `ferra_write_i64`, including INT64_MIN).
+    fn emit_int_to_string(&mut self) {
+        self.sym("ferra_int_to_string");
+        self.imm8_reg(5, RSP, 40); // sub $40, %rsp (32-byte digit buffer)
+        // REX is W+R (reg field r8 extended; SIB base rsp is not,
+        // so no B bit — 0x49 here would turn the base into r12).
+        self.bytes(&[0x4C, 0x8D, 0x44, 0x24, 0x20]); // lea 32(%rsp), %r8 (end)
+        self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax
+        self.rr(&[0x89], RAX, R10); // mov %rax, %r10 (original, for sign)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JNS, "its_mag");
+        self.reg_op(&[0xF7], 3, RAX); // neg %rax (unsigned magnitude)
+        self.local("its_mag");
+        self.mov_imm32_reg(RCX, 10); // mov $10, %rcx
+        self.local("its_loop");
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
+        self.reg_op(&[0xF7], 6, RCX); // div %rcx (rax = quot, rdx = rem)
+        self.bytes(&[0x80, 0xC2, 48]); // add $48, %dl ('0' + digit)
+        self.reg_op(&[0xFF], 1, R8); // dec %r8
+        self.bytes(&[0x41, 0x88, 0x10]); // mov %dl, (%r8)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JNE, "its_loop");
+        self.rr(&[0x85], R10, R10); // test %r10, %r10
+        self.jcc_local(CC_JNS, "its_write");
+        self.reg_op(&[0xFF], 1, R8); // dec %r8
+        self.bytes(&[0x41, 0xC6, 0x00, 45]); // movb $45, (%r8) ('-')
+        self.local("its_write");
+        self.rr(&[0x89], R8, RDI); // mov %r8, %rdi (ptr)
+        self.bytes(&[0x48, 0x8D, 0x54, 0x24, 0x20]); // lea 32(%rsp), %rdx (end)
+        self.rr(&[0x29], R8, RDX); // sub %r8, %rdx (len)
+        self.rr(&[0x89], RDX, RSI); // mov %rdx, %rsi (len)
+        self.call_sym("ferra_string_from_bytes");
+        self.imm8_reg(0, RSP, 40); // add $40, %rsp
+        self.ret();
+    }
+
+    /// `ferra_bool_to_string(value in %rdi) -> %rax`: `"true"` /
+    /// `"false"` as a fresh `String` (tail-jumps to
+    /// `ferra_string_from_bytes`).
+    fn emit_bool_to_string(&mut self) {
+        self.sym("ferra_bool_to_string");
+        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
+        self.jcc_local(CC_JE, "bts_false");
+        self.lea_rip(RDI, ".Lferra_true");
+        self.mov_imm32_reg(RSI, 4);
+        self.jmp_code("ferra_string_from_bytes");
+        self.local("bts_false");
+        self.lea_rip(RDI, ".Lferra_false");
+        self.mov_imm32_reg(RSI, 5);
+        self.jmp_code("ferra_string_from_bytes");
+    }
+
+    /// `ferra_str_contains(s in %rdi, needle in %rsi) -> %rax`: 1
+    /// if `needle` occurs in `s`, else 0. An empty needle is
+    /// contained everywhere. Naive scan. `%r12` (callee-saved)
+    /// holds the scan limit, so it is pushed/popped here.
+    fn emit_str_contains(&mut self) {
+        self.sym("ferra_str_contains");
+        self.push_reg(R12); // save limit register
+        self.mem_base(&[0x8B], RAX, RDI, -8); // mov -8(%rdi), %rax (s_len)
+        self.mem_base(&[0x8B], RCX, RSI, -8); // mov -8(%rsi), %rcx (n_len)
+        self.rr(&[0x85], RCX, RCX); // test %rcx, %rcx
+        self.jcc_local(CC_JE, "sc_true"); // empty needle
+        self.rr(&[0x39], RAX, RCX); // cmp %rax, %rcx
+        self.jcc_local(CC_JA, "sc_false"); // needle longer than s
+        self.rr(&[0x89], RAX, R12); // mov %rax, %r12 (s_len)
+        self.rr(&[0x29], RCX, R12); // sub %rcx, %r12 (limit)
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx (i = 0)
+        self.local("sc_outer");
+        self.rr(&[0x39], R12, RDX); // cmp %r12, %rdx
+        self.jcc_local(CC_JA, "sc_false"); // i > limit
+        self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (j = 0)
+        self.local("sc_inner");
+        self.rr(&[0x39], RCX, R9); // cmp %rcx, %r9
+        self.jcc_local(CC_JE, "sc_true"); // j == n_len: found
+        self.rr(&[0x89], RDX, RAX); // mov %rdx, %rax (i)
+        self.rr(&[0x01], R9, RAX); // add %r9, %rax (i + j)
+        self.movzbq_indexed(R10, RDI); // movzbq (%rdi,%rax), %r10 (s byte)
+        self.rr(&[0x89], RSI, RAX); // mov %rsi, %rax (needle)
+        self.rr(&[0x01], R9, RAX); // add %r9, %rax (needle + j)
+        self.movzbq_base(R8, RAX); // movzbq (%rax), %r8 (needle byte)
+        self.rr(&[0x39], R8, R10); // cmp %r8, %r10
+        self.jcc_local(CC_JNE, "sc_next");
+        self.reg_op(&[0xFF], 0, R9); // inc %r9
+        self.jmp_local("sc_inner");
+        self.local("sc_next");
+        self.reg_op(&[0xFF], 0, RDX); // inc %rdx (i += 1)
+        self.jmp_local("sc_outer");
+        self.local("sc_true");
+        self.bytes(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov $1, %eax
+        self.pop_reg(R12);
+        self.ret();
+        self.local("sc_false");
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
+        self.pop_reg(R12);
+        self.ret();
+    }
+
+    /// `ferra_str_find(s in %rdi, needle in %rsi) -> %rax`: the
+    /// byte index of the first occurrence of `needle` in `s`, or
+    /// -1. An empty needle is found at 0. Same naive scan as
+    /// `ferra_str_contains`.
+    fn emit_str_find(&mut self) {
+        self.sym("ferra_str_find");
+        self.push_reg(R12); // save limit register
+        self.mem_base(&[0x8B], RAX, RDI, -8); // mov -8(%rdi), %rax (s_len)
+        self.mem_base(&[0x8B], RCX, RSI, -8); // mov -8(%rsi), %rcx (n_len)
+        self.rr(&[0x85], RCX, RCX); // test %rcx, %rcx
+        self.jcc_local(CC_JE, "sf_zero"); // empty needle: 0
+        self.rr(&[0x39], RAX, RCX); // cmp %rax, %rcx
+        self.jcc_local(CC_JA, "sf_neg"); // needle longer than s
+        self.rr(&[0x89], RAX, R12); // mov %rax, %r12 (s_len)
+        self.rr(&[0x29], RCX, R12); // sub %rcx, %r12 (limit)
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx (i = 0)
+        self.local("sf_outer");
+        self.rr(&[0x39], R12, RDX); // cmp %r12, %rdx
+        self.jcc_local(CC_JA, "sf_neg"); // i > limit
+        self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (j = 0)
+        self.local("sf_inner");
+        self.rr(&[0x39], RCX, R9); // cmp %rcx, %r9
+        self.jcc_local(CC_JE, "sf_found"); // j == n_len: found
+        self.rr(&[0x89], RDX, RAX); // mov %rdx, %rax (i)
+        self.rr(&[0x01], R9, RAX); // add %r9, %rax (i + j)
+        self.movzbq_indexed(R10, RDI); // movzbq (%rdi,%rax), %r10 (s byte)
+        self.rr(&[0x89], RSI, RAX); // mov %rsi, %rax (needle)
+        self.rr(&[0x01], R9, RAX); // add %r9, %rax (needle + j)
+        self.movzbq_base(R8, RAX); // movzbq (%rax), %r8 (needle byte)
+        self.rr(&[0x39], R8, R10); // cmp %r8, %r10
+        self.jcc_local(CC_JNE, "sf_next");
+        self.reg_op(&[0xFF], 0, R9); // inc %r9
+        self.jmp_local("sf_inner");
+        self.local("sf_next");
+        self.reg_op(&[0xFF], 0, RDX); // inc %rdx (i += 1)
+        self.jmp_local("sf_outer");
+        self.local("sf_found");
+        self.rr(&[0x89], RDX, RAX); // mov %rdx, %rax (index)
+        self.pop_reg(R12);
+        self.ret();
+        self.local("sf_zero");
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
+        self.pop_reg(R12);
+        self.ret();
+        self.local("sf_neg");
+        self.mov_imm64_reg(RAX, u64::MAX); // mov $-1, %rax
+        self.pop_reg(R12);
+        self.ret();
+    }
+
+    /// B0b file-writing helpers (mirroring `codegen.rs`). All
+    /// three return a `Result<(), String>` box: `Ok` is tag 0 with
+    /// an unused payload, `Err` is tag 1 with a message `String`.
+    ///
+    /// `ferra_path_to_cstr(path in %rdi) -> %rax`: an internal
+    /// helper — an allocated NUL-terminated copy of a `&str` /
+    /// `String`, which the caller frees with `ferra_free`.
+    fn emit_path_to_cstr(&mut self) {
+        self.sym("ferra_path_to_cstr");
+        self.mem_base(&[0x8B], RAX, RDI, -8); // mov -8(%rdi), %rax (len)
+        self.push_reg(RDI); // save path
+        self.push_reg(RAX); // save len
+        self.mem_base(&[0x8D], RDI, RAX, 1); // lea 1(%rax), %rdi (alloc len+1)
+        self.call_sym("ferra_alloc");
+        self.pop_reg(RCX); // len
+        self.pop_reg(RSI); // src
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi (dst = base)
+        self.bytes(&[0xF3, 0xA4]); // rep movsb (copy len bytes)
+        self.bytes(&[0xC6, 0x07, 0x00]); // movb $0, (%rdi) (NUL terminator)
+        self.ret();
+    }
+
+    /// `ferra_write_to_string(path in %rdi, content in %rsi) ->
+    /// %rax`: create or truncate the file and write the whole
+    /// content (looping over partial writes). Frame slots (from
+    /// %rbp): -8 fd, -16 pathbuf, -24 content, -32 len,
+    /// -40 written.
+    fn emit_write_to_string(&mut self) {
+        self.sym("ferra_write_to_string");
+        self.b(0x55); // push %rbp
+        self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+        self.imm8_reg(5, RSP, 48); // sub $48, %rsp
+        self.mem_rbp(&[0x89], RSI, -24); // mov %rsi, -24(%rbp) (content)
+        self.mem_base(&[0x8B], RAX, RSI, -8); // mov -8(%rsi), %rax (len)
+        self.mem_rbp(&[0x89], RAX, -32); // mov %rax, -32(%rbp)
+        self.call_sym("ferra_path_to_cstr");
+        self.mem_rbp(&[0x89], RAX, -16); // pathbuf
+        self.mem_rbp(&[0x8B], RDI, -16); // open(pathbuf, O_WRONLY|O_CREAT|O_TRUNC, 0644)
+        self.mov_imm32_reg(RSI, 577);
+        self.mov_imm32_reg(RDX, 420);
+        self.mov_imm32_reg(RAX, 2); // SYS_open
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JS, "fws_open_err");
+        self.mem_rbp(&[0x89], RAX, -8); // fd
+        self.mem_rbp(&[0xC7], 0, -40);
+        self.u32(0); // movq $0, -40(%rbp) (written)
+        self.local("fws_loop");
+        self.mem_rbp(&[0x8B], RAX, -40); // written
+        self.mem_rbp(&[0x3B], RAX, -32); // cmp -32(%rbp), %rax
+        self.jcc_local(CC_JAE, "fws_done"); // written >= len
+        self.mem_rbp(&[0x8B], RDI, -8); // fd
+        self.mem_rbp(&[0x8B], RSI, -24); // content
+        self.mem_rbp(&[0x03], RSI, -40); // add -40(%rbp), %rsi (content + written)
+        self.mem_rbp(&[0x8B], RDX, -32); // len
+        self.mem_rbp(&[0x2B], RDX, -40); // sub -40(%rbp), %rdx (len - written)
+        self.mov_imm32_reg(RAX, 1); // SYS_write
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JLE, "fws_write_err");
+        self.mem_rbp(&[0x01], RAX, -40); // add %rax, -40(%rbp) (written += n)
+        self.jmp_local("fws_loop");
+        self.local("fws_done");
+        self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
+        self.mov_imm32_reg(RAX, 3); // SYS_close
+        self.syscall();
+        self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (tag 0 = Ok)
+        self.bytes(&[0x31, 0xF6]); // xor %esi, %esi (payload unused)
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("fws_open_err");
+        self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_open_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("fws_write_err");
+        self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
+        self.mov_imm32_reg(RAX, 3); // SYS_close
+        self.syscall();
+        self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_write_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+    }
+
+    /// `ferra_write_bytes(path in %rdi, data in %rsi, len in %rdx)
+    /// -> %rax`: like `ferra_write_to_string`, but `data` points
+    /// at `len` 8-byte slots (a `Vec<u8>`'s elements, or a `&[u8]`
+    /// slice's data) and the low byte of each slot is written, one
+    /// byte per `write` syscall. Frame slots (from %rbp): -8 fd,
+    /// -16 pathbuf, -24 data, -32 len, -40 i.
+    fn emit_write_bytes(&mut self) {
+        self.sym("ferra_write_bytes");
+        self.b(0x55); // push %rbp
+        self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+        self.imm8_reg(5, RSP, 48); // sub $48, %rsp
+        self.mem_rbp(&[0x89], RSI, -24); // mov %rsi, -24(%rbp) (data)
+        self.mem_rbp(&[0x89], RDX, -32); // mov %rdx, -32(%rbp) (len)
+        self.call_sym("ferra_path_to_cstr");
+        self.mem_rbp(&[0x89], RAX, -16); // pathbuf
+        self.mem_rbp(&[0x8B], RDI, -16); // open(pathbuf, O_WRONLY|O_CREAT|O_TRUNC, 0644)
+        self.mov_imm32_reg(RSI, 577);
+        self.mov_imm32_reg(RDX, 420);
+        self.mov_imm32_reg(RAX, 2); // SYS_open
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JS, "fwb_open_err");
+        self.mem_rbp(&[0x89], RAX, -8); // fd
+        self.mem_rbp(&[0xC7], 0, -40);
+        self.u32(0); // movq $0, -40(%rbp) (i)
+        self.local("fwb_loop");
+        self.mem_rbp(&[0x8B], RAX, -40); // i
+        self.mem_rbp(&[0x3B], RAX, -32); // cmp -32(%rbp), %rax
+        self.jcc_local(CC_JAE, "fwb_done"); // i >= len
+        self.mem_rbp(&[0x8B], RDI, -8); // fd
+        self.mem_rbp(&[0x8B], RSI, -24); // data
+        self.mem_rbp(&[0x8B], RCX, -40); // i
+        self.shift_imm8(4, RCX, 3); // shl $3, %rcx (i * 8)
+        self.rr(&[0x01], RCX, RSI); // add %rcx, %rsi (data + i*8)
+        self.mov_imm32_reg(RDX, 1); // count = 1
+        self.mov_imm32_reg(RAX, 1); // SYS_write
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JLE, "fwb_write_err");
+        self.mem_rbp(&[0xFF], 0, -40); // incq -40(%rbp) (i += 1)
+        self.jmp_local("fwb_loop");
+        self.local("fwb_done");
+        self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
+        self.mov_imm32_reg(RAX, 3); // SYS_close
+        self.syscall();
+        self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (tag 0 = Ok)
+        self.bytes(&[0x31, 0xF6]); // xor %esi, %esi (payload unused)
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("fwb_open_err");
+        self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_open_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("fwb_write_err");
+        self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
+        self.mov_imm32_reg(RAX, 3); // SYS_close
+        self.syscall();
+        self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_write_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+    }
+
+    /// `ferra_set_executable(path in %rdi) -> %rax`: chmod the
+    /// file to 0o755 (SYS_chmod = 90). Frame slots (from %rbp):
+    /// -8 pathbuf, -16 chmod result.
+    fn emit_set_executable(&mut self) {
+        self.sym("ferra_set_executable");
+        self.b(0x55); // push %rbp
+        self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+        self.imm8_reg(5, RSP, 16); // sub $16, %rsp
+        self.call_sym("ferra_path_to_cstr");
+        self.mem_rbp(&[0x89], RAX, -8); // pathbuf
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi
+        self.mov_imm32_reg(RSI, 493); // mode 0o755
+        self.mov_imm32_reg(RAX, 90); // SYS_chmod
+        self.syscall();
+        self.mem_rbp(&[0x89], RAX, -16); // result
+        self.mem_rbp(&[0x8B], RDI, -8); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RAX, -16); // result
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JS, "fse_err");
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (tag 0 = Ok)
+        self.bytes(&[0x31, 0xF6]); // xor %esi, %esi (payload unused)
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("fse_err");
+        self.lea_rip(RDI, ".Lferra_chmod_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+    }
+
     /// `ferra_args() -> %rax`: build a `Vec<String>` from the
     /// argc/argv saved by `_start` (Phase 7). The loop state lives
     /// in callee-saved registers (vec in %rbx, argc in %r12, argv
@@ -1761,6 +2297,7 @@ mod tests {
                 params: vec![],
                 param_temps: vec![],
                 ret: IrTy::Int,
+                ret_ptr_temp: None,
                 instrs: vec![
                     IrInstr::Const { dest: 0, val: 1 },
                     IrInstr::Return { src: Some(0) },

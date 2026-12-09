@@ -1,0 +1,59 @@
+str .Lstr0 = "FizzBuzz" (8 bytes)
+str .Lstr1 = "Fizz" (4 bytes)
+str .Lstr2 = "Buzz" (4 bytes)
+fn main() -> ():
+    t0 = 1
+    t1 = 101
+    t2 = t0
+  L0:
+    t3 = t2 < t1
+    jump L2 if !t3
+    t4 = 15
+    t5 = t2 % t4
+    t6 = 0
+    t7 = t5 == t6
+    jump L3 if !t7
+    print[stdout] lit .Lstr0
+    print[stdout] newline
+    t8 = 0
+    jump L4
+  L3:
+    t9 = 3
+    t10 = t2 % t9
+    t11 = 0
+    t12 = t10 == t11
+    jump L5 if !t12
+    print[stdout] lit .Lstr1
+    print[stdout] newline
+    t13 = 0
+    jump L6
+  L5:
+    t14 = 5
+    t15 = t2 % t14
+    t16 = 0
+    t17 = t15 == t16
+    jump L7 if !t17
+    print[stdout] lit .Lstr2
+    print[stdout] newline
+    t18 = 0
+    jump L8
+  L7:
+    print[stdout] int t2
+    print[stdout] newline
+    t19 = 0
+    t20 = 0
+  L8:
+    t21 = 0
+  L6:
+    t22 = 0
+  L4:
+    t23 = 0
+  L1:
+    t24 = 1
+    t2 = t2 + t24
+    jump L0
+  L2:
+    t25 = 0
+    return t25
+
+ok: parsed 1 items, typechecked ok, borrowchecked ok

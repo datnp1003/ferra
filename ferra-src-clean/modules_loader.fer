@@ -1,0 +1,740 @@
+// modules/loader.fer  (STRUCTURE.md §1.2, §1.4, §5 step B4)
+//
+// Flat-layout note: the canonical tree layout is
+// `modules/loader.fer`; the buildable file is the flat
+// `ferra-src/modules_loader.fer` (STRUCTURE.md §1.1) — see the
+// header of `common_span.fer`.
+//
+// The module loader. `loader_load_program(root)` reads the root
+// file, lexes + parses it (via B1/B2 `parse_source`), merges its
+// items into one flat `Program`, then recursively loads every
+// `mod foo;` from the same directory as the declaring file, each
+// file at most once. Mirrors `src/modules.rs` exactly in
+// behaviour (flat merge, load-once, cycle error naming the
+// files, relative-to-declaring-file resolution, `pub`
+// visibility recorded per item); the error type is the shared
+// first-error channel on `Program` instead of a bare `String`.
+//
+// REPRESENTATION — the merged `Program` is the same flat arena
+// B1/B2 built (`nodes: Vec<i32>` stride 12, shared `children`,
+// shared string table `strs`; see `ast_ast.fer`): a second AST
+// representation is not introduced. Merging a file therefore
+// needs an index REMAP (`loader_remap`): the file's node indices
+// shift by the nodes already merged, its string indices by the
+// strings already merged, and its child-list indices by the
+// child entries already merged. The remap is kind-aware —
+// `children` entries are node indices, string indices, or
+// child-list indices depending on the owning node kind (see the
+// per-kind table in `loader_remap`). Every node also records
+// which file it came from (`node_files`, parallel to `nodes`),
+// because a merged program spans files but a node only carries
+// line/col: the file for an error span comes from `node_files`.
+//
+// ARENA RULES (same as B1/B2, see `ast_ast.fer` header): the
+// arena Vecs are plain LOCALS threaded as `&mut Vec` params
+// (never struct fields, never `&mut Struct` params — BUG-3 /
+// BUG-4). `Vec::pop` does not exist in v1.0, so the loading
+// stack is a `Vec<String>` plus a depth counter in the loader
+// state (`ld[3]`); entries past the depth are stale and never
+// scanned. `&` of a `String` field through a borrowed struct
+// miscompiles (BUG-2): every string copied out of a borrowed
+// struct goes through `format!`.
+//
+// DEVIATIONS from `src/modules.rs` (documented, not silent):
+//   * No `fs::canonicalize` exists in Ferra, so file identity
+//     is the path STRING as constructed (`<dir>/<name>.fer`).
+//     Two spellings of the same file (`./x.fer` vs `x.fer`)
+//     would load twice; the test fixtures always use one
+//     spelling. The cycle chain names files by file name only,
+//     exactly like the Rust loader.
+//   * A `mod` with a path other than a single identifier is
+//     rejected by the PARSER (`expected ';', found '::'`), so
+//     the loader never sees one.
+//   * Error locations use the real column of the `mod` item
+//     (the module NAME's position, as the parser records it),
+//     where the Rust loader hardcodes column 1. This is the
+//     STRUCTURE.md §2.7 fix, not a mismatch to chase.
+//   * The cycle error is located at the `mod` item that closes
+//     the cycle (the Rust error has no location at all). The
+//     recursive loader returns status 2 for "cycle, location
+//     pending" and the caller fills in its own `mod` item's
+//     position.
+
+mod common_span;
+mod common_diag;
+mod lexer_token;
+mod lexer_lexer;
+mod ast_ast;
+mod parser_parser;
+
+// ---------- the merged program ----------
+
+// The merged program: the flat arena (as in `ParseResult`) plus
+// per-node file identity and the visibility table. `ok == false`
+// means the first-error channel (`err_message` / `err_file` /
+// `err_line` / `err_col`) is set and the arena must be ignored.
+pub struct Program {
+    ok: bool,
+    err_message: String,
+    err_file: String,
+    err_line: i32,
+    err_col: i32,
+    roots: Vec<i32>,
+    nodes: Vec<i32>,
+    children: Vec<i32>,
+    strs: Vec<String>,
+    files: Vec<String>,
+    file_modules: Vec<String>,
+    node_files: Vec<i32>,
+    vis_names: Vec<String>,
+    vis_modules: Vec<String>,
+    vis_public: Vec<i32>,
+}
+
+pub fn program_new(ok: bool, err_message: String, err_file: String, err_line: i32, err_col: i32, roots: Vec<i32>, nodes: Vec<i32>, children: Vec<i32>, strs: Vec<String>, files: Vec<String>, file_modules: Vec<String>, node_files: Vec<i32>, vis_names: Vec<String>, vis_modules: Vec<String>, vis_public: Vec<i32>) -> Program {
+    return Program { ok: ok, err_message: err_message, err_file: err_file, err_line: err_line, err_col: err_col, roots: roots, nodes: nodes, children: children, strs: strs, files: files, file_modules: file_modules, node_files: node_files, vis_names: vis_names, vis_modules: vis_modules, vis_public: vis_public };
+}
+
+// The shared error type for a failed load/expand (stage "load"
+// or "expand"). Only call this when `p.ok` is false.
+pub fn program_to_error(p: &Program, stage: String) -> CompileError {
+    return diag_at(format!("{}", p.err_message), format!("{}", p.err_file), p.err_line, p.err_col, stage);
+}
+
+pub fn program_item_count(p: &Program) -> i32 {
+    return p.roots.len();
+}
+
+pub fn program_item_kind(p: &Program, i: i32) -> i32 {
+    return ast_kind(&p.nodes, p.roots[i]);
+}
+
+// The string payload of a node (`text` slot), or "" when the
+// node has no text. Copies via `format!` (BUG-2).
+pub fn program_node_text(p: &Program, node: i32) -> String {
+    let t = ast_text(&p.nodes, node);
+    if t < 0 {
+        return String::from("");
+    }
+    return format!("{}", p.strs[t]);
+}
+
+pub fn program_item_name(p: &Program, i: i32) -> String {
+    return program_node_text(p, p.roots[i]);
+}
+
+// File path / module path of root item `i`.
+pub fn program_item_file(p: &Program, i: i32) -> String {
+    let node = p.roots[i];
+    let fidx = p.node_files[node];
+    return format!("{}", p.files[fidx]);
+}
+
+pub fn program_item_module(p: &Program, i: i32) -> String {
+    let node = p.roots[i];
+    let fidx = p.node_files[node];
+    return format!("{}", p.file_modules[fidx]);
+}
+
+// Visibility lookup by item name (or mangled method name):
+// index into the `vis_*` tables, or -1 when absent.
+pub fn program_vis_lookup(p: &Program, name: &str) -> i32 {
+    let mut i = 0;
+    while i < p.vis_names.len() {
+        if p.vis_names[i] == name {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn program_vis_module(p: &Program, idx: i32) -> String {
+    return format!("{}", p.vis_modules[idx]);
+}
+
+pub fn program_vis_public(p: &Program, idx: i32) -> i32 {
+    return p.vis_public[idx];
+}
+
+// Convert a (single-file) program back to a `ParseResult` so
+// the B2 printer (`ast_print`) can dump it. The arena Vecs are
+// copied element-wise; `file` is the first file in the program.
+// For multi-file programs the per-node files are lost (the
+// printer only knows one file), so this is a single-file aid
+// for the --dump-ast oracle, not a general conversion.
+pub fn program_to_parse_result(p: &Program) -> ParseResult {
+    let mut fname = String::from("");
+    if p.files.len() > 0 {
+        fname = format!("{}", p.files[0]);
+    }
+    let mut roots: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < p.roots.len() {
+        roots.push(p.roots[i]);
+        i += 1;
+    }
+    let mut nodes: Vec<i32> = Vec::new();
+    let mut j = 0;
+    while j < p.nodes.len() {
+        nodes.push(p.nodes[j]);
+        j += 1;
+    }
+    let mut children: Vec<i32> = Vec::new();
+    let mut k = 0;
+    while k < p.children.len() {
+        children.push(p.children[k]);
+        k += 1;
+    }
+    let mut strs: Vec<String> = Vec::new();
+    let mut m = 0;
+    while m < p.strs.len() {
+        strs.push(format!("{}", p.strs[m]));
+        m += 1;
+    }
+    return ast_parse_result_new(fname, p.ok, format!("{}", p.err_message), p.err_line, p.err_col, roots, nodes, children, strs);
+}
+
+// ---------- path helpers (plain string ops; no path API) ----------
+
+// Directory part of a path (`"a/b/c.fer"` -> `"a/b"`, `"c.fer"`
+// -> `""`). Scans bytes; Ferra paths are ASCII in practice.
+pub fn loader_dir_of(path: &str) -> String {
+    let mut last = -1;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == '/' {
+            last = i;
+        }
+        i += 1;
+    }
+    if last < 0 {
+        return String::from("");
+    }
+    let mut s = String::from("");
+    let mut j = 0;
+    while j < last {
+        s.push(path[j]);
+        j += 1;
+    }
+    return s;
+}
+
+// File-name part of a path (`"a/b/c.fer"` -> `"c.fer"`).
+pub fn loader_file_name(path: &str) -> String {
+    let mut last = -1;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == '/' {
+            last = i;
+        }
+        i += 1;
+    }
+    let mut s = String::from("");
+    let mut j = last + 1;
+    while j < path.len() {
+        s.push(path[j]);
+        j += 1;
+    }
+    return s;
+}
+
+// Module path of a submodule (`""` + `utils` -> `utils`,
+// `sub` + `inner` -> `sub::inner`).
+pub fn loader_join_module(module: &str, name: &str) -> String {
+    if module == "" {
+        return str_copy(name);
+    }
+    return format!("{}::{}", module, name);
+}
+
+// ---------- arena remap ----------
+
+// Remap one freshly appended file's nodes/children from the
+// file's own coordinates into merged coordinates. The file's
+// nodes occupy `[n0, n0 + ncount)` in the merged table, its
+// strings were appended at offset `soff`, its child entries at
+// offset `coff`; `n0` is also the node-index offset (nodes are
+// appended in order, so the first new node index equals the
+// number of nodes already merged).
+//
+// Pass 1 fixes node slots. Per-kind slot meanings (see
+// `ast_ast.fer` header):
+//   * `text`: a `strs` index when >= 0 -> + `soff`.
+//   * `lst`: a `children` index when it starts a non-empty
+//     list -> + `coff`.
+//   * `a`: a node index for Binary/Unary/Call/Index/Field/If/
+//     While/For/Match/Cast/Try/Range/Let/Return/ExprStmt/
+//     Assign/Ref/Array/Slice/Const/Impl/Fn(ret)/TraitMethod(ret)
+//     -> + `n0` when >= 0.
+//   * `b`: a node index for Binary/Index/If(else)/Range/
+//     Cast(type)/Let(type)/Assign/Const(type) -> + `n0` when
+//     >= 0; a `children` index (body start) for Fn/TraitMethod
+//     when the body is non-empty -> + `coff`. (B8 fix
+//     2026-12-09: `Cast` was missing here — the parser stores
+//     the cast's target type in `b` (`parser_parser.fer`
+//     line 1741), so a cast in a non-root file kept its
+//     file-local type index and the type checker resolved a
+//     wrong node as the target type, e.g. `unknown type
+//     '97'` / `cannot cast 'i32' as 'Vec<i32>'`. Every other
+//     kind either has `b == -1` or is listed; `Cast` was the
+//     only one missing — audited against every
+//     `ast_node_new` call site in `parser_parser.fer`.)
+//   * `d`: a `children` index (type-params start) for
+//     Fn/TraitMethod/Struct when type params exist -> + `coff`.
+// Pass 2 fixes the `children` entries themselves. What an entry
+// means depends on the owning node kind:
+//   * node indices: Call args, Array/Tuple elems, If/Block/
+//     Loop/While/For stmt lists, Match arm pairs, Named/Tuple
+//     type args, Tuple/Variant pattern args, Impl/Trait method
+//     lists, Fn bodies -> + `n0`.
+//   * (strs, node) pairs: Fn params, Struct fields, struct
+//     literal fields -> strs + `soff`, node + `n0`.
+//   * (strs, children-index, len) triples: Enum variants; the
+//     nested field-type list holds node indices -> + `n0`, and
+//     its start moves by `coff`.
+//   * Fn/TraitMethod type-params (at `d`) are strs indices ->
+//     + `soff`; Struct type-params likewise.
+fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff: i32, coff: i32) {
+    // Pass 1: node slots.
+    let mut i = n0;
+    while i < n0 + ncount {
+        let base = i * AST_STRIDE;
+        let kind = nd[base + 0];
+        let text = nd[base + 1];
+        if text >= 0 {
+            nd[base + 1] = text + soff;
+        }
+        let lst = nd[base + 8];
+        let llen = nd[base + 9];
+        if lst >= 0 && llen > 0 {
+            nd[base + 8] = lst + coff;
+        }
+        // `a`: node index.
+        if kind == AST_EXPR_BINARY || kind == AST_EXPR_UNARY || kind == AST_EXPR_CALL
+            || kind == AST_EXPR_INDEX || kind == AST_EXPR_FIELD || kind == AST_EXPR_IF
+            || kind == AST_EXPR_WHILE || kind == AST_EXPR_FOR || kind == AST_EXPR_MATCH
+            || kind == AST_EXPR_CAST || kind == AST_EXPR_TRY || kind == AST_EXPR_RANGE
+            || kind == AST_STMT_LET || kind == AST_STMT_RETURN || kind == AST_STMT_EXPR
+            || kind == AST_STMT_ASSIGN || kind == AST_TYPE_REF || kind == AST_TYPE_ARRAY
+            || kind == AST_TYPE_SLICE || kind == AST_ITEM_CONST || kind == AST_ITEM_IMPL
+            || kind == AST_ITEM_FN || kind == AST_ITEM_TRAIT_METHOD {
+            let a = nd[base + 4];
+            if a >= 0 {
+                nd[base + 4] = a + n0;
+            }
+        }
+        // `b`: node index.
+        if kind == AST_EXPR_BINARY || kind == AST_EXPR_INDEX || kind == AST_EXPR_IF
+            || kind == AST_EXPR_RANGE || kind == AST_EXPR_CAST || kind == AST_STMT_LET
+            || kind == AST_STMT_ASSIGN || kind == AST_ITEM_CONST {
+            let b = nd[base + 5];
+            if b >= 0 {
+                nd[base + 5] = b + n0;
+            }
+        }
+        // Fn / TraitMethod: `b` = body start, `d` = type-params
+        // start (children indices).
+        if kind == AST_ITEM_FN || kind == AST_ITEM_TRAIT_METHOD {
+            let c = nd[base + 6];
+            let b = nd[base + 5];
+            if c > 0 && b >= 0 {
+                nd[base + 5] = b + coff;
+            }
+            let d = nd[base + 7];
+            let i0 = nd[base + 3];
+            if i0 > 0 && d >= 0 {
+                nd[base + 7] = d + coff;
+            }
+        }
+        // Struct: `d` = type-params start.
+        if kind == AST_ITEM_STRUCT {
+            let d = nd[base + 7];
+            let i0 = nd[base + 3];
+            if i0 > 0 && d >= 0 {
+                nd[base + 7] = d + coff;
+            }
+        }
+        i += 1;
+    }
+    // Pass 2: children lists (reads the NEW `lst`/`b`/`d`).
+    // NOTE: the Fn/Struct secondary lists (body, type params)
+    // are fixed OUTSIDE the `llen > 0` guard below: `llen` is
+    // the length of the node's PRIMARY (`lst`) list, and a
+    // parameterless `fn` in a non-root file has an empty params
+    // list but a non-empty body — guarding the body fixup on
+    // `llen` left its entries in the file's own coordinates
+    // (found 2026-12-08 via the dump-AST oracle on
+    // `loader_cases/main.fer`: `greet`'s body read as main.fer's
+    // `greet` call instead of the literal `7`).
+    let mut j = n0;
+    while j < n0 + ncount {
+        let base = j * AST_STRIDE;
+        let kind = nd[base + 0];
+        let lst = nd[base + 8];
+        let llen = nd[base + 9];
+        if llen > 0 {
+            if kind == AST_EXPR_CALL || kind == AST_EXPR_ARRAY || kind == AST_EXPR_TUPLE
+                || kind == AST_EXPR_IF || kind == AST_EXPR_BLOCK || kind == AST_EXPR_LOOP
+                || kind == AST_EXPR_WHILE || kind == AST_EXPR_FOR || kind == AST_EXPR_MATCH
+                || kind == AST_TYPE_NAMED || kind == AST_TYPE_TUPLE
+                || kind == AST_PAT_TUPLE || kind == AST_PAT_VARIANT
+                || kind == AST_ITEM_IMPL || kind == AST_ITEM_TRAIT {
+                // Every entry is a node index.
+                let mut k = 0;
+                while k < llen {
+                    let old = ch[lst + k];
+                    ch[lst + k] = old + n0;
+                    k += 1;
+                }
+            } else if kind == AST_EXPR_STRUCT || kind == AST_ITEM_FN || kind == AST_ITEM_STRUCT {
+                // (strs, node) pairs.
+                let mut k = 0;
+                while k < llen {
+                    let s0 = ch[lst + k];
+                    ch[lst + k] = s0 + soff;
+                    let n1 = ch[lst + k + 1];
+                    ch[lst + k + 1] = n1 + n0;
+                    k += 2;
+                }
+            } else if kind == AST_ITEM_ENUM {
+                // (name strs, fields start, fields len) triples.
+                let mut k = 0;
+                while k < llen {
+                    let s0 = ch[lst + k];
+                    ch[lst + k] = s0 + soff;
+                    let fstart = ch[lst + k + 1];
+                    let flen = ch[lst + k + 2];
+                    ch[lst + k + 1] = fstart + coff;
+                    let mut m = 0;
+                    while m < flen {
+                        let old = ch[fstart + coff + m];
+                        ch[fstart + coff + m] = old + n0;
+                        m += 1;
+                    }
+                    k += 3;
+                }
+            }
+        }
+        // Fn / TraitMethod extra lists: type params (at `d`)
+        // are strs indices; body (at `b`) entries are nodes.
+        // These run even when the params list (`llen`) is
+        // empty — see the note above pass 2.
+        if kind == AST_ITEM_FN || kind == AST_ITEM_TRAIT_METHOD {
+            let d = nd[base + 7];
+            let i0 = nd[base + 3];
+            let mut t = 0;
+            while t < i0 {
+                let old = ch[d + t];
+                ch[d + t] = old + soff;
+                t += 1;
+            }
+            let b = nd[base + 5];
+            let c = nd[base + 6];
+            let mut s = 0;
+            while s < c {
+                let old = ch[b + s];
+                ch[b + s] = old + n0;
+                s += 1;
+            }
+        }
+        // Struct extra list: type params (at `d`) are strs
+        // indices (same empty-fields caveat as Fn bodies).
+        if kind == AST_ITEM_STRUCT {
+            let d = nd[base + 7];
+            let i0 = nd[base + 3];
+            let mut t = 0;
+            while t < i0 {
+                let old = ch[d + t];
+                ch[d + t] = old + soff;
+                t += 1;
+            }
+        }
+        j += 1;
+    }
+}
+
+// ---------- merging one parsed file ----------
+
+// Merge one parsed file into the merged arena. `file_idx` is
+// this file's index in `files`/`file_modules` (already pushed
+// by the caller). `Item::Mod` nodes are NOT added to `roots`
+// (the loader consumes them); their nodes stay in the table as
+// unreachable garbage, exactly as dropped `Impl`/`Trait` nodes
+// do after expansion. Visibility is recorded per item (`module`
+// = this file's module path, `public` = the item's `pub` flag);
+// for `impl` blocks it is recorded per method, under the
+// mangled free-function name the expansion pass will use
+// (mirrors `src/parser.rs` + `src/modules.rs`).
+fn loader_merge(pr: &ParseResult, module: &str, file_idx: i32, roots: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, vis_names: &mut Vec<String>, vis_modules: &mut Vec<String>, vis_public: &mut Vec<i32>) {
+    let node_off = nd.len() / AST_STRIDE;
+    let strs_off = ss.len();
+    let ch_off = ch.len();
+    // Strings (including the file's reserved slot 0).
+    let mut i = 0;
+    while i < pr.strs.len() {
+        ss.push(format!("{}", pr.strs[i]));
+        i += 1;
+    }
+    // Child entries (raw; remapped below).
+    let mut j = 0;
+    while j < pr.children.len() {
+        ch.push(pr.children[j]);
+        j += 1;
+    }
+    // Nodes (raw; remapped below).
+    let mut k = 0;
+    while k < pr.nodes.len() {
+        nd.push(pr.nodes[k]);
+        k += 1;
+    }
+    let ncount = pr.nodes.len() / AST_STRIDE;
+    loader_remap(&mut *nd, &mut *ch, node_off, ncount, strs_off, ch_off);
+    // Every node of this file belongs to this file.
+    let mut n = 0;
+    while n < ncount {
+        node_files.push(file_idx);
+        n += 1;
+    }
+    // Roots (except `mod`) + visibility.
+    let mut r = 0;
+    while r < pr.roots.len() {
+        let item = pr.roots[r];
+        let kind = ast_kind(&pr.nodes, item);
+        if kind != AST_ITEM_MOD {
+            roots.push(item + node_off);
+        }
+        if kind == AST_ITEM_IMPL {
+            let target = ast_a(&pr.nodes, item);
+            let pubf = ast_ch(&pr.nodes, item);
+            let mstart = ast_lst(&pr.nodes, item);
+            let mlen = ast_llen(&pr.nodes, item);
+            let mut m = 0;
+            while m < mlen {
+                let mn = pr.children[mstart + m];
+                let mname = ast_text_str(pr, mn);
+                let mangled = ast_method_fn_name(pr, target, &mname);
+                vis_names.push(mangled);
+                vis_modules.push(format!("{}", module));
+                vis_public.push(pubf);
+                m += 1;
+            }
+        } else if kind != AST_ITEM_MOD {
+            let nm = ast_text_str(pr, item);
+            let pubf = ast_ch(&pr.nodes, item);
+            vis_names.push(nm);
+            vis_modules.push(format!("{}", module));
+            vis_public.push(pubf);
+        }
+        r += 1;
+    }
+}
+
+// ---------- recursive loading ----------
+
+// Loader state `ld`: [ok, err_line, err_col, loading_depth].
+// Error channel `em`: [err_message, err_file]. First error
+// wins: once `ld[0]` is 0, later stages must not overwrite it
+// (callers check `status` and stop).
+//
+// Returns 1 on success, 0 on a located error (recorded in
+// `ld`/`em`), 2 for a circular module dependency whose message
+// is in `em[0]` but whose location is still pending — the
+// caller fills it in from its own `mod` item, which is the
+// declaration that closes the cycle.
+fn loader_load_file(path: String, module: String, content: String, ld: &mut Vec<i32>, em: &mut Vec<String>, roots: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, files: &mut Vec<String>, file_modules: &mut Vec<String>, node_files: &mut Vec<i32>, vis_names: &mut Vec<String>, vis_modules: &mut Vec<String>, vis_public: &mut Vec<i32>, loading: &mut Vec<String>, loaded: &mut Vec<String>) -> i32 {
+    let depth = ld[3];
+    // Circular? The file is already on the loading stack.
+    let mut i = 0;
+    let mut cyc = false;
+    while i < depth {
+        let e = format!("{}", loading[i]);
+        if e == path {
+            cyc = true;
+        }
+        i += 1;
+    }
+    if cyc {
+        let mut chain = String::from("");
+        let mut j = 0;
+        while j < depth {
+            if j > 0 {
+                chain.push_str(" -> ");
+            }
+            let nm = loader_file_name(&loading[j]);
+            chain.push_str(&nm);
+            j += 1;
+        }
+        chain.push_str(" -> ");
+        let last = loader_file_name(&path);
+        chain.push_str(&last);
+        let mut msg = String::from("circular module dependency: ");
+        msg.push_str(&chain);
+        em[0] = msg;
+        ld[0] = 0;
+        ld[1] = 0;
+        ld[2] = 0;
+        return 2;
+    }
+    // Already loaded (at most once).
+    let mut k = 0;
+    let mut done = false;
+    while k < loaded.len() {
+        let e = format!("{}", loaded[k]);
+        if e == path {
+            done = true;
+        }
+        k += 1;
+    }
+    if done {
+        return 1;
+    }
+    // Push onto the loading stack (stale tail past the depth is
+    // reused, never scanned — `Vec::pop` does not exist).
+    if loading.len() > depth {
+        loading[depth] = format!("{}", path);
+    } else {
+        loading.push(format!("{}", path));
+    }
+    ld[3] = depth + 1;
+    let pr = parse_source(content, format!("{}", path));
+    let mut status = 1;
+    if !pr.ok {
+        em[0] = format!("{}", pr.err_message);
+        em[1] = format!("{}", pr.file);
+        ld[0] = 0;
+        ld[1] = pr.err_line;
+        ld[2] = pr.err_col;
+        status = 0;
+    } else {
+        let file_idx = files.len();
+        files.push(format!("{}", path));
+        file_modules.push(format!("{}", module));
+        loader_merge(&pr, &module, file_idx, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public);
+        // This file's own items first (root file first overall),
+        // then its submodules, in declaration order.
+        let mut m = 0;
+        let mut mod_ok = true;
+        while m < pr.roots.len() && mod_ok {
+            let item = pr.roots[m];
+            if ast_kind(&pr.nodes, item) == AST_ITEM_MOD {
+                let name = ast_text_str(&pr, item);
+                let mline = ast_line(&pr.nodes, item);
+                let mcol = ast_col(&pr.nodes, item);
+                let dir = loader_dir_of(&path);
+                let mut sub_path = dir;
+                if sub_path != "" {
+                    sub_path.push_str("/");
+                }
+                sub_path.push_str(&name);
+                sub_path.push_str(".fer");
+                // One owned copy per match arm (a value moved in
+                // one arm cannot be used in the other).
+                let sub_path_a = format!("{}", sub_path);
+                let sub_path_b = format!("{}", sub_path);
+                let sub_module = loader_join_module(&module, &name);
+                let mut sub_status = 1;
+                match std::fs::read_to_string(&sub_path) {
+                    Ok(c) => {
+                        sub_status = loader_load_file(sub_path_a, sub_module, c, &mut *ld, &mut *em, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *files, &mut *file_modules, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public, &mut *loading, &mut *loaded);
+                    },
+                    Err(_e) => {
+                        let mut msg = String::from("cannot find module `");
+                        msg.push_str(&name);
+                        msg.push_str("` (looked for ");
+                        msg.push_str(&sub_path_b);
+                        msg.push_str(")");
+                        em[0] = msg;
+                        em[1] = format!("{}", path);
+                        ld[0] = 0;
+                        ld[1] = mline;
+                        ld[2] = mcol;
+                        sub_status = 0;
+                    },
+                }
+                if sub_status == 2 {
+                    // Locate the cycle at this `mod` item.
+                    em[1] = format!("{}", path);
+                    ld[1] = mline;
+                    ld[2] = mcol;
+                    sub_status = 0;
+                }
+                if sub_status == 0 {
+                    mod_ok = false;
+                    status = 0;
+                }
+            }
+            m += 1;
+        }
+    }
+    ld[3] = depth;
+    if status == 1 {
+        loaded.push(format!("{}", path));
+    }
+    return status;
+}
+
+// ---------- entry point ----------
+
+// Load the program rooted at `root` (usually the file on the
+// command line), resolving every `mod foo;` recursively.
+pub fn loader_load_program(root: String) -> Program {
+    let mut roots: Vec<i32> = Vec::new();
+    let mut nodes: Vec<i32> = Vec::new();
+    let mut children: Vec<i32> = Vec::new();
+    let mut strs: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut file_modules: Vec<String> = Vec::new();
+    let mut node_files: Vec<i32> = Vec::new();
+    let mut vis_names: Vec<String> = Vec::new();
+    let mut vis_modules: Vec<String> = Vec::new();
+    let mut vis_public: Vec<i32> = Vec::new();
+    let mut loading: Vec<String> = Vec::new();
+    let mut loaded: Vec<String> = Vec::new();
+    let mut ld: Vec<i32> = Vec::new();
+    ld.push(1);
+    ld.push(0);
+    ld.push(0);
+    ld.push(0);
+    let mut em: Vec<String> = Vec::new();
+    em.push(String::from(""));
+    em.push(String::from(""));
+    // The root file is read here: a read failure is "cannot
+    // read", not "cannot find module". One owned copy per use
+    // (a value moved in one match arm cannot be used in the
+    // other).
+    let root_a = format!("{}", root);
+    let root_b = format!("{}", root);
+    let root_c = format!("{}", root);
+    match std::fs::read_to_string(&root) {
+        Ok(content) => {
+            let st = loader_load_file(root_a, String::from(""), content, &mut ld, &mut em, &mut roots, &mut nodes, &mut children, &mut strs, &mut files, &mut file_modules, &mut node_files, &mut vis_names, &mut vis_modules, &mut vis_public, &mut loading, &mut loaded);
+            if st == 2 {
+                // Defensive: a cycle reported at the top level
+                // (cannot normally happen — the cycle is always
+                // located by the declaring file's `mod` loop).
+                em[1] = root_c;
+                ld[1] = 1;
+                ld[2] = 1;
+            }
+        },
+        Err(_e) => {
+            let mut msg = String::from("cannot read ");
+            msg.push_str(&root_b);
+            em[0] = msg;
+            em[1] = format!("{}", root_b);
+            ld[0] = 0;
+            ld[1] = 1;
+            ld[2] = 1;
+        },
+    }
+    let mut err_ok = true;
+    if ld[0] == 0 {
+        err_ok = false;
+    }
+    let emsg = format!("{}", em[0]);
+    let efile = format!("{}", em[1]);
+    let eline = ld[1];
+    let ecol = ld[2];
+    return program_new(err_ok, emsg, efile, eline, ecol, roots, nodes, children, strs, files, file_modules, node_files, vis_names, vis_modules, vis_public);
+}

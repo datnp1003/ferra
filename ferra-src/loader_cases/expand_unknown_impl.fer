@@ -1,0 +1,6 @@
+impl Nope {
+    fn x(self) -> i32 {
+        1
+    }
+}
+fn main() {}

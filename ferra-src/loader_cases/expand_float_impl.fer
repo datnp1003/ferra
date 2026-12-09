@@ -1,0 +1,6 @@
+impl f32 {
+    fn x(self) -> i32 {
+        1
+    }
+}
+fn main() {}

@@ -1,0 +1,5 @@
+// Synthetic: dereferencing a non-reference value.
+fn main() {
+    let x = 5;
+    println!("{}", *x);
+}

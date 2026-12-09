@@ -1,0 +1,336 @@
+// B7 test driver: the Ferra codegen + ELF writer, checked
+// end-to-end against the Rust compiler.
+//
+// Usage: `ferra run ferra-src/test_codegen.fer` (from the
+// repo root). Prints PASS / FAIL per case and a summary.
+// Exit code 0 means every case passed (or differs only in
+// a documented way); 1 means an unexpected failure.
+//
+// WHAT THIS DRIVER DOES (in Ferra): for each fixture it
+// runs the FULL Ferra pipeline (lex -> parse -> load ->
+// expand -> typecheck -> borrowck -> lower -> opt ->
+// codegen) using the B1–B6 modules, verifies the ELF
+// header of the emitted image in memory (magic \x7FELF,
+// 64-bit, little-endian, ET_EXEC, EM_X86_64, entry
+// 0x400080, one program header, no section headers,
+// p_flags R+W+X, `_start` prologue bytes), writes the
+// ELF bytes with `std::fs::write_bytes`, and marks the
+// file executable with `std::fs::set_executable`. The
+// binaries land in `ferra-src/codegen_out/<stem>`.
+//
+// WHAT IT CANNOT DO (Ferra v1.0 has no process spawning,
+// no `Command` — BOOTSTRAP.md G-17): it cannot RUN the
+// produced binary from inside Ferra, and it cannot run
+// the Rust compiler to compare outputs. Execution
+// comparison is therefore done by the companion shell
+// harness `ferra-src/check_codegen_outputs.sh`, which
+// builds the same fixtures with the Rust compiler, runs
+// both binaries (including with an empty PATH, proving
+// no `as`/`ld`/libc is involved), and diffs stdout and
+// exit codes byte-for-byte. The per-fixture match counts
+// reported by B7 come from that harness; this driver
+// reports the in-Ferra half (codegen + ELF header +
+// write). The `ferra-src/codegen_out/` directory must
+// exist before running (the harness creates it).
+//
+// Known systematic difference (B6, not re-litigated
+// here): `tests/hashmap.fer` — the Ferra lowerer uses
+// djb2 + `h % cap` + `-1` sentinel, the Rust lowerer
+// FNV-1a + `h & (cap - 1)` + 1-based find. Both maps are
+// functionally coherent; the emitted `.text` differs by
+// construction, so that fixture is reported as
+// DIFF-EXPECTED for byte-identity of the binary, while
+// its *observable output* is still compared by the
+// harness and must match.
+
+mod modules_loader;
+mod types_typecheck;
+mod expand_expand;
+mod borrowck_borrowck;
+mod ir_lower;
+mod ir_opt;
+mod codegen_codegen;
+
+// An empty program to fill failed results (each by-value
+// argument needs its own Vec; a fresh one is built per
+// call site, since the borrow checker treats a move in one
+// branch as a move everywhere).
+fn empty_program() -> IrProgram {
+    let e_names: Vec<String> = Vec::new();
+    let e_meta: Vec<i32> = Vec::new();
+    let e_fch: Vec<i32> = Vec::new();
+    let e_fstrs: Vec<String> = Vec::new();
+    let e_ins: Vec<i32> = Vec::new();
+    let e_ich: Vec<i32> = Vec::new();
+    let e_cnames: Vec<String> = Vec::new();
+    let e_irt: Vec<i32> = Vec::new();
+    let e_irch: Vec<i32> = Vec::new();
+    let e_iss: Vec<String> = Vec::new();
+    let e_strs: Vec<String> = Vec::new();
+    return ir_program_new(e_names, e_meta, e_fch, e_fstrs, e_ins, e_ich, e_cnames, e_irt, e_irch, e_iss, e_strs);
+}
+
+// Lower one fixture through load / expand / typecheck /
+// borrowck / ir_lower. On any earlier failure, returns a
+// failed `IrLowerResult` carrying that stage's error.
+fn lower_fixture(path: String) -> IrLowerResult {
+    let prog = loader_load_program(format!("{}", path));
+    if !prog.ok {
+        let em = format!("{}", prog.err_message);
+        let ef = format!("{}", prog.err_file);
+        return ir_lower_result_new(false, em, ef, prog.err_line, prog.err_col, empty_program());
+    }
+    let expanded = expand_program(&prog);
+    let info = typecheck_check_with_info(&prog);
+    if !info.ok {
+        let em = format!("typecheck failed: {}", info.err_message);
+        let ef = format!("{}", info.err_file);
+        return ir_lower_result_new(false, em, ef, info.err_line, info.err_col, empty_program());
+    }
+    let bc = borrowck_check(&expanded, &info);
+    if !bc.ok {
+        let em = format!("borrowck failed: {}", bc.err_message);
+        let ef = format!("{}", bc.err_file);
+        return ir_lower_result_new(false, em, ef, bc.err_line, bc.err_col, empty_program());
+    }
+    return ir_lower(&prog, &info);
+}
+
+// Verify the ELF header of an emitted image in memory.
+// Returns 1 when every check passes, 0 otherwise.
+fn check_elf_header(img: &Vec<i32>) -> i32 {
+    if img.len() < 128 {
+        return 0;
+    }
+    if img[0] != 127 || img[1] != 69 || img[2] != 76 || img[3] != 70 {
+        return 0;
+    }
+    if img[4] != 2 || img[5] != 1 || img[6] != 1 {
+        return 0;
+    }
+    // e_type ET_EXEC (2) at 16, e_machine EM_X86_64 (62)
+    // at 18, e_version 1 at 20.
+    if img[16] != 2 || img[17] != 0 || img[18] != 62 || img[19] != 0 {
+        return 0;
+    }
+    if img[20] != 1 || img[21] != 0 || img[22] != 0 || img[23] != 0 {
+        return 0;
+    }
+    // e_entry at 24: 0x400080 little-endian.
+    if img[24] != 128 || img[25] != 0 || img[26] != 64 || img[27] != 0 {
+        return 0;
+    }
+    // e_phoff at 32 == 64, e_shoff at 40 == 0 (no section
+    // headers), e_ehsize at 52 == 64, e_phentsize at 54 ==
+    // 56, e_phnum at 56 == 1.
+    if img[32] != 64 || img[40] != 0 || img[52] != 64 || img[54] != 56 || img[56] != 1 {
+        return 0;
+    }
+    // p_type PT_LOAD (1) at 64, p_flags R+W+X (7) at 68,
+    // p_vaddr at 80 == 0x400000, p_align at 112 == 0x1000.
+    if img[64] != 1 || img[68] != 7 {
+        return 0;
+    }
+    if img[80] != 0 || img[81] != 0 || img[82] != 64 || img[83] != 0 {
+        return 0;
+    }
+    if img[112] != 0 || img[113] != 16 || img[114] != 0 || img[115] != 0 {
+        return 0;
+    }
+    // `_start` prologue at .text (0x80): mov (%rsp), %rax.
+    if img[128] != 72 || img[129] != 139 || img[130] != 4 || img[131] != 36 {
+        return 0;
+    }
+    // `call main` (0xE8) at _start + 23.
+    if img[128 + 23] != 232 {
+        return 0;
+    }
+    return 1;
+}
+
+// Build one fixture through the full pipeline, verify
+// its ELF header, write it out and mark it executable.
+// Returns 0 (PASS), 1 (DIFF-EXPECTED) or 2 (FAIL).
+fn check_fixture(path: &str, stem: &str, expected_diff: i32) -> i32 {
+    let r = lower_fixture(format!("{}", path));
+    if !r.ok {
+        println!("FAIL {}: lower failed: {} at {}:{}:{}", path, r.err_message, r.err_file, r.err_line, r.err_col);
+        return 2;
+    }
+    let opt = ir_optimise(&r.prog);
+    let cg = codegen_emit(&opt);
+    if !cg.ok {
+        println!("FAIL {}: codegen failed: {} at {}:{}:{}", path, cg.err_message, cg.err_file, cg.err_line, cg.err_col);
+        return 2;
+    }
+    if check_elf_header(&cg.bytes) == 0 {
+        println!("FAIL {}: ELF header check failed ({} bytes)", path, cg.bytes.len());
+        return 2;
+    }
+    let out = format!("ferra-src/codegen_out/{}", stem);
+    // `std::fs::write_bytes` takes `Vec<u8>` / `&[u8]`,
+    // while codegen bytes are `Vec<i32>` 0–255 (G6), so
+    // convert element-wise (`as u8` keeps the low byte).
+    let mut b8: Vec<u8> = Vec::new();
+    let mut bi = 0;
+    while bi < cg.bytes.len() {
+        b8.push(cg.bytes[bi] as u8);
+        bi += 1;
+    }
+    let w = std::fs::write_bytes(&out, &b8);
+    match w {
+        Ok(()) => {
+            let x = std::fs::set_executable(&out);
+            match x {
+                Ok(()) => {
+                    if expected_diff == 1 {
+                        println!("DIFF-EXPECTED {} ({} bytes; hashmap IR differs from the Rust oracle by construction — see header)", path, cg.bytes.len());
+                        return 1;
+                    }
+                    println!("PASS {} ({} bytes)", path, cg.bytes.len());
+                    return 0;
+                }
+                Err(e) => {
+                    println!("FAIL {}: set_executable failed: {}", path, e);
+                    return 2;
+                }
+            }
+        }
+        Err(e) => {
+            println!("FAIL {}: write_bytes failed: {} (is ferra-src/codegen_out/ present?)", path, e);
+            return 2;
+        }
+    }
+}
+
+fn main() -> i32 {
+    let mut pass = 0;
+    let mut diff = 0;
+    let mut fail = 0;
+    // Encoder goldens (same three cases as the Rust
+    // `src/elf.rs` unit tests, plus the ELF header golden).
+    let mut code: Vec<i32> = Vec::new();
+    x86_mov_imm64_reg(&mut code, X86_RAX, 42);
+    x86_ret(&mut code);
+    let want = vec![72, 184, 42, 0, 0, 0, 0, 0, 0, 0, 195];
+    let mut ok = 1;
+    if code.len() != want.len() {
+        ok = 0;
+    }
+    let mut i = 0;
+    while i < want.len() && i < code.len() {
+        if code[i] != want[i] {
+            ok = 0;
+        }
+        i += 1;
+    }
+    if ok == 1 {
+        println!("PASS encoder mov_imm64_and_ret");
+        pass += 1;
+    } else {
+        println!("FAIL encoder mov_imm64_and_ret");
+        fail += 1;
+    }
+    let mut code2: Vec<i32> = Vec::new();
+    x86_mov_slot_to_reg(&mut code2, 0, X86_RAX);
+    x86_mov_slot_to_reg(&mut code2, 15, X86_RAX);
+    x86_mov_slot_to_reg(&mut code2, 16, X86_RAX);
+    let mut ok2 = 1;
+    if code2[0] != 72 || code2[1] != 139 || code2[2] != 69 || code2[3] != 248 {
+        ok2 = 0;
+    }
+    if code2[4] != 72 || code2[5] != 139 || code2[6] != 69 || code2[7] != 128 {
+        ok2 = 0;
+    }
+    if code2[8] != 72 || code2[9] != 139 || code2[10] != 133 || code2[11] != 120 || code2[12] != 255 || code2[13] != 255 || code2[14] != 255 {
+        ok2 = 0;
+    }
+    if ok2 == 1 {
+        println!("PASS encoder stack_slots_disp8_disp32");
+        pass += 1;
+    } else {
+        println!("FAIL encoder stack_slots_disp8_disp32");
+        fail += 1;
+    }
+    let mut code3: Vec<i32> = Vec::new();
+    x86_mov_slot_to_reg(&mut code3, 1, X86_RAX);
+    x86_mem_rbp(&mut code3, 3, -1, X86_RAX, x86_slot_disp(2));
+    x86_mov_reg_to_slot(&mut code3, X86_RAX, 3);
+    let want3 = vec![72, 139, 69, 240, 72, 3, 69, 232, 72, 137, 69, 224];
+    let mut ok3 = 1;
+    if code3.len() != want3.len() {
+        ok3 = 0;
+    }
+    let mut j = 0;
+    while j < want3.len() && j < code3.len() {
+        if code3[j] != want3[j] {
+            ok3 = 0;
+        }
+        j += 1;
+    }
+    if ok3 == 1 {
+        println!("PASS encoder add_sequence");
+        pass += 1;
+    } else {
+        println!("FAIL encoder add_sequence");
+        fail += 1;
+    }
+
+    let mut c = 0;
+    c = check_fixture("examples/hello.fer", "hello", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("tests/fib.fer", "fib", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("tests/fizzbuzz.fer", "fizzbuzz", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("examples/wc.fer", "wc", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("tests/struct_values.fer", "struct_values", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("tests/user_enums.fer", "user_enums", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("tests/tuples.fer", "tuples", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("tests/generic_structs.fer", "generic_structs", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("tests/hashmap.fer", "hashmap", 1);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("tests/string_build.fer", "string_build", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("tests/impl_methods.fer", "impl_methods", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("tests/generics.fer", "generics", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("tests/ownership.fer", "ownership", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("tests/heap_string.fer", "heap_string", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("tests/heap_vec.fer", "heap_vec", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+    c = check_fixture("tests/heap_box.fer", "heap_box", 0);
+    if c == 0 { pass += 1; } else if c == 1 { diff += 1; } else { fail += 1; }
+
+    // Located codegen rejection: a program with no `main`
+    // must fail in codegen (the lowerer already rejects
+    // it, so this checks the lowerer's error channel
+    // instead — it must carry a location, never a bare
+    // `error: codegen:` with no file:line:col).
+    let er = lower_fixture("tests/codegen_error_loc.fer".to_string());
+    if er.ok {
+        println!("FAIL error-loc: expected a lowering error for Vec<Vec<i32>>, got ok");
+        fail += 1;
+    } else if er.err_line == 6 && er.err_col == 1 && er.err_message.contains("Vec<Vec<int>>") {
+        println!("PASS error-loc (Vec<Vec<i32>> at 6:1)");
+        pass += 1;
+    } else {
+        println!("FAIL error-loc: got '{}' at {}:{}:{}", er.err_message, er.err_file, er.err_line, er.err_col);
+        fail += 1;
+    }
+
+    println!("CODEGEN: {} passed, {} documented difference(s), {} failed", pass, diff, fail);
+    println!("Binaries written to ferra-src/codegen_out/ — run ferra-src/check_codegen_outputs.sh to compare their output against the Rust compiler's binaries.");
+    if fail > 0 {
+        return 1;
+    }
+    return 0;
+}

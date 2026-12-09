@@ -1,0 +1,61 @@
+// B0b: string building — `+` concatenation, `+=`, `push_str` /
+// `push`, `format!`, `.to_string()`, and `String` vs `&str`
+// comparison (G-08/G-09, plus the G-30 `!=` asymmetry fix).
+fn main() {
+    // `+` borrows both operands: `a` and `b` stay usable.
+    let a = String::from("hello");
+    let b = String::from(" ");
+    let c = a + b + "world";
+    println!("{}", c);
+    println!("{}", a);
+    println!("{}", b);
+    // `&str + String` and `&str + &str` also concatenate.
+    println!("{}", "foo" + String::from("bar"));
+    println!("{}", "foo" + "bar");
+
+    let mut s = String::from("a");
+    s.push_str("bc");
+    s.push('!');
+    println!("{}", s);
+    s += " more";
+    println!("{}", s);
+    let t = String::from("!");
+    s += t;
+    println!("{}", s);
+    println!("{}", t);
+
+    // `format!`: multiple args, int/bool/String/char, no args.
+    println!("{}", format!("x={} b={} s={} c={}", 42, true, "hi", 'Z'));
+    println!("{}", format!("{}-{}-{}", 1, 2, 3));
+    println!("{}", format!("no args"));
+    println!("{}", format!("{}", -7));
+    let name = String::from("ferra");
+    println!("{}", format!("hello {}", name));
+    println!("{}", name);
+    println!("{}", format!("{}{}", format!("{}{}", "x", "y"), "!"));
+
+    // `.to_string()` on int/bool/`&str`/`String`.
+    println!("{}", 42.to_string());
+    println!("{}", (-123).to_string());
+    println!("{}", 0.to_string());
+    println!("{}", true.to_string());
+    println!("{}", false.to_string());
+    println!("{}", "abc".to_string());
+    println!("{}", name.to_string());
+
+    // `String` compares with `&str` by contents, either way round.
+    println!("{}", "hello" == String::from("hello"));
+    println!("{}", String::from("hello") == "hello");
+    println!("{}", "hello" != String::from("hello"));
+    println!("{}", String::from("hello") != "world");
+
+    // Building a string byte by byte with `push`.
+    let mut built = String::from("");
+    let mut i = 0;
+    while i < 3 {
+        built.push('a');
+        i += 1;
+    }
+    println!("{}", built);
+    println!("{}", built.len());
+}

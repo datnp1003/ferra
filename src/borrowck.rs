@@ -637,6 +637,27 @@ impl<'a> BChecker<'a> {
                     match name.as_str() {
                         "println!" | "print!" => return Ty::Unit,
                         "panic!" => return Ty::Never,
+                        // B0b: `format!` builds a `String`; the
+                        // `std::fs` builtins return `Result`s (and
+                        // `std::env::args` a `Vec<String>`).
+                        "format!" => return Ty::String,
+                        "std::env::args" => {
+                            return Ty::Vec(Box::new(Ty::String));
+                        }
+                        "std::fs::read_to_string" => {
+                            return Ty::Named(
+                                "Result".to_string(),
+                                vec![Ty::String, Ty::String],
+                            );
+                        }
+                        "std::fs::write"
+                        | "std::fs::write_bytes"
+                        | "std::fs::set_executable" => {
+                            return Ty::Named(
+                                "Result".to_string(),
+                                vec![Ty::Unit, Ty::String],
+                            );
+                        }
                         "vec!" => {
                             let t = args
                                 .first()
@@ -651,6 +672,15 @@ impl<'a> BChecker<'a> {
                         // so a moved Vec is still tracked as moved.
                         "Vec::new" => {
                             return Ty::Vec(Box::new(Ty::Error));
+                        }
+                        // B0c (G-10): `HashMap::new()` has type
+                        // `HashMap<String, V>` with an unknown value
+                        // type (the type checker knows the real one).
+                        "HashMap::new" => {
+                            return Ty::Named(
+                                "HashMap".to_string(),
+                                vec![Ty::String, Ty::Error],
+                            );
                         }
                         // Phase 5a: `Box::new(v)` has type `Box<T>`.
                         "Box::new" => {
@@ -694,12 +724,45 @@ impl<'a> BChecker<'a> {
                 }
                 // Phase 5a: `.len()` on an array/String returns i32.
                 // Phase 5b: `.push()` on a Vec returns `()`.
-                if let Expr::Field { name, .. } = callee.as_ref() {
+                // B0b: the `String` methods' return types.
+                // B0c: the `HashMap` methods' return types.
+                if let Expr::Field { base, name } = callee.as_ref() {
                     if name == "len" {
                         return Ty::Int(crate::typecheck::IntTy::I32);
                     }
-                    if name == "push" {
+                    if name == "push" || name == "push_str" || name == "insert" {
                         return Ty::Unit;
+                    }
+                    if name == "remove" {
+                        return Ty::Bool;
+                    }
+                    if name == "get" {
+                        let bt = strip_refs(self.expr_ty(base));
+                        return match bt {
+                            Ty::Named(n, a)
+                                if n == "HashMap" && a.len() == 2 =>
+                            {
+                                Ty::Named("Option".to_string(), vec![a[1].clone()])
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if matches!(
+                        name.as_str(),
+                        "is_empty" | "starts_with" | "ends_with" | "contains"
+                    ) {
+                        return Ty::Bool;
+                    }
+                    if name == "find" {
+                        return Ty::Int(crate::typecheck::IntTy::I32);
+                    }
+                    if matches!(name.as_str(), "trim" | "trim_start" | "trim_end")
+                        || name == "to_string"
+                    {
+                        return Ty::String;
+                    }
+                    if name == "split" {
+                        return Ty::Vec(Box::new(Ty::String));
                     }
                 }
                 Ty::Error
@@ -785,6 +848,12 @@ impl<'a> BChecker<'a> {
                     "Result" if args.len() == 2 => Ty::Named(
                         "Result".to_string(),
                         vec![self.resolve_ast_ty(&args[0]), self.resolve_ast_ty(&args[1])],
+                    ),
+                    // B0c (G-10): `HashMap<String, V>` (only used
+                    // for `as` casts, like the other arms here).
+                    "HashMap" if args.len() == 2 => Ty::Named(
+                        "HashMap".to_string(),
+                        vec![Ty::String, self.resolve_ast_ty(&args[1])],
                     ),
                     _ => {
                         if self.info.structs.contains_key(name)
@@ -1295,7 +1364,18 @@ impl<'a> BChecker<'a> {
             Expr::Call { callee, args } => {
                 if let Expr::Ident(name) = callee.as_ref() {
                     match name.as_str() {
-                        "println!" | "print!" | "panic!" | "String::from" => {
+                        "println!" | "print!" | "panic!" | "String::from"
+                        | "format!" => {
+                            return vec![];
+                        }
+                        "std::env::args"
+                        | "std::fs::read_to_string"
+                        | "std::fs::write"
+                        | "std::fs::write_bytes"
+                        | "std::fs::set_executable" => {
+                            // B0b: these return owned values (or
+                            // `()`) that borrow from nothing local;
+                            // their arguments are only read.
                             return vec![];
                         }
                         "vec!" => {
@@ -2617,16 +2697,33 @@ impl<'a> BChecker<'a> {
     }
 
     /// Type of the field `name` of the value `base` (struct field or
-    /// tuple element), or `Ty::Error` when unknown.
+    /// tuple element), or `Ty::Error` when unknown. B0a: a generic
+    /// struct's field types mention its parameters, so substitute
+    /// the concrete arguments — `Pair<i32>` has field `a: i32`
+    /// (Copy), not `a: T` (which would wrongly move the whole
+    /// struct on a field read).
     fn field_ty(&self, base: &Expr, name: &str) -> Ty {
         let bt = strip_refs(self.expr_ty(base));
         match bt {
-            Ty::Named(sname, _) => self
+            Ty::Named(sname, args) => self
                 .info
                 .structs
                 .get(&sname)
                 .and_then(|fields| {
-                    fields.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone())
+                    fields.iter().find(|(n, _)| n == name).map(|(_, t)| {
+                        if args.is_empty() {
+                            t.clone()
+                        } else if let Some(params) = self.info.generic_structs.get(&sname) {
+                            let bindings: HashMap<String, Ty> = params
+                                .iter()
+                                .cloned()
+                                .zip(args.iter().cloned())
+                                .collect();
+                            crate::typecheck::subst_ty(t, &bindings)
+                        } else {
+                            t.clone()
+                        }
+                    })
                 })
                 .unwrap_or(Ty::Error),
             Ty::Tuple(elems) => name
@@ -2668,6 +2765,26 @@ impl<'a> BChecker<'a> {
                     }
                     return Ok(());
                 }
+                // B0b: `format!` only reads its arguments, and the
+                // `std::fs` / `std::env` builtins only read theirs
+                // (a `write` does not move its content, so the
+                // content stays usable afterwards).
+                "format!" => {
+                    for arg in args {
+                        self.check_expr(arg, Ctx::Read, Dest::Transient)?;
+                    }
+                    return Ok(());
+                }
+                "std::env::args"
+                | "std::fs::read_to_string"
+                | "std::fs::write"
+                | "std::fs::write_bytes"
+                | "std::fs::set_executable" => {
+                    for arg in args {
+                        self.check_expr(arg, Ctx::Read, Dest::Transient)?;
+                    }
+                    return Ok(());
+                }
                 "Some" | "Ok" | "Err" => {
                     for arg in args {
                         self.check_expr(arg, Ctx::Move, dest)?;
@@ -2701,8 +2818,22 @@ impl<'a> BChecker<'a> {
         // Phase 5b: `v.push(x)` mutates the Vec in place (it may
         // realloc), so the base is a *write* use: it conflicts with
         // any live borrow of the Vec, and with a moved Vec. In the
-        // Analyze pass only the uses are recorded.
+        // Analyze pass only the uses are recorded. B0b: the same
+        // holds for `s.push_str(x)` / `s.push(c)` on a `String`
+        // (the argument is only read, not moved).
         if let Expr::Field { base, name } = callee {
+            if name == "push_str" {
+                for arg in args {
+                    self.check_expr(arg, Ctx::Read, Dest::Transient)?;
+                }
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                if self.mode == Mode::Check {
+                    let res = self.resolve_place(base);
+                    self.check_place_intermediates(&res)?;
+                    self.check_place_roots(&res.roots, UseKind::Write)?;
+                }
+                return Ok(());
+            }
             if name == "push" {
                 for arg in args {
                     self.check_expr(arg, Ctx::Move, Dest::Transient)?;
@@ -2713,6 +2844,42 @@ impl<'a> BChecker<'a> {
                     self.check_place_intermediates(&res)?;
                     self.check_place_roots(&res.roots, UseKind::Write)?;
                 }
+                return Ok(());
+            }
+            // B0c (G-10): `m.insert(k, v)` moves the key and the
+            // value into the map and writes the map (it may grow);
+            // `m.remove(k)` only reads the key but writes the map
+            // (tombstone + length); `m.get(k)` / `m.contains(k)`
+            // only read both.
+            if name == "insert" {
+                for arg in args {
+                    self.check_expr(arg, Ctx::Move, Dest::Transient)?;
+                }
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                if self.mode == Mode::Check {
+                    let res = self.resolve_place(base);
+                    self.check_place_intermediates(&res)?;
+                    self.check_place_roots(&res.roots, UseKind::Write)?;
+                }
+                return Ok(());
+            }
+            if name == "remove" {
+                for arg in args {
+                    self.check_expr(arg, Ctx::Read, Dest::Transient)?;
+                }
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                if self.mode == Mode::Check {
+                    let res = self.resolve_place(base);
+                    self.check_place_intermediates(&res)?;
+                    self.check_place_roots(&res.roots, UseKind::Write)?;
+                }
+                return Ok(());
+            }
+            if name == "get" || name == "contains" {
+                for arg in args {
+                    self.check_expr(arg, Ctx::Read, Dest::Transient)?;
+                }
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
                 return Ok(());
             }
         }
@@ -2759,6 +2926,65 @@ mod tests {
                 e.message
             ),
         }
+    }
+
+    // B0c (G-10): a `HashMap` key moves into the map, and the map
+    // cannot be mutated while borrowed.
+    #[test]
+    fn hashmap_key_moves_and_mutation_conflicts_with_borrow() {
+        assert_borrow_ok(
+            r#"
+fn main() {
+    let mut m: HashMap<String, i32> = HashMap::new();
+    m.insert("a", 1);
+    let k = String::from("b");
+    m.insert(k, 2);
+    match m.get("b") {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    println!("{}", m.len());
+}
+"#,
+        );
+        // Reading through `get` does not move the key.
+        assert_borrow_ok(
+            r#"
+fn main() {
+    let mut m: HashMap<String, i32> = HashMap::new();
+    m.insert("a", 1);
+    let k = String::from("a");
+    match m.get(k) {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    println!("{}", k);
+}
+"#,
+        );
+        assert_borrow_err(
+            r#"
+fn main() {
+    let mut m: HashMap<String, i32> = HashMap::new();
+    let k = String::from("a");
+    m.insert(k, 1);
+    println!("{}", k);
+}
+"#,
+            "moved",
+        );
+        assert_borrow_err(
+            r#"
+fn main() {
+    let mut m: HashMap<String, i32> = HashMap::new();
+    m.insert("a", 1);
+    let r = &m;
+    m.insert("b", 2);
+    println!("{}", r.len());
+}
+"#,
+            "cannot assign to `m` because it is borrowed",
+        );
     }
 
     // ---------- Phase 7 ----------

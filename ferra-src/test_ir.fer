@@ -1,0 +1,272 @@
+// B6 test driver: the Ferra IR lowerer + optimiser, checked
+// against the Rust compiler's `--dump-ir` oracle.
+//
+// Usage: `ferra run ferra-src/test_ir.fer` (from the repo root).
+// Prints PASS / FAIL / DIFF-EXPECTED per case and a summary.
+// Exit code 0 means every case passed or differs only in a
+// documented way; 1 means an unexpected failure.
+//
+// Oracle snapshots live in `ferra-src/ir_oracle/` (generated
+// with `ferra check <file> --dump-ir` on the frozen Rust
+// compiler; each file ends with the trailing `ok: ...` line,
+// which is stripped before comparing).
+//
+// Known systematic difference (see the header of
+// `ir_lower.fer`): `tests/hashmap.fer` does NOT match the
+// oracle byte-for-byte. Rust lowers maps with FNV-1a (whose
+// 64-bit constants do not fit this IR's `i32` `Const`), a
+// `h & (cap - 1)` bucket index, and 1-based entry indices
+// with a `live` tombstone vector; the Ferra lowerer uses
+// djb2, `h % cap`, and a -1 empty sentinel. Same box layout
+// and API, different emitted code, so that fixture is
+// reported as DIFF-EXPECTED rather than PASS.
+mod modules_loader;
+mod types_typecheck;
+mod expand_expand;
+mod borrowck_borrowck;
+mod ir_lower;
+mod ir_opt;
+
+// Strip the trailing `ok: ...` line from an oracle snapshot
+// (the file ends with a newline; the result keeps the newline
+// that ends the last IR line).
+fn strip_ok_line(s: &str) -> String {
+    let n = s.len();
+    let mut out = String::from("");
+    if n == 0 {
+        // (A plain `return out` here is treated as a move by
+        // the flow-insensitive borrow checker and would reject
+        // the use below.)
+        return String::from("");
+    }
+    let mut prev = 0;
+    let mut cur = 0;
+    let mut i = 0;
+    while i < n {
+        if s[i] == '\n' {
+            prev = cur;
+            cur = i + 1;
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < prev {
+        out.push(s[j]);
+        j += 1;
+    }
+    return out;
+}
+
+// An empty program to fill failed results (each by-value
+// argument needs its own Vec; a fresh one is built per
+// call site, since the borrow checker treats a move in one
+// branch as a move everywhere).
+fn empty_program() -> IrProgram {
+    let e_names: Vec<String> = Vec::new();
+    let e_meta: Vec<i32> = Vec::new();
+    let e_fch: Vec<i32> = Vec::new();
+    let e_fstrs: Vec<String> = Vec::new();
+    let e_ins: Vec<i32> = Vec::new();
+    let e_ich: Vec<i32> = Vec::new();
+    let e_cnames: Vec<String> = Vec::new();
+    let e_irt: Vec<i32> = Vec::new();
+    let e_irch: Vec<i32> = Vec::new();
+    let e_iss: Vec<String> = Vec::new();
+    let e_strs: Vec<String> = Vec::new();
+    return ir_program_new(e_names, e_meta, e_fch, e_fstrs, e_ins, e_ich, e_cnames, e_irt, e_irch, e_iss, e_strs);
+}
+
+// Lower one fixture through load / expand / typecheck /
+// borrowck / ir_lower. On any earlier failure, returns a
+// failed `IrLowerResult` carrying that stage's error.
+fn lower_fixture(path: String) -> IrLowerResult {
+    let prog = loader_load_program(format!("{}", path));
+    if !prog.ok {
+        let em = format!("{}", prog.err_message);
+        let ef = format!("{}", prog.err_file);
+        return ir_lower_result_new(false, em, ef, prog.err_line, prog.err_col, empty_program());
+    }
+    let expanded = expand_program(&prog);
+    let info = typecheck_check_with_info(&prog);
+    if !info.ok {
+        let em = format!("typecheck failed: {}", info.err_message);
+        let ef = format!("{}", info.err_file);
+        return ir_lower_result_new(false, em, ef, info.err_line, info.err_col, empty_program());
+    }
+    let bc = borrowck_check(&expanded, &info);
+    if !bc.ok {
+        let em = format!("borrowck failed: {}", bc.err_message);
+        let ef = format!("{}", bc.err_file);
+        return ir_lower_result_new(false, em, ef, bc.err_line, bc.err_col, empty_program());
+    }
+    return ir_lower(&prog, &info);
+}
+
+// Compare one fixture's printed IR against its oracle
+// snapshot. Returns 0 (PASS), 1 (DIFF-EXPECTED) or 2 (FAIL).
+fn check_fixture(path: &str, oracle: &str, expected_diff: i32) -> i32 {
+    let r = lower_fixture(format!("{}", path));
+    if !r.ok {
+        println!("FAIL {}: lower failed: {} at {}:{}:{}", path, r.err_message, r.err_file, r.err_line, r.err_col);
+        return 2;
+    }
+    // `ir_print` has no trailing newline; the oracle snapshot
+    // does (one per line, including the last IR line).
+    let text = format!("{}\n", ir_print(&r.prog));
+    let oracle_path = format!("ferra-src/ir_oracle/{}.txt", oracle);
+    let read = std::fs::read_to_string(&oracle_path);
+    let mut snap = String::from("");
+    let mut read_ok = 0;
+    match read {
+        Ok(t) => {
+            snap = format!("{}", t);
+            read_ok = 1;
+        }
+        Err(e) => {
+            println!("FAIL {}: cannot read oracle {}: {}", path, oracle_path, e);
+        }
+    }
+    if read_ok == 0 {
+        return 2;
+    }
+    let want = strip_ok_line(&snap);
+    if text == want {
+        println!("PASS {}", path);
+        return 0;
+    }
+    if expected_diff == 1 {
+        println!("DIFF-EXPECTED {} (documented: HashMap hash/bucket/find shape differs from the Rust oracle)", path);
+        return 1;
+    }
+    println!("FAIL {}: printed IR differs from oracle {}", path, oracle_path);
+    return 2;
+}
+
+fn main() -> i32 {
+    let mut pass = 0;
+    let mut diff = 0;
+    let mut fail = 0;
+    let mut code = 0;
+    code = check_fixture("examples/hello.fer", "examples_hello.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/fib.fer", "tests_fib.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/fizzbuzz.fer", "tests_fizzbuzz.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/const_fold.fer", "tests_const_fold.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/struct_values.fer", "tests_struct_values.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/tuples.fer", "tests_tuples.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/generic_structs.fer", "tests_generic_structs.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/user_enums.fer", "tests_user_enums.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/string_build.fer", "tests_string_build.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/string_methods.fer", "tests_string_methods.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/impl_methods.fer", "tests_impl_methods.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/generics.fer", "tests_generics.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/ownership.fer", "tests_ownership.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/heap_string.fer", "tests_heap_string.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/heap_vec.fer", "tests_heap_vec.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/heap_box.fer", "tests_heap_box.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("examples/wc.fer", "examples_wc.fer", 0);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+    code = check_fixture("tests/hashmap.fer", "tests_hashmap.fer", 1);
+    if code == 0 { pass += 1; } else if code == 1 { diff += 1; } else { fail += 1; }
+
+    // Constant folding: `1+2*3` folds to 7, `1/0` is NOT
+    // folded (the division stays, so it still panics 101).
+    let fr = lower_fixture("tests/ir_fold_cases.fer".to_string());
+    if !fr.ok {
+        println!("FAIL const-fold: lower failed: {} at {}:{}:{}", fr.err_message, fr.err_file, fr.err_line, fr.err_col);
+        fail += 1;
+    } else {
+        let opt = ir_optimise(&fr.prog);
+        let otext = ir_print(&opt);
+        let mut ok_fold = 0;
+        if otext.contains("= 7") {
+            ok_fold = 1;
+        }
+        let mut ok_div = 0;
+        if otext.contains(" / ") {
+            ok_div = 1;
+        }
+        let mut no_mul = 1;
+        if otext.contains(" * ") {
+            no_mul = 0;
+        }
+        if ok_fold == 1 && ok_div == 1 && no_mul == 1 {
+            println!("PASS const-fold (1+2*3 -> 7, 1/0 still a division)");
+            pass += 1;
+        } else {
+            println!("FAIL const-fold: folded={} div-kept={} no-mul={}", ok_fold, ok_div, no_mul);
+            fail += 1;
+        }
+    }
+
+    // Generic monomorphisation: two `id` call sites give two
+    // instantiations, plus the other generic fns.
+    let gr = lower_fixture("tests/generics.fer".to_string());
+    if !gr.ok {
+        println!("FAIL mono: lower failed: {} at {}:{}:{}", gr.err_message, gr.err_file, gr.err_line, gr.err_col);
+        fail += 1;
+    } else {
+        let gtext = ir_print(&gr.prog);
+        let mut ok_mono = 1;
+        if !gtext.contains("fn __mono_id_i32(") {
+            ok_mono = 0;
+        }
+        if !gtext.contains("fn __mono_id_String(") {
+            ok_mono = 0;
+        }
+        if !gtext.contains("fn __mono_id_Vec_i32(") {
+            ok_mono = 0;
+        }
+        if !gtext.contains("fn __mono_wrap_i32(") {
+            ok_mono = 0;
+        }
+        if !gtext.contains("fn __mono_first_bool_bool(") {
+            ok_mono = 0;
+        }
+        if !gtext.contains("fn __mono_count_i32_i32(") {
+            ok_mono = 0;
+        }
+        if ok_mono == 1 {
+            println!("PASS mono (id<i32>, id<String>, wrap<i32>, first<bool,bool>, count<i32,i32>)");
+            pass += 1;
+        } else {
+            println!("FAIL mono: a monomorphised fn is missing from the IR");
+            fail += 1;
+        }
+    }
+
+    // Located error: `Vec<Vec<i32>>` fails at the statement's
+    // line (6), column 1 (B0c G-35).
+    let er = lower_fixture("tests/codegen_error_loc.fer".to_string());
+    if er.ok {
+        println!("FAIL error-loc: expected a lowering error for Vec<Vec<i32>>, got ok");
+        fail += 1;
+    } else if er.err_line == 6 && er.err_col == 1 && er.err_message.contains("Vec<Vec<int>>") {
+        println!("PASS error-loc (Vec<Vec<i32>> at 6:1)");
+        pass += 1;
+    } else {
+        println!("FAIL error-loc: got '{}' at {}:{}:{}", er.err_message, er.err_file, er.err_line, er.err_col);
+        fail += 1;
+    }
+
+    println!("IR: {} passed, {} documented difference(s), {} failed", pass, diff, fail);
+    if fail > 0 {
+        return 1;
+    }
+    return 0;
+}

@@ -1,0 +1,4 @@
+// Synthetic: unknown variable.
+fn main() {
+    let x = nosuchvar;
+}

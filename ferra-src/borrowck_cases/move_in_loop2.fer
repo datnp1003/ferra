@@ -1,0 +1,9 @@
+fn main() {
+    let mut s = String::from("hi");
+    let mut i = 0;
+    while i < 3 {
+        let t = s;
+        i += 1;
+    }
+    println!("{}", s);
+}

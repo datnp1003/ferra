@@ -1,0 +1,138 @@
+str .Lstr0 = "hi" (2 bytes)
+str .Lstr1 = "yo" (2 bytes)
+str .Lstr2 = "x" (1 bytes)
+fn sum_pair(p: Pair<int> in t0) -> int:
+    t2 = t0
+    t0 = *(t2 + 0)
+    t1 = *(t2 + -8)
+    t3 = t0 + t1
+    return t3
+    t4 = 0
+    return t4
+fn make_pair(a: int in t1, b: int in t2) -> Pair<int> (ret_ptr in t0):
+    t3 = t1
+    t4 = t2
+    *(t0 + 0) = t3
+    *(t0 + -8) = t4
+    return
+    t5 = 0
+    *(t0 + 0) = t5
+    t6 = 0
+    *(t0 + -8) = t6
+    return
+fn main() -> ():
+    t0 = 1
+    t1 = 2
+    t2 = t0
+    t3 = t1
+    t4 = t2
+    t5 = t3
+    t6 = t4 + t5
+    print[stdout] int t6
+    print[stdout] newline
+    t7 = 0
+    t8 = 20
+    t9 = 10
+    t11 = t8
+    t10 = t9
+    t12 = t10
+    t13 = t11
+    t14 = &t12
+    t15 = call sum_pair(t14)
+    print[stdout] int t15
+    print[stdout] newline
+    t16 = 0
+    t17 = 3
+    t18 = 4
+    t21 = &t19
+    call make_pair(t17, t18, t21)
+    t22 = t19
+    t23 = t20
+    t24 = t22 * t23
+    print[stdout] int t24
+    print[stdout] newline
+    t25 = 0
+    t26 = addr .Lstr0
+    t27 = String::from(t26)
+    t28 = addr .Lstr1
+    t29 = String::from(t28)
+    t30 = t27
+    t31 = t29
+    t32 = t30
+    t33 = t31
+    print[stdout] str t32
+    print[stdout] newline
+    t34 = 0
+    print[stdout] str t33
+    print[stdout] newline
+    t35 = 0
+    t36 = Vec::new()
+    t37 = 1
+    t36.push(t37)
+    t38 = 2
+    t36.push(t38)
+    t39 = Vec::new()
+    t40 = 3
+    t39.push(t40)
+    t41 = t36
+    t42 = t39
+    t43 = t41
+    t44 = t42
+    t45 = 0
+    t46 = &t43[t45] (vec)
+    t47 = *t46
+    t48 = 0
+    t49 = &t44[t48] (vec)
+    t50 = *t49
+    t51 = t47 + t50
+    print[stdout] int t51
+    print[stdout] newline
+    t52 = 0
+    t53 = 1
+    t54 = 2
+    t55 = t53
+    t56 = t54
+    t57 = 3
+    t58 = 4
+    t59 = t57
+    t60 = t58
+    t61 = t55
+    t62 = t56
+    t63 = t59
+    t64 = t60
+    t65 = t61
+    t66 = t62
+    t67 = t63
+    t68 = t64
+    t69 = t65 + t68
+    print[stdout] int t69
+    print[stdout] newline
+    t70 = 0
+    t71 = 7
+    t72 = 42
+    t73 = t71
+    t74 = t72
+    t75 = t73
+    t76 = t74
+    t77 = t75 + t76
+    print[stdout] int t77
+    print[stdout] newline
+    t78 = 0
+    t79 = 1
+    t80 = addr .Lstr2
+    t81 = String::from(t80)
+    t82 = t79
+    t83 = t81
+    t84 = t82
+    t85 = t83
+    print[stdout] str t85
+    print[stdout] newline
+    t86 = 0
+    drop[String] t85
+    drop[Vec] t44
+    drop[Vec] t43
+    drop[String] t33
+    drop[String] t32
+    return
+
+ok: parsed 5 items, typechecked ok, borrowchecked ok

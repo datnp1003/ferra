@@ -1,0 +1,6 @@
+// Synthetic: `?` in main (which returns ()).
+fn main() {
+    let r: Result<i32, String> = Ok(1);
+    let x = r?;
+    println!("{}", x);
+}

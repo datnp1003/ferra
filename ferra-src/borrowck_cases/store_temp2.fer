@@ -1,0 +1,4 @@
+fn main() {
+    let r = &vec![1, 2];
+    println!("{}", r[0]);
+}

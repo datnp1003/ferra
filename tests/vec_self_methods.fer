@@ -1,0 +1,81 @@
+// B0c (G-29): `&self` / `&mut self` methods on `Vec<T>`.
+//
+// Before B0c, autoref in `expand.rs` produced `&v`, which the type
+// checker always read as `&[T]`, so a `&self` method on a `Vec`
+// failed with "expected `&Vec<i32>`, found `&[i32]`". Now `&v` is a
+// `&Vec<T>` when the context expects one (a method receiver, a
+// `&Vec<T>` parameter, a `&Vec<T>` annotation), and a `&Vec<T>`
+// coerces to a `&[T]` where a slice is expected.
+fn sum_slice(s: &[i32]) -> i32 {
+    let mut t = 0;
+    for x in s {
+        t += x;
+    }
+    t
+}
+
+fn first_of(v: &Vec<i32>) -> i32 {
+    v[0]
+}
+
+fn bump(v: &mut Vec<i32>) {
+    v.push(7);
+}
+
+impl Vec<i32> {
+    fn first(&self) -> i32 {
+        self[0]
+    }
+    fn count(&self) -> i32 {
+        self.len()
+    }
+    fn total_self(&self) -> i32 {
+        let mut t = 0;
+        for x in self {
+            t += x;
+        }
+        t
+    }
+    // A `&Vec<T>` receiver coerces to `&[T]` for a slice parameter.
+    fn total_slice(&self) -> i32 {
+        sum_slice(self)
+    }
+    fn set_first(&mut self, x: i32) {
+        self[0] = x;
+    }
+    fn append(&mut self, x: i32) {
+        self.push(x);
+    }
+    fn append_two(&mut self, a: i32, b: i32) {
+        self.push(a);
+        self.push(b);
+    }
+}
+
+impl Vec<String> {
+    fn first_str_len(&self) -> i32 {
+        self[0].len()
+    }
+}
+
+fn main() {
+    let mut v = vec![10, 20, 30];
+    println!("{}", v.first());
+    println!("{}", v.count());
+    println!("{}", v.total_self());
+    println!("{}", v.total_slice());
+    v.set_first(99);
+    println!("{}", v[0]);
+    v.append(40);
+    v.append_two(50, 60);
+    println!("{}", v.len());
+    println!("{}", v[5]);
+    println!("{}", v.total_self());
+    let mut w = vec![5, 6];
+    println!("{}", first_of(&w));
+    bump(&mut w);
+    println!("{}", w.len());
+    println!("{}", w[2]);
+    let ws = vec![String::from("ab"), String::from("cd")];
+    println!("{}", ws.first_str_len());
+}

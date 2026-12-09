@@ -374,13 +374,29 @@ fn rewrite_expr(e: &mut Expr, methods: &HashMap<String, (String, SelfKind)>) {
                 rewrite_expr(a, methods);
             }
             // `recv.method(args)` -> `__method_T_method(recv, args)`,
-            // unless it is a builtin (`.len()` / `.push()`) or an
-            // unknown method (left for the type checker to report).
+            // unless it is a builtin (`.len()` / `.push()` / the B0b
+            // `String` methods) or an unknown method (left for the
+            // type checker to report).
             // A `&self` / `&mut self` method auto-borrows the
             // receiver, as in Rust; a receiver that is already a
             // reference is not auto-dereferenced in v1.0.
             if let Expr::Field { base, name } = callee.as_mut() {
-                if name != "len" && name != "push" {
+                if !matches!(
+                    name.as_str(),
+                    "len"
+                        | "push"
+                        | "push_str"
+                        | "is_empty"
+                        | "starts_with"
+                        | "ends_with"
+                        | "contains"
+                        | "find"
+                        | "trim"
+                        | "trim_start"
+                        | "trim_end"
+                        | "split"
+                        | "to_string"
+                ) {
                     if let Some((mangled, kind)) = methods.get(name.as_str()) {
                         let recv = std::mem::replace(
                             base.as_mut(),

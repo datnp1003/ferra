@@ -1,0 +1,296 @@
+// ir/opt.fer  (STRUCTURE.md §1.2, §1.4, §5 step B6)
+//
+// The IR optimiser: one pass, `IrProgram -> IrProgram`, run
+// between lowering and codegen. v1.0 scope is exactly the Rust
+// behaviour: constant folding of integer literals
+// (`1 + 2 * 3` folds to `7`); division/modulo by zero is never
+// folded, so the runtime panic still fires. Dead-code
+// elimination and register allocation are explicitly *not* in
+// v1.0 and are not added here.
+//
+// METHOD: per function, track which temps hold a known
+// constant (`known_val` / `known_flag`, indexed by temp).
+// A `Bin` whose two operands are both known folds to a
+// `Const` — except `Div`/`Mod` by zero (left unfolded, and
+// the destination is marked unknown, so a later use still
+// computes the division at runtime and panics with exit
+// 101). A `Un` (`Neg` / `NotBool` / `NotInt`) on a known
+// constant folds the same way. A `Copy` propagates a known
+// constant. Any other definition of a temp marks it unknown.
+// The pass rewrites instruction rows in place (via
+// `ir_ins_set`) on a local copy of the arenas and assembles
+// a fresh `IrProgram`; it never mutates the input program's
+// fields (BUG-4: no `Vec::push` on a struct's `Vec` field).
+
+mod ir_ir;
+
+// Fold one binary operation on two known constants.
+// Returns (folded, value): `folded == 0` means "do not fold"
+// (division/modulo by zero — the runtime panic must still
+// fire; also `StrEq`/`StrNe`, which never have known
+// integer operands).
+pub fn ir_opt_const_binop(op: i32, l: i32, r: i32) -> i32 {
+    if op == IR_BIN_ADD {
+        return l + r;
+    }
+    if op == IR_BIN_SUB {
+        return l - r;
+    }
+    if op == IR_BIN_MUL {
+        return l * r;
+    }
+    if op == IR_BIN_DIV {
+        if r == 0 {
+            return 0;
+        }
+        return l / r;
+    }
+    if op == IR_BIN_MOD {
+        if r == 0 {
+            return 0;
+        }
+        return l % r;
+    }
+    if op == IR_BIN_EQ {
+        if l == r {
+            return 1;
+        }
+        return 0;
+    }
+    if op == IR_BIN_NE {
+        if l != r {
+            return 1;
+        }
+        return 0;
+    }
+    if op == IR_BIN_LT {
+        if l < r {
+            return 1;
+        }
+        return 0;
+    }
+    if op == IR_BIN_LE {
+        if l <= r {
+            return 1;
+        }
+        return 0;
+    }
+    if op == IR_BIN_GT {
+        if l > r {
+            return 1;
+        }
+        return 0;
+    }
+    if op == IR_BIN_GE {
+        if l >= r {
+            return 1;
+        }
+        return 0;
+    }
+    if op == IR_BIN_BITAND {
+        return l & r;
+    }
+    if op == IR_BIN_BITOR {
+        return l | r;
+    }
+    if op == IR_BIN_BITXOR {
+        return l ^ r;
+    }
+    if op == IR_BIN_SHL {
+        return l << r;
+    }
+    if op == IR_BIN_SHR {
+        return l >> r;
+    }
+    return 0;
+}
+
+// True when `op` may be folded (Div/Mod by zero and the
+// string comparisons may not).
+pub fn ir_opt_binop_foldable(op: i32, r: i32) -> bool {
+    if op == IR_BIN_STREQ || op == IR_BIN_STRNE {
+        return false;
+    }
+    if op == IR_BIN_DIV || op == IR_BIN_MOD {
+        if r == 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Copy a Vec<i32> element-wise into a fresh local.
+pub fn ir_opt_copy_i32(v: &Vec<i32>) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        out.push(v[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// Copy a Vec<String> element-wise into a fresh local
+// (copies via `format!`, BUG-2).
+pub fn ir_opt_copy_str(v: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        out.push(format!("{}", v[i]));
+        i += 1;
+    }
+    return out;
+}
+
+// The optimisation pass: constant folding, as above.
+pub fn ir_optimise(prog: &IrProgram) -> IrProgram {
+    let mut fn_names: Vec<String> = ir_opt_copy_str(&prog.fn_names);
+    let mut fn_meta: Vec<i32> = ir_opt_copy_i32(&prog.fn_meta);
+    let mut fnch: Vec<i32> = ir_opt_copy_i32(&prog.fnch);
+    let mut fn_strs: Vec<String> = ir_opt_copy_str(&prog.fn_strs);
+    let mut ins: Vec<i32> = ir_opt_copy_i32(&prog.ins);
+    let mut ich: Vec<i32> = ir_opt_copy_i32(&prog.ich);
+    let mut call_names: Vec<String> = ir_opt_copy_str(&prog.call_names);
+    let mut irt: Vec<i32> = ir_opt_copy_i32(&prog.irt);
+    let mut irch: Vec<i32> = ir_opt_copy_i32(&prog.irch);
+    let mut iss: Vec<String> = ir_opt_copy_str(&prog.iss);
+    let mut strs: Vec<String> = ir_opt_copy_str(&prog.strs);
+
+    let mut f = 0;
+    while f < fn_names.len() {
+        let base = f * IR_FN_STRIDE;
+        let ins_start = fn_meta[base + 2];
+        let ins_len = fn_meta[base + 3];
+        let ntemps = fn_meta[base + 4];
+        let mut known_val: Vec<i32> = Vec::new();
+        let mut known_flag: Vec<i32> = Vec::new();
+        let mut t = 0;
+        while t < ntemps {
+            known_val.push(0);
+            known_flag.push(0);
+            t += 1;
+        }
+        let mut j = 0;
+        while j < ins_len {
+            let row = ins_start + j;
+            let kind = ir_ins_kind(&ins, row);
+            let dest = ir_ins_dest(&ins, row);
+            // B7 FIX (B6 bug, found by end-to-end codegen
+            // testing in B7 — minimal repro:
+            // `for i in 1..6 { println!("{}", i); }` printed
+            // `1, 2, 2, 2, ...` forever from the Ferra-built
+            // binary, while the Rust-built binary prints
+            // `1..5`). The single forward pass below tracked
+            // a temp as a known constant from its
+            // initialisation and never invalidated it across
+            // a jump target: the loop variable `t2` stayed
+            // "known = 1" (from `t2 = t0`, `t0 = 1`) inside
+            // the loop, so `t2 = t2 + 1` folded to the
+            // constant `2` and `t2 < 6` folded to constant
+            // `1` — the loop could never advance or exit.
+            // A label is a merge point: control can arrive
+            // there from a back edge (or another branch)
+            // carrying a different value for any temp, so
+            // every known constant is forgotten at every
+            // label and at every jump (a jump's fall-through
+            // successor is only reachable via a label,
+            // which clears anyway; clearing at the jump too
+            // keeps the invariant local to this loop). This
+            // is deliberately conservative: straight-line
+            // folding (`1 + 2 * 3` -> `7`) is unaffected,
+            // and observable behaviour is unchanged — the
+            // Rust compiler does not fold across a
+            // back-edge either.
+            if kind == IR_LABEL || kind == IR_JUMP || kind == IR_JUMPIF || kind == IR_JUMPIFNOT {
+                let mut u = 0;
+                while u < ntemps {
+                    known_flag[u] = 0;
+                    u += 1;
+                }
+            }
+            if kind == IR_CONST {
+                if dest >= 0 && dest < ntemps {
+                    known_val[dest] = ir_ins_a(&ins, row);
+                    known_flag[dest] = 1;
+                }
+            } else if kind == IR_COPY {
+                let src = ir_ins_a(&ins, row);
+                if dest >= 0 && dest < ntemps {
+                    if src >= 0 && src < ntemps && known_flag[src] == 1 {
+                        known_val[dest] = known_val[src];
+                        known_flag[dest] = 1;
+                    } else {
+                        known_flag[dest] = 0;
+                    }
+                }
+            } else if kind == IR_BIN {
+                let op = ir_ins_a(&ins, row);
+                let lhs = ir_ins_b(&ins, row);
+                let rhs = ir_ins_c(&ins, row);
+                let mut folded = 0;
+                let mut val = 0;
+                if lhs >= 0 && lhs < ntemps && rhs >= 0 && rhs < ntemps && known_flag[lhs] == 1 && known_flag[rhs] == 1 {
+                    if ir_opt_binop_foldable(op, known_val[rhs]) {
+                        val = ir_opt_const_binop(op, known_val[lhs], known_val[rhs]);
+                        folded = 1;
+                    }
+                }
+                if folded == 1 {
+                    ir_ins_set(&mut ins, row, 0, IR_CONST);
+                    ir_ins_set(&mut ins, row, 2, val);
+                    ir_ins_set(&mut ins, row, 3, -1);
+                    ir_ins_set(&mut ins, row, 4, -1);
+                    if dest >= 0 && dest < ntemps {
+                        known_val[dest] = val;
+                        known_flag[dest] = 1;
+                    }
+                } else if dest >= 0 && dest < ntemps {
+                    known_flag[dest] = 0;
+                }
+            } else if kind == IR_UN {
+                let op = ir_ins_a(&ins, row);
+                let src = ir_ins_b(&ins, row);
+                let mut folded = 0;
+                let mut val = 0;
+                if src >= 0 && src < ntemps && known_flag[src] == 1 {
+                    if op == IR_UN_NEG {
+                        val = 0 - known_val[src];
+                        folded = 1;
+                    } else if op == IR_UN_NOTBOOL {
+                        if known_val[src] == 0 {
+                            val = 1;
+                        } else {
+                            val = 0;
+                        }
+                        folded = 1;
+                    } else if op == IR_UN_NOTINT {
+                        val = 0 - known_val[src] - 1;
+                        folded = 1;
+                    }
+                }
+                if folded == 1 {
+                    ir_ins_set(&mut ins, row, 0, IR_CONST);
+                    ir_ins_set(&mut ins, row, 2, val);
+                    ir_ins_set(&mut ins, row, 3, -1);
+                    if dest >= 0 && dest < ntemps {
+                        known_val[dest] = val;
+                        known_flag[dest] = 1;
+                    }
+                } else if dest >= 0 && dest < ntemps {
+                    known_flag[dest] = 0;
+                }
+            } else {
+                // Any other instruction that defines a temp
+                // makes it unknown. (Drop/Print/Store/VecPush
+                // carry their temp in slot b or a with dest -1;
+                // they define nothing.)
+                if dest >= 0 && dest < ntemps {
+                    known_flag[dest] = 0;
+                }
+            }
+            j += 1;
+        }
+        f += 1;
+    }
+    return ir_program_new(fn_names, fn_meta, fnch, fn_strs, ins, ich, call_names, irt, irch, iss, strs);
+}

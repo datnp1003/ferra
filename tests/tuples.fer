@@ -1,0 +1,29 @@
+fn pair_sum(t: (i32, i32)) -> i32 {
+    return t.0 + t.1;
+}
+
+fn make_pair(a: i32, b: i32) -> (i32, i32) {
+    return (a, b);
+}
+
+fn main() {
+    let t = (3, 4);
+    println!("{}", t.0);
+    println!("{}", t.1);
+    println!("{}", pair_sum(t));
+    let u = make_pair(10, 20);
+    println!("{}", u.0 + u.1);
+    let nested = ((1, 2), 3);
+    let inner = nested.0;
+    println!("{}", inner.1 + nested.1);
+    match (7, 8) {
+        (a, b) => println!("{}", a + b),
+        _ => println!("{}", 0),
+    }
+    let s = (String::from("hi"), 9);
+    println!("{}", s.0);
+    println!("{}", s.1);
+    let mut m = (1, 2);
+    m.1 = 5;
+    println!("{}", m.0 + m.1);
+}

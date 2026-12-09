@@ -1,0 +1,9 @@
+fn __method_i32_double(x: i32) -> i32 {
+    x
+}
+impl i32 {
+    fn double(self) -> i32 {
+        self * 2
+    }
+}
+fn main() {}

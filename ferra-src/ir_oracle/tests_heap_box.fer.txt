@@ -1,0 +1,42 @@
+fn main() -> ():
+    t0 = 42
+    t1 = Box::new(t0)
+    t2 = t1
+    t3 = *t2
+    print[stdout] int t3
+    print[stdout] newline
+    t4 = 0
+    t5 = 7
+    *t2 = t5
+    t6 = *t2
+    print[stdout] int t6
+    print[stdout] newline
+    t7 = 0
+    t8 = *t2
+    t9 = *t2
+    t10 = 1
+    t11 = t9 + t10
+    *t2 = t11
+    t12 = *t2
+    print[stdout] int t12
+    print[stdout] newline
+    t13 = 0
+    t14 = 100
+    t15 = Box::new(t14)
+    t16 = t15
+    t17 = *t16
+    t18 = *t2
+    t19 = t17 + t18
+    print[stdout] int t19
+    print[stdout] newline
+    t20 = 0
+    t21 = t2
+    t22 = *t21
+    print[stdout] int t22
+    print[stdout] newline
+    t23 = 0
+    drop[Box] t21
+    drop[Box] t16
+    return
+
+ok: parsed 1 items, typechecked ok, borrowchecked ok

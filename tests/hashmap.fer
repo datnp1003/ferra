@@ -1,0 +1,151 @@
+// B0c (G-10): `HashMap<String, V>` — a string-keyed map with
+// `HashMap::new()`, `.insert()`, `.get()` (returns `Option<V>`),
+// `.contains()`, `.remove()` and `.len()`. Values are `i32` /
+// `bool` / `String`. Keys are `String` or `&str` (a `&str` key is
+// copied into the map); values move in. Internally it is a chained
+// hash table (FNV-1a over the key bytes, power-of-two buckets that
+// double at load factor 3/4); see the `IrTy::Map` doc comment in
+// `src/ir.rs`.
+fn lookup(m: &HashMap<String, i32>, k: &str) -> i32 {
+    match m.get(k) {
+        Some(v) => v,
+        None => -1,
+    }
+}
+
+fn add_one(m: &mut HashMap<String, i32>, k: String, v: i32) {
+    m.insert(k, v);
+}
+
+fn make_map() -> HashMap<String, String> {
+    let mut m: HashMap<String, String> = HashMap::new();
+    m.insert("hello", String::from("world"));
+    m
+}
+
+fn main() {
+    // Basic insert / get / contains / remove / len.
+    let mut m: HashMap<String, i32> = HashMap::new();
+    m.insert("one", 1);
+    m.insert("two", 2);
+    m.insert("three", 3);
+    println!("{}", m.len());
+    println!("{}", m.contains("two"));
+    println!("{}", m.contains("four"));
+    match m.get("two") {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    match m.get("four") {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    m.insert("two", 22);
+    println!("{}", m.len());
+    match m.get("two") {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    println!("{}", m.remove("one"));
+    println!("{}", m.remove("one"));
+    println!("{}", m.len());
+    println!("{}", m.contains("one"));
+
+    // 1000 entries: growth + rehash, overwrite, remove, re-insert.
+    let mut big: HashMap<String, i32> = HashMap::new();
+    let mut i = 0;
+    while i < 1000 {
+        let k = format!("key{}", i);
+        big.insert(k, i * 2);
+        i += 1;
+    }
+    println!("{}", big.len());
+    println!("{}", lookup(&big, "key0"));
+    println!("{}", lookup(&big, "key500"));
+    println!("{}", lookup(&big, "key999"));
+    println!("{}", lookup(&big, "key1000"));
+    println!("{}", big.contains("key123"));
+    big.insert("key500", 777);
+    println!("{}", lookup(&big, "key500"));
+    println!("{}", big.remove("key500"));
+    println!("{}", lookup(&big, "key500"));
+    println!("{}", big.len());
+    println!("{}", big.remove("key0"));
+    println!("{}", big.remove("key999"));
+    println!("{}", big.len());
+    println!("{}", lookup(&big, "key1"));
+    println!("{}", lookup(&big, "key998"));
+    big.insert("key500", 500);
+    println!("{}", lookup(&big, "key500"));
+    println!("{}", big.len());
+
+    // String values (returned by value, cloned out of the map),
+    // bool values, a map returned from a function.
+    let sm = make_map();
+    match sm.get("hello") {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    let mut b: HashMap<String, bool> = HashMap::new();
+    b.insert("yes", true);
+    b.insert("no", false);
+    match b.get("yes") {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    match b.get("no") {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    println!("{}", b.len());
+
+    // `&mut` through a function, and a `String` variable as a key
+    // (it moves into the map).
+    let mut m2: HashMap<String, i32> = HashMap::new();
+    let kk = String::from("dyn");
+    add_one(&mut m2, kk, 42);
+    println!("{}", lookup(&m2, "dyn"));
+    println!("{}", m2.len());
+
+    // Empty key, repeated overwrite of a `String` value, remove.
+    let mut s: HashMap<String, String> = HashMap::new();
+    s.insert("", String::from("empty"));
+    match s.get("") {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    let mut j = 0;
+    while j < 50 {
+        s.insert("k", format!("v{}", j));
+        j += 1;
+    }
+    match s.get("k") {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    println!("{}", s.remove("k"));
+    println!("{}", s.remove("k"));
+    println!("{}", s.len());
+
+    // A `String` variable as a `get` key is only borrowed.
+    let mut m3: HashMap<String, i32> = HashMap::new();
+    m3.insert("alpha", 1);
+    let gk = String::from("alpha");
+    match m3.get(gk) {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    println!("{}", gk);
+
+    // Maps dropped every loop iteration, with tombstones inside.
+    let mut n = 0;
+    while n < 200 {
+        let mut t: HashMap<String, i32> = HashMap::new();
+        t.insert("a", n);
+        t.insert("b", n + 1);
+        t.remove("a");
+        n += 1;
+    }
+    println!("done");
+    println!("{}", m3.len());
+}

@@ -1,0 +1,4513 @@
+// types/typecheck.fer  (STRUCTURE.md §1.2, §1.4, §2.5, §5 step B5)
+//
+// Flat-layout note: the canonical tree layout is
+// `types/typecheck.fer`; the buildable file is the flat
+// `ferra-src/types_typecheck.fer` (STRUCTURE.md §1.1) — see the
+// header of `common_span.fer`.
+//
+// The type checker. Symbol tables with scopes, function
+// signatures, struct/enum definitions, `let` inference
+// (default `i32`), no implicit int/float conversion, explicit
+// `as`, `Option`/`Result` constructors, `println!`/`vec!`/
+// string macros, `?` compatibility, `main` handling, generic
+// free-function instantiation, `HashMap<String, V>` typing.
+// Mirrors `src/typecheck.rs` (`Checker` + `ProgramInfo` +
+// `check_with_info`), including every error message; the one
+// deliberate improvement is LOCATIONS: the Rust checker
+// reports column 1 almost everywhere (STRUCTURE.md §2.7), while
+// this checker locates each error at the real line AND column
+// of the offending AST node (the node carries both — see
+// `ast_ast.fer`). Lines match the Rust compiler; columns are
+// the real ones, and are documented as such in the test driver.
+// Exhaustiveness itself is delegated to `types_exhaust.fer`.
+//
+// REPRESENTATION — the checker state is a bundle of plain
+// LOCAL Vecs threaded as `&mut` params (the B1–B3 arena rules,
+// see `ast_ast.fer`): never struct fields, never `&mut Struct`
+// params (BUG-3/BUG-4). The bundle ("Ctx", in parameter order):
+//   p: &Program        the expanded program (borrowed)
+//   ck: &mut Vec<i32>  scalar state (slots below)
+//   em: &mut Vec<String>  first-error channel [message, file]
+//   tys: &mut Vec<i32>    the Ty arena (see `types_ty.fer`)
+//   tych: &mut Vec<i32>   Ty child list
+//   ss: &mut Vec<String>  shared interned string table
+//   ch: &mut Vec<i32>     shared child list (def pair/triple
+//                         lists, type-param lists)
+//   defs: &mut Vec<i32>   symbol table (layout in `types_ty.fer`)
+//   tnames: &mut Vec<i32> struct/enum type names (ss indices,
+//                         collected in pass 1 so types may refer
+//                         to each other)
+//   vars: &mut Vec<i32>   scope variables, stride 4
+//                         [name_ss, ty, mutable, depth], live
+//                         prefix length in ck[CK_VAR_LEN]
+//   vartypes: &mut Vec<i32>  ProgramInfo var types, stride 4
+//                         [fn_ss, name_ss, depth, ty], append-only
+// Most functions take a subset. `expected` types are passed as
+// a Ty index, or -1 for "no expected type" (Ferra has no
+// `Option<Ty>` value to pass around; a bare `-1` is the None).
+//
+// FIRST ERROR WINS: every fallible function records the first
+// error in (`ck`, `em`) via `tc_fail` and returns the error
+// type (`ck[CK_ERR_TY]`); callers check `ck[CK_OK]` after each
+// sub-call and return immediately. The top-level entry point
+// converts the channel into a `ProgramInfo` with `ok == false`.
+// A `ProgramInfo` is returned in both cases (Ferra cannot
+// return `Result<ProgramInfo, CompileError>` — a struct cannot
+// be a `Result` payload — so the first-error channel plays that
+// role, exactly like the loader's `Program` and the parser's
+// `ParseResult`).
+//
+// DEVIATIONS from `src/typecheck.rs` (documented, not silent):
+//   * Error columns are real (see header); a few registration
+//     errors the Rust checker reports at line 1 are located at
+//     the item node instead (same message; the line matches
+//     whenever the item starts on line 1, which is the case in
+//     every fixture — see the test driver).
+//   * No `main` return-type rule: the Rust checker does not
+//     enforce one either (verified by reading
+//     `src/typecheck.rs` — STRUCTURE.md §1.4's claim is not in
+//     the code), so none is enforced here.
+//   * `check_with_info` re-runs expansion (idempotent), exactly
+//     like the Rust function.
+
+mod common_span;
+mod common_diag;
+mod ast_ast;
+mod types_ty;
+mod types_exhaust;
+mod modules_loader;
+mod expand_expand;
+
+// ---------- checker scalar state (`ck`) ----------
+
+pub const TC_CK_OK: i32 = 0;
+pub const TC_CK_ERR_LINE: i32 = 1;
+pub const TC_CK_ERR_COL: i32 = 2;
+pub const TC_CK_CUR_RET: i32 = 3;
+pub const TC_CK_LOOP_DEPTH: i32 = 4;
+pub const TC_CK_SCOPE_DEPTH: i32 = 5;
+pub const TC_CK_CUR_FN: i32 = 6;
+pub const TC_CK_CUR_MODULE: i32 = 7;
+pub const TC_CK_VAR_LEN: i32 = 8;
+pub const TC_CK_TP_START: i32 = 9;
+pub const TC_CK_TP_LEN: i32 = 10;
+pub const TC_CK_ERR_TY: i32 = 11;
+pub const TC_CK_NSLOTS: i32 = 12;
+
+// Scope variable entry stride in `vars`.
+pub const TC_VAR_STRIDE: i32 = 4;
+// var_types entry stride in `vartypes` / `ProgramInfo`.
+pub const TC_VARTYPE_STRIDE: i32 = 4;
+
+// ---------- ProgramInfo ----------
+
+// The information the borrow checker (B6) and IR lowering (B7)
+// need from the type checker, so they never re-derive types:
+// function signatures, struct/enum definitions, const types,
+// and the resolved type of every variable declaration, keyed by
+// (function, name, scope depth at declaration) — the scope
+// depth mirrors the checker's own discipline (parameters at
+// depth 1, each block one level deeper). `tys`/`tych`/`ss`/
+// `ch` are the arenas the indices inside `defs`/`vartypes`
+// refer to; they are part of the info so later stages can read
+// types without re-resolving them. On failure (`ok == false`)
+// the error channel is set and the tables must be ignored.
+pub struct ProgramInfo {
+    ok: bool,
+    err_message: String,
+    err_file: String,
+    err_line: i32,
+    err_col: i32,
+    tys: Vec<i32>,
+    tych: Vec<i32>,
+    ss: Vec<String>,
+    ch: Vec<i32>,
+    defs: Vec<i32>,
+    vartypes: Vec<i32>,
+}
+
+pub fn tc_info_new(ok: bool, err_message: String, err_file: String, err_line: i32, err_col: i32, tys: Vec<i32>, tych: Vec<i32>, ss: Vec<String>, ch: Vec<i32>, defs: Vec<i32>, vartypes: Vec<i32>) -> ProgramInfo {
+    return ProgramInfo { ok: ok, err_message: err_message, err_file: err_file, err_line: err_line, err_col: err_col, tys: tys, tych: tych, ss: ss, ch: ch, defs: defs, vartypes: vartypes };
+}
+
+// The shared error type for a failed typecheck (stage
+// "typecheck"). Only call this when `info.ok` is false.
+pub fn tc_info_to_error(info: &ProgramInfo) -> CompileError {
+    return diag_at(format!("{}", info.err_message), format!("{}", info.err_file), info.err_line, info.err_col, "typecheck".to_string());
+}
+
+// ---------- ProgramInfo accessors (for tests, B6, B7) ----------
+
+// Defs index of the function `name`, or -1.
+pub fn tc_info_fn(info: &ProgramInfo, name: &str) -> i32 {
+    let n = info.defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if info.defs[i * TC_DEFS_STRIDE + 0] == TC_DEF_FN {
+            if info.ss[info.defs[i * TC_DEFS_STRIDE + 1]] == name {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Return type index of the function at defs index `f`.
+pub fn tc_info_fn_ret(info: &ProgramInfo, f: i32) -> i32 {
+    return info.defs[f * TC_DEFS_STRIDE + 4];
+}
+
+// Number of parameters of the function at defs index `f`.
+pub fn tc_info_fn_nparams(info: &ProgramInfo, f: i32) -> i32 {
+    return info.defs[f * TC_DEFS_STRIDE + 3];
+}
+
+// Name of parameter `i` of the function at defs index `f`.
+pub fn tc_info_fn_param_name(info: &ProgramInfo, f: i32, i: i32) -> String {
+    let start = info.defs[f * TC_DEFS_STRIDE + 2];
+    let name_ss = info.ch[start + i * 2 + 0];
+    return format!("{}", info.ss[name_ss]);
+}
+
+// Type index of parameter `i` of the function at defs index `f`.
+pub fn tc_info_fn_param_ty(info: &ProgramInfo, f: i32, i: i32) -> i32 {
+    let start = info.defs[f * TC_DEFS_STRIDE + 2];
+    return info.ch[start + i * 2 + 1];
+}
+
+// Type-parameter names of the function at defs index `f`.
+pub fn tc_info_fn_type_params(info: &ProgramInfo, f: i32) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let start = info.defs[f * TC_DEFS_STRIDE + 5];
+    let len = info.defs[f * TC_DEFS_STRIDE + 6];
+    let mut i = 0;
+    while i < len {
+        out.push(format!("{}", info.ss[info.ch[start + i]]));
+        i += 1;
+    }
+    return out;
+}
+
+// Type index of field `field` of struct `name`, or -1 when the
+// struct or the field does not exist.
+pub fn tc_info_struct_field_ty(info: &ProgramInfo, name: &str, field: &str) -> i32 {
+    let n = info.defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if info.defs[i * TC_DEFS_STRIDE + 0] == TC_DEF_STRUCT {
+            if info.ss[info.defs[i * TC_DEFS_STRIDE + 1]] == name {
+                let start = info.defs[i * TC_DEFS_STRIDE + 2];
+                let len = info.defs[i * TC_DEFS_STRIDE + 3];
+                let mut j = 0;
+                while j < len {
+                    let fname = format!("{}", info.ss[info.ch[start + j * 2 + 0]]);
+                    if fname == field {
+                        return info.ch[start + j * 2 + 1];
+                    }
+                    j += 1;
+                }
+                return -1;
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Field names of struct `name` (empty when absent).
+pub fn tc_info_struct_fields(info: &ProgramInfo, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let n = info.defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if info.defs[i * TC_DEFS_STRIDE + 0] == TC_DEF_STRUCT {
+            if info.ss[info.defs[i * TC_DEFS_STRIDE + 1]] == name {
+                let start = info.defs[i * TC_DEFS_STRIDE + 2];
+                let len = info.defs[i * TC_DEFS_STRIDE + 3];
+                let mut j = 0;
+                while j < len {
+                    out.push(format!("{}", info.ss[info.ch[start + j * 2 + 0]]));
+                    j += 1;
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Variant names of enum `name` (empty when absent).
+pub fn tc_info_enum_variants(info: &ProgramInfo, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let n = info.defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if info.defs[i * TC_DEFS_STRIDE + 0] == TC_DEF_ENUM {
+            if info.ss[info.defs[i * TC_DEFS_STRIDE + 1]] == name {
+                let start = info.defs[i * TC_DEFS_STRIDE + 2];
+                let len = info.defs[i * TC_DEFS_STRIDE + 3];
+                let mut j = 0;
+                while j < len {
+                    out.push(format!("{}", info.ss[info.ch[start + j * 3 + 0]]));
+                    j += 1;
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Type index of const `name`, or -1 when absent.
+pub fn tc_info_const_ty(info: &ProgramInfo, name: &str) -> i32 {
+    let n = info.defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if info.defs[i * TC_DEFS_STRIDE + 0] == TC_DEF_CONST {
+            if info.ss[info.defs[i * TC_DEFS_STRIDE + 1]] == name {
+                return info.defs[i * TC_DEFS_STRIDE + 2];
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Resolved type of the `ordinal`-th variable declared in
+// function `fn_name` (0-based, in declaration order), or -1
+// when there is no such declaration. The borrow checker
+// declares variables in exactly the same order the type
+// checker records them (parameters first, then statements in
+// AST order: `let` initialisers before the new binding, `for`
+// variables after the iterator, match bindings before the arm
+// body), so the borrow checker's per-function variable id IS
+// this ordinal. A (name, depth) lookup cannot tell apart two
+// same-name `let`s at the same depth in different branches
+// (e.g. a `String el` and an `i32 el` in `bc_expr_ty`, which
+// the (name, depth) lookup mis-typed as `String` and then
+// reported as a use-after-move); the ordinal can. Entries
+// recorded under no function (const initialisers, `f == -1`)
+// are skipped: they belong to no function's sequence.
+pub fn tc_info_var_ty_by_ordinal(info: &ProgramInfo, fn_name: &str, ordinal: i32) -> i32 {
+    let n = info.vartypes.len() / TC_VARTYPE_STRIDE;
+    let mut i = 0;
+    let mut seen = 0;
+    while i < n {
+        let fidx = info.vartypes[i * TC_VARTYPE_STRIDE + 0];
+        if fidx >= 0 && info.ss[fidx] == fn_name {
+            if seen == ordinal {
+                return info.vartypes[i * TC_VARTYPE_STRIDE + 3];
+            }
+            seen += 1;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Resolved type of a variable declaration, keyed by (function,
+// name, scope depth at declaration) — or -1 when absent.
+pub fn tc_info_var_ty(info: &ProgramInfo, fn_name: &str, var_name: &str, depth: i32) -> i32 {
+    let n = info.vartypes.len() / TC_VARTYPE_STRIDE;
+    let mut i = 0;
+    while i < n {
+        let d = info.vartypes[i * TC_VARTYPE_STRIDE + 2];
+        if info.ss[info.vartypes[i * TC_VARTYPE_STRIDE + 0]] == fn_name && info.ss[info.vartypes[i * TC_VARTYPE_STRIDE + 1]] == var_name && d == depth {
+            return info.vartypes[i * TC_VARTYPE_STRIDE + 3];
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Render a type index from this info's arena.
+pub fn tc_info_ty_string(info: &ProgramInfo, t: i32) -> String {
+    return ty_to_string(&info.tys, &info.tych, &info.ss, t);
+}
+
+// ---------- B5 borrow-checker accessors ----------
+//
+// Added for `borrowck/borrowck.fer` (B5). The borrow checker must
+// read — never build — resolved types: it needs a type's kind and
+// components, Copy-vs-Move classification, and enum/struct
+// definitions, all through these read-only accessors (the arena
+// fields of `ProgramInfo` stay private). A type index of -1 means
+// "unknown" and is handled leniently by every accessor here
+// (`ty_is_copy` true, `ty_contains_ref` false), mirroring the
+// Rust borrow checker's `Ty::Error` leniency.
+
+// Kind code of a type (`TY_*` in `types_ty.fer`), or -1.
+pub fn tc_info_ty_kind(info: &ProgramInfo, t: i32) -> i32 {
+    if t < 0 {
+        return -1;
+    }
+    return ty_kind(&info.tys, t);
+}
+
+// Slot `a` of a type (inner type, or name `ss` index), or -1.
+pub fn tc_info_ty_a(info: &ProgramInfo, t: i32) -> i32 {
+    if t < 0 {
+        return -1;
+    }
+    return ty_a(&info.tys, t);
+}
+
+// Slot `b` of a type (`&mut` flag, array size), or -1.
+pub fn tc_info_ty_b(info: &ProgramInfo, t: i32) -> i32 {
+    if t < 0 {
+        return -1;
+    }
+    return ty_b(&info.tys, t);
+}
+
+// Number of type arguments (Tuple / Named), 0 otherwise.
+pub fn tc_info_ty_nargs(info: &ProgramInfo, t: i32) -> i32 {
+    if t < 0 {
+        return 0;
+    }
+    return ty_nargs(&info.tys, t);
+}
+
+// The i-th type argument (Tuple / Named), or -1.
+pub fn tc_info_ty_arg(info: &ProgramInfo, t: i32, i: i32) -> i32 {
+    if t < 0 {
+        return -1;
+    }
+    return ty_arg(&info.tys, &info.tych, t, i);
+}
+
+// Copy-vs-Move classification (`ty_is_copy`); unknown is Copy.
+pub fn tc_info_ty_is_copy(info: &ProgramInfo, t: i32) -> bool {
+    if t < 0 {
+        return true;
+    }
+    return ty_is_copy(&info.tys, &info.tych, &info.ss, t);
+}
+
+// True when the type contains a reference anywhere.
+pub fn tc_info_ty_contains_ref(info: &ProgramInfo, t: i32) -> bool {
+    if t < 0 {
+        return false;
+    }
+    return ty_contains_ref(&info.tys, &info.tych, t);
+}
+
+// Strip `&`/`Box` layers, or -1 for an unknown type.
+pub fn tc_info_ty_strip_refs(info: &ProgramInfo, t: i32) -> i32 {
+    if t < 0 {
+        return -1;
+    }
+    return ty_strip_refs(&info.tys, t);
+}
+
+// Name of a `Named` type ("" for any other kind).
+pub fn tc_info_ty_named_name(info: &ProgramInfo, t: i32) -> String {
+    if t < 0 {
+        return String::from("");
+    }
+    return ty_named_name(&info.tys, &info.ss, t);
+}
+
+// First type index whose rendering equals `s`, or -1. The
+// borrow checker renders the type it needs (e.g. `&str`,
+// `Vec<i32>`, `Option<String>`) and looks it up here instead
+// of building a new `Ty` in the (borrowed, immutable) arena.
+pub fn tc_info_find_ty(info: &ProgramInfo, s: &str) -> i32 {
+    let n = info.tys.len() / TY_STRIDE;
+    let mut i = 0;
+    while i < n {
+        let cand = ty_to_string(&info.tys, &info.tych, &info.ss, i);
+        if cand == s {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Field-type indices of enum variant `variant` of enum
+// `enum_name` (empty when absent).
+pub fn tc_info_enum_variant_field_tys(info: &ProgramInfo, enum_name: &str, variant: &str) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let n = info.defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if info.defs[i * TC_DEFS_STRIDE + 0] == TC_DEF_ENUM {
+            if info.ss[info.defs[i * TC_DEFS_STRIDE + 1]] == enum_name {
+                let start = info.defs[i * TC_DEFS_STRIDE + 2];
+                let len = info.defs[i * TC_DEFS_STRIDE + 3];
+                let mut j = 0;
+                while j < len {
+                    let vname = format!("{}", info.ss[info.ch[start + j * 3 + 0]]);
+                    if vname == variant {
+                        let fstart = info.ch[start + j * 3 + 1];
+                        let flen = info.ch[start + j * 3 + 2];
+                        let mut k = 0;
+                        while k < flen {
+                            out.push(info.ch[fstart + k]);
+                            k += 1;
+                        }
+                        j = len;
+                    } else {
+                        j += 1;
+                    }
+                }
+                i = n;
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Type-parameter names of struct `name` (empty when absent or
+// non-generic).
+pub fn tc_info_struct_type_params(info: &ProgramInfo, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let n = info.defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if info.defs[i * TC_DEFS_STRIDE + 0] == TC_DEF_STRUCT {
+            if info.ss[info.defs[i * TC_DEFS_STRIDE + 1]] == name {
+                let start = info.defs[i * TC_DEFS_STRIDE + 4];
+                let len = info.defs[i * TC_DEFS_STRIDE + 5];
+                let mut j = 0;
+                while j < len {
+                    out.push(format!("{}", info.ss[info.ch[start + j]]));
+                    j += 1;
+                }
+                i = n;
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// True when `name` is a user-defined enum / struct.
+pub fn tc_info_is_enum(info: &ProgramInfo, name: &str) -> bool {
+    let n = info.defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if info.defs[i * TC_DEFS_STRIDE + 0] == TC_DEF_ENUM {
+            if info.ss[info.defs[i * TC_DEFS_STRIDE + 1]] == name {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn tc_info_is_struct(info: &ProgramInfo, name: &str) -> bool {
+    let n = info.defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if info.defs[i * TC_DEFS_STRIDE + 0] == TC_DEF_STRUCT {
+            if info.ss[info.defs[i * TC_DEFS_STRIDE + 1]] == name {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Names of all user-defined enums.
+pub fn tc_info_enum_names(info: &ProgramInfo) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let n = info.defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if info.defs[i * TC_DEFS_STRIDE + 0] == TC_DEF_ENUM {
+            out.push(format!("{}", info.ss[info.defs[i * TC_DEFS_STRIDE + 1]]));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ---------- error channel ----------
+
+pub fn tc_ok(ck: &Vec<i32>) -> bool {
+    return ck[TC_CK_OK] == 1;
+}
+
+pub fn tc_err_ty(ck: &Vec<i32>) -> i32 {
+    return ck[TC_CK_ERR_TY];
+}
+
+// Record the first error at `node`'s span (file from
+// `node_files`, line/col from the node). No-op once an error
+// is already recorded (first error wins).
+fn tc_fail(ck: &mut Vec<i32>, em: &mut Vec<String>, p: &Program, node: i32, msg: String) {
+    if ck[TC_CK_OK] == 0 {
+        return;
+    }
+    ck[TC_CK_OK] = 0;
+    ck[TC_CK_ERR_LINE] = ast_line(&p.nodes, node);
+    ck[TC_CK_ERR_COL] = ast_col(&p.nodes, node);
+    let fidx = p.node_files[node];
+    em[0] = msg;
+    em[1] = format!("{}", p.files[fidx]);
+}
+
+// Record the first error at an explicit position. Used for
+// errors with no AST node (e.g. the internal `impl`/`trait`
+// error, located at line 1 like the Rust compiler).
+fn tc_fail_at(ck: &mut Vec<i32>, em: &mut Vec<String>, file: String, line: i32, col: i32, msg: String) {
+    if ck[TC_CK_OK] == 0 {
+        return;
+    }
+    ck[TC_CK_OK] = 0;
+    ck[TC_CK_ERR_LINE] = line;
+    ck[TC_CK_ERR_COL] = col;
+    em[0] = msg;
+    em[1] = file;
+}
+
+// ---------- defs-table helpers ----------
+
+// Read one slot of a defs entry through a shared reborrow.
+// (Borrow-checker note: direct `defs[...]` indexing of a
+// `&mut` parameter, followed later in the same function by an
+// index assignment and a `&mut *defs` reborrow, is rejected by
+// the v1.0 borrow checker — see the `probe_borrow2.fer`
+// bisection. Reading through this helper keeps the shared
+// borrow short-lived, so the later reborrow is accepted.)
+fn tc_defs_slot(defs: &Vec<i32>, i: i32, slot: i32) -> i32 {
+    return defs[i * TC_DEFS_STRIDE + slot];
+}
+
+// Read one element of `ch` through a shared reborrow (same
+// borrow-checker reason as `tc_defs_slot`).
+fn tc_ch_get(ch: &Vec<i32>, idx: i32) -> i32 {
+    return ch[idx];
+}
+
+// Defs index of the `kind` def named `name_ss`, or -1.
+fn tc_defs_find(defs: &Vec<i32>, kind: i32, name_ss: i32) -> i32 {
+    let n = defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if defs[i * TC_DEFS_STRIDE + 0] == kind && defs[i * TC_DEFS_STRIDE + 1] == name_ss {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Defs index of the `kind` def named `name` (by value), or -1.
+fn tc_defs_find_by_name(defs: &Vec<i32>, ss: &Vec<String>, kind: i32, name: &str) -> i32 {
+    let n = defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if defs[i * TC_DEFS_STRIDE + 0] == kind {
+            if ss[defs[i * TC_DEFS_STRIDE + 1]] == name {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Name of the def at index `idx` (copy via `format!`, BUG-2).
+fn tc_defs_name(defs: &Vec<i32>, ss: &Vec<String>, idx: i32) -> String {
+    return format!("{}", ss[defs[idx * TC_DEFS_STRIDE + 1]]);
+}
+
+// True when `name_ss` is a known struct/enum type name
+// (pass-1 table, so types may refer to each other).
+fn tc_is_type_name(tnames: &Vec<i32>, name_ss: i32) -> bool {
+    let mut i = 0;
+    while i < tnames.len() {
+        if tnames[i] == name_ss {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// True when `name_ss` is in the type-parameter list in scope
+// (`ck` TP slots: a run of `ss` indices in `ch`).
+fn tc_tp_contains(ck: &Vec<i32>, ch: &Vec<i32>, name_ss: i32) -> bool {
+    let start = ck[TC_CK_TP_START];
+    let len = ck[TC_CK_TP_LEN];
+    let mut i = 0;
+    while i < len {
+        if ch[start + i] == name_ss {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// ---------- scopes ----------
+
+// Push a scope: append a sentinel var entry (name -1) and bump
+// the depth. Entries declared afterwards belong to the new
+// depth; `tc_pop_scope` truncates back to the sentinel.
+fn tc_push_scope(vars: &mut Vec<i32>, ck: &mut Vec<i32>) {
+    tc_vars_append(&mut *vars, &mut *ck, -1, -1, 0, -1);
+    ck[TC_CK_SCOPE_DEPTH] = ck[TC_CK_SCOPE_DEPTH] + 1;
+}
+
+// Pop a scope: truncate the live var prefix back to the last
+// sentinel and drop one depth level. A missing sentinel means
+// a checker bug (scopes are balanced by construction).
+fn tc_pop_scope(vars: &Vec<i32>, ck: &mut Vec<i32>) {
+    let mut i = ck[TC_CK_VAR_LEN] - 1;
+    while i >= 0 {
+        if vars[i * TC_VAR_STRIDE + 0] == -1 {
+            ck[TC_CK_VAR_LEN] = i;
+            ck[TC_CK_SCOPE_DEPTH] = ck[TC_CK_SCOPE_DEPTH] - 1;
+            return;
+        }
+        i -= 1;
+    }
+    panic!("typecheck: scope underflow (internal error)");
+}
+
+// Append (or overwrite a stale slot of) one var entry at the
+// live length. The `vars` Vec is a reusable buffer: entries
+// past `ck[TC_CK_VAR_LEN]` are stale scope leftovers, reused
+// by overwriting instead of growing forever.
+fn tc_vars_append(vars: &mut Vec<i32>, ck: &mut Vec<i32>, name_ss: i32, ty: i32, mutable: i32, depth: i32) {
+    let pos = ck[TC_CK_VAR_LEN];
+    let entries = vars.len() / TC_VAR_STRIDE;
+    if entries == pos {
+        vars.push(name_ss);
+        vars.push(ty);
+        vars.push(mutable);
+        vars.push(depth);
+    } else {
+        vars[pos * TC_VAR_STRIDE + 0] = name_ss;
+        vars[pos * TC_VAR_STRIDE + 1] = ty;
+        vars[pos * TC_VAR_STRIDE + 2] = mutable;
+        vars[pos * TC_VAR_STRIDE + 3] = depth;
+    }
+    ck[TC_CK_VAR_LEN] = pos + 1;
+}
+
+// Declare a variable in the current scope (shadowing allowed):
+// record its type for the borrow checker (keyed by function +
+// name + scope depth) and append the scope entry.
+fn tc_declare_var(ck: &mut Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, name_ss: i32, ty: i32, mutable: i32) {
+    let f = ck[TC_CK_CUR_FN];
+    let d = ck[TC_CK_SCOPE_DEPTH];
+    vartypes.push(f);
+    vartypes.push(name_ss);
+    vartypes.push(d);
+    vartypes.push(ty);
+    tc_vars_append(&mut *vars, &mut *ck, name_ss, ty, mutable, d);
+}
+
+// Live scope entry index for `name_ss` (innermost first), or
+// -1 when undeclared. Sentinels (name -1) are skipped.
+fn tc_lookup_var(vars: &Vec<i32>, ck: &Vec<i32>, name_ss: i32) -> i32 {
+    let mut i = ck[TC_CK_VAR_LEN] - 1;
+    while i >= 0 {
+        if vars[i * TC_VAR_STRIDE + 0] == name_ss {
+            return i;
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+// ---------- visibility ----------
+
+// Module of the named item ("" when unknown / root / builtin).
+fn tc_module_of(p: &Program, name: &str) -> String {
+    let vi = program_vis_lookup(p, name);
+    if vi < 0 {
+        return String::from("");
+    }
+    return program_vis_module(p, vi);
+}
+
+// Error (at `node`) unless `name` is visible from the module
+// currently being checked: a non-`pub` item may only be used
+// inside its own module. Returns false when the error was
+// recorded. Builtins are not in `vis` and are always visible.
+fn tc_check_visible(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, ss: &Vec<String>, name: &str, node: i32) -> bool {
+    let vi = program_vis_lookup(p, name);
+    if vi < 0 {
+        return true;
+    }
+    let vmod = program_vis_module(p, vi);
+    let cur_ss = ck[TC_CK_CUR_MODULE];
+    if vmod != ss[cur_ss] && program_vis_public(p, vi) == 0 {
+        let msg = format!("`{}` is private to module `{}`; mark it `pub` to use it from another module", name, vmod);
+        tc_fail(&mut *ck, &mut *em, p, node, msg);
+        return false;
+    }
+    return true;
+}
+
+// Pure visibility predicate (no error recorded): true when
+// `name` may be used from the module currently being checked.
+// Used by variant resolution, where the Rust oracle swallows
+// a visibility failure into a different message depending on
+// the caller (`infer_ident` reports "unknown value", while
+// `bind_pattern` and `try_variant_call` surface the real
+// privacy error).
+fn tc_is_visible(p: &Program, ss: &Vec<String>, ck: &Vec<i32>, name: &str) -> bool {
+    let vi = program_vis_lookup(p, name);
+    if vi < 0 {
+        return true;
+    }
+    let vmod = program_vis_module(p, vi);
+    let cur_ss = ck[TC_CK_CUR_MODULE];
+    if vmod != ss[cur_ss] && program_vis_public(p, vi) == 0 {
+        return false;
+    }
+    return true;
+}
+
+// ---------- type parameters ----------
+
+// Validate a `fn f<T, U>` / `struct S<T>` parameter list:
+// no duplicates, and no name that already means a type
+// (mirrors `check_type_params` in `src/typecheck.rs`).
+// `tps` is a local list of `ss` indices. Returns false and
+// records the error (at `item`) on failure.
+fn tc_check_type_params(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, ss: &Vec<String>, tnames: &Vec<i32>, tps: &Vec<i32>, item: i32) -> bool {
+    let mut i = 0;
+    while i < tps.len() {
+        let tp_ss = tps[i];
+        let tp = format!("{}", ss[tp_ss]);
+        let mut j = 0;
+        while j < i {
+            if tps[j] == tp_ss {
+                let msg = format!("duplicate type parameter `{}`", tp);
+                tc_fail(&mut *ck, &mut *em, p, item, msg);
+                return false;
+            }
+            j += 1;
+        }
+        let builtin = ty_int_from_name(&tp) >= 0 || ty_float_from_name(&tp) >= 0 || tp == "bool" || tp == "char" || tp == "str" || tp == "String" || tp == "Vec" || tp == "Box" || tp == "Option" || tp == "Result" || tc_is_type_name(tnames, tp_ss);
+        if builtin {
+            let msg = format!("type parameter `{}` conflicts with an existing type name", tp);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Build the `ss`-index list of an item's type parameters from
+// its AST list (slots `d`/`i0`, entries are `p.strs` indices),
+// interning each name.
+fn tc_build_tp_list(p: &Program, ss: &mut Vec<String>, item: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let start = ast_d(&p.nodes, item);
+    let len = ast_i0(&p.nodes, item);
+    let mut i = 0;
+    while i < len {
+        let sidx = p.children[start + i];
+        let name = format!("{}", p.strs[sidx]);
+        let nss = ty_ss_intern(&mut *ss, &name);
+        out.push(nss);
+        i += 1;
+    }
+    return out;
+}
+
+// ---------- type resolution ----------
+
+// Resolve a syntactic AST type node to a `Ty` index (mirrors
+// `resolve_type` in `src/typecheck.rs`). Errors are located at
+// the type node. Returns the error type on failure.
+fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &Vec<i32>, defs: &Vec<i32>, tnames: &Vec<i32>, ty_node: i32) -> i32 {
+    let kind = ast_kind(&p.nodes, ty_node);
+    if kind == AST_TYPE_UNIT {
+        return ty_unit(&mut *tys);
+    }
+    if kind == AST_TYPE_REF {
+        let inner_node = ast_a(&p.nodes, ty_node);
+        let inner = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, inner_node);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let m = ast_ch(&p.nodes, ty_node);
+        return ty_ref(&mut *tys, m, inner);
+    }
+    if kind == AST_TYPE_ARRAY {
+        let inner_node = ast_a(&p.nodes, ty_node);
+        let inner = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, inner_node);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let size = ast_i0(&p.nodes, ty_node);
+        return ty_array(&mut *tys, inner, size);
+    }
+    if kind == AST_TYPE_SLICE {
+        let inner_node = ast_a(&p.nodes, ty_node);
+        let inner = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, inner_node);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        return ty_slice(&mut *tys, inner);
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(&p.nodes, ty_node);
+        let llen = ast_llen(&p.nodes, ty_node);
+        let mut elems: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < llen {
+            let el_node = p.children[lst + i];
+            let el = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, el_node);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            elems.push(el);
+            i += 1;
+        }
+        return ty_tuple(&mut *tys, &mut *tych, &elems);
+    }
+    // Named.
+    let name = program_node_text(p, ty_node);
+    let name_ss = ty_ss_intern(&mut *ss, &name);
+    let lst = ast_lst(&p.nodes, ty_node);
+    let mut llen = ast_llen(&p.nodes, ty_node);
+    if llen < 0 {
+        llen = 0;
+    }
+    let int_code = ty_int_from_name(&name);
+    if int_code >= 0 {
+        if llen > 0 {
+            let msg = format!("type `{}` does not take generic arguments", name);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ty_int(&mut *tys, int_code);
+    }
+    let float_code = ty_float_from_name(&name);
+    if float_code >= 0 {
+        if llen > 0 {
+            let msg = format!("type `{}` does not take generic arguments", name);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ty_float(&mut *tys, float_code);
+    }
+    if name == "bool" || name == "char" || name == "str" || name == "String" {
+        if llen > 0 {
+            let msg = format!("type `{}` does not take generic arguments", name);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        if name == "bool" {
+            return ty_bool(&mut *tys);
+        }
+        if name == "char" {
+            return ty_char(&mut *tys);
+        }
+        if name == "str" {
+            return ty_str(&mut *tys);
+        }
+        return ty_string(&mut *tys);
+    }
+    if name == "Vec" || name == "Box" {
+        if llen != 1 {
+            let msg = format!("type `{}` takes 1 type argument, got {}", name, llen);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        let arg_node = p.children[lst];
+        let arg = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, arg_node);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if name == "Vec" {
+            return ty_vec(&mut *tys, arg);
+        }
+        return ty_box(&mut *tys, arg);
+    }
+    if name == "Option" {
+        if llen != 1 {
+            let msg = format!("type `Option` takes 1 type argument, got {}", llen);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        let arg_node = p.children[lst];
+        let arg = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, arg_node);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let mut args: Vec<i32> = Vec::new();
+        args.push(arg);
+        return ty_named(&mut *tys, &mut *tych, &mut *ss, "Option", &args);
+    }
+    if name == "Result" {
+        if llen != 2 {
+            let msg = format!("type `Result` takes 2 type arguments, got {}", llen);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        let a0_node = p.children[lst];
+        let a0 = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, a0_node);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let a1_node = p.children[lst + 1];
+        let a1 = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, a1_node);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let mut args: Vec<i32> = Vec::new();
+        args.push(a0);
+        args.push(a1);
+        return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+    }
+    if name == "HashMap" {
+        if llen != 2 {
+            let msg = format!("type `HashMap` takes 2 type arguments, got {}", llen);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        let k_node = p.children[lst];
+        let key = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, k_node);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if ty_kind(&*tys, key) != TY_STRING {
+            let key_s = ty_to_string(&*tys, &*tych, &*ss, key);
+            let msg = format!("`HashMap` keys must be `String`, found `{}`", key_s);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        let v_node = p.children[lst + 1];
+        let value = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, v_node);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let vk = ty_kind(&*tys, value);
+        if vk != TY_INT && vk != TY_BOOL && vk != TY_STRING {
+            let value_s = ty_to_string(&*tys, &*tych, &*ss, value);
+            let msg = format!("`HashMap<String, {}>` values must be an integer, `bool` or `String` in v1.1; use an index into a `Vec` for other value types", value_s);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        let mut args: Vec<i32> = Vec::new();
+        args.push(key);
+        args.push(value);
+        return ty_named(&mut *tys, &mut *tych, &mut *ss, "HashMap", &args);
+    }
+    // A type parameter in scope resolves to a placeholder.
+    if tc_tp_contains(&*ck, &*ch, name_ss) {
+        if llen > 0 {
+            let msg = format!("type parameter `{}` does not take generic arguments", name);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ty_named0(&mut *tys, &mut *ss, &name);
+    }
+    // A generic struct used with concrete type arguments.
+    let sidx = tc_defs_find(&*defs, TC_DEF_STRUCT, name_ss);
+    if sidx >= 0 {
+        let tp_len = defs[sidx * TC_DEFS_STRIDE + 5];
+        if tp_len > 0 {
+            if llen == 0 {
+                let msg = format!("generic struct `{}` requires type arguments, e.g. `{}<i32>`", name, name);
+                tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+                return tc_err_ty(&*ck);
+            }
+            if llen != tp_len {
+                let msg = format!("generic struct `{}` takes {} type argument(s), got {}", name, tp_len, llen);
+                tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            let mut i = 0;
+            while i < llen {
+                let a_node = p.children[lst + i];
+                let a = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, a_node);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                args.push(a);
+                i += 1;
+            }
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, &name, &args);
+        }
+    }
+    if llen > 0 {
+        let msg = format!("type `{}` does not take generic arguments", name);
+        tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+        return tc_err_ty(&*ck);
+    }
+    if tc_is_type_name(tnames, name_ss) {
+        if !tc_check_visible(p, &mut *ck, &mut *em, &*ss, &name, ty_node) {
+            return tc_err_ty(&*ck);
+        }
+        return ty_named0(&mut *tys, &mut *ss, &name);
+    }
+    let msg = format!("unknown type `{}`", name);
+    tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+    return tc_err_ty(&*ck);
+}
+
+// ---------- registration ----------
+
+fn tc_register_struct(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, item: i32) -> bool {
+    let name = program_node_text(p, item);
+    let name_ss = ty_ss_intern(&mut *ss, &name);
+    let tps = tc_build_tp_list(p, &mut *ss, item);
+    if !tc_check_type_params(p, &mut *ck, &mut *em, &*ss, tnames, &tps, item) {
+        return false;
+    }
+    let tp_start = ast_ch_append(&mut *ch, &tps);
+    let tp_len = tps.len();
+    ck[TC_CK_TP_START] = tp_start;
+    ck[TC_CK_TP_LEN] = tp_len;
+    let lst = ast_lst(&p.nodes, item);
+    let llen = ast_llen(&p.nodes, item);
+    // The AST stores fields as a flat list of (name, type)
+    // pairs, so the field count is half the flat length.
+    let nfields = llen / 2;
+    let mut fields: Vec<i32> = Vec::new();
+    let mut seen: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < nfields {
+        let fname_idx = p.children[lst + i * 2 + 0];
+        let fty_node = p.children[lst + i * 2 + 1];
+        let fname = format!("{}", p.strs[fname_idx]);
+        let fname_ss = ty_ss_intern(&mut *ss, &fname);
+        let mut dup = false;
+        let mut j = 0;
+        while j < seen.len() {
+            if seen[j] == fname_ss {
+                dup = true;
+            }
+            j += 1;
+        }
+        if dup {
+            let msg = format!("duplicate field `{}` in struct `{}`", fname, name);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
+        seen.push(fname_ss);
+        let rt = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, tnames, fty_node);
+        if !tc_ok(&*ck) {
+            return false;
+        }
+        if ty_contains_bare_str(&*tys, &*tych, rt) {
+            let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
+            let msg = format!("field `{}` of struct `{}` has unsized type `{}`; use `&str` instead of `str`", fname, name, rt_s);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
+        if ty_contains_ref(&*tys, &*tych, rt) {
+            let msg = format!("struct `{}` cannot hold a reference in field `{}` (references in structs are forbidden in v1, SPEC §5.5)", name, fname);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
+        fields.push(fname_ss);
+        fields.push(rt);
+        i += 1;
+    }
+    let fstart = ast_ch_append(&mut *ch, &fields);
+    let flen = fields.len() / 2;
+    defs.push(TC_DEF_STRUCT);
+    defs.push(name_ss);
+    defs.push(fstart);
+    defs.push(flen);
+    defs.push(tp_start);
+    defs.push(tp_len);
+    defs.push(-1);
+    defs.push(-1);
+    return true;
+}
+
+fn tc_register_enum(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, item: i32) -> bool {
+    let name = program_node_text(p, item);
+    let name_ss = ty_ss_intern(&mut *ss, &name);
+    // Enums are not generic in v1.0: no type parameters in scope.
+    ck[TC_CK_TP_START] = 0;
+    ck[TC_CK_TP_LEN] = 0;
+    let lst = ast_lst(&p.nodes, item);
+    let llen = ast_llen(&p.nodes, item);
+    // The AST stores variants as a flat list of (name,
+    // fields_start, fields_len) triples, so the variant count
+    // is a third of the flat length.
+    let nvars = llen / 3;
+    let mut variants: Vec<i32> = Vec::new();
+    let mut seen: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < nvars {
+        let vname_idx = p.children[lst + i * 3 + 0];
+        let fstart0 = p.children[lst + i * 3 + 1];
+        let flen0 = p.children[lst + i * 3 + 2];
+        let vname = format!("{}", p.strs[vname_idx]);
+        let vname_ss = ty_ss_intern(&mut *ss, &vname);
+        let mut dup = false;
+        let mut j = 0;
+        while j < seen.len() {
+            if seen[j] == vname_ss {
+                dup = true;
+            }
+            j += 1;
+        }
+        if dup {
+            let msg = format!("duplicate variant `{}` in enum `{}`", vname, name);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
+        seen.push(vname_ss);
+        let mut flds: Vec<i32> = Vec::new();
+        let mut k = 0;
+        while k < flen0 {
+            let fty_node = p.children[fstart0 + k];
+            let rt = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, tnames, fty_node);
+            if !tc_ok(&*ck) {
+                return false;
+            }
+            if ty_contains_bare_str(&*tys, &*tych, rt) {
+                let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
+                let msg = format!("variant `{}` of enum `{}` has unsized type `{}`; use `&str` instead of `str`", vname, name, rt_s);
+                tc_fail(&mut *ck, &mut *em, p, item, msg);
+                return false;
+            }
+            if ty_contains_ref(&*tys, &*tych, rt) {
+                let msg = format!("enum `{}` cannot hold a reference in variant `{}` (references in enums are forbidden in v1, SPEC §5.5)", name, vname);
+                tc_fail(&mut *ck, &mut *em, p, item, msg);
+                return false;
+            }
+            flds.push(rt);
+            k += 1;
+        }
+        let fstart = ast_ch_append(&mut *ch, &flds);
+        let flen = flds.len();
+        variants.push(vname_ss);
+        variants.push(fstart);
+        variants.push(flen);
+        i += 1;
+    }
+    let vstart = ast_ch_append(&mut *ch, &variants);
+    let vlen = variants.len() / 3;
+    defs.push(TC_DEF_ENUM);
+    defs.push(name_ss);
+    defs.push(vstart);
+    defs.push(vlen);
+    defs.push(-1);
+    defs.push(-1);
+    defs.push(-1);
+    defs.push(-1);
+    return true;
+}
+
+fn tc_register_fn(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, item: i32) -> bool {
+    let name = program_node_text(p, item);
+    let name_ss = ty_ss_intern(&mut *ss, &name);
+    let tps = tc_build_tp_list(p, &mut *ss, item);
+    if !tc_check_type_params(p, &mut *ck, &mut *em, &*ss, tnames, &tps, item) {
+        return false;
+    }
+    let tp_start = ast_ch_append(&mut *ch, &tps);
+    let tp_len = tps.len();
+    ck[TC_CK_TP_START] = tp_start;
+    ck[TC_CK_TP_LEN] = tp_len;
+    let lst = ast_lst(&p.nodes, item);
+    let llen = ast_llen(&p.nodes, item);
+    // The AST stores params as a flat list of (name, type)
+    // pairs, so the parameter count is half the flat length.
+    let nparams = llen / 2;
+    let mut params: Vec<i32> = Vec::new();
+    let mut seen: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < nparams {
+        let pname_idx = p.children[lst + i * 2 + 0];
+        let pty_node = p.children[lst + i * 2 + 1];
+        let pname = format!("{}", p.strs[pname_idx]);
+        let pname_ss = ty_ss_intern(&mut *ss, &pname);
+        let mut dup = false;
+        let mut j = 0;
+        while j < seen.len() {
+            if seen[j] == pname_ss {
+                dup = true;
+            }
+            j += 1;
+        }
+        if dup {
+            let msg = format!("duplicate parameter `{}` in function `{}`", pname, name);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
+        seen.push(pname_ss);
+        let rt = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, tnames, pty_node);
+        if !tc_ok(&*ck) {
+            return false;
+        }
+        if ty_contains_bare_str(&*tys, &*tych, rt) {
+            let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
+            let msg = format!("parameter `{}` of function `{}` has unsized type `{}`; use `&str` instead of `str`", pname, name, rt_s);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
+        params.push(pname_ss);
+        params.push(rt);
+        i += 1;
+    }
+    let pstart = ast_ch_append(&mut *ch, &params);
+    let plen = params.len() / 2;
+    let ret_node = ast_a(&p.nodes, item);
+    let mut ret_ty = ty_unit(&mut *tys);
+    if ret_node >= 0 {
+        let r = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, tnames, ret_node);
+        if !tc_ok(&*ck) {
+            return false;
+        }
+        ret_ty = r;
+        if ty_contains_bare_str(&*tys, &*tych, ret_ty) {
+            let rt_s = ty_to_string(&*tys, &*tych, &*ss, ret_ty);
+            let msg = format!("function `{}` has unsized return type `{}`; use `&str` instead of `str`", name, rt_s);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
+    }
+    defs.push(TC_DEF_FN);
+    defs.push(name_ss);
+    defs.push(pstart);
+    defs.push(plen);
+    defs.push(ret_ty);
+    defs.push(tp_start);
+    defs.push(tp_len);
+    defs.push(-1);
+    return true;
+}
+
+// ---------- program ----------
+
+fn tc_check_program(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &mut Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>) -> bool {
+    // Pass 1: duplicate item names; collect struct/enum type
+    // names; reject unloaded `mod` and unexpanded
+    // `impl`/`trait` items.
+    let mut item_names: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < p.roots.len() {
+        let item = p.roots[i];
+        let kind = ast_kind(&p.nodes, item);
+        if kind == AST_ITEM_MOD {
+            let mname = program_node_text(p, item);
+            let msg = format!("module `{}` was not loaded; compile the root file so its `mod` items are resolved", mname);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
+        if kind == AST_ITEM_IMPL || kind == AST_ITEM_TRAIT {
+            let fidx = p.node_files[item];
+            let file = format!("{}", p.files[fidx]);
+            tc_fail_at(&mut *ck, &mut *em, file, 1, 1, "internal error: `impl`/`trait` item reached the type checker without expansion".to_string());
+            return false;
+        }
+        let name = program_node_text(p, item);
+        let name_ss = ty_ss_intern(&mut *ss, &name);
+        let mut dup = false;
+        let mut j = 0;
+        while j < item_names.len() {
+            if item_names[j] == name_ss {
+                dup = true;
+            }
+            j += 1;
+        }
+        if dup {
+            let msg = format!("duplicate definition of `{}`", name);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
+        item_names.push(name_ss);
+        if kind == AST_ITEM_STRUCT || kind == AST_ITEM_ENUM {
+            tnames.push(name_ss);
+        }
+        i += 1;
+    }
+    // Pass 2: struct/enum definitions (field types resolved).
+    let mut a = 0;
+    while a < p.roots.len() {
+        let item = p.roots[a];
+        let kind = ast_kind(&p.nodes, item);
+        if kind == AST_ITEM_STRUCT || kind == AST_ITEM_ENUM {
+            let name = program_node_text(p, item);
+            let m = tc_module_of(p, &name);
+            let m_ss = ty_ss_intern(&mut *ss, &m);
+            ck[TC_CK_CUR_MODULE] = m_ss;
+            if kind == AST_ITEM_STRUCT {
+                if !tc_register_struct(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &*tnames, item) {
+                    return false;
+                }
+            } else {
+                if !tc_register_enum(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &*tnames, item) {
+                    return false;
+                }
+            }
+        }
+        a += 1;
+    }
+    // Pass 3: function signatures.
+    let mut b = 0;
+    while b < p.roots.len() {
+        let item = p.roots[b];
+        if ast_kind(&p.nodes, item) == AST_ITEM_FN {
+            let name = program_node_text(p, item);
+            let m = tc_module_of(p, &name);
+            let m_ss = ty_ss_intern(&mut *ss, &m);
+            ck[TC_CK_CUR_MODULE] = m_ss;
+            if !tc_register_fn(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &*tnames, item) {
+                return false;
+            }
+        }
+        b += 1;
+    }
+    // Pass 4: const initializers.
+    let mut c = 0;
+    while c < p.roots.len() {
+        let item = p.roots[c];
+        if ast_kind(&p.nodes, item) == AST_ITEM_CONST {
+            let name = program_node_text(p, item);
+            let m = tc_module_of(p, &name);
+            let m_ss = ty_ss_intern(&mut *ss, &m);
+            ck[TC_CK_CUR_MODULE] = m_ss;
+            if !tc_register_const(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &*tnames, &mut *vars, &mut *vartypes, item) {
+                return false;
+            }
+        }
+        c += 1;
+    }
+    // Pass 5: function bodies.
+    let mut d = 0;
+    while d < p.roots.len() {
+        let item = p.roots[d];
+        if ast_kind(&p.nodes, item) == AST_ITEM_FN {
+            if !tc_check_fn(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &*tnames, &mut *vars, &mut *vartypes, item) {
+                return false;
+            }
+        }
+        d += 1;
+    }
+    return true;
+}
+
+// ---------- const registration (needs `tc_infer`) ----------
+
+fn tc_register_const(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, item: i32) -> bool {
+    let name = program_node_text(p, item);
+    let name_ss = ty_ss_intern(&mut *ss, &name);
+    // Consts are not generic in v1.0: no type parameters in scope.
+    ck[TC_CK_TP_START] = 0;
+    ck[TC_CK_TP_LEN] = 0;
+    let unit_ty = ty_unit(&mut *tys);
+    ck[TC_CK_CUR_RET] = unit_ty;
+    ck[TC_CK_VAR_LEN] = 0;
+    ck[TC_CK_SCOPE_DEPTH] = 0;
+    ck[TC_CK_CUR_FN] = -1;
+    let ty_node = ast_b(&p.nodes, item);
+    let mut ann = -1;
+    if ty_node >= 0 {
+        let a = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, tnames, ty_node);
+        if !tc_ok(&*ck) {
+            return false;
+        }
+        ann = a;
+    }
+    let value = ast_a(&p.nodes, item);
+    let vt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, value, ann);
+    if !tc_ok(&*ck) {
+        return false;
+    }
+    if ann >= 0 {
+        if !ty_match(&*tys, &*tych, vt, ann) {
+            let ann_s = ty_to_string(&*tys, &*tych, &*ss, ann);
+            let vt_s = ty_to_string(&*tys, &*tych, &*ss, vt);
+            let msg = format!("mismatched types in const `{}`: expected `{}`, found `{}`", name, ann_s, vt_s);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
+        defs.push(TC_DEF_CONST);
+        defs.push(name_ss);
+        defs.push(ann);
+        defs.push(-1);
+        defs.push(-1);
+        defs.push(-1);
+        defs.push(-1);
+        defs.push(-1);
+    } else {
+        defs.push(TC_DEF_CONST);
+        defs.push(name_ss);
+        defs.push(vt);
+        defs.push(-1);
+        defs.push(-1);
+        defs.push(-1);
+        defs.push(-1);
+        defs.push(-1);
+    }
+    return true;
+}
+
+// ---------- functions / blocks / statements ----------
+
+fn tc_check_fn(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, item: i32) -> bool {
+    let name = program_node_text(p, item);
+    let name_ss = ty_ss_intern(&mut *ss, &name);
+    let m = tc_module_of(p, &name);
+    let m_ss = ty_ss_intern(&mut *ss, &m);
+    ck[TC_CK_CUR_MODULE] = m_ss;
+    ck[TC_CK_CUR_FN] = name_ss;
+    let fidx = tc_defs_find(&*defs, TC_DEF_FN, name_ss);
+    if fidx < 0 {
+        let msg = format!("missing signature for `{}`", name);
+        tc_fail(&mut *ck, &mut *em, p, item, msg);
+        return false;
+    }
+    let ret_ty = tc_defs_slot(&*defs, fidx, 4);
+    ck[TC_CK_TP_START] = tc_defs_slot(&*defs, fidx, 5);
+    ck[TC_CK_TP_LEN] = tc_defs_slot(&*defs, fidx, 6);
+    ck[TC_CK_CUR_RET] = ret_ty;
+    ck[TC_CK_LOOP_DEPTH] = 0;
+    ck[TC_CK_VAR_LEN] = 0;
+    ck[TC_CK_SCOPE_DEPTH] = 0;
+    tc_push_scope(&mut *vars, &mut *ck);
+    let pstart = tc_defs_slot(&*defs, fidx, 2);
+    let plen = tc_defs_slot(&*defs, fidx, 3);
+    let mut i = 0;
+    while i < plen {
+        let pname_ss = tc_ch_get(&*ch, pstart + i * 2 + 0);
+        let pty = tc_ch_get(&*ch, pstart + i * 2 + 1);
+        tc_declare_var(&mut *ck, &mut *vars, &mut *vartypes, pname_ss, pty, 0);
+        i += 1;
+    }
+    let bstart = ast_b(&p.nodes, item);
+    let blen = ast_c(&p.nodes, item);
+    let body_ty = tc_check_block(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, bstart, blen, ret_ty);
+    if !tc_ok(&*ck) {
+        return false;
+    }
+    if !ty_match_or_coerce(&*tys, &*tych, body_ty, ret_ty) {
+        if !tc_block_always_returns(p, bstart, blen) {
+            let ret_s = ty_to_string(&*tys, &*tych, &*ss, ret_ty);
+            let body_s = ty_to_string(&*tys, &*tych, &*ss, body_ty);
+            let msg = format!("function `{}` must return `{}`, but its body has type `{}`", name, ret_s, body_s);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
+    }
+    tc_pop_scope(&*vars, &mut *ck);
+    return true;
+}
+
+// Check a block in a fresh scope. Returns the block's value
+// type: the type of a trailing expression without `;`, or `()`
+// otherwise.
+fn tc_check_block(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, start: i32, len: i32, expected: i32) -> i32 {
+    tc_push_scope(&mut *vars, &mut *ck);
+    let t = tc_check_block_stmts(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, start, len, expected);
+    if !tc_ok(&*ck) {
+        return tc_err_ty(&*ck);
+    }
+    tc_pop_scope(&*vars, &mut *ck);
+    return t;
+}
+
+fn tc_check_block_stmts(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, start: i32, len: i32, expected: i32) -> i32 {
+    let unit_ty = ty_unit(&mut *tys);
+    let mut tail = unit_ty;
+    let mut i = 0;
+    while i < len {
+        let stmt = p.children[start + i];
+        if i + 1 == len && ast_kind(&p.nodes, stmt) == AST_STMT_EXPR && ast_ch(&p.nodes, stmt) == 0 {
+            let e = ast_a(&p.nodes, stmt);
+            let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, e, expected);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            tail = t;
+        } else {
+            tc_check_stmt(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, stmt);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+        }
+        i += 1;
+    }
+    return tail;
+}
+
+fn tc_check_stmt(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, stmt: i32) {
+    let kind = ast_kind(&p.nodes, stmt);
+    if kind == AST_STMT_LET {
+        let name_idx = ast_text(&p.nodes, stmt);
+        let name = format!("{}", p.strs[name_idx]);
+        let name_ss = ty_ss_intern(&mut *ss, &name);
+        let mutable = ast_ch(&p.nodes, stmt);
+        let ty_node = ast_b(&p.nodes, stmt);
+        let mut ann = -1;
+        if ty_node >= 0 {
+            let a = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, tnames, ty_node);
+            if !tc_ok(&*ck) {
+                return;
+            }
+            ann = a;
+            if ty_contains_bare_str(&*tys, &*tych, ann) {
+                let ann_s = ty_to_string(&*tys, &*tych, &*ss, ann);
+                let msg = format!("type `{}` is unsized; use `&str` instead of `str`", ann_s);
+                tc_fail(&mut *ck, &mut *em, p, stmt, msg);
+                return;
+            }
+        }
+        let value = ast_a(&p.nodes, stmt);
+        let mut vt = -1;
+        if value >= 0 {
+            let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, value, ann);
+            if !tc_ok(&*ck) {
+                return;
+            }
+            if ann >= 0 {
+                if !ty_match_or_coerce(&*tys, &*tych, t, ann) {
+                    let ann_s = ty_to_string(&*tys, &*tych, &*ss, ann);
+                    let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
+                    let msg = format!("mismatched types in `let {}`: expected `{}`, found `{}`", name, ann_s, t_s);
+                    tc_fail(&mut *ck, &mut *em, p, stmt, msg);
+                    return;
+                }
+            }
+            vt = t;
+        } else {
+            if ann >= 0 {
+                vt = ann;
+            } else {
+                let msg = format!("cannot infer the type of `{}`; add a type annotation or an initializer", name);
+                tc_fail(&mut *ck, &mut *em, p, stmt, msg);
+                return;
+            }
+        }
+        tc_declare_var(&mut *ck, &mut *vars, &mut *vartypes, name_ss, vt, mutable);
+        return;
+    }
+    if kind == AST_STMT_RETURN {
+        let ret = ck[TC_CK_CUR_RET];
+        let e = ast_a(&p.nodes, stmt);
+        if e >= 0 {
+            let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, e, ret);
+            if !tc_ok(&*ck) {
+                return;
+            }
+            if !ty_match_or_coerce(&*tys, &*tych, t, ret) {
+                let ret_s = ty_to_string(&*tys, &*tych, &*ss, ret);
+                let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
+                let msg = format!("return type mismatch: expected `{}`, found `{}`", ret_s, t_s);
+                tc_fail(&mut *ck, &mut *em, p, stmt, msg);
+                return;
+            }
+        } else {
+            if ty_kind(&*tys, ret) != TY_UNIT {
+                let ret_s = ty_to_string(&*tys, &*tych, &*ss, ret);
+                let msg = format!("function must return `{}`, but `return;` provides no value", ret_s);
+                tc_fail(&mut *ck, &mut *em, p, stmt, msg);
+                return;
+            }
+        }
+        return;
+    }
+    if kind == AST_STMT_BREAK {
+        if ck[TC_CK_LOOP_DEPTH] == 0 {
+            tc_fail(&mut *ck, &mut *em, p, stmt, "`break` outside of a loop".to_string());
+            return;
+        }
+        return;
+    }
+    if kind == AST_STMT_CONTINUE {
+        if ck[TC_CK_LOOP_DEPTH] == 0 {
+            tc_fail(&mut *ck, &mut *em, p, stmt, "`continue` outside of a loop".to_string());
+            return;
+        }
+        return;
+    }
+    if kind == AST_STMT_EXPR {
+        let e = ast_a(&p.nodes, stmt);
+        let _t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, e, -1);
+        return;
+    }
+    if kind == AST_STMT_ASSIGN {
+        let target = ast_a(&p.nodes, stmt);
+        let value = ast_b(&p.nodes, stmt);
+        let op = ast_i0(&p.nodes, stmt);
+        tc_check_assign(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, target, op, value, stmt);
+        return;
+    }
+}
+
+fn tc_check_assign(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, target: i32, op: i32, value: i32, stmt: i32) {
+    // A `String`/`&str` byte cannot be assigned to — strings
+    // are immutable.
+    if ast_kind(&p.nodes, target) == AST_EXPR_INDEX {
+        let base = ast_a(&p.nodes, target);
+        let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+        if !tc_ok(&*ck) {
+            return;
+        }
+        let stripped = ty_strip_refs(&*tys, bt);
+        let sk = ty_kind(&*tys, stripped);
+        if sk == TY_STRING || sk == TY_STR {
+            tc_fail(&mut *ck, &mut *em, p, stmt, "cannot assign to a byte of a `String`/`&str`; strings are immutable".to_string());
+            return;
+        }
+    }
+    let tk = ast_kind(&p.nodes, target);
+    let is_deref = tk == AST_EXPR_UNARY && ast_i0(&p.nodes, target) == AST_UN_DEREF;
+    if tk != AST_EXPR_IDENT && tk != AST_EXPR_FIELD && tk != AST_EXPR_INDEX && !is_deref {
+        tc_fail(&mut *ck, &mut *em, p, stmt, "invalid assignment target".to_string());
+        return;
+    }
+    tc_check_assignable(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, target);
+    if !tc_ok(&*ck) {
+        return;
+    }
+    let tt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, target, -1);
+    if !tc_ok(&*ck) {
+        return;
+    }
+    if op == AST_ASSIGN {
+        let vt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, value, tt);
+        if !tc_ok(&*ck) {
+            return;
+        }
+        if !ty_match_or_coerce(&*tys, &*tych, vt, tt) {
+            let tt_s = ty_to_string(&*tys, &*tych, &*ss, tt);
+            let vt_s = ty_to_string(&*tys, &*tych, &*ss, vt);
+            let msg = format!("mismatched types in assignment: expected `{}`, found `{}`", tt_s, vt_s);
+            tc_fail(&mut *ck, &mut *em, p, stmt, msg);
+            return;
+        }
+        return;
+    }
+    let vt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, value, tt);
+    if !tc_ok(&*ck) {
+        return;
+    }
+    // `String += &str` / `String += String` are the only
+    // non-numeric compound assignments.
+    if op == AST_ASSIGN_ADD && ty_kind(&*tys, tt) == TY_STRING {
+        let s_inner = ty_str(&mut *tys);
+        let str_ref = ty_ref(&mut *tys, 0, s_inner);
+        if ty_eq(&*tys, &*tych, vt, str_ref) || ty_kind(&*tys, vt) == TY_STRING {
+            return;
+        }
+    }
+    if !ty_is_numeric(&*tys, tt) || !ty_match(&*tys, &*tych, vt, tt) {
+        let sym = ast_assignop_name(op);
+        let tt_s = ty_to_string(&*tys, &*tych, &*ss, tt);
+        let vt_s = ty_to_string(&*tys, &*tych, &*ss, vt);
+        let msg = format!("cannot apply `{}` to values of types `{}` and `{}`", sym, tt_s, vt_s);
+        tc_fail(&mut *ck, &mut *em, p, stmt, msg);
+        return;
+    }
+}
+
+// The target of an assignment must be a mutable place.
+fn tc_check_assignable(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, target: i32) {
+    let kind = ast_kind(&p.nodes, target);
+    if kind == AST_EXPR_IDENT {
+        let name = program_node_text(p, target);
+        let name_ss = ty_ss_intern(&mut *ss, &name);
+        let vi = tc_lookup_var(&*vars, &*ck, name_ss);
+        if vi >= 0 {
+            if vars[vi * TC_VAR_STRIDE + 2] == 0 {
+                let msg = format!("cannot assign to immutable variable `{}`", name);
+                tc_fail(&mut *ck, &mut *em, p, target, msg);
+            }
+            return;
+        }
+        if tc_defs_find(&*defs, TC_DEF_CONST, name_ss) >= 0 {
+            let msg = format!("cannot assign to constant `{}`", name);
+            tc_fail(&mut *ck, &mut *em, p, target, msg);
+            return;
+        }
+        // Unknown: infer() will report the unknown variable.
+        return;
+    }
+    if kind == AST_EXPR_FIELD {
+        let base = ast_a(&p.nodes, target);
+        tc_check_assignable(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base);
+        return;
+    }
+    if kind == AST_EXPR_INDEX {
+        let base = ast_a(&p.nodes, target);
+        let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+        if !tc_ok(&*ck) {
+            return;
+        }
+        if ty_kind(&*tys, bt) == TY_REF {
+            if ty_b(&*tys, bt) == 0 {
+                tc_fail(&mut *ck, &mut *em, p, target, "cannot assign through an immutable reference".to_string());
+            }
+            return;
+        }
+        tc_check_assignable(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base);
+        return;
+    }
+    if kind == AST_EXPR_UNARY && ast_i0(&p.nodes, target) == AST_UN_DEREF {
+        let e = ast_a(&p.nodes, target);
+        let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, e, -1);
+        if !tc_ok(&*ck) {
+            return;
+        }
+        if ty_kind(&*tys, t) == TY_REF && ty_b(&*tys, t) == 0 {
+            tc_fail(&mut *ck, &mut *em, p, target, "cannot assign through an immutable reference".to_string());
+            return;
+        }
+        // `&mut` / `Box` / error / other: ok here (infer of the
+        // target reports a bad dereference).
+        return;
+    }
+}
+
+// `&mut <place>` requires a mutable place. Used for `&mut`
+// borrows; aliasing itself is the borrow checker's job.
+fn tc_check_mutable_place(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, e: i32) {
+    let kind = ast_kind(&p.nodes, e);
+    if kind == AST_EXPR_IDENT {
+        let name = program_node_text(p, e);
+        let name_ss = ty_ss_intern(&mut *ss, &name);
+        let vi = tc_lookup_var(&*vars, &*ck, name_ss);
+        if vi >= 0 {
+            if vars[vi * TC_VAR_STRIDE + 2] == 0 {
+                let msg = format!("cannot borrow `{}` as mutable because it is not declared as mutable", name);
+                tc_fail(&mut *ck, &mut *em, p, e, msg);
+            }
+            return;
+        }
+        if tc_defs_find(&*defs, TC_DEF_CONST, name_ss) >= 0 {
+            let msg = format!("cannot borrow constant `{}` as mutable", name);
+            tc_fail(&mut *ck, &mut *em, p, e, msg);
+            return;
+        }
+        // Unknown: infer() will report the unknown variable.
+        return;
+    }
+    if kind == AST_EXPR_FIELD || kind == AST_EXPR_INDEX {
+        let base = ast_a(&p.nodes, e);
+        tc_check_mutable_place(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base);
+        return;
+    }
+    if kind == AST_EXPR_UNARY && ast_i0(&p.nodes, e) == AST_UN_DEREF {
+        let inner = ast_a(&p.nodes, e);
+        let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, inner, -1);
+        if !tc_ok(&*ck) {
+            return;
+        }
+        if ty_kind(&*tys, t) == TY_REF && ty_b(&*tys, t) == 0 {
+            tc_fail(&mut *ck, &mut *em, p, e, "cannot borrow as mutable through an immutable reference".to_string());
+            return;
+        }
+        return;
+    }
+}
+
+// ---------- always-returns ----------
+
+// True when the block's last statement always returns or
+// diverges (accepts `fn f() -> i32 { if c { return 1; } else
+// { return 2; } }`, whose block type is `()` even though every
+// path returns).
+fn tc_block_always_returns(p: &Program, start: i32, len: i32) -> bool {
+    if len <= 0 {
+        return false;
+    }
+    let last = p.children[start + len - 1];
+    return tc_stmt_always_returns(p, last);
+}
+
+fn tc_stmt_always_returns(p: &Program, stmt: i32) -> bool {
+    let kind = ast_kind(&p.nodes, stmt);
+    if kind == AST_STMT_RETURN {
+        return true;
+    }
+    if kind == AST_STMT_EXPR {
+        let e = ast_a(&p.nodes, stmt);
+        return tc_expr_always_returns(p, e);
+    }
+    return false;
+}
+
+fn tc_expr_always_returns(p: &Program, e: i32) -> bool {
+    let kind = ast_kind(&p.nodes, e);
+    if kind == AST_EXPR_LOOP {
+        // `loop {}` never falls through unless it breaks; the
+        // checker is lenient here and treats a trailing `loop`
+        // as diverging.
+        return true;
+    }
+    if kind == AST_EXPR_BLOCK {
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        return tc_block_always_returns(p, lst, llen);
+    }
+    if kind == AST_EXPR_IF {
+        let els = ast_b(&p.nodes, e);
+        if els < 0 {
+            return false;
+        }
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        if !tc_block_always_returns(p, lst, llen) {
+            return false;
+        }
+        return tc_expr_always_returns(p, els);
+    }
+    if kind == AST_EXPR_MATCH {
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        if llen == 0 {
+            return false;
+        }
+        let mut k = 1;
+        while k < llen {
+            let body = p.children[lst + k];
+            if !tc_expr_always_returns(p, body) {
+                return false;
+            }
+            k += 2;
+        }
+        return true;
+    }
+    if kind == AST_EXPR_CALL {
+        let callee = ast_a(&p.nodes, e);
+        if ast_kind(&p.nodes, callee) == AST_EXPR_IDENT {
+            let name = program_node_text(p, callee);
+            if name == "panic!" {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+// ---------- literals ----------
+
+fn tc_int_literal(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, node: i32, lit: &str, expected: i32) -> i32 {
+    let split = ty_split_suffix(lit);
+    let digits = ty_substr(lit, 0, split);
+    let suffix = ty_substr(lit, split, lit.len());
+    if suffix != "" {
+        let code = ty_int_from_name(&suffix);
+        if code < 0 {
+            let msg = format!("unknown integer suffix `{}` in `{}`", suffix, lit);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        if !ty_int_in_range(&digits, code) {
+            let name = ty_int_name(code);
+            let msg = format!("integer literal `{}` is out of range for `{}`", digits, name);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ty_int(&mut *tys, code);
+    }
+    if expected >= 0 && ty_kind(&*tys, expected) == TY_INT {
+        let code = ty_a(&*tys, expected);
+        if !ty_int_in_range(&digits, code) {
+            let name = ty_int_name(code);
+            let msg = format!("integer literal `{}` is out of range for `{}`", digits, name);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        return expected;
+    }
+    if !ty_int_in_range(&digits, TY_I32) {
+        let msg = format!("integer literal `{}` is out of range for `i32`", digits);
+        tc_fail(&mut *ck, &mut *em, p, node, msg);
+        return tc_err_ty(&*ck);
+    }
+    return ty_int(&mut *tys, TY_I32);
+}
+
+fn tc_float_literal(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, node: i32, lit: &str, expected: i32) -> i32 {
+    let split = ty_split_suffix(lit);
+    let suffix = ty_substr(lit, split, lit.len());
+    if suffix != "" {
+        let code = ty_float_from_name(&suffix);
+        if code < 0 {
+            let msg = format!("unknown float suffix `{}` in `{}`", suffix, lit);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ty_float(&mut *tys, code);
+    }
+    if expected >= 0 && ty_kind(&*tys, expected) == TY_FLOAT {
+        return expected;
+    }
+    return ty_float(&mut *tys, TY_F64);
+}
+
+// ---------- variant resolution ----------
+
+// The result of resolving a variant name: `status` 0 = found,
+// 1 = unknown enum, 2 = enum has no such variant, 3 = not a
+// `Enum::Variant` path at all, 4 = the enum is private to
+// another module (callers decide which message to report).
+// `enum_idx` is the enum's defs index (-2 for the builtin
+// `None` / `Option`), `var_pos` the variant's position in the
+// enum's variant list.
+pub struct TcVariant {
+    status: i32,
+    enum_idx: i32,
+    var_pos: i32,
+}
+
+fn tc_resolve_variant(p: &Program, ck: &Vec<i32>, defs: &Vec<i32>, ss: &Vec<String>, ch: &Vec<i32>, name: &str) -> TcVariant {
+    if name == "None" {
+        return TcVariant { status: 0, enum_idx: -2, var_pos: 0 };
+    }
+    let enum_name = exhaust_before_colon(name);
+    if enum_name == "" {
+        return TcVariant { status: 3, enum_idx: -1, var_pos: -1 };
+    }
+    let eidx = tc_defs_find_by_name(defs, ss, TC_DEF_ENUM, &enum_name);
+    if eidx < 0 {
+        return TcVariant { status: 1, enum_idx: -1, var_pos: -1 };
+    }
+    if !tc_is_visible(p, ss, ck, &enum_name) {
+        return TcVariant { status: 4, enum_idx: eidx, var_pos: -1 };
+    }
+    let variant = exhaust_after_colon(name);
+    let start = defs[eidx * TC_DEFS_STRIDE + 2];
+    let len = defs[eidx * TC_DEFS_STRIDE + 3];
+    let mut v = 0;
+    while v < len {
+        let vname = format!("{}", ss[ch[start + v * 3 + 0]]);
+        if vname == variant {
+            return TcVariant { status: 0, enum_idx: eidx, var_pos: v };
+        }
+        v += 1;
+    }
+    return TcVariant { status: 2, enum_idx: eidx, var_pos: -1 };
+}
+
+// Number of payload fields of a resolved variant (`None` has 0).
+fn tc_variant_field_count(defs: &Vec<i32>, ch: &Vec<i32>, v: &TcVariant) -> i32 {
+    if v.enum_idx < 0 {
+        return 0;
+    }
+    let start = defs[v.enum_idx * TC_DEFS_STRIDE + 2];
+    return ch[start + v.var_pos * 3 + 2];
+}
+
+// Type index of payload field `i` of a resolved variant.
+fn tc_variant_field_ty(defs: &Vec<i32>, ch: &Vec<i32>, v: &TcVariant, i: i32) -> i32 {
+    let start = defs[v.enum_idx * TC_DEFS_STRIDE + 2];
+    let fstart = ch[start + v.var_pos * 3 + 1];
+    return ch[fstart + i];
+}
+
+// ---------- identifiers ----------
+
+fn tc_infer_ident(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, vars: &mut Vec<i32>, node: i32, name: &str, expected: i32) -> i32 {
+    let name_ss = ty_ss_intern(&mut *ss, name);
+    let vi = tc_lookup_var(&*vars, &*ck, name_ss);
+    if vi >= 0 {
+        return vars[vi * TC_VAR_STRIDE + 1];
+    }
+    let cidx = tc_defs_find(&*defs, TC_DEF_CONST, name_ss);
+    if cidx >= 0 {
+        if !tc_check_visible(p, &mut *ck, &mut *em, &*ss, name, node) {
+            return tc_err_ty(&*ck);
+        }
+        return defs[cidx * TC_DEFS_STRIDE + 2];
+    }
+    if name == "None" {
+        if expected >= 0 && ty_kind(&*tys, expected) == TY_NAMED {
+            let ename = ty_named_name(&*tys, &*ss, expected);
+            if ename == "Option" {
+                return expected;
+            }
+        }
+        if expected >= 0 && ty_kind(&*tys, expected) == TY_ERROR {
+            return tc_err_ty(&*ck);
+        }
+        tc_fail(&mut *ck, &mut *em, p, node, "cannot infer the type of `None`; add a type annotation (expected `Option<T>`)".to_string());
+        return tc_err_ty(&*ck);
+    }
+    if name == "Some" || name == "Ok" || name == "Err" {
+        let msg = format!("enum variant `{}` takes arguments; call it like `{}(...)`", name, name);
+        tc_fail(&mut *ck, &mut *em, p, node, msg);
+        return tc_err_ty(&*ck);
+    }
+    let enum_name = exhaust_before_colon(name);
+    if enum_name != "" {
+        let v = tc_resolve_variant(p, &*ck, &*defs, &*ss, &*ch, name);
+        if v.status == 0 {
+            let nfields = tc_variant_field_count(&*defs, &*ch, &v);
+            if nfields == 0 {
+                if v.enum_idx == -2 {
+                    let mut args: Vec<i32> = Vec::new();
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "Option", &args);
+                }
+                let ename = tc_defs_name(&*defs, &*ss, v.enum_idx);
+                let mut args: Vec<i32> = Vec::new();
+                return ty_named(&mut *tys, &mut *tych, &mut *ss, &ename, &args);
+            }
+            let msg = format!("enum variant `{}` takes {} argument(s); call it like `{}(...)`", name, nfields, name);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        let msg = format!("unknown value `{}`", name);
+        tc_fail(&mut *ck, &mut *em, p, node, msg);
+        return tc_err_ty(&*ck);
+    }
+    let msg = format!("unknown variable `{}`", name);
+    tc_fail(&mut *ck, &mut *em, p, node, msg);
+    return tc_err_ty(&*ck);
+}
+
+// ---------- binary operators ----------
+
+fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, op: i32, left: i32, right: i32, node: i32) -> i32 {
+    if op == AST_BIN_AND || op == AST_BIN_OR {
+        let bool_ty = ty_bool(&mut *tys);
+        let lt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, left, bool_ty);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, bool_ty);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let lok = ty_kind(&*tys, lt) == TY_BOOL || ty_kind(&*tys, lt) == TY_ERROR || ty_kind(&*tys, lt) == TY_NEVER;
+        let rok = ty_kind(&*tys, rt) == TY_BOOL || ty_kind(&*tys, rt) == TY_ERROR || ty_kind(&*tys, rt) == TY_NEVER;
+        if !lok || !rok {
+            let sym = ast_binop_name(op);
+            let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt);
+            let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
+            let msg = format!("`{}` requires `bool` operands, found `{}` and `{}`", sym, lt_s, rt_s);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        return bool_ty;
+    }
+    if op == AST_BIN_EQ || op == AST_BIN_NOTEQ {
+        let lt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, left, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, lt);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let s_inner = ty_str(&mut *tys);
+        let str_ref = ty_ref(&mut *tys, 0, s_inner);
+        let str_pair = (ty_kind(&*tys, lt) == TY_STRING && ty_eq(&*tys, &*tych, rt, str_ref)) || (ty_eq(&*tys, &*tych, lt, str_ref) && ty_kind(&*tys, rt) == TY_STRING);
+        if !ty_match(&*tys, &*tych, lt, rt) && !str_pair {
+            let sym = ast_binop_name(op);
+            let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt);
+            let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
+            let msg = format!("cannot compare `{}` with `{}` using `{}`", lt_s, rt_s, sym);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ty_bool(&mut *tys);
+    }
+    if op == AST_BIN_LT || op == AST_BIN_LTEQ || op == AST_BIN_GT || op == AST_BIN_GTEQ {
+        let lt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, left, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, lt);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_match(&*tys, &*tych, lt, rt) {
+            let sym = ast_binop_name(op);
+            let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt);
+            let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
+            let msg = format!("cannot compare `{}` with `{}` using `{}`", lt_s, rt_s, sym);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        if !ty_is_numeric(&*tys, lt) && ty_kind(&*tys, lt) != TY_CHAR && ty_kind(&*tys, lt) != TY_ERROR {
+            let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt);
+            let msg = format!("cannot order values of type `{}`; only numbers and `char` can be compared with `<`, `<=`, `>`, `>=`", lt_s);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ty_bool(&mut *tys);
+    }
+    if op == AST_BIN_ADD || op == AST_BIN_SUB || op == AST_BIN_MUL || op == AST_BIN_DIV || op == AST_BIN_MOD {
+        let lt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, left, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if op == AST_BIN_ADD {
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let lt_is_str = ty_kind(&*tys, lt) == TY_STRING || ty_eq(&*tys, &*tych, lt, str_ref);
+            if lt_is_str {
+                let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, -1);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                let rt_is_str = ty_kind(&*tys, rt) == TY_STRING || ty_eq(&*tys, &*tych, rt, str_ref);
+                if rt_is_str {
+                    return ty_string(&mut *tys);
+                }
+                let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt);
+                let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
+                let msg = format!("cannot apply `+` to values of types `{}` and `{}`", lt_s, rt_s);
+                tc_fail(&mut *ck, &mut *em, p, node, msg);
+                return tc_err_ty(&*ck);
+            }
+        }
+        let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, lt);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let sym = ast_binop_name(op);
+        if !ty_match(&*tys, &*tych, lt, rt) {
+            let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt);
+            let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
+            let msg = format!("cannot apply `{}` to values of types `{}` and `{}`", sym, lt_s, rt_s);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        if !ty_is_numeric(&*tys, lt) && ty_kind(&*tys, lt) != TY_ERROR {
+            let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt);
+            let msg = format!("cannot apply `{}` to values of type `{}`; only numbers support arithmetic", sym, lt_s);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        return lt;
+    }
+    if op == AST_BIN_BITAND || op == AST_BIN_BITOR || op == AST_BIN_BITXOR {
+        let lt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, left, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, lt);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_match(&*tys, &*tych, lt, rt) || (!ty_is_int(&*tys, lt) && ty_kind(&*tys, lt) != TY_ERROR) {
+            let sym = ast_binop_name(op);
+            let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt);
+            let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
+            let msg = format!("cannot apply `{}` to values of types `{}` and `{}`; only integers support bitwise operators", sym, lt_s, rt_s);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        return lt;
+    }
+    // Shl / Shr.
+    let lt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, left, -1);
+    if !tc_ok(&*ck) {
+        return tc_err_ty(&*ck);
+    }
+    let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, -1);
+    if !tc_ok(&*ck) {
+        return tc_err_ty(&*ck);
+    }
+    if !ty_is_int(&*tys, lt) || !ty_is_int(&*tys, rt) {
+        if ty_kind(&*tys, lt) != TY_ERROR && ty_kind(&*tys, rt) != TY_ERROR {
+            let sym = ast_binop_name(op);
+            let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt);
+            let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
+            let msg = format!("cannot apply `{}` to values of types `{}` and `{}`; both sides must be integers", sym, lt_s, rt_s);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+    }
+    return lt;
+}
+
+// ---------- expression inference ----------
+
+pub fn tc_infer(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, expected: i32) -> i32 {
+    let kind = ast_kind(&p.nodes, expr);
+    if kind == AST_EXPR_INT {
+        let lit = program_node_text(p, expr);
+        return tc_int_literal(p, &mut *ck, &mut *em, &mut *tys, expr, &lit, expected);
+    }
+    if kind == AST_EXPR_FLOAT {
+        let lit = program_node_text(p, expr);
+        return tc_float_literal(p, &mut *ck, &mut *em, &mut *tys, expr, &lit, expected);
+    }
+    if kind == AST_EXPR_BOOL {
+        return ty_bool(&mut *tys);
+    }
+    if kind == AST_EXPR_CHAR {
+        return ty_char(&mut *tys);
+    }
+    if kind == AST_EXPR_STR {
+        let s_inner = ty_str(&mut *tys);
+        return ty_ref(&mut *tys, 0, s_inner);
+    }
+    if kind == AST_EXPR_IDENT {
+        let name = program_node_text(p, expr);
+        return tc_infer_ident(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &mut *vars, expr, &name, expected);
+    }
+    if kind == AST_EXPR_TUPLE {
+        let lst = ast_lst(&p.nodes, expr);
+        let llen = ast_llen(&p.nodes, expr);
+        if llen == 0 {
+            return ty_unit(&mut *tys);
+        }
+        let mut tys2: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < llen {
+            let el = p.children[lst + i];
+            let mut exp = -1;
+            if expected >= 0 && ty_kind(&*tys, expected) == TY_TUPLE {
+                if i < ty_nargs(&*tys, expected) {
+                    exp = ty_arg(&*tys, &*tych, expected, i);
+                }
+            }
+            let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, el, exp);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            tys2.push(t);
+            i += 1;
+        }
+        return ty_tuple(&mut *tys, &mut *tych, &tys2);
+    }
+    if kind == AST_EXPR_ARRAY {
+        let lst = ast_lst(&p.nodes, expr);
+        let llen = ast_llen(&p.nodes, expr);
+        let mut elem_expected = -1;
+        if expected >= 0 {
+            let ek = ty_kind(&*tys, expected);
+            if ek == TY_ARRAY || ek == TY_SLICE || ek == TY_VEC {
+                elem_expected = ty_a(&*tys, expected);
+            }
+        }
+        if llen == 0 {
+            if elem_expected >= 0 {
+                return ty_array(&mut *tys, elem_expected, 0);
+            }
+            tc_fail(&mut *ck, &mut *em, p, expr, "cannot infer the element type of empty array `[]`; add a type annotation".to_string());
+            return tc_err_ty(&*ck);
+        }
+        let first = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], elem_expected);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let mut i = 1;
+        while i < llen {
+            let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], first);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, t, first) {
+                let first_s = ty_to_string(&*tys, &*tych, &*ss, first);
+                let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
+                let msg = format!("array elements must all have the same type: expected `{}`, found `{}`", first_s, t_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            i += 1;
+        }
+        return ty_array(&mut *tys, first, llen);
+    }
+    if kind == AST_EXPR_UNARY {
+        let op = ast_i0(&p.nodes, expr);
+        let inner = ast_a(&p.nodes, expr);
+        if op == AST_UN_REF {
+            let mut inner_exp = -1;
+            if expected >= 0 && ty_kind(&*tys, expected) == TY_REF {
+                inner_exp = ty_a(&*tys, expected);
+            }
+            let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, inner, inner_exp);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, t) == TY_STRING {
+                let mut wants_string = false;
+                if expected >= 0 && ty_kind(&*tys, expected) == TY_REF {
+                    let ei = ty_a(&*tys, expected);
+                    if ty_kind(&*tys, ei) == TY_STRING {
+                        wants_string = true;
+                    }
+                }
+                if !wants_string {
+                    let s_inner = ty_str(&mut *tys);
+                    return ty_ref(&mut *tys, 0, s_inner);
+                }
+            }
+            let tk = ty_kind(&*tys, t);
+            if tk == TY_VEC {
+                if expected >= 0 && ty_kind(&*tys, expected) == TY_REF && ty_b(&*tys, expected) == 0 {
+                    let ei = ty_a(&*tys, expected);
+                    if ty_kind(&*tys, ei) == TY_VEC && ty_eq(&*tys, &*tych, ty_a(&*tys, ei), ty_a(&*tys, t)) {
+                        return ty_ref(&mut *tys, 0, t);
+                    }
+                }
+                let elem = ty_a(&*tys, t);
+                let sl = ty_slice(&mut *tys, elem);
+                return ty_ref(&mut *tys, 0, sl);
+            }
+            if tk == TY_ARRAY {
+                let elem = ty_a(&*tys, t);
+                let sl = ty_slice(&mut *tys, elem);
+                return ty_ref(&mut *tys, 0, sl);
+            }
+            if tk == TY_REF {
+                let inner_ty = ty_a(&*tys, t);
+                if ty_kind(&*tys, inner_ty) == TY_SLICE {
+                    return t;
+                }
+            }
+            return ty_ref(&mut *tys, 0, t);
+        }
+        if op == AST_UN_REFMUT {
+            tc_check_mutable_place(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, inner);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let mut inner_exp = -1;
+            if expected >= 0 && ty_kind(&*tys, expected) == TY_REF {
+                inner_exp = ty_a(&*tys, expected);
+            }
+            let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, inner, inner_exp);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, t) == TY_VEC {
+                if expected >= 0 && ty_kind(&*tys, expected) == TY_REF && ty_b(&*tys, expected) == 1 {
+                    let ei = ty_a(&*tys, expected);
+                    if ty_kind(&*tys, ei) == TY_VEC && ty_eq(&*tys, &*tych, ty_a(&*tys, ei), ty_a(&*tys, t)) {
+                        return ty_ref(&mut *tys, 1, t);
+                    }
+                }
+            }
+            let mut tt = t;
+            let tk = ty_kind(&*tys, t);
+            if tk == TY_VEC || tk == TY_ARRAY {
+                let elem = ty_a(&*tys, t);
+                tt = ty_slice(&mut *tys, elem);
+            }
+            return ty_ref(&mut *tys, 1, tt);
+        }
+        if op == AST_UN_DEREF {
+            let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, inner, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let tk = ty_kind(&*tys, t);
+            if tk == TY_REF || tk == TY_BOX {
+                return ty_a(&*tys, t);
+            }
+            if tk == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
+            let msg = format!("cannot dereference a value of type `{}`; only references and `Box<T>` can be dereferenced", t_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if op == AST_UN_NEG {
+            let mut exp = -1;
+            if expected >= 0 && ty_is_numeric(&*tys, expected) {
+                exp = expected;
+            }
+            let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, inner, exp);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_is_numeric(&*tys, t) && ty_kind(&*tys, t) != TY_ERROR {
+                let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
+                let msg = format!("cannot negate a value of type `{}`", t_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return t;
+        }
+        // AST_UN_NOT.
+        let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, inner, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let tk = ty_kind(&*tys, t);
+        if tk == TY_BOOL || tk == TY_INT || tk == TY_ERROR {
+            return t;
+        }
+        let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
+        let msg = format!("cannot apply `!` to a value of type `{}`", t_s);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    if kind == AST_EXPR_BINARY {
+        let op = ast_i0(&p.nodes, expr);
+        let left = ast_a(&p.nodes, expr);
+        let right = ast_b(&p.nodes, expr);
+        return tc_infer_binary(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, op, left, right, expr);
+    }
+    if kind == AST_EXPR_INDEX {
+        let base = ast_a(&p.nodes, expr);
+        let index = ast_b(&p.nodes, expr);
+        let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let bt = ty_strip_refs(&*tys, bt0);
+        let bk = ty_kind(&*tys, bt);
+        if bk == TY_STRING || bk == TY_STR {
+            let it = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, index, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_is_int(&*tys, it) && ty_kind(&*tys, it) != TY_ERROR {
+                let it_s = ty_to_string(&*tys, &*tych, &*ss, it);
+                let msg = format!("string index must be an integer, found `{}`", it_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return ty_char(&mut *tys);
+        }
+        if bk == TY_ARRAY || bk == TY_SLICE || bk == TY_VEC {
+            let elem = ty_a(&*tys, bt);
+            if ast_kind(&p.nodes, index) == AST_EXPR_RANGE {
+                let _rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, index, -1);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                return ty_slice(&mut *tys, elem);
+            }
+            let it = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, index, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_is_int(&*tys, it) && ty_kind(&*tys, it) != TY_ERROR {
+                let it_s = ty_to_string(&*tys, &*tych, &*ss, it);
+                let msg = format!("array index must be an integer, found `{}`", it_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return elem;
+        }
+        if bk == TY_ERROR {
+            return tc_err_ty(&*ck);
+        }
+        let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+        let msg = format!("cannot index a value of type `{}`", bt_s);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    if kind == AST_EXPR_FIELD {
+        let base = ast_a(&p.nodes, expr);
+        let fname = program_node_text(p, expr);
+        let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let stripped = ty_strip_refs(&*tys, bt);
+        let sk = ty_kind(&*tys, stripped);
+        if sk == TY_ERROR {
+            return tc_err_ty(&*ck);
+        }
+        if sk == TY_NAMED {
+            let sname = ty_named_name(&*tys, &*ss, stripped);
+            let sname_ss = ty_a(&*tys, stripped);
+            let sidx = tc_defs_find(&*defs, TC_DEF_STRUCT, sname_ss);
+            if sidx >= 0 {
+                let fstart = defs[sidx * TC_DEFS_STRIDE + 2];
+                let flen = defs[sidx * TC_DEFS_STRIDE + 3];
+                let mut found_ty = -1;
+                let mut j = 0;
+                while j < flen {
+                    let dfname_ss = ch[fstart + j * 2 + 0];
+                    let dfname = format!("{}", ss[dfname_ss]);
+                    if dfname == fname {
+                        found_ty = ch[fstart + j * 2 + 1];
+                    }
+                    j += 1;
+                }
+                if found_ty < 0 {
+                    let msg = format!("struct `{}` has no field `{}`", sname, fname);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                let nargs = ty_nargs(&*tys, stripped);
+                if nargs == 0 {
+                    return found_ty;
+                }
+                let tp_start = defs[sidx * TC_DEFS_STRIDE + 4];
+                let tp_len = defs[sidx * TC_DEFS_STRIDE + 5];
+                if nargs != tp_len {
+                    let msg = format!("generic struct `{}` takes {} type argument(s), got {}", sname, tp_len, nargs);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                let mut bindings: Vec<i32> = Vec::new();
+                let mut q = 0;
+                while q < tp_len {
+                    bindings.push(ch[tp_start + q]);
+                    bindings.push(ty_arg(&*tys, &*tych, stripped, q));
+                    q += 1;
+                }
+                return ty_subst(&mut *tys, &mut *tych, &mut *ss, found_ty, &bindings);
+            }
+            if tc_defs_find(&*defs, TC_DEF_ENUM, sname_ss) >= 0 {
+                let msg = format!("enum `{}` has no field `{}`", sname, fname);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, stripped);
+            let msg = format!("type `{}` has no field `{}`", bt_s, fname);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if sk == TY_TUPLE {
+            let idx = ast_parse_int(&fname);
+            if idx < 0 {
+                let msg = format!("tuple field `{}` is not a valid index; use `.0`, `.1`, ...", fname);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let n = ty_nargs(&*tys, stripped);
+            if idx >= n {
+                let dotted = format!(".{}", fname);
+                let msg = format!("tuple of {} element(s) has no field `{}`", n, dotted);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return ty_arg(&*tys, &*tych, stripped, idx);
+        }
+        let bt_s = ty_to_string(&*tys, &*tych, &*ss, stripped);
+        let msg = format!("type `{}` has no field `{}`", bt_s, fname);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    if kind == AST_EXPR_STRUCT {
+        return tc_infer_struct(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr, expected);
+    }
+    if kind == AST_EXPR_CALL {
+        return tc_infer_call(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr, expected);
+    }
+    if kind == AST_EXPR_IF {
+        let bool_ty = ty_bool(&mut *tys);
+        let cond = ast_a(&p.nodes, expr);
+        let ct = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, cond, bool_ty);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if ty_kind(&*tys, ct) != TY_BOOL && ty_kind(&*tys, ct) != TY_ERROR && ty_kind(&*tys, ct) != TY_NEVER {
+            let ct_s = ty_to_string(&*tys, &*tych, &*ss, ct);
+            let msg = format!("`if` condition must be `bool`, found `{}`", ct_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        let then_lst = ast_lst(&p.nodes, expr);
+        let then_llen = ast_llen(&p.nodes, expr);
+        let then_ty = tc_check_block(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, then_lst, then_llen, expected);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let els = ast_b(&p.nodes, expr);
+        if els >= 0 {
+            let et = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, els, then_ty);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, et, then_ty) {
+                let then_s = ty_to_string(&*tys, &*tych, &*ss, then_ty);
+                let et_s = ty_to_string(&*tys, &*tych, &*ss, et);
+                let msg = format!("`if` and `else` branches have different types: `{}` vs `{}`", then_s, et_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return then_ty;
+        }
+        if expected >= 0 && ty_kind(&*tys, expected) != TY_UNIT && ty_kind(&*tys, expected) != TY_ERROR {
+            let exp_s = ty_to_string(&*tys, &*tych, &*ss, expected);
+            let msg = format!("`if` without `else` has type `()`, but expected `{}`", exp_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ty_unit(&mut *tys);
+    }
+    if kind == AST_EXPR_BLOCK {
+        let lst = ast_lst(&p.nodes, expr);
+        let llen = ast_llen(&p.nodes, expr);
+        return tc_check_block(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, lst, llen, expected);
+    }
+    if kind == AST_EXPR_LOOP {
+        ck[TC_CK_LOOP_DEPTH] = ck[TC_CK_LOOP_DEPTH] + 1;
+        let lst = ast_lst(&p.nodes, expr);
+        let llen = ast_llen(&p.nodes, expr);
+        let _t = tc_check_block(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, lst, llen, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        ck[TC_CK_LOOP_DEPTH] = ck[TC_CK_LOOP_DEPTH] - 1;
+        return ty_unit(&mut *tys);
+    }
+    if kind == AST_EXPR_WHILE {
+        let bool_ty = ty_bool(&mut *tys);
+        let cond = ast_a(&p.nodes, expr);
+        let ct = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, cond, bool_ty);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if ty_kind(&*tys, ct) != TY_BOOL && ty_kind(&*tys, ct) != TY_ERROR && ty_kind(&*tys, ct) != TY_NEVER {
+            let ct_s = ty_to_string(&*tys, &*tych, &*ss, ct);
+            let msg = format!("`while` condition must be `bool`, found `{}`", ct_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        ck[TC_CK_LOOP_DEPTH] = ck[TC_CK_LOOP_DEPTH] + 1;
+        let lst = ast_lst(&p.nodes, expr);
+        let llen = ast_llen(&p.nodes, expr);
+        let _t = tc_check_block(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, lst, llen, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        ck[TC_CK_LOOP_DEPTH] = ck[TC_CK_LOOP_DEPTH] - 1;
+        return ty_unit(&mut *tys);
+    }
+    if kind == AST_EXPR_FOR {
+        let var_idx = ast_text(&p.nodes, expr);
+        let var = format!("{}", p.strs[var_idx]);
+        let var_ss = ty_ss_intern(&mut *ss, &var);
+        let iter_node = ast_a(&p.nodes, expr);
+        let it = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, iter_node, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let mut elem = -1;
+        let ik = ty_kind(&*tys, it);
+        if ik == TY_RANGE || ik == TY_ARRAY || ik == TY_SLICE || ik == TY_VEC {
+            elem = ty_a(&*tys, it);
+        } else if ik == TY_REF {
+            let inner_ty = ty_a(&*tys, it);
+            let ink = ty_kind(&*tys, inner_ty);
+            if ink == TY_ARRAY || ink == TY_SLICE || ink == TY_VEC {
+                elem = ty_a(&*tys, inner_ty);
+            }
+        }
+        if elem < 0 {
+            if ik == TY_ERROR {
+                elem = tc_err_ty(&*ck);
+            } else {
+                let it_s = ty_to_string(&*tys, &*tych, &*ss, it);
+                let msg = format!("cannot iterate over `{}`; only ranges, arrays, slices and `Vec<T>` are iterable", it_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+        }
+        tc_push_scope(&mut *vars, &mut *ck);
+        tc_declare_var(&mut *ck, &mut *vars, &mut *vartypes, var_ss, elem, 0);
+        ck[TC_CK_LOOP_DEPTH] = ck[TC_CK_LOOP_DEPTH] + 1;
+        let lst = ast_lst(&p.nodes, expr);
+        let llen = ast_llen(&p.nodes, expr);
+        let _t = tc_check_block(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, lst, llen, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        ck[TC_CK_LOOP_DEPTH] = ck[TC_CK_LOOP_DEPTH] - 1;
+        tc_pop_scope(&*vars, &mut *ck);
+        return ty_unit(&mut *tys);
+    }
+    if kind == AST_EXPR_MATCH {
+        return tc_infer_match(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr, expected);
+    }
+    if kind == AST_EXPR_RANGE {
+        let start = ast_a(&p.nodes, expr);
+        let end = ast_b(&p.nodes, expr);
+        let st = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, start, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let et = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, end, st);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_match(&*tys, &*tych, et, st) {
+            let st_s = ty_to_string(&*tys, &*tych, &*ss, st);
+            let et_s = ty_to_string(&*tys, &*tych, &*ss, et);
+            let msg = format!("range bounds have different types: `{}` vs `{}`", st_s, et_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if !ty_is_int(&*tys, st) && ty_kind(&*tys, st) != TY_ERROR {
+            let st_s = ty_to_string(&*tys, &*tych, &*ss, st);
+            let msg = format!("range bounds must be integers, found `{}`", st_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ty_range(&mut *tys, st);
+    }
+    if kind == AST_EXPR_CAST {
+        let expr_node = ast_a(&p.nodes, expr);
+        let ty_node = ast_b(&p.nodes, expr);
+        let from = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr_node, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let to = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, tnames, ty_node);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let ok = ty_kind(&*tys, from) == TY_ERROR || ty_kind(&*tys, to) == TY_ERROR
+            || (ty_is_numeric(&*tys, from) && ty_is_numeric(&*tys, to))
+            || (ty_kind(&*tys, from) == TY_CHAR && ty_is_int(&*tys, to))
+            || (ty_is_int(&*tys, from) && ty_kind(&*tys, to) == TY_CHAR)
+            || (ty_kind(&*tys, from) == TY_BOOL && ty_is_int(&*tys, to));
+        if !ok {
+            let from_s = ty_to_string(&*tys, &*tych, &*ss, from);
+            let to_s = ty_to_string(&*tys, &*tych, &*ss, to);
+            let msg = format!("cannot cast `{}` as `{}`", from_s, to_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return to;
+    }
+    if kind == AST_EXPR_TRY {
+        let expr_node = ast_a(&p.nodes, expr);
+        let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr_node, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let tk = ty_kind(&*tys, t);
+        if tk == TY_ERROR {
+            return tc_err_ty(&*ck);
+        }
+        let mut unwrapped = -1;
+        let mut is_opt = false;
+        let mut is_res = false;
+        if tk == TY_NAMED {
+            let nm = ty_named_name(&*tys, &*ss, t);
+            if nm == "Option" && ty_nargs(&*tys, t) == 1 {
+                unwrapped = ty_arg(&*tys, &*tych, t, 0);
+                is_opt = true;
+            } else if nm == "Result" && ty_nargs(&*tys, t) == 2 {
+                unwrapped = ty_arg(&*tys, &*tych, t, 0);
+                is_res = true;
+            }
+        }
+        if !is_opt && !is_res {
+            let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
+            let msg = format!("cannot use `?` on a value of type `{}`; expected `Option<T>` or `Result<T, E>`", t_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        let cur_ret = ck[TC_CK_CUR_RET];
+        if is_opt {
+            if ty_kind(&*tys, cur_ret) == TY_NAMED {
+                let rn = ty_named_name(&*tys, &*ss, cur_ret);
+                if rn == "Option" {
+                    return unwrapped;
+                }
+            }
+            let r_s = ty_to_string(&*tys, &*tych, &*ss, cur_ret);
+            let msg = format!("cannot use `?` on `Option<T>` in a function returning `{}`; `?` needs the enclosing function to return `Option<_>`", r_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if ty_kind(&*tys, cur_ret) == TY_NAMED {
+            let rn = ty_named_name(&*tys, &*ss, cur_ret);
+            if rn == "Result" && ty_nargs(&*tys, cur_ret) == 2 {
+                let e1 = ty_arg(&*tys, &*tych, t, 1);
+                let e2 = ty_arg(&*tys, &*tych, cur_ret, 1);
+                if ty_eq(&*tys, &*tych, e1, e2) {
+                    return unwrapped;
+                }
+                let e1_s = ty_to_string(&*tys, &*tych, &*ss, e1);
+                let e2_s = ty_to_string(&*tys, &*tych, &*ss, e2);
+                let msg = format!("cannot use `?` on `Result<T, {}>` in a function returning `Result<U, {}>`; the error types must match", e1_s, e2_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+        }
+        let r_s = ty_to_string(&*tys, &*tych, &*ss, cur_ret);
+        let msg = format!("cannot use `?` on `Result<T, E>` in a function returning `{}`; `?` needs the enclosing function to return `Result<_, E>` with the same error type", r_s);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    // Unknown expression kind: internal error. (Note: `vec![...]`
+    // is parsed as an `AST_EXPR_CALL` with callee `vec!`, handled
+    // in `tc_infer_call`, not as its own expression kind.)
+    tc_fail(&mut *ck, &mut *em, p, expr, "internal error: unknown expression kind in type checker".to_string());
+    return tc_err_ty(&*ck);
+}
+
+// ---------- small helpers for inference ----------
+
+// True when `ty` mentions any type parameter in `params`
+// (bare `Named` with no arguments whose name is in the list),
+// recursively through constructors. Used by struct-literal
+// generic instantiation: only fields whose declared type
+// mentions a parameter take part in unification.
+fn tc_ty_mentions_tp(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, ty: i32, params: &Vec<i32>) -> bool {
+    let k = ty_kind(tys, ty);
+    if k == TY_NAMED {
+        if ty_nargs(tys, ty) == 0 {
+            let name_ss = ty_a(tys, ty);
+            let mut i = 0;
+            while i < params.len() {
+                if params[i] == name_ss {
+                    return true;
+                }
+                i += 1;
+            }
+            return false;
+        }
+        let n = ty_nargs(tys, ty);
+        let mut i = 0;
+        while i < n {
+            if tc_ty_mentions_tp(tys, tych, ss, ty_arg(tys, tych, ty, i), params) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    if k == TY_TUPLE {
+        let n = ty_nargs(tys, ty);
+        let mut i = 0;
+        while i < n {
+            if tc_ty_mentions_tp(tys, tych, ss, ty_arg(tys, tych, ty, i), params) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    if k == TY_ARRAY || k == TY_SLICE || k == TY_VEC || k == TY_BOX || k == TY_REF || k == TY_RANGE {
+        return tc_ty_mentions_tp(tys, tych, ss, ty_a(tys, ty), params);
+    }
+    return false;
+}
+
+// True when `t` is `String` or `&str` (the two "stringy"
+// types accepted as `String` method arguments and `HashMap`
+// keys), without building any type.
+fn tc_is_stringy(tys: &Vec<i32>, t: i32) -> bool {
+    if ty_kind(tys, t) == TY_STRING {
+        return true;
+    }
+    if ty_kind(tys, t) == TY_REF && ty_b(tys, t) == 0 {
+        let inner = ty_a(tys, t);
+        if ty_kind(tys, inner) == TY_STR {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------- struct literals ----------
+
+fn tc_infer_struct(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, expected: i32) -> i32 {
+    let sname = program_node_text(p, expr);
+    if !tc_check_visible(p, &mut *ck, &mut *em, &*ss, &sname, expr) {
+        return tc_err_ty(&*ck);
+    }
+    let name_ss = ty_ss_intern(&mut *ss, &sname);
+    let sidx = tc_defs_find(&*defs, TC_DEF_STRUCT, name_ss);
+    if sidx < 0 {
+        if tc_defs_find(&*defs, TC_DEF_ENUM, name_ss) >= 0 {
+            let msg = format!("`{}` is an enum, not a struct; construct variants like `{}::Variant(...)`", sname, sname);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        } else {
+            let msg = format!("unknown struct `{}`", sname);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        }
+        return tc_err_ty(&*ck);
+    }
+    let fstart = defs[sidx * TC_DEFS_STRIDE + 2];
+    let flen = defs[sidx * TC_DEFS_STRIDE + 3];
+    let tp_start = defs[sidx * TC_DEFS_STRIDE + 4];
+    let tp_len = defs[sidx * TC_DEFS_STRIDE + 5];
+    let lst = ast_lst(&p.nodes, expr);
+    let llen = ast_llen(&p.nodes, expr);
+    // The AST stores struct literal fields as a flat list of
+    // (name, value) pairs, so the field count is half the
+    // flat length.
+    let nfields = llen / 2;
+    let mut bindings: Vec<i32> = Vec::new();
+    if tp_len > 0 {
+        let mut from_expected = false;
+        if expected >= 0 && ty_kind(&*tys, expected) == TY_NAMED {
+            let ename = ty_named_name(&*tys, &*ss, expected);
+            if ename == sname && ty_nargs(&*tys, expected) == tp_len {
+                let mut i = 0;
+                while i < tp_len {
+                    bindings.push(ch[tp_start + i]);
+                    bindings.push(ty_arg(&*tys, &*tych, expected, i));
+                    i += 1;
+                }
+                from_expected = true;
+            }
+        }
+        if !from_expected {
+            let mut params: Vec<i32> = Vec::new();
+            let mut q = 0;
+            while q < tp_len {
+                params.push(ch[tp_start + q]);
+                q += 1;
+            }
+            let mut k = 0;
+            while k < nfields {
+                let fname_idx = p.children[lst + k * 2 + 0];
+                let fexpr = p.children[lst + k * 2 + 1];
+                let fname = format!("{}", p.strs[fname_idx]);
+                let fname_ss = ty_ss_intern(&mut *ss, &fname);
+                let mut found_ty = -1;
+                let mut j = 0;
+                while j < flen {
+                    if ch[fstart + j * 2 + 0] == fname_ss {
+                        found_ty = ch[fstart + j * 2 + 1];
+                    }
+                    j += 1;
+                }
+                if found_ty >= 0 {
+                    let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, fexpr, found_ty);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    if tc_ty_mentions_tp(&*tys, &*tych, &*ss, found_ty, &params) {
+                        let umsg = tc_unify_ty_param(&*tys, &*tych, &*ss, found_ty, t, &params, &mut bindings);
+                        if umsg != "" {
+                            tc_fail(&mut *ck, &mut *em, p, expr, umsg);
+                            return tc_err_ty(&*ck);
+                        }
+                    }
+                }
+                k += 1;
+            }
+            let mut q = 0;
+            while q < tp_len {
+                let tp_ss = ch[tp_start + q];
+                let mut bound = false;
+                let mut r = 0;
+                while r + 1 < bindings.len() {
+                    if bindings[r] == tp_ss {
+                        bound = true;
+                    }
+                    r += 2;
+                }
+                if !bound {
+                    let tp_name = format!("{}", ss[tp_ss]);
+                    let msg = format!("cannot infer type argument `{}` for struct `{}`; annotate the type, e.g. `let x: {}<i32> = ...`", tp_name, sname, sname);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                q += 1;
+            }
+        }
+    }
+    let mut seen: Vec<i32> = Vec::new();
+    let mut k = 0;
+    while k < nfields {
+        let fname_idx = p.children[lst + k * 2 + 0];
+        let fexpr = p.children[lst + k * 2 + 1];
+        let fname = format!("{}", p.strs[fname_idx]);
+        let fname_ss = ty_ss_intern(&mut *ss, &fname);
+        let mut dup = false;
+        let mut m = 0;
+        while m < seen.len() {
+            if seen[m] == fname_ss {
+                dup = true;
+            }
+            m += 1;
+        }
+        if dup {
+            let msg = format!("duplicate field `{}` in struct literal `{}`", fname, sname);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        seen.push(fname_ss);
+        let mut found_ty = -1;
+        let mut j = 0;
+        while j < flen {
+            if ch[fstart + j * 2 + 0] == fname_ss {
+                found_ty = ch[fstart + j * 2 + 1];
+            }
+            j += 1;
+        }
+        if found_ty < 0 {
+            let msg = format!("struct `{}` has no field `{}`", sname, fname);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        let fty = ty_subst(&mut *tys, &mut *tych, &mut *ss, found_ty, &bindings);
+        let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, fexpr, fty);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_match(&*tys, &*tych, t, fty) {
+            let fty_s = ty_to_string(&*tys, &*tych, &*ss, fty);
+            let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
+            let msg = format!("field `{}` of struct `{}` has wrong type: expected `{}`, found `{}`", fname, sname, fty_s, t_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        k += 1;
+    }
+    let mut j = 0;
+    while j < flen {
+        let dfname_ss = ch[fstart + j * 2 + 0];
+        let mut present = false;
+        let mut m = 0;
+        while m < seen.len() {
+            if seen[m] == dfname_ss {
+                present = true;
+            }
+            m += 1;
+        }
+        if !present {
+            let dfname = format!("{}", ss[dfname_ss]);
+            let msg = format!("struct literal `{}` is missing field `{}`", sname, dfname);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        j += 1;
+    }
+    let mut inst: Vec<i32> = Vec::new();
+    let mut q = 0;
+    while q < tp_len {
+        let tp_ss = ch[tp_start + q];
+        let mut b = -1;
+        let mut r = 0;
+        while r + 1 < bindings.len() {
+            if bindings[r] == tp_ss {
+                b = bindings[r + 1];
+            }
+            r += 2;
+        }
+        inst.push(b);
+        q += 1;
+    }
+    return ty_named(&mut *tys, &mut *tych, &mut *ss, &sname, &inst);
+}
+
+// ---------- match expressions ----------
+
+fn tc_infer_match(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, expected: i32) -> i32 {
+    let scrut_node = ast_a(&p.nodes, expr);
+    let st = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, scrut_node, -1);
+    if !tc_ok(&*ck) {
+        return tc_err_ty(&*ck);
+    }
+    let lst = ast_lst(&p.nodes, expr);
+    let llen = ast_llen(&p.nodes, expr);
+    if llen == 0 {
+        tc_fail(&mut *ck, &mut *em, p, expr, "`match` must have at least one arm".to_string());
+        return tc_err_ty(&*ck);
+    }
+    let mut result_ty = -1;
+    let mut k = 0;
+    while k < llen {
+        let pat = p.children[lst + k];
+        let body = p.children[lst + k + 1];
+        tc_push_scope(&mut *vars, &mut *ck);
+        tc_bind_pattern(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &mut *vars, &mut *vartypes, pat, st);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let arm_exp = if result_ty >= 0 { result_ty } else { expected };
+        let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, body, arm_exp);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        tc_pop_scope(&*vars, &mut *ck);
+        if result_ty < 0 {
+            result_ty = at;
+        } else if !ty_match(&*tys, &*tych, at, result_ty) {
+            let r_s = ty_to_string(&*tys, &*tych, &*ss, result_ty);
+            let a_s = ty_to_string(&*tys, &*tych, &*ss, at);
+            let msg = format!("`match` arms have different types: `{}` vs `{}`", r_s, a_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        k += 2;
+    }
+    let emsg = exhaust_check(p, &*tys, &*tych, &*ss, &*defs, &*ch, st, expr);
+    if emsg != "" {
+        tc_fail(&mut *ck, &mut *em, p, expr, emsg);
+        return tc_err_ty(&*ck);
+    }
+    if result_ty < 0 {
+        return tc_err_ty(&*ck);
+    }
+    return result_ty;
+}
+
+// ---------- vec! macro ----------
+
+fn tc_infer_vec_macro(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, expected: i32) -> i32 {
+    let lst = ast_lst(&p.nodes, expr);
+    let llen = ast_llen(&p.nodes, expr);
+    let mut elem_expected = -1;
+    if expected >= 0 && ty_kind(&*tys, expected) == TY_VEC {
+        elem_expected = ty_a(&*tys, expected);
+    }
+    if llen == 0 {
+        if elem_expected >= 0 {
+            return ty_vec(&mut *tys, elem_expected);
+        }
+        let i32_ty = ty_int(&mut *tys, TY_I32);
+        return ty_vec(&mut *tys, i32_ty);
+    }
+    let first = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], elem_expected);
+    if !tc_ok(&*ck) {
+        return tc_err_ty(&*ck);
+    }
+    let mut i = 1;
+    while i < llen {
+        let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], first);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_match(&*tys, &*tych, t, first) {
+            let f_s = ty_to_string(&*tys, &*tych, &*ss, first);
+            let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
+            let msg = format!("`vec!` elements must all have the same type: expected `{}`, found `{}`", f_s, t_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        i += 1;
+    }
+    return ty_vec(&mut *tys, first);
+}
+
+// ---------- generic unification ----------
+
+// Unify a declared field type (`pattern`, possibly mentioning
+// type parameters) against an inferred concrete type, recording
+// parameter bindings in `bindings` (a flat list of
+// (param ss index, type index) pairs). Returns "" on success
+// or the error message (the caller locates it at the struct
+// literal node). Mirrors `unify_ty_param` in `src/typecheck.rs`.
+fn tc_unify_ty_param(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, pattern: i32, concrete: i32, params: &Vec<i32>, bindings: &mut Vec<i32>) -> String {
+    if ty_kind(tys, concrete) == TY_ERROR || ty_kind(tys, pattern) == TY_ERROR {
+        return String::from("");
+    }
+    if ty_kind(tys, pattern) == TY_NAMED && ty_nargs(tys, pattern) == 0 {
+        let pname_ss = ty_a(tys, pattern);
+        let mut is_param = false;
+        let mut i = 0;
+        while i < params.len() {
+            if params[i] == pname_ss {
+                is_param = true;
+            }
+            i += 1;
+        }
+        if is_param {
+            let mut bound = -1;
+            let mut j = 0;
+            while j + 1 < bindings.len() {
+                if bindings[j] == pname_ss {
+                    bound = bindings[j + 1];
+                }
+                j += 2;
+            }
+            if bound >= 0 {
+                if ty_match(tys, tych, bound, concrete) {
+                    return String::from("");
+                }
+                let pname = format!("{}", ss[pname_ss]);
+                let bound_s = ty_to_string(tys, tych, ss, bound);
+                let conc_s = ty_to_string(tys, tych, ss, concrete);
+                return format!("type argument `{}` is `{}` in one field but `{}` in another", pname, bound_s, conc_s);
+            }
+            bindings.push(pname_ss);
+            bindings.push(concrete);
+            return String::from("");
+        }
+    }
+    let pk = ty_kind(tys, pattern);
+    let ck2 = ty_kind(tys, concrete);
+    if pk == TY_NAMED && ck2 == TY_NAMED {
+        let pn = ty_a(tys, pattern);
+        let cn = ty_a(tys, concrete);
+        let na = ty_nargs(tys, pattern);
+        let nb = ty_nargs(tys, concrete);
+        if pn == cn && na == nb {
+            let mut i = 0;
+            while i < na {
+                let m = tc_unify_ty_param(tys, tych, ss, ty_arg(tys, tych, pattern, i), ty_arg(tys, tych, concrete, i), params, &mut *bindings);
+                if m != "" {
+                    return m;
+                }
+                i += 1;
+            }
+            return String::from("");
+        }
+    }
+    if pk == TY_TUPLE && ck2 == TY_TUPLE {
+        let na = ty_nargs(tys, pattern);
+        let nb = ty_nargs(tys, concrete);
+        if na == nb {
+            let mut i = 0;
+            while i < na {
+                let m = tc_unify_ty_param(tys, tych, ss, ty_arg(tys, tych, pattern, i), ty_arg(tys, tych, concrete, i), params, &mut *bindings);
+                if m != "" {
+                    return m;
+                }
+                i += 1;
+            }
+            return String::from("");
+        }
+    }
+    if (pk == TY_REF && ck2 == TY_REF) || (pk == TY_ARRAY && ck2 == TY_ARRAY) || (pk == TY_SLICE && ck2 == TY_SLICE) || (pk == TY_VEC && ck2 == TY_VEC) || (pk == TY_BOX && ck2 == TY_BOX) || (pk == TY_RANGE && ck2 == TY_RANGE) {
+        return tc_unify_ty_param(tys, tych, ss, ty_a(tys, pattern), ty_a(tys, concrete), params, &mut *bindings);
+    }
+    if ty_match(tys, tych, pattern, concrete) {
+        return String::from("");
+    }
+    let p_s = ty_to_string(tys, tych, ss, pattern);
+    let c_s = ty_to_string(tys, tych, ss, concrete);
+    return format!("cannot unify `{}` with `{}`", p_s, c_s);
+}
+
+// Unify a generic function's parameter type against an actual
+// argument type, recording parameter bindings in `subst` (a
+// flat list of (param ss index, type index) pairs). Returns ""
+// on success or the error message (the caller locates it at
+// the call node). Mirrors `unify_param` in `src/typecheck.rs`.
+fn tc_unify_param(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, param: i32, actual: i32, type_params: &Vec<i32>, subst: &mut Vec<i32>) -> String {
+    if ty_kind(tys, param) == TY_NAMED && ty_nargs(tys, param) == 0 {
+        let pname_ss = ty_a(tys, param);
+        let mut is_param = false;
+        let mut i = 0;
+        while i < type_params.len() {
+            if type_params[i] == pname_ss {
+                is_param = true;
+            }
+            i += 1;
+        }
+        if is_param {
+            let mut bound = -1;
+            let mut j = 0;
+            while j + 1 < subst.len() {
+                if subst[j] == pname_ss {
+                    bound = subst[j + 1];
+                }
+                j += 2;
+            }
+            if bound >= 0 {
+                if ty_match(tys, tych, bound, actual) {
+                    return String::from("");
+                }
+                let pname = format!("{}", ss[pname_ss]);
+                let bound_s = ty_to_string(tys, tych, ss, bound);
+                let act_s = ty_to_string(tys, tych, ss, actual);
+                return format!("type parameter `{}` has conflicting types `{}` and `{}`", pname, bound_s, act_s);
+            }
+            subst.push(pname_ss);
+            subst.push(actual);
+            return String::from("");
+        }
+    }
+    let pk = ty_kind(tys, param);
+    let ak = ty_kind(tys, actual);
+    if (pk == TY_VEC && ak == TY_VEC) || (pk == TY_BOX && ak == TY_BOX) || (pk == TY_SLICE && ak == TY_SLICE) || (pk == TY_ARRAY && ak == TY_ARRAY) || (pk == TY_RANGE && ak == TY_RANGE) {
+        return tc_unify_param(tys, tych, ss, ty_a(tys, param), ty_a(tys, actual), type_params, &mut *subst);
+    }
+    if pk == TY_REF && ak == TY_REF {
+        return tc_unify_param(tys, tych, ss, ty_a(tys, param), ty_a(tys, actual), type_params, &mut *subst);
+    }
+    if pk == TY_NAMED && ak == TY_NAMED {
+        let pn = ty_a(tys, param);
+        let an = ty_a(tys, actual);
+        let na = ty_nargs(tys, param);
+        let nb = ty_nargs(tys, actual);
+        if pn == an && na == nb {
+            let mut i = 0;
+            while i < na {
+                let m = tc_unify_param(tys, tych, ss, ty_arg(tys, tych, param, i), ty_arg(tys, tych, actual, i), type_params, &mut *subst);
+                if m != "" {
+                    return m;
+                }
+                i += 1;
+            }
+            return String::from("");
+        }
+    }
+    if pk == TY_TUPLE && ak == TY_TUPLE {
+        let na = ty_nargs(tys, param);
+        let nb = ty_nargs(tys, actual);
+        if na == nb {
+            let mut i = 0;
+            while i < na {
+                let m = tc_unify_param(tys, tych, ss, ty_arg(tys, tych, param, i), ty_arg(tys, tych, actual, i), type_params, &mut *subst);
+                if m != "" {
+                    return m;
+                }
+                i += 1;
+            }
+            return String::from("");
+        }
+    }
+    if !ty_match(tys, tych, param, actual) {
+        let p_s = ty_to_string(tys, tych, ss, param);
+        let a_s = ty_to_string(tys, tych, ss, actual);
+        return format!("argument has wrong type: expected `{}`, found `{}`", p_s, a_s);
+    }
+    return String::from("");
+}
+
+// ---------- variant constructor calls ----------
+
+// Enum variant constructors used as calls: `Some(x)`, `Ok(x)`,
+// `Err(x)`, `Shape::Circle(r)`. Returns the constructed type,
+// or -1 when `name` is not a variant call at all (the caller
+// then reports "unknown function"). A variant call that fails
+// records the error and returns the error type. Mirrors
+// `try_variant_call` in `src/typecheck.rs`.
+fn tc_try_variant_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, node: i32, name: &str, lst: i32, llen: i32, expected: i32) -> i32 {
+    if name == "Some" {
+        if llen != 1 {
+            tc_fail(&mut *ck, &mut *em, p, node, "`Some` takes 1 argument".to_string());
+            return tc_err_ty(&*ck);
+        }
+        let mut inner_exp = -1;
+        if expected >= 0 && ty_kind(&*tys, expected) == TY_NAMED {
+            let ename = ty_named_name(&*tys, &*ss, expected);
+            if ename == "Option" && ty_nargs(&*tys, expected) == 1 {
+                inner_exp = ty_arg(&*tys, &*tych, expected, 0);
+            }
+        }
+        let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], inner_exp);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let mut args: Vec<i32> = Vec::new();
+        args.push(at);
+        return ty_named(&mut *tys, &mut *tych, &mut *ss, "Option", &args);
+    }
+    if name == "Ok" {
+        if llen != 1 {
+            tc_fail(&mut *ck, &mut *em, p, node, "`Ok` takes 1 argument".to_string());
+            return tc_err_ty(&*ck);
+        }
+        if expected >= 0 && ty_kind(&*tys, expected) == TY_NAMED {
+            let ename = ty_named_name(&*tys, &*ss, expected);
+            if ename == "Result" && ty_nargs(&*tys, expected) == 2 {
+                let t = ty_arg(&*tys, &*tych, expected, 0);
+                let e = ty_arg(&*tys, &*tych, expected, 1);
+                let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], t);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                if !ty_match(&*tys, &*tych, at, t) {
+                    let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
+                    let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                    let msg = format!("argument to `Ok` has wrong type: expected `{}`, found `{}`", t_s, at_s);
+                    tc_fail(&mut *ck, &mut *em, p, node, msg);
+                    return tc_err_ty(&*ck);
+                }
+                let mut args: Vec<i32> = Vec::new();
+                args.push(at);
+                args.push(e);
+                return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+            }
+        }
+        let _at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        tc_fail(&mut *ck, &mut *em, p, node, "cannot infer the error type of `Ok(...)`; add a type annotation, e.g. `let x: Result<i32, String> = Ok(42);`".to_string());
+        return tc_err_ty(&*ck);
+    }
+    if name == "Err" {
+        if llen != 1 {
+            tc_fail(&mut *ck, &mut *em, p, node, "`Err` takes 1 argument".to_string());
+            return tc_err_ty(&*ck);
+        }
+        if expected >= 0 && ty_kind(&*tys, expected) == TY_NAMED {
+            let ename = ty_named_name(&*tys, &*ss, expected);
+            if ename == "Result" && ty_nargs(&*tys, expected) == 2 {
+                let t = ty_arg(&*tys, &*tych, expected, 0);
+                let e = ty_arg(&*tys, &*tych, expected, 1);
+                let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], e);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                if !ty_match(&*tys, &*tych, at, e) {
+                    let e_s = ty_to_string(&*tys, &*tych, &*ss, e);
+                    let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                    let msg = format!("argument to `Err` has wrong type: expected `{}`, found `{}`", e_s, at_s);
+                    tc_fail(&mut *ck, &mut *em, p, node, msg);
+                    return tc_err_ty(&*ck);
+                }
+                let mut args: Vec<i32> = Vec::new();
+                args.push(t);
+                args.push(at);
+                return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+            }
+        }
+        let _at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        tc_fail(&mut *ck, &mut *em, p, node, "cannot infer the value type of `Err(...)`; add a type annotation, e.g. `let x: Result<i32, String> = Err(String::from(\"e\"));`".to_string());
+        return tc_err_ty(&*ck);
+    }
+    let enum_name = exhaust_before_colon(name);
+    if enum_name == "" {
+        return -1;
+    }
+    let v = tc_resolve_variant(p, &*ck, &*defs, &*ss, &*ch, name);
+    if v.status == 1 {
+        return -1;
+    }
+    if v.status == 4 {
+        tc_check_visible(p, &mut *ck, &mut *em, &*ss, &enum_name, node);
+        return tc_err_ty(&*ck);
+    }
+    if v.status == 2 {
+        let variant = exhaust_after_colon(name);
+        let msg = format!("enum `{}` has no variant `{}`", enum_name, variant);
+        tc_fail(&mut *ck, &mut *em, p, node, msg);
+        return tc_err_ty(&*ck);
+    }
+    if v.status != 0 {
+        return -1;
+    }
+    let nfields = tc_variant_field_count(&*defs, &*ch, &v);
+    if llen != nfields {
+        let msg = format!("variant `{}` takes {} argument(s), got {}", name, nfields, llen);
+        tc_fail(&mut *ck, &mut *em, p, node, msg);
+        return tc_err_ty(&*ck);
+    }
+    let mut i = 0;
+    while i < llen {
+        let fty = tc_variant_field_ty(&*defs, &*ch, &v, i);
+        let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], fty);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_match(&*tys, &*tych, at, fty) {
+            let fty_s = ty_to_string(&*tys, &*tych, &*ss, fty);
+            let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+            let msg = format!("argument to `{}` has wrong type: expected `{}`, found `{}`", name, fty_s, at_s);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        i += 1;
+    }
+    let mut args: Vec<i32> = Vec::new();
+    return ty_named(&mut *tys, &mut *tych, &mut *ss, &enum_name, &args);
+}
+
+// ---------- calls ----------
+
+// Call inference: macros and builtins first, then user
+// functions (generic or not), then variant constructors, then
+// the builtin method arms (`.len()`, `.push()`, the `String`
+// methods, the `HashMap` methods) for field callees. Mirrors
+// `infer_call` in `src/typecheck.rs`.
+//
+// Note on `__method_` free functions: `expand` turns each
+// `impl` block into free functions named `__method_Type_name`
+// (STRUCTURE.md §2.5), and `tc_register_fn` registers them as
+// ordinary functions, so they typecheck like any other fn and
+// are callable by their expanded name. The Rust oracle does
+// NOT resolve `x.foo()` calls against them — method calls are
+// handled by the builtin arms below, and anything else is the
+// long "no method" error — so neither does this checker.
+fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, expected: i32) -> i32 {
+    let callee = ast_a(&p.nodes, expr);
+    let lst = ast_lst(&p.nodes, expr);
+    let llen = ast_llen(&p.nodes, expr);
+    let callee_kind = ast_kind(&p.nodes, callee);
+    if callee_kind == AST_EXPR_IDENT {
+        let name = program_node_text(p, callee);
+        if name == "println!" || name == "print!" {
+            if llen > 0 {
+                let first = p.children[lst];
+                if ast_kind(&p.nodes, first) != AST_EXPR_STR {
+                    let msg = format!("first argument to `{}` must be a string literal", name);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+            }
+            let mut i = 0;
+            while i < llen {
+                let _t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], -1);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                i += 1;
+            }
+            return ty_unit(&mut *tys);
+        }
+        if name == "panic!" {
+            let mut i = 0;
+            while i < llen {
+                let _t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], -1);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                i += 1;
+            }
+            return ty_never(&mut *tys);
+        }
+        if name == "format!" {
+            if llen > 0 {
+                let first = p.children[lst];
+                if ast_kind(&p.nodes, first) != AST_EXPR_STR {
+                    let msg = format!("first argument to `{}` must be a string literal", name);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+            }
+            let mut i = 0;
+            while i < llen {
+                let _t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], -1);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                i += 1;
+            }
+            return ty_string(&mut *tys);
+        }
+        if name == "vec!" {
+            return tc_infer_vec_macro(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr, expected);
+        }
+        if name == "String::from" {
+            if llen != 1 {
+                let msg = format!("`String::from` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, at, str_ref) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`String::from` expects `&str`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return ty_string(&mut *tys);
+        }
+        if name == "Box::new" {
+            if llen != 1 {
+                let msg = format!("`Box::new` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut inner_expected = -1;
+            if expected >= 0 && ty_kind(&*tys, expected) == TY_BOX {
+                inner_expected = ty_a(&*tys, expected);
+            }
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], inner_expected);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            return ty_box(&mut *tys, at);
+        }
+        if name == "Vec::new" {
+            if llen != 0 {
+                let msg = format!("`Vec::new` takes 0 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            if expected >= 0 && ty_kind(&*tys, expected) == TY_VEC {
+                return expected;
+            }
+            let i32_ty = ty_int(&mut *tys, TY_I32);
+            return ty_vec(&mut *tys, i32_ty);
+        }
+        if name == "HashMap::new" {
+            if llen != 0 {
+                let msg = format!("`HashMap::new` takes 0 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            if expected >= 0 && ty_kind(&*tys, expected) == TY_NAMED {
+                let ename = ty_named_name(&*tys, &*ss, expected);
+                if ename == "HashMap" {
+                    return expected;
+                }
+            }
+            let mut args: Vec<i32> = Vec::new();
+            let string_ty = ty_string(&mut *tys);
+            let i32_ty = ty_int(&mut *tys, TY_I32);
+            args.push(string_ty);
+            args.push(i32_ty);
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "HashMap", &args);
+        }
+        if name.len() > 0 && name[name.len() - 1] == '!' {
+            let msg = format!("unknown macro `{}`", name);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if name == "std::env::args" {
+            if llen != 0 {
+                let msg = format!("`std::env::args` takes 0 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let string_ty = ty_string(&mut *tys);
+            return ty_vec(&mut *tys, string_ty);
+        }
+        if name == "std::fs::read_to_string" {
+            if llen != 1 {
+                let msg = format!("`std::fs::read_to_string` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, at, str_ref) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`std::fs::read_to_string` expects `&str`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            let string_ty = ty_string(&mut *tys);
+            args.push(string_ty);
+            args.push(string_ty);
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        if name == "std::fs::write" {
+            if llen != 2 {
+                let msg = format!("`std::fs::write` takes 2 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let pt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, pt, str_ref) {
+                let pt_s = ty_to_string(&*tys, &*tych, &*ss, pt);
+                let msg = format!("`std::fs::write` expects `&str` as its first argument, found `{}`", pt_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let ct = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + 1], -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, ct) != TY_STRING && !ty_eq(&*tys, &*tych, ct, str_ref) {
+                let ct_s = ty_to_string(&*tys, &*tych, &*ss, ct);
+                let msg = format!("`std::fs::write` expects `&str` or `String` as its second argument, found `{}`", ct_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            let unit_ty = ty_unit(&mut *tys);
+            let string_ty = ty_string(&mut *tys);
+            args.push(unit_ty);
+            args.push(string_ty);
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        if name == "std::fs::write_bytes" {
+            if llen != 2 {
+                let msg = format!("`std::fs::write_bytes` takes 2 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let pt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, pt, str_ref) {
+                let pt_s = ty_to_string(&*tys, &*tych, &*ss, pt);
+                let msg = format!("`std::fs::write_bytes` expects `&str` as its first argument, found `{}`", pt_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + 1], -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let stripped = ty_strip_refs(&*tys, bt);
+            let sk = ty_kind(&*tys, stripped);
+            let mut is_bytes = false;
+            if sk == TY_VEC || sk == TY_SLICE {
+                let elem = ty_a(&*tys, stripped);
+                if ty_is_int(&*tys, elem) {
+                    is_bytes = true;
+                }
+            }
+            if !is_bytes {
+                let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+                let msg = format!("`std::fs::write_bytes` expects `Vec<u8>` or `&[u8]` as its second argument, found `{}`", bt_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            let unit_ty = ty_unit(&mut *tys);
+            let string_ty = ty_string(&mut *tys);
+            args.push(unit_ty);
+            args.push(string_ty);
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        if name == "std::fs::set_executable" {
+            if llen != 1 {
+                let msg = format!("`std::fs::set_executable` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, at, str_ref) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`std::fs::set_executable` expects `&str`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            let unit_ty = ty_unit(&mut *tys);
+            let string_ty = ty_string(&mut *tys);
+            args.push(unit_ty);
+            args.push(string_ty);
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        let name_ss = ty_ss_intern(&mut *ss, &name);
+        let fidx = tc_defs_find(&*defs, TC_DEF_FN, name_ss);
+        if fidx >= 0 {
+            if !tc_check_visible(p, &mut *ck, &mut *em, &*ss, &name, expr) {
+                return tc_err_ty(&*ck);
+            }
+            let pstart = defs[fidx * TC_DEFS_STRIDE + 2];
+            let nparams = defs[fidx * TC_DEFS_STRIDE + 3];
+            let ret_ty = defs[fidx * TC_DEFS_STRIDE + 4];
+            let tp_start = defs[fidx * TC_DEFS_STRIDE + 5];
+            let tp_len = defs[fidx * TC_DEFS_STRIDE + 6];
+            if llen != nparams {
+                let msg = format!("function `{}` takes {} argument(s), got {}", name, nparams, llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            if tp_len > 0 {
+                let mut params: Vec<i32> = Vec::new();
+                let mut q = 0;
+                while q < tp_len {
+                    params.push(ch[tp_start + q]);
+                    q += 1;
+                }
+                let mut subst: Vec<i32> = Vec::new();
+                let mut i = 0;
+                while i < llen {
+                    let pty = ch[pstart + i * 2 + 1];
+                    let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], pty);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    let umsg = tc_unify_param(&*tys, &*tych, &*ss, pty, at, &params, &mut subst);
+                    if umsg != "" {
+                        tc_fail(&mut *ck, &mut *em, p, expr, umsg);
+                        return tc_err_ty(&*ck);
+                    }
+                    i += 1;
+                }
+                let mut q = 0;
+                while q < tp_len {
+                    let tp_ss = ch[tp_start + q];
+                    let mut bound = false;
+                    let mut r = 0;
+                    while r + 1 < subst.len() {
+                        if subst[r] == tp_ss {
+                            bound = true;
+                        }
+                        r += 2;
+                    }
+                    if !bound {
+                        let tp_name = format!("{}", ss[tp_ss]);
+                        let msg = format!("cannot infer type parameter `{}` for function `{}`; every type parameter must appear in a parameter type (v1.0 has no turbofish syntax)", tp_name, name);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    q += 1;
+                }
+                return ty_subst(&mut *tys, &mut *tych, &mut *ss, ret_ty, &subst);
+            }
+            let mut i = 0;
+            while i < llen {
+                let pty = ch[pstart + i * 2 + 1];
+                let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], pty);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                if !ty_match_or_coerce(&*tys, &*tych, at, pty) {
+                    let pty_s = ty_to_string(&*tys, &*tych, &*ss, pty);
+                    let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                    let msg = format!("argument to `{}` has wrong type: expected `{}`, found `{}`", name, pty_s, at_s);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                i += 1;
+            }
+            return ret_ty;
+        }
+        let vt = tc_try_variant_call(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr, &name, lst, llen, expected);
+        if vt >= 0 {
+            return vt;
+        }
+        let msg = format!("unknown function `{}`", name);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    if callee_kind == AST_EXPR_FIELD {
+        let mname = program_node_text(p, callee);
+        let base = ast_a(&p.nodes, callee);
+        if mname == "len" && llen == 0 {
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            let bk = ty_kind(&*tys, bt);
+            if bk == TY_ARRAY || bk == TY_SLICE || bk == TY_VEC || bk == TY_STRING || bk == TY_STR {
+                return ty_int(&mut *tys, TY_I32);
+            }
+            if bk == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "HashMap" {
+                    return ty_int(&mut *tys, TY_I32);
+                }
+            }
+            if bk == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `len()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if mname == "push" {
+            if llen != 1 {
+                let msg = format!("`push` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt_is_mut_ref = ty_kind(&*tys, bt0) == TY_REF && ty_b(&*tys, bt0) == 1;
+            let bt = ty_strip_refs(&*tys, bt0);
+            if ty_kind(&*tys, bt) == TY_STRING && ty_kind(&*tys, bt0) == TY_STRING {
+                tc_check_mutable_place(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                let char_ty = ty_char(&mut *tys);
+                let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], char_ty);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                if !ty_eq(&*tys, &*tych, at, char_ty) {
+                    let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                    let msg = format!("`String::push` expects `char`, found `{}`", at_s);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                return ty_unit(&mut *tys);
+            }
+            let bk = ty_kind(&*tys, bt);
+            if bk == TY_VEC {
+                if !bt_is_mut_ref {
+                    tc_check_mutable_place(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                }
+                let elem = ty_a(&*tys, bt);
+                let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], elem);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                if !ty_match(&*tys, &*tych, at, elem) {
+                    let elem_s = ty_to_string(&*tys, &*tych, &*ss, elem);
+                    let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                    let msg = format!("`push` argument has wrong type: expected `{}`, found `{}`", elem_s, at_s);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                return ty_unit(&mut *tys);
+            }
+            if bk == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `push()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if mname == "insert" || mname == "get" || mname == "contains" || mname == "remove" {
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt_is_mut_ref = ty_kind(&*tys, bt0) == TY_REF && ty_b(&*tys, bt0) == 1;
+            let bt = ty_strip_refs(&*tys, bt0);
+            let mut vty = -1;
+            let mut is_map = false;
+            if ty_kind(&*tys, bt) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "HashMap" && ty_nargs(&*tys, bt) == 2 {
+                    vty = ty_arg(&*tys, &*tych, bt, 1);
+                    is_map = true;
+                }
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            if is_map {
+                let s_inner = ty_str(&mut *tys);
+                let str_ref = ty_ref(&mut *tys, 0, s_inner);
+                if mname == "insert" {
+                    if llen != 2 {
+                        let msg = format!("`insert` takes 2 arguments, got {}", llen);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    if !bt_is_mut_ref {
+                        tc_check_mutable_place(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base);
+                        if !tc_ok(&*ck) {
+                            return tc_err_ty(&*ck);
+                        }
+                    }
+                    let kt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    if !tc_is_stringy(&*tys, kt) && ty_kind(&*tys, kt) != TY_ERROR {
+                        let kt_s = ty_to_string(&*tys, &*tych, &*ss, kt);
+                        let msg = format!("`insert` expects `&str` or `String` as its key, found `{}`", kt_s);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + 1], vty);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    if !ty_match(&*tys, &*tych, at, vty) {
+                        let vty_s = ty_to_string(&*tys, &*tych, &*ss, vty);
+                        let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                        let msg = format!("`insert` argument has wrong type: expected `{}`, found `{}`", vty_s, at_s);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    return ty_unit(&mut *tys);
+                }
+                if llen != 1 {
+                    let msg = format!("`{}` takes 1 argument, got {}", mname, llen);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                if mname == "remove" && !bt_is_mut_ref {
+                    tc_check_mutable_place(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                }
+                let kt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                if !tc_is_stringy(&*tys, kt) && ty_kind(&*tys, kt) != TY_ERROR {
+                    let kt_s = ty_to_string(&*tys, &*tych, &*ss, kt);
+                    let msg = format!("`{}` expects `&str` or `String` as its key, found `{}`", mname, kt_s);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                if mname == "get" {
+                    let mut args: Vec<i32> = Vec::new();
+                    args.push(vty);
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "Option", &args);
+                }
+                return ty_bool(&mut *tys);
+            }
+        }
+        if mname == "push_str" {
+            if llen != 1 {
+                let msg = format!("`push_str` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) != TY_STRING {
+                let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+                let msg = format!("type `{}` has no method `push_str()`", bt_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            tc_check_mutable_place(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !tc_is_stringy(&*tys, at) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`push_str` expects `&str` or `String`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return ty_unit(&mut *tys);
+        }
+        if mname == "is_empty" && llen == 0 {
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            let bk = ty_kind(&*tys, bt);
+            if bk == TY_STRING || bk == TY_STR {
+                return ty_bool(&mut *tys);
+            }
+            if bk == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `is_empty()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if mname == "starts_with" || mname == "ends_with" || mname == "contains" {
+            if llen != 1 {
+                let msg = format!("`{}` takes 1 argument, got {}", mname, llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            let bk = ty_kind(&*tys, bt);
+            if bk != TY_STRING && bk != TY_STR && bk != TY_ERROR {
+                let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+                let msg = format!("type `{}` has no method `{}()`", bt_s, mname);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !tc_is_stringy(&*tys, at) && ty_kind(&*tys, at) != TY_ERROR {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`{}` expects `&str` or `String`, found `{}`", mname, at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return ty_bool(&mut *tys);
+        }
+        if mname == "find" {
+            if llen != 1 {
+                let msg = format!("`find` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            let bk = ty_kind(&*tys, bt);
+            if bk != TY_STRING && bk != TY_STR && bk != TY_ERROR {
+                let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+                let msg = format!("type `{}` has no method `find()`", bt_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !tc_is_stringy(&*tys, at) && ty_kind(&*tys, at) != TY_ERROR {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`find` expects `&str` or `String`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return ty_int(&mut *tys, TY_I32);
+        }
+        if (mname == "trim" || mname == "trim_start" || mname == "trim_end") && llen == 0 {
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            let bk = ty_kind(&*tys, bt);
+            if bk == TY_STRING || bk == TY_STR {
+                return ty_string(&mut *tys);
+            }
+            if bk == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `{}()`", bt_s, mname);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if mname == "split" {
+            if llen != 1 {
+                let msg = format!("`split` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            let bk = ty_kind(&*tys, bt);
+            if bk != TY_STRING && bk != TY_STR && bk != TY_ERROR {
+                let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+                let msg = format!("type `{}` has no method `split()`", bt_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !tc_is_stringy(&*tys, at) && ty_kind(&*tys, at) != TY_ERROR {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`split` expects `&str` or `String`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let elem = ty_string(&mut *tys);
+            return ty_vec(&mut *tys, elem);
+        }
+        if mname == "to_string" && llen == 0 {
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            let bk = ty_kind(&*tys, bt);
+            if bk == TY_INT || bk == TY_BOOL || bk == TY_CHAR || bk == TY_STRING || bk == TY_STR {
+                return ty_string(&mut *tys);
+            }
+            if bk == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `to_string()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        let msg = format!("no method `{}` for this type; v1.0 methods come from `impl` blocks on i32, bool, String, Vec<T> and Box<T> (plus `.len()` and `.push()`, and the `String` methods `.push_str()`, `.is_empty()`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.trim()` / `.trim_start()` / `.trim_end()`, `.split()` and `.to_string()`, and the `HashMap` methods `.insert()`, `.get()`, `.contains()` and `.remove()`), and method names must be unique across `impl` blocks", mname);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    tc_fail(&mut *ck, &mut *em, p, expr, "expression is not callable".to_string());
+    return tc_err_ty(&*ck);
+}
+
+// ---------- patterns ----------
+
+// Bind the variables of `pat` against the scrutinee type
+// `scrut` (declaring them in the current scope), reporting
+// the first mismatch. Mirrors `bind_pattern` in
+// `src/typecheck.rs`.
+fn tc_bind_pattern(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, pat: i32, scrut: i32) {
+    let kind = ast_kind(&p.nodes, pat);
+    if kind == AST_PAT_WILDCARD {
+        return;
+    }
+    if kind == AST_PAT_IDENT {
+        let name = program_node_text(p, pat);
+        if name == "None" {
+            if ty_kind(&*tys, scrut) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, scrut);
+                if nm == "Option" {
+                    return;
+                }
+            }
+            tc_fail(&mut *ck, &mut *em, p, pat, "pattern `None` only matches `Option<T>`".to_string());
+            return;
+        }
+        let eidx = exhaust_bare_unit_variant(&*defs, &*ch, &*ss, &name);
+        if eidx >= 0 {
+            let enum_name = tc_defs_name(&*defs, &*ss, eidx);
+            let mut matches = false;
+            if ty_kind(&*tys, scrut) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, scrut);
+                if nm == enum_name {
+                    matches = true;
+                }
+            }
+            if matches {
+                return;
+            }
+            let scrut_s = ty_to_string(&*tys, &*tych, &*ss, scrut);
+            let msg = format!("pattern `{}` is a variant of `{}`, but the matched value has type `{}`", name, enum_name, scrut_s);
+            tc_fail(&mut *ck, &mut *em, p, pat, msg);
+            return;
+        }
+        let name_ss = ty_ss_intern(&mut *ss, &name);
+        tc_declare_var(&mut *ck, &mut *vars, &mut *vartypes, name_ss, scrut, 0);
+        return;
+    }
+    if kind == AST_PAT_INT {
+        if ty_is_int(&*tys, scrut) || ty_kind(&*tys, scrut) == TY_ERROR {
+            return;
+        }
+        let scrut_s = ty_to_string(&*tys, &*tych, &*ss, scrut);
+        let msg = format!("integer pattern cannot match a value of type `{}`", scrut_s);
+        tc_fail(&mut *ck, &mut *em, p, pat, msg);
+        return;
+    }
+    if kind == AST_PAT_BOOL {
+        if ty_kind(&*tys, scrut) == TY_BOOL || ty_kind(&*tys, scrut) == TY_ERROR {
+            return;
+        }
+        let scrut_s = ty_to_string(&*tys, &*tych, &*ss, scrut);
+        let msg = format!("boolean pattern cannot match a value of type `{}`", scrut_s);
+        tc_fail(&mut *ck, &mut *em, p, pat, msg);
+        return;
+    }
+    if kind == AST_PAT_TUPLE {
+        let lst = ast_lst(&p.nodes, pat);
+        let llen = ast_llen(&p.nodes, pat);
+        if ty_kind(&*tys, scrut) == TY_TUPLE {
+            let n = ty_nargs(&*tys, scrut);
+            if llen != n {
+                let msg = format!("tuple pattern has {} element(s), but the matched value is a tuple of {} element(s)", llen, n);
+                tc_fail(&mut *ck, &mut *em, p, pat, msg);
+                return;
+            }
+            let mut i = 0;
+            while i < llen {
+                let sub = p.children[lst + i];
+                let elem = ty_arg(&*tys, &*tych, scrut, i);
+                tc_bind_pattern(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &mut *vars, &mut *vartypes, sub, elem);
+                if !tc_ok(&*ck) {
+                    return;
+                }
+                i += 1;
+            }
+            return;
+        }
+        if ty_kind(&*tys, scrut) == TY_UNIT && llen == 0 {
+            return;
+        }
+        if ty_kind(&*tys, scrut) == TY_ERROR {
+            return;
+        }
+        let scrut_s = ty_to_string(&*tys, &*tych, &*ss, scrut);
+        let msg = format!("tuple pattern cannot match a value of type `{}`", scrut_s);
+        tc_fail(&mut *ck, &mut *em, p, pat, msg);
+        return;
+    }
+    if kind == AST_PAT_VARIANT {
+        let name = program_node_text(p, pat);
+        let lst = ast_lst(&p.nodes, pat);
+        let llen = ast_llen(&p.nodes, pat);
+        if name == "Some" {
+            let mut inner = -1;
+            if ty_kind(&*tys, scrut) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, scrut);
+                if nm == "Option" && ty_nargs(&*tys, scrut) == 1 {
+                    inner = ty_arg(&*tys, &*tych, scrut, 0);
+                }
+            }
+            if inner < 0 {
+                tc_fail(&mut *ck, &mut *em, p, pat, "pattern `Some(x)` only matches `Option<T>`".to_string());
+                return;
+            }
+            if llen != 1 {
+                tc_fail(&mut *ck, &mut *em, p, pat, "pattern `Some` takes 1 argument".to_string());
+                return;
+            }
+            let sub = p.children[lst];
+            tc_bind_pattern(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &mut *vars, &mut *vartypes, sub, inner);
+            return;
+        }
+        if name == "Ok" {
+            let mut inner = -1;
+            if ty_kind(&*tys, scrut) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, scrut);
+                if nm == "Result" && ty_nargs(&*tys, scrut) == 2 {
+                    inner = ty_arg(&*tys, &*tych, scrut, 0);
+                }
+            }
+            if inner < 0 {
+                tc_fail(&mut *ck, &mut *em, p, pat, "pattern `Ok(x)` only matches `Result<T, E>`".to_string());
+                return;
+            }
+            if llen != 1 {
+                tc_fail(&mut *ck, &mut *em, p, pat, "pattern `Ok` takes 1 argument".to_string());
+                return;
+            }
+            let sub = p.children[lst];
+            tc_bind_pattern(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &mut *vars, &mut *vartypes, sub, inner);
+            return;
+        }
+        if name == "Err" {
+            let mut inner = -1;
+            if ty_kind(&*tys, scrut) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, scrut);
+                if nm == "Result" && ty_nargs(&*tys, scrut) == 2 {
+                    inner = ty_arg(&*tys, &*tych, scrut, 1);
+                }
+            }
+            if inner < 0 {
+                tc_fail(&mut *ck, &mut *em, p, pat, "pattern `Err(x)` only matches `Result<T, E>`".to_string());
+                return;
+            }
+            if llen != 1 {
+                tc_fail(&mut *ck, &mut *em, p, pat, "pattern `Err` takes 1 argument".to_string());
+                return;
+            }
+            let sub = p.children[lst];
+            tc_bind_pattern(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &mut *vars, &mut *vartypes, sub, inner);
+            return;
+        }
+        let v = tc_resolve_variant(p, &*ck, &*defs, &*ss, &*ch, &name);
+        if v.status == 1 {
+            let enum_name = exhaust_before_colon(&name);
+            let msg = format!("unknown enum `{}`", enum_name);
+            tc_fail(&mut *ck, &mut *em, p, pat, msg);
+            return;
+        }
+        if v.status == 4 {
+            let enum_name = exhaust_before_colon(&name);
+            tc_check_visible(p, &mut *ck, &mut *em, &*ss, &enum_name, pat);
+            return;
+        }
+        if v.status == 2 {
+            let enum_name = exhaust_before_colon(&name);
+            let variant = exhaust_after_colon(&name);
+            let msg = format!("enum `{}` has no variant `{}`", enum_name, variant);
+            tc_fail(&mut *ck, &mut *em, p, pat, msg);
+            return;
+        }
+        if v.status != 0 {
+            let msg = format!("unknown variant `{}`", name);
+            tc_fail(&mut *ck, &mut *em, p, pat, msg);
+            return;
+        }
+        let enum_name = tc_defs_name(&*defs, &*ss, v.enum_idx);
+        if ty_kind(&*tys, scrut) == TY_ERROR {
+            return;
+        }
+        let mut matches = false;
+        if ty_kind(&*tys, scrut) == TY_NAMED {
+            let nm = ty_named_name(&*tys, &*ss, scrut);
+            if nm == enum_name {
+                matches = true;
+            }
+        }
+        if !matches {
+            let scrut_s = ty_to_string(&*tys, &*tych, &*ss, scrut);
+            let msg = format!("pattern `{}` is a variant of `{}`, but the matched value has type `{}`", name, enum_name, scrut_s);
+            tc_fail(&mut *ck, &mut *em, p, pat, msg);
+            return;
+        }
+        let nfields = tc_variant_field_count(&*defs, &*ch, &v);
+        if llen != nfields {
+            let msg = format!("pattern `{}` takes {} argument(s), got {}", name, nfields, llen);
+            tc_fail(&mut *ck, &mut *em, p, pat, msg);
+            return;
+        }
+        let mut i = 0;
+        while i < llen {
+            let sub = p.children[lst + i];
+            let fty = tc_variant_field_ty(&*defs, &*ch, &v, i);
+            tc_bind_pattern(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &mut *vars, &mut *vartypes, sub, fty);
+            if !tc_ok(&*ck) {
+                return;
+            }
+            i += 1;
+        }
+        return;
+    }
+    tc_fail(&mut *ck, &mut *em, p, pat, "internal error: unknown pattern kind in type checker".to_string());
+}
+
+// ---------- entry points ----------
+
+// Typecheck an expanded `Program`, producing the `ProgramInfo`
+// the borrow checker and IR lowering consume. Re-runs
+// `expand_program` first (idempotent), exactly like the Rust
+// checker's `check_with_info`, so callers may pass a program
+// straight from the loader. On failure (`info.ok == false`)
+// the error channel is set and the tables must be ignored.
+pub fn typecheck_check_with_info(p: &Program) -> ProgramInfo {
+    let expanded = expand_program(p);
+    if !expanded.ok {
+        let msg = format!("{}", expanded.err_message);
+        let file = format!("{}", expanded.err_file);
+        return tc_info_new(false, msg, file, expanded.err_line, expanded.err_col, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+    let mut ck: Vec<i32> = Vec::new();
+    let mut tys: Vec<i32> = Vec::new();
+    let mut tych: Vec<i32> = Vec::new();
+    let mut ss: Vec<String> = Vec::new();
+    let mut ch: Vec<i32> = Vec::new();
+    let mut defs: Vec<i32> = Vec::new();
+    let mut tnames: Vec<i32> = Vec::new();
+    let mut vars: Vec<i32> = Vec::new();
+    let mut vartypes: Vec<i32> = Vec::new();
+    let mut em: Vec<String> = Vec::new();
+    em.push(String::from(""));
+    em.push(String::from(""));
+    let mut i = 0;
+    while i < TC_CK_NSLOTS {
+        ck.push(0);
+        i += 1;
+    }
+    ck[TC_CK_OK] = 1;
+    let err_ty = ty_error(&mut tys);
+    ck[TC_CK_ERR_TY] = err_ty;
+    ck[TC_CK_CUR_RET] = err_ty;
+    let root_mod = ty_ss_intern(&mut ss, "");
+    ck[TC_CK_CUR_MODULE] = root_mod;
+    let ok = tc_check_program(&expanded, &mut ck, &mut em, &mut tys, &mut tych, &mut ss, &mut ch, &mut defs, &mut tnames, &mut vars, &mut vartypes);
+    let mut msg = String::from("");
+    let mut file = String::from("");
+    let mut line = 0;
+    let mut col = 0;
+    if !ok {
+        msg = format!("{}", em[0]);
+        file = format!("{}", em[1]);
+        line = ck[TC_CK_ERR_LINE];
+        col = ck[TC_CK_ERR_COL];
+    }
+    return tc_info_new(ok, msg, file, line, col, tys, tych, ss, ch, defs, vartypes);
+}
+
+// Alias for `typecheck_check_with_info`.
+pub fn typecheck_check(p: &Program) -> ProgramInfo {
+    return typecheck_check_with_info(p);
+}

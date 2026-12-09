@@ -1,0 +1,6 @@
+mod util;
+fn main() -> i32 {
+    let c = to_char(97);
+    println!("{}", to_int(c));
+    return 0;
+}

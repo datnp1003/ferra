@@ -1,0 +1,24 @@
+fn main() -> ():
+    t0 = 7
+    print[stdout] int t0
+    print[stdout] newline
+    t1 = 0
+    t2 = 3
+    print[stdout] int t2
+    print[stdout] newline
+    t3 = 0
+    t4 = 1
+    print[stdout] int t4
+    print[stdout] newline
+    t5 = 0
+    t6 = 1
+    print[stdout] bool t6
+    print[stdout] newline
+    t7 = 0
+    t8 = 3
+    print[stdout] int t8
+    print[stdout] newline
+    t9 = 0
+    return
+
+ok: parsed 1 items, typechecked ok, borrowchecked ok

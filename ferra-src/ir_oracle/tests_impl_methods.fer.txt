@@ -1,0 +1,110 @@
+str .Lstr0 = "hello" (5 bytes)
+fn main() -> ():
+    t0 = 21
+    t1 = t0
+    t2 = call __method_i32_double(t1)
+    print[stdout] int t2
+    print[stdout] newline
+    t3 = 0
+    t4 = &t1
+    t5 = call __method_i32_is_zero(t4)
+    print[stdout] bool t5
+    print[stdout] newline
+    t6 = 0
+    t7 = &t1
+    call __method_i32_inc(t7)
+    t8 = 0
+    print[stdout] int t1
+    print[stdout] newline
+    t9 = 0
+    t10 = 8
+    t11 = call __method_i32_plus(t1, t10)
+    print[stdout] int t11
+    print[stdout] newline
+    t12 = 0
+    t13 = addr .Lstr0
+    t14 = String::from(t13)
+    t15 = t14
+    t16 = call __method_String_shout_len(t15)
+    print[stdout] int t16
+    print[stdout] newline
+    t17 = 0
+    t18 = call __method_String_into_len(t15)
+    print[stdout] int t18
+    print[stdout] newline
+    t19 = 0
+    t20 = Vec::new()
+    t21 = 1
+    t20.push(t21)
+    t22 = 2
+    t20.push(t22)
+    t23 = 3
+    t20.push(t23)
+    t24 = 4
+    t20.push(t24)
+    t25 = t20
+    t26 = call __method_Vec_i32_total(t25)
+    print[stdout] int t26
+    print[stdout] newline
+    t27 = 0
+    t28 = 99
+    t29 = Box::new(t28)
+    t30 = t29
+    t31 = call __method_Box_i32_get(t30)
+    print[stdout] int t31
+    print[stdout] newline
+    t32 = 0
+    return
+fn __method_i32_double(self: int in t0) -> int:
+    t1 = 2
+    t2 = t0 * t1
+    return t2
+fn __method_i32_is_zero(self: &int in t0) -> bool:
+    t1 = *t0
+    t2 = 0
+    t3 = t1 == t2
+    return t3
+fn __method_i32_inc(self: &int in t0) -> ():
+    t1 = *t0
+    t2 = *t0
+    t3 = 1
+    t4 = t2 + t3
+    *t0 = t4
+    return
+fn __method_i32_plus(self: int in t0, other: int in t1) -> int:
+    t2 = t0 + t1
+    return t2
+fn __method_String_shout_len(self: &String in t0) -> int:
+    t1 = len(t0)
+    return t1
+fn __method_String_into_len(self: String in t0) -> int:
+    t1 = len(t0)
+    drop[String] t0
+    return t1
+fn __method_Vec_i32_total(self: Vec<int> in t0) -> int:
+    t1 = 0
+    t2 = t1
+    t3 = 0
+    t4 = len(t0)
+    t5 = t3
+  L0:
+    t6 = t5 < t4
+    jump L2 if !t6
+    t7 = &t0[t5] (vec)
+    t8 = *t7
+    t9 = t2 + t8
+    t2 = t9
+  L1:
+    t10 = 1
+    t5 = t5 + t10
+    jump L0
+  L2:
+    t11 = 0
+    drop[Vec] t0
+    return t2
+fn __method_Box_i32_get(self: Box<int> in t0) -> int:
+    t1 = *t0
+    drop[Box] t0
+    return t1
+
+ok: parsed 9 items, typechecked ok, borrowchecked ok

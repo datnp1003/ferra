@@ -1,0 +1,6 @@
+// Synthetic: if condition is not bool.
+fn main() {
+    if 1 {
+        println!("x");
+    }
+}

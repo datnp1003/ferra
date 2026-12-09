@@ -1,0 +1,102 @@
+str .Lstr0 = "hi" (2 bytes)
+fn add(p: Point in t1, q: Point in t3) -> Point (ret_ptr in t0):
+    t5 = t1
+    t1 = *(t5 + 0)
+    t2 = *(t5 + -8)
+    t6 = t3
+    t3 = *(t6 + 0)
+    t4 = *(t6 + -8)
+    t7 = t1 + t3
+    t8 = t2 + t4
+    t9 = t7
+    t10 = t8
+    *(t0 + 0) = t9
+    *(t0 + -8) = t10
+    return
+    t11 = 0
+    *(t0 + 0) = t11
+    t12 = 0
+    *(t0 + -8) = t12
+    return
+fn sum_p(p: &Point in t0) -> int:
+    t1 = *(t0 + 0)
+    t2 = *(t0 + -8)
+    t3 = t1 + t2
+    return t3
+    t4 = 0
+    return t4
+fn main() -> ():
+    t0 = 2
+    t1 = 1
+    t3 = t0
+    t2 = t1
+    t4 = t2
+    t5 = t3
+    t6 = t4 + t5
+    print[stdout] int t6
+    print[stdout] newline
+    t7 = 0
+    t8 = 10
+    t9 = t4 + t8
+    t4 = t9
+    print[stdout] int t4
+    print[stdout] newline
+    t10 = 0
+    t11 = 3
+    t12 = 4
+    t13 = t11
+    t14 = t12
+    t15 = t13
+    t16 = t14
+    t17 = &t4
+    t18 = &t15
+    t21 = &t19
+    call add(t17, t18, t21)
+    t22 = t19
+    t23 = t20
+    print[stdout] int t22
+    print[stdout] newline
+    t24 = 0
+    print[stdout] int t23
+    print[stdout] newline
+    t25 = 0
+    t26 = &t22
+    t27 = call sum_p(t26)
+    print[stdout] int t27
+    print[stdout] newline
+    t28 = 0
+    t29 = addr .Lstr0
+    t30 = String::from(t29)
+    t31 = 5
+    t32 = 6
+    t33 = t31
+    t34 = t32
+    t35 = t30
+    t36 = t33
+    t37 = t34
+    t38 = t35
+    t39 = t36
+    t40 = t37
+    t41 = t39 + t40
+    print[stdout] int t41
+    print[stdout] newline
+    t42 = 0
+    print[stdout] str t38
+    print[stdout] newline
+    t43 = 0
+    t44 = &t22
+    t45 = t44
+    t46 = *t45
+    print[stdout] int t46
+    print[stdout] newline
+    t47 = 0
+    t48 = &t22
+    t49 = t48
+    t50 = *(t49 + -8)
+    print[stdout] int t50
+    print[stdout] newline
+    t51 = 0
+    drop[String] t38
+    return
+
+ok: parsed 5 items, typechecked ok, borrowchecked ok

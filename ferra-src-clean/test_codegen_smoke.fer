@@ -1,0 +1,124 @@
+// Smoke test for the Ferra x86 encoder + ELF writer only
+// (no runtime, no IR). Run: `ferra run
+// ferra-src/test_codegen_smoke.fer` from the repo root.
+mod codegen_x86;
+mod codegen_elf;
+
+fn main() -> i32 {
+    let mut pass = 0;
+    let mut fail = 0;
+    // Golden 1: mov $42, %rax; ret (src/elf.rs unit test).
+    let mut code: Vec<i32> = Vec::new();
+    x86_mov_imm64_reg(&mut code, X86_RAX, 42);
+    x86_ret(&mut code);
+    let want = vec![72, 184, 42, 0, 0, 0, 0, 0, 0, 0, 195];
+    let mut ok = 1;
+    if code.len() != want.len() {
+        ok = 0;
+    }
+    let mut i = 0;
+    while i < want.len() && i < code.len() {
+        if code[i] != want[i] {
+            ok = 0;
+        }
+        i += 1;
+    }
+    if ok == 1 {
+        println!("PASS encoder mov_imm64_and_ret");
+        pass += 1;
+    } else {
+        println!("FAIL encoder mov_imm64_and_ret: len {}", code.len());
+        fail += 1;
+    }
+    // Golden 2: stack slots use disp8 then disp32.
+    let mut code2: Vec<i32> = Vec::new();
+    x86_mov_slot_to_reg(&mut code2, 0, X86_RAX);
+    x86_mov_slot_to_reg(&mut code2, 15, X86_RAX);
+    x86_mov_slot_to_reg(&mut code2, 16, X86_RAX);
+    let mut ok2 = 1;
+    if code2[0] != 72 || code2[1] != 139 || code2[2] != 69 || code2[3] != 248 {
+        ok2 = 0;
+    }
+    if code2[4] != 72 || code2[5] != 139 || code2[6] != 69 || code2[7] != 128 {
+        ok2 = 0;
+    }
+    if code2[8] != 72 || code2[9] != 139 || code2[10] != 133 || code2[11] != 120 || code2[12] != 255 || code2[13] != 255 || code2[14] != 255 {
+        ok2 = 0;
+    }
+    if ok2 == 1 {
+        println!("PASS encoder stack_slots_disp8_disp32");
+        pass += 1;
+    } else {
+        println!("FAIL encoder stack_slots_disp8_disp32");
+        fail += 1;
+    }
+    // Golden 3: add sequence.
+    let mut code3: Vec<i32> = Vec::new();
+    x86_mov_slot_to_reg(&mut code3, 1, X86_RAX);
+    x86_mem_rbp(&mut code3, 3, -1, X86_RAX, x86_slot_disp(2));
+    x86_mov_reg_to_slot(&mut code3, X86_RAX, 3);
+    let want3 = vec![72, 139, 69, 240, 72, 3, 69, 232, 72, 137, 69, 224];
+    let mut ok3 = 1;
+    if code3.len() != want3.len() {
+        ok3 = 0;
+    }
+    let mut j = 0;
+    while j < want3.len() && j < code3.len() {
+        if code3[j] != want3[j] {
+            ok3 = 0;
+        }
+        j += 1;
+    }
+    if ok3 == 1 {
+        println!("PASS encoder add_sequence");
+        pass += 1;
+    } else {
+        println!("FAIL encoder add_sequence");
+        fail += 1;
+    }
+    // ELF header checks on a tiny .text + .rodata.
+    let mut text: Vec<i32> = Vec::new();
+    x86_mov_imm64_reg(&mut text, X86_RAX, 42);
+    x86_ret(&mut text);
+    let rodata: Vec<i32> = Vec::new();
+    let elf = elf_write(&text, &rodata);
+    let mut ok4 = 1;
+    if elf[0] != 127 || elf[1] != 69 || elf[2] != 76 || elf[3] != 70 {
+        ok4 = 0;
+    }
+    if elf[4] != 2 || elf[5] != 1 {
+        ok4 = 0;
+    }
+    // e_type ET_EXEC at 16 (2), e_machine x86-64 at 18 (62).
+    if elf[16] != 2 || elf[17] != 0 || elf[18] != 62 || elf[19] != 0 {
+        ok4 = 0;
+    }
+    // e_entry at 24: 0x400080 little-endian.
+    if elf[24] != 128 || elf[25] != 0 || elf[26] != 64 || elf[27] != 0 {
+        ok4 = 0;
+    }
+    // e_phnum at 56 == 1, e_shoff at 40 == 0.
+    if elf[56] != 1 || elf[57] != 0 {
+        ok4 = 0;
+    }
+    // p_flags at 68 == 7 (R+W+X).
+    if elf[68] != 7 {
+        ok4 = 0;
+    }
+    // .text at 0x80 starts with 0x48 0xB8.
+    if elf[128] != 72 || elf[129] != 184 {
+        ok4 = 0;
+    }
+    if ok4 == 1 {
+        println!("PASS elf header_and_entry");
+        pass += 1;
+    } else {
+        println!("FAIL elf header_and_entry");
+        fail += 1;
+    }
+    println!("SMOKE: {} passed, {} failed", pass, fail);
+    if fail > 0 {
+        return 1;
+    }
+    return 0;
+}

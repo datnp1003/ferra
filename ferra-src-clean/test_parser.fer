@@ -1,0 +1,598 @@
+// ferra-src/test_parser.fer — test driver for the Ferra AST +
+// parser (B2).
+//
+// Canonical location per STRUCTURE.md §5 would be
+// `ferra-src/tests/unit/parser_*.fer`, but a test file in a
+// subdirectory cannot `mod` the flat `ferra-src/*.fer` modules
+// (`mod` resolves relative to the declaring file's directory), so
+// the driver lives flat in `ferra-src/` next to the modules it
+// tests, like `test_lexer.fer` (B1). The tests themselves follow
+// STRUCTURE.md §5 (B3): unit programs that print PASS/FAIL per
+// case.
+//
+// Usage (run from the repo root, `workspace/work/ferra-lang`):
+//   ferra run ferra-src/test_parser.fer
+//       Runs every built-in test case, prints PASS/FAIL per case
+//       plus a "<n> passed, <n> failed" summary, exits 0 when all
+//       pass, 1 otherwise.
+//   ferra run ferra-src/test_parser.fer -- dump <file.fer>
+//       --dump-ast style driver: prints the hand-written AST
+//       dump for the file (see `ast_print.fer` for the format
+//       note vs the Rust `--dump-ast` Debug output). A bare path
+//       works too: `ferra run ferra-src/test_parser.fer --
+//       <file.fer>`.
+//   (With the Rust-built compiler: prefix with
+//   `cargo run -q -- run`.)
+//
+// Test cases:
+//   Fixtures (read from disk, parsed with `parse_source`):
+//     hello / fib / fizzbuzz / wc / struct_values / user_enums /
+//     tuples / generic_structs / hashmap / string_build /
+//     generics / impl_methods / assign / ownership / heap_string
+//     — each asserted on item count + item kind/name sequence,
+//     plus deeper structural checks on a few (fib params/ret,
+//     assign op sequence, wc `?`/`match` shape).
+//   Synthetic (inline source, parsed with `parse_source`):
+//     trait + generic struct + generic fn + impl + unsafe,
+//     struct literal vs `if`/`match` block disambiguation,
+//     `mod foo;` declaration.
+//   Errors (inline source): located parse errors — exact
+//     message + file:line:col, never a panic. Expected
+//     positions were taken from the Rust compiler (`ferra check`
+//     on the same snippets).
+//   Oracle (external, see the B2 report): `ferra --dump-ast`
+//     (Rust) vs this driver's `dump` output on the same files —
+//     the ordered double-quoted-string sequences must agree;
+//     the script is `ferra-src/oracle_dump_ast.py` (kept next
+//     to the tests, not part of the compiler).
+
+mod common_span;
+mod common_diag;
+mod lexer_token;
+mod lexer_lexer;
+mod ast_ast;
+mod ast_print;
+mod parser_parser;
+
+// ---------- small helpers ----------
+
+fn report(passed: bool, name: &str) -> bool {
+    if passed {
+        println!("PASS {}", name);
+    } else {
+        println!("FAIL {}", name);
+    }
+    return passed;
+}
+
+// Read a whole file; prints the error and returns None on failure.
+fn read_file(path: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(c) => {
+            return Some(c);
+        },
+        Err(e) => {
+            println!("cannot read {}: {}", path, e);
+            return None;
+        },
+    }
+}
+
+// Parse a file from disk. A read failure yields a failed
+// `ParseResult` ("cannot read <path>") instead of `None`: a
+// struct cannot be an `Option` payload in codegen v0.1.
+fn parse_file(path: String) -> ParseResult {
+    // Copy first: `parse_source` moves its `file` argument, and
+    // a move on the Some path would poison the use of `path`
+    // in the None arm (move-across-paths rule).
+    let p = str_copy(&path);
+    let src = read_file(&path);
+    match src {
+        Some(content) => {
+            return parse_source(content, p);
+        },
+        None => {
+            let roots: Vec<i32> = Vec::new();
+            let nodes: Vec<i32> = Vec::new();
+            let children: Vec<i32> = Vec::new();
+            let strs: Vec<String> = Vec::new();
+            let mut msg = String::from("cannot read ");
+            msg.push_str(&path);
+            return ast_parse_result_new(path, false, msg, 0, 0, roots, nodes, children, strs);
+        },
+    }
+}
+
+// Item name / kind of root `i` (shared borrow; the `&r.nodes`
+// borrow of a `Vec<i32>` field is fine — only `&String` fields
+// miscompile, BUG-2).
+fn item_name(r: &ParseResult, i: i32) -> String {
+    return ast_text_str(r, r.roots[i]);
+}
+
+fn item_kind(r: &ParseResult, i: i32) -> i32 {
+    return ast_kind(&r.nodes, r.roots[i]);
+}
+
+// Expect a file to parse cleanly with the given item
+// kind/name sequence (`names` are joined with ","; a kind is
+// the one-letter code F/S/E/C/M/I/T for Fn/Struct/Enum/Const/
+// Mod/Impl/Trait, so the sequence is one short string).
+fn expect_items(path: String, kinds: &str, names: &str, test_name: &str) -> bool {
+    let r = parse_file(path);
+    if true {
+            if !r.ok {
+                println!("FAIL {}: unexpected parse error: {} at {}:{}:{}", test_name, r.err_message, r.file, r.err_line, r.err_col);
+                return false;
+            }
+            let mut got_kinds = String::from("");
+            let mut got_names = String::from("");
+            let mut i = 0;
+            while i < r.roots.len() {
+                let k = item_kind(&r, i);
+                if k == AST_ITEM_FN {
+                    got_kinds.push('F');
+                } else if k == AST_ITEM_STRUCT {
+                    got_kinds.push('S');
+                } else if k == AST_ITEM_ENUM {
+                    got_kinds.push('E');
+                } else if k == AST_ITEM_CONST {
+                    got_kinds.push('C');
+                } else if k == AST_ITEM_MOD {
+                    got_kinds.push('M');
+                } else if k == AST_ITEM_IMPL {
+                    got_kinds.push('I');
+                } else if k == AST_ITEM_TRAIT {
+                    got_kinds.push('T');
+                } else {
+                    got_kinds.push('?');
+                }
+                if i > 0 {
+                    got_names.push(',');
+                }
+                let nm = item_name(&r, i);
+                got_names.push_str(&nm);
+                i += 1;
+            }
+            let mut ok = true;
+            if got_kinds != kinds {
+                println!("FAIL {}: item kinds \"{}\" != \"{}\"", test_name, got_kinds, kinds);
+                ok = false;
+            }
+            if got_names != names {
+                println!("FAIL {}: item names \"{}\" != \"{}\"", test_name, got_names, names);
+                ok = false;
+            }
+            return report(ok, test_name);
+    }
+    return report(false, test_name);
+}
+
+// Expect an inline source to fail with an exact message and
+// position. (`file` is "t.fer" for every inline case.)
+fn expect_err(src: String, msg: &str, line: i32, col: i32, name: &str) -> bool {
+    let r = parse_source(src, "t.fer".to_string());
+    if r.ok {
+        println!("FAIL {}: expected error, parse succeeded with {} items", name, r.roots.len());
+        return false;
+    }
+    let mut ok = true;
+    if r.err_message != msg {
+        println!("FAIL {}: message \"{}\" != \"{}\"", name, r.err_message, msg);
+        ok = false;
+    }
+    if r.err_line != line {
+        println!("FAIL {}: line {} != {}", name, r.err_line, line);
+        ok = false;
+    }
+    if r.err_col != col {
+        println!("FAIL {}: col {} != {}", name, r.err_col, col);
+        ok = false;
+    }
+    return report(ok, name);
+}
+
+// Expect an inline source to parse cleanly with the given item
+// kind/name sequence.
+fn expect_src_items(src: String, kinds: &str, names: &str, test_name: &str) -> bool {
+    let r = parse_source(src, "t.fer".to_string());
+    if !r.ok {
+        println!("FAIL {}: unexpected parse error: {} at {}:{}:{}", test_name, r.err_message, r.file, r.err_line, r.err_col);
+        return false;
+    }
+    let mut got_kinds = String::from("");
+    let mut got_names = String::from("");
+    let mut i = 0;
+    while i < r.roots.len() {
+        let k = item_kind(&r, i);
+        if k == AST_ITEM_FN {
+            got_kinds.push('F');
+        } else if k == AST_ITEM_STRUCT {
+            got_kinds.push('S');
+        } else if k == AST_ITEM_ENUM {
+            got_kinds.push('E');
+        } else if k == AST_ITEM_CONST {
+            got_kinds.push('C');
+        } else if k == AST_ITEM_MOD {
+            got_kinds.push('M');
+        } else if k == AST_ITEM_IMPL {
+            got_kinds.push('I');
+        } else if k == AST_ITEM_TRAIT {
+            got_kinds.push('T');
+        } else {
+            got_kinds.push('?');
+        }
+        if i > 0 {
+            got_names.push(',');
+        }
+        let nm = item_name(&r, i);
+        got_names.push_str(&nm);
+        i += 1;
+    }
+    let mut ok = true;
+    if got_kinds != kinds {
+        println!("FAIL {}: item kinds \"{}\" != \"{}\"", test_name, got_kinds, kinds);
+        ok = false;
+    }
+    if got_names != names {
+        println!("FAIL {}: item names \"{}\" != \"{}\"", test_name, got_names, names);
+        ok = false;
+    }
+    return report(ok, test_name);
+}
+
+// ---------- --dump-ast style driver ----------
+
+fn dump_file(path: String) -> i32 {
+    let r = parse_file(path);
+    if r.ok {
+        println!("{}", ast_print(&r));
+        return 0;
+    }
+    let e = ast_parse_to_error(&r);
+    println!("{}", diag_render(e));
+    return 1;
+}
+
+// ---------- structural deep checks ----------
+
+// fib.fer: fn fib(n: i32) -> i32, fn main(); check the fib
+// signature (1 param named n of type i32, ret i32) and that
+// main's body has 1 statement.
+fn check_fib() -> bool {
+    let r = parse_file("tests/fib.fer".to_string());
+    if true {
+            if !r.ok {
+                println!("FAIL fib-sig: {}", r.err_message);
+                return false;
+            }
+            let fib = r.roots[0];
+            let params_start = ast_lst(&r.nodes, fib);
+            let params_len = ast_llen(&r.nodes, fib);
+            let mut ok = true;
+            if params_len != 2 {
+                println!("FAIL fib-sig: fib has {} param slots, expected 2", params_len);
+                ok = false;
+            }
+            if params_len == 2 {
+                let pname = r.children[params_start];
+                let pty = r.children[params_start + 1];
+                let pname_s = format!("{}", r.strs[pname]);
+                if pname_s != "n" {
+                    println!("FAIL fib-sig: param name \"{}\" != \"n\"", pname_s);
+                    ok = false;
+                }
+                let ty_s = ast_type_to_string(&r, pty);
+                if ty_s != "i32" {
+                    println!("FAIL fib-sig: param type \"{}\" != \"i32\"", ty_s);
+                    ok = false;
+                }
+            }
+            let ret = ast_a(&r.nodes, fib);
+            if ret < 0 {
+                println!("FAIL fib-sig: fib has no return type");
+                ok = false;
+            } else {
+                let ret_s = ast_type_to_string(&r, ret);
+                if ret_s != "i32" {
+                    println!("FAIL fib-sig: ret \"{}\" != \"i32\"", ret_s);
+                    ok = false;
+                }
+            }
+            let main_fn = r.roots[1];
+            let blen = ast_c(&r.nodes, main_fn);
+            if blen != 1 {
+                println!("FAIL fib-sig: main body has {} stmts, expected 1", blen);
+                ok = false;
+            }
+            return report(ok, "fib-sig");
+    }
+    return report(false, "fib-sig");
+}
+
+// assign.fer: main with 14 statements; the 9 assignments
+// (indices 2..8 and 10..11) must have the exact op sequence
+// from the Rust parser test `parse_assign_forms`, with
+// targets ident / deref / index at the right positions.
+fn check_assign() -> bool {
+    let r = parse_file("tests/assign.fer".to_string());
+    if true {
+            if !r.ok {
+                println!("FAIL assign-forms: {}", r.err_message);
+                return false;
+            }
+            let main_fn = r.roots[0];
+            let bstart = ast_b(&r.nodes, main_fn);
+            let blen = ast_c(&r.nodes, main_fn);
+            let mut ok = true;
+            if blen != 14 {
+                println!("FAIL assign-forms: body has {} stmts, expected 14", blen);
+                ok = false;
+            }
+            if blen == 14 {
+                // Assignment statement indices (0-based in the
+                // body) and their expected AssignOp codes.
+                let mut idxs: Vec<i32> = Vec::new();
+                idxs.push(2);
+                idxs.push(3);
+                idxs.push(4);
+                idxs.push(5);
+                idxs.push(6);
+                idxs.push(7);
+                idxs.push(8);
+                idxs.push(10);
+                idxs.push(11);
+                let mut ops: Vec<i32> = Vec::new();
+                ops.push(AST_ASSIGN);
+                ops.push(AST_ASSIGN_ADD);
+                ops.push(AST_ASSIGN_SUB);
+                ops.push(AST_ASSIGN_MUL);
+                ops.push(AST_ASSIGN_DIV);
+                ops.push(AST_ASSIGN_MOD);
+                ops.push(AST_ASSIGN);
+                ops.push(AST_ASSIGN);
+                ops.push(AST_ASSIGN_ADD);
+                let mut i = 0;
+                while i < 9 {
+                    let stmt = r.children[bstart + idxs[i]];
+                    let kind = ast_kind(&r.nodes, stmt);
+                    if kind != AST_STMT_ASSIGN {
+                        println!("FAIL assign-forms: stmt {} is {}, expected Assign", idxs[i], ast_kind_name(kind));
+                        ok = false;
+                    } else {
+                        let op = ast_i0(&r.nodes, stmt);
+                        if op != ops[i] {
+                            println!("FAIL assign-forms: stmt {} op {} != {}", idxs[i], op, ops[i]);
+                            ok = false;
+                        }
+                    }
+                    i += 1;
+                }
+                // Targets: stmt 2 ident x, stmt 8 index a[0],
+                // stmt 10 deref *y.
+                let t2 = ast_a(&r.nodes, r.children[bstart + 2]);
+                if ast_kind(&r.nodes, t2) != AST_EXPR_IDENT {
+                    println!("FAIL assign-forms: stmt 2 target is not Ident");
+                    ok = false;
+                }
+                let t8 = ast_a(&r.nodes, r.children[bstart + 8]);
+                if ast_kind(&r.nodes, t8) != AST_EXPR_INDEX {
+                    println!("FAIL assign-forms: stmt 8 target is not Index");
+                    ok = false;
+                }
+                let t10 = ast_a(&r.nodes, r.children[bstart + 10]);
+                if ast_kind(&r.nodes, t10) != AST_EXPR_UNARY || ast_i0(&r.nodes, t10) != AST_UN_DEREF {
+                    println!("FAIL assign-forms: stmt 10 target is not Deref");
+                    ok = false;
+                }
+            }
+            return report(ok, "assign-forms");
+    }
+    return report(false, "assign-forms");
+}
+
+// wc.fer: fn run(path: &str) -> Result<(), String> uses `?`
+// and a `for` over a range; main matches on run(...) with
+// Ok(()) / Err(e) arms.
+fn check_wc() -> bool {
+    let r = parse_file("examples/wc.fer".to_string());
+    if true {
+            if !r.ok {
+                println!("FAIL wc-shape: {}", r.err_message);
+                return false;
+            }
+            let run = r.roots[0];
+            let mut ok = true;
+            let ret = ast_a(&r.nodes, run);
+            if ret < 0 {
+                println!("FAIL wc-shape: run has no return type");
+                ok = false;
+            } else {
+                let ret_s = ast_type_to_string(&r, ret);
+                if ret_s != "Result<(), String>" {
+                    println!("FAIL wc-shape: run ret \"{}\" != \"Result<(), String>\"", ret_s);
+                    ok = false;
+                }
+            }
+            // First statement of run must be `let content =
+            // std::fs::read_to_string(path)?` — a Let whose
+            // value is a Try.
+            let bstart = ast_b(&r.nodes, run);
+            let first = r.children[bstart];
+            if ast_kind(&r.nodes, first) != AST_STMT_LET {
+                println!("FAIL wc-shape: first stmt of run is not Let");
+                ok = false;
+            } else {
+                let value = ast_a(&r.nodes, first);
+                if value < 0 || ast_kind(&r.nodes, value) != AST_EXPR_TRY {
+                    println!("FAIL wc-shape: first let value is not Try");
+                    ok = false;
+                }
+            }
+            // main's body: let args, if, match. The match
+            // scrutinee is a Call; its arms are Ok(()) / Err(e).
+            let main_fn = r.roots[1];
+            let mstart = ast_b(&r.nodes, main_fn);
+            let mlen = ast_c(&r.nodes, main_fn);
+            if mlen != 3 {
+                println!("FAIL wc-shape: main body has {} stmts, expected 3", mlen);
+                ok = false;
+            } else {
+                let m = r.children[mstart + 2];
+                if ast_kind(&r.nodes, m) != AST_STMT_EXPR {
+                    println!("FAIL wc-shape: main stmt 2 is not an ExprStmt");
+                    ok = false;
+                } else {
+                    let mat = ast_a(&r.nodes, m);
+                    if ast_kind(&r.nodes, mat) != AST_EXPR_MATCH {
+                        println!("FAIL wc-shape: main stmt 2 is not a Match");
+                        ok = false;
+                    } else {
+                        let alen = ast_llen(&r.nodes, mat);
+                        if alen != 4 {
+                            println!("FAIL wc-shape: match has {} arm slots, expected 4", alen);
+                            ok = false;
+                        }
+                    }
+                }
+            }
+            return report(ok, "wc-shape");
+    }
+    return report(false, "wc-shape");
+}
+
+// impl_methods.fer: 4 Impl items whose method names must be
+// exactly [double, is_zero, inc, plus], [shout_len, into_len],
+// [total], [get]; main's body must contain 8 method calls
+// (Field callees named the same).
+fn check_impl_methods() -> bool {
+    let r = parse_file("tests/impl_methods.fer".to_string());
+    if true {
+        if !r.ok {
+            println!("FAIL impl-methods-shape: {}", r.err_message);
+            return false;
+        }
+        let mut ok = true;
+        let mut want: Vec<String> = Vec::new();
+        want.push("double".to_string());
+        want.push("is_zero".to_string());
+        want.push("inc".to_string());
+        want.push("plus".to_string());
+        want.push("shout_len".to_string());
+        want.push("into_len".to_string());
+        want.push("total".to_string());
+        want.push("get".to_string());
+        let mut got: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < 4 {
+            let imp = r.roots[i];
+            let mstart = ast_lst(&r.nodes, imp);
+            let mlen = ast_llen(&r.nodes, imp);
+            let mut j = 0;
+            while j < mlen {
+                let m = r.children[mstart + j];
+                let nm = ast_text_str(&r, m);
+                got.push(nm);
+                j += 1;
+            }
+            i += 1;
+        }
+        if got.len() != want.len() {
+            println!("FAIL impl-methods-shape: {} methods, expected {}", got.len(), want.len());
+            ok = false;
+        } else {
+            let mut k = 0;
+            while k < want.len() {
+                if got[k] != want[k] {
+                    println!("FAIL impl-methods-shape: method {} \"{}\" != \"{}\"", k, got[k], want[k]);
+                    ok = false;
+                }
+                k += 1;
+            }
+        }
+        return report(ok, "impl-methods-shape");
+    }
+    return report(false, "impl-methods-shape");
+}
+
+// ---------- main ----------
+
+fn main() -> i32 {
+    let args = std::env::args();
+    // dump mode: `test_parser.fer -- dump <file>` or `-- <file>`
+    // (direct binary) — or, when run via `ferra run ... --`,
+    // the `--` separator is stripped by `ferra` itself, so the
+    // program sees `dump <file>` / `<file>` directly.
+    if args.len() >= 2 {
+        let a1 = format!("{}", args[1]);
+        if a1 == "--" {
+            if args.len() >= 4 {
+                let a2 = format!("{}", args[2]);
+                if a2 == "dump" {
+                    return dump_file(format!("{}", args[3]));
+                }
+            }
+            if args.len() >= 3 {
+                return dump_file(format!("{}", args[2]));
+            }
+        }
+        if a1 == "dump" {
+            if args.len() >= 3 {
+                return dump_file(format!("{}", args[2]));
+            }
+        }
+        // Any other first argument is a bare path to dump.
+        return dump_file(a1);
+    }
+    let mut passed = 0;
+    let mut failed = 0;
+    // Fixtures.
+    if expect_items("examples/hello.fer".to_string(), "F", "main", "hello") { passed += 1; } else { failed += 1; }
+    if expect_items("tests/fib.fer".to_string(), "FF", "fib,main", "fib") { passed += 1; } else { failed += 1; }
+    if expect_items("tests/fizzbuzz.fer".to_string(), "F", "main", "fizzbuzz") { passed += 1; } else { failed += 1; }
+    if expect_items("examples/wc.fer".to_string(), "FF", "run,main", "wc") { passed += 1; } else { failed += 1; }
+    if expect_items("tests/struct_values.fer".to_string(), "SSFFF", "Point,Named,add,sum_p,main", "struct-values") { passed += 1; } else { failed += 1; }
+    if expect_items("tests/user_enums.fer".to_string(), "EEFFFFFF", "Color,Shape,color_code,area,make_circle,describe,read_num,main", "user-enums") { passed += 1; } else { failed += 1; }
+    if expect_items("tests/tuples.fer".to_string(), "FFF", "pair_sum,make_pair,main", "tuples") { passed += 1; } else { failed += 1; }
+    if expect_items("tests/generic_structs.fer".to_string(), "SSFFF", "Pair,Labeled,sum_pair,make_pair,main", "generic-structs") { passed += 1; } else { failed += 1; }
+    if expect_items("tests/hashmap.fer".to_string(), "FFFF", "lookup,add_one,make_map,main", "hashmap") { passed += 1; } else { failed += 1; }
+    if expect_items("tests/string_build.fer".to_string(), "F", "main", "string-build") { passed += 1; } else { failed += 1; }
+    if expect_items("tests/generics.fer".to_string(), "FFFFF", "id,first,count,wrap,main", "generics") { passed += 1; } else { failed += 1; }
+    if expect_items("tests/impl_methods.fer".to_string(), "IIIIF", ",,,,main", "impl-methods") { passed += 1; } else { failed += 1; }
+    if expect_items("tests/assign.fer".to_string(), "F", "main", "assign") { passed += 1; } else { failed += 1; }
+    if expect_items("tests/ownership.fer".to_string(), "F", "main", "ownership") { passed += 1; } else { failed += 1; }
+    if expect_items("tests/heap_string.fer".to_string(), "FFF", "take,make,main", "heap-string") { passed += 1; } else { failed += 1; }
+    // Deep structural checks.
+    if check_fib() { passed += 1; } else { failed += 1; }
+    if check_assign() { passed += 1; } else { failed += 1; }
+    if check_wc() { passed += 1; } else { failed += 1; }
+    if check_impl_methods() { passed += 1; } else { failed += 1; }
+    // Synthetic: trait + generic struct + generic fn + impl +
+    // unsafe (mirrors the Rust parser test
+    // `parse_impl_trait_and_generics`).
+    let synth = "trait Shout { fn shout(&self) -> i32; }\nstruct Box2<T> { value: T }\nfn id<T>(x: T) -> T { x }\nimpl i32 {\n    fn double(self) -> i32 { self * 2 }\n    fn is_zero(&self) -> bool { *self == 0 }\n    fn inc(&mut self) { *self += 1; }\n}\nfn main() {\n    let x = unsafe { 40 + 2 };\n    println!(\"{}\", x);\n}\n";
+    if expect_src_items(synth.to_string(), "TSFIF", "Shout,Box2,id,,main", "synth-trait-impl") { passed += 1; } else { failed += 1; }
+    // Struct literal vs block disambiguation (mirrors the Rust
+    // parser test `parse_struct_literal_and_tuple_field`).
+    let lit = "struct Point { x: i32, y: i32 }\nfn main() {\n    let p = Point { x: 1, y: 2 };\n    let a = p.x;\n    let t = (1, true);\n    let b = t.0;\n}\n";
+    if expect_src_items(lit.to_string(), "SF", "Point,main", "synth-struct-lit") { passed += 1; } else { failed += 1; }
+    let blk = "fn f(s: i32) -> i32 {\n    match s {\n        0 => 1,\n        _ => 2,\n    }\n}\nfn g(p: bool) {\n    if p {\n        println!(\"x\");\n    }\n}\nfn h(p: bool) {\n    while p {\n        break;\n    }\n}\n";
+    if expect_src_items(blk.to_string(), "FFF", "f,g,h", "synth-blocks-not-literals") { passed += 1; } else { failed += 1; }
+    // `mod foo;` declaration.
+    if expect_src_items("mod foo;\nfn main() {}".to_string(), "MF", "foo,main", "synth-mod") { passed += 1; } else { failed += 1; }
+    // Error cases (positions from the Rust compiler).
+    if expect_err("fn main() {\n    let x = ;\n}\n".to_string(), "expected expression, found ';'", 2, 13, "err-empty-let") { passed += 1; } else { failed += 1; }
+    if expect_err("fn main() {\n    let mut x = 1;\n    x = 2\n}\n".to_string(), "expected ';', found '}'", 4, 1, "err-missing-semi") { passed += 1; } else { failed += 1; }
+    if expect_err("mod foo { fn x() {} }".to_string(), "inline module bodies are not supported; write `mod foo;` and put the code in `foo.fer`", 1, 9, "err-inline-mod") { passed += 1; } else { failed += 1; }
+    if expect_err("fn main() { let p: *const i32 = 0 as *const i32; }".to_string(), "raw pointers (`*const T` / `*mut T`) are not supported in v1.0, even inside `unsafe` blocks; use `&T` / `&mut T` instead", 1, 20, "err-raw-pointer") { passed += 1; } else { failed += 1; }
+    if expect_err("fn main() {\n".to_string(), "expected '}', found end of file", 2, 1, "err-unclosed-fn") { passed += 1; } else { failed += 1; }
+    if expect_err("fn main() { let x = 1 }".to_string(), "expected ';', found '}'", 1, 23, "err-let-semi") { passed += 1; } else { failed += 1; }
+    if expect_err("fn f(x: fn) {}".to_string(), "expected type, found 'fn'", 1, 9, "err-bad-type") { passed += 1; } else { failed += 1; }
+    if expect_err("fn main() {\n    match 1 {\n        0 1,\n    }\n}\n".to_string(), "expected '=>', found integer '1'", 3, 11, "err-match-arrow") { passed += 1; } else { failed += 1; }
+    if expect_err("fn main() { let v = vec![1, 2; }".to_string(), "expected ']', found ';'", 1, 30, "err-vec-macro") { passed += 1; } else { failed += 1; }
+    println!("{} passed, {} failed", passed, failed);
+    if failed > 0 {
+        return 1;
+    }
+    return 0;
+}

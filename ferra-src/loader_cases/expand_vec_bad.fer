@@ -1,0 +1,6 @@
+impl Vec<Vec<i32>> {
+    fn first(self) -> i32 {
+        1
+    }
+}
+fn main() {}

@@ -1,0 +1,62 @@
+enum Color { Red, Green, Blue }
+enum Shape { Circle(i32), Rect(i32, i32), Named(String, i32) }
+
+fn color_code(c: Color) -> i32 {
+    match c {
+        Color::Red => 1,
+        Color::Green => 2,
+        Color::Blue => 3,
+    }
+}
+
+fn area(s: Shape) -> i32 {
+    match s {
+        Shape::Circle(r) => r * r,
+        Shape::Rect(w, h) => w * h,
+        Shape::Named(_, v) => v,
+    }
+}
+
+fn make_circle(r: i32) -> Shape {
+    return Shape::Circle(r);
+}
+
+fn describe(s: Shape) -> i32 {
+    match s {
+        Shape::Circle(_) => 10,
+        Shape::Rect(_, _) => 20,
+        Shape::Named(name, v) => v,
+    }
+}
+
+fn read_num(ok: bool) -> Result<i32, Color> {
+    if ok {
+        return Ok(42);
+    }
+    return Err(Color::Red);
+}
+
+fn main() {
+    let c = Color::Red;
+    println!("{}", color_code(c));
+    println!("{}", color_code(Color::Blue));
+    let s = Shape::Rect(3, 4);
+    println!("{}", area(s));
+    let t = make_circle(5);
+    println!("{}", area(t));
+    println!("{}", describe(Shape::Named(String::from("x"), 7)));
+    match read_num(true) {
+        Ok(v) => println!("{}", v),
+        Err(_) => println!("{}", 0),
+    }
+    match read_num(false) {
+        Ok(v) => println!("{}", v),
+        Err(e) => println!("{}", color_code(e)),
+    }
+    let u = Shape::Circle(9);
+    match u {
+        Shape::Circle(r) => println!("{}", r),
+        Shape::Rect(_, _) => println!("{}", 0),
+        Shape::Named(_, _) => println!("{}", 0),
+    }
+}

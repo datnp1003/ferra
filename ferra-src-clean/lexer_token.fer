@@ -1,0 +1,484 @@
+// lexer/token.fer  (STRUCTURE.md §1.2, §2.2)
+//
+// Flat-layout note: the canonical tree layout is `lexer/token.fer`;
+// the buildable file is the flat `ferra-src/lexer_token.fer`
+// (STRUCTURE.md §1.1) — see the header of `common_span.fer`.
+//
+// The token vocabulary. One enum for every token kind, one struct
+// for a token with its position. This file has no logic beyond the
+// kind <-> code mapping; it is the contract between lexer and
+// parser.
+//
+// TokenKind carries the literal text for identifiers, integers
+// (including suffixes, e.g. "5u64"), floats, strings (already
+// unescaped), and chars — the parser never re-scans source text.
+// Positions are line/column at the *start* of the token, 1-based,
+// per file.
+//
+// WORKAROUND (B0 gap, v1.1 codegen): `Vec<Token>` and
+// `Vec<TokenKind>` are NOT supported in codegen — only
+// `Vec<i32>`, `Vec<bool>` and `Vec<String>` are (verified:
+// `Vec<Token>` fails with "type `Vec<Token>` is not supported in
+// codegen v0.1"). The token *stream* therefore travels as
+// parallel `Vec`s in `LexResult` (see `lexer_lexer.fer`), with
+// the kind stored as an `i32` discriminant using the code table
+// below. `TokenKind` / `Token` remain the vocabulary for single
+// tokens (`lex_token_at` rebuilds one on demand), and the parser
+// (B2) will consume the same parallel-`Vec` stream until
+// `Vec<Token>` lands in a later B0 follow-up.
+//
+// Kind codes (stable contract; do not renumber):
+//   0 Eof, 1 Ident, 2 Int, 3 Float, 4 Str, 5 Char
+//   Keywords 10..33: 10 Fn, 11 Let, 12 Mut, 13 Const, 14 Struct,
+//     15 Enum, 16 If, 17 Else, 18 Match, 19 Loop, 20 While, 21 For,
+//     22 In, 23 Break, 24 Continue, 25 Return, 26 True, 27 False,
+//     28 As, 29 Unsafe, 30 Pub, 31 Mod, 32 Impl, 33 Trait
+//   Symbols 40..79: 40 Plus, 41 Minus, 42 Star, 43 Slash,
+//     44 Percent, 45 Eq, 46 PlusEq, 47 MinusEq, 48 StarEq,
+//     49 SlashEq, 50 PercentEq, 51 EqEq, 52 NotEq, 53 Lt, 54 LtEq,
+//     55 Gt, 56 GtEq, 57 AndAnd, 58 OrOr, 59 Not, 60 Amp, 61 Pipe,
+//     62 Caret, 63 Shl, 64 Shr, 65 Arrow, 66 FatArrow, 67 Dot,
+//     68 DotDot, 69 Comma, 70 Colon, 71 ColonColon, 72 Semi,
+//     73 LParen, 74 RParen, 75 LBrace, 76 RBrace, 77 LBracket,
+//     78 RBracket, 79 Question
+//
+// COMPILER BUG (v1.1, reported, not worked around here except by
+// API shape): `match tok.kind` — matching directly on an enum
+// field of a struct value — compiles but segfaults at runtime
+// (verified: a `match t.kind` arm body never runs; the program
+// dies with "terminated by a signal"). Binding the field to a
+// local first (`let k = tok.kind; match k { ... }`) works fine.
+// `token_describe` therefore takes `kind` and `span` as separate
+// parameters, and any consumer matching on a Token's kind must
+// bind it to a local first. Do NOT write `match tok.kind`.
+
+mod common_span;
+
+pub enum TokenKind {
+    Ident(String),
+    Int(String),
+    Float(String),
+    Str(String),
+    Char(char),
+    KwFn,
+    KwLet,
+    KwMut,
+    KwConst,
+    KwStruct,
+    KwEnum,
+    KwIf,
+    KwElse,
+    KwMatch,
+    KwLoop,
+    KwWhile,
+    KwFor,
+    KwIn,
+    KwBreak,
+    KwContinue,
+    KwReturn,
+    KwTrue,
+    KwFalse,
+    KwAs,
+    KwUnsafe,
+    KwPub,
+    KwMod,
+    KwImpl,
+    KwTrait,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Eq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    EqEq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    AndAnd,
+    OrOr,
+    Not,
+    Amp,
+    Pipe,
+    Caret,
+    Shl,
+    Shr,
+    Arrow,
+    FatArrow,
+    Dot,
+    DotDot,
+    Comma,
+    Colon,
+    ColonColon,
+    Semi,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Question,
+    Eof,
+}
+
+pub struct Token {
+    kind: TokenKind,
+    span: Span,
+}
+
+pub fn token_new(kind: TokenKind, span: Span) -> Token {
+    return Token { kind: kind, span: span };
+}
+
+// Copy a string. WORKAROUND: there is no `.clone()` / `.to_owned()`
+// in Ferra v1.1, and the `String::from` builtin rejects `&String`
+// ("expects `&str`, found `&String`" — no coercion for builtins,
+// although a user function taking `&str` does accept `&String`).
+// This helper takes `&str`, so callers pass `&s` and get a fresh
+// copy. Belongs in `common/strbuf.fer` when that file lands (B0);
+// it lives here meanwhile because token, lexer and tests all need
+// it and this file is the one they already share.
+//
+// COMPILER BUG (v1.1, reported): only pass `&` of a LOCAL String
+// (a variable or a function parameter) to this helper. Passing
+// `&` of a String field reached through a borrowed struct
+// (`str_copy(&r.err_message)` with `r: &LexResult`) miscompiles:
+// the copy comes back with garbage contents, and for some fields
+// the program dies with "out of memory" (verified with a repro:
+// `str_copy(&r.err_message)` returned one garbage byte, then
+// `str_copy(&r.file)` OOM'd). Copy such fields with
+// `format!("{}", r.field)` instead, which reads the place
+// correctly (verified). Never "fix" this by switching those
+// call sites back to str_copy.
+pub fn str_copy(s: &str) -> String {
+    return String::from(s);
+}
+
+// Discriminant code for a kind (see the table in the header).
+pub fn token_kind_code(kind: TokenKind) -> i32 {
+    match kind {
+        TokenKind::Ident(_) => { return 1; },
+        TokenKind::Int(_) => { return 2; },
+        TokenKind::Float(_) => { return 3; },
+        TokenKind::Str(_) => { return 4; },
+        TokenKind::Char(_) => { return 5; },
+        TokenKind::KwFn => { return 10; },
+        TokenKind::KwLet => { return 11; },
+        TokenKind::KwMut => { return 12; },
+        TokenKind::KwConst => { return 13; },
+        TokenKind::KwStruct => { return 14; },
+        TokenKind::KwEnum => { return 15; },
+        TokenKind::KwIf => { return 16; },
+        TokenKind::KwElse => { return 17; },
+        TokenKind::KwMatch => { return 18; },
+        TokenKind::KwLoop => { return 19; },
+        TokenKind::KwWhile => { return 20; },
+        TokenKind::KwFor => { return 21; },
+        TokenKind::KwIn => { return 22; },
+        TokenKind::KwBreak => { return 23; },
+        TokenKind::KwContinue => { return 24; },
+        TokenKind::KwReturn => { return 25; },
+        TokenKind::KwTrue => { return 26; },
+        TokenKind::KwFalse => { return 27; },
+        TokenKind::KwAs => { return 28; },
+        TokenKind::KwUnsafe => { return 29; },
+        TokenKind::KwPub => { return 30; },
+        TokenKind::KwMod => { return 31; },
+        TokenKind::KwImpl => { return 32; },
+        TokenKind::KwTrait => { return 33; },
+        TokenKind::Plus => { return 40; },
+        TokenKind::Minus => { return 41; },
+        TokenKind::Star => { return 42; },
+        TokenKind::Slash => { return 43; },
+        TokenKind::Percent => { return 44; },
+        TokenKind::Eq => { return 45; },
+        TokenKind::PlusEq => { return 46; },
+        TokenKind::MinusEq => { return 47; },
+        TokenKind::StarEq => { return 48; },
+        TokenKind::SlashEq => { return 49; },
+        TokenKind::PercentEq => { return 50; },
+        TokenKind::EqEq => { return 51; },
+        TokenKind::NotEq => { return 52; },
+        TokenKind::Lt => { return 53; },
+        TokenKind::LtEq => { return 54; },
+        TokenKind::Gt => { return 55; },
+        TokenKind::GtEq => { return 56; },
+        TokenKind::AndAnd => { return 57; },
+        TokenKind::OrOr => { return 58; },
+        TokenKind::Not => { return 59; },
+        TokenKind::Amp => { return 60; },
+        TokenKind::Pipe => { return 61; },
+        TokenKind::Caret => { return 62; },
+        TokenKind::Shl => { return 63; },
+        TokenKind::Shr => { return 64; },
+        TokenKind::Arrow => { return 65; },
+        TokenKind::FatArrow => { return 66; },
+        TokenKind::Dot => { return 67; },
+        TokenKind::DotDot => { return 68; },
+        TokenKind::Comma => { return 69; },
+        TokenKind::Colon => { return 70; },
+        TokenKind::ColonColon => { return 71; },
+        TokenKind::Semi => { return 72; },
+        TokenKind::LParen => { return 73; },
+        TokenKind::RParen => { return 74; },
+        TokenKind::LBrace => { return 75; },
+        TokenKind::RBrace => { return 76; },
+        TokenKind::LBracket => { return 77; },
+        TokenKind::RBracket => { return 78; },
+        TokenKind::Question => { return 79; },
+        TokenKind::Eof => { return 0; },
+    }
+}
+
+// Rebuild a kind from its code. `text` is the payload for
+// Ident/Int/Float/Str, `ch` (as an i32 code) is the payload for
+// Char; both are ignored for kinds without payload.
+//
+// NOTE: this is an if-chain, not a `match`: the borrow checker
+// rejects moving `text` in one match arm and mentioning it in
+// another, even though only one arm ever runs. Sequential ifs
+// with early returns are rejected the same way (a move on any
+// path poisons later uses), so the payload arms *copy* `text`
+// with `String::from` instead of moving it.
+pub fn token_kind_from_code(code: i32, text: String, ch: i32) -> TokenKind {
+    if code == 1 { return TokenKind::Ident(str_copy(&text)); }
+    if code == 2 { return TokenKind::Int(str_copy(&text)); }
+    if code == 3 { return TokenKind::Float(str_copy(&text)); }
+    if code == 4 { return TokenKind::Str(str_copy(&text)); }
+    if code == 5 { return TokenKind::Char(ch as char); }
+    if code == 10 { return TokenKind::KwFn; }
+    if code == 11 { return TokenKind::KwLet; }
+    if code == 12 { return TokenKind::KwMut; }
+    if code == 13 { return TokenKind::KwConst; }
+    if code == 14 { return TokenKind::KwStruct; }
+    if code == 15 { return TokenKind::KwEnum; }
+    if code == 16 { return TokenKind::KwIf; }
+    if code == 17 { return TokenKind::KwElse; }
+    if code == 18 { return TokenKind::KwMatch; }
+    if code == 19 { return TokenKind::KwLoop; }
+    if code == 20 { return TokenKind::KwWhile; }
+    if code == 21 { return TokenKind::KwFor; }
+    if code == 22 { return TokenKind::KwIn; }
+    if code == 23 { return TokenKind::KwBreak; }
+    if code == 24 { return TokenKind::KwContinue; }
+    if code == 25 { return TokenKind::KwReturn; }
+    if code == 26 { return TokenKind::KwTrue; }
+    if code == 27 { return TokenKind::KwFalse; }
+    if code == 28 { return TokenKind::KwAs; }
+    if code == 29 { return TokenKind::KwUnsafe; }
+    if code == 30 { return TokenKind::KwPub; }
+    if code == 31 { return TokenKind::KwMod; }
+    if code == 32 { return TokenKind::KwImpl; }
+    if code == 33 { return TokenKind::KwTrait; }
+    if code == 40 { return TokenKind::Plus; }
+    if code == 41 { return TokenKind::Minus; }
+    if code == 42 { return TokenKind::Star; }
+    if code == 43 { return TokenKind::Slash; }
+    if code == 44 { return TokenKind::Percent; }
+    if code == 45 { return TokenKind::Eq; }
+    if code == 46 { return TokenKind::PlusEq; }
+    if code == 47 { return TokenKind::MinusEq; }
+    if code == 48 { return TokenKind::StarEq; }
+    if code == 49 { return TokenKind::SlashEq; }
+    if code == 50 { return TokenKind::PercentEq; }
+    if code == 51 { return TokenKind::EqEq; }
+    if code == 52 { return TokenKind::NotEq; }
+    if code == 53 { return TokenKind::Lt; }
+    if code == 54 { return TokenKind::LtEq; }
+    if code == 55 { return TokenKind::Gt; }
+    if code == 56 { return TokenKind::GtEq; }
+    if code == 57 { return TokenKind::AndAnd; }
+    if code == 58 { return TokenKind::OrOr; }
+    if code == 59 { return TokenKind::Not; }
+    if code == 60 { return TokenKind::Amp; }
+    if code == 61 { return TokenKind::Pipe; }
+    if code == 62 { return TokenKind::Caret; }
+    if code == 63 { return TokenKind::Shl; }
+    if code == 64 { return TokenKind::Shr; }
+    if code == 65 { return TokenKind::Arrow; }
+    if code == 66 { return TokenKind::FatArrow; }
+    if code == 67 { return TokenKind::Dot; }
+    if code == 68 { return TokenKind::DotDot; }
+    if code == 69 { return TokenKind::Comma; }
+    if code == 70 { return TokenKind::Colon; }
+    if code == 71 { return TokenKind::ColonColon; }
+    if code == 72 { return TokenKind::Semi; }
+    if code == 73 { return TokenKind::LParen; }
+    if code == 74 { return TokenKind::RParen; }
+    if code == 75 { return TokenKind::LBrace; }
+    if code == 76 { return TokenKind::RBrace; }
+    if code == 77 { return TokenKind::LBracket; }
+    if code == 78 { return TokenKind::RBracket; }
+    if code == 79 { return TokenKind::Question; }
+    return TokenKind::Eof;
+}
+
+// Display name of a kind code, e.g. "KwFn", "Ident", "PlusEq".
+pub fn token_kind_name(code: i32) -> String {
+    match code {
+        0 => { return "Eof".to_string(); },
+        1 => { return "Ident".to_string(); },
+        2 => { return "Int".to_string(); },
+        3 => { return "Float".to_string(); },
+        4 => { return "Str".to_string(); },
+        5 => { return "Char".to_string(); },
+        10 => { return "KwFn".to_string(); },
+        11 => { return "KwLet".to_string(); },
+        12 => { return "KwMut".to_string(); },
+        13 => { return "KwConst".to_string(); },
+        14 => { return "KwStruct".to_string(); },
+        15 => { return "KwEnum".to_string(); },
+        16 => { return "KwIf".to_string(); },
+        17 => { return "KwElse".to_string(); },
+        18 => { return "KwMatch".to_string(); },
+        19 => { return "KwLoop".to_string(); },
+        20 => { return "KwWhile".to_string(); },
+        21 => { return "KwFor".to_string(); },
+        22 => { return "KwIn".to_string(); },
+        23 => { return "KwBreak".to_string(); },
+        24 => { return "KwContinue".to_string(); },
+        25 => { return "KwReturn".to_string(); },
+        26 => { return "KwTrue".to_string(); },
+        27 => { return "KwFalse".to_string(); },
+        28 => { return "KwAs".to_string(); },
+        29 => { return "KwUnsafe".to_string(); },
+        30 => { return "KwPub".to_string(); },
+        31 => { return "KwMod".to_string(); },
+        32 => { return "KwImpl".to_string(); },
+        33 => { return "KwTrait".to_string(); },
+        40 => { return "Plus".to_string(); },
+        41 => { return "Minus".to_string(); },
+        42 => { return "Star".to_string(); },
+        43 => { return "Slash".to_string(); },
+        44 => { return "Percent".to_string(); },
+        45 => { return "Eq".to_string(); },
+        46 => { return "PlusEq".to_string(); },
+        47 => { return "MinusEq".to_string(); },
+        48 => { return "StarEq".to_string(); },
+        49 => { return "SlashEq".to_string(); },
+        50 => { return "PercentEq".to_string(); },
+        51 => { return "EqEq".to_string(); },
+        52 => { return "NotEq".to_string(); },
+        53 => { return "Lt".to_string(); },
+        54 => { return "LtEq".to_string(); },
+        55 => { return "Gt".to_string(); },
+        56 => { return "GtEq".to_string(); },
+        57 => { return "AndAnd".to_string(); },
+        58 => { return "OrOr".to_string(); },
+        59 => { return "Not".to_string(); },
+        60 => { return "Amp".to_string(); },
+        61 => { return "Pipe".to_string(); },
+        62 => { return "Caret".to_string(); },
+        63 => { return "Shl".to_string(); },
+        64 => { return "Shr".to_string(); },
+        65 => { return "Arrow".to_string(); },
+        66 => { return "FatArrow".to_string(); },
+        67 => { return "Dot".to_string(); },
+        68 => { return "DotDot".to_string(); },
+        69 => { return "Comma".to_string(); },
+        70 => { return "Colon".to_string(); },
+        71 => { return "ColonColon".to_string(); },
+        72 => { return "Semi".to_string(); },
+        73 => { return "LParen".to_string(); },
+        74 => { return "RParen".to_string(); },
+        75 => { return "LBrace".to_string(); },
+        76 => { return "RBrace".to_string(); },
+        77 => { return "LBracket".to_string(); },
+        78 => { return "RBracket".to_string(); },
+        79 => { return "Question".to_string(); },
+        _ => { return format!("Unknown({})", code); },
+    }
+}
+
+// True when the kind carries literal text (Ident/Int/Float/Str)
+// or a char payload (Char).
+pub fn token_kind_has_text(code: i32) -> bool {
+    return code == 1 || code == 2 || code == 3 || code == 4 || code == 5;
+}
+
+// One-line rendering, e.g. `Ident("main") at hello.fer:1:4`.
+// Takes kind and span separately: a Token's kind must be bound to
+// a local before matching (see the compiler-bug note above), so
+// callers pass the already-split parts.
+pub fn token_describe(kind: TokenKind, span: Span) -> String {
+    let line = span.line;
+    let col = span.col;
+    match kind {
+        TokenKind::Ident(s) => { return format!("Ident(\"{}\") at {}:{}:{}", s, span.file, line, col); },
+        TokenKind::Int(s) => { return format!("Int(\"{}\") at {}:{}:{}", s, span.file, line, col); },
+        TokenKind::Float(s) => { return format!("Float(\"{}\") at {}:{}:{}", s, span.file, line, col); },
+        TokenKind::Str(s) => { return format!("Str(\"{}\") at {}:{}:{}", s, span.file, line, col); },
+        TokenKind::Char(c) => { return format!("Char('{}') at {}:{}:{}", c, span.file, line, col); },
+        TokenKind::KwFn => { return format!("KwFn at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwLet => { return format!("KwLet at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwMut => { return format!("KwMut at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwConst => { return format!("KwConst at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwStruct => { return format!("KwStruct at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwEnum => { return format!("KwEnum at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwIf => { return format!("KwIf at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwElse => { return format!("KwElse at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwMatch => { return format!("KwMatch at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwLoop => { return format!("KwLoop at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwWhile => { return format!("KwWhile at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwFor => { return format!("KwFor at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwReturn => { return format!("KwReturn at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwTrue => { return format!("KwTrue at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwFalse => { return format!("KwFalse at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwAs => { return format!("KwAs at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwUnsafe => { return format!("KwUnsafe at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwPub => { return format!("KwPub at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwMod => { return format!("KwMod at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwImpl => { return format!("KwImpl at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwTrait => { return format!("KwTrait at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwBreak => { return format!("KwBreak at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwContinue => { return format!("KwContinue at {}:{}:{}", span.file, line, col); },
+        TokenKind::KwIn => { return format!("KwIn at {}:{}:{}", span.file, line, col); },
+        TokenKind::Plus => { return format!("Plus at {}:{}:{}", span.file, line, col); },
+        TokenKind::Minus => { return format!("Minus at {}:{}:{}", span.file, line, col); },
+        TokenKind::Star => { return format!("Star at {}:{}:{}", span.file, line, col); },
+        TokenKind::Slash => { return format!("Slash at {}:{}:{}", span.file, line, col); },
+        TokenKind::Percent => { return format!("Percent at {}:{}:{}", span.file, line, col); },
+        TokenKind::Eq => { return format!("Eq at {}:{}:{}", span.file, line, col); },
+        TokenKind::PlusEq => { return format!("PlusEq at {}:{}:{}", span.file, line, col); },
+        TokenKind::MinusEq => { return format!("MinusEq at {}:{}:{}", span.file, line, col); },
+        TokenKind::StarEq => { return format!("StarEq at {}:{}:{}", span.file, line, col); },
+        TokenKind::SlashEq => { return format!("SlashEq at {}:{}:{}", span.file, line, col); },
+        TokenKind::PercentEq => { return format!("PercentEq at {}:{}:{}", span.file, line, col); },
+        TokenKind::EqEq => { return format!("EqEq at {}:{}:{}", span.file, line, col); },
+        TokenKind::NotEq => { return format!("NotEq at {}:{}:{}", span.file, line, col); },
+        TokenKind::Lt => { return format!("Lt at {}:{}:{}", span.file, line, col); },
+        TokenKind::LtEq => { return format!("LtEq at {}:{}:{}", span.file, line, col); },
+        TokenKind::Gt => { return format!("Gt at {}:{}:{}", span.file, line, col); },
+        TokenKind::GtEq => { return format!("GtEq at {}:{}:{}", span.file, line, col); },
+        TokenKind::AndAnd => { return format!("AndAnd at {}:{}:{}", span.file, line, col); },
+        TokenKind::OrOr => { return format!("OrOr at {}:{}:{}", span.file, line, col); },
+        TokenKind::Not => { return format!("Not at {}:{}:{}", span.file, line, col); },
+        TokenKind::Amp => { return format!("Amp at {}:{}:{}", span.file, line, col); },
+        TokenKind::Pipe => { return format!("Pipe at {}:{}:{}", span.file, line, col); },
+        TokenKind::Caret => { return format!("Caret at {}:{}:{}", span.file, line, col); },
+        TokenKind::Shl => { return format!("Shl at {}:{}:{}", span.file, line, col); },
+        TokenKind::Shr => { return format!("Shr at {}:{}:{}", span.file, line, col); },
+        TokenKind::Arrow => { return format!("Arrow at {}:{}:{}", span.file, line, col); },
+        TokenKind::FatArrow => { return format!("FatArrow at {}:{}:{}", span.file, line, col); },
+        TokenKind::Dot => { return format!("Dot at {}:{}:{}", span.file, line, col); },
+        TokenKind::DotDot => { return format!("DotDot at {}:{}:{}", span.file, line, col); },
+        TokenKind::Comma => { return format!("Comma at {}:{}:{}", span.file, line, col); },
+        TokenKind::Colon => { return format!("Colon at {}:{}:{}", span.file, line, col); },
+        TokenKind::ColonColon => { return format!("ColonColon at {}:{}:{}", span.file, line, col); },
+        TokenKind::Semi => { return format!("Semi at {}:{}:{}", span.file, line, col); },
+        TokenKind::LParen => { return format!("LParen at {}:{}:{}", span.file, line, col); },
+        TokenKind::RParen => { return format!("RParen at {}:{}:{}", span.file, line, col); },
+        TokenKind::LBrace => { return format!("LBrace at {}:{}:{}", span.file, line, col); },
+        TokenKind::RBrace => { return format!("RBrace at {}:{}:{}", span.file, line, col); },
+        TokenKind::LBracket => { return format!("LBracket at {}:{}:{}", span.file, line, col); },
+        TokenKind::RBracket => { return format!("RBracket at {}:{}:{}", span.file, line, col); },
+        TokenKind::Question => { return format!("Question at {}:{}:{}", span.file, line, col); },
+        TokenKind::Eof => { return format!("Eof at {}:{}:{}", span.file, line, col); },
+    }
+}
