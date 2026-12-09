@@ -1,0 +1,13 @@
+// File header comment.
+// Second header line.
+fn main() {
+let x = 5; // trailing note
+        // own-line note
+    let y = 6; // another trailing
+/* block on its own line */
+    let z = /* inline default */ 7;
+        /* multi
+           line
+           block */
+    println!("{} {} {}", x, y, z);
+}

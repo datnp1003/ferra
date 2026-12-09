@@ -1,0 +1,11 @@
+fn main() {
+    let a="a\nb\t\"q\"\\";
+    let b='x';
+    let c='\n';
+    let d='\'';
+    let e=1_000;
+    let f=5u64;
+    let g=2.0f32;
+    let h="tab\there";
+    println!("{} {} {} {} {} {} {} {}",a,b,c,d,e,f,g,h);
+}

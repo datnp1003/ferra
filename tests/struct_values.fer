@@ -1,5 +1,12 @@
-struct Point { x: i32, y: i32 }
-struct Named { name: String, p: Point }
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+struct Named {
+    name: String,
+    p: Point,
+}
 
 fn add(p: Point, q: Point) -> Point {
     return Point { x: p.x + q.x, y: p.y + q.y };

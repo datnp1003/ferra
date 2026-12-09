@@ -1,7 +1,13 @@
-pub fn double(x: i32) -> i32 { x * 2 }
+pub fn double(x: i32) -> i32 {
+    x * 2
+}
+
 pub fn shout(s: String) -> String {
     let mut out = String::from("");
     out.push_str("HELLO");
     out
 }
-fn helper() -> i32 { 1 }
+
+fn helper() -> i32 {
+    1
+}

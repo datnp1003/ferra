@@ -21,7 +21,7 @@ fn main() {
             }
             None => {
                 done = true;
-            }
+            },
         }
     }
     h.join();

@@ -3,14 +3,18 @@
 // no `as`/`ld`). The v0.1 assembly emitter is kept behind
 // `--emit-asm`. See SPEC.md and PLAN.md in the repo root.
 
+mod analysis;
 mod ast;
 mod borrowck;
 mod codegen;
 mod elf;
 mod expand;
+mod fmt;
 mod ir;
+mod json;
 mod lexer;
 mod lockfile;
+mod lsp;
 mod manifest;
 mod modules;
 mod resolve;
@@ -21,6 +25,7 @@ mod typecheck;
 
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -87,6 +92,18 @@ fn print_help() {
     println!("        Check the project: the library (if any) plus all");
     println!("        binary targets, no codegen. Still writes/updates");
     println!("        ferra.lock.");
+    println!("    ferra fmt [path ...] [--check] [--diff]");
+    println!("        Format .fer files in place (4-space indent, K&R braces,");
+    println!("        max 100 columns). A path is a .fer file or a directory");
+    println!("        (formatted recursively, skipping target/ and hidden");
+    println!("        directories); with no path, formats the current");
+    println!("        directory. --check lists files that would change and");
+    println!("        exits 1 if any would; --diff also prints the diff.");
+    println!("        Files that do not parse are left untouched.");
+    println!("    ferra lsp");
+    println!("        Run the language server on stdio (JSON-RPC). No");
+    println!("        arguments. Provides diagnostics, hover,");
+    println!("        go-to-definition and completion for editors.");
     println!("    ferra --help             Show this help");
     println!("    ferra --version          Show version");
     println!();
@@ -1380,6 +1397,155 @@ fn insert_dependency_line(text: &str, entry: &str) -> Option<String> {
     Some(out)
 }
 
+/// `ferra fmt [path ...] [--check] [--diff]` (§4.1, §4.3).
+/// Formats `.fer` files in place (4-space indent, K&R braces,
+/// max 100 columns). A path is a `.fer` file or a directory
+/// (formatted recursively, sorted by path, skipping hidden
+/// directories and `target/`); with no path, formats the current
+/// directory. `--check` lists the files that would change and
+/// `--diff` prints their unified diffs, neither writing.
+/// Exit 0 when nothing changed (or nothing would), 1 when a file
+/// would change under `--check` / `--diff`, 2 on a usage error,
+/// a file that does not lex or parse, or an I/O error. One bad
+/// file never aborts the run: the other files are still
+/// formatted, and the exit code records the failure.
+fn cmd_fmt(args: &[String]) -> ExitCode {
+    let mut check = false;
+    let mut diff = false;
+    let mut paths: Vec<String> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--check" => check = true,
+            "--diff" => diff = true,
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown flag for 'ferra fmt': {other}");
+                return ExitCode::from(2);
+            }
+            other => paths.push(other.to_string()),
+        }
+    }
+    let dry_run = check || diff;
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut failed = false;
+    if paths.is_empty() {
+        collect_fmt_files(Path::new("."), &mut files);
+    } else {
+        for p in &paths {
+            let path = Path::new(p);
+            if !path.exists() {
+                eprintln!("error: path not found: {p}");
+                failed = true;
+                continue;
+            }
+            if path.is_dir() {
+                collect_fmt_files(path, &mut files);
+            } else if path.is_file() {
+                if !p.ends_with(".fer") {
+                    eprintln!("error: expected a .fer file, got: {p}");
+                    failed = true;
+                    continue;
+                }
+                files.push(path.to_path_buf());
+            } else {
+                eprintln!("error: path is neither a file nor a directory: {p}");
+                failed = true;
+            }
+        }
+    }
+
+    let mut would_change = false;
+    for file in &files {
+        let display = fmt_display_path(file);
+        let src = match fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: cannot read {display}: {e}");
+                failed = true;
+                continue;
+            }
+        };
+        let formatted = match fmt::format_source(&src, &fmt::FormatOptions::default()) {
+            Ok(f) => f,
+            Err(e) => {
+                let (msg, line, col) = e.message_and_location();
+                eprintln!("error: {msg} at {display}:{line}:{col}");
+                failed = true;
+                continue;
+            }
+        };
+        if formatted == src {
+            continue;
+        }
+        if dry_run {
+            would_change = true;
+            if diff {
+                print!("{}", fmt::unified_diff(&display, &src, &formatted));
+            } else {
+                println!("{display}");
+            }
+            continue;
+        }
+        // In place: truncate and rewrite the existing file, so its
+        // permissions and ownership are preserved (§4.1). A file
+        // that is already formatted is never opened, so its mtime
+        // does not change.
+        match fs::OpenOptions::new().write(true).truncate(true).open(file) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(formatted.as_bytes()) {
+                    eprintln!("error: cannot write {display}: {e}");
+                    failed = true;
+                }
+            }
+            Err(e) => {
+                eprintln!("error: cannot write {display}: {e}");
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        ExitCode::from(2)
+    } else if would_change {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Collect every `*.fer` file under `dir`, recursively, in
+/// deterministic order (entries sorted by path within each
+/// directory). Hidden directories (names starting with `.`) and
+/// any directory named `target` are skipped (§4.1).
+fn collect_fmt_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.path());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if name.starts_with('.') || name == "target" {
+                continue;
+            }
+            collect_fmt_files(&path, out);
+        } else if path.extension().map_or(false, |e| e == "fer") {
+            out.push(path);
+        }
+    }
+}
+
+/// The path as printed in `--check` output and diff headers: a
+/// leading `./` (from collecting under the current directory) is
+/// stripped, so `ferra fmt` in a project prints `src/main.fer`,
+/// not `./src/main.fer`.
+fn fmt_display_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    s.strip_prefix("./").unwrap_or(&s).to_string()
+}
+
 fn main() -> ExitCode {
     reset_sigpipe();
     let args: Vec<String> = env::args().collect();
@@ -1436,6 +1602,12 @@ fn main() -> ExitCode {
         }
         Some("add") => {
             return cmd_add(&args[2..]);
+        }
+        Some("fmt") => {
+            return cmd_fmt(&args[2..]);
+        }
+        Some("lsp") => {
+            return lsp::run_lsp(&args[2..]);
         }
         Some("build") | Some("run") | Some("check") => {
             let action = cmd.unwrap();
@@ -3830,6 +4002,169 @@ mod project_tests {
         assert_ne!(out.status.code(), Some(0));
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(stderr.contains("is a directory"), "stderr: {stderr}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // ---------- subprocess CLI tests (`ferra fmt`, §5.1) ----------
+
+    #[test]
+    fn cli_fmt_in_place_and_mtime() {
+        let Some(_) = ferra_bin() else {
+            eprintln!("skipping fmt CLI tests: ferra binary not built");
+            return;
+        };
+        let base = proj_tmp("fmt-inplace");
+        write_tree(
+            &base,
+            &[
+                ("messy.fer", "fn main(){println!(\"hi\");}\n"),
+                ("clean.fer", "fn main() {\n    println!(\"hi\");\n}\n"),
+            ],
+        );
+        // Pin the clean file's mtime in the past: formatting it
+        // must not touch the file at all (§4.1).
+        let clean = base.join("clean.fer");
+        let old_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&clean)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old_time))
+            .unwrap();
+        let out = run_ferra(&base, &["fmt", "."]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(base.join("messy.fer")).unwrap(),
+            "fn main() {\n    println!(\"hi\");\n}\n"
+        );
+        assert_eq!(
+            fs::metadata(&clean).unwrap().modified().unwrap(),
+            old_time,
+            "already-formatted file was rewritten"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_fmt_check() {
+        let Some(_) = ferra_bin() else {
+            eprintln!("skipping fmt CLI tests: ferra binary not built");
+            return;
+        };
+        let base = proj_tmp("fmt-check");
+        write_tree(
+            &base,
+            &[
+                ("clean.fer", "fn main() {\n    println!(\"hi\");\n}\n"),
+                ("messy.fer", "fn main(){println!(\"hi\");}\n"),
+            ],
+        );
+        // A formatted tree: exit 0, no output.
+        let out = run_ferra(&base, &["fmt", "--check", "clean.fer"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        // A messy tree: exit 1, exactly the changed paths.
+        let out = run_ferra(&base, &["fmt", "--check", "."]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "messy.fer\n");
+        // --check writes nothing.
+        assert_eq!(
+            fs::read_to_string(base.join("messy.fer")).unwrap(),
+            "fn main(){println!(\"hi\");}\n"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_fmt_diff() {
+        let Some(_) = ferra_bin() else {
+            eprintln!("skipping fmt CLI tests: ferra binary not built");
+            return;
+        };
+        let base = proj_tmp("fmt-diff");
+        write_tree(&base, &[("messy.fer", "fn main(){println!(\"hi\");}\n")]);
+        let out = run_ferra(&base, &["fmt", "--diff", "messy.fer"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "--- messy.fer\n+++ messy.fer\n@@ -1 +1,3 @@\n-fn main(){println!(\"hi\");}\n+fn main() {\n+    println!(\"hi\");\n+}\n"
+        );
+        // --diff writes nothing.
+        assert_eq!(
+            fs::read_to_string(base.join("messy.fer")).unwrap(),
+            "fn main(){println!(\"hi\");}\n"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_fmt_errors() {
+        let Some(_) = ferra_bin() else {
+            eprintln!("skipping fmt CLI tests: ferra binary not built");
+            return;
+        };
+        let base = proj_tmp("fmt-errors");
+        write_tree(
+            &base,
+            &[
+                ("bad.fer", "fn main() { let s = \"abc; }\n"),
+                ("messy.fer", "fn main(){println!(\"hi\");}\n"),
+                ("note.txt", "not ferra\n"),
+            ],
+        );
+        // A missing file: exit 2.
+        let out = run_ferra(&base, &["fmt", "missing.fer"]);
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("path not found"), "stderr: {stderr}");
+        // A non-.fer file argument: exit 2.
+        let out = run_ferra(&base, &["fmt", "note.txt"]);
+        assert_eq!(out.status.code(), Some(2));
+        // An unknown flag: exit 2.
+        let out = run_ferra(&base, &["fmt", "--bogus"]);
+        assert_eq!(out.status.code(), Some(2));
+        // A file that does not parse: exit 2, the file is left
+        // byte-identical, and the other files are still formatted
+        // (one bad file does not abort the run, §4.3).
+        let out = run_ferra(&base, &["fmt", "."]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("error:"), "stderr: {stderr}");
+        assert!(stderr.contains("at bad.fer:"), "stderr: {stderr}");
+        assert_eq!(
+            fs::read_to_string(base.join("bad.fer")).unwrap(),
+            "fn main() { let s = \"abc; }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(base.join("messy.fer")).unwrap(),
+            "fn main() {\n    println!(\"hi\");\n}\n"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

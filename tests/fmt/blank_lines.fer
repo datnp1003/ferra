@@ -1,0 +1,18 @@
+mod a;
+mod b;
+fn f() {}
+
+
+
+fn g() {
+    let x = 1;
+
+
+    let y = 2;
+}
+struct S { x: i32 }
+fn h() {
+
+    let z = 3;
+
+}

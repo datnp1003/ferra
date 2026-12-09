@@ -1,0 +1,16 @@
+fn fib(n:i32)->i32{
+if n<=1{return n;}
+return fib(n-1)+fib(n-2);
+}
+fn main(){
+let x=1;
+if x>0{
+println!("pos");
+}else{
+println!("neg");
+}
+match x{
+1=>println!("one"),
+_=>println!("other"),
+}
+}

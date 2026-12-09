@@ -27,7 +27,7 @@ fn main() {
             }
             None => {
                 done = true;
-            }
+            },
         }
     }
     h.join();
@@ -41,6 +41,6 @@ fn main() {
         }
         None => {
             println!("none");
-        }
+        },
     }
 }

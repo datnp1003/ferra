@@ -522,6 +522,7 @@ pub fn expand_program(prog: &Program) -> Result<Program, ExpandError> {
         display_names: prog.display_names.clone(),
         package_names: prog.package_names.clone(),
         pkg_deps: prog.pkg_deps.clone(),
+        item_files: prog.item_files.clone(),
     })
 }
 

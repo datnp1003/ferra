@@ -1,0 +1,16 @@
+fn fib(n: i32) -> i32 {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    println!("{}", fib(10));
+    let xs = vec![1, 2, 3];
+    let p = Point { x: 1, y: 2 };
+    match fib(3) {
+        2 => println!("two"),
+        _ => println!("other"),
+    }
+}

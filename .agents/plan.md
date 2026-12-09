@@ -12,8 +12,15 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
 ## Verified state (2026-12-09)
 
-- `cargo test`: **274/274 pass** (220 v1.3 baseline + 54 new v2.0 tests)
+- `cargo test`: **326/326 pass** (274 v2.0 baseline + 33 formatter + 19 LSP)
 - `ferra --version`: `ferra 2.0.0`
+- Formatter (`ferra fmt`): idempotent, `ferra fmt --check` clean on
+  `examples/` + `tests/`; 10 golden pairs in `tests/fmt/`
+- LSP (`ferra lsp`, stdio): diagnostics, hover, go-to-definition,
+  completion — all 12 snippet templates verified live over stdio
+  (`fn`/`struct`/`enum`/`impl`/`trait`/`match`/`println!`/
+  `eprintln!`/`let`/`for`/`while`/`if`), symbol + method completion;
+  9 scripted session tests in `tests/lsp_sessions.rs`
 - `fib` = 55, `wc` = 4 13 75
 - Traits, floats, generic methods: pass
 - Threads: spawn = 5050, mutex = 4000
@@ -90,6 +97,17 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   features, publish, incremental builds, project support in the
   Ferra-written compiler; cross-package inherent methods on
   builtin targets are not callable (use a free function).
+- v2.0 LSP + formatter (completes v2.0): `ferra fmt` token-stream
+  formatter (`src/fmt.rs`, comment-preserving lex mode, `--check` /
+  `--diff`, idempotent, 31 `.fer` files reformatted to canonical
+  form); `ferra lsp` stdio JSON-RPC server (`src/lsp.rs`,
+  `src/json.rs` hand-rolled JSON, `src/analysis.rs` symbol index)
+  with diagnostics, hover, go-to-definition, and completion
+  (12 snippet templates + symbol + method completion after `.`
+  when the receiver type is known). Design: `LSP-FMT.md`. Not in
+  v2.0: completion `resolve`, references, rename, formatting via
+  LSP, document/workspace symbols, code actions, signature help,
+  semantic tokens, incremental sync.
 
 ## In progress
 
@@ -103,7 +121,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 2. RAM < 1 GB (done — 213 MB, see `RAM-OPT.md`)
 3. Windows/macOS (Windows done; macOS remaining)
 4. v2.0 — package manager (done; release v2.0.0 prepared, not published;
-  LSP/formatter in progress separately)
+  LSP/formatter done, 326/326)
 5. Libraries (separate, grouped in a monorepo): GUI, web server, network, game
 6. Long term — freestanding mode, raw pointers, inline asm, so an OS can be
    written in Ferra
@@ -139,6 +157,12 @@ with the benchmark commit recorded — and publish the numbers in the docs.
 - Package manager (v2.0): path dependencies only (no registry/git),
   no features, no `ferra publish`, no incremental builds, no caching;
   cross-package inherent methods on builtin targets are not callable
+- LSP (v2.0): hover/definition/completion need a successful check —
+  on check failure the previous analysis is kept, and a file that
+  never checked clean has no analysis at all (snippets still work);
+  no references/rename/symbols/code actions/signature help;
+  method completion after `.` only when the receiver type is known;
+  full sync only; one diagnostic per file (fail-fast pipeline)
 - Windows: Wine is not installed on the current build host, so the
   v2.0 T8 Wine run was not re-executed here (structural PE check only)
 

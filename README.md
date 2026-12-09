@@ -121,6 +121,26 @@ build -p wc`, or all of them with `ferra build --workspace`. See
 `SPEC.md` §8.1 and `V2.0.md` for the full design; example packages
 live in `packages/`, test fixtures in `tests/packages/`.
 
+## Formatter and language server (v2.0)
+
+```sh
+ferra fmt                  # format every .fer file under the current directory
+ferra fmt src/main.fer     # format one file, in place
+ferra fmt --check          # list files that would change (exit 1 if any)
+ferra fmt --diff           # print unified diffs instead of rewriting
+ferra lsp                  # stdio JSON-RPC language server (no flags)
+```
+
+The formatter is token-stream based: 4-space indent, K&R braces,
+comments and literal spellings byte-preserved, idempotent. The
+language server provides diagnostics (parse + type + borrow errors),
+hover, go-to-definition, and completion — including snippet templates
+for `fn` / `struct` / `impl` / `match` / `println!` and more, plus
+symbol and method completion. It has no dependencies beyond the
+compiler itself. In VS Code, point the Ferra extension's server
+command at `ferra lsp`; see `LSP-FMT.md` for the full design, the
+exact snippet templates, and what is explicitly not supported.
+
 ## What v1.0 supports
 
 - Types: integers (`i32`/`i64` and friends, all 64-bit slots), `bool`,

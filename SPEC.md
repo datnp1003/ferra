@@ -1,7 +1,7 @@
 # Ferra Language Specification — v2.0
 > Name confirmed on 2026-12-08: **Ferra** (from *ferrum* = iron, evoking Rust without colliding). Rejected alternative: ByteLang (BL).
 > Goal: a compiler that compiles **straight to x86-64 machine code, as a Linux ELF executable**, and is **memory-safe like Rust** — no GC, no null, no use-after-free, no data race in safe code.
-> v2.0 (2026-12-09): package manager — `ferra.toml` manifests, path dependencies, `ferra.lock` lockfile, workspaces, per-package name mangling (`__ferra__{pkg}__{module}__{item}`), qualified paths `pkg::item`, `ferra new` / `init` / `add`, project-mode `build` / `run` / `check` (§8.1 and V2.0.md). Single-file mode is unchanged and unmangled.
+> v2.0 (2026-12-09): package manager — `ferra.toml` manifests, path dependencies, `ferra.lock` lockfile, workspaces, per-package name mangling (`__ferra__{pkg}__{module}__{item}`), qualified paths `pkg::item`, `ferra new` / `init` / `add`, project-mode `build` / `run` / `check` (§8.1 and V2.0.md). Single-file mode is unchanged and unmangled. Formatter (`ferra fmt`, idempotent, 4-space indent, K&R braces) and language server (`ferra lsp`: diagnostics, hover, go-to-definition, completion with snippets — see LSP-FMT.md).
 > v1.3 (2026-12-09): bounded multi-producer / single-consumer channels — `std::sync::mpsc::channel(cap) -> (Sender<T>, Receiver<T>)`, blocking `send` / `recv() -> Option<T>`, `Sender::clone`, close-on-drop (drain then `None`; `send` on a closed channel panics); tuple destructuring `let (a, b) = expr;` (§8 and V1.3.md). Futex-based blocking, no libc, no pthread, in both emitters.
 > v1.1 (2026-12-09): floats (`f32`/`f64`), `String` ordering, char arithmetic and case conversion, `HashMap::keys()`, `.lines()`, `.clone()`, `eprintln!`/`eprint!`, flow-sensitive moves across branches, `return` as a match-arm body, generic methods, `impl` on structs/enums/`f64`/`Vec<f64>`, float compound assignment, real traits (`trait` definitions, `impl Trait for Type`, trait bounds on generic functions, static dispatch — §6).
 > v1.2 (2026-12-09): multithreading — `std::thread::spawn` / `JoinHandle::join`, `Mutex<T>` / `MutexGuard<T>`, compiler-known `Send`/`Sync` predicates enforced by the type checker and borrow checker (no borrowed values cross threads, no data races in safe code — §8 and V1.2.md). Threads run in parallel via raw `clone`/`futex` syscalls; no libc, no pthread. No channels, no async/await, no atomics, no scoped threads.
@@ -17,7 +17,7 @@
 **Non-goals (v1):**
 - No VM, JIT, or interpreter as the main runtime.
 - No Windows/macOS support in v1 — Linux x86-64 only.
-- No package manager, LSP, or formatter in v1 — the package manager arrived in v2.0 (§8.1); LSP and formatter are still future work.
+- No package manager, LSP, or formatter in v1 — the package manager, LSP, and formatter arrived in v2.0 (§8.1, LSP-FMT.md).
 - No multithreading in v1 — added in v1.2 (threads, `Mutex<T>`, `Send`/`Sync` — see §8 and V1.2.md).
 
 ## 2. Compiler Pipeline Overview

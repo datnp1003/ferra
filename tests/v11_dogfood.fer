@@ -7,7 +7,9 @@ fn take(s: String) {}
 fn count_word(m: &mut HashMap<String, i32>, words: &mut Vec<String>, w: String) {
     if m.contains(&w) {
         match m.get(&w) {
-            Some(n) => { m.insert(w, n + 1); },
+            Some(n) => {
+                m.insert(w, n + 1);
+            },
             None => {},
         }
     } else {

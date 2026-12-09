@@ -34,16 +34,85 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// A loader error with structured file attribution (LSP §6.5).
+/// `message` is the core message (no `error:` prefix, no file
+/// suffix); `file`/`line`/`col` say which file it belongs to.
+/// `legacy` is the exact message the old `String` API produced,
+/// so existing CLI output and tests are unchanged.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadError {
+    pub message: String,
+    pub file: Option<PathBuf>,
+    pub line: usize,
+    pub col: usize,
+    pub legacy: String,
+}
+
+impl LoadError {
+    pub fn new(message: impl Into<String>, file: Option<PathBuf>, line: usize, col: usize) -> Self {
+        let message = message.into();
+        let legacy = match &file {
+            Some(f) => format!("error: {message} at {}:{line}:{col}", f.display()),
+            None => format!("error: {message} at {line}:{col}"),
+        };
+        LoadError { message, file, line, col, legacy }
+    }
+
+    /// Build from an explicit legacy string (e.g. a lex/parse
+    /// error rendered as `"{e} in {path}"` by the old API).
+    pub fn with_legacy(
+        message: impl Into<String>,
+        file: Option<PathBuf>,
+        line: usize,
+        col: usize,
+        legacy: String,
+    ) -> Self {
+        LoadError { message: message.into(), file, line, col, legacy }
+    }
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.legacy)
+    }
+}
+impl std::error::Error for LoadError {}
+
 /// Load the program rooted at `root` (usually the file on the
 /// command line), resolving every `mod foo;` recursively.
 pub fn load_program(root: &Path) -> Result<Program, String> {
-    let root_canon = fs::canonicalize(root)
-        .map_err(|e| format!("error: cannot read {}: {e}", root.display()))?;
+    load_program_checked(root).map_err(|e| e.legacy)
+}
+
+/// Like `load_program`, but with structured errors (LSP §6.5).
+pub fn load_program_checked(root: &Path) -> Result<Program, LoadError> {
+    load_program_with_overrides(root, &HashMap::new())
+}
+
+/// Like `load_program_checked`, but the text of any file whose
+/// canonical path is in `overrides` is taken from the map instead
+/// of disk — the LSP uses this so an editor's unsaved buffer is
+/// the truth, not the file on disk (§3.3 step 2).
+pub fn load_program_with_overrides(
+    root: &Path,
+    overrides: &HashMap<PathBuf, String>,
+) -> Result<Program, LoadError> {
+    let root_canon = fs::canonicalize(root).map_err(|e| {
+        LoadError::with_legacy(
+            format!("cannot read {}: {e}", root.display()),
+            Some(root.to_path_buf()),
+            1,
+            1,
+            format!("error: cannot read {}: {e}", root.display()),
+        )
+    })?;
     let mut loader = Loader {
         loading: Vec::new(),
         loaded: HashSet::new(),
         items: Vec::new(),
         visibility: HashMap::new(),
+        item_files: HashMap::new(),
+        overrides: overrides.clone(),
     };
     loader.load_file(&root_canon, "")?;
     Ok(Program {
@@ -53,6 +122,7 @@ pub fn load_program(root: &Path) -> Result<Program, String> {
         display_names: HashMap::new(),
         package_names: HashMap::new(),
         pkg_deps: HashMap::new(),
+        item_files: loader.item_files,
     })
 }
 
@@ -65,10 +135,14 @@ struct Loader {
     items: Vec<Item>,
     /// Item name -> (module, `pub`), for the type checker.
     visibility: HashMap<String, ItemVis>,
+    /// LSP (§6.3): internal name -> defining file.
+    item_files: HashMap<String, PathBuf>,
+    /// LSP: canonical path -> buffer text (unsaved editor text).
+    overrides: HashMap<PathBuf, String>,
 }
 
 impl Loader {
-    fn load_file(&mut self, path: &Path, module: &str) -> Result<(), String> {
+    fn load_file(&mut self, path: &Path, module: &str) -> Result<(), LoadError> {
         if self.loading.iter().any(|p| p == path) {
             let mut chain: Vec<String> = self
                 .loading
@@ -81,9 +155,11 @@ impl Loader {
                     .to_string_lossy()
                     .into_owned(),
             );
-            return Err(format!(
-                "error: circular module dependency: {}",
-                chain.join(" -> ")
+            return Err(LoadError::new(
+                format!("circular module dependency: {}", chain.join(" -> ")),
+                Some(path.to_path_buf()),
+                1,
+                1,
             ));
         }
         if self.loaded.contains(path) {
@@ -98,13 +174,37 @@ impl Loader {
         result
     }
 
-    fn load_file_inner(&mut self, path: &Path, module: &str) -> Result<(), String> {
-        let src = fs::read_to_string(path)
-            .map_err(|e| format!("error: cannot read {}: {e}", path.display()))?;
-        let tokens = lexer::lex(&src)
-            .map_err(|e| format!("{e} in {}", path.display()))?;
-        let prog = parser::parse_tokens(tokens)
-            .map_err(|e| format!("{e} in {}", path.display()))?;
+    fn load_file_inner(&mut self, path: &Path, module: &str) -> Result<(), LoadError> {
+        let src = match self.overrides.get(path) {
+            Some(text) => text.clone(),
+            None => fs::read_to_string(path).map_err(|e| {
+                LoadError::with_legacy(
+                    format!("cannot read {}: {e}", path.display()),
+                    Some(path.to_path_buf()),
+                    1,
+                    1,
+                    format!("error: cannot read {}: {e}", path.display()),
+                )
+            })?,
+        };
+        let tokens = lexer::lex(&src).map_err(|e| {
+            LoadError::with_legacy(
+                e.message.clone(),
+                Some(path.to_path_buf()),
+                e.line,
+                e.col,
+                format!("{e} in {}", path.display()),
+            )
+        })?;
+        let prog = parser::parse_tokens(tokens).map_err(|e| {
+            LoadError::with_legacy(
+                e.message.clone(),
+                Some(path.to_path_buf()),
+                e.line,
+                e.col,
+                format!("{e} in {}", path.display()),
+            )
+        })?;
         // This file's own items first (root file first overall),
         // then its submodules.
         for item in &prog.items {
@@ -114,11 +214,21 @@ impl Loader {
             // Phase 8: an `impl` block records visibility per
             // method, under the generated free-function name.
             if let Item::Impl {
-                target, methods, ..
+                target,
+                trait_name,
+                methods,
+                ..
             } = item
             {
                 for m in methods {
                     let mangled = crate::ast::method_fn_name(target, &m.name);
+                    self.item_files
+                        .insert(mangled.clone(), path.to_path_buf());
+                    if let Some(tr) = trait_name {
+                        let tkey =
+                            crate::ast::trait_method_fn_name(tr, target, &m.name);
+                        self.item_files.insert(tkey, path.to_path_buf());
+                    }
                     if let Some(vis) = prog.visibility.get(&mangled) {
                         self.visibility.insert(
                             mangled,
@@ -134,6 +244,8 @@ impl Loader {
                 continue;
             }
             let name = item_name(item);
+            self.item_files
+                .insert(name.to_string(), path.to_path_buf());
             if let Some(vis) = prog.visibility.get(name) {
                 self.visibility.insert(
                     name.to_string(),
@@ -151,12 +263,14 @@ impl Loader {
             if let Item::Mod { name, line } = item {
                 let sub_path = dir.join(format!("{name}.fer"));
                 let sub_canon = fs::canonicalize(&sub_path).map_err(|_| {
-                    format!(
-                        "error: cannot find module `{name}` (looked for {}) at {}:{}:{}",
-                        sub_path.display(),
-                        path.display(),
-                        line,
-                        1
+                    LoadError::new(
+                        format!(
+                            "cannot find module `{name}` (looked for {})",
+                            sub_path.display()
+                        ),
+                        Some(path.to_path_buf()),
+                        *line,
+                        1,
                     )
                 })?;
                 let sub_module = if module.is_empty() {
@@ -286,6 +400,22 @@ struct RawFile {
 /// Load a whole project: every target root in `roots` (topological
 /// order) plus each root's `mod` tree, mangled per §5.2.
 pub fn load_project(roots: &[ProjectPackage]) -> Result<Program, String> {
+    load_project_checked(roots).map_err(|e| e.legacy)
+}
+
+/// Like `load_project`, but with structured errors (LSP §6.5).
+pub fn load_project_checked(roots: &[ProjectPackage]) -> Result<Program, LoadError> {
+    load_project_with_overrides(roots, &HashMap::new())
+}
+
+/// Like `load_project_checked`, but the text of any file whose
+/// canonical path is in `overrides` is taken from the map instead
+/// of disk — the LSP uses this so an editor's unsaved buffer is
+/// the truth, not the file on disk (§3.3 step 2).
+pub fn load_project_with_overrides(
+    roots: &[ProjectPackage],
+    overrides: &HashMap<PathBuf, String>,
+) -> Result<Program, LoadError> {
     // Distinct packages, in first-seen order.
     let mut pkgs: Vec<(String, String, PathBuf, Vec<String>)> = Vec::new();
     let mut pkg_idx_of: HashMap<String, usize> = HashMap::new();
@@ -308,12 +438,19 @@ pub fn load_project(roots: &[ProjectPackage]) -> Result<Program, String> {
         file_set_per_root: vec![HashSet::new(); roots.len()],
         cur_root: 0,
         pkg_table: pkgs.clone(),
+        overrides: overrides.clone(),
     };
     for (root_idx, r) in roots.iter().enumerate() {
         loader.cur_root = root_idx;
         let pkg_idx = pkg_idx_of[&r.pkg];
         let root_canon = fs::canonicalize(&r.root).map_err(|e| {
-            format!("error: cannot read {}: {e}", r.root.display())
+            LoadError::with_legacy(
+                format!("cannot read {}: {e}", r.root.display()),
+                Some(r.root.clone()),
+                1,
+                1,
+                format!("error: cannot read {}: {e}", r.root.display()),
+            )
         })?;
         loader.load_file(&root_canon, "", pkg_idx, true, r.is_main_target)?;
     }
@@ -333,9 +470,9 @@ pub fn load_project(roots: &[ProjectPackage]) -> Result<Program, String> {
             }
             let (kind, name, line) = match item {
                 Item::Fn(f) => (ItemKind::Fn, f.name.clone(), f.line),
-                Item::Struct(s) => (ItemKind::Struct, s.name.clone(), 1),
-                Item::Enum(e) => (ItemKind::Enum, e.name.clone(), 1),
-                Item::Const(c) => (ItemKind::Const, c.name.clone(), 1),
+                Item::Struct(s) => (ItemKind::Struct, s.name.clone(), s.line),
+                Item::Enum(e) => (ItemKind::Enum, e.name.clone(), e.line),
+                Item::Const(c) => (ItemKind::Const, c.name.clone(), c.line),
                 Item::Trait { name, line, .. } => (ItemKind::Trait, name.clone(), *line),
                 _ => unreachable!(),
             };
@@ -356,14 +493,23 @@ pub fn load_project(roots: &[ProjectPackage]) -> Result<Program, String> {
             if let Some(prev) = by_internal.get(&internal) {
                 let prev = &recs[*prev];
                 let (pkg_dir, prev_pkg_dir) = (&pkgs[file.pkg_idx].2, &pkgs[pkg_idx_of[&prev.pkg]].2);
-                return Err(format!(
-                    "error: internal name collision: '{internal}' is defined by both {} ({}:{}:1) and {} ({}:{}:1); do not name items starting with '__ferra__'",
-                    prev.display,
-                    crate::resolve::relative_path(prev_pkg_dir, &prev.file),
-                    prev.line,
-                    display,
-                    crate::resolve::relative_path(pkg_dir, &file.path),
+                return Err(LoadError::with_legacy(
+                    format!(
+                        "internal name collision: '{internal}' is defined by both {} and {}; do not name items starting with '__ferra__'",
+                        prev.display, display
+                    ),
+                    Some(file.path.clone()),
                     line,
+                    1,
+                    format!(
+                        "error: internal name collision: '{internal}' is defined by both {} ({}:{}:1) and {} ({}:{}:1); do not name items starting with '__ferra__'",
+                        prev.display,
+                        crate::resolve::relative_path(prev_pkg_dir, &prev.file),
+                        prev.line,
+                        display,
+                        crate::resolve::relative_path(pkg_dir, &file.path),
+                        line,
+                    ),
                 ));
             }
             let variants = match item {
@@ -428,8 +574,13 @@ pub fn load_project(roots: &[ProjectPackage]) -> Result<Program, String> {
     for (pkg_idx, (pkg, orig, _, deps)) in pkgs.iter().enumerate() {
         for seg in &indexes[pkg_idx].module_first_segs {
             if deps.iter().any(|d| d == seg) {
-                return Err(format!(
-                    "error: name '{seg}' is both a module of package '{orig}' and a dependency; rename the module"
+                return Err(LoadError::new(
+                    format!(
+                        "name '{seg}' is both a module of package '{orig}' and a dependency; rename the module"
+                    ),
+                    None,
+                    1,
+                    1,
                 ));
             }
         }
@@ -447,11 +598,20 @@ pub fn load_project(roots: &[ProjectPackage]) -> Result<Program, String> {
             for item in &file.items {
                 if let Item::Fn(f) = item {
                     if f.name == "main" {
-                        return Err(format!(
-                            "error: library package '{}' defines fn main in {}:{}:1; only binary targets may define fn main",
-                            r.pkg_orig,
-                            crate::resolve::relative_path(&r.pkg_dir, &file.path),
+                        return Err(LoadError::with_legacy(
+                            format!(
+                                "library package '{}' defines fn main; only binary targets may define fn main",
+                                r.pkg_orig
+                            ),
+                            Some(file.path.clone()),
                             f.line,
+                            1,
+                            format!(
+                                "error: library package '{}' defines fn main in {}:{}:1; only binary targets may define fn main",
+                                r.pkg_orig,
+                                crate::resolve::relative_path(&r.pkg_dir, &file.path),
+                                f.line,
+                            ),
                         ));
                     }
                 }
@@ -462,6 +622,7 @@ pub fn load_project(roots: &[ProjectPackage]) -> Result<Program, String> {
     let mut out_items: Vec<Item> = Vec::new();
     let mut visibility: HashMap<String, ItemVis> = HashMap::new();
     let mut display_names: HashMap<String, String> = HashMap::new();
+    let mut item_files: HashMap<String, PathBuf> = HashMap::new();
     for file in &files {
         let (pkg, _orig, _dir, _) = &pkgs[file.pkg_idx];
         let mut ctx = RewriteCtx {
@@ -480,7 +641,20 @@ pub fn load_project(roots: &[ProjectPackage]) -> Result<Program, String> {
             if matches!(item, Item::Mod { .. }) {
                 continue;
             }
-            let rewritten = ctx.rewrite_item(item, file)?;
+            let rewritten = ctx.rewrite_item(item, file).map_err(|legacy| {
+                // Rewrite errors name the file being rewritten;
+                // attribute them to it (§6.5).
+                LoadError::with_legacy(
+                    legacy
+                        .strip_prefix("error: ")
+                        .unwrap_or(&legacy)
+                        .to_string(),
+                    Some(file.path.clone()),
+                    1,
+                    1,
+                    legacy,
+                )
+            })?;
             // Record visibility under the rewritten name(s).
             match &rewritten {
                 Item::Fn(f) => {
@@ -490,6 +664,7 @@ pub fn load_project(roots: &[ProjectPackage]) -> Result<Program, String> {
                         .get(src_name)
                         .map(|v| v.public)
                         .unwrap_or(false);
+                    item_files.insert(f.name.clone(), file.path.clone());
                     visibility.insert(
                         f.name.clone(),
                         ItemVis {
@@ -515,6 +690,7 @@ pub fn load_project(roots: &[ProjectPackage]) -> Result<Program, String> {
                         Item::Enum(e) => e.name.clone(),
                         _ => unreachable!(),
                     };
+                    item_files.insert(internal.clone(), file.path.clone());
                     visibility.insert(
                         internal.clone(),
                         ItemVis {
@@ -535,6 +711,7 @@ pub fn load_project(roots: &[ProjectPackage]) -> Result<Program, String> {
                         .get(src_name)
                         .map(|v| v.public)
                         .unwrap_or(false);
+                    item_files.insert(c.name.clone(), file.path.clone());
                     visibility.insert(
                         c.name.clone(),
                         ItemVis {
@@ -555,6 +732,7 @@ pub fn load_project(roots: &[ProjectPackage]) -> Result<Program, String> {
                         .get(src_name)
                         .map(|v| v.public)
                         .unwrap_or(false);
+                    item_files.insert(name.clone(), file.path.clone());
                     visibility.insert(
                         name.clone(),
                         ItemVis {
@@ -569,11 +747,26 @@ pub fn load_project(roots: &[ProjectPackage]) -> Result<Program, String> {
                     );
                 }
                 Item::Impl {
-                    target, methods, ..
+                    target,
+                    trait_name,
+                    methods,
+                    ..
                 } => {
                     // Visibility per method, under the generated
                     // free-function name (same computation as
                     // expand.rs, on the rewritten target/methods).
+                    // LSP (§6.3): record the same generated names
+                    // in `item_files`, so the checkers can attribute
+                    // method errors to this file.
+                    for m in methods.iter() {
+                        let key = crate::ast::method_fn_name(target, &m.name);
+                        item_files.insert(key, file.path.clone());
+                        if let Some(tr) = trait_name {
+                            let tkey =
+                                crate::ast::trait_method_fn_name(tr, target, &m.name);
+                            item_files.insert(tkey, file.path.clone());
+                        }
+                    }
                     if let Item::Impl {
                         target: src_target,
                         methods: src_methods,
@@ -618,6 +811,7 @@ pub fn load_project(roots: &[ProjectPackage]) -> Result<Program, String> {
         display_names,
         package_names,
         pkg_deps,
+        item_files,
     })
 }
 
@@ -657,6 +851,8 @@ struct ProjectLoader {
     cur_root: usize,
     /// (normalized name, original name, dir, direct deps), by package index.
     pkg_table: Vec<(String, String, PathBuf, Vec<String>)>,
+    /// LSP: canonical path -> buffer text (unsaved editor text).
+    overrides: HashMap<PathBuf, String>,
 }
 
 impl ProjectLoader {
@@ -667,7 +863,7 @@ impl ProjectLoader {
         pkg_idx: usize,
         is_root: bool,
         root_is_main_target: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), LoadError> {
         if self.loading.iter().any(|p| p == path) {
             let mut chain: Vec<String> = self
                 .loading
@@ -680,9 +876,11 @@ impl ProjectLoader {
                     .to_string_lossy()
                     .into_owned(),
             );
-            return Err(format!(
-                "error: circular module dependency: {}",
-                chain.join(" -> ")
+            return Err(LoadError::new(
+                format!("circular module dependency: {}", chain.join(" -> ")),
+                Some(path.to_path_buf()),
+                1,
+                1,
             ));
         }
         self.file_set_per_root[self.cur_root].insert(path.to_path_buf());
@@ -705,13 +903,37 @@ impl ProjectLoader {
         pkg_idx: usize,
         is_root: bool,
         root_is_main_target: bool,
-    ) -> Result<(), String> {
-        let src = fs::read_to_string(path)
-            .map_err(|e| format!("error: cannot read {}: {e}", path.display()))?;
-        let tokens = lexer::lex(&src)
-            .map_err(|e| format!("{e} in {}", path.display()))?;
-        let prog = parser::parse_tokens(tokens)
-            .map_err(|e| format!("{e} in {}", path.display()))?;
+    ) -> Result<(), LoadError> {
+        let src = match self.overrides.get(path) {
+            Some(text) => text.clone(),
+            None => fs::read_to_string(path).map_err(|e| {
+                LoadError::with_legacy(
+                    format!("cannot read {}: {e}", path.display()),
+                    Some(path.to_path_buf()),
+                    1,
+                    1,
+                    format!("error: cannot read {}: {e}", path.display()),
+                )
+            })?,
+        };
+        let tokens = lexer::lex(&src).map_err(|e| {
+            LoadError::with_legacy(
+                e.message.clone(),
+                Some(path.to_path_buf()),
+                e.line,
+                e.col,
+                format!("{e} in {}", path.display()),
+            )
+        })?;
+        let prog = parser::parse_tokens(tokens).map_err(|e| {
+            LoadError::with_legacy(
+                e.message.clone(),
+                Some(path.to_path_buf()),
+                e.line,
+                e.col,
+                format!("{e} in {}", path.display()),
+            )
+        })?;
         let file_idx = self.files.len();
         self.files.push(RawFile {
             path: path.to_path_buf(),
@@ -728,22 +950,29 @@ impl ProjectLoader {
             if let Item::Mod { name, line } = item {
                 let sub_path = dir.join(format!("{name}.fer"));
                 let sub_canon = fs::canonicalize(&sub_path).map_err(|_| {
-                    format!(
-                        "error: cannot find module `{name}` (looked for {}) at {}:{}:{}",
-                        sub_path.display(),
-                        path.display(),
-                        line,
-                        1
+                    LoadError::new(
+                        format!(
+                            "cannot find module `{name}` (looked for {})",
+                            sub_path.display()
+                        ),
+                        Some(path.to_path_buf()),
+                        *line,
+                        1,
                     )
                 })?;
                 // §3.4: a module file must live inside its own
                 // package's directory.
                 let pkg_dir = self.pkg_dir_of(pkg_idx);
                 if !sub_canon.starts_with(&pkg_dir) {
-                    return Err(format!(
-                        "error: module '{name}' in package '{}' resolves outside the package directory ({}); use a [dependencies] entry instead",
-                        self.pkg_orig_of(pkg_idx),
-                        crate::resolve::relative_path(&pkg_dir, &sub_canon),
+                    return Err(LoadError::new(
+                        format!(
+                            "module '{name}' in package '{}' resolves outside the package directory ({}); use a [dependencies] entry instead",
+                            self.pkg_orig_of(pkg_idx),
+                            crate::resolve::relative_path(&pkg_dir, &sub_canon),
+                        ),
+                        Some(path.to_path_buf()),
+                        *line,
+                        1,
                     ));
                 }
                 let sub_module = if module.is_empty() {

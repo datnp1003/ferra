@@ -3,8 +3,7 @@
 // owner, never copied).
 // Expected stdout: `3`, `6`.
 fn main() {
-    let (tx, rx): (Sender<Vec<i32>>, Receiver<Vec<i32>>) =
-        std::sync::mpsc::channel(4);
+    let (tx, rx): (Sender<Vec<i32>>, Receiver<Vec<i32>>) = std::sync::mpsc::channel(4);
     tx.send(vec![1, 2, 3]);
     match rx.recv() {
         Some(v) => {
@@ -13,6 +12,6 @@ fn main() {
         }
         None => {
             println!("none");
-        }
+        },
     }
 }

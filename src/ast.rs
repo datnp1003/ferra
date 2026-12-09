@@ -1,6 +1,7 @@
 // Ferra AST — Phase 1. All nodes carry line/col for error messages.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
@@ -31,6 +32,13 @@ pub struct Program {
     /// v2.0: normalized package name -> normalized names of its
     /// direct dependencies. Empty in single-file mode.
     pub pkg_deps: HashMap<String, Vec<String>>,
+    /// LSP (§6.3 of LSP-FMT.md): internal (mangled) name ->
+    /// defining file. In single-file mode the key is the bare
+    /// item name; in project mode it is the mangled internal
+    /// name (and, for `impl` methods, the generated free-function
+    /// name `__method_...` / `__trait_...`). Filled by the
+    /// module loader; empty for a freshly parsed program.
+    pub item_files: HashMap<String, PathBuf>,
 }
 
 /// Where a top-level item came from, for `mod`/`pub` visibility.
@@ -164,12 +172,18 @@ pub struct StructItem {
     /// usable in v1.0 (struct codegen is unsupported).
     pub type_params: Vec<String>,
     pub fields: Vec<(String, Type)>,
+    /// Line/col of the `struct` keyword (LSP §6.2).
+    pub line: usize,
+    pub col: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumItem {
     pub name: String,
     pub variants: Vec<EnumVariant>,
+    /// Line/col of the `enum` keyword (LSP §6.2).
+    pub line: usize,
+    pub col: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,6 +197,9 @@ pub struct ConstItem {
     pub name: String,
     pub ty: Option<Type>,
     pub value: Expr,
+    /// Line/col of the `const` keyword (LSP §6.2).
+    pub line: usize,
+    pub col: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -7,6 +7,13 @@ pub enum TokenKind {
     Float(String),
     Str(String),
     Char(char),
+    /// `// ...` — only produced by `lex_with_comments` (§6.1 of
+    /// LSP-FMT.md). The text after `//`, without the `//` and
+    /// without the newline. `lex()` keeps discarding comments.
+    LineComment(String),
+    /// `/* ... */` — only produced by `lex_with_comments`. The
+    /// text between the delimiters, without them.
+    BlockComment(String),
     // keywords
     KwFn,
     KwLet,
@@ -88,7 +95,13 @@ pub struct LexError {
     pub message: String,
     pub line: usize,
     pub col: usize,
+    /// File the error belongs to, when known (LSP §6.5). The
+    /// loader sets this; `lex()` itself leaves it `None`.
+    /// `Display` keeps printing without a file, so CLI output
+    /// is unchanged.
+    pub file: Option<std::path::PathBuf>,
 }
+
 
 impl std::fmt::Display for LexError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -98,6 +111,17 @@ impl std::fmt::Display for LexError {
 impl std::error::Error for LexError {}
 
 pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
+    lex_inner(src, false)
+}
+
+/// Lex, keeping `//` and `/* ... */` comments as tokens (§6.1 of
+/// LSP-FMT.md). Only the formatter uses this; every other pass
+/// calls `lex()` and never sees a comment token.
+pub fn lex_with_comments(src: &str) -> Result<Vec<Token>, LexError> {
+    lex_inner(src, true)
+}
+
+fn lex_inner(src: &str, keep_comments: bool) -> Result<Vec<Token>, LexError> {
     let chars: Vec<char> = src.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0usize;
@@ -133,8 +157,19 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
         }
         // line comment //
         if c == '/' && peek(i + 1) == Some('/') {
+            advance(&mut i, &mut line, &mut col);
+            advance(&mut i, &mut line, &mut col);
+            let mut text = String::new();
             while i < chars.len() && chars[i] != '\n' {
+                text.push(chars[i]);
                 advance(&mut i, &mut line, &mut col);
+            }
+            if keep_comments {
+                tokens.push(Token {
+                    kind: TokenKind::LineComment(text),
+                    line: start_line,
+                    col: start_col,
+                });
             }
             continue;
         }
@@ -142,6 +177,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
         if c == '/' && peek(i + 1) == Some('*') {
             advance(&mut i, &mut line, &mut col);
             advance(&mut i, &mut line, &mut col);
+            let mut text = String::new();
             let mut closed = false;
             while i < chars.len() {
                 if chars[i] == '*' && peek(i + 1) == Some('/') {
@@ -150,11 +186,20 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                     closed = true;
                     break;
                 }
+                text.push(chars[i]);
                 advance(&mut i, &mut line, &mut col);
             }
             if !closed {
                 return Err(LexError {
                     message: "unterminated block comment".into(),
+                    line: start_line,
+                    col: start_col,
+                    file: None
+                });
+            }
+            if keep_comments {
+                tokens.push(Token {
+                    kind: TokenKind::BlockComment(text),
                     line: start_line,
                     col: start_col,
                 });
@@ -291,6 +336,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                                 message: "invalid escape in string".into(),
                                 line,
                                 col,
+                    file: None
                             })
                         }
                     }
@@ -301,6 +347,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                         message: "unterminated string".into(),
                         line: start_line,
                         col: start_col,
+                    file: None
                     });
                 }
                 s.push(ch);
@@ -311,6 +358,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                     message: "unterminated string".into(),
                     line: start_line,
                     col: start_col,
+                    file: None
                 });
             }
             push(TokenKind::Str(s));
@@ -336,6 +384,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                                 message: "invalid escape in char".into(),
                                 line,
                                 col,
+                    file: None
                             })
                         }
                     };
@@ -351,6 +400,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                         message: "unterminated char".into(),
                         line: start_line,
                         col: start_col,
+                    file: None
                     })
                 }
             };
@@ -359,6 +409,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                     message: "unterminated char".into(),
                     line: start_line,
                     col: start_col,
+                    file: None
                 });
             }
             advance(&mut i, &mut line, &mut col);
@@ -424,6 +475,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                     message: format!("unexpected character '{c}'"),
                     line: start_line,
                     col: start_col,
+                    file: None,
                 })
             }
         };
@@ -482,5 +534,37 @@ mod tests {
     #[test]
     fn lex_unterminated_string_errors() {
         assert!(lex("\"abc").is_err());
+    }
+
+    #[test]
+    fn lex_with_comments_keeps_comments() {
+        let toks = lex_with_comments("// hi\nlet s = 1; /* multi\nline */").unwrap();
+        let kinds: Vec<&TokenKind> = toks.iter().map(|t| &t.kind).collect();
+        assert!(matches!(kinds[0], TokenKind::LineComment(t) if t == " hi"));
+        assert!(matches!(kinds[6], TokenKind::BlockComment(t) if t == " multi\nline "));
+        // ... and plain lex() still drops them, with identical
+        // positions for the surviving tokens.
+        let plain = lex("// hi\nlet s = 1; /* multi\nline */").unwrap();
+        let kept: Vec<&Token> = toks
+            .iter()
+            .filter(|t| {
+                !matches!(
+                    t.kind,
+                    TokenKind::LineComment(_) | TokenKind::BlockComment(_)
+                )
+            })
+            .collect();
+        assert_eq!(plain.len(), kept.len());
+        for (a, b) in plain.iter().zip(kept.iter()) {
+            assert_eq!(a.kind, b.kind);
+            assert_eq!(a.line, b.line);
+            assert_eq!(a.col, b.col);
+        }
+    }
+
+    #[test]
+    fn lex_with_comments_unterminated_block_errors() {
+        assert!(lex_with_comments("/* never closed").is_err());
+        assert!(lex("/* never closed").is_err());
     }
 }

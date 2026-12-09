@@ -19,6 +19,16 @@ media-generation-*
 /examples/grep
 /examples/wordfreq
 /examples/wc
+/examples/srep
+/examples/sortuniq
+/tests/channels_basic
+/tests/channels_bounded
+/tests/channels_close
+/tests/channels_mpsc
+/tests/channels_nested
+/tests/channels_pipeline
+/tests/channels_strings
+/tests/channels_vec
 /tests/fib
 /tests/floats
 /tests/traits

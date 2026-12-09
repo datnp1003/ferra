@@ -1,0 +1,23 @@
+fn very_long_function_name(
+    first_param: VeryLongTypeName,
+    second_param: AnotherTypeName,
+    third_param: YetAnotherType,
+) -> i32 {
+    return 0;
+}
+
+fn main() {
+    let result = some_function_name(
+        first_argument_value,
+        second_argument_value,
+        third_argument_value,
+        fourth_argument,
+    );
+    let z = f(
+        1,
+        2,
+    );
+    let long_binary = aaaa + bbbb + cccc + dddd + eeee + ffff + gggg + hhhh + iiii + jjjj + kkkk + llll;
+    let long_string = "this is a very long string literal that goes on and on and on and on and on and on and on";
+    println!("{} {} {} {}", result, z, long_binary, long_string);
+}

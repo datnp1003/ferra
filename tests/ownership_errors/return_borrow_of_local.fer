@@ -3,6 +3,7 @@ fn f() -> &i32 {
     let r = &x;
     r
 }
+
 fn main() {
     println!("{}", *f());
 }

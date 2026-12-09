@@ -63,8 +63,12 @@ fn lower_char(c: char) -> char {
 fn count_word(m: &mut HashMap<String, i32>, words: &mut Vec<String>, w: String) {
     let mut n = 0;
     match m.get(&w) {
-        Some(v) => { n = v + 1; },
-        None => { n = 1; },
+        Some(v) => {
+            n = v + 1;
+        },
+        None => {
+            n = 1;
+        },
     }
     if n == 1 {
         words.push(w.to_string());
@@ -167,10 +171,12 @@ fn main() -> i32 {
         top = n;
     }
     match run(&args[1], top) {
-        Ok(()) => { return 0; },
+        Ok(()) => {
+            return 0;
+        },
         Err(e) => {
             println!("wordfreq: {}", e);
             return 1;
-        }
+        },
     }
 }

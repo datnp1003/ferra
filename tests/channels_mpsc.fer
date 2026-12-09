@@ -30,7 +30,7 @@ fn main() {
             }
             None => {
                 done = true;
-            }
+            },
         }
     }
     h0.join();

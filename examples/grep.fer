@@ -78,7 +78,13 @@ fn line_matches(line: &str, pattern: &str, ignore_case: bool) -> bool {
     return line.contains(pattern);
 }
 
-fn run(pattern: &str, path: &str, ignore_case: bool, count_only: bool, show_numbers: bool) -> Result<i32, String> {
+fn run(
+    pattern: &str,
+    path: &str,
+    ignore_case: bool,
+    count_only: bool,
+    show_numbers: bool,
+) -> Result<i32, String> {
     let content = std::fs::read_to_string(path)?;
     let lines = content.split("\n");
     let total = lines.len();
@@ -154,10 +160,12 @@ fn main() -> i32 {
         return 2;
     }
     match run(&pattern, &file, ignore_case, count_only, show_numbers) {
-        Ok(code) => { return code; },
+        Ok(code) => {
+            return code;
+        },
         Err(e) => {
             println!("grep: {}", e);
             return 2;
-        }
+        },
     }
 }

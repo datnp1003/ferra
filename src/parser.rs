@@ -11,7 +11,11 @@ pub struct ParseError {
     pub message: String,
     pub line: usize,
     pub col: usize,
+    /// File the error belongs to, when known (LSP §6.5). The
+    /// loader sets this; `parse()` itself leaves it `None`.
+    pub file: Option<std::path::PathBuf>,
 }
+
 
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -40,6 +44,7 @@ pub fn parse(src: &str) -> Result<Program, ParseError> {
         message: e.message,
         line: e.line,
         col: e.col,
+        file: e.file,
     })?;
     parse_tokens(tokens)
 }
@@ -57,6 +62,8 @@ fn describe(kind: &TokenKind) -> String {
         TokenKind::Float(s) => format!("float '{s}'"),
         TokenKind::Str(s) => format!("string \"{s}\""),
         TokenKind::Char(c) => format!("char '{c}'"),
+        TokenKind::LineComment(_) => "line comment".into(),
+        TokenKind::BlockComment(_) => "block comment".into(),
         TokenKind::Eof => "end of file".to_string(),
         TokenKind::KwFn => "'fn'".into(),
         TokenKind::KwLet => "'let'".into(),
@@ -168,6 +175,7 @@ impl Parser {
             message,
             line: tok.line,
             col: tok.col,
+            file: None,
         })
     }
 
@@ -176,6 +184,7 @@ impl Parser {
             message,
             line: tok.line,
             col: tok.col,
+            file: None,
         })
     }
 
@@ -356,6 +365,7 @@ impl Parser {
             display_names: HashMap::new(),
             package_names: HashMap::new(),
             pkg_deps: HashMap::new(),
+            item_files: HashMap::new(),
         })
     }
 
@@ -602,7 +612,7 @@ impl Parser {
     }
 
     fn parse_struct(&mut self) -> Result<StructItem, ParseError> {
-        self.expect(&TokenKind::KwStruct, "'struct'")?;
+        let struct_tok = self.expect(&TokenKind::KwStruct, "'struct'")?;
         let (name, _, _) = self.expect_ident()?;
         // Phase 8: generic parameters `struct Box2<T> { ... }`.
         let mut type_params = Vec::new();
@@ -644,11 +654,13 @@ impl Parser {
             name,
             type_params,
             fields,
+            line: struct_tok.line,
+            col: struct_tok.col,
         })
     }
 
     fn parse_enum(&mut self) -> Result<EnumItem, ParseError> {
-        self.expect(&TokenKind::KwEnum, "'enum'")?;
+        let enum_tok = self.expect(&TokenKind::KwEnum, "'enum'")?;
         let (name, _, _) = self.expect_ident()?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut variants = Vec::new();
@@ -690,11 +702,16 @@ impl Parser {
             return self.err(format!("expected ',' or '}}', found {found}"));
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
-        Ok(EnumItem { name, variants })
+        Ok(EnumItem {
+            name,
+            variants,
+            line: enum_tok.line,
+            col: enum_tok.col,
+        })
     }
 
     fn parse_const(&mut self) -> Result<ConstItem, ParseError> {
-        self.expect(&TokenKind::KwConst, "'const'")?;
+        let const_tok = self.expect(&TokenKind::KwConst, "'const'")?;
         let (name, _, _) = self.expect_ident()?;
         let ty = if self.check(&TokenKind::Colon) {
             self.advance();
@@ -705,7 +722,13 @@ impl Parser {
         self.expect(&TokenKind::Eq, "'='")?;
         let value = self.parse_expr()?;
         self.expect(&TokenKind::Semi, "';'")?;
-        Ok(ConstItem { name, ty, value })
+        Ok(ConstItem {
+            name,
+            ty,
+            value,
+            line: const_tok.line,
+            col: const_tok.col,
+        })
     }
 
     // ---------- types ----------

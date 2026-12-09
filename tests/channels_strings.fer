@@ -7,8 +7,7 @@
 // be the §4.4 type error.
 // Expected stdout: `hello`, `ferra`.
 fn main() {
-    let (tx, rx): (Sender<String>, Receiver<String>) =
-        std::sync::mpsc::channel(4);
+    let (tx, rx): (Sender<String>, Receiver<String>) = std::sync::mpsc::channel(4);
     tx.send(String::from("hello"));
     tx.send(String::from("ferra"));
     match rx.recv() {
@@ -17,7 +16,7 @@ fn main() {
         }
         None => {
             println!("none");
-        }
+        },
     }
     match rx.recv() {
         Some(s) => {
@@ -25,6 +24,6 @@ fn main() {
         }
         None => {
             println!("none");
-        }
+        },
     }
 }

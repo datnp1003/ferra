@@ -1,5 +1,12 @@
-struct Pair<T> { a: T, b: T }
-struct Labeled<T> { tag: i32, val: T }
+struct Pair<T> {
+    a: T,
+    b: T,
+}
+
+struct Labeled<T> {
+    tag: i32,
+    val: T,
+}
 
 fn sum_pair(p: Pair<i32>) -> i32 {
     return p.a + p.b;

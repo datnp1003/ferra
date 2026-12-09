@@ -119,10 +119,12 @@ fn main() -> i32 {
         return 2;
     }
     match run(&old, &new, &file, in_place) {
-        Ok(code) => { return code; },
+        Ok(code) => {
+            return code;
+        },
         Err(e) => {
             println!("srep: {}", e);
             return 2;
-        }
+        },
     }
 }

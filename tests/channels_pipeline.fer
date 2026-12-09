@@ -27,7 +27,7 @@ fn doubler(rx: Receiver<i32>) -> Receiver<i32> {
             }
             None => {
                 done = true;
-            }
+            },
         }
     }
     return out;
@@ -47,7 +47,7 @@ fn main() {
             }
             None => {
                 done = true;
-            }
+            },
         }
     }
     hp.join();

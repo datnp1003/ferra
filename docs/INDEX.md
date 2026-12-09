@@ -17,6 +17,7 @@ All Ferra documentation is in English. Files live at the repo root
 - `V1.2.md` — v1.2 design (multithreading)
 - `V1.3.md` — v1.3 design (channels)
 - `V2.0.md` — v2.0 design (package manager) + implementation notes (§11)
+- `LSP-FMT.md` — v2.0 design (formatter + LSP, incl. completion/snippets) + implementation notes
 - `PORT-V1.1.md` — porting v1.1 to the Ferra-written compiler
 - `PORT-V1.2-V1.3.md` — porting v1.2 threads + v1.3 channels to the
   Ferra-written compiler (55 gaps, re-bootstrap stage-1→2→3)

@@ -20,15 +20,25 @@ trait Sum {
     fn sum(&self) -> i32;
 }
 
-struct Point { x: i32, y: i32 }
-struct Count { n: i32 }
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+struct Count {
+    n: i32,
+}
 
 impl Show for i32 {
-    fn show(&self) -> String { return self.to_string(); }
+    fn show(&self) -> String {
+        return self.to_string();
+    }
 }
 
 impl Doubled for i32 {
-    fn doubled(self) -> Self { return self * 2; }
+    fn doubled(self) -> Self {
+        return self * 2;
+    }
 }
 
 impl Show for Point {
@@ -44,12 +54,18 @@ impl Doubled for Point {
 }
 
 impl Show for String {
-    fn show(&self) -> String { return self.to_uppercase(); }
+    fn show(&self) -> String {
+        return self.to_uppercase();
+    }
 }
 
 impl Counter for Count {
-    fn inc(&mut self) { self.n += 1; }
-    fn value(&self) -> i32 { return self.n; }
+    fn inc(&mut self) {
+        self.n += 1;
+    }
+    fn value(&self) -> i32 {
+        return self.n;
+    }
 }
 
 impl Sum for Vec<i32> {

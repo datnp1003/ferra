@@ -1,0 +1,9 @@
+fn main() {
+    println! ("{}",42);
+    println! ("{} {}","a","b");
+    let s=format! ("{}-{}",1,2);
+    eprintln! ("error: {}","x");
+    panic! ("boom");
+    let v=vec! [1,2,3];
+    println!("{} {} {}",s,v.len(),v[0]);
+}

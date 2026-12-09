@@ -21,6 +21,10 @@ pub struct TypeError {
     pub message: String,
     pub line: usize,
     pub col: usize,
+    /// File the error belongs to, when known (LSP §6.5). The
+    /// checker sets this from the item→file map for the item
+    /// being checked; `None` means "not yet attributed".
+    pub file: Option<std::path::PathBuf>,
 }
 
 impl TypeError {
@@ -29,8 +33,54 @@ impl TypeError {
             message: message.into(),
             line,
             col,
+            file: None,
         }
     }
+
+}
+
+/// One local binding recorded by the checker (LSP §6.4): a
+/// parameter, a `let` / `let mut` binding, a tuple-destructuring
+/// element, a `for` variable, or a `match` pattern binding.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalInfo {
+    /// Internal name of the enclosing function (mangled for
+    /// `impl` methods, after expansion).
+    pub fn_name: String,
+    /// Line of the enclosing function's `fn` keyword.
+    pub fn_line: usize,
+    pub name: String,
+    /// Resolved type, as displayed (`i32`, `Point`, `Vec<String>`).
+    pub ty: String,
+    /// Definition line (the `let` / parameter / `for` line).
+    pub line: usize,
+    pub mutable: bool,
+    pub is_param: bool,
+    /// Scope depth at declaration (for shadowing disambiguation).
+    pub depth: usize,
+    pub file: Option<std::path::PathBuf>,
+}
+
+/// One method-call site recorded by the checker (LSP §6.4): the
+/// receiver's resolved type, so completion after `.` can offer
+/// that type's methods without guessing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MethodCallInfo {
+    pub fn_name: String,
+    pub method: String,
+    pub receiver_ty: String,
+    /// Line of the enclosing statement.
+    pub line: usize,
+    pub file: Option<std::path::PathBuf>,
+}
+
+/// Everything the checker recorded for the LSP index (§6.4).
+/// Carried in `ProgramInfo` so the borrow checker and the LSP
+/// share one check result.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CheckInfo {
+    pub locals: Vec<LocalInfo>,
+    pub method_calls: Vec<MethodCallInfo>,
 }
 
 impl fmt::Display for TypeError {
@@ -617,6 +667,10 @@ pub struct ProgramInfo {
     /// borrow checker can substitute concrete arguments into field
     /// types (e.g. `Pair<i32>` has field `a: i32`, which is `Copy`).
     pub generic_structs: HashMap<String, Vec<String>>,
+    /// LSP (§6.4): locals and method-call sites recorded while
+    /// checking. Empty when the program was checked by a caller
+    /// that did not use `check_with_info`.
+    pub check_info: CheckInfo,
 }
 
 /// True if a bare `str` occurs anywhere it is not behind a reference.
@@ -709,6 +763,15 @@ pub struct Checker {
     /// Package of the item currently being checked ("" in
     /// single-file mode). Used by `check_visible`.
     cur_package: String,
+    /// LSP (§6.3/§6.5): internal name -> defining file, from
+    /// `Program::item_files`.
+    item_files: std::collections::HashMap<String, std::path::PathBuf>,
+    /// File of the item currently being checked.
+    cur_file: Option<std::path::PathBuf>,
+    /// Line of the function currently being checked.
+    cur_fn_line: usize,
+    /// LSP (§6.4): locals and method-call sites recorded so far.
+    check_info: CheckInfo,
 }
 
 /// Typecheck a whole program. Returns the first error found.
@@ -751,8 +814,20 @@ pub fn check_with_info(prog: &Program) -> Result<ProgramInfo, TypeError> {
         package_names: prog.package_names.clone(),
         pkg_deps: prog.pkg_deps.clone(),
         cur_package: String::new(),
+        item_files: prog.item_files.clone(),
+        cur_file: None,
+        cur_fn_line: 1,
+        check_info: CheckInfo::default(),
     };
-    ck.check_program(prog)?;
+    if let Err(mut e) = ck.check_program(prog) {
+        // Attribute the error to the file of the item being
+        // checked, when the error itself carries no file (§6.5).
+        if e.file.is_none() {
+            e.file = ck.cur_file.clone();
+        }
+        return Err(e);
+    }
+    let check_info = std::mem::take(&mut ck.check_info);
     Ok(ProgramInfo {
         fns: ck
             .fns
@@ -772,6 +847,7 @@ pub fn check_with_info(prog: &Program) -> Result<ProgramInfo, TypeError> {
         consts: ck.consts,
         var_types: ck.var_types,
         generic_structs: ck.generic_structs,
+        check_info,
     })
 }
 
@@ -803,11 +879,15 @@ fn stmt_line(stmt: &Stmt) -> Option<usize> {
 
 impl Checker {
     fn err<T>(&self, message: String) -> Result<T, TypeError> {
-        Err(TypeError::new(message, self.cur_line, 1))
+        let mut e = TypeError::new(message, self.cur_line, 1);
+        e.file = self.cur_file.clone();
+        Err(e)
     }
 
     fn err_at<T>(&self, message: String, line: usize) -> Result<T, TypeError> {
-        Err(TypeError::new(message, line, 1))
+        let mut e = TypeError::new(message, line, 1);
+        e.file = self.cur_file.clone();
+        Err(e)
     }
 
     // ---------- program / registration ----------
@@ -834,6 +914,7 @@ impl Checker {
     fn set_cur_item(&mut self, name: &str) {
         self.cur_module = self.module_of(name);
         self.cur_package = self.package_of(name);
+        self.cur_file = self.item_files.get(name).cloned();
     }
 
     /// The display name for an internal (mangled) name: the
@@ -989,7 +1070,12 @@ impl Checker {
             if !item_names.insert(name) {
                 let line = match item {
                     Item::Fn(f) => f.line,
-                    _ => 1,
+                    Item::Struct(s) => s.line,
+                    Item::Enum(e) => e.line,
+                    Item::Const(c) => c.line,
+                    Item::Trait { line, .. } => *line,
+                    Item::Impl { line, .. } => *line,
+                    Item::Mod { line, .. } => *line,
                 };
                 return self.err_at(
                     format!("duplicate definition of `{}`", self.disp(name)),
@@ -1621,13 +1707,25 @@ impl Checker {
 
     // ---------- scopes ----------
 
-    fn declare_var(&mut self, name: String, ty: Ty, mutable: bool) {
+    fn declare_var(&mut self, name: String, ty: Ty, mutable: bool, is_param: bool) {
         // Record the declaration's type for the borrow checker (keyed by
         // function + name + scope depth at declaration).
         self.var_types.insert(
             (self.cur_fn.clone(), name.clone(), self.scopes.len()),
             ty.clone(),
         );
+        // LSP (§6.4): record the binding for the symbol index.
+        self.check_info.locals.push(LocalInfo {
+            fn_name: self.cur_fn.clone(),
+            fn_line: self.cur_fn_line,
+            name: name.clone(),
+            ty: ty.to_string(),
+            line: self.cur_line,
+            mutable,
+            is_param,
+            depth: self.scopes.len(),
+            file: self.cur_file.clone(),
+        });
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name, VarInfo { ty, mutable });
         }
@@ -1642,6 +1740,7 @@ impl Checker {
     fn check_fn(&mut self, f: &FnItem) -> Result<(), TypeError> {
         self.cur_line = f.line;
         self.cur_fn = f.name.clone();
+        self.cur_fn_line = f.line;
         self.set_cur_item(&f.name);
         // Phase 8: the fn's own type parameters are in scope for
         // its body, so `let x: T` / `x as T` resolve to the
@@ -1666,14 +1765,16 @@ impl Checker {
         self.loop_depth = 0;
         self.scopes = vec![HashMap::new()];
         for (pname, pty) in &sig.params {
-            self.declare_var(pname.clone(), pty.clone(), false);
+            self.declare_var(pname.clone(), pty.clone(), false, true);
         }
         let body_ty = self.check_block(&f.body, Some(&sig.ret))?;
         if !types_match_or_coerce(&body_ty, &sig.ret) && !block_always_returns(&f.body) {
             return Err(TypeError::new(
                 format!(
                     "function `{}` must return `{}`, but its body has type `{}`",
-                    f.name, sig.ret, body_ty
+                    self.disp(&f.name),
+                    sig.ret,
+                    body_ty
                 ),
                 f.line,
                 f.col,
@@ -1767,7 +1868,7 @@ impl Checker {
                     },
                 };
                 // Shadowing is allowed, as in Rust.
-                self.declare_var(name.clone(), vt, *mutable);
+                self.declare_var(name.clone(), vt, *mutable, false);
                 Ok(())
             }
             // v1.3: `let (a, b) = expr;` — the value must be a
@@ -1827,7 +1928,7 @@ impl Checker {
                 };
                 // Shadowing is allowed, as in Rust.
                 for (name, ety) in names.iter().zip(elems.iter()) {
-                    self.declare_var(name.clone(), ety.clone(), *mutable);
+                    self.declare_var(name.clone(), ety.clone(), *mutable, false);
                 }
                 Ok(())
             }
@@ -2607,7 +2708,7 @@ impl Checker {
                     }
                 };
                 self.scopes.push(HashMap::new());
-                self.declare_var(var.clone(), elem, false);
+                self.declare_var(var.clone(), elem, false, false);
                 self.loop_depth += 1;
                 let _ = self.check_block(body, None)?;
                 self.loop_depth -= 1;
@@ -3234,6 +3335,23 @@ impl Checker {
         args: &[Expr],
         expected: Option<&Ty>,
     ) -> Result<Ty, TypeError> {
+        // LSP (§6.4): record the receiver type of a method call,
+        // so completion after `.` can offer that type's methods.
+        // The receiver is inferred once here; the arms below
+        // infer it again for their own checks. When the receiver
+        // type is unknown (error path), nothing is recorded and
+        // completion offers no methods there.
+        if let Expr::Field { base, name } = callee {
+            if let Ok(bt) = self.infer(base, None) {
+                self.check_info.method_calls.push(MethodCallInfo {
+                    fn_name: self.cur_fn.clone(),
+                    method: name.clone(),
+                    receiver_ty: bt.to_string(),
+                    line: self.cur_line,
+                    file: self.cur_file.clone(),
+                });
+            }
+        }
         if let Expr::Ident(name) = callee {
             match name.as_str() {
                 // v1.1 (DOGFOOD item 5): `eprintln!` / `eprint!`
@@ -4573,7 +4691,7 @@ impl Checker {
                         }
                     }
                 }
-                self.declare_var(name.clone(), scrut.clone(), false);
+                self.declare_var(name.clone(), scrut.clone(), false, false);
                 Ok(())
             }
             Pattern::Int(_) => {

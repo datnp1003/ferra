@@ -74,6 +74,10 @@ pub struct BorrowError {
     pub message: String,
     pub line: usize,
     pub col: usize,
+    /// File the error belongs to, when known (LSP §6.5). The
+    /// checker sets this from the item→file map for the function
+    /// being checked; `None` means "not yet attributed".
+    pub file: Option<std::path::PathBuf>,
 }
 
 impl BorrowError {
@@ -82,8 +86,10 @@ impl BorrowError {
             message: message.into(),
             line,
             col: 1,
+            file: None,
         }
     }
+
 }
 
 impl fmt::Display for BorrowError {
@@ -97,7 +103,17 @@ impl std::error::Error for BorrowError {}
 /// checker. Returns the first borrow error found.
 pub fn check(prog: &Program, info: &ProgramInfo) -> Result<(), BorrowError> {
     let mut ck = BChecker::new(prog, info);
-    ck.check_program()
+    match ck.check_program() {
+        Ok(()) => Ok(()),
+        Err(mut e) => {
+            // Attribute the error to the file of the function
+            // being checked, when it carries no file (§6.5).
+            if e.file.is_none() {
+                e.file = ck.cur_file.clone();
+            }
+            Err(e)
+        }
+    }
 }
 
 type VarId = u32;
@@ -269,6 +285,9 @@ struct BChecker<'a> {
     stmt_depth: usize,
     cur_line: usize,
     cur_fn: String,
+    /// LSP (§6.5): file of the function currently being checked,
+    /// from `Program::item_files`.
+    cur_file: Option<std::path::PathBuf>,
     /// Last statement sequence number at which each variable was used
     /// (Analyze pass). A variable never used has no entry.
     last_use: HashMap<VarId, usize>,
@@ -323,6 +342,7 @@ impl<'a> BChecker<'a> {
             stmt_depth: 1,
             cur_line: 1,
             cur_fn: String::new(),
+            cur_file: None,
             last_use: HashMap::new(),
             guard_vars: HashSet::new(),
             loans: Vec::new(),
@@ -331,7 +351,9 @@ impl<'a> BChecker<'a> {
     }
 
     fn err<T>(&self, message: String) -> Result<T, BorrowError> {
-        Err(BorrowError::new(message, self.cur_line))
+        let mut e = BorrowError::new(message, self.cur_line);
+        e.file = self.cur_file.clone();
+        Err(e)
     }
 
     // ---------- program / functions ----------
@@ -369,6 +391,7 @@ impl<'a> BChecker<'a> {
         self.stmt_depth = 1;
         self.cur_line = f.line;
         self.cur_fn = f.name.clone();
+        self.cur_file = self.prog.item_files.get(&f.name).cloned();
         // v1.1: the type parameters (and their bounds) of the
         // function being checked, for trait calls on a `T` receiver.
         self.cur_type_params =
