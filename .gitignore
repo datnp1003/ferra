@@ -32,3 +32,5 @@ media-generation-*
 /tests/heap_slice
 /tests/ownership
 *.s
+/release/
+/ferra-src-clean/test_driver
