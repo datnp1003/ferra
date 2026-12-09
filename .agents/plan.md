@@ -40,10 +40,18 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 - RAM: compiling large files peaks at **213 MB RSS** (was ~2.05 GB) —
   slab/arena allocator, see `RAM-OPT.md`; test-driver `check` 3.3 s
   (Rust compiler: ~61 MB, 1.5 s)
-- GitHub: `datnp1003/ferra`, `main` at `6c200910` (v1.2.0 prep).
-  Local HEAD: `0b5dbc5` (v2.0 package manager, not pushed yet).
+- GitHub: `datnp1003/ferra`, `main` at `1a78548c73d615100248565511de7712a698576c` (v2.0 package manager).
+  Local HEAD: `3abeb66` (v2.0 package manager).
   v2.0 commits: `708c6e4` (phases 1–3), `252685d` (phase 4),
-  `cb2a09f` (phase 5), `a8b1785` (phase 6), `0b5dbc5` (phases 7–8).
+  `cb2a09f` (phase 5), `a8b1785` (phase 6), `3abeb66` (phases 7–8).
+- Release v1.3.0: published by Dat on 2026-12-09
+  (https://github.com/datnp1003/ferra/releases/tag/v1.3.0).
+  Release v2.0.0: prepared (`RELEASE-v2.0.md`, binary
+  `release/ferra-2.0.0-linux-x86_64`, SHA-256
+  `b6663f7fb9f4c9ada12f3e3ae9e161703ae7994e167775b788d059e47e74f71e`),
+  **not published** — the GitHub connector has no
+  `create_release`/`create_tag`/upload tool, so Dat must tag + create
+  the release manually.
 - Release v1.2.0: prepared, **not published** — the GitHub connector has no
   `create_release`/`create_tag`/upload tool, so Dat must tag + create the
   release manually. Binary: `release/ferra-1.2.0-linux-x86_64`
@@ -88,10 +96,11 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
 ## Roadmap
 
-1. v1.3 — channels (done, needs push + release)
+1. v1.3 — channels (done; release v1.3.0 published by Dat 2026-12-09)
 2. RAM < 1 GB (done — 213 MB, see `RAM-OPT.md`)
 3. Windows/macOS (Windows done; macOS remaining)
-4. v2.0 — package manager (done; LSP/formatter still to do)
+4. v2.0 — package manager (done; release v2.0.0 prepared, not published;
+  LSP/formatter in progress separately)
 5. Libraries (separate, grouped in a monorepo): GUI, web server, network, game
 6. Long term — freestanding mode, raw pointers, inline asm, so an OS can be
    written in Ferra
