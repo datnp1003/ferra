@@ -224,6 +224,11 @@ pub const AST_STMT_BREAK: i32 = 102;
 pub const AST_STMT_CONTINUE: i32 = 103;
 pub const AST_STMT_EXPR: i32 = 104;
 pub const AST_STMT_ASSIGN: i32 = 105;
+// v1.3 (tuple destructuring): `let (a, b) = expr;` —
+// names live in the children list (`lst`/`llen`), the value
+// in slot `a`, the optional annotation in slot `b`, `ch`
+// is the `mut` flag (like `AST_STMT_LET`).
+pub const AST_STMT_LET_TUPLE: i32 = 106;
 
 // Type kind codes.
 pub const AST_TYPE_UNIT: i32 = 200;

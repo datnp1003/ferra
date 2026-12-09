@@ -32,11 +32,12 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   before release.
 - Bootstrap: clean-stage2 vs clean-stage3 byte-identical
   (2,081,489 bytes), built from the committed `ferra-src-clean/`
-  source; test driver built by clean-stage2 runs 56/56. The
-  working tree carries the coordinator's uncommitted
-  `ferra-src-clean/` porting work (references an as-yet
-  undefined `AST_STMT_LET_TUPLE`); a bootstrap from the working
-  tree fails at that reference.
+  source; test driver built by clean-stage2 runs 56/56.
+  Port lineage: port-stage2 vs port-stage3 byte-identical
+  (2,236,272 bytes) — the Ferra-written compiler now supports
+  v1.2 threads + v1.3 channels (see `PORT-V1.2-V1.3.md` §0.5);
+  test drivers under port-stage2: 308 passed + 2 documented
+  differences, 0 failed.
 - RAM: compiling large files peaks at **213 MB RSS** (was ~2.05 GB) —
   slab/arena allocator, see `RAM-OPT.md`; test-driver `check` 3.3 s
   (Rust compiler: ~61 MB, 1.5 s)
@@ -65,7 +66,9 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 - v1.2: multithreading (spawn/join, Send/Sync, Mutex), port v1.1 to the
   Ferra-written compiler
 - v1.3: bounded mpsc channels (`send`/`recv`, close semantics), tuple
-  destructuring `let (a, b) = expr;`
+  destructuring `let (a, b) = expr;`; v1.2 threads + v1.3 channels
+  ported to the Ferra-written compiler (see `PORT-V1.2-V1.3.md`):
+  port-stage2 vs port-stage3 byte-identical, drivers 308 + 2 diffs
 - Windows x86-64 (Step 3): PE32+ emitter (`--target windows-x86_64`),
   Win32 runtime (VirtualAlloc, CreateThread, SRWLOCK +
   CONDITION_VARIABLE channels, CreateFileA/ReadFile/WriteFile,
@@ -129,10 +132,10 @@ with the benchmark commit recorded — and publish the numbers in the docs.
   Windows default (1 MiB) vs Linux 8 MiB
 - Channels: bounded only, no `try_send`/`try_recv`, no `select`, no unbounded
 - Send on a closed channel panics (not `Result`)
-- Ferra-written compiler does not yet support v1.2 threads / v1.3 channels
-  or v2.0 projects (port deferred); it reports `ferra 1.2.0`, Rust compiler
-  `ferra 2.0.0` (version strings not yet synced; `s1-version` harness
-  check fails)
+- Ferra-written compiler does not yet support v2.0 projects
+  (port deferred); it reports `ferra 1.3.0`, Rust compiler
+  `ferra 2.0.0` (different feature levels by design;
+  `s1-version` harness check fails)
 - Package manager (v2.0): path dependencies only (no registry/git),
   no features, no `ferra publish`, no incremental builds, no caching;
   cross-package inherent methods on builtin targets are not callable

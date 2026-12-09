@@ -95,11 +95,11 @@ mod codegen_codegen;
 // ---------- help / version ----------
 
 pub fn driver_version() -> String {
-    return String::from("ferra 1.2.0");
+    return String::from("ferra 1.3.0");
 }
 
 pub fn driver_help() -> String {
-    let mut s = String::from("Ferra 1.2.0 — a memory-safe language that compiles straight to machine code\n");
+    let mut s = String::from("Ferra 1.3.0 — a memory-safe language that compiles straight to machine code\n");
     s.push_str("\n");
     s.push_str("USAGE:\n");
     s.push_str("    ferra build <file.fer> [--dump-ir] [--dump-ast] [--output <path>]\n");

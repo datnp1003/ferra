@@ -684,6 +684,13 @@ pub fn ty_is_copy(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -> 
         if name == "Option" || name == "Result" {
             return false;
         }
+        // v1.2 (threads): `Mutex<T>` is `Copy` (mirrors
+        // `is_copy` in `src/typecheck.rs`) — a mutex value
+        // is just a shared box pointer. `MutexGuard`,
+        // `JoinHandle`, `Sender` and `Receiver` are Move.
+        if name == "Mutex" {
+            return true;
+        }
         return false;
     }
     if k == TY_RANGE {
@@ -716,6 +723,43 @@ pub fn ty_contains_ref(tys: &Vec<i32>, tych: &Vec<i32>, t: i32) -> bool {
             i += 1;
         }
         return false;
+    }
+    return false;
+}
+
+// True if values of this type occupy a single 64-bit slot and
+// can cross a thread boundary or travel through a channel
+// (mirrors `ty_is_single_slot` in `src/typecheck.rs`:
+// scalars, `String`, `Vec`, `Box`, references and slices are
+// single-slot; the named wrappers `Option`/`Result`/
+// `HashMap`/`Mutex`/`MutexGuard`/`JoinHandle`/`Sender`/
+// `Receiver` are too; structs, tuples, arrays and user enums
+// are multi-slot).
+pub fn ty_is_single_slot(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -> bool {
+    let k = ty_kind(tys, t);
+    if k == TY_INT || k == TY_FLOAT || k == TY_BOOL || k == TY_CHAR || k == TY_UNIT || k == TY_STRING || k == TY_VEC || k == TY_BOX || k == TY_REF || k == TY_SLICE {
+        return true;
+    }
+    if k == TY_NAMED {
+        let name = format!("{}", ss[ty_a(tys, t)]);
+        if name == "Option" || name == "Result" || name == "HashMap" || name == "Mutex" || name == "MutexGuard" || name == "JoinHandle" || name == "Sender" || name == "Receiver" {
+            return true;
+        }
+        return false;
+    }
+    if k == TY_NEVER || k == TY_ERROR {
+        return true;
+    }
+    return false;
+}
+
+// True if a value of this type may be protected by a `Mutex`
+// (mirrors `ty_mutex_inner_ok` in `src/typecheck.rs`): an
+// integer, `bool`, `char`, `f32`/`f64` or `String` only.
+pub fn ty_mutex_inner_ok(tys: &Vec<i32>, t: i32) -> bool {
+    let k = ty_kind(tys, t);
+    if k == TY_INT || k == TY_FLOAT || k == TY_BOOL || k == TY_CHAR || k == TY_STRING {
+        return true;
     }
     return false;
 }

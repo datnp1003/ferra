@@ -18,6 +18,8 @@ All Ferra documentation is in English. Files live at the repo root
 - `V1.3.md` — v1.3 design (channels)
 - `V2.0.md` — v2.0 design (package manager) + implementation notes (§11)
 - `PORT-V1.1.md` — porting v1.1 to the Ferra-written compiler
+- `PORT-V1.2-V1.3.md` — porting v1.2 threads + v1.3 channels to the
+  Ferra-written compiler (55 gaps, re-bootstrap stage-1→2→3)
 - `BOOTSTRAP.md` — self-hosting gap assessment (38 verified gaps)
 - `RELEASE-v1.0.md` — v1.0.0 release notes (prepared, not published)
 - `RELEASE-v1.2.md` — v1.2.0 release notes (prepared, not published)

@@ -75,6 +75,15 @@ pub fn runtime_drop_helper(kind: i32) -> String {
     if kind == IR_DROP_ENUM {
         return "ferra_drop_box".to_string();
     }
+    if kind == IR_DROP_GUARD {
+        return "ferra_mutex_unlock".to_string();
+    }
+    if kind == IR_DROP_SENDER {
+        return "ferra_channel_sender_drop".to_string();
+    }
+    if kind == IR_DROP_RECEIVER {
+        return "ferra_channel_receiver_drop".to_string();
+    }
     return "ferra_drop_vec_string".to_string();
 }
 
@@ -106,7 +115,14 @@ pub fn runtime_print_helper(kind: i32) -> String {
 // `ferra_free` is a no-op for arena blocks — the compiler
 // is short-lived, so arena pages leak until exit. When the
 // current page is full a fresh 4 KiB page is mmap'd.
-// Single-threaded programs only (Ferra has no threads).
+// Multithreaded programs (v1.2/v1.3) use the thread, mutex
+// and channel helpers below (`ferra_thread_spawn` /
+// `ferra_thread_join`, `ferra_mutex_new` / `lock` /
+// `unlock`, `ferra_channel_*`, `ferra_futex_wait` /
+// `ferra_futex_wake`). Process exit uses `exit_group`
+// (231) so a panic or `_start` return terminates every
+// thread; only the thread trampoline (inline in
+// `ferra_thread_spawn`) keeps `exit` (60).
 // Mirrors `emit_alloc` in `src/elf.rs`.
 //
 // B9 freelist: single-page (4096-byte) blocks are cached
@@ -502,7 +518,8 @@ pub fn runtime_char_case(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i3
 }
 
 // A panic helper: write `len` bytes of `data` to stderr,
-// then exit 101.
+// then exit 101 via `exit_group` (231) so every thread in
+// the process terminates with the process.
 pub fn runtime_panic(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>, sym: &str, data: &str, len: i32) {
     x86_sym_add(&mut *sn, &mut *so, &*code, sym);
     x86_mov_imm32_reg(&mut *code, X86_RAX, 1);
@@ -510,7 +527,7 @@ pub fn runtime_panic(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, 
     x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RSI, data);
     x86_mov_imm32_reg(&mut *code, X86_RDX, len);
     x86_syscall(&mut *code);
-    x86_mov_imm32_reg(&mut *code, X86_RAX, 60);
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 231);
     x86_mov_imm32_reg(&mut *code, X86_RDI, 101);
     x86_syscall(&mut *code);
 }
@@ -1426,6 +1443,547 @@ pub fn runtime_read_to_string(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut V
 
 // Emit every runtime helper, in the same order as
 // `emit_runtime` in `src/elf.rs`.
+// v1.2/v1.3: `ferra_futex_wait(box in %rdi, offset in
+// %rsi, expected in %rdx)` — `futex` FUTEX_WAIT on the word
+// at `box + offset`. Mirrors `emit_futex_wait` in
+// `src/elf.rs` (Linux only; the Ferra compiler has no
+// Windows target).
+pub fn runtime_futex_wait(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_futex_wait");
+    let bs = vec![72, 141, 60, 55];
+    x86_raw(&mut *code, &bs);
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 202);
+    let bs2 = vec![49, 246];
+    x86_raw(&mut *code, &bs2);
+    let bs3 = vec![69, 49, 210];
+    x86_raw(&mut *code, &bs3);
+    x86_syscall(&mut *code);
+    x86_ret(&mut *code);
+}
+
+// v1.2/v1.3: `ferra_futex_wake(box in %rdi, offset in
+// %rsi, count in %rdx)` — wake `count` waiters on the word
+// at `box + offset` (`futex` FUTEX_WAKE). Mirrors
+// `emit_futex_wake` in `src/elf.rs`.
+pub fn runtime_futex_wake(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_futex_wake");
+    let bs = vec![72, 141, 60, 55];
+    x86_raw(&mut *code, &bs);
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 202);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 1);
+    let bs2 = vec![69, 49, 210];
+    x86_raw(&mut *code, &bs2);
+    x86_syscall(&mut *code);
+    x86_ret(&mut *code);
+}
+
+// v1.2: `ferra_mutex_new(value in %rdi) -> %rax`: allocate
+// a mutex box `[lock:8][value:8]` (lock word 0 = free) and
+// store the value. Mirrors `emit_mutex_new` in
+// `src/elf.rs`.
+pub fn runtime_mutex_new(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_mutex_new");
+    x86_push_reg(&mut *code, X86_RBX);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RBX);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 16);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_oom");
+    x86_mem_base(&mut *code, 199, -1, 0, X86_RAX, 0);
+    x86_u32(&mut *code, 0);
+    x86_mem_base(&mut *code, 137, -1, X86_RBX, X86_RAX, 8);
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_ret(&mut *code);
+}
+
+// v1.2: `ferra_mutex_lock(box in %rdi) -> %rax`: acquire
+// the lock word at offset 0 and return the box (the guard
+// IS the box pointer, so the caller reads the protected
+// value at offset 8). Spin with a locked `xchg` (an atomic
+// read-modify-write, and a full barrier), with a `pause` in
+// the spin loop. Mirrors `emit_mutex_lock` in `src/elf.rs`.
+pub fn runtime_mutex_lock(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_mutex_lock");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "ml_spin");
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 1);
+    let bs = vec![135, 7];
+    x86_raw(&mut *code, &bs);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ml_done");
+    let bs2 = vec![243, 144];
+    x86_raw(&mut *code, &bs2);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ml_spin");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "ml_done");
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX);
+    x86_ret(&mut *code);
+}
+
+// v1.2: `ferra_mutex_unlock(box in %rdi)`: release the
+// lock — a locked exchange of 0 (a full barrier, so the
+// holder's writes to the protected value are visible to the
+// next holder). A null pointer is a no-op (a moved-from
+// guard slot is zeroed by its `Drop`, so a repeated drop is
+// harmless). Mirrors `emit_mutex_unlock` in `src/elf.rs`.
+pub fn runtime_mutex_unlock(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_mutex_unlock");
+    x86_rr(&mut *code, 133, -1, X86_RDI, X86_RDI);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "mu_done");
+    let bs = vec![49, 192];
+    x86_raw(&mut *code, &bs);
+    let bs2 = vec![135, 7];
+    x86_raw(&mut *code, &bs2);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "mu_done");
+    x86_ret(&mut *code);
+}
+
+// v1.2: `ferra_thread_spawn(fn_ptr in %rdi, arg in %rsi)
+// -> %rax`: clone a thread in the same thread group with
+// a fresh 8 MiB stack, returning a handle box
+// `[done:8][stack_ptr:8][result:8]`. The child runs the
+// trampoline inline below: it calls the thread function
+// with the argument, stores the return value in the handle
+// box, sets the `done` flag, futex-wakes any joiner, and
+// exits just that thread. The parent gets the handle.
+// Clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11 (via
+// `ferra_alloc` and the `clone` syscall); preserves
+// rbx/r12–r14 for the caller — and the child reads the
+// function, argument and handle out of r12/r13/r14, which
+// the `clone` syscall preserves (it clobbers only rax, rcx
+// and r11). Mirrors `emit_thread_spawn` in `src/elf.rs`.
+// The child exit uses `exit` (60), NOT `exit_group`: it
+// terminates only the calling thread of a CLONE_THREAD
+// group. The futex wake is intentionally an INLINE syscall,
+// not a `call ferra_futex_wake`: the child must not touch
+// its stack after setting `done = 1`, because the joiner
+// may free the 8 MiB stack at any moment after that — a
+// `call` would push a return address onto the freed stack
+// and segfault.
+pub fn runtime_thread_spawn(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_thread_spawn");
+    x86_push_reg(&mut *code, X86_RBX);
+    x86_push_reg(&mut *code, X86_R12);
+    x86_push_reg(&mut *code, X86_R13);
+    x86_push_reg(&mut *code, X86_R14);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_R12);
+    x86_rr(&mut *code, 137, -1, X86_RSI, X86_R13);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 24);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_oom");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_R14);
+    x86_mem_base(&mut *code, 199, -1, 0, X86_RAX, 0);
+    x86_u32(&mut *code, 0);
+    x86_mem_base(&mut *code, 199, -1, 0, X86_RAX, 16);
+    x86_u32(&mut *code, 0);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 8388608);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_oom");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RBX);
+    x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_RAX, -8);
+    x86_mem_base(&mut *code, 141, -1, X86_RAX, X86_RAX, -8);
+    x86_rr(&mut *code, 1, -1, X86_RCX, X86_RAX);
+    x86_mem_base(&mut *code, 137, -1, X86_RBX, X86_R14, 8);
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RSI);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 331520);
+    let bs = vec![49, 210];
+    x86_raw(&mut *code, &bs);
+    let bs2 = vec![69, 49, 210];
+    x86_raw(&mut *code, &bs2);
+    let bs3 = vec![69, 49, 192];
+    x86_raw(&mut *code, &bs3);
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 56);
+    x86_syscall(&mut *code);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "ferra_panic_oom");
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ts_child");
+    x86_rr(&mut *code, 137, -1, X86_R14, X86_RAX);
+    x86_pop_reg(&mut *code, X86_R14);
+    x86_pop_reg(&mut *code, X86_R13);
+    x86_pop_reg(&mut *code, X86_R12);
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "ts_child");
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    let bs4 = vec![73, 255, 212];
+    x86_raw(&mut *code, &bs4);
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_R14, 16);
+    x86_mem_base(&mut *code, 199, -1, 0, X86_R14, 0);
+    x86_u32(&mut *code, 1);
+    x86_rr(&mut *code, 137, -1, X86_R14, X86_RDI);
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 202);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 1);
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 1);
+    let bs5 = vec![69, 49, 210];
+    x86_raw(&mut *code, &bs5);
+    x86_syscall(&mut *code);
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 60);
+    let bs6 = vec![49, 255];
+    x86_raw(&mut *code, &bs6);
+    x86_syscall(&mut *code);
+}
+
+// v1.2: `ferra_thread_join(handle in %rdi) -> %rax`:
+// block until the thread sets the handle's `done` flag —
+// `FUTEX_WAIT` on that word with expected value 0,
+// re-checking after every wakeup — then read the result,
+// unmap the thread stack, free the handle box, and return
+// the value. Mirrors `emit_thread_join` in `src/elf.rs`.
+pub fn runtime_thread_join(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_thread_join");
+    x86_push_reg(&mut *code, X86_RBX);
+    x86_push_reg(&mut *code, X86_R13);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_R13);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "tj_loop");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 0);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "tj_done");
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    let bs = vec![49, 246];
+    x86_raw(&mut *code, &bs);
+    let bs2 = vec![49, 210];
+    x86_raw(&mut *code, &bs2);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_futex_wait");
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "tj_loop");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "tj_done");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 16);
+    x86_push_reg(&mut *code, X86_RAX);
+    x86_mem_base(&mut *code, 139, -1, X86_RDI, X86_R13, 8);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_pop_reg(&mut *code, X86_RAX);
+    x86_pop_reg(&mut *code, X86_R13);
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_ret(&mut *code);
+}
+
+// v1.3: `ferra_channel_new(cap in %rdi) -> %rax`:
+// allocate one channel box — `[lock:8][cap:8][head:8]
+// [tail:8][len:8][senders:8][closed:8][empty_seq:8]
+// [full_seq:8][ring: 8*cap]` — and initialise every word
+// explicitly (`senders = 1`, everything else 0, ring slots
+// 0). The arena/freelist allocator does NOT zero reused
+// memory, so no word may be left uninitialised. `cap <= 0`
+// panics (`ferra_panic_chan_cap`). The size `72 + 8 * cap`
+// is computed in 64 bits, so a huge cap fails in
+// `ferra_alloc` (OOM panic) rather than overflowing.
+// Mirrors `emit_channel_new` in `src/elf.rs`.
+pub fn runtime_channel_new(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_channel_new");
+    x86_rr(&mut *code, 133, -1, X86_RDI, X86_RDI);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JLE, "ferra_panic_chan_cap");
+    x86_push_reg(&mut *code, X86_RBX);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RBX);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX);
+    x86_shift_imm8(&mut *code, 4, X86_RAX, 3);
+    x86_imm8_reg(&mut *code, 0, X86_RAX, 72);
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_oom");
+    x86_mem_base(&mut *code, 199, -1, 0, X86_RAX, 0);
+    x86_u32(&mut *code, 0);
+    x86_mem_base(&mut *code, 137, -1, X86_RBX, X86_RAX, 8);
+    x86_mem_base(&mut *code, 199, -1, 0, X86_RAX, 16);
+    x86_u32(&mut *code, 0);
+    x86_mem_base(&mut *code, 199, -1, 0, X86_RAX, 24);
+    x86_u32(&mut *code, 0);
+    x86_mem_base(&mut *code, 199, -1, 0, X86_RAX, 32);
+    x86_u32(&mut *code, 0);
+    x86_mem_base(&mut *code, 199, -1, 0, X86_RAX, 40);
+    x86_u32(&mut *code, 1);
+    x86_mem_base(&mut *code, 199, -1, 0, X86_RAX, 48);
+    x86_u32(&mut *code, 0);
+    x86_mem_base(&mut *code, 199, -1, 0, X86_RAX, 56);
+    x86_u32(&mut *code, 0);
+    x86_mem_base(&mut *code, 199, -1, 0, X86_RAX, 64);
+    x86_u32(&mut *code, 0);
+    let bs = vec![76, 141, 128, 72, 0, 0, 0];
+    x86_raw(&mut *code, &bs);
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RCX);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "cn_zero");
+    x86_mem_base(&mut *code, 199, -1, 0, X86_R8, 0);
+    x86_u32(&mut *code, 0);
+    x86_imm8_reg(&mut *code, 0, X86_R8, 8);
+    x86_reg_op(&mut *code, 255, -1, 1, X86_RCX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "cn_zero");
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_ret(&mut *code);
+}
+
+// v1.3: `ferra_channel_send(box in %rdi, value in %rsi)`:
+// enqueue `value` (blocking while the queue is full).
+// Check order is load-bearing: `closed == 1` panics first
+// (even when the queue has space), then `len < cap`
+// enqueues. The box lock is `ferra_mutex_lock` /
+// `ferra_mutex_unlock` (the lock word is at offset 0, like
+// a mutex box); the lock is never held across the futex
+// wait. Mirrors `emit_channel_send` in `src/elf.rs`.
+pub fn runtime_channel_send(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_channel_send");
+    x86_push_reg(&mut *code, X86_RBX);
+    x86_push_reg(&mut *code, X86_R13);
+    x86_push_reg(&mut *code, X86_R14);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_R13);
+    x86_rr(&mut *code, 137, -1, X86_RSI, X86_R14);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "cs_loop");
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_lock");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "cs_check");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 48);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "cs_closed");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 32);
+    x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_R13, 8);
+    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "cs_full");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 24);
+    x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_R13, 8);
+    let bs = vec![49, 210];
+    x86_raw(&mut *code, &bs);
+    x86_reg_op(&mut *code, 247, -1, 6, X86_RCX);
+    x86_shift_imm8(&mut *code, 4, X86_RDX, 3);
+    x86_rr(&mut *code, 1, -1, X86_R13, X86_RDX);
+    x86_imm8_reg(&mut *code, 0, X86_RDX, 72);
+    x86_mem_base(&mut *code, 137, -1, X86_R14, X86_RDX, 0);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 24);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX);
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_R13, 24);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 32);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX);
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_R13, 32);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 56);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX);
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_R13, 56);
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_unlock");
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 56);
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 1);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_futex_wake");
+    x86_pop_reg(&mut *code, X86_R14);
+    x86_pop_reg(&mut *code, X86_R13);
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "cs_full");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 64);
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RBX);
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_unlock");
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 64);
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDX);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_futex_wait");
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "cs_loop");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "cs_closed");
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_unlock");
+    x86_jmp_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_panic_chan_closed");
+}
+
+// v1.3: `ferra_channel_recv(box in %rdi) -> %rax`:
+// dequeue a value (blocking while the queue is empty) and
+// return the `Option<T>` box itself (`[tag:8][payload:8]`,
+// tag 1 = `Some`, tag 0 = `None`), built by
+// `ferra_enum_new`. Check order is load-bearing: `len > 0`
+// drains BEFORE the `senders == 0` close check, so values
+// sent before close are not lost. Mirrors
+// `emit_channel_recv` in `src/elf.rs`.
+pub fn runtime_channel_recv(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_channel_recv");
+    x86_push_reg(&mut *code, X86_RBX);
+    x86_push_reg(&mut *code, X86_R13);
+    x86_push_reg(&mut *code, X86_R14);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_R13);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "cr_loop");
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_lock");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "cr_check");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 32);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "cr_dequeue");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 40);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "cr_none");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 56);
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RBX);
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_unlock");
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 56);
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDX);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_futex_wait");
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "cr_loop");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "cr_dequeue");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 16);
+    x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_R13, 8);
+    let bs = vec![49, 210];
+    x86_raw(&mut *code, &bs);
+    x86_reg_op(&mut *code, 247, -1, 6, X86_RCX);
+    x86_shift_imm8(&mut *code, 4, X86_RDX, 3);
+    x86_rr(&mut *code, 1, -1, X86_R13, X86_RDX);
+    x86_imm8_reg(&mut *code, 0, X86_RDX, 72);
+    x86_mem_base(&mut *code, 139, -1, X86_R14, X86_RDX, 0);
+    x86_mem_base(&mut *code, 199, -1, 0, X86_RDX, 0);
+    x86_u32(&mut *code, 0);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 16);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX);
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_R13, 16);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 32);
+    x86_reg_op(&mut *code, 255, -1, 1, X86_RAX);
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_R13, 32);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_R13, 64);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX);
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_R13, 64);
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_unlock");
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 64);
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 1);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_futex_wake");
+    x86_rr(&mut *code, 137, -1, X86_R14, X86_RSI);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 1);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
+    x86_pop_reg(&mut *code, X86_R14);
+    x86_pop_reg(&mut *code, X86_R13);
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "cr_none");
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_unlock");
+    let bs2 = vec![49, 246];
+    x86_raw(&mut *code, &bs2);
+    let bs3 = vec![49, 255];
+    x86_raw(&mut *code, &bs3);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
+    x86_pop_reg(&mut *code, X86_R14);
+    x86_pop_reg(&mut *code, X86_R13);
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_ret(&mut *code);
+}
+
+// v1.3: `ferra_channel_clone_sender(box in %rdi) ->
+// %rax`: increment the sender count under the box lock and
+// return the same box. No closed check: cloning after the
+// receiver dropped is harmless — the later send panics as
+// usual. The box stays in `%rdi` throughout
+// (`ferra_mutex_lock` / `ferra_mutex_unlock` preserve it).
+// Mirrors `emit_channel_clone_sender` in `src/elf.rs`.
+pub fn runtime_channel_clone_sender(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_channel_clone_sender");
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_lock");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, 40);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX);
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RDI, 40);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_unlock");
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX);
+    x86_ret(&mut *code);
+}
+
+// v1.3: `ferra_channel_sender_drop(box in %rdi)`:
+// decrement the sender count under the box lock; when the
+// last sender drops, bump `empty_seq` and wake a blocked
+// receiver; free the box when it also observes `senders ==
+// 0 && closed == 1`. A null pointer is a no-op (a
+// moved-from sender slot is zeroed by its `Drop`).
+// Mirrors `emit_channel_sender_drop` in `src/elf.rs`. NOTE:
+// the closed-check jump is `CC_JNE` (closed == 1 -> free);
+// the Rust v1.3 implementation originally had `CC_JE`
+// here, which freed the box while senders were still live
+// — see V1.3.md §9.
+pub fn runtime_channel_sender_drop(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_channel_sender_drop");
+    x86_rr(&mut *code, 133, -1, X86_RDI, X86_RDI);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "csd_done");
+    x86_push_reg(&mut *code, X86_RBX);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RBX);
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_lock");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RBX, 40);
+    x86_reg_op(&mut *code, 255, -1, 1, X86_RAX);
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RBX, 40);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "csd_unlock");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RBX, 56);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX);
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RBX, 56);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RBX, 48);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "csd_free");
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_unlock");
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDI);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 56);
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 1);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_futex_wake");
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "csd_free");
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_unlock");
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDI);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 56);
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 1);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_futex_wake");
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "csd_unlock");
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_unlock");
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "csd_done");
+    x86_ret(&mut *code);
+}
+
+// v1.3: `ferra_channel_receiver_drop(box in %rdi)`: set
+// the box's `closed` flag, bump `full_seq`, wake ALL
+// blocked senders (no further `recv` will ever happen, so
+// waking one would hang the rest), and free the box when it
+// also observes `senders == 0`. A null pointer is a no-op.
+// Mirrors `emit_channel_receiver_drop` in `src/elf.rs`.
+pub fn runtime_channel_receiver_drop(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_channel_receiver_drop");
+    x86_rr(&mut *code, 133, -1, X86_RDI, X86_RDI);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "crd_done");
+    x86_push_reg(&mut *code, X86_RBX);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RBX);
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_lock");
+    x86_mem_base(&mut *code, 199, -1, 0, X86_RBX, 48);
+    x86_u32(&mut *code, 1);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RBX, 64);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX);
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RBX, 64);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RBX, 40);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "crd_wake");
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_unlock");
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDI);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 64);
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 2147483647);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_futex_wake");
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "crd_wake");
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_mutex_unlock");
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDI);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 64);
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 2147483647);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_futex_wake");
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "crd_done");
+    x86_ret(&mut *code);
+}
+
 pub fn runtime_emit(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
     runtime_alloc(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_free(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
@@ -1467,6 +2025,21 @@ pub fn runtime_emit(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, f
     runtime_set_executable(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_args(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_read_to_string(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_futex_wait(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_futex_wake(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_mutex_new(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_mutex_lock(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_mutex_unlock(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_thread_spawn(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_thread_join(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_channel_new(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_channel_send(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_channel_recv(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_channel_clone_sender(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_channel_sender_drop(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_channel_receiver_drop(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_panic(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_panic_chan_closed", ".Lferra_chan_closed", 23);
+    runtime_panic(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_panic_chan_cap", ".Lferra_chan_cap", 34);
     runtime_panic(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_panic_index", ".Lferra_index", 20);
     runtime_panic(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_panic_oom", ".Lferra_oom", 14);
 }

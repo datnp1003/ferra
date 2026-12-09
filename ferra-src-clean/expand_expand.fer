@@ -929,6 +929,13 @@ fn expand_rewrite_stmt(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String
         if v >= 0 {
             expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind);
         }
+    } else if kind == AST_STMT_LET_TUPLE {
+        // v1.3: tuple destructuring — rewrite the value only
+        // (the names are plain identifiers, not expressions).
+        let v = exp_a(&mut *nd, stmt);
+        if v >= 0 {
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind);
+        }
     } else if kind == AST_STMT_RETURN {
         let v = exp_a(&mut *nd, stmt);
         if v >= 0 {

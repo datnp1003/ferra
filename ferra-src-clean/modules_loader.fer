@@ -417,7 +417,7 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
             || kind == AST_EXPR_INDEX || kind == AST_EXPR_FIELD || kind == AST_EXPR_IF
             || kind == AST_EXPR_WHILE || kind == AST_EXPR_FOR || kind == AST_EXPR_MATCH
             || kind == AST_EXPR_CAST || kind == AST_EXPR_TRY || kind == AST_EXPR_RANGE
-            || kind == AST_STMT_LET || kind == AST_STMT_RETURN || kind == AST_STMT_EXPR
+            || kind == AST_STMT_LET || kind == AST_STMT_LET_TUPLE || kind == AST_STMT_RETURN || kind == AST_STMT_EXPR
             || kind == AST_STMT_ASSIGN || kind == AST_TYPE_REF || kind == AST_TYPE_ARRAY
             || kind == AST_TYPE_SLICE || kind == AST_ITEM_CONST || kind == AST_ITEM_IMPL
             || kind == AST_ITEM_FN || kind == AST_ITEM_TRAIT_METHOD {
@@ -429,7 +429,7 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
         // `b`: node index.
         if kind == AST_EXPR_BINARY || kind == AST_EXPR_INDEX || kind == AST_EXPR_IF
             || kind == AST_EXPR_RANGE || kind == AST_EXPR_CAST || kind == AST_STMT_LET
-            || kind == AST_STMT_ASSIGN || kind == AST_ITEM_CONST {
+            || kind == AST_STMT_LET_TUPLE || kind == AST_STMT_ASSIGN || kind == AST_ITEM_CONST {
             let b = nd[base + 5];
             if b >= 0 {
                 nd[base + 5] = b + n0;

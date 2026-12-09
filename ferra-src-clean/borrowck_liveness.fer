@@ -504,6 +504,25 @@ fn bc_live_stmt_preamble(p: &Program, bc: &mut Vec<i32>, stmt: i32) {
 fn bc_live_check_block(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>, origins: &mut Vec<i32>, start: i32, len: i32) {
     bc_push_scope(&mut *bc);
     bc_live_check_stmts(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  start,  len);
+    // v1.2: a `MutexGuard` variable's loan must live until the end
+    // of its scope (the IR unlocks a guard at scope end, not at
+    // last use), so extend its liveness to the current statement
+    // sequence.
+    let d = bc[BC_DEPTH];
+    let mut s = 0;
+    while s < bc[BC_SCOPE_LEN] {
+        if scopes[s * BC_SCOPE_STRIDE + 2] == d {
+            let gid = scopes[s * BC_SCOPE_STRIDE + 1];
+            let gty = vars[gid * BC_VAR_STRIDE + BC_VAR_TY];
+            if tc_info_ty_kind(info, gty) == TY_NAMED {
+                let nm = tc_info_ty_named_name(info, gty);
+                if nm == "MutexGuard" {
+                    live[gid] = bc[BC_SEQ];
+                }
+            }
+        }
+        s += 1;
+    }
     bc_scopes_pop(&mut *bc, &mut *scopes);
 }
 
@@ -522,6 +541,27 @@ fn bc_live_check_stmts(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname
                 bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  value);
             }
             bc_bind(&mut *bc, &mut *scopes,  name_ss,  id);
+        } else if kind == AST_STMT_LET_TUPLE {
+            let lst = ast_lst(&p.nodes, stmt);
+            let llen = ast_llen(&p.nodes, stmt);
+            let mut ids: Vec<i32> = Vec::new();
+            let mut j = 0;
+            while j < llen {
+                let name_ss = p.children[lst + j];
+                let id = bc_declare_unbound(p,  info, &mut *bc,  fname, &mut *vars, &mut *origins,  name_ss);
+                live.push(0);
+                ids.push(id);
+                j += 1;
+            }
+            let value = ast_a(&p.nodes, stmt);
+            if value >= 0 {
+                bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  value);
+            }
+            let mut m = 0;
+            while m < llen {
+                bc_bind(&mut *bc, &mut *scopes,  p.children[lst + m],  ids[m]);
+                m += 1;
+            }
         } else if kind == AST_STMT_RETURN {
             let e = ast_a(&p.nodes, stmt);
             if e >= 0 {

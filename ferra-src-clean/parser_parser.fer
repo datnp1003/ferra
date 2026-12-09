@@ -1339,6 +1339,57 @@ pub fn parse_stmt(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut 
             parse_advance(t, &mut *st);
             mutable = 1;
         }
+        // v1.3: `let (a, b) = expr;` destructures a tuple
+        // (mirrors `src/parser.rs`).
+        if parse_peek_code(t, &mut *st) == 73 {
+            parse_advance(t, &mut *st);
+            if parse_peek_code(t, &mut *st) == 74 {
+                parse_err(t, &mut *st, &mut *ss, "tuple pattern `let () = ...` is empty; bind at least one name".to_string());
+                return -1;
+            }
+            let mut names: Vec<i32> = Vec::new();
+            while st[AST_ST_OK] == 1 {
+                let n = parse_expect_ident(t, &mut *st, &mut *ss);
+                if n < 0 {
+                    return -1;
+                }
+                names.push(n);
+                if parse_peek_code(t, &mut *st) == 69 {
+                    parse_advance(t, &mut *st);
+                    if parse_peek_code(t, &mut *st) == 74 {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if !parse_expect(t, &mut *st, &mut *ss, 74, "')'") {
+                return -1;
+            }
+            let mut ty = -1;
+            if parse_peek_code(t, &mut *st) == 70 {
+                parse_advance(t, &mut *st);
+                ty = parse_type(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+                if ty < 0 {
+                    return -1;
+                }
+            }
+            if parse_peek_code(t, &mut *st) != 45 {
+                parse_err(t, &mut *st, &mut *ss, "expected '=' in `let (a, b) = ...`".to_string());
+                return -1;
+            }
+            parse_advance(t, &mut *st);
+            let value = parse_expr(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+            if value < 0 {
+                return -1;
+            }
+            if !parse_expect(t, &mut *st, &mut *ss, 72, "';'") {
+                return -1;
+            }
+            let names_start = ast_ch_append(&mut *ch, &names);
+            let names_len = names.len();
+            return ast_node_new(&mut *nd, AST_STMT_LET_TUPLE, -1, mutable, -1, value, ty, -1, -1, names_start, names_len, stmt_line, stmt_col);
+        }
         let name = parse_expect_ident(t, &mut *st, &mut *ss);
         if name < 0 {
             return -1;

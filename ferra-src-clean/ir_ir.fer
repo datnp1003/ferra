@@ -96,6 +96,15 @@ pub const IR_TY_ENUM: i32 = 15;
 // v1.1 (floats): `f32` and `f64` share one IrTy (f64 bits in
 // one slot); see `ir_ty_float`.
 pub const IR_TY_FLOAT: i32 = 16;
+// v1.2/v1.3 (threads/channels): single-slot wrapper types
+// around one inner type index (slot `a`), mirroring
+// `IrTy::Mutex` / `Guard` / `Handle` / `Sender` /
+// `Receiver` in `src/ir.rs`.
+pub const IR_TY_MUTEX: i32 = 17;
+pub const IR_TY_GUARD: i32 = 18;
+pub const IR_TY_HANDLE: i32 = 19;
+pub const IR_TY_SENDER: i32 = 20;
+pub const IR_TY_RECEIVER: i32 = 21;
 
 // ---------- IrBinOp codes ----------
 
@@ -148,6 +157,14 @@ pub const IR_DROP_VEC: i32 = 2;
 pub const IR_DROP_SLICE: i32 = 3;
 pub const IR_DROP_ENUM: i32 = 4;
 pub const IR_DROP_VECSTR: i32 = 5;
+// v1.2/v1.3 (threads/channels): dropping a guard unlocks
+// its mutex; dropping a sender/receiver decrements the
+// channel's sender count / closes it (see
+// `ferra_mutex_unlock`, `ferra_channel_sender_drop`,
+// `ferra_channel_receiver_drop` in `codegen_runtime.fer`).
+pub const IR_DROP_GUARD: i32 = 6;
+pub const IR_DROP_SENDER: i32 = 7;
+pub const IR_DROP_RECEIVER: i32 = 8;
 
 // ---------- PrintKind codes ----------
 
@@ -264,6 +281,11 @@ pub const IR_FLOATCONST: i32 = 40;
 pub const IR_INTTOFLOAT: i32 = 41;
 pub const IR_FLOATTOINT: i32 = 42;
 pub const IR_FLOATTOFLOAT: i32 = 43;
+// v1.2/v1.3 (threads): `FnAddr` loads the address of a named
+// function into a temp (for `std::thread::spawn`); slot `a`
+// is an index into the `call_names` table, exactly like
+// `IR_CALL`.
+pub const IR_FNADDR: i32 = 44;
 
 // ---------- IrFn meta ----------
 //
@@ -348,6 +370,28 @@ pub fn ir_ty_map(irt: &mut Vec<i32>, inner: i32) -> i32 {
 
 pub fn ir_ty_slice(irt: &mut Vec<i32>, inner: i32) -> i32 {
     return ir_ty_new(&mut *irt, IR_TY_SLICE, inner, -1, -1, -1);
+}
+
+// v1.2/v1.3 (threads/channels): the five single-slot
+// wrapper types; the inner type lives in slot `a`.
+pub fn ir_ty_mutex(irt: &mut Vec<i32>, inner: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_MUTEX, inner, -1, -1, -1);
+}
+
+pub fn ir_ty_guard(irt: &mut Vec<i32>, inner: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_GUARD, inner, -1, -1, -1);
+}
+
+pub fn ir_ty_handle(irt: &mut Vec<i32>, inner: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_HANDLE, inner, -1, -1, -1);
+}
+
+pub fn ir_ty_sender(irt: &mut Vec<i32>, inner: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_SENDER, inner, -1, -1, -1);
+}
+
+pub fn ir_ty_receiver(irt: &mut Vec<i32>, inner: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_RECEIVER, inner, -1, -1, -1);
 }
 
 pub fn ir_ty_option(irt: &mut Vec<i32>, inner: i32) -> i32 {
@@ -546,7 +590,13 @@ pub fn ir_ty_field_offsets(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> Vec<i32> 
 
 pub fn ir_ty_is_heap(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> bool {
     let k = ir_ty_kind(irt, t);
-    if k == IR_TY_STRING || k == IR_TY_BOX || k == IR_TY_VEC || k == IR_TY_SLICE || k == IR_TY_OPTION || k == IR_TY_RESULT || k == IR_TY_ENUM || k == IR_TY_MAP {
+    // v1.2/v1.3: a guard owns its mutex box, a sender/receiver
+    // owns its channel box (both heap, both dropped at scope
+    // end). A mutex is NOT heap here — `Mutex` values are
+    // never dropped by the compiler (leak by design, mirroring
+    // Rust `IrTy::Mutex`); a `JoinHandle` is not heap either
+    // (dropping it detaches the thread).
+    if k == IR_TY_STRING || k == IR_TY_BOX || k == IR_TY_VEC || k == IR_TY_SLICE || k == IR_TY_OPTION || k == IR_TY_RESULT || k == IR_TY_ENUM || k == IR_TY_MAP || k == IR_TY_GUARD || k == IR_TY_SENDER || k == IR_TY_RECEIVER {
         return true;
     }
     if k == IR_TY_STRUCT || k == IR_TY_TUPLE {
@@ -588,6 +638,17 @@ pub fn ir_ty_drop_kind(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> i32 {
     if k == IR_TY_OPTION || k == IR_TY_RESULT || k == IR_TY_ENUM {
         return IR_DROP_ENUM;
     }
+    // v1.2/v1.3: guard/sender/receiver drops (see the
+    // `IR_DROP_*` note above).
+    if k == IR_TY_GUARD {
+        return IR_DROP_GUARD;
+    }
+    if k == IR_TY_SENDER {
+        return IR_DROP_SENDER;
+    }
+    if k == IR_TY_RECEIVER {
+        return IR_DROP_RECEIVER;
+    }
     return -1;
 }
 
@@ -601,7 +662,7 @@ pub fn ir_ty_eq(irt: &Vec<i32>, irch: &Vec<i32>, a: i32, b: i32) -> bool {
     if ka == IR_TY_INT || ka == IR_TY_BOOL || ka == IR_TY_STR || ka == IR_TY_STRING || ka == IR_TY_UNIT || ka == IR_TY_FLOAT {
         return true;
     }
-    if ka == IR_TY_PTR || ka == IR_TY_BOX || ka == IR_TY_VEC || ka == IR_TY_MAP || ka == IR_TY_SLICE || ka == IR_TY_OPTION {
+    if ka == IR_TY_PTR || ka == IR_TY_BOX || ka == IR_TY_VEC || ka == IR_TY_MAP || ka == IR_TY_SLICE || ka == IR_TY_OPTION || ka == IR_TY_MUTEX || ka == IR_TY_GUARD || ka == IR_TY_HANDLE || ka == IR_TY_SENDER || ka == IR_TY_RECEIVER {
         return ir_ty_eq(irt, irch, ir_ty_a(irt, a), ir_ty_a(irt, b));
     }
     if ka == IR_TY_ARRAY {
@@ -735,6 +796,27 @@ pub fn ir_ty_to_string(irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, t: i3
         let err = ir_ty_to_string(irt, irch, iss, ir_ty_b(irt, t));
         return format!("Result<{}, {}>", ok, err);
     }
+    // v1.2/v1.3: the five thread/channel wrapper types.
+    if k == IR_TY_MUTEX {
+        let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("Mutex<{}>", inner);
+    }
+    if k == IR_TY_GUARD {
+        let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("MutexGuard<{}>", inner);
+    }
+    if k == IR_TY_HANDLE {
+        let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("JoinHandle<{}>", inner);
+    }
+    if k == IR_TY_SENDER {
+        let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("Sender<{}>", inner);
+    }
+    if k == IR_TY_RECEIVER {
+        let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("Receiver<{}>", inner);
+    }
     if k == IR_TY_STRUCT {
         let nm = ir_ty_name(irt, iss, t);
         let na = ir_ty_struct_nargs(irt, t);
@@ -835,6 +917,27 @@ pub fn ir_ty_mangle(irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, t: i32) 
         let ok = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
         let err = ir_ty_mangle(irt, irch, iss, ir_ty_b(irt, t));
         return format!("Result_{}_{}", ok, err);
+    }
+    // v1.2/v1.3: the five thread/channel wrapper types.
+    if k == IR_TY_MUTEX {
+        let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("Mutex_{}", inner);
+    }
+    if k == IR_TY_GUARD {
+        let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("MutexGuard_{}", inner);
+    }
+    if k == IR_TY_HANDLE {
+        let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("JoinHandle_{}", inner);
+    }
+    if k == IR_TY_SENDER {
+        let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("Sender_{}", inner);
+    }
+    if k == IR_TY_RECEIVER {
+        let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("Receiver_{}", inner);
     }
     if k == IR_TY_STRUCT || k == IR_TY_ENUM {
         let nm = ir_ty_name(irt, iss, t);
@@ -1080,6 +1183,16 @@ pub fn ir_drop_kind_str(kind: i32) -> String {
     if kind == IR_DROP_VECSTR {
         return "Vec<String>".to_string();
     }
+    // v1.2/v1.3: guard/sender/receiver drops.
+    if kind == IR_DROP_GUARD {
+        return "MutexGuard".to_string();
+    }
+    if kind == IR_DROP_SENDER {
+        return "Sender".to_string();
+    }
+    if kind == IR_DROP_RECEIVER {
+        return "Receiver".to_string();
+    }
     return format!("?drop{}", kind);
 }
 
@@ -1276,6 +1389,12 @@ pub fn ir_instr_to_string(ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<Strin
         }
         s.push_str(")");
         return s;
+    }
+    // v1.2/v1.3: `FnAddr` — slot `a` indexes `call_names`,
+    // exactly like `IR_CALL`.
+    if kind == IR_FNADDR {
+        let name = format!("{}", call_names[a]);
+        return format!("t{} = fnaddr {}", dest, name);
     }
     if kind == IR_PRINT {
         let mut fd = "stdout".to_string();

@@ -435,6 +435,284 @@ pub fn tc_info_ty_contains_ref(info: &ProgramInfo, t: i32) -> bool {
     return ty_contains_ref(&info.tys, &info.tych, t);
 }
 
+// ---------- Send / Sync / channel-payload predicates (v1.2/v1.3) ----------
+//
+// Whether a value of this type may be moved to another thread
+// (`Send`) or shared between threads behind a reference
+// (`Sync`) — mirrors `ty_is_send` / `ty_is_sync` in
+// `src/typecheck.rs`. Struct/enum fields are checked after
+// substituting the type arguments (generic structs); a bare
+// type parameter is never `Send`/`Sync`. The recursion is
+// depth-capped (16) so a recursive struct behind a `Box`
+// terminates instead of looping forever (the cap assumes
+// `Send`/`Sync`, matching the error-recovery leniency of the
+// Rust predicates for `!`/error types).
+pub fn tc_ty_is_send(tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &Vec<i32>, defs: &Vec<i32>, t: i32) -> bool {
+    return tc_ty_is_send_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, t, 0);
+}
+
+fn tc_ty_is_send_d(tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &Vec<i32>, defs: &Vec<i32>, t: i32, depth: i32) -> bool {
+    if depth > 16 {
+        return true;
+    }
+    let k = ty_kind(&*tys, t);
+    if k == TY_INT || k == TY_FLOAT || k == TY_BOOL || k == TY_CHAR || k == TY_STRING || k == TY_UNIT {
+        return true;
+    }
+    if k == TY_NEVER || k == TY_ERROR {
+        return true;
+    }
+    if k == TY_STR {
+        return false;
+    }
+    if k == TY_REF || k == TY_SLICE {
+        return false;
+    }
+    if k == TY_ARRAY || k == TY_VEC || k == TY_BOX || k == TY_RANGE {
+        let inner = ty_a(&*tys, t);
+        return tc_ty_is_send_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, inner, depth + 1);
+    }
+    if k == TY_TUPLE {
+        let n = ty_nargs(&*tys, t);
+        let mut i = 0;
+        while i < n {
+            let a = ty_arg(&*tys, &*tych, t, i);
+            if !tc_ty_is_send_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, a, depth + 1) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    if k == TY_NAMED {
+        let name = ty_named_name(&*tys, &*ss, t);
+        let n = ty_nargs(&*tys, t);
+        if name == "Mutex" || name == "JoinHandle" || name == "Sender" || name == "Receiver" || name == "Option" || name == "Result" || name == "HashMap" {
+            let mut i = 0;
+            while i < n {
+                let a = ty_arg(&*tys, &*tych, t, i);
+                if !tc_ty_is_send_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, a, depth + 1) {
+                    return false;
+                }
+                i += 1;
+            }
+            return true;
+        }
+        if name == "MutexGuard" {
+            return false;
+        }
+        // A user struct: every field must be `Send` after
+        // substituting the type arguments.
+        let sidx = tc_defs_find_by_name(&*defs, &*ss, TC_DEF_STRUCT, &name);
+        if sidx >= 0 {
+            let fstart = defs[sidx * TC_DEFS_STRIDE + 2];
+            let flen = defs[sidx * TC_DEFS_STRIDE + 3];
+            let tp_start = defs[sidx * TC_DEFS_STRIDE + 4];
+            let tp_len = defs[sidx * TC_DEFS_STRIDE + 5];
+            let mut subst: Vec<i32> = Vec::new();
+            let mut p = 0;
+            while p < tp_len && p < n {
+                subst.push(ch[tp_start + p]);
+                subst.push(ty_arg(&*tys, &*tych, t, p));
+                p += 1;
+            }
+            let mut j = 0;
+            while j < flen {
+                let fty = ch[fstart + j * 2 + 1];
+                let sty = ty_subst(&mut *tys, &mut *tych, &mut *ss, fty, &subst);
+                if !tc_ty_is_send_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, sty, depth + 1) {
+                    return false;
+                }
+                j += 1;
+            }
+            return true;
+        }
+        // A user enum: every variant payload must be `Send`.
+        let eidx = tc_defs_find_by_name(&*defs, &*ss, TC_DEF_ENUM, &name);
+        if eidx >= 0 {
+            let vstart = defs[eidx * TC_DEFS_STRIDE + 2];
+            let vlen = defs[eidx * TC_DEFS_STRIDE + 3];
+            let mut v = 0;
+            while v < vlen {
+                let fstart = ch[vstart + v * 3 + 1];
+                let flen = ch[vstart + v * 3 + 2];
+                let mut f = 0;
+                while f < flen {
+                    if !tc_ty_is_send_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, ch[fstart + f], depth + 1) {
+                        return false;
+                    }
+                    f += 1;
+                }
+                v += 1;
+            }
+            return true;
+        }
+        // A bare type parameter, or an unknown type (the
+        // checker rejects unknown types elsewhere):
+        // conservatively not `Send`.
+        return false;
+    }
+    return false;
+}
+
+// Whether `&T` may be shared between threads (`Sync`) —
+// mirrors `ty_is_sync` in `src/typecheck.rs`. It has no
+// enforcement site in v1.2/v1.3 (references cannot cross
+// threads at all) and is specified now so the predicates are
+// total.
+pub fn tc_ty_is_sync(tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &Vec<i32>, defs: &Vec<i32>, t: i32) -> bool {
+    return tc_ty_is_sync_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, t, 0);
+}
+
+fn tc_ty_is_sync_d(tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &Vec<i32>, defs: &Vec<i32>, t: i32, depth: i32) -> bool {
+    if depth > 16 {
+        return true;
+    }
+    let k = ty_kind(&*tys, t);
+    if k == TY_INT || k == TY_FLOAT || k == TY_BOOL || k == TY_CHAR || k == TY_STRING || k == TY_UNIT {
+        return true;
+    }
+    if k == TY_NEVER || k == TY_ERROR {
+        return true;
+    }
+    if k == TY_STR {
+        return false;
+    }
+    if k == TY_REF || k == TY_SLICE {
+        let inner = ty_a(&*tys, t);
+        return tc_ty_is_sync_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, inner, depth + 1);
+    }
+    if k == TY_ARRAY || k == TY_VEC || k == TY_BOX || k == TY_RANGE {
+        let inner = ty_a(&*tys, t);
+        return tc_ty_is_sync_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, inner, depth + 1);
+    }
+    if k == TY_TUPLE {
+        let n = ty_nargs(&*tys, t);
+        let mut i = 0;
+        while i < n {
+            let a = ty_arg(&*tys, &*tych, t, i);
+            if !tc_ty_is_sync_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, a, depth + 1) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    if k == TY_NAMED {
+        let name = ty_named_name(&*tys, &*ss, t);
+        let n = ty_nargs(&*tys, t);
+        if name == "Mutex" {
+            let mut i = 0;
+            while i < n {
+                let a = ty_arg(&*tys, &*tych, t, i);
+                if !tc_ty_is_send_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, a, depth + 1) {
+                    return false;
+                }
+                i += 1;
+            }
+            return true;
+        }
+        if name == "MutexGuard" || name == "JoinHandle" || name == "Sender" || name == "Receiver" {
+            return false;
+        }
+        if name == "Option" || name == "Result" || name == "HashMap" {
+            let mut i = 0;
+            while i < n {
+                let a = ty_arg(&*tys, &*tych, t, i);
+                if !tc_ty_is_sync_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, a, depth + 1) {
+                    return false;
+                }
+                i += 1;
+            }
+            return true;
+        }
+        let sidx = tc_defs_find_by_name(&*defs, &*ss, TC_DEF_STRUCT, &name);
+        if sidx >= 0 {
+            let fstart = defs[sidx * TC_DEFS_STRIDE + 2];
+            let flen = defs[sidx * TC_DEFS_STRIDE + 3];
+            let tp_start = defs[sidx * TC_DEFS_STRIDE + 4];
+            let tp_len = defs[sidx * TC_DEFS_STRIDE + 5];
+            let mut subst: Vec<i32> = Vec::new();
+            let mut p = 0;
+            while p < tp_len && p < n {
+                subst.push(ch[tp_start + p]);
+                subst.push(ty_arg(&*tys, &*tych, t, p));
+                p += 1;
+            }
+            let mut j = 0;
+            while j < flen {
+                let fty = ch[fstart + j * 2 + 1];
+                let sty = ty_subst(&mut *tys, &mut *tych, &mut *ss, fty, &subst);
+                if !tc_ty_is_sync_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, sty, depth + 1) {
+                    return false;
+                }
+                j += 1;
+            }
+            return true;
+        }
+        let eidx = tc_defs_find_by_name(&*defs, &*ss, TC_DEF_ENUM, &name);
+        if eidx >= 0 {
+            let vstart = defs[eidx * TC_DEFS_STRIDE + 2];
+            let vlen = defs[eidx * TC_DEFS_STRIDE + 3];
+            let mut v = 0;
+            while v < vlen {
+                let fstart = ch[vstart + v * 3 + 1];
+                let flen = ch[vstart + v * 3 + 2];
+                let mut f = 0;
+                while f < flen {
+                    if !tc_ty_is_sync_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, ch[fstart + f], depth + 1) {
+                        return false;
+                    }
+                    f += 1;
+                }
+                v += 1;
+            }
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+// The error message for a payload type that fails the (1)
+// reference -> (2) `Send` -> (3) single-slot checks, in that
+// order — or "" when the type may cross. Mirrors
+// `channel_payload_error` in `src/typecheck.rs` plus the
+// `spawn` argument/return wordings from the same file.
+// `context`: 0 = `spawn` argument, 1 = `spawn` return type,
+// 2 = channel payload.
+pub fn tc_payload_error(tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &Vec<i32>, defs: &Vec<i32>, t: i32, context: i32) -> String {
+    let ts = ty_to_string(&*tys, &*tych, &*ss, t);
+    if ty_contains_ref(&*tys, &*tych, t) {
+        if context == 0 {
+            return format!("cannot send a borrowed value to another thread: type `{}` contains a reference", ts);
+        }
+        if context == 1 {
+            return format!("cannot return a borrowed value from a thread: type `{}` contains a reference", ts);
+        }
+        return format!("cannot send a borrowed value through a channel: type `{}` contains a reference", ts);
+    }
+    if !tc_ty_is_send(&mut *tys, &mut *tych, &mut *ss, ch, defs, t) {
+        if context == 0 {
+            return format!("type `{}` is not Send and cannot be sent to another thread", ts);
+        }
+        if context == 1 {
+            return format!("type `{}` is not Send and cannot be returned from a thread", ts);
+        }
+        return format!("type `{}` is not Send and cannot be sent through a channel", ts);
+    }
+    if !ty_is_single_slot(&*tys, &*tych, &*ss, t) {
+        if context == 0 {
+            return format!("type `{}` cannot be sent to another thread: only single-slot values can cross a thread boundary", ts);
+        }
+        if context == 1 {
+            return format!("type `{}` cannot be returned from a thread: only single-slot values can cross a thread boundary", ts);
+        }
+        return format!("type `{}` cannot be sent through a channel: only single-slot values can be sent through a channel", ts);
+    }
+    return String::from("");
+}
+
 // Strip `&`/`Box` layers, or -1 for an unknown type.
 pub fn tc_info_ty_strip_refs(info: &ProgramInfo, t: i32) -> i32 {
     if t < 0 {
@@ -1134,6 +1412,75 @@ fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         args.push(value);
         return ty_named(&mut *tys, &mut *tych, &mut *ss, "HashMap", &args);
     }
+    // v1.2: `Mutex<T>` / `MutexGuard<T>` — the protected
+    // value must be an integer, `bool`, `char`, `f32`/`f64`
+    // or `String` (mirrors `ty_mutex_inner_ok`).
+    if name == "Mutex" || name == "MutexGuard" {
+        if llen != 1 {
+            let msg = format!("type `{}` takes 1 type argument, got {}", name, llen);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        let arg_node = p.children[lst];
+        let inner = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, arg_node);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_mutex_inner_ok(&*tys, inner) {
+            let inner_s = ty_to_string(&*tys, &*tych, &*ss, inner);
+            let msg = format!("type `{}<{}>` is not supported in v1.2: a mutex can only protect an integer, `bool`, `char`, `f32`/`f64` or `String` value", name, inner_s);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        let mut args: Vec<i32> = Vec::new();
+        args.push(inner);
+        return ty_named(&mut *tys, &mut *tych, &mut *ss, &name, &args);
+    }
+    // v1.2: `JoinHandle<T>` — `T` must be single-slot.
+    if name == "JoinHandle" {
+        if llen != 1 {
+            let msg = format!("type `JoinHandle` takes 1 type argument, got {}", llen);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        let arg_node = p.children[lst];
+        let inner = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, arg_node);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_is_single_slot(&*tys, &*tych, &*ss, inner) {
+            let inner_s = ty_to_string(&*tys, &*tych, &*ss, inner);
+            let msg = format!("type `JoinHandle<{}>` is not supported in v1.2: only single-slot values can cross a thread boundary", inner_s);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        let mut args: Vec<i32> = Vec::new();
+        args.push(inner);
+        return ty_named(&mut *tys, &mut *tych, &mut *ss, "JoinHandle", &args);
+    }
+    // v1.3: `Sender<T>` / `Receiver<T>` — `T` must contain
+    // no reference, be `Send`, and fit in one slot, checked
+    // in that order (mirrors `channel_payload_error`).
+    if name == "Sender" || name == "Receiver" {
+        if llen != 1 {
+            let msg = format!("type `{}` takes 1 type argument, got {}", name, llen);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        let arg_node = p.children[lst];
+        let inner = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, arg_node);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let perr = tc_payload_error(&mut *tys, &mut *tych, &mut *ss, ch, defs, inner, 2);
+        if perr != "" {
+            tc_fail(&mut *ck, &mut *em, p, ty_node, perr);
+            return tc_err_ty(&*ck);
+        }
+        let mut args: Vec<i32> = Vec::new();
+        args.push(inner);
+        return ty_named(&mut *tys, &mut *tych, &mut *ss, &name, &args);
+    }
     // A type parameter in scope resolves to a placeholder.
     if tc_tp_contains(&*ck, &*ch, name_ss) {
         if llen > 0 {
@@ -1830,6 +2177,82 @@ fn tc_check_stmt(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             }
         }
         tc_declare_var(&mut *ck, &mut *vars, &mut *vartypes, name_ss, vt, mutable);
+        return;
+    }
+    // v1.3: `let (a, b) = expr;` — the value must be a tuple
+    // of the same arity; each name is declared with its
+    // element's type. An annotation must be a tuple type of
+    // the same arity.
+    if kind == AST_STMT_LET_TUPLE {
+        let mutable = ast_ch(&p.nodes, stmt);
+        let ty_node = ast_b(&p.nodes, stmt);
+        let names_start = ast_lst(&p.nodes, stmt);
+        let names_len = ast_llen(&p.nodes, stmt);
+        let mut names_s = String::from("");
+        let mut i = 0;
+        while i < names_len {
+            if i > 0 {
+                names_s.push_str(", ");
+            }
+            let nm = format!("{}", p.strs[p.children[names_start + i]]);
+            names_s.push_str(&nm);
+            i += 1;
+        }
+        let mut ann = -1;
+        if ty_node >= 0 {
+            let a = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, tnames, ty_node);
+            if !tc_ok(&*ck) {
+                return;
+            }
+            ann = a;
+            if ty_contains_bare_str(&*tys, &*tych, ann) {
+                let ann_s = ty_to_string(&*tys, &*tych, &*ss, ann);
+                let msg = format!("type `{}` is unsized; use `&str` instead of `str`", ann_s);
+                tc_fail(&mut *ck, &mut *em, p, stmt, msg);
+                return;
+            }
+            if ty_kind(&*tys, ann) != TY_TUPLE || ty_nargs(&*tys, ann) != names_len {
+                let ann_s = ty_to_string(&*tys, &*tych, &*ss, ann);
+                let msg = format!("mismatched types in `let ({})`: expected a tuple of {} element(s), found `{}`", names_s, names_len, ann_s);
+                tc_fail(&mut *ck, &mut *em, p, stmt, msg);
+                return;
+            }
+        }
+        let value = ast_a(&p.nodes, stmt);
+        let vt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, value, ann);
+        if !tc_ok(&*ck) {
+            return;
+        }
+        if ann >= 0 {
+            if !ty_match_or_coerce(&*tys, &*tych, vt, ann) {
+                let ann_s = ty_to_string(&*tys, &*tych, &*ss, ann);
+                let vt_s = ty_to_string(&*tys, &*tych, &*ss, vt);
+                let msg = format!("mismatched types in `let ({})`: expected `{}`, found `{}`", names_s, ann_s, vt_s);
+                tc_fail(&mut *ck, &mut *em, p, stmt, msg);
+                return;
+            }
+        }
+        // Element types: from the value's tuple type, else
+        // from the annotation.
+        let mut elems_ty = -1;
+        if ty_kind(&*tys, vt) == TY_TUPLE && ty_nargs(&*tys, vt) == names_len {
+            elems_ty = vt;
+        } else if ann >= 0 {
+            elems_ty = ann;
+        } else {
+            let vt_s = ty_to_string(&*tys, &*tych, &*ss, vt);
+            let msg = format!("mismatched types in `let ({})`: expected a tuple of {} element(s), found `{}`", names_s, names_len, vt_s);
+            tc_fail(&mut *ck, &mut *em, p, stmt, msg);
+            return;
+        }
+        let mut j = 0;
+        while j < names_len {
+            let nm2 = format!("{}", p.strs[p.children[names_start + j]]);
+            let name_ss = ty_ss_intern(&mut *ss, &nm2);
+            let ety = ty_arg(&*tys, &*tych, elems_ty, j);
+            tc_declare_var(&mut *ck, &mut *vars, &mut *vartypes, name_ss, ety, mutable);
+            j += 1;
+        }
         return;
     }
     if kind == AST_STMT_RETURN {
@@ -2739,6 +3162,13 @@ pub fn tc_infer(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut 
             let tk = ty_kind(&*tys, t);
             if tk == TY_REF || tk == TY_BOX {
                 return ty_a(&*tys, t);
+            }
+            // v1.2: `*guard` has the mutex's protected value type.
+            if tk == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, t);
+                if nm == "MutexGuard" && ty_nargs(&*tys, t) == 1 {
+                    return ty_arg(&*tys, &*tych, t, 0);
+                }
             }
             if tk == TY_ERROR {
                 return tc_err_ty(&*ck);
@@ -4458,6 +4888,158 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             args.push(string_ty);
             return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
         }
+        // v1.2: `Mutex::new(v)` moves `v` into a mutex box.
+        // The protected type comes from the expected type
+        // (like `Box::new`); with no annotation it is inferred
+        // from `v`. Only integers, `bool`, `char`, `f32`/`f64`
+        // and `String` can be protected.
+        if name == "Mutex::new" {
+            if llen != 1 {
+                let msg = format!("`Mutex::new` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut inner_expected = -1;
+            if expected >= 0 && ty_kind(&*tys, expected) == TY_NAMED {
+                let ename = ty_named_name(&*tys, &*ss, expected);
+                if ename == "Mutex" && ty_nargs(&*tys, expected) == 1 {
+                    inner_expected = ty_arg(&*tys, &*tych, expected, 0);
+                }
+            }
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], inner_expected);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_mutex_inner_ok(&*tys, at) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("type `Mutex<{}>` is not supported in v1.2: a mutex can only protect an integer, `bool`, `char`, `f32`/`f64` or `String` value", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            args.push(at);
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Mutex", &args);
+        }
+        // v1.3: `std::sync::mpsc::channel(cap)` creates a
+        // bounded channel, returning the `(Sender<T>,
+        // Receiver<T>)` tuple. `T` comes from the expected
+        // type and defaults to `i32` when unconstrained (like
+        // `Vec::new` / `Mutex::new`); it is validated in the
+        // §4.4 order (reference -> `Send` -> single-slot).
+        if name == "std::sync::mpsc::channel" {
+            if llen != 1 {
+                let msg = format!("`std::sync::mpsc::channel` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut inner_expected = -1;
+            if expected >= 0 && ty_kind(&*tys, expected) == TY_TUPLE && ty_nargs(&*tys, expected) == 2 {
+                let first = ty_arg(&*tys, &*tych, expected, 0);
+                if ty_kind(&*tys, first) == TY_NAMED {
+                    let fname = ty_named_name(&*tys, &*ss, first);
+                    if fname == "Sender" && ty_nargs(&*tys, first) == 1 {
+                        inner_expected = ty_arg(&*tys, &*tych, first, 0);
+                    }
+                }
+            }
+            let i32_ty = ty_int(&mut *tys, TY_I32);
+            let cap_ty = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], i32_ty);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match_or_coerce(&*tys, &*tych, cap_ty, i32_ty) {
+                let cap_s = ty_to_string(&*tys, &*tych, &*ss, cap_ty);
+                let msg = format!("argument to `std::sync::mpsc::channel` has wrong type: expected `i32`, found `{}`", cap_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut inner = inner_expected;
+            if inner < 0 {
+                inner = ty_int(&mut *tys, TY_I32);
+            }
+            let perr = tc_payload_error(&mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, inner, 2);
+            if perr != "" {
+                tc_fail(&mut *ck, &mut *em, p, expr, perr);
+                return tc_err_ty(&*ck);
+            }
+            let mut elems: Vec<i32> = Vec::new();
+            let mut sargs: Vec<i32> = Vec::new();
+            sargs.push(inner);
+            let snd = ty_named(&mut *tys, &mut *tych, &mut *ss, "Sender", &sargs);
+            let mut rargs: Vec<i32> = Vec::new();
+            rargs.push(inner);
+            let rcv = ty_named(&mut *tys, &mut *tych, &mut *ss, "Receiver", &rargs);
+            elems.push(snd);
+            elems.push(rcv);
+            return ty_tuple(&mut *tys, &mut *tych, &elems);
+        }
+        // v1.2: `std::thread::spawn(f, arg)` spawns a thread
+        // running the free function `f` with the owned
+        // argument `arg`, returning a `JoinHandle<T>` where
+        // `T` is `f`'s return type. The argument must be
+        // `Send` and contain no reference at any depth; both
+        // the argument and the return type must fit in one
+        // 64-bit slot.
+        if name == "std::thread::spawn" {
+            if llen != 2 {
+                let msg = format!("`std::thread::spawn` takes 2 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let arg0 = p.children[lst];
+            if ast_kind(&p.nodes, arg0) != AST_EXPR_IDENT {
+                let msg = "`std::thread::spawn` expects a function name as its first argument".to_string();
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let fname = program_node_text(p, arg0);
+            let fname_ss = ty_ss_intern(&mut *ss, &fname);
+            let fidx = tc_defs_find(&*defs, TC_DEF_FN, fname_ss);
+            if fidx < 0 {
+                let msg = format!("thread function `{}` not found", fname);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let tp_len = defs[fidx * TC_DEFS_STRIDE + 6];
+            if tp_len > 0 {
+                let msg = format!("thread function `{}` is generic; generic thread functions are not supported in v1.2", fname);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let pstart = defs[fidx * TC_DEFS_STRIDE + 2];
+            let nparams = defs[fidx * TC_DEFS_STRIDE + 3];
+            if nparams != 1 {
+                let msg = format!("thread function `{}` must take exactly 1 argument, got {}", fname, nparams);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let param_ty = ch[pstart + 0 * 2 + 1];
+            let ret_ty = defs[fidx * TC_DEFS_STRIDE + 4];
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + 1], param_ty);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match_or_coerce(&*tys, &*tych, at, param_ty) {
+                let param_s = ty_to_string(&*tys, &*tych, &*ss, param_ty);
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("argument to thread function `{}` has wrong type: expected `{}`, found `{}`", fname, param_s, at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let perr = tc_payload_error(&mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, at, 0);
+            if perr != "" {
+                tc_fail(&mut *ck, &mut *em, p, expr, perr);
+                return tc_err_ty(&*ck);
+            }
+            let rerr = tc_payload_error(&mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, ret_ty, 1);
+            if rerr != "" {
+                tc_fail(&mut *ck, &mut *em, p, expr, rerr);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            args.push(ret_ty);
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "JoinHandle", &args);
+        }
         let name_ss = ty_ss_intern(&mut *ss, &name);
         let fidx = tc_defs_find(&*defs, TC_DEF_FN, name_ss);
         if fidx >= 0 {
@@ -4546,6 +5128,118 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
     if callee_kind == AST_EXPR_FIELD {
         let mname = program_node_text(p, callee);
         let base = ast_a(&p.nodes, callee);
+        // v1.2: `m.lock()` spins until the mutex is free and
+        // returns a `MutexGuard<T>`; `h.join()` blocks until
+        // the thread finishes and returns its value. The arms
+        // fire on the method name first, so calling the wrong
+        // method on a handle is the `has no method` error, not
+        // the generic one.
+        if mname == "lock" && llen == 0 {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "Mutex" && ty_nargs(&*tys, bt) == 1 {
+                    let mut args: Vec<i32> = Vec::new();
+                    args.push(ty_arg(&*tys, &*tych, bt, 0));
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "MutexGuard", &args);
+                }
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `lock()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if mname == "join" && llen == 0 {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "JoinHandle" && ty_nargs(&*tys, bt) == 1 {
+                    return ty_arg(&*tys, &*tych, bt, 0);
+                }
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `join()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        // v1.3: `tx.send(v)` moves `v` into the channel (the
+        // handle itself is only read, so repeated sends
+        // typecheck); `rx.recv()` blocks and returns
+        // `Option<T>`.
+        if mname == "send" {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "Sender" && ty_nargs(&*tys, bt) == 1 {
+                    if llen != 1 {
+                        let msg = format!("`send` takes 1 argument, got {}", llen);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let want = ty_arg(&*tys, &*tych, bt, 0);
+                    let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], want);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    if !ty_match_or_coerce(&*tys, &*tych, at, want) {
+                        let want_s = ty_to_string(&*tys, &*tych, &*ss, want);
+                        let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                        let msg = format!("argument to 'send' has wrong type: expected '{}', found '{}'", want_s, at_s);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    return ty_unit(&mut *tys);
+                }
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `send()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if mname == "recv" {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "Receiver" && ty_nargs(&*tys, bt) == 1 {
+                    if llen != 0 {
+                        let msg = format!("`recv` takes 0 arguments, got {}", llen);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let mut args: Vec<i32> = Vec::new();
+                    args.push(ty_arg(&*tys, &*tych, bt, 0));
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "Option", &args);
+                }
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `recv()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
         if mname == "len" && llen == 0 {
             let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
             if !tc_ok(&*ck) {
@@ -4974,6 +5668,15 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             let bk = ty_kind(&*tys, bt);
             if bk == TY_STRING || bk == TY_STR {
                 return ty_string(&mut *tys);
+            }
+            // v1.3: `tx.clone()` makes a second sender on the
+            // same channel (a receiver has no `clone` — it
+            // falls through to the error below).
+            if bk == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "Sender" && ty_nargs(&*tys, bt) == 1 {
+                    return bt;
+                }
             }
             if bk == TY_ERROR {
                 return tc_err_ty(&*ck);

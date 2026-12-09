@@ -181,6 +181,10 @@ pub fn codegen_build_rodata(strs: &Vec<String>, rodata: &mut Vec<i32>, data_name
     codegen_rodata_str(&mut *rodata, "index out of bounds\n");
     codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_oom");
     codegen_rodata_str(&mut *rodata, "out of memory\n");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_chan_closed");
+    codegen_rodata_str(&mut *rodata, "send on closed channel\n");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_chan_cap");
+    codegen_rodata_str(&mut *rodata, "channel capacity must be positive\n");
     // File-error payloads (length-prefixed, read through
     // `ferra_string_from`).
     let e1 = "cannot open file".to_string();
@@ -739,6 +743,16 @@ pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i
         x86_u32(&mut *code, 0);
         return;
     }
+    // v1.2: `t{dest} = fnaddr {name}` — the address of a
+    // function, for `std::thread::spawn` (the runtime
+    // trampoline calls it in the new thread). RIP-relative
+    // `lea`, resolved by the same symbol fixups as calls.
+    if kind == IR_FNADDR {
+        let name = format!("{}", call_names[a]);
+        x86_lea_rip_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RAX, &name);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
     if kind == IR_CALL {
         let name = format!("{}", call_names[a]);
         let lst = ir_ins_lst(ins, row);
@@ -825,7 +839,7 @@ pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i
         return;
     }
     if kind == IR_EXIT {
-        x86_mov_imm32_reg(&mut *code, X86_RAX, 60);
+        x86_mov_imm32_reg(&mut *code, X86_RAX, 231);
         x86_mov_imm32_reg(&mut *code, X86_RDI, a);
         x86_syscall(&mut *code);
         return;
@@ -953,7 +967,7 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
     let mut ri = 0;
     while ri < ir_ins_count(&ins) {
         let k = ir_ins_kind(&ins, ri);
-        if k < 0 || k > IR_FLOATTOFLOAT {
+        if k < 0 || k > IR_FNADDR {
             let msg = format!("unsupported IR instruction kind {}", k);
             return codegen_result_err(msg, "".to_string(), 0, 1);
         }
@@ -987,7 +1001,7 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
     x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_argv");
     x86_call_sym(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, "main");
     x86_rr(&mut code, 137, -1, X86_RAX, X86_RDI);
-    x86_mov_imm32_reg(&mut code, X86_RAX, 60);
+    x86_mov_imm32_reg(&mut code, X86_RAX, 231);
     x86_syscall(&mut code);
     let mut f = 0;
     while f < fn_names.len() {

@@ -406,7 +406,14 @@ pub fn x86_mem_base(code: &mut Vec<i32>, op1: i32, op2: i32, reg: i32, base: i32
     if op2 >= 0 {
         x86_b(&mut *code, op2);
     }
-    if disp == 0 {
+    if disp == 0 && (base & 7) == 5 {
+        // mod=00 with rm=101 is RIP-relative addressing, not
+        // `[r13]` — r13 (like rbp) has no no-displacement
+        // encoding, so use a disp8 of 0 instead (mirrors
+        // `mem_base` in `src/elf.rs`).
+        x86_b(&mut *code, x86_modrm(1, reg, base));
+        x86_b(&mut *code, 0);
+    } else if disp == 0 {
         x86_b(&mut *code, x86_modrm(0, reg, base));
     } else if disp >= -128 && disp < 128 {
         x86_b(&mut *code, x86_modrm(1, reg, base));
@@ -453,6 +460,22 @@ pub fn x86_lea_rip(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec
     x86_b(&mut *code, 141);
     x86_b(&mut *code, x86_modrm(0, reg, 5));
     x86_fixup_add(&mut *code, &mut *fx_pos, &mut *fx_kind, &mut *fx_name, &mut *fx_fn, &mut *fx_label, X86_FX_DATA, symbol, -1, -1);
+}
+
+// `lea <code symbol>(%rip), %reg` — same encoding as
+// `x86_lea_rip`, but the fixup resolves against a code
+// symbol (a function), not a data symbol. Used for
+// `IR_FNADDR` (`std::thread::spawn` takes a function
+// address).
+pub fn x86_lea_rip_code(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec<i32>, fx_name: &mut Vec<String>, fx_fn: &mut Vec<i32>, fx_label: &mut Vec<i32>, reg: i32, symbol: &str) {
+    let mut r = 0;
+    if reg >= 8 {
+        r = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, r, 0));
+    x86_b(&mut *code, 141);
+    x86_b(&mut *code, x86_modrm(0, reg, 5));
+    x86_fixup_add(&mut *code, &mut *fx_pos, &mut *fx_kind, &mut *fx_name, &mut *fx_fn, &mut *fx_label, X86_FX_CODE, symbol, -1, -1);
 }
 
 // `mov %reg, <data symbol>(%rip)` (store to a `.rodata`

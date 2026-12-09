@@ -1697,6 +1697,13 @@ fn bc_expr_ty(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32
             if tk == TY_REF || tk == TY_BOX {
                 return tc_info_ty_a(info, it);
             }
+            // v1.2: `*guard` has the mutex's protected value type.
+            if tk == TY_NAMED {
+                let nm = tc_info_ty_named_name(info, it);
+                if nm == "MutexGuard" && tc_info_ty_nargs(info, it) == 1 {
+                    return tc_info_ty_arg(info, it, 0);
+                }
+            }
             return -1;
         }
         if op == AST_UN_REF {
@@ -2070,6 +2077,43 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         if name == "HashMap::new" {
             return tc_info_find_ty(info, "HashMap<String, i32>");
         }
+        // v1.2: `Mutex::new(v)` has type `Mutex<T>`.
+        if name == "Mutex::new" {
+            if llen == 0 {
+                return -1;
+            }
+            let el = bc_expr_ty_string(p,  info,  vars,  scopes,  bc,  origins,  paths,  p.children[lst]);
+            let s = format!("Mutex<{}>", el);
+            return tc_info_find_ty(info, &s);
+        }
+        // v1.2: `std::thread::spawn(f, arg)` returns `JoinHandle<T>`
+        // where `T` is `f`'s return type.
+        if name == "std::thread::spawn" {
+            if llen == 0 {
+                return -1;
+            }
+            let fnode = p.children[lst];
+            if ast_kind(&p.nodes, fnode) != AST_EXPR_IDENT {
+                return -1;
+            }
+            let fname = program_node_text(p, fnode);
+            let fidx = tc_info_fn(info, &fname);
+            if fidx < 0 {
+                return -1;
+            }
+            let ret = tc_info_fn_ret(info, fidx);
+            let ret_s = tc_info_ty_string(info, ret);
+            let s = format!("JoinHandle<{}>", ret_s);
+            return tc_info_find_ty(info, &s);
+        }
+        // v1.3: `std::sync::mpsc::channel(cap)` — the payload type
+        // is unknowable here (it comes from the expected type,
+        // which the borrow checker does not track), so the type is
+        // unknown (-1), like `Vec::new` above. Both handles are
+        // `Move`, so the placeholder never affects move tracking.
+        if name == "std::sync::mpsc::channel" {
+            return -1;
+        }
         if name == "Box::new" {
             if llen == 0 {
                 return -1;
@@ -2152,6 +2196,45 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         }
         if mname == "find" {
             return tc_info_find_ty(info, "i32");
+        }
+        // v1.2/v1.3: `m.lock()` / `h.join()` / `tx.send(v)` /
+        // `rx.recv()` / `tx.clone()` — typed from the receiver.
+        if mname == "lock" || mname == "join" || mname == "send" || mname == "recv" || mname == "clone" {
+            let base = ast_a(&p.nodes, callee);
+            let bt = tc_info_ty_strip_refs(info, bc_expr_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  base));
+            let nm = tc_info_ty_named_name(info, bt);
+            if mname == "lock" {
+                if nm == "Mutex" && tc_info_ty_nargs(info, bt) == 1 {
+                    let inner = tc_info_ty_string(info, tc_info_ty_arg(info, bt, 0));
+                    let s = format!("MutexGuard<{}>", inner);
+                    return tc_info_find_ty(info, &s);
+                }
+                return -1;
+            }
+            if mname == "join" {
+                if nm == "JoinHandle" && tc_info_ty_nargs(info, bt) == 1 {
+                    return tc_info_ty_arg(info, bt, 0);
+                }
+                return -1;
+            }
+            if mname == "send" {
+                if nm == "Sender" {
+                    return tc_info_find_ty(info, "()");
+                }
+                return -1;
+            }
+            if mname == "recv" {
+                if nm == "Receiver" && tc_info_ty_nargs(info, bt) == 1 {
+                    let inner = tc_info_ty_string(info, tc_info_ty_arg(info, bt, 0));
+                    let s = format!("Option<{}>", inner);
+                    return tc_info_find_ty(info, &s);
+                }
+                return -1;
+            }
+            // clone
+            if nm == "Sender" && tc_info_ty_nargs(info, bt) == 1 {
+                return bt;
+            }
         }
         if mname == "trim" || mname == "trim_start" || mname == "trim_end" || mname == "to_string" || mname == "to_lowercase" || mname == "to_uppercase" || mname == "clone" {
             return tc_info_find_ty(info, "String");
@@ -2559,6 +2642,54 @@ fn bc_check_stmt(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             }
         }
         bc_bind(&mut *bc, &mut *scopes,  name_ss,  id);
+        return;
+    }
+    if kind == AST_STMT_LET_TUPLE {
+        let lst = ast_lst(&p.nodes, stmt);
+        let llen = ast_llen(&p.nodes, stmt);
+        let value = ast_a(&p.nodes, stmt);
+        // Declare every name unbound first: the initializer
+        // cannot see them (shadowing: `let (a, b) = (a, b);`
+        // reads the outer `a` and `b`).
+        let mut ids: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            let name_ss = p.children[lst + j];
+            let id = bc_declare_unbound(p,  info, &mut *bc,  fname, &mut *vars, &mut *origins,  name_ss);
+            ids.push(id);
+            j += 1;
+        }
+        if llen == 0 {
+            return;
+        }
+        if value >= 0 {
+            let vorigins = bc_expr_borrow_of(p,  info, &*vars, &*scopes, &*bc, &*origins, &mut *paths,  value);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+            let depth = vars[ids[0] * BC_VAR_STRIDE + BC_VAR_DEPTH];
+            bc_check_origins_store(p, &mut *bc, &mut *em, &*vars,  &vorigins,  depth);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+            // Each name takes the value's borrow origins
+            // (conservative whole-tuple origins), and the whole
+            // tuple value is moved in.
+            let mut k = 0;
+            while k < llen {
+                bc_set_var_borrow(&mut *vars, &mut *origins,  ids[k],  &vorigins);
+                k += 1;
+            }
+            bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  value,  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+        }
+        let mut m = 0;
+        while m < llen {
+            bc_bind(&mut *bc, &mut *scopes,  p.children[lst + m],  ids[m]);
+            m += 1;
+        }
         return;
     }
     if kind == AST_STMT_RETURN {
@@ -3364,6 +3495,26 @@ fn bc_check_deref(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut V
         }
         return;
     }
+    // v1.2: `*guard` — the guard is read; moving a non-`Copy`
+    // protected value out is an error (the value stays in the
+    // mutex).
+    if tc_info_ty_kind(info, op_ty) == TY_NAMED {
+        let nm = tc_info_ty_named_name(info, op_ty);
+        if nm == "MutexGuard" && tc_info_ty_nargs(info, op_ty) == 1 {
+            bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  operand,  BC_CTX_READ,  BC_DEST_TRANSIENT);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+            if ctx == BC_CTX_MOVE || ctx == BC_CTX_DROP {
+                let inner = tc_info_ty_arg(info, op_ty, 0);
+                if !tc_info_ty_is_copy(info, inner) {
+                    let msg = "cannot move out of a mutex guard; the protected value stays in the mutex".to_string();
+                    bc_fail_cur(p, &mut *bc, &mut *em,  msg);
+                }
+            }
+            return;
+        }
+    }
     bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  operand,  BC_CTX_READ,  BC_DEST_TRANSIENT);
 }
 
@@ -3514,6 +3665,28 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
                 return;
             }
         }
+        // v1.2: `std::thread::spawn(f, arg)` — the first argument
+        // is a function name, not a value; the second is moved
+        // into the new thread.
+        if name == "std::thread::spawn" {
+            if args_len > 1 {
+                bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + 1],  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
+            }
+            return;
+        }
+        // v1.3: `std::sync::mpsc::channel(cap)` — the capacity is
+        // only read.
+        if name == "std::sync::mpsc::channel" {
+            let mut i = 0;
+            while i < args_len {
+                bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_READ,  BC_DEST_TRANSIENT);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                i += 1;
+            }
+            return;
+        }
         let mut i = 0;
         while i < args_len {
             bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
@@ -3599,6 +3772,61 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
                 }
                 i += 1;
             }
+            bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_READ,  BC_DEST_TRANSIENT);
+            return;
+        }
+        // v1.2: `m.lock()` is a write use of the mutex (like
+        // `push`), and the returned guard holds a mutable loan of
+        // the mutex until the guard's last use — a second `lock()`
+        // while it is live is a borrow error, and the mutex cannot
+        // be moved while locked. The loan is created by
+        // `bc_create_borrow`, so it gets the same conflict checks
+        // and liveness expiry as a `&mut` borrow; the guard's
+        // liveness is extended to the end of its scope (see
+        // `bc_live_check_block`).
+        if mname == "lock" {
+            bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_READ,  BC_DEST_TRANSIENT);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+            if bc[BC_MODE] == BC_CHECK {
+                let res = bc_resolve_place(p,  info, &*vars, &*scopes, &*bc, &*origins, &*paths,  base);
+                bc_check_place_intermediates(p, &mut *bc, &mut *em, &*vars, &*loans, &*paths,  &res);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                bc_check_place_roots(p, &mut *bc, &mut *em, &*vars, &*loans, &*paths,  &res,  BC_USE_WRITE);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                bc_create_borrow(p, &mut *bc, &mut *em, &*vars, &mut *loans, &mut *paths,  &res,  true,  dest,  bc[BC_CUR_LINE]);
+            }
+            return;
+        }
+        // v1.2: `h.join()` consumes the handle (a move).
+        if mname == "join" {
+            bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
+            return;
+        }
+        // v1.3: `tx.send(v)` reads the handle (it stays live for
+        // the next send) and moves the value in; `rx.recv()` reads
+        // the handle (it stays live for the next `recv`);
+        // `tx.clone()` reads the handle. No loans: concurrent
+        // sends are the point, and mutual exclusion is the runtime
+        // lock's job.
+        if mname == "send" {
+            let mut i = 0;
+            while i < args_len {
+                bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                i += 1;
+            }
+            bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_READ,  BC_DEST_TRANSIENT);
+            return;
+        }
+        if mname == "recv" || mname == "clone" {
             bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_READ,  BC_DEST_TRANSIENT);
             return;
         }

@@ -412,6 +412,40 @@ pub fn ast_print_stmt(r: &ParseResult, stmt: i32, depth: i32) -> String {
             let tmp37 = ast_print_expr(r, value, depth + 1);
             s.push_str(&tmp37);
         }
+    } else if kind == AST_STMT_LET_TUPLE {
+        // v1.3: `let (a, b) = expr;` — names are `strs`
+        // indices in the children list.
+        let lst = ast_lst(&r.nodes, stmt);
+        let llen = ast_llen(&r.nodes, stmt);
+        let mut names = String::from("(");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                names.push_str(", ");
+            }
+            let nm = format!("{}", r.strs[r.children[lst + j]]);
+            names.push_str(&ast_print_quoted(&nm));
+            j += 1;
+        }
+        names.push_str(")");
+        let mut hdr = format!("{}Let {}", ind, names);
+        if ast_ch(&r.nodes, stmt) == 1 {
+            hdr.push_str(" mut");
+        }
+        let ty = ast_b(&r.nodes, stmt);
+        if ty >= 0 {
+            let ty_s = ast_print_type(r, ty);
+            let tmp37a = format!(": {}", ty_s);
+            hdr.push_str(&tmp37a);
+        }
+        let tmp37b = format!("{}\n", at);
+        hdr.push_str(&tmp37b);
+        s.push_str(&hdr);
+        let value = ast_a(&r.nodes, stmt);
+        if value >= 0 {
+            let tmp37c = ast_print_expr(r, value, depth + 1);
+            s.push_str(&tmp37c);
+        }
     } else if kind == AST_STMT_RETURN {
         let tmp38 = format!("{}Return{}\n", ind, at);
         s.push_str(&tmp38);
