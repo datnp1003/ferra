@@ -1,0 +1,3 @@
+Ferra is fast, and Ferra is safe.
+The language is memory-safe, and the compiler is fast.
+Ferra compiles, and the code is fast and safe.

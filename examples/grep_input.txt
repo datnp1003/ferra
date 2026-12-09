@@ -1,0 +1,8 @@
+Ferra is a memory-safe language.
+Ferra is fast.
+No match on this line.
+ferra compiles straight to machine code.
+FERRA in capitals here.
+
+A blank line sits above this one.
+The last line mentions Ferra once more.

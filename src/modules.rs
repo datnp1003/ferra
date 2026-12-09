@@ -38,6 +38,7 @@ pub fn load_program(root: &Path) -> Result<Program, String> {
     Ok(Program {
         items: loader.items,
         visibility: loader.visibility,
+        trait_impls: Vec::new(),
     })
 }
 

@@ -386,6 +386,54 @@ impl Emitter {
         self.mem_rbp(&[0x8B], reg, Self::slot_disp(t));
     }
 
+    // ---------- SSE (v1.1 floats) ----------
+
+    /// `movsd [rbp+disp], %xmmN` (load) or `movsd %xmmN,
+    /// [rbp+disp]` (store): F2 0F 10/11 /r, no REX (the operand
+    /// size is fixed at 64 bits). `xmm` must be a low register
+    /// (0/1 here).
+    fn movsd_mem(&mut self, load: bool, xmm: u8, t: Temp) {
+        debug_assert!(xmm < 8);
+        self.b(0xF2);
+        self.b(0x0F);
+        self.b(if load { 0x10 } else { 0x11 });
+        let disp = Self::slot_disp(t);
+        if (-128..128).contains(&disp) {
+            self.b(modrm(1, xmm, RBP));
+            self.b(disp as u8);
+        } else {
+            self.b(modrm(2, xmm, RBP));
+            self.u32(disp as u32);
+        }
+    }
+
+    /// `movsd [rbp+disp], %xmmN` (load a slot's f64 bits).
+    fn movsd_slot_to_xmm(&mut self, xmm: u8, t: Temp) {
+        self.movsd_mem(true, xmm, t);
+    }
+
+    /// `movsd %xmmN, [rbp+disp]` (store f64 bits into a slot).
+    fn movsd_xmm_to_slot(&mut self, xmm: u8, t: Temp) {
+        self.movsd_mem(false, xmm, t);
+    }
+
+    /// `cvtsi2sd %xmmN, [rbp+disp]` (64-bit int in the slot):
+    /// F2 REX.W 0F 2A /r.
+    fn cvtsi2sd_slot_to_xmm(&mut self, xmm: u8, t: Temp) {
+        debug_assert!(xmm < 8);
+        self.b(0xF2);
+        self.b(0x48);
+        self.bytes(&[0x0F, 0x2A]);
+        let disp = Self::slot_disp(t);
+        if (-128..128).contains(&disp) {
+            self.b(modrm(1, xmm, RBP));
+            self.b(disp as u8);
+        } else {
+            self.b(modrm(2, xmm, RBP));
+            self.u32(disp as u32);
+        }
+    }
+
     // ---------- layout ----------
 
     /// Build `.rodata`, mirroring codegen.rs: each interned string
@@ -629,6 +677,29 @@ impl Emitter {
                 self.mov_imm64_reg(RAX, *val as u64);
                 self.mov_reg_to_slot(RAX, *dest);
             }
+            // v1.1 (floats): the bit pattern goes straight into the
+            // slot as an integer — no rodata pool needed.
+            IrInstr::FloatConst { dest, bits } => {
+                self.mov_imm64_reg(RAX, *bits);
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::IntToFloat { dest, src } => {
+                self.cvtsi2sd_slot_to_xmm(0, *src);
+                self.movsd_xmm_to_slot(0, *dest);
+            }
+            IrInstr::FloatToInt { dest, src } => {
+                self.movsd_slot_to_xmm(0, *src);
+                // cvttsd2si %rax, %xmm0: F2 48 0F 2C C0
+                self.bytes(&[0xF2, 0x48, 0x0F, 0x2C, 0xC0]);
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::FloatToFloat { dest, src } => {
+                // `as f32`: round to single precision, then widen.
+                self.movsd_slot_to_xmm(0, *src);
+                self.bytes(&[0xF2, 0x0F, 0x5A, 0xC0]); // cvtsd2ss
+                self.bytes(&[0xF3, 0x0F, 0x5A, 0xC0]); // cvtss2sd
+                self.movsd_xmm_to_slot(0, *dest);
+            }
             IrInstr::StrConst { dest, label } => {
                 self.lea_rip(RAX, label);
                 self.mov_reg_to_slot(RAX, *dest);
@@ -660,6 +731,17 @@ impl Emitter {
                     self.mov_slot_to_reg(*src, RAX);
                     self.reg_op(&[0xF7], 2, RAX); // not %rax
                     self.mov_reg_to_slot(RAX, *dest);
+                }
+                IrUnOp::NegFloat => {
+                    // `-x` flips the sign bit (so `-0.0` is -0.0,
+                    // not +0.0 as `0.0 - x` would give).
+                    // movq %xmm1, %rax: 66 48 0F 6E C8; xorpd
+                    // %xmm1, %xmm0: 66 0F EF C1.
+                    self.movsd_slot_to_xmm(0, *src);
+                    self.mov_imm64_reg(RAX, 0x8000_0000_0000_0000);
+                    self.bytes(&[0x66, 0x48, 0x0F, 0x6E, 0xC8]);
+                    self.bytes(&[0x66, 0x0F, 0xEF, 0xC1]);
+                    self.movsd_xmm_to_slot(0, *dest);
                 }
             },
             IrInstr::Load { dest, addr } => {
@@ -1037,6 +1119,58 @@ impl Emitter {
                 }
                 self.mov_reg_to_slot(RAX, dest);
             }
+            // v1.1 (DOGFOOD item 2): lexicographic comparison, -1/0/1.
+            IrBinOp::StrCmp => {
+                self.mov_slot_to_reg(lhs, RDI);
+                self.mov_slot_to_reg(rhs, RSI);
+                self.call_sym("ferra_str_cmp");
+                self.mov_reg_to_slot(RAX, dest);
+            }
+            // v1.1 (floats): f64 arithmetic in %xmm0/%xmm1.
+            // addsd/subsd/mulsd/divsd %xmm1, %xmm0: F2 0F <op> C1.
+            IrBinOp::FAdd | IrBinOp::FSub | IrBinOp::FMul | IrBinOp::FDiv => {
+                let opcode: u8 = match op {
+                    IrBinOp::FAdd => 0x58,
+                    IrBinOp::FSub => 0x5C,
+                    IrBinOp::FMul => 0x59,
+                    IrBinOp::FDiv => 0x5E,
+                    _ => unreachable!(),
+                };
+                self.movsd_slot_to_xmm(0, lhs);
+                self.movsd_slot_to_xmm(1, rhs);
+                self.bytes(&[0xF2, 0x0F, opcode, 0xC1]);
+                self.movsd_xmm_to_slot(0, dest);
+            }
+            // v1.1 (floats): `ucomisd %xmm1, %xmm0` (66 0F 2E C1)
+            // sets PF=1 when unordered (NaN); the primary
+            // condition is combined with `setnp` (NaN comparisons
+            // are false) or `setp` for `!=` (NaN != x is true).
+            // `and/or %cl, %al` is 20/08 C8; `movzbq %al, %rax`
+            // is 48 0F B6 C0.
+            IrBinOp::FEq
+            | IrBinOp::FNe
+            | IrBinOp::FLt
+            | IrBinOp::FLe
+            | IrBinOp::FGt
+            | IrBinOp::FGe => {
+                let (setcc, setpf, combine) = match op {
+                    IrBinOp::FEq => (0x94, 0x9B, 0x20), // sete, setnp, and
+                    IrBinOp::FNe => (0x95, 0x9A, 0x08), // setne, setp, or
+                    IrBinOp::FLt => (0x92, 0x9B, 0x20), // setb, setnp, and
+                    IrBinOp::FLe => (0x96, 0x9B, 0x20), // setbe, setnp, and
+                    IrBinOp::FGt => (0x97, 0x9B, 0x20), // seta, setnp, and
+                    IrBinOp::FGe => (0x93, 0x9B, 0x20), // setae, setnp, and
+                    _ => unreachable!(),
+                };
+                self.movsd_slot_to_xmm(0, lhs);
+                self.movsd_slot_to_xmm(1, rhs);
+                self.bytes(&[0x66, 0x0F, 0x2E, 0xC1]);
+                self.bytes(&[0x0F, setcc, 0xC0]);
+                self.bytes(&[0x0F, setpf, 0xC1]);
+                self.bytes(&[combine, 0xC8]);
+                self.bytes(&[0x48, 0x0F, 0xB6, 0xC0]);
+                self.mov_reg_to_slot(RAX, dest);
+            }
         }
     }
 
@@ -1083,6 +1217,11 @@ impl Emitter {
         self.emit_write_bool();
         self.emit_write_str();
         self.emit_str_eq();
+        self.emit_str_cmp();
+        self.emit_str_case(true);
+        self.emit_str_case(false);
+        self.emit_char_case(true);
+        self.emit_char_case(false);
         self.emit_panic(
             "ferra_panic_divzero",
             ".Lferra_divzero",
@@ -1297,6 +1436,118 @@ impl Emitter {
         self.ret();
         self.local("seq_false");
         self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
+        self.ret();
+    }
+
+    /// `ferra_str_cmp(ptr1 in %rdi, ptr2 in %rsi)`: -1/0/1,
+    /// lexicographic (byte-wise, shorter-is-less on a common
+    /// prefix). v1.1 (DOGFOOD item 2).
+    fn emit_str_cmp(&mut self) {
+        self.sym("ferra_str_cmp");
+        self.mem_base(&[0x8B], RCX, RDI, -8); // mov -8(%rdi), %rcx (len1)
+        self.mem_base(&[0x8B], RDX, RSI, -8); // mov -8(%rsi), %rdx (len2)
+        self.rr(&[0x89], RCX, R8); // mov %rcx, %r8 (min = len1)
+        self.rr(&[0x39], RDX, R8); // cmp %rdx, %r8
+        self.jcc_local(CC_JBE, "sc_min"); // len1 <= len2: keep
+        self.rr(&[0x89], RDX, R8); // mov %rdx, %r8 (min = len2)
+        self.local("sc_min");
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (i = 0)
+        self.local("sc_loop");
+        self.rr(&[0x39], R8, RAX); // cmp %r8, %rax
+        self.jcc_local(CC_JE, "sc_len"); // i == min: decide by length
+        self.movzbq_indexed(R9, RDI); // movzbq (%rdi,%rax), %r9
+        self.movzbq_indexed(R10, RSI); // movzbq (%rsi,%rax), %r10
+        self.rr(&[0x39], R10, R9); // cmp %r10, %r9
+        self.jcc_local(CC_JNE, "sc_diff");
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax
+        self.jmp_local("sc_loop");
+        self.local("sc_diff");
+        self.mov_imm32_reg(RAX, 1); // mov $1, %eax
+        self.jcc_local(CC_JA, "sc_ret"); // byte1 > byte2 -> 1
+        self.mov_imm32_reg(RAX, 0xFFFF_FFFF); // mov $-1, %eax
+        self.ret();
+        self.local("sc_len");
+        self.rr(&[0x39], RDX, RCX); // cmp %rdx, %rcx
+        self.jcc_local(CC_JE, "sc_eq");
+        self.mov_imm32_reg(RAX, 1); // mov $1, %eax
+        self.jcc_local(CC_JA, "sc_ret"); // len1 > len2 -> 1
+        self.mov_imm32_reg(RAX, 0xFFFF_FFFF); // mov $-1, %eax
+        self.ret();
+        self.local("sc_eq");
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
+        self.local("sc_ret");
+        self.ret();
+    }
+
+    /// v1.1 (DOGFOOD item 3): `ferra_str_lower` /
+    /// `ferra_str_upper` (src ptr in `%rdi`): a fresh `String`
+    /// with ASCII letters mapped to lower/upper case; non-ASCII
+    /// bytes pass through unchanged.
+    fn emit_str_case(&mut self, lower: bool) {
+        let (name, lo, hi, adj_ext, lp, st, dn): (
+            &'static str,
+            u8,
+            u8,
+            u8,
+            &'static str,
+            &'static str,
+            &'static str,
+        ) = if lower {
+            ("ferra_str_lower", 65, 90, 0, "sl_loop", "sl_store", "sl_done")
+        } else {
+            ("ferra_str_upper", 97, 122, 5, "su_loop", "su_store", "su_done")
+        };
+        self.sym(name);
+        self.mem_base(&[0x8B], RAX, RDI, -8); // mov -8(%rdi), %rax (len)
+        self.push_reg(RDI); // save src
+        self.push_reg(RAX); // save len
+        self.mem_base(&[0x8D], RDI, RAX, 8); // lea 8(%rax), %rdi (alloc len+8)
+        self.call_sym("ferra_alloc");
+        self.pop_reg(RCX); // len
+        self.pop_reg(RSI); // src
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax) (length prefix)
+        self.mem_base(&[0x8D], R10, RAX, 8); // lea 8(%rax), %r10 (dst)
+        // Note: the source stays in %rsi — `movzbq_indexed` only
+        // supports low base registers, so it reads `(%rsi,%rax)`.
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (i = 0)
+        self.local(lp);
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax
+        self.jcc_local(CC_JAE, dn); // i >= len: done
+        self.movzbq_indexed(R8, RSI); // movzbq (%rsi,%rax), %r8
+        self.imm8_reg(7, R8, lo); // cmp $lo, %r8
+        self.jcc_local(CC_JB, st);
+        self.imm8_reg(7, R8, hi); // cmp $hi, %r8
+        self.jcc_local(CC_JA, st);
+        self.imm8_reg(adj_ext, R8, 32); // add/sub $32, %r8
+        self.local(st);
+        self.bytes(&[0x45, 0x88, 0x04, 0x02]); // mov %r8b, (%r10,%rax)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax
+        self.jmp_local(lp);
+        self.local(dn);
+        self.rr(&[0x89], R10, RAX); // mov %r10, %rax (data pointer)
+        self.ret();
+    }
+
+    /// v1.1 (DOGFOOD item 3): `ferra_char_lower` /
+    /// `ferra_char_upper` (code point in `%rdi`): the ASCII case
+    /// mapping, or the input unchanged.
+    fn emit_char_case(&mut self, lower: bool) {
+        let (name, lo, hi, adj_ext, dn): (&'static str, u8, u8, u8, &'static str) =
+            if lower {
+                ("ferra_char_lower", 65, 90, 0, "cl_done")
+            } else {
+                ("ferra_char_upper", 97, 122, 5, "cu_done")
+            };
+        self.sym(name);
+        self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax
+        self.imm8_reg(7, RAX, lo); // cmp $lo, %rax
+        self.jcc_local(CC_JB, dn);
+        self.imm8_reg(7, RAX, hi); // cmp $hi, %rax
+        self.jcc_local(CC_JA, dn);
+        self.imm8_reg(adj_ext, RAX, 32); // add/sub $32, %rax
+        self.local(dn);
         self.ret();
     }
 
@@ -2200,6 +2451,47 @@ mod tests {
     fn ir_for(src: &str) -> IrProgram {
         let prog = parser::parse(src).unwrap();
         lower(&prog).unwrap()
+    }
+
+    #[test]
+    fn encoder_sse_movsd_and_cvtsi2sd() {
+        // v1.1: `movsd [rbp+disp], %xmm0` is F2 0F 10 45 <disp8>
+        // (no REX), `movsd %xmm0, [rbp+disp]` is F2 0F 11 45
+        // <disp8>, and `cvtsi2sd %xmm0, [rbp+disp]` is
+        // F2 REX.W 0F 2A 45 <disp8>.
+        let mut e = Emitter::new();
+        e.movsd_slot_to_xmm(0, 0); // -8(%rbp)
+        e.movsd_xmm_to_slot(0, 0);
+        e.cvtsi2sd_slot_to_xmm(0, 0);
+        assert_eq!(
+            e.code,
+            [
+                0xF2, 0x0F, 0x10, 0x45, 0xF8, // movsd -8(%rbp), %xmm0
+                0xF2, 0x0F, 0x11, 0x45, 0xF8, // movsd %xmm0, -8(%rbp)
+                0xF2, 0x48, 0x0F, 0x2A, 0x45, 0xF8, // cvtsi2sd -8(%rbp), %xmm0
+            ]
+        );
+    }
+
+    #[test]
+    fn floats_emit_sse_bytes() {
+        // v1.1: the direct-ELF path emits the same SSE sequences
+        // as the asm path — addsd (F2 0F 58 C1), ucomisd
+        // (66 0F 2E C1), cvttsd2si (F2 48 0F 2C C0), cvtsd2ss
+        // (F2 0F 5A C0) and the sign-bit flip for negation
+        // (movabs 0x8000... + movq %xmm1, %rax + xorpd).
+        let ir = ir_for(
+            "fn main() { let x = 1.5 + 2.5; let y = x as i32; let z = 3 as f64; let w = -x; let b = x > 2.0; let f = 0.1f64 as f32; println!(\"{}\", x); }",
+        );
+        let bytes = emit(&ir).unwrap();
+        let has = |pat: &[u8]| {
+            bytes.windows(pat.len()).any(|w| w == pat)
+        };
+        assert!(has(&[0xF2, 0x0F, 0x58, 0xC1]), "addsd missing");
+        assert!(has(&[0x66, 0x0F, 0x2E, 0xC1]), "ucomisd missing");
+        assert!(has(&[0xF2, 0x48, 0x0F, 0x2C, 0xC0]), "cvttsd2si missing");
+        assert!(has(&[0xF2, 0x0F, 0x5A, 0xC0]), "cvtsd2ss missing");
+        assert!(has(&[0x66, 0x0F, 0xEF, 0xC1]), "xorpd missing");
     }
 
     #[test]

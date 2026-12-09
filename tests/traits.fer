@@ -1,0 +1,94 @@
+// Ferra v1.1 — real traits: trait definitions, `impl Trait for
+// Type`, trait bounds on generic functions, and static dispatch
+// (each call monomorphizes to a `__trait_...` free function; no
+// vtables, no `dyn`).
+
+trait Show {
+    fn show(&self) -> String;
+}
+
+trait Doubled {
+    fn doubled(self) -> Self;
+}
+
+trait Counter {
+    fn inc(&mut self);
+    fn value(&self) -> i32;
+}
+
+trait Sum {
+    fn sum(&self) -> i32;
+}
+
+struct Point { x: i32, y: i32 }
+struct Count { n: i32 }
+
+impl Show for i32 {
+    fn show(&self) -> String { return self.to_string(); }
+}
+
+impl Doubled for i32 {
+    fn doubled(self) -> Self { return self * 2; }
+}
+
+impl Show for Point {
+    fn show(&self) -> String {
+        return format!("({}, {})", self.x, self.y);
+    }
+}
+
+impl Doubled for Point {
+    fn doubled(self) -> Self {
+        return Point { x: self.x * 2, y: self.y * 2 };
+    }
+}
+
+impl Show for String {
+    fn show(&self) -> String { return self.to_uppercase(); }
+}
+
+impl Counter for Count {
+    fn inc(&mut self) { self.n += 1; }
+    fn value(&self) -> i32 { return self.n; }
+}
+
+impl Sum for Vec<i32> {
+    fn sum(&self) -> i32 {
+        let mut total = 0;
+        let mut i = 0;
+        while i < self.len() {
+            total += self[i];
+            i += 1;
+        }
+        return total;
+    }
+}
+
+fn show_it<T: Show>(x: T) -> String {
+    return x.show();
+}
+
+fn double_it<T: Doubled>(x: T) -> T {
+    return x.doubled();
+}
+
+fn show_doubled<T: Show + Doubled>(x: T) -> String {
+    return x.doubled().show();
+}
+
+fn main() {
+    println!("{}", show_it(21));
+    println!("{}", show_it(Point { x: 3, y: 4 }));
+    println!("{}", double_it(21));
+    let p = double_it(Point { x: 3, y: 4 });
+    println!("{}", p.show());
+    println!("{}", show_doubled(21));
+    println!("{}", show_doubled(Point { x: 1, y: 2 }));
+    println!("{}", show_it(String::from("hello")));
+    let mut c = Count { n: 0 };
+    c.inc();
+    c.inc();
+    println!("{}", c.value());
+    let v = vec![1, 2, 3, 4];
+    println!("{}", v.sum());
+}

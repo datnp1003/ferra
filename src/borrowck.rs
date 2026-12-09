@@ -26,6 +26,11 @@
 // - Deref assignment (`*y = 1`, `*y += 1`) through a `&mut` is allowed
 //   and does not move the referent. Moving a `Copy` value out of a deref
 //   is allowed.
+// - v1.1: moves are flow-sensitive across `if`/`match` branches: each
+//   branch starts from the moved-state before the branch, so a move in
+//   one branch does not poison a use in the other branch; after the
+//   merge a value moved in any branch counts as moved (maybe-moved),
+//   like Rust.
 //
 // Approximations / deliberate limitations (v1):
 // - Liveness is computed at *statement* granularity: a use inside an
@@ -243,6 +248,13 @@ struct PlaceRes {
 struct BChecker<'a> {
     prog: &'a Program,
     info: &'a ProgramInfo,
+    /// Trait declarations of the program, by trait name (v1.1).
+    traits: HashMap<String, Vec<TraitMethod>>,
+    /// Type parameters of the function currently being checked, and
+    /// their bounds (v1.1) — for resolving trait calls on a `T`
+    /// receiver.
+    cur_type_params: Vec<String>,
+    cur_bounds: HashMap<String, Vec<String>>,
     mode: Mode,
     scopes: Vec<HashMap<String, VarId>>,
     vars: HashMap<VarId, VarState>,
@@ -279,9 +291,21 @@ fn stmt_line(stmt: &Stmt) -> Option<usize> {
 
 impl<'a> BChecker<'a> {
     fn new(prog: &'a Program, info: &'a ProgramInfo) -> Self {
+        // v1.1: collect the trait declarations (kept in the
+        // program by the expansion pass) for trait-call
+        // resolution.
+        let mut traits: HashMap<String, Vec<TraitMethod>> = HashMap::new();
+        for item in &prog.items {
+            if let Item::Trait { name, methods, .. } = item {
+                traits.insert(name.clone(), methods.clone());
+            }
+        }
         BChecker {
             prog,
             info,
+            traits,
+            cur_type_params: Vec::new(),
+            cur_bounds: HashMap::new(),
             mode: Mode::Analyze,
             scopes: Vec::new(),
             vars: HashMap::new(),
@@ -335,6 +359,15 @@ impl<'a> BChecker<'a> {
         self.stmt_depth = 1;
         self.cur_line = f.line;
         self.cur_fn = f.name.clone();
+        // v1.1: the type parameters (and their bounds) of the
+        // function being checked, for trait calls on a `T` receiver.
+        self.cur_type_params =
+            crate::ast::type_param_names(&f.type_params);
+        self.cur_bounds = f
+            .type_params
+            .iter()
+            .map(|tp| (tp.name.clone(), tp.bounds.clone()))
+            .collect();
         self.loans = Vec::new();
         self.loop_stack = Vec::new();
     }
@@ -486,6 +519,55 @@ impl<'a> BChecker<'a> {
         });
     }
 
+    /// Snapshot of the moved-state of every variable: (moved, the
+    /// line it was moved at). v1.1 (DOGFOOD item 1): `if`/`match`
+    /// are flow-sensitive — each branch starts from the state
+    /// before the branch, so a move in one branch does not poison
+    /// a use in the other.
+    fn snapshot_moved(&self) -> HashMap<VarId, (bool, usize)> {
+        self.vars
+            .iter()
+            .map(|(id, v)| (*id, (v.moved, v.moved_line)))
+            .collect()
+    }
+
+    fn restore_moved(&mut self, snap: &HashMap<VarId, (bool, usize)>) {
+        for (id, (moved, line)) in snap {
+            if let Some(v) = self.vars.get_mut(id) {
+                v.moved = *moved;
+                v.moved_line = *line;
+            }
+        }
+    }
+
+    /// Join the moved-states after a branch: a variable is moved
+    /// after the merge when it was moved before the branch or in
+    /// ANY branch — a maybe-moved value counts as moved, like
+    /// Rust, so a use after the `if`/`match` still errors. The
+    /// reported move line is the earliest one.
+    fn join_moved(
+        &mut self,
+        before: &HashMap<VarId, (bool, usize)>,
+        branches: &[HashMap<VarId, (bool, usize)>],
+    ) {
+        for (id, (was_moved, was_line)) in before {
+            let mut moved = *was_moved;
+            let mut line = *was_line;
+            for b in branches {
+                if let Some((bm, bl)) = b.get(id) {
+                    if *bm && (!moved || *bl < line) {
+                        moved = true;
+                        line = *bl;
+                    }
+                }
+            }
+            if let Some(v) = self.vars.get_mut(id) {
+                v.moved = moved;
+                v.moved_line = line;
+            }
+        }
+    }
+
     /// Pop the innermost scope. In the Check pass, a loan whose borrowed
     /// place dies with this scope while its holder lives on is an error
     /// ("borrowed value does not live long enough"); loans that die with
@@ -586,8 +668,8 @@ impl<'a> BChecker<'a> {
                     _ => Ty::Error,
                 },
                 // Phase 5b: `&v` / `&arr` is a slice `&[T]`, and
-                // reborrowing a slice is the slice itself — mirroring
-                // the type checker's `&` coercion.
+                // reborrowing a reference is the reference itself
+                // (v1.1 — mirrors the type checker's `&` collapse).
                 UnOp::Ref => {
                     let inner = self.expr_ty(expr);
                     match inner {
@@ -595,14 +677,10 @@ impl<'a> BChecker<'a> {
                             mutable: false,
                             inner: Box::new(Ty::Slice(elem)),
                         },
-                        Ty::Ref { inner, .. }
-                            if matches!(inner.as_ref(), Ty::Slice(_)) =>
-                        {
-                            Ty::Ref {
-                                mutable: false,
-                                inner,
-                            }
-                        }
+                        Ty::Ref { inner, .. } => Ty::Ref {
+                            mutable: false,
+                            inner,
+                        },
                         _ => Ty::Ref {
                             mutable: false,
                             inner: Box::new(inner),
@@ -613,6 +691,9 @@ impl<'a> BChecker<'a> {
                     let inner = self.expr_ty(expr);
                     let inner = match inner {
                         Ty::Vec(elem) | Ty::Array(elem, _) => Ty::Slice(elem),
+                        // v1.1: reborrowing a `&mut T` is the
+                        // reference itself (mirrors the type checker).
+                        Ty::Ref { inner, .. } => *inner,
                         _ => inner,
                     };
                     Ty::Ref {
@@ -635,7 +716,7 @@ impl<'a> BChecker<'a> {
             Expr::Call { callee, args } => {
                 if let Expr::Ident(name) = callee.as_ref() {
                     match name.as_str() {
-                        "println!" | "print!" => return Ty::Unit,
+                        "println!" | "print!" | "eprintln!" | "eprint!" => return Ty::Unit,
                         "panic!" => return Ty::Never,
                         // B0b: `format!` builds a `String`; the
                         // `std::fs` builtins return `Result`s (and
@@ -758,11 +839,36 @@ impl<'a> BChecker<'a> {
                     }
                     if matches!(name.as_str(), "trim" | "trim_start" | "trim_end")
                         || name == "to_string"
+                        || matches!(name.as_str(), "to_lowercase" | "to_uppercase")
+                        || name == "clone"
                     {
                         return Ty::String;
                     }
-                    if name == "split" {
+                    if matches!(
+                        name.as_str(),
+                        "to_ascii_lowercase" | "to_ascii_uppercase"
+                    ) {
+                        return Ty::Char;
+                    }
+                    if name == "split" || name == "lines" || name == "keys" {
                         return Ty::Vec(Box::new(Ty::String));
+                    }
+                    // v1.1: a trait method call — its return type,
+                    // with `Self` replaced by the receiver type (or
+                    // the type parameter, for a bound call on `T`).
+                    // Needed so chained trait calls
+                    // (`x.doubled().show()`) resolve in the borrow
+                    // checker too.
+                    if let Some((method, _kind, recv_ast)) =
+                        self.resolve_trait_call(base, name)
+                    {
+                        let (_, ret) = crate::traits::subst_trait_sig(
+                            &method, &recv_ast,
+                        );
+                        return match ret {
+                            Some(t) => self.resolve_ast_ty(&t),
+                            None => Ty::Unit,
+                        };
                     }
                 }
                 Ty::Error
@@ -805,6 +911,54 @@ impl<'a> BChecker<'a> {
                 _ => Ty::Error,
             },
         }
+    }
+
+    /// Resolve a trait method call on `base` (v1.1): the trait
+    /// method, its self kind, and the receiver type in AST form.
+    /// Returns `None` when the call is not a trait call at all (an
+    /// inherent method, a builtin, or a receiver the resolver cannot
+    /// type) — the caller then falls through to its usual
+    /// treatment — and on ambiguity, which the type checker has
+    /// already rejected before the borrow checker runs.
+    fn resolve_trait_call(
+        &self,
+        base: &Expr,
+        name: &str,
+    ) -> Option<(TraitMethod, SelfKind, Type)> {
+        let bt = self.expr_ty(base);
+        if bt == Ty::Error {
+            return None;
+        }
+        let recv_ty = match &bt {
+            Ty::Ref { inner, .. } => (**inner).clone(),
+            _ => bt.clone(),
+        };
+        let recv_ast = crate::traits::ty_to_ast(&recv_ty)?;
+        let resolved = match &recv_ty {
+            Ty::Named(t, a)
+                if a.is_empty() && self.cur_type_params.contains(t) =>
+            {
+                let bounds = self
+                    .cur_bounds
+                    .get(t)
+                    .cloned()
+                    .unwrap_or_default();
+                crate::traits::resolve_trait_method_for_param(
+                    &self.traits, name, &bounds,
+                )
+                .ok()?
+            }
+            _ => crate::traits::resolve_trait_method(
+                &self.traits,
+                &self.prog.trait_impls,
+                name,
+                &recv_ast,
+            )
+            .ok()?,
+        };
+        let (_trait_name, method) = resolved?;
+        let kind = crate::traits::trait_self_kind(&method)?;
+        Some((method, kind, recv_ast))
     }
 
     /// Resolve an AST type to a resolved type, using the type checker's
@@ -856,6 +1010,15 @@ impl<'a> BChecker<'a> {
                         vec![Ty::String, self.resolve_ast_ty(&args[1])],
                     ),
                     _ => {
+                        // v1.1: a type parameter of the function
+                        // being checked is its own type (so the
+                        // return type of a trait call on a `T`
+                        // receiver round-trips).
+                        if args.is_empty()
+                            && self.cur_type_params.contains(name)
+                        {
+                            return Ty::Named(name.clone(), vec![]);
+                        }
                         if self.info.structs.contains_key(name)
                             || self.info.enums.contains_key(name)
                         {
@@ -2364,17 +2527,32 @@ impl<'a> BChecker<'a> {
                 else_branch,
             } => {
                 self.check_expr(cond, Ctx::Read, Dest::Transient)?;
+                // v1.1 (DOGFOOD item 1): flow-sensitive moves —
+                // each branch starts from the state before the
+                // `if`, so a move in one branch does not poison a
+                // use in the other. After the merge a maybe-moved
+                // value still counts as moved (see `join_moved`).
+                let before = self.snapshot_moved();
+                let mut branches = Vec::new();
                 if ctx == Ctx::Drop {
                     self.check_block(then_branch, Dest::Transient, None)?;
-                    if let Some(e) = else_branch {
-                        self.check_expr(e, Ctx::Drop, Dest::Transient)?;
-                    }
                 } else {
                     self.check_block(then_branch, dest, Some(ctx))?;
-                    if let Some(e) = else_branch {
+                }
+                branches.push(self.snapshot_moved());
+                self.restore_moved(&before);
+                if let Some(e) = else_branch {
+                    if ctx == Ctx::Drop {
+                        self.check_expr(e, Ctx::Drop, Dest::Transient)?;
+                    } else {
                         self.check_expr(e, ctx, dest)?;
                     }
+                    branches.push(self.snapshot_moved());
+                } else {
+                    // No `else`: the other path moves nothing.
+                    branches.push(before.clone());
                 }
+                self.join_moved(&before, &branches);
                 Ok(())
             }
             Expr::Block(stmts) => {
@@ -2464,7 +2642,12 @@ impl<'a> BChecker<'a> {
                     self.check_match_bindings(scrutinee, arms)?;
                 }
                 let scrut_ty = self.expr_ty(scrutinee);
+                // v1.1 (DOGFOOD item 1): like `if` — each arm
+                // starts from the state before the `match`.
+                let before = self.snapshot_moved();
+                let mut branches = Vec::new();
                 for arm in arms {
+                    self.restore_moved(&before);
                     self.scopes.push(HashMap::new());
                     self.bind_pattern(&arm.pattern, &scrut_ty, &scrut_origins)?;
                     let r = if ctx == Ctx::Drop {
@@ -2474,7 +2657,9 @@ impl<'a> BChecker<'a> {
                     };
                     let pop = self.pop_scope();
                     r.and(pop)?;
+                    branches.push(self.snapshot_moved());
                 }
+                self.join_moved(&before, &branches);
                 Ok(())
             }
             Expr::Range { start, end, .. } => {
@@ -2747,7 +2932,7 @@ impl<'a> BChecker<'a> {
     ) -> Result<(), BorrowError> {
         if let Expr::Ident(name) = callee {
             match name.as_str() {
-                "println!" | "print!" | "panic!" => {
+                "println!" | "print!" | "panic!" | "eprintln!" | "eprint!" => {
                     for arg in args {
                         self.check_expr(arg, Ctx::Read, Dest::Transient)?;
                     }
@@ -2882,6 +3067,36 @@ impl<'a> BChecker<'a> {
                 self.check_expr(base, Ctx::Read, Dest::Transient)?;
                 return Ok(());
             }
+            // v1.1: a trait method call — the receiver moves (by
+            // value), is read (`&self`), or is written (`&mut
+            // self`, like `push`), and the arguments move (like a
+            // free function). (Inherent method calls fall through
+            // to the read treatment below — a pre-existing v1.0
+            // gap; see V1.1.md.)
+            if let Some((_method, kind, _recv)) =
+                self.resolve_trait_call(base, name)
+            {
+                for arg in args {
+                    self.check_expr(arg, Ctx::Move, Dest::Transient)?;
+                }
+                match kind {
+                    SelfKind::ByValue => {
+                        self.check_expr(base, Ctx::Move, Dest::Transient)?;
+                    }
+                    SelfKind::Ref => {
+                        self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                    }
+                    SelfKind::RefMut => {
+                        self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                        if self.mode == Mode::Check {
+                            let res = self.resolve_place(base);
+                            self.check_place_intermediates(&res)?;
+                            self.check_place_roots(&res.roots, UseKind::Write)?;
+                        }
+                    }
+                }
+                return Ok(());
+            }
         }
         // A non-identifier callee (a method call, rejected by the type
         // checker): walk it as a value and the arguments as reads.
@@ -2900,6 +3115,11 @@ mod tests {
 
     fn borrowcheck_src(src: &str) -> Result<(), BorrowError> {
         let prog = parser::parse(src).unwrap();
+        // Expand first: the CLI contract passes the expanded
+        // program to the borrow checker (impl method bodies only
+        // exist after expansion, and `check_with_info` returns
+        // info for the expanded program).
+        let prog = crate::expand::expand_program(&prog).unwrap();
         let info = crate::typecheck::check_with_info(&prog).unwrap();
         check(&prog, &info)
     }
@@ -3479,6 +3699,138 @@ fn main() {
 }
 "#,
             "use of moved value `s`",
+        );
+    }
+
+    #[test]
+    fn move_in_one_branch_does_not_poison_the_other() {
+        // v1.1 (DOGFOOD item 1): a move in one `if`/`match` branch
+        // does not poison a use in the other branch — only one
+        // branch ever executes.
+        assert_borrow_ok(
+            r#"
+fn take(s: String) {}
+fn main() {
+    let args = std::env::args();
+    let s = String::from("hi");
+    if args.len() > 1 {
+        take(s);
+    } else {
+        println!("{}", s);
+    }
+}
+"#,
+        );
+        assert_borrow_ok(
+            r#"
+fn take(s: String) {}
+fn main() {
+    let s = String::from("hi");
+    let o: Option<i32> = Some(1);
+    match o {
+        Some(_) => take(s),
+        None => println!("{}", s),
+    }
+}
+"#,
+        );
+        // ... but a use AFTER the branch still errors: the value
+        // may have been moved (maybe-moved counts as moved).
+        assert_borrow_err(
+            r#"
+fn take(s: String) {}
+fn main() {
+    let s = String::from("hi");
+    if true { take(s); }
+    println!("{}", s);
+}
+"#,
+            "use of moved value `s`",
+        );
+        assert_borrow_err(
+            r#"
+fn take(s: String) {}
+fn main() {
+    let s = String::from("hi");
+    if true { take(s); } else { take(s); }
+    println!("{}", s);
+}
+"#,
+            "use of moved value `s`",
+        );
+        assert_borrow_err(
+            r#"
+fn take(s: String) {}
+fn main() {
+    let s = String::from("hi");
+    let o: Option<i32> = Some(1);
+    match o {
+        Some(_) => take(s),
+        None => take(s),
+    }
+    println!("{}", s);
+}
+"#,
+            "use of moved value `s`",
+        );
+    }
+
+    #[test]
+    fn trait_calls_move_and_borrow_v11() {
+        // v1.1: a by-value trait method moves its receiver (a
+        // later use errors), a `&self` method only reads it, and a
+        // `&mut self` method conflicts with a live borrow.
+        assert_borrow_err(
+            r#"
+trait Take { fn take(self) -> i32; }
+struct P { x: i32 }
+impl Take for P { fn take(self) -> i32 { return self.x; } }
+fn main() {
+    let p = P { x: 1 };
+    let n = p.take();
+    println!("{}", p.x);
+}
+"#,
+            "use of moved value `p`",
+        );
+        assert_borrow_ok(
+            r#"
+trait Show { fn show(&self) -> String; }
+struct P { x: i32 }
+impl Show for P { fn show(&self) -> String { return self.x.to_string(); } }
+fn main() {
+    let p = P { x: 1 };
+    println!("{}", p.show());
+    println!("{}", p.x);
+}
+"#,
+        );
+        assert_borrow_err(
+            r#"
+trait Bump { fn bump(&mut self); }
+struct P { x: i32 }
+impl Bump for P { fn bump(&mut self) { self.x += 1; } }
+fn main() {
+    let mut p = P { x: 1 };
+    let r = &p;
+    p.bump();
+    println!("{}", r.x);
+}
+"#,
+            "borrow",
+        );
+        // A by-value trait method on a type parameter moves the
+        // argument too (resolved through the bound).
+        assert_borrow_err(
+            r#"
+trait Take { fn take(self) -> i32; }
+fn use_it<T: Take>(x: T) -> i32 {
+    let n = x.take();
+    return x.take();
+}
+fn main() {}
+"#,
+            "use of moved value `x`",
         );
     }
 

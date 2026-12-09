@@ -12,6 +12,8 @@ mod ir;
 mod lexer;
 mod modules;
 mod parser;
+mod prelude;
+mod traits;
 mod typecheck;
 
 use std::env;
@@ -80,11 +82,20 @@ fn print_help() {
     println!("V = integers/bool/String), &self/&mut self methods on");
     println!("Vec<T> (&Vec<T> coerces to &[T]), and file:line:col");
     println!("locations on codegen errors.");
-    println!("NOT supported yet: floats, traits (`trait` parses, `impl Trait");
-    println!("for Type` is an error), generic methods, `impl` on");
-    println!("structs/enums, raw pointers, String growth,");
-    println!("Vec<Vec<_>>/Vec of non-String heap types, &mut slices — these");
-    println!("fail with a clear \"not supported\" error instead of miscompiling.");
+    println!("v1.1 adds: floats (f32/f64 — literals, arithmetic,");
+    println!("comparisons, printing, casts), real traits (`trait`");
+    println!("definitions, `impl Trait for Type`, trait bounds on");
+    println!("generic functions `fn f<T: Trait>` / `T: A + B`, static");
+    println!("dispatch via monomorphization), generic methods, `impl` on");
+    println!("structs/enums/f64/Vec<f64>, String ordering, char arithmetic");
+    println!("and case conversion, `HashMap::keys()`, `String::lines()` /");
+    println!("`.clone()`, `eprintln!`/`eprint!`, flow-sensitive moves across");
+    println!("branches, and `return` as a match-arm body.");
+    println!("NOT supported yet: raw pointers, `dyn` trait objects,");
+    println!("`impl Trait` types, associated types/consts, default method");
+    println!("bodies, generic trait methods, `Vec<Vec<_>>`, `&mut` slices,");
+    println!("regex — these fail with a clear \"not supported\" error");
+    println!("instead of miscompiling. See V1.1.md for the full list.");
     println!("Method names must be unique across all `impl` blocks, and a");
     println!("generic function body may only use operations valid for every");
     println!("type parameter (return it, pass it on); arithmetic on a type");
@@ -403,7 +414,10 @@ fn main() -> ExitCode {
             }
             match build_program(&prog, file, &flags) {
                 Ok(built) => {
-                    println!("built {}", built.output.display());
+                    // v1.1 (DOGFOOD item 6): the build notice goes to
+                    // stderr, so `ferra run` output stays clean for
+                    // piping the program's own stdout.
+                    eprintln!("built {}", built.output.display());
                     if action == "run" {
                         // A bare relative output (`hello`, from
                         // `ferra run hello.fer` in the current
@@ -909,6 +923,104 @@ mod tests {
     }
 
     #[test]
+    fn e2e_v11_methods() {
+        // v1.1 Phase 3: generic methods (`choose<T>`,
+        // `pair_with<U, V>`, `pick<T>`), `impl` on a struct
+        // (`&self`, `&mut self` field assignment, by-value
+        // `self`), `impl` on a user enum (`&self` + `match *self`),
+        // `impl f64`, `impl Vec<i32>`, float compound assignment.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/v11_methods.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "25\n4\n6\nyes\n10\n4\n6\n12.56636\ntrue\n12\nfalse\na\nb\n200\nx\n2.5\n7\n10\n"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_traits() {
+        // v1.1 Phase 4: real traits — `Show`/`Doubled` on `i32`
+        // and `Point` (by-value `self`, `&self`, `Self` in the
+        // signature), `Show` on `String` (a `&self` method calling
+        // `.to_uppercase()` on the receiver), `Counter` with
+        // `&mut self`, `Sum` on `Vec<i32>`, and bound generic
+        // functions (`show_it`, `double_it`, `show_doubled` — the
+        // last chains two trait calls on a type parameter).
+        let (stdout, stderr, code) = build_and_run_fixture("tests/traits.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "21\n(3, 4)\n42\n(6, 8)\n42\n(2, 4)\nHELLO\n2\n10\n"
+        );
+        assert!(stderr.is_empty());
+        // The same fixture under the v0.1 assembly emitter.
+        let (stdout, stderr, code) =
+            build_and_run_fixture_flags("tests/traits.fer", Flags {
+                emit_asm: true,
+                ..Default::default()
+            });
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "21\n(3, 4)\n42\n(6, 8)\n42\n(2, 4)\nHELLO\n2\n10\n"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_v11_dogfood() {
+        // v1.1 DOGFOOD items: String ordering, char arithmetic and
+        // case conversion, `.clone()`, `.lines()`, `HashMap::keys()`,
+        // `eprintln!` (stderr), flow-sensitive moves across
+        // branches, and `return` as a match arm body (exit code 7).
+        let (stdout, stderr, code) = build_and_run_fixture("tests/v11_dogfood.fer");
+        assert_eq!(code, 7, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "true\ntrue\ntrue\ntrue\ntrue\n5\n98\n97\n90\nhello ferra\nHELLO FERRA\nHello Ferra\n4\n[one]\n[two]\n[]\n[three]\n2\none\nthree\nferra\n1\n2\n1\n"
+        );
+        assert_eq!(stderr, "to stderr 42\n");
+    }
+
+    #[test]
+    fn e2e_floats() {
+        // v1.1 floats: literals, arithmetic, comparisons, printing
+        // (shortest-repr via the prelude), casts, f32, NaN/inf,
+        // `-0.0`, `format!` / `.to_string()` / `eprintln!`, and
+        // floats in `Vec`, structs, tuples, `Option`/`Result`,
+        // `HashMap`, arrays, slices and generic fns. Runs under
+        // both emitters: the default direct-ELF path here and
+        // `--emit-asm` in `e2e_floats_asm`.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/floats.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "3.75\n6.5\n6\n3.5\n0.1\n2.5\n100\n0.0001\n1e-5\n10000000000000000\n1e+17\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n3\n-3\n42.5\n0.10000000149011612\n0.1\n-1.5\n-0\nNaN\ntrue\nfalse\ninf\n-inf\npi=3.14159\n2.5\n2.5\n7.5\n12.56636\n0.6666666666666666\n0.3333333333333333\n3\n12.5\n1.5\n2\n9.5\n7.25\n3.14159\n3\n10\n4.5\n7\n3\n2.5\n-0\n1e-9\n"
+        );
+        assert_eq!(stderr, "err 1.5\n");
+    }
+
+    #[test]
+    fn e2e_floats_asm() {
+        // Same fixture through the v0.1 `--emit-asm` path: the SSE
+        // sequences in `codegen.rs` must match `elf.rs`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/floats.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "3.75\n6.5\n6\n3.5\n0.1\n2.5\n100\n0.0001\n1e-5\n10000000000000000\n1e+17\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n3\n-3\n42.5\n0.10000000149011612\n0.1\n-1.5\n-0\nNaN\ntrue\nfalse\ninf\n-inf\npi=3.14159\n2.5\n2.5\n7.5\n12.56636\n0.6666666666666666\n0.3333333333333333\n3\n12.5\n1.5\n2\n9.5\n7.25\n3.14159\n3\n10\n4.5\n7\n3\n2.5\n-0\n1e-9\n"
+        );
+        assert_eq!(stderr, "err 1.5\n");
+    }
+
+    #[test]
     fn e2e_fs_write() {
         // B0b: `std::fs::write` / `write_bytes` /
         // `set_executable` write real files; the test runs the
@@ -1108,13 +1220,23 @@ mod tests {
             "fn main() { let p: *const i32 = 0 as *const i32; }",
             "raw pointers (`*const T` / `*mut T`) are not supported in v1.0",
         );
+        // v1.1: `impl Trait for Type` now works (see
+        // `e2e_traits`); a trait impl that omits a method still
+        // fails, and a method provided by two traits for one type
+        // is ambiguous.
         check_fails_with(
-            "trait Shout { fn shout(&self) -> i32; }\nimpl Shout for i32 { fn shout(&self) -> i32 { 1 } }\nfn main() {}",
-            "impl of trait `Shout` for `i32` is not supported in v1.0",
+            "trait Shout { fn shout(&self) -> i32; fn whisper(&self) -> i32; }\nimpl Shout for i32 { fn shout(&self) -> i32 { 1 } }\nfn main() {}",
+            "impl of trait `Shout` for `i32` does not implement method `whisper`",
         );
         check_fails_with(
-            "struct Point { x: i32 }\nimpl Point { fn get_x(self) -> i32 { self.x } }\nfn main() {}",
-            "impl for struct `Point` is not supported in v1.0",
+            "trait A { fn a(&self) -> i32; }\ntrait B { fn a(&self) -> i32; }\nimpl A for i32 { fn a(&self) -> i32 { 1 } }\nimpl B for i32 { fn a(&self) -> i32 { 2 } }\nfn main() { let x = 5; println!(\"{}\", x.a()); }",
+            "method `a` is ambiguous for type `i32`",
+        );
+        // v1.1: `impl` on a struct now works (see
+        // `e2e_v11_methods`); a *generic* impl still fails.
+        check_fails_with(
+            "struct Pair<T> { a: T, b: T }\nimpl Pair<T> { fn first(&self) -> T { self.a } }\nfn main() {}",
+            "impl for generic struct `Pair` is not supported in v1.1",
         );
         // B0a: a generic struct *with* type arguments works now
         // (see `e2e_generic_structs`); a bare one still fails.

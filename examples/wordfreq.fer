@@ -1,0 +1,176 @@
+// wordfreq — a word frequency counter, written entirely in Ferra.
+//
+// Reads a text file and prints the most frequent words, one per
+// line, as "<count> <word>", most frequent first.
+//
+// Usage:
+//   ferra run examples/wordfreq.fer -- <file> [N]
+//
+//   N  how many words to print (default 10)
+//
+// A word is a maximal run of ASCII letters and digits. Words are
+// counted case-insensitively, so "Ferra", "FERRA" and "ferra" are
+// the same word, printed in lowercase. Ties are broken by
+// first-seen order: of two words with the same count, the one that
+// appeared first in the file is printed first.
+//
+// Exit code: 0 on success, 1 on a usage error, an invalid N, or
+// when the file cannot be read.
+//
+// Example (see examples/wordfreq_input.txt for the input file;
+// the counts were verified against a system
+// tr/sort/uniq -c pipeline, which reports the same multiset):
+//   ferra run examples/wordfreq.fer -- examples/wordfreq_input.txt
+//     -> 5 is
+//        4 and
+//        3 ferra
+//        3 fast
+//        3 safe
+//        3 the
+//        1 language
+//        1 memory
+//        1 compiler
+//        1 compiles
+//   ferra run examples/wordfreq.fer -- examples/wordfreq_input.txt 3
+//     -> 5 is
+//        4 and
+//        3 ferra
+
+fn is_word_char(c: char) -> bool {
+    if c >= 'a' && c <= 'z' {
+        return true;
+    }
+    if c >= 'A' && c <= 'Z' {
+        return true;
+    }
+    if c >= '0' && c <= '9' {
+        return true;
+    }
+    return false;
+}
+
+fn lower_char(c: char) -> char {
+    let mut code = c as i32;
+    if code >= 65 && code <= 90 {
+        code += 32;
+    }
+    return code as char;
+}
+
+// Record one occurrence of `w`. The map holds the counts; `words`
+// holds every distinct word in first-seen order (the map has no
+// iteration, so the order list is kept separately).
+fn count_word(m: &mut HashMap<String, i32>, words: &mut Vec<String>, w: String) {
+    let mut n = 0;
+    match m.get(&w) {
+        Some(v) => { n = v + 1; },
+        None => { n = 1; },
+    }
+    if n == 1 {
+        words.push(w.to_string());
+    }
+    m.insert(w, n);
+}
+
+fn count_of(m: &HashMap<String, i32>, w: &str) -> i32 {
+    match m.get(w) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+// Parse a non-negative decimal integer; returns -1 when the
+// string is empty or holds anything but digits.
+fn parse_count(s: &str) -> i32 {
+    if s.len() == 0 {
+        return -1;
+    }
+    let mut v = 0;
+    for i in 0..s.len() {
+        let c = s[i];
+        if c < '0' || c > '9' {
+            return -1;
+        }
+        v = v * 10 + ((c as i32) - 48);
+    }
+    return v;
+}
+
+fn run(path: &str, top: i32) -> Result<(), String> {
+    let content = std::fs::read_to_string(path)?;
+    let mut counts: HashMap<String, i32> = HashMap::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::from("");
+    for i in 0..content.len() {
+        let c = content[i];
+        if is_word_char(c) {
+            cur.push(lower_char(c));
+        } else {
+            if !cur.is_empty() {
+                count_word(&mut counts, &mut words, cur.to_string());
+                cur = String::from("");
+            }
+        }
+    }
+    if !cur.is_empty() {
+        count_word(&mut counts, &mut words, cur.to_string());
+    }
+
+    // Stable insertion sort of the word indexes by count,
+    // descending. Only a strictly greater count swaps, so ties
+    // keep their first-seen order.
+    let mut idx: Vec<i32> = Vec::new();
+    for i in 0..words.len() {
+        idx.push(i);
+    }
+    let mut i = 1;
+    while i < idx.len() {
+        let mut j = i;
+        while j > 0 && count_of(&counts, &words[idx[j]]) > count_of(&counts, &words[idx[j - 1]]) {
+            let t = idx[j];
+            idx[j] = idx[j - 1];
+            idx[j - 1] = t;
+            j -= 1;
+        }
+        i += 1;
+    }
+
+    let mut limit = top;
+    if limit > idx.len() {
+        limit = idx.len();
+    }
+    let mut k = 0;
+    while k < limit {
+        println!("{} {}", count_of(&counts, &words[idx[k]]), &words[idx[k]]);
+        k += 1;
+    }
+    return Ok(());
+}
+
+fn usage() {
+    println!("usage: wordfreq <file> [N]");
+}
+
+fn main() -> i32 {
+    let args = std::env::args();
+    if args.len() < 2 || args.len() > 3 {
+        usage();
+        return 1;
+    }
+    let mut top = 10;
+    if args.len() == 3 {
+        let n = parse_count(&args[2]);
+        if n < 0 {
+            println!("wordfreq: invalid number '{}'", args[2]);
+            return 1;
+        }
+        top = n;
+    }
+    match run(&args[1], top) {
+        Ok(()) => { return 0; },
+        Err(e) => {
+            println!("wordfreq: {}", e);
+            return 1;
+        }
+    }
+}

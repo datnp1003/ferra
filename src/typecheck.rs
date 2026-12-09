@@ -425,9 +425,10 @@ fn contains_bare_str(ty: &Ty) -> bool {
 struct FnSig {
     params: Vec<(String, Ty)>,
     ret: Ty,
-    /// Type parameter names for a generic fn (`fn id<T>(...)`),
-    /// empty for a plain fn (Phase 8).
-    type_params: Vec<String>,
+    /// Type parameters with their trait bounds for a generic fn
+    /// (`fn id<T>(...)`, `fn show<T: Show>(...)`), empty for a
+    /// plain fn (Phase 8 generics; v1.1 bounds).
+    type_params: Vec<TypeParam>,
 }
 
 #[derive(Debug, Clone)]
@@ -463,6 +464,20 @@ pub struct Checker {
     /// generic item (Phase 8). A bare `T` in scope resolves to the
     /// placeholder type `Ty::Named("T", [])`.
     type_params: HashSet<String>,
+    /// Trait bounds of the type parameters in scope, by name
+    /// (`T` -> `["Show", "Doubled"]` inside `fn f<T: Show +
+    /// Doubled>(...)`, v1.1). Used to resolve trait method calls
+    /// on a type-parameter receiver.
+    type_param_bounds: HashMap<String, Vec<String>>,
+    /// Trait declarations, by name (v1.1): method signatures as
+    /// parsed, with `Self` as the `__Self` placeholder type.
+    /// Registered before function signatures so bounds can be
+    /// validated against them.
+    traits: HashMap<String, Vec<TraitMethod>>,
+    /// Trait implementations recorded by the expansion pass
+    /// (`Program::trait_impls`, v1.1): used to resolve trait
+    /// method calls on a concrete receiver.
+    trait_impls: Vec<TraitImpl>,
     /// Item name -> (module, `pub`), from `Program::visibility`
     /// (Phase 7). A non-`pub` item is visible only inside its own
     /// module; names missing from the map are builtins, which are
@@ -498,6 +513,9 @@ pub fn check_with_info(prog: &Program) -> Result<ProgramInfo, TypeError> {
         type_names: HashSet::new(),
         generic_structs: HashMap::new(),
         type_params: HashSet::new(),
+        type_param_bounds: HashMap::new(),
+        traits: HashMap::new(),
+        trait_impls: prog.trait_impls.clone(),
         scopes: Vec::new(),
         cur_ret: Ty::Unit,
         cur_line: 1,
@@ -610,12 +628,13 @@ impl Checker {
                     *line,
                 );
             }
-            // `impl`/`trait` items are expanded away before
-            // typechecking (see `check_with_info`); reaching here
-            // means a caller bypassed the expansion pass.
-            if matches!(item, Item::Impl { .. } | Item::Trait { .. }) {
+            // `impl` items are expanded away before typechecking
+            // (see `check_with_info`); reaching here means a caller
+            // bypassed the expansion pass. `trait` declarations are
+            // kept since v1.1 and registered below.
+            if matches!(item, Item::Impl { .. }) {
                 return self.err_at(
-                    "internal error: `impl`/`trait` item reached the type checker without expansion".to_string(),
+                    "internal error: `impl` item reached the type checker without expansion".to_string(),
                     1,
                 );
             }
@@ -643,6 +662,15 @@ impl Checker {
                     self.register_enum(e)?
                 }
                 _ => {}
+            }
+        }
+        // Pass 2b (v1.1): trait declarations (method signatures).
+        // Before function signatures, so trait bounds on generic
+        // fns can be validated against them.
+        for item in &prog.items {
+            if let Item::Trait { name, methods, line } = item {
+                self.cur_module = self.module_of(name);
+                self.register_trait(name, methods, *line)?;
             }
         }
         // Pass 3: function signatures.
@@ -698,6 +726,90 @@ impl Checker {
         Ok(out)
     }
 
+    /// Validate a generic fn's type parameters with their trait
+    /// bounds (v1.1): the same name checks as `check_type_params`,
+    /// plus every bound must name a declared trait. Returns the
+    /// names as a set and the bounds by name.
+    fn check_fn_type_params(
+        &self,
+        params: &[TypeParam],
+    ) -> Result<(HashSet<String>, HashMap<String, Vec<String>>), TypeError> {
+        let names: Vec<String> = params.iter().map(|tp| tp.name.clone()).collect();
+        let out = self.check_type_params(&names)?;
+        let mut bounds: HashMap<String, Vec<String>> = HashMap::new();
+        for tp in params {
+            for b in &tp.bounds {
+                if !self.traits.contains_key(b) {
+                    return Err(TypeError::new(
+                        format!(
+                            "unknown trait `{b}` in bound of type parameter `{}`",
+                            tp.name
+                        ),
+                        1, 1,
+                    ));
+                }
+            }
+            bounds.insert(tp.name.clone(), tp.bounds.clone());
+        }
+        Ok((out, bounds))
+    }
+
+    /// Register a trait declaration (v1.1): validate that every
+    /// method takes `self` / `&self` / `&mut self` first, that
+    /// method names are unique, and that the other parameter and
+    /// return types name real types (checked with `Self` replaced
+    /// by a dummy concrete type — the resolved types are
+    /// discarded; only the error matters). The signatures are
+    /// stored as parsed (with the `__Self` placeholder); each call
+    /// site substitutes the receiver type in.
+    fn register_trait(
+        &mut self,
+        name: &str,
+        methods: &[TraitMethod],
+        line: usize,
+    ) -> Result<(), TypeError> {
+        self.type_params = HashSet::new();
+        self.type_param_bounds = HashMap::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let dummy = Type::Named("i32".to_string(), vec![]);
+        for m in methods {
+            if !seen.insert(m.name.as_str()) {
+                return Err(TypeError::new(
+                    format!("duplicate method `{}` in trait `{name}`", m.name),
+                    line, 1,
+                ));
+            }
+            match m.params.first() {
+                Some(p) if self_kind_of(&p.ty).is_some() => {}
+                _ => {
+                    return Err(TypeError::new(
+                        format!(
+                            "trait method `{}` of trait `{name}` must take `self`, `&self` or `&mut self` as its first parameter",
+                            m.name
+                        ),
+                        line, 1,
+                    ));
+                }
+            }
+            for p in &m.params {
+                let t = subst_self_ty(&p.ty, &dummy);
+                self.resolve_type(&t).map_err(|mut e| {
+                    e.line = line;
+                    e
+                })?;
+            }
+            if let Some(ret) = &m.ret {
+                let t = subst_self_ty(ret, &dummy);
+                self.resolve_type(&t).map_err(|mut e| {
+                    e.line = line;
+                    e
+                })?;
+            }
+        }
+        self.traits.insert(name.to_string(), methods.to_vec());
+        Ok(())
+    }
+
     fn register_struct(&mut self, s: &StructItem) -> Result<(), TypeError> {
         self.type_params = self.check_type_params(&s.type_params)?;
         if !s.type_params.is_empty() {
@@ -741,6 +853,7 @@ impl Checker {
     fn register_enum(&mut self, e: &EnumItem) -> Result<(), TypeError> {
         // Enums are not generic in v1.0: no type parameters in scope.
         self.type_params = HashSet::new();
+        self.type_param_bounds = HashMap::new();
         let mut seen: HashSet<&str> = HashSet::new();
         let mut variants = Vec::new();
         for v in &e.variants {
@@ -780,7 +893,9 @@ impl Checker {
     }
 
     fn register_fn(&mut self, f: &FnItem) -> Result<(), TypeError> {
-        self.type_params = self.check_type_params(&f.type_params)?;
+        let (tps, bounds) = self.check_fn_type_params(&f.type_params)?;
+        self.type_params = tps;
+        self.type_param_bounds = bounds;
         let mut params = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
         for p in &f.params {
@@ -832,6 +947,7 @@ impl Checker {
     fn register_const(&mut self, c: &ConstItem) -> Result<(), TypeError> {
         // Consts are not generic in v1.0: no type parameters in scope.
         self.type_params = HashSet::new();
+        self.type_param_bounds = HashMap::new();
         self.cur_line = 1;
         self.cur_ret = Ty::Unit;
         self.scopes.clear();
@@ -965,11 +1081,13 @@ impl Checker {
                     }
                     // B0c (G-10): `HashMap<String, V>` — a
                     // string-keyed map (see SPEC §8). Keys are
-                    // always `String`; values are `i32`/`bool`/`String`
-                    // (any integer type, which shares one slot).
-                    // Like `Option`/`Result` it is a `Ty::Named`
-                    // type, so it is `Move` (not `Copy`) and flows
-                    // through generic substitution unchanged.
+                    // always `String`; values are `i32`/`bool`/
+                    // `String` (any integer type, which shares one
+                    // slot) or, since v1.1, `f64`/`f32` (also one
+                    // slot). Like `Option`/`Result` it is a
+                    // `Ty::Named` type, so it is `Move` (not `Copy`)
+                    // and flows through generic substitution
+                    // unchanged.
                     "HashMap" => {
                         if args.len() != 2 {
                             return Err(TypeError::new(
@@ -991,13 +1109,15 @@ impl Checker {
                         }
                         let value = self.resolve_type(&args[1])?;
                         match &value {
-                            Ty::Int(_) | Ty::Bool | Ty::String => Ok(Ty::Named(
-                                "HashMap".to_string(),
-                                vec![Ty::String, value],
-                            )),
+                            Ty::Int(_) | Ty::Bool | Ty::String | Ty::Float(_) => {
+                                Ok(Ty::Named(
+                                    "HashMap".to_string(),
+                                    vec![Ty::String, value],
+                                ))
+                            }
                             _ => Err(TypeError::new(
                                 format!(
-                                    "`HashMap<String, {value}>` values must be an integer, `bool` or `String` in v1.1; use an index into a `Vec` for other value types"
+                                    "`HashMap<String, {value}>` values must be an integer, `bool`, `String` or `f64`/`f32` in v1.1; use an index into a `Vec` for other value types"
                                 ),
                                 1, 1,
                             )),
@@ -1091,8 +1211,18 @@ impl Checker {
         self.cur_module = self.module_of(&f.name);
         // Phase 8: the fn's own type parameters are in scope for
         // its body, so `let x: T` / `x as T` resolve to the
-        // placeholder type.
-        self.type_params = f.type_params.iter().cloned().collect();
+        // placeholder type. v1.1: their bounds are in scope too,
+        // so trait method calls on a `T` receiver resolve.
+        self.type_params = f
+            .type_params
+            .iter()
+            .map(|tp| tp.name.clone())
+            .collect();
+        self.type_param_bounds = f
+            .type_params
+            .iter()
+            .map(|tp| (tp.name.clone(), tp.bounds.clone()))
+            .collect();
         let sig = self
             .fns
             .get(&f.name)
@@ -1147,6 +1277,13 @@ impl Checker {
                 }
             }
             self.check_stmt(stmt)?;
+        }
+        // v1.1 (DOGFOOD item 7): a block that always returns (its
+        // last statement is a `return`, or a diverging tail) has
+        // type `Never`, so it unifies with any `match` arm or `if`
+        // branch type instead of forcing `()`.
+        if block_always_returns(stmts) {
+            return Ok(Ty::Never);
         }
         Ok(tail)
     }
@@ -1301,7 +1438,15 @@ impl Checker {
                 {
                     return Ok(());
                 }
-                if !is_numeric(&tt) || !types_match(&vt, &tt) {
+                // v1.1 (floats): `%=` is not defined for floats,
+                // like `%` (see `infer_binary`).
+                if op == AssignOp::ModAssign && matches!(tt, Ty::Float(_)) {
+                    return self.err(
+                        "cannot apply `%=` to values of type `f64`; `%` is not defined for floats"
+                            .to_string(),
+                    );
+                }
+                if !is_numeric(&tt) && tt != Ty::Char || !types_match(&vt, &tt) {
                     let sym = match op {
                         AssignOp::AddAssign => "+=",
                         AssignOp::SubAssign => "-=",
@@ -1334,7 +1479,25 @@ impl Checker {
                     }
                 }
             },
-            Expr::Field { base, .. } => self.check_assignable(base),
+            Expr::Field { base, .. } => {
+                // v1.1: assigning to a field through a `&mut`
+                // reference (`self.x = ...` in a `&mut self`
+                // method) goes through the reference — the binding
+                // itself need not be `mut` — while assigning
+                // through a shared `&T` is forbidden (the old code
+                // only checked the binding's mutability, so
+                // `let mut r = &p; r.x = 2;` wrongly passed).
+                let bt = self.infer(base, None)?;
+                if matches!(bt, Ty::Ref { mutable: false, .. }) {
+                    return self.err(
+                        "cannot assign through an immutable reference".to_string(),
+                    );
+                }
+                if matches!(bt, Ty::Ref { mutable: true, .. }) {
+                    return Ok(());
+                }
+                self.check_assignable(base)
+            }
             Expr::Index { base, .. } => {
                 // Phase 5b: assigning through an immutable reference
                 // is forbidden even when the binding itself is `mut`
@@ -1382,6 +1545,18 @@ impl Checker {
         match e {
             Expr::Ident(name) => match self.lookup_var(name) {
                 Some(v) if v.mutable => Ok(()),
+                // v1.1: reborrowing through a variable that already
+                // holds a `&mut T` (`&mut self` inside a `&mut self`
+                // method, or `&mut *r` where `r: &mut T`) is a
+                // mutable place — the `&mut` already proves exclusive
+                // access, so the binding itself need not be `mut`.
+                // (Previously this rejected `self.bump()` inside a
+                // `&mut self` method with "not declared as mutable".)
+                Some(v)
+                    if matches!(v.ty, Ty::Ref { mutable: true, .. }) =>
+                {
+                    Ok(())
+                }
                 Some(_) => self.err(format!(
                     "cannot borrow `{name}` as mutable because it is not declared as mutable"
                 )),
@@ -1532,6 +1707,17 @@ impl Checker {
                             });
                         }
                     }
+                    // v1.1: reborrowing a reference (`&r` where
+                    // `r: &T`, or `&self` where `self: &mut T` —
+                    // the autoref of a method call on an
+                    // already-borrowed receiver) is the reference
+                    // itself, not `&&T`.
+                    if let Ty::Ref { inner, .. } = t {
+                        return Ok(Ty::Ref {
+                            mutable: false,
+                            inner,
+                        });
+                    }
                     // Phase 5b: `&v` / `&arr` borrow the whole
                     // Vec/array as a slice `&[T]` (that is also what
                     // lowering produces); reborrowing a slice (`&s`)
@@ -1556,14 +1742,6 @@ impl Checker {
                             mutable: false,
                             inner: Box::new(Ty::Slice(elem)),
                         }),
-                        Ty::Ref { inner, .. }
-                            if matches!(inner.as_ref(), Ty::Slice(_)) =>
-                        {
-                            Ok(Ty::Ref {
-                                mutable: false,
-                                inner,
-                            })
-                        }
                         _ => Ok(Ty::Ref {
                             mutable: false,
                             inner: Box::new(t),
@@ -1577,6 +1755,35 @@ impl Checker {
                         _ => None,
                     };
                     let t = self.infer(expr, inner_exp)?;
+                    // v1.1: reborrowing (`&mut r` where `r: &mut T`
+                    // — the autoref of a `&mut self` method call on
+                    // an already mutably-borrowed receiver) is the
+                    // reference itself, not `&mut &mut T`.
+                    // Borrowing a shared `&T` as mutable is an
+                    // error (this also closes the `&mut <expr>`
+                    // hole: `check_mutable_place` returns Ok for
+                    // non-place expressions, so an expression
+                    // returning `&T` reached here before).
+                    match &t {
+                        Ty::Ref {
+                            mutable: true,
+                            inner,
+                        } => {
+                            return Ok(Ty::Ref {
+                                mutable: true,
+                                inner: inner.clone(),
+                            });
+                        }
+                        Ty::Ref {
+                            mutable: false, ..
+                        } => {
+                            return self.err(
+                                "cannot borrow as mutable through an immutable reference"
+                                    .to_string(),
+                            );
+                        }
+                        _ => {}
+                    }
                     // B0c (G-29): when the context expects a
                     // `&mut Vec<T>` — the receiver type of a `&mut
                     // self` method on a `Vec` — `&mut v` is that
@@ -1821,13 +2028,30 @@ impl Checker {
                 let then_ty = self.check_block(then_branch, expected)?;
                 match else_branch {
                     Some(else_e) => {
-                        let et = self.infer(else_e, Some(&then_ty))?;
+                        // v1.1: a diverging then-branch does not
+                        // constrain the else branch — `Never` is
+                        // not an expected type (passing it would
+                        // make a bare `if` without `else`, or a
+                        // `match`, in the else branch fail with
+                        // "`if` without `else` has type `()`, but
+                        // expected `!`"; this broke the clean
+                        // bootstrap, whose `else if` chains start
+                        // with a `return`).
+                        let else_exp = if then_ty == Ty::Never {
+                            None
+                        } else {
+                            Some(&then_ty)
+                        };
+                        let et = self.infer(else_e, else_exp)?;
                         if !types_match(&et, &then_ty) {
                             return self.err(format!(
                                 "`if` and `else` branches have different types: `{then_ty}` vs `{et}`"
                             ));
                         }
-                        Ok(then_ty)
+                        // v1.1 (DOGFOOD item 7): a diverging branch
+                        // has type `Never`; the `if` takes the other
+                        // branch's type.
+                        Ok(if then_ty == Ty::Never { et } else { then_ty })
                     }
                     None => {
                         if let Some(exp) = expected {
@@ -1897,11 +2121,25 @@ impl Checker {
                 for arm in arms {
                     self.scopes.push(HashMap::new());
                     self.bind_pattern(&arm.pattern, &st)?;
-                    let arm_exp = result_ty.as_ref().or(expected);
+                    // `Never` is not an expected type (see
+                    // the `if` arm above): skip it, so a diverging
+                    // outer context cannot leak into an arm.
+                    let arm_exp = result_ty
+                        .as_ref()
+                        .or(expected)
+                        .filter(|t| **t != Ty::Never);
                     let at = self.infer(&arm.body, arm_exp)?;
                     self.scopes.pop();
                     match &result_ty {
-                        None => result_ty = Some(at),
+                        // v1.1 (DOGFOOD item 7): a diverging arm
+                        // (`return ...`) has type `Never` and does
+                        // not set the match's type — the value comes
+                        // from the other arms.
+                        None => {
+                            if at != Ty::Never {
+                                result_ty = Some(at);
+                            }
+                        }
                         Some(rt) => {
                             if !types_match(&at, rt) {
                                 return self.err(format!(
@@ -1914,7 +2152,7 @@ impl Checker {
                 // Phase 7: a `match` must be exhaustive (see
                 // `check_exhaustive`).
                 self.check_exhaustive(&st, arms)?;
-                Ok(result_ty.unwrap_or(Ty::Error))
+                Ok(result_ty.unwrap_or(Ty::Never))
             }
             Expr::Range {
                 start,
@@ -2023,6 +2261,27 @@ impl Checker {
             check_int_range(digits, t, self.cur_line)?;
             return Ok(Ty::Int(*t));
         }
+        // v1.1 (DOGFOOD item 3): an integer literal where a `char`
+        // is expected is a `char` literal (`'a' + 1`, `let c: char
+        // = 65;`) — it must be a valid Unicode scalar value.
+        if let Some(Ty::Char) = expected {
+            let cleaned: String = digits.chars().filter(|c| *c != '_').collect();
+            let v: u64 = cleaned.parse().map_err(|_| {
+                TypeError::new(
+                    format!("integer literal `{s}` is not a valid `char`"),
+                    self.cur_line,
+                    1,
+                )
+            })?;
+            if v > 0x10FFFF || (0xD800..=0xDFFF).contains(&v) {
+                return Err(TypeError::new(
+                    format!("integer literal `{s}` is not a valid `char`"),
+                    self.cur_line,
+                    1,
+                ));
+            }
+            return Ok(Ty::Char);
+        }
         check_int_range(digits, &IntTy::I32, self.cur_line)?;
         Ok(Ty::Int(IntTy::I32))
     }
@@ -2126,7 +2385,16 @@ impl Checker {
             Lt | LtEq | Gt | GtEq => {
                 let lt = self.infer(left, None)?;
                 let rt = self.infer(right, Some(&lt))?;
-                if !types_match(&lt, &rt) {
+                // v1.1 (DOGFOOD item 2): `String`/`&str` order
+                // lexicographically (byte-wise), in either
+                // combination — like `==`/`!=` already do (B0b).
+                let str_ref = Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(Ty::Str),
+                };
+                let str_pair = (lt == Ty::String && rt == str_ref)
+                    || (lt == str_ref && rt == Ty::String);
+                if !types_match(&lt, &rt) && !str_pair {
                     let sym = match op {
                         Lt => "<",
                         LtEq => "<=",
@@ -2137,9 +2405,14 @@ impl Checker {
                         "cannot compare `{lt}` with `{rt}` using `{sym}`"
                     ));
                 }
-                if !is_numeric(&lt) && lt != Ty::Char && lt != Ty::Error {
+                if !is_numeric(&lt)
+                    && lt != Ty::Char
+                    && lt != Ty::String
+                    && lt != str_ref
+                    && lt != Ty::Error
+                {
                     return self.err(format!(
-                        "cannot order values of type `{lt}`; only numbers and `char` can be compared with `<`, `<=`, `>`, `>=`"
+                        "cannot order values of type `{lt}`; only numbers, `char` and strings can be compared with `<`, `<=`, `>`, `>=`"
                     ));
                 }
                 Ok(Ty::Bool)
@@ -2178,6 +2451,20 @@ impl Checker {
                     return self.err(format!(
                         "cannot apply `{sym}` to values of types `{lt}` and `{rt}`"
                     ));
+                }
+                // v1.1 (DOGFOOD item 3): `char` arithmetic — `c -
+                // '0'`, `'a' + 1` — is integer arithmetic on code
+                // points, and the result is a `char`.
+                if lt == Ty::Char {
+                    return Ok(Ty::Char);
+                }
+                // v1.1 (floats): `%` is not defined for floats
+                // (no `fmod` yet); `+ - * /` work on f32/f64.
+                if op == Mod && matches!(lt, Ty::Float(_)) {
+                    return self.err(
+                        "cannot apply `%` to values of type `f64`; `%` is not defined for floats"
+                            .to_string(),
+                    );
                 }
                 if !is_numeric(&lt) && lt != Ty::Error {
                     let sym = match op {
@@ -2236,12 +2523,12 @@ impl Checker {
         &self,
         param: &Ty,
         actual: &Ty,
-        type_params: &[String],
+        type_params: &[TypeParam],
         subst: &mut HashMap<String, Ty>,
     ) -> Result<(), TypeError> {
         // A bare type parameter binds to the whole actual type.
         if let Ty::Named(name, args) = param {
-            if args.is_empty() && type_params.iter().any(|t| t == name) {
+            if args.is_empty() && type_params.iter().any(|t| t.name == *name) {
                 if let Some(bound) = subst.get(name) {
                     if !types_match(bound, actual) {
                         return Err(TypeError::new(
@@ -2299,6 +2586,146 @@ impl Checker {
         Ok(())
     }
 
+    /// Resolve a trait method call `recv.method(args)` (v1.1).
+    /// Returns `Ok(Some(ret))` when a trait provides the method for
+    /// the receiver's type, `Ok(None)` when no trait does (the
+    /// caller then reports its usual "no method" error), and `Err`
+    /// on an ambiguous method or a mismatched call. The receiver
+    /// may be a concrete value (resolved through `trait_impls`) or
+    /// a type parameter in scope (resolved through its bounds).
+    /// The receiver is auto-borrowed for `&self` / `&mut self`
+    /// methods, like the expansion pass does for inherent methods.
+    fn try_trait_call(
+        &mut self,
+        base: &Expr,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Option<Ty>, TypeError> {
+        let bt = self.infer(base, None)?;
+        if bt == Ty::Error {
+            return Ok(Some(Ty::Error));
+        }
+        // The receiver type, with any reference stripped; `is_ref`
+        // / `is_mut_ref` record how it was borrowed, for the self
+        // kind check below.
+        let (recv_ty, is_ref, is_mut_ref) = match &bt {
+            Ty::Ref { mutable, inner } => ((**inner).clone(), true, *mutable),
+            _ => (bt.clone(), false, false),
+        };
+        let Some(recv_ast) = crate::traits::ty_to_ast(&recv_ty) else {
+            return Ok(None);
+        };
+        // A type-parameter receiver resolves through its bounds; a
+        // concrete receiver through the recorded impls.
+        let resolved = match &recv_ty {
+            Ty::Named(t, a)
+                if a.is_empty() && self.type_params.contains(t) =>
+            {
+                let bounds = self
+                    .type_param_bounds
+                    .get(t)
+                    .cloned()
+                    .unwrap_or_default();
+                crate::traits::resolve_trait_method_for_param(
+                    &self.traits, name, &bounds,
+                )
+                .map_err(|m| TypeError::new(m, self.cur_line, 1))?
+            }
+            _ => crate::traits::resolve_trait_method(
+                &self.traits,
+                &self.trait_impls,
+                name,
+                &recv_ast,
+            )
+            .map_err(|m| TypeError::new(m, self.cur_line, 1))?,
+        };
+        let Some((trait_name, method)) = resolved else {
+            return Ok(None);
+        };
+        let Some(kind) = crate::traits::trait_self_kind(&method) else {
+            return self.err(format!(
+                "internal error: trait method `{name}` of trait `{trait_name}` has no `self` parameter"
+            ));
+        };
+        // The receiver must fit the method's self kind: by value
+        // moves it (a reference cannot be moved out of), `&self`
+        // borrows it (a `&mut` reborrows as shared), `&mut self`
+        // mutably borrows it (the receiver must be a mutable
+        // place, or an existing `&mut` reborrow).
+        match kind {
+            SelfKind::ByValue => {
+                if is_ref {
+                    return self.err(format!(
+                        "method `{name}` takes `self` by value, but the receiver is a reference; dereference it first"
+                    ));
+                }
+            }
+            SelfKind::Ref => {}
+            SelfKind::RefMut => {
+                if is_ref && !is_mut_ref {
+                    return self.err(
+                        "cannot borrow as mutable through an immutable reference"
+                            .to_string(),
+                    );
+                }
+                if !is_ref {
+                    self.check_mutable_place(base)?;
+                }
+            }
+        }
+        // The method's signature, with `Self` replaced by the
+        // receiver type (or the type parameter, for a bound call).
+        let (params, ret) =
+            crate::traits::subst_trait_sig(&method, &recv_ast);
+        if args.len() + 1 != params.len() {
+            return self.err(format!(
+                "method `{name}` takes {} argument(s), got {}",
+                params.len() - 1,
+                args.len()
+            ));
+        }
+        let mut param_tys: Vec<Ty> = Vec::with_capacity(params.len());
+        for p in &params {
+            param_tys.push(self.resolve_type(p)?);
+        }
+        let ret_ty = match &ret {
+            Some(t) => self.resolve_type(t)?,
+            None => Ty::Unit,
+        };
+        // A generic method in the trait impl (its own type
+        // parameters pass through to the generated free fn) infers
+        // them from the non-receiver arguments, like a generic
+        // free function.
+        let mangled = trait_method_fn_name(&trait_name, &recv_ast, name);
+        if let Some(sig) = self.fns.get(&mangled).cloned() {
+            if !sig.type_params.is_empty() {
+                let mut subst: HashMap<String, Ty> = HashMap::new();
+                for (arg, pty) in args.iter().zip(param_tys.iter().skip(1)) {
+                    let at = self.infer(arg, Some(pty))?;
+                    self.unify_param(pty, &at, &sig.type_params, &mut subst)?;
+                }
+                for tp in &sig.type_params {
+                    if !subst.contains_key(&tp.name) {
+                        return self.err(format!(
+                            "cannot infer type parameter `{}` for method `{name}`; every type parameter must appear in a parameter type (v1.1 has no turbofish syntax)",
+                            tp.name
+                        ));
+                    }
+                }
+                return Ok(Some(subst_ty(&ret_ty, &subst)));
+            }
+        }
+        for (arg, pty) in args.iter().zip(param_tys.iter().skip(1)) {
+            let at = self.infer(arg, Some(pty))?;
+            if !types_match_or_coerce(&at, pty) {
+                return self.err(format!(
+                    "argument to method `{name}` has wrong type: expected `{pty}`, found `{at}`"
+                ));
+            }
+        }
+        Ok(Some(ret_ty))
+    }
+
     fn infer_call(
         &mut self,
         callee: &Expr,
@@ -2307,7 +2734,10 @@ impl Checker {
     ) -> Result<Ty, TypeError> {
         if let Expr::Ident(name) = callee {
             match name.as_str() {
-                "println!" | "print!" => {
+                // v1.1 (DOGFOOD item 5): `eprintln!` / `eprint!`
+                // print to stderr, like `println!` / `print!` do to
+                // stdout — error paths in CLI tools.
+                "println!" | "print!" | "eprintln!" | "eprint!" => {
                     if let Some(first) = args.first() {
                         if !matches!(first, Expr::Str(_)) {
                             return self.err(format!(
@@ -2586,9 +3016,10 @@ impl Checker {
                         self.unify_param(pty, &at, &sig.type_params, &mut subst)?;
                     }
                     for tp in &sig.type_params {
-                        if !subst.contains_key(tp) {
+                        if !subst.contains_key(&tp.name) {
                             return self.err(format!(
-                                "cannot infer type parameter `{tp}` for function `{name}`; every type parameter must appear in a parameter type (v1.0 has no turbofish syntax)"
+                                "cannot infer type parameter `{}` for function `{name}`; every type parameter must appear in a parameter type (v1.0 has no turbofish syntax)",
+                                tp.name
                             ));
                         }
                     }
@@ -2863,14 +3294,89 @@ impl Checker {
             if name == "to_string" && args.is_empty() {
                 let bt = strip_refs(self.infer(base, None)?);
                 return match bt {
-                    Ty::Int(_) | Ty::Bool | Ty::Char | Ty::String | Ty::Str => {
-                        Ok(Ty::String)
-                    }
+                    // v1.1 (floats): `f64`/`f32` print via the
+                    // prelude `__ferra_f64_to_string`.
+                    Ty::Int(_) | Ty::Bool | Ty::Char | Ty::String | Ty::Str
+                    | Ty::Float(_) => Ok(Ty::String),
                     Ty::Error => Ok(Ty::Error),
                     _ => self.err(format!(
                         "type `{bt}` has no method `to_string()`"
                     )),
                 };
+            }
+            // v1.1 (DOGFOOD items 2/3/4/8/9): case conversion,
+            // `.clone()`, `.lines()` and `HashMap::keys()`.
+            if matches!(name.as_str(), "to_lowercase" | "to_uppercase")
+                && args.is_empty()
+            {
+                let bt = strip_refs(self.infer(base, None)?);
+                return match bt {
+                    Ty::String | Ty::Str => Ok(Ty::String),
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `{name}()`"
+                    )),
+                };
+            }
+            if matches!(
+                name.as_str(),
+                "to_ascii_lowercase" | "to_ascii_uppercase"
+            ) && args.is_empty()
+            {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Char => Ok(Ty::Char),
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `{name}()`"
+                    )),
+                };
+            }
+            if name == "clone" && args.is_empty() {
+                let bt = strip_refs(self.infer(base, None)?);
+                return match bt {
+                    Ty::String | Ty::Str => Ok(Ty::String),
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `clone()`"
+                    )),
+                };
+            }
+            if name == "lines" && args.is_empty() {
+                let bt = strip_refs(self.infer(base, None)?);
+                return match bt {
+                    Ty::String | Ty::Str => {
+                        Ok(Ty::Vec(Box::new(Ty::String)))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `lines()`"
+                    )),
+                };
+            }
+            if name == "keys" && args.is_empty() {
+                let bt = strip_refs(self.infer(base, None)?);
+                return match bt {
+                    Ty::Named(n, a)
+                        if n == "HashMap" && a.len() == 2 =>
+                    {
+                        Ok(Ty::Vec(Box::new(Ty::String)))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `keys()`"
+                    )),
+                };
+            }
+        }
+        // v1.1 (real traits): a field call that is none of the
+        // builtins above may be a trait method call — resolved by
+        // receiver type (concrete) or by bounds (type parameter).
+        // If no trait provides the method, fall through to the
+        // usual "no method" error below.
+        if let Expr::Field { base, name } = callee {
+            if let Some(ty) = self.try_trait_call(base, name, args)? {
+                return Ok(ty);
             }
         }
         if matches!(callee, Expr::Field { .. }) {
@@ -2879,7 +3385,7 @@ impl Checker {
                 _ => unreachable!(),
             };
             return self.err(
-                format!("no method `{name}` for this type; v1.0 methods come from `impl` blocks on i32, bool, String, Vec<T> and Box<T> (plus `.len()` and `.push()`, and the `String` methods `.push_str()`, `.is_empty()`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.trim()` / `.trim_start()` / `.trim_end()`, `.split()` and `.to_string()`, and the `HashMap` methods `.insert()`, `.get()`, `.contains()` and `.remove()`), and method names must be unique across `impl` blocks")
+                format!("no method `{name}` for this type; v1.0 methods come from `impl` blocks on i32, bool, String, Vec<T> and Box<T> (plus `.len()` and `.push()`, and the `String` methods `.push_str()`, `.is_empty()`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.trim()` / `.trim_start()` / `.trim_end()`, `.split()`, `.to_lowercase()`, `.to_uppercase()`, `.lines()`, `.clone()` and `.to_string()`, the `char` methods `.to_ascii_lowercase()` / `.to_ascii_uppercase()`, and the `HashMap` methods `.insert()`, `.get()`, `.contains()`, `.remove()` and `.keys()`), and method names must be unique across `impl` blocks")
             );
         }
         self.err("expression is not callable".to_string())
@@ -4109,6 +4615,74 @@ fn main() {
             "fn main() { let x = 5; let r = &x; *r = 6; }",
             "cannot assign through an immutable reference",
         );
+    }
+
+    #[test]
+    fn assign_through_ref_field_v11() {
+        // v1.1: assigning to a field through a shared `&T` is an
+        // error (the old `check_assignable` only looked at the
+        // binding's mutability, so `let mut r = &p; r.x = 2;`
+        // wrongly passed). Assigning through a `&mut T` is fine —
+        // that is what `&mut self` methods do.
+        assert_err(
+            "struct P { x: i32 }\nfn main() { let p = P { x: 1 }; let mut r = &p; r.x = 2; }",
+            "cannot assign through an immutable reference",
+        );
+        assert_ok(
+            "struct P { x: i32 }\nimpl P { fn set_x(&mut self, v: i32) { self.x = v; } }\nfn main() { let mut p = P { x: 1 }; p.set_x(2); println!(\"{}\", p.x); }",
+        );
+    }
+
+    #[test]
+    fn diverging_if_does_not_constrain_else_v11() {
+        // v1.1 regression (found by the clean bootstrap): an `if`
+        // whose then-branch diverges (`return`) must not pass
+        // `Never` as the else branch's expected type — a bare `if`
+        // without `else` (or a `match`) in the else branch is `()`,
+        // not an error.
+        assert_ok(
+            r#"fn f(x: i32) -> i32 {
+                if x == 0 {
+                    return 0;
+                } else if x == 1 {
+                    println!("one");
+                } else {
+                    println!("other");
+                }
+                return x;
+            }
+            fn main() { println!("{}", f(1)); }"#,
+        );
+        assert_ok(
+            r#"fn f(x: i32) -> i32 {
+                if x == 0 {
+                    return 0;
+                } else {
+                    match x {
+                        1 => println!("one"),
+                        _ => println!("other"),
+                    }
+                }
+                return x;
+            }
+            fn main() { println!("{}", f(2)); }"#,
+        );
+        // The value form still works: a diverging then-branch and
+        // a valued else branch give the else branch's type.
+        assert_ok(
+            "fn f(x: i32) -> i32 { let y = if x == 0 { return 0; } else { 5 }; return y; }\nfn main() { println!(\"{}\", f(1)); }",
+        );
+    }
+
+    #[test]
+    fn float_mod_assign_is_error_v11() {
+        // v1.1: `%` / `%=` are not defined for floats (binary `%`
+        // is rejected in `infer_binary`; `%=` here).
+        assert_err(
+            "fn main() { let mut x = 1.5; x %= 2.0; }",
+            "cannot apply `%=` to values of type `f64`",
+        );
+        assert_err("fn main() { let x = 1.5 % 2.0; }", "cannot apply `%`");
     }
 
     #[test]

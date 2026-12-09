@@ -1,0 +1,91 @@
+// v1.1 DOGFOOD items: String ordering (2), char arithmetic and
+// case conversion (3), HashMap keys (4), eprintln (5), lines (8),
+// clone (9), flow-sensitive moves across branches (1), and
+// `return` as a match arm body (7).
+fn take(s: String) {}
+
+fn count_word(m: &mut HashMap<String, i32>, words: &mut Vec<String>, w: String) {
+    if m.contains(&w) {
+        match m.get(&w) {
+            Some(n) => { m.insert(w, n + 1); },
+            None => {},
+        }
+    } else {
+        m.insert(w.to_string(), 1);
+        words.push(w);
+    }
+}
+
+fn run() -> Result<i32, String> {
+    return Ok(7);
+}
+
+fn main() -> i32 {
+    // (2) String ordering: lexicographic, either operand order.
+    let a = String::from("apple");
+    let b = String::from("banana");
+    println!("{}", a < b);
+    println!("{}", b > a);
+    println!("{}", a <= a);
+    println!("{}", a < "apricot");
+    println!("{}", "zebra" > b);
+    // (3) char arithmetic and case conversion.
+    let c = '5';
+    println!("{}", c - '0');
+    println!("{}", 'a' + 1);
+    println!("{}", 'A'.to_ascii_lowercase());
+    println!("{}", 'z'.to_ascii_uppercase());
+    let s = String::from("Hello Ferra");
+    println!("{}", s.to_lowercase());
+    println!("{}", s.to_uppercase());
+    // (9) clone.
+    let d = s.clone();
+    println!("{}", d);
+    // (8) lines: no trailing empty line, middle empty line kept.
+    let t = String::from("one\ntwo\n\nthree\n");
+    let lines = t.lines();
+    println!("{}", lines.len());
+    for l in lines {
+        println!("[{}]", l);
+    }
+    // (4) HashMap keys: live keys, insertion order.
+    let mut m: HashMap<String, i32> = HashMap::new();
+    m.insert("one", 1);
+    m.insert("two", 2);
+    m.insert("three", 3);
+    m.remove("two");
+    let keys = m.keys();
+    println!("{}", keys.len());
+    for k in keys {
+        println!("{}", k);
+    }
+    // (5) eprintln goes to stderr.
+    eprintln!("to stderr {}", 42);
+    // (1) flow-sensitive moves: the move in one branch does not
+    // poison the use in the other branch.
+    let w = String::from("ferra");
+    let args = std::env::args();
+    if args.len() > 99 {
+        take(w);
+    } else {
+        println!("{}", w);
+    }
+    let mut words: Vec<String> = Vec::new();
+    count_word(&mut m, &mut words, String::from("one"));
+    count_word(&mut m, &mut words, String::from("four"));
+    println!("{}", words.len());
+    match m.get("one") {
+        Some(n) => println!("{}", n),
+        None => println!("none"),
+    }
+    match m.get("four") {
+        Some(n) => println!("{}", n),
+        None => println!("none"),
+    }
+    // (7) return as a match arm body.
+    match run() {
+        Ok(code) => return code,
+        Err(e) => println!("error: {}", e),
+    }
+    return 0;
+}

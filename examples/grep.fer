@@ -1,0 +1,163 @@
+// grep — a grep-like line search, written entirely in Ferra.
+//
+// Prints the lines of a file that contain a given substring
+// (a fixed string, not a regular expression).
+//
+// Usage:
+//   ferra run examples/grep.fer -- [-i] [-c] [-n] [--] <pattern> <file>
+//
+//   -i  case-insensitive match
+//   -c  print only the number of matching lines
+//   -n  prefix each matching line with its 1-based line number
+//   --  stop flag parsing (use when the pattern starts with '-')
+//
+// Exit code: 0 if at least one line matched, 1 if no line matched,
+// 2 on a usage error or when the file cannot be read.
+//
+// Examples (see examples/grep_input.txt for the input file;
+// verified against system grep, which prints the same lines):
+//   ferra run examples/grep.fer -- ferra examples/grep_input.txt
+//     -> prints the 1 line containing "ferra" (lowercase only):
+//        "ferra compiles straight to machine code."
+//   ferra run examples/grep.fer -- -i FERRA examples/grep_input.txt
+//     -> prints the 5 lines containing "ferra" in any case
+//   ferra run examples/grep.fer -- -c ferra examples/grep_input.txt
+//     -> prints "1"
+//   ferra run examples/grep.fer -- -n ferra examples/grep_input.txt
+//     -> prints "4:ferra compiles straight to machine code."
+//   ferra run examples/grep.fer -- zzz examples/grep_input.txt
+//     -> prints nothing, exit code 1
+
+fn ci_char_eq(a: char, b: char) -> bool {
+    if a == b {
+        return true;
+    }
+    let x = a as i32;
+    let y = b as i32;
+    if x >= 65 && x <= 90 && x + 32 == y {
+        return true;
+    }
+    if y >= 65 && y <= 90 && y + 32 == x {
+        return true;
+    }
+    return false;
+}
+
+fn ci_match_at(hay: &str, needle: &str, start: i32) -> bool {
+    let mut j = 0;
+    while j < needle.len() {
+        if !ci_char_eq(hay[start + j], needle[j]) {
+            return false;
+        }
+        j += 1;
+    }
+    return true;
+}
+
+fn ci_contains(hay: &str, needle: &str) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if ci_match_at(hay, needle, i) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn line_matches(line: &str, pattern: &str, ignore_case: bool) -> bool {
+    if ignore_case {
+        return ci_contains(line, pattern);
+    }
+    return line.contains(pattern);
+}
+
+fn run(pattern: &str, path: &str, ignore_case: bool, count_only: bool, show_numbers: bool) -> Result<i32, String> {
+    let content = std::fs::read_to_string(path)?;
+    let lines = content.split("\n");
+    let total = lines.len();
+    let mut lineno = 0;
+    let mut matched = 0;
+    for line in lines {
+        lineno += 1;
+        // A file ending in '\n' splits into a trailing empty piece
+        // that is not a real line; skip it. (An empty line in the
+        // middle of the file is a real line and is kept.)
+        if lineno == total && line.is_empty() {
+            break;
+        }
+        if line_matches(&line, pattern, ignore_case) {
+            matched += 1;
+            if !count_only {
+                if show_numbers {
+                    println!("{}:{}", lineno, line);
+                } else {
+                    println!("{}", line);
+                }
+            }
+        }
+    }
+    if count_only {
+        println!("{}", matched);
+    }
+    if matched > 0 {
+        return Ok(0);
+    }
+    return Ok(1);
+}
+
+fn usage() {
+    println!("usage: grep [-i] [-c] [-n] [--] <pattern> <file>");
+}
+
+fn main() -> i32 {
+    let args = std::env::args();
+    let mut ignore_case = false;
+    let mut count_only = false;
+    let mut show_numbers = false;
+    let mut flags_done = false;
+    let mut pattern = String::from("");
+    let mut file = String::from("");
+    let mut have_pattern = false;
+    let mut have_file = false;
+    let mut bad = false;
+    let mut i = 1;
+    while i < args.len() {
+        let a = &args[i];
+        if !flags_done && a == "--" {
+            flags_done = true;
+        } else if !flags_done && a == "-i" {
+            ignore_case = true;
+        } else if !flags_done && a == "-c" {
+            count_only = true;
+        } else if !flags_done && a == "-n" {
+            show_numbers = true;
+        } else if !have_pattern {
+            pattern = args[i].to_string();
+            have_pattern = true;
+        } else if !have_file {
+            file = args[i].to_string();
+            have_file = true;
+        } else {
+            bad = true;
+        }
+        i += 1;
+    }
+    if bad || !have_pattern || !have_file {
+        usage();
+        return 2;
+    }
+    match run(&pattern, &file, ignore_case, count_only, show_numbers) {
+        Ok(code) => { return code; },
+        Err(e) => {
+            println!("grep: {}", e);
+            return 2;
+        }
+    }
+}

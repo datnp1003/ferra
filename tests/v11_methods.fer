@@ -1,0 +1,103 @@
+// v1.1 Phase 3: generic methods, `impl` on structs/enums,
+// `impl f64`, `impl Vec<i32>`, `&mut self` field assignment,
+// float compound assignment (`+=` on f64).
+
+struct Point {
+    x: f64,
+    y: f64,
+}
+
+impl Point {
+    fn norm2(&self) -> f64 {
+        return self.x * self.x + self.y * self.y;
+    }
+    fn translate(&mut self, dx: f64, dy: f64) {
+        self.x += dx;
+        self.y += dy;
+    }
+    fn into_tuple(self) -> (f64, f64) {
+        return (self.x, self.y);
+    }
+    fn pick<T>(&self, a: T, b: T) -> T {
+        if self.x > 0.0 {
+            return a;
+        }
+        return b;
+    }
+}
+
+enum Shape {
+    Circle(f64),
+    Rect(f64, f64),
+}
+
+impl Shape {
+    fn area(&self) -> f64 {
+        match *self {
+            Shape::Circle(r) => 3.14159 * r * r,
+            Shape::Rect(w, h) => w * h,
+        }
+    }
+    fn is_circle(&self) -> bool {
+        match *self {
+            Shape::Circle(_) => true,
+            Shape::Rect(_, _) => false,
+        }
+    }
+}
+
+impl i32 {
+    fn choose<T>(self, a: T, b: T) -> T {
+        if self > 0 {
+            return a;
+        }
+        return b;
+    }
+    fn pair_with<U, V>(self, a: U, b: V) -> (U, V) {
+        return (a, b);
+    }
+}
+
+impl f64 {
+    fn doubled(self) -> f64 {
+        return self * 2.0;
+    }
+}
+
+impl Vec<i32> {
+    fn sum(&self) -> i32 {
+        let mut s = 0;
+        for x in self {
+            s = s + x;
+        }
+        return s;
+    }
+}
+
+fn main() {
+    let mut p = Point { x: 3.0, y: 4.0 };
+    println!("{}", p.norm2());
+    p.translate(1.0, 2.0);
+    println!("{}", p.x);
+    println!("{}", p.y);
+    println!("{}", p.pick("yes", "no"));
+    println!("{}", p.pick(10, 20));
+    let t = p.into_tuple();
+    println!("{}", t.0);
+    println!("{}", t.1);
+    let c = Shape::Circle(2.0);
+    println!("{}", c.area());
+    println!("{}", c.is_circle());
+    let r = Shape::Rect(3.0, 4.0);
+    println!("{}", r.area());
+    println!("{}", r.is_circle());
+    println!("{}", 5.choose("a", "b"));
+    println!("{}", 0.choose("a", "b"));
+    println!("{}", (-1).choose(100, 200));
+    let pr = 1.pair_with("x", 2.5);
+    println!("{}", pr.0);
+    println!("{}", pr.1);
+    println!("{}", 3.5.doubled());
+    let v = vec![1, 2, 3, 4];
+    println!("{}", v.sum());
+}

@@ -201,6 +201,28 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
             writeln!(out, "    mov ${val}, %rax").unwrap();
             writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
         }
+        // v1.1 (floats): the bit pattern goes straight into the
+        // slot as an integer — no rodata pool needed.
+        IrInstr::FloatConst { dest, bits } => {
+            writeln!(out, "    movabs $0x{bits:x}, %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::IntToFloat { dest, src } => {
+            writeln!(out, "    cvtsi2sdq {}, %xmm0", slot(*src)).unwrap();
+            writeln!(out, "    movsd %xmm0, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::FloatToInt { dest, src } => {
+            writeln!(out, "    movsd {}, %xmm0", slot(*src)).unwrap();
+            writeln!(out, "    cvttsd2si %xmm0, %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::FloatToFloat { dest, src } => {
+            // `as f32`: round to single precision, then widen back.
+            writeln!(out, "    movsd {}, %xmm0", slot(*src)).unwrap();
+            writeln!(out, "    cvtsd2ss %xmm0, %xmm0").unwrap();
+            writeln!(out, "    cvtss2sd %xmm0, %xmm0").unwrap();
+            writeln!(out, "    movsd %xmm0, {}", slot(*dest)).unwrap();
+        }
         IrInstr::StrConst { dest, label } => {
             writeln!(out, "    lea {label}(%rip), %rax").unwrap();
             writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
@@ -232,6 +254,15 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
                 writeln!(out, "    mov {}, %rax", slot(*src)).unwrap();
                 writeln!(out, "    not %rax").unwrap();
                 writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+            }
+            IrUnOp::NegFloat => {
+                // `-x` flips the sign bit (so `-0.0` is -0.0, not
+                // +0.0 as `0.0 - x` would give).
+                writeln!(out, "    movsd {}, %xmm0", slot(*src)).unwrap();
+                writeln!(out, "    movabs $0x8000000000000000, %rax").unwrap();
+                writeln!(out, "    movq %rax, %xmm1").unwrap();
+                writeln!(out, "    xorpd %xmm1, %xmm0").unwrap();
+                writeln!(out, "    movsd %xmm0, {}", slot(*dest)).unwrap();
             }
         },
         IrInstr::Load { dest, addr } => {
@@ -603,6 +634,51 @@ fn emit_bin(out: &mut String, dest: Temp, op: IrBinOp, lhs: Temp, rhs: Temp) {
             }
             writeln!(out, "    mov %rax, {d}").unwrap();
         }
+        // v1.1 (DOGFOOD item 2): lexicographic comparison, -1/0/1.
+        IrBinOp::StrCmp => {
+            writeln!(out, "    mov {}, %rdi", slot(lhs)).unwrap();
+            writeln!(out, "    mov {}, %rsi", slot(rhs)).unwrap();
+            writeln!(out, "    call ferra_str_cmp").unwrap();
+            writeln!(out, "    mov %rax, {d}").unwrap();
+        }
+        // v1.1 (floats): f64 arithmetic in %xmm0/%xmm1 (values are
+        // f64 bits in the slots). Comparisons use `ucomisd`, which
+        // sets PF=1 when unordered (NaN): the primary condition is
+        // combined with `setnp` (so NaN comparisons are false) or
+        // `setp` for `!=` (so NaN != x is true), per IEEE 754.
+        IrBinOp::FAdd | IrBinOp::FSub | IrBinOp::FMul | IrBinOp::FDiv => {
+            let mnemonic = match op {
+                IrBinOp::FAdd => "addsd",
+                IrBinOp::FSub => "subsd",
+                IrBinOp::FMul => "mulsd",
+                IrBinOp::FDiv => "divsd",
+                _ => unreachable!(),
+            };
+            writeln!(out, "    movsd {}, %xmm0", slot(lhs)).unwrap();
+            writeln!(out, "    movsd {}, %xmm1", slot(rhs)).unwrap();
+            writeln!(out, "    {mnemonic} %xmm1, %xmm0").unwrap();
+            writeln!(out, "    movsd %xmm0, {d}").unwrap();
+        }
+        IrBinOp::FEq | IrBinOp::FNe | IrBinOp::FLt | IrBinOp::FLe | IrBinOp::FGt
+        | IrBinOp::FGe => {
+            let (setcc, setpf, combine) = match op {
+                IrBinOp::FEq => ("sete", "setnp", "and"),
+                IrBinOp::FNe => ("setne", "setp", "or"),
+                IrBinOp::FLt => ("setb", "setnp", "and"),
+                IrBinOp::FLe => ("setbe", "setnp", "and"),
+                IrBinOp::FGt => ("seta", "setnp", "and"),
+                IrBinOp::FGe => ("setae", "setnp", "and"),
+                _ => unreachable!(),
+            };
+            writeln!(out, "    movsd {}, %xmm0", slot(lhs)).unwrap();
+            writeln!(out, "    movsd {}, %xmm1", slot(rhs)).unwrap();
+            writeln!(out, "    ucomisd %xmm1, %xmm0").unwrap();
+            writeln!(out, "    {setcc} %al").unwrap();
+            writeln!(out, "    {setpf} %cl").unwrap();
+            writeln!(out, "    {combine} %cl, %al").unwrap();
+            writeln!(out, "    movzbq %al, %rax").unwrap();
+            writeln!(out, "    mov %rax, {d}").unwrap();
+        }
     }
 }
 
@@ -628,6 +704,69 @@ fn emit_call(out: &mut String, name: &str, args: &[Temp]) {
     if cleanup > 0 {
         writeln!(out, "    add ${cleanup}, %rsp").unwrap();
     }
+}
+
+/// v1.1 (DOGFOOD item 3): `ferra_str_lower` / `ferra_str_upper`
+/// (src ptr in `%rdi`): a fresh `String` with ASCII letters mapped
+/// to lower/upper case; non-ASCII bytes pass through unchanged.
+fn emit_str_case(out: &mut String, lower: bool) {
+    let (name, lo, hi, adj_op, pfx) = if lower {
+        ("ferra_str_lower", 65, 90, "add", "sl")
+    } else {
+        ("ferra_str_upper", 97, 122, "sub", "su")
+    };
+    writeln!(out, "{name}:").unwrap();
+    writeln!(out, "    mov -8(%rdi), %rax             # len").unwrap();
+    writeln!(out, "    push %rdi                      # save src").unwrap();
+    writeln!(out, "    push %rax                      # save len").unwrap();
+    writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
+    writeln!(out, "    lea 8(%rax), %rdi              # malloc(len + 8)").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, "    pop %rcx                       # len").unwrap();
+    writeln!(out, "    pop %rsi                       # src").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rcx, (%rax)               # length prefix").unwrap();
+    writeln!(out, "    lea 8(%rax), %r10              # dst = base + 8").unwrap();
+    writeln!(out, "    mov %rsi, %r9                  # src").unwrap();
+    writeln!(out, "    xor %eax, %eax                 # i = 0").unwrap();
+    writeln!(out, ".L{pfx}_loop:").unwrap();
+    writeln!(out, "    cmp %rcx, %rax").unwrap();
+    writeln!(out, "    jae .L{pfx}_done").unwrap();
+    writeln!(out, "    movzbq (%r9,%rax), %r8").unwrap();
+    writeln!(out, "    cmp ${lo}, %r8").unwrap();
+    writeln!(out, "    jb .L{pfx}_store").unwrap();
+    writeln!(out, "    cmp ${hi}, %r8").unwrap();
+    writeln!(out, "    ja .L{pfx}_store").unwrap();
+    writeln!(out, "    {adj_op} $32, %r8").unwrap();
+    writeln!(out, ".L{pfx}_store:").unwrap();
+    writeln!(out, "    mov %r8b, (%r10,%rax)").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    jmp .L{pfx}_loop").unwrap();
+    writeln!(out, ".L{pfx}_done:").unwrap();
+    writeln!(out, "    mov %r10, %rax").unwrap();
+    writeln!(out, "    ret").unwrap();
+}
+
+/// v1.1 (DOGFOOD item 3): `ferra_char_lower` / `ferra_char_upper`
+/// (code point in `%rdi`): the ASCII case mapping, or the input
+/// unchanged.
+fn emit_char_case(out: &mut String, lower: bool) {
+    let (name, lo, hi, adj_op) = if lower {
+        ("ferra_char_lower", 65, 90, "add")
+    } else {
+        ("ferra_char_upper", 97, 122, "sub")
+    };
+    writeln!(out, "{name}:").unwrap();
+    writeln!(out, "    mov %rdi, %rax").unwrap();
+    writeln!(out, "    cmp ${lo}, %rax").unwrap();
+    writeln!(out, "    jb .L{name}_done").unwrap();
+    writeln!(out, "    cmp ${hi}, %rax").unwrap();
+    writeln!(out, "    ja .L{name}_done").unwrap();
+    writeln!(out, "    {adj_op} $32, %rax").unwrap();
+    writeln!(out, ".L{name}_done:").unwrap();
+    writeln!(out, "    ret").unwrap();
 }
 
 /// The minimal runtime: printing helpers, string equality, and the
@@ -719,6 +858,56 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, ".Lseq_false:").unwrap();
     writeln!(out, "    xor %eax, %eax").unwrap();
     writeln!(out, "    ret").unwrap();
+
+    // v1.1 (DOGFOOD item 2): ferra_str_cmp(ptr1 in %rdi, ptr2 in
+    // %rsi): -1/0/1, lexicographic (byte-wise, shorter-is-less on a
+    // common prefix).
+    writeln!(out, "ferra_str_cmp:").unwrap();
+    writeln!(out, "    mov -8(%rdi), %rcx").unwrap();
+    writeln!(out, "    mov -8(%rsi), %rdx").unwrap();
+    writeln!(out, "    mov %rcx, %r8").unwrap();
+    writeln!(out, "    cmp %rdx, %r8").unwrap();
+    writeln!(out, "    jbe .Lsc_min").unwrap();
+    writeln!(out, "    mov %rdx, %r8").unwrap();
+    writeln!(out, ".Lsc_min:").unwrap();
+    writeln!(out, "    xor %eax, %eax").unwrap();
+    writeln!(out, ".Lsc_loop:").unwrap();
+    writeln!(out, "    cmp %r8, %rax").unwrap();
+    writeln!(out, "    je .Lsc_len").unwrap();
+    writeln!(out, "    movzbq (%rdi,%rax), %r9").unwrap();
+    writeln!(out, "    movzbq (%rsi,%rax), %r10").unwrap();
+    writeln!(out, "    cmp %r10, %r9").unwrap();
+    writeln!(out, "    jne .Lsc_diff").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    jmp .Lsc_loop").unwrap();
+    writeln!(out, ".Lsc_diff:").unwrap();
+    writeln!(out, "    mov $1, %eax").unwrap();
+    writeln!(out, "    ja .Lsc_ret").unwrap();
+    writeln!(out, "    mov $-1, %eax").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lsc_len:").unwrap();
+    writeln!(out, "    cmp %rdx, %rcx").unwrap();
+    writeln!(out, "    je .Lsc_eq").unwrap();
+    writeln!(out, "    mov $1, %eax").unwrap();
+    writeln!(out, "    ja .Lsc_ret").unwrap();
+    writeln!(out, "    mov $-1, %eax").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lsc_eq:").unwrap();
+    writeln!(out, "    xor %eax, %eax").unwrap();
+    writeln!(out, ".Lsc_ret:").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // v1.1 (DOGFOOD item 3): `ferra_str_lower` / `ferra_str_upper`
+    // (src ptr in %rdi): a fresh `String` with ASCII letters mapped
+    // to lower/upper case; non-ASCII bytes pass through unchanged.
+    emit_str_case(out, true);
+    emit_str_case(out, false);
+
+    // v1.1 (DOGFOOD item 3): `ferra_char_lower` /
+    // `ferra_char_upper` (code point in %rdi): the ASCII case
+    // mapping, or the input unchanged.
+    emit_char_case(out, true);
+    emit_char_case(out, false);
 
     // Divide-by-zero panic: message to stderr, exit 101.
     writeln!(out, "ferra_panic_divzero:").unwrap();
@@ -1643,12 +1832,35 @@ mod tests {
     #[test]
     fn runtime_helpers_are_emitted() {
         let asm = asm_for("fn main() { println!(\"{}\", 1); }");
-        for helper in ["ferra_write_i64:", "ferra_write_bool:", "ferra_write_str:", "ferra_str_eq:", "ferra_panic_divzero:", "ferra_string_from:", "ferra_box_new:", "ferra_drop_string:", "ferra_drop_box:", "ferra_panic_index:", "ferra_panic_oom:", "ferra_vec_new:", "ferra_vec_push:", "ferra_slice_new:", "ferra_slice_of_array:", "ferra_drop_vec:", "ferra_drop_slice:", "ferra_enum_new:", "ferra_drop_vec_string:", "ferra_string_from_cstr:", "ferra_args:", "ferra_read_to_string:", "ferra_string_from_bytes:", "ferra_str_concat:", "ferra_str_slice:", "ferra_string_from_char:", "ferra_int_to_string:", "ferra_bool_to_string:", "ferra_str_contains:", "ferra_str_find:", "ferra_path_to_cstr:", "ferra_write_to_string:", "ferra_write_bytes:", "ferra_set_executable:"] {
+        for helper in ["ferra_write_i64:", "ferra_write_bool:", "ferra_write_str:", "ferra_str_eq:", "ferra_str_cmp:", "ferra_str_lower:", "ferra_str_upper:", "ferra_char_lower:", "ferra_char_upper:", "ferra_panic_divzero:", "ferra_string_from:", "ferra_box_new:", "ferra_drop_string:", "ferra_drop_box:", "ferra_panic_index:", "ferra_panic_oom:", "ferra_vec_new:", "ferra_vec_push:", "ferra_slice_new:", "ferra_slice_of_array:", "ferra_drop_vec:", "ferra_drop_slice:", "ferra_enum_new:", "ferra_drop_vec_string:", "ferra_string_from_cstr:", "ferra_args:", "ferra_read_to_string:", "ferra_string_from_bytes:", "ferra_str_concat:", "ferra_str_slice:", "ferra_string_from_char:", "ferra_int_to_string:", "ferra_bool_to_string:", "ferra_str_contains:", "ferra_str_find:", "ferra_path_to_cstr:", "ferra_write_to_string:", "ferra_write_bytes:", "ferra_set_executable:"] {
             assert!(asm.contains(helper), "missing {helper}\n{asm}");
         }
         // `_start` saves argc/argv for `ferra_args`.
         assert!(asm.contains("ferra_argc(%rip)"), "{asm}");
         assert!(asm.contains("ferra_argv(%rip)"), "{asm}");
+    }
+
+    #[test]
+    fn floats_emit_sse() {
+        // v1.1: f64 arithmetic/comparisons/casts emit SSE; negation
+        // flips the sign bit (so `-0.0` is -0.0).
+        let asm = asm_for(
+            "fn main() { let x = 1.5 + 2.5; let y = x as i32; let z = 3 as f64; let w = -x; let b = x > 2.0; let f = 0.1f64 as f32; println!(\"{}\", x); }",
+        );
+        for frag in [
+            "movsd",
+            "addsd",
+            "ucomisd",
+            "cvtsi2sdq",
+            "cvttsd2si",
+            "cvtsd2ss",
+            "cvtss2sd",
+            "xorpd",
+            "movabs $0x3ff8000000000000",
+            "call __ferra_f64_to_string",
+        ] {
+            assert!(asm.contains(frag), "missing {frag}\n{asm}");
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
-# Ferra Language Specification — v1.0
+# Ferra Language Specification — v1.1
 > Name confirmed on 2026-12-08: **Ferra** (from *ferrum* = iron, evoking Rust without colliding). Rejected alternative: ByteLang (BL).
 > Goal: a compiler that compiles **straight to x86-64 machine code, as a Linux ELF executable**, and is **memory-safe like Rust** — no GC, no null, no use-after-free, no data race in safe code.
+> v1.1 (2026-12-09): floats (`f32`/`f64`), `String` ordering, char arithmetic and case conversion, `HashMap::keys()`, `.lines()`, `.clone()`, `eprintln!`/`eprint!`, flow-sensitive moves across branches, `return` as a match-arm body, generic methods, `impl` on structs/enums/`f64`/`Vec<f64>`, float compound assignment, real traits (`trait` definitions, `impl Trait for Type`, trait bounds on generic functions, static dispatch — §6).
 
 ## 1. Philosophy & Goals
 
@@ -96,6 +97,16 @@ enum Shape {
 - `Copy` types: integers, floats, `bool`, `char`, `&T`. Assignment copies, it does not move.
 - Every other type is `Move` by default.
 
+### 4.1. Floats (`f32`, `f64`) — v1.1
+
+- Literals: `1.5`, `0.1`, `2.0f32`, `3.14159f64`. A float literal without a suffix is `f64`; an annotated `f32` (`let x: f32 = 0.1;`) is `f32`. There are **no exponent literals** (`1e3` is a compile error); write `1000.0` instead.
+- Arithmetic: `+ - * /` and unary `-` on `f32`/`f64`, plus `< <= > >= == !=`. Float division by zero follows IEEE 754 (`1.0 / 0.0` is `inf`, `0.0 / 0.0` is `NaN`) and does **not** panic, unlike integer division. `%` and bitwise operators are not defined for floats and are compile errors. NaN comparisons are false (`NaN < 1.0` is false, `NaN == NaN` is false) and `NaN != x` is true.
+- Representation: `f32` and `f64` share one runtime representation — f64 bits in a single 64-bit stack slot. An `f32` literal parses as the f64 of its decimal text (it is **not** pre-rounded to single precision), all `f32` arithmetic runs at f64 precision, and only an explicit `as f32` rounds to single precision (and back). `f32` is therefore a distinct type for signatures and annotations, but has f64 precision and f64 printing in v1.1.
+- Casts: `3.7 as i32` truncates toward zero (`3`); `-3.7 as i32` is `-3`; `42 as f64` is `42.0`; `0.1f64 as f32` rounds to the nearest `f32` (and prints as `0.10000000149011612`); `x as f64` is the identity. `char as f64` and `f64 as char` are compile errors, as in Rust.
+- Printing: `println!`, `eprintln!`, `format!`, `panic!` and `.to_string()` on floats print the shortest decimal that parses back to the same f64, so `3.14159` prints as `3.14159` and `0.1` as `0.1`. Fixed notation is used for exponents from -4 to 16, scientific notation otherwise (`0.00001` prints as `1e-5`, `100000000000000000.0` as `1e+17`). `NaN` prints as `NaN`, infinities as `inf` / `-inf`, and `-0.0` as `-0`.
+- Known limitation: the printer is a Ferra prelude function (`__ferra_f64_to_string`, injected into every program), not Grisu/Ryu — values that genuinely need all 17 significant digits can be off by a few units in the last 1-2 digits (a few ulps; e.g. `123456789.0 * 987654321.0` prints `1.2193263111263524e+17` instead of `...3527e+17`) and may not parse back to the same f64. Values with a shorter decimal representation print exactly.
+- Floats work in `Vec<f64>` / `Vec<f32>`, `[f64; N]`, `&[f64]`, `HashMap<String, f64>`, `Option<f64>` / `Result<f64, E>`, struct/tuple/enum fields, and generic functions. `Box<f64>` is not supported yet.
+
 ## 5. Ownership & Borrowing — the Heart of the Language
 
 This is what makes Ferra "safe like Rust". v1 is **simpler than Rust**: no lifetime annotations are required.
@@ -137,6 +148,8 @@ let m = &mut x;   // ERROR while r1/r2 are still in use
 - Out-of-bounds array/slice access — caught at **runtime** with a bounds check + `panic`, not at compile time
 - Double free — impossible if ownership is correct, because only the owner drops a value
 
+Flow-sensitivity (v1.1): a move in one `if`/`else` branch or `match` arm does not poison a use in the other branch — only one branch ever executes. A use *after* the branch still errors when the value may have been moved in either branch (maybe-moved counts as moved, like Rust).
+
 ### 5.4. What Does NOT Exist in Safe Code
 - No raw pointers `*const T` / `*mut T`
 - No pointer arithmetic
@@ -157,17 +170,27 @@ let m = &mut x;   // ERROR while r1/r2 are still in use
 - Functions: `fn name(param: Type, ...) -> ReturnType { ... }`, no return type means `()`.
 - `fn main` must return `()` or `i32` (an `i32` return becomes the process exit code); `main` returning any other type is a compile error.
 - `if` is an expression: `let x = if a > b { a } else { b };`
-- `match` must be exhaustive: every variant of an enum (`Some`/`None`, `Ok`/`Err`, every variant of a user enum), both `true` and `false` for a `bool`, or a `_` arm must be present, or the compiler reports a located error naming the missing case. A match on an `i32` (or any other type) always requires a `_` arm — the compiler makes no attempt to prove integer exhaustiveness. A variant counts as covered only if its pattern arguments are all irrefutable (a binding, `_`, or `()`); a literal payload such as `Some(0)` does not cover `Some`.
+- `match` must be exhaustive: every variant of an enum (`Some`/`None`, `Ok`/`Err`, every variant of a user enum), both `true` and `false` for a `bool`, or a `_` arm must be present, or the compiler reports a located error naming the missing case. A match on an `i32` (or any other type) always requires a `_` arm — the compiler makes no attempt to prove integer exhaustiveness. A variant counts as covered only if its pattern arguments are all irrefutable (a binding, `_`, or `()`); a literal payload such as `Some(0)` does not cover `Some`. A match arm (or `if` branch) may be a bare `return` (v1.1): a diverging arm does not constrain the match's result type, so `match run() { Ok(code) => return code, Err(_) => 1 }` works in `fn main() -> i32`.
 - Loops: `loop { ... }`, `while cond { ... }`, `for i in 0..10 { ... }`, `break`, `continue`.
 - `struct` has fields only; methods come from `impl` blocks (v1.0,
   see below) — otherwise use free functions, e.g.
   `fn distance(p: Point) -> f64`.
-- `impl` + methods (v1.0): `impl i32 / bool / String / Vec<i32|bool|String> / Box<i32|bool> { fn method(&self / &mut self / self, ...) -> T { ... } }`.
+- `impl` + methods (v1.0, extended in v1.1): `impl i32 / bool / String / f32 / f64 / Vec<i32|bool|String|f64> / Box<i32|bool> / Struct / Enum { fn method(&self / &mut self / self, ...) -> T { ... } }`.
   Method calls `obj.method(args)` auto-borrow the receiver for
   `&self` / `&mut self`. Method names must be unique across all
-  `impl` blocks in v1.0. `impl` on structs/enums (whose values
-  codegen cannot build or pass yet) and on any other type is a
-  compile error, as are generic methods.
+  `impl` blocks. `impl` on structs/enums works since v1.1: a struct
+  method may take `&self`, `&mut self` (field assignment through
+  `&mut self` works, e.g. `self.x += dx;`) or `self` by value; an
+  enum method takes `&self` (match on `*self`) or `self`. A generic
+  `impl` (`impl Pair<T>`) is still a compile error, as is `impl`
+  on any other type.
+- Generic methods (v1.1): a method may declare its own type
+  parameters, e.g. `impl i32 { fn choose<T>(self, a: T, b: T) -> T { ... } }`
+  or `impl Point { fn pick<T>(&self, a: T, b: T) -> T { ... } }`.
+  They monomorphize like generic free functions: `T` is inferred
+  from the call's non-receiver arguments, and the method body may
+  only use operations valid for every `T` (same restriction as
+  generic free functions).
 - Simple generics (v1.0): generic free functions such as
   `fn id<T>(x: T) -> T { x }` are monomorphized per call site, for
   concrete instantiations (`i32`, `bool`, `String`, `Vec<i32>`, …).
@@ -175,13 +198,32 @@ let m = &mut x;   // ERROR while r1/r2 are still in use
   (return it, pass it on); arithmetic on a type parameter is a type
   error at the definition, and every type parameter must be inferable
   from a parameter type (there is no turbofish syntax in v1.0).
-  Generic structs (`struct Box2<T> { ... }`) parse, but using one as
-  a type is a compile error — struct values cannot be built in
-  codegen yet.
-- Minimal `trait`s (v1.0): `trait Name { fn method(...); }`
-  declarations parse but have no effect, and
-  `impl Trait for Type` is a compile error — traits are not
-  implemented in v1.0.
+  Generic structs (`struct Pair<T> { ... }`) are supported since
+  B0a (see `tests/generic_structs.fer`); a generic struct used
+  without type arguments is a compile error.
+- Real traits (v1.1): `trait Name { fn method(&self / &mut self / self, ...) -> T; }`
+  declarations, `impl Trait for Type { ... }`, trait bounds on
+  generic functions (`fn show_it<T: Show>(x: T) -> String { x.show() }`,
+  multiple bounds with `+`: `fn f<T: Show + Doubled>(x: T) { ... }`),
+  and static dispatch — every trait call monomorphizes to a free
+  function named `__trait_{Trait}_{Type}_{method}`, so there are no
+  vtables and no runtime cost. `Self` in a trait signature means the
+  implementing type (`fn doubled(self) -> Self` on `i32` returns
+  `i32`). The borrow checker treats a trait call by its self kind:
+  by value moves the receiver, `&self` reads it, `&mut self` writes
+  it. Two traits may share a method name, resolved by the receiver
+  type; if one type implements two traits with the same method name
+  the call is ambiguous (a compile error — v1.1 has no
+  qualified-call syntax). A trait method name must not collide with
+  an inherent method name, and may not be a builtin method name
+  (`.len()`, `.to_string()`, …). Two impls of the same trait for
+  types sharing a machine representation (`i32` + `i64`, `f32` +
+  `f64`, `Vec<i32>` + `Vec<i64>`) are a compile error, because the
+  IR erases those distinctions. Not in v1.1: trait objects (`dyn`),
+  `impl Trait` argument/return types, associated types or constants,
+  default method bodies, generic trait methods, trait methods
+  without a `self` parameter, and a generic `impl Trait for
+  Pair<T>` (see V1.1.md). Example: `tests/traits.fer`.
 - `unsafe` blocks (v1.0): `unsafe { ... }` parses, typechecks and
   runs as an ordinary block; raw pointers remain unsupported (see
   §5.4).
@@ -192,7 +234,7 @@ let m = &mut x;   // ERROR while r1/r2 are still in use
 - Error handling: `Result<T, E>` + the `?` operator (propagate the error), `panic("...")` for unrecoverable errors.
   - `?` on `Option<T>` requires the enclosing function to return `Option<_>`; `?` on `Result<T, E>` requires it to return `Result<_, E>` with the **same** error type `E`. Using `?` in a function returning `()` (including `main`) is a located compile error. `Option`/`Result` values are **Move**, not Copy.
   - `?` moves its operand (a use after `o?` is a borrow-check error).
-  - `Option`/`Result` are represented as a heap box `[tag:8][payload:8]`; `None` = tag 0, `Some` = tag 1, `Ok` = tag 0, `Err` = tag 1. Supported payload types: `i32`, `bool`, `String`, `Box<i32|bool>`, `Vec<i32|bool|String>`, `&[i32|bool]`, nested `Option`/`Result`, `&T`, `()`. Other payloads (floats, tuples, structs, user enums, arrays, `Vec<Vec<_>>`) are compile errors. Equality on `Option`/`Result` is not supported.
+  - `Option`/`Result` are represented as a heap box `[tag:8][payload:8]`; `None` = tag 0, `Some` = tag 1, `Ok` = tag 0, `Err` = tag 1. Supported payload types: `i32`, `bool`, `f64`/`f32` (v1.1), `String`, `Box<i32|bool>`, `Vec<i32|bool|String|f64>`, `&[i32|bool|f64]`, nested `Option`/`Result`, `&T`, `()`. Other payloads (tuples, structs, user enums, arrays, `Vec<Vec<_>>`) are compile errors. Equality on `Option`/`Result` is not supported.
 
 ```rust
 fn read_num(s: &str) -> Result<i32, String> {
@@ -229,15 +271,15 @@ fn main() {
 - Allocator v1: use libc `malloc`/`free` via syscalls, or `mmap` directly. A custom allocator comes in v2.
 - No GC, no default reference counting. `Rc<T>` is a v2 idea if needed.
 - Strings are UTF-8, `&str` is a slice. Indexing `s[i]` returns the `i`-th byte as a `char` (bounds-checked, runtime panic on out-of-bounds); indexing a multi-byte UTF-8 character yields its individual bytes, not a `char`.
-- `Vec<T>` (Phase 5b, `T` is `i32`/`bool`/`String`) is a heap header `[len][cap]` followed by one 8-byte slot per element; `push` grows it with `realloc`, doubling capacity. Indexing bounds-checks at runtime (panic, exit 101). An unannotated `Vec::new()` defaults to `Vec<i32>`, like an integer literal defaults to `i32`; `Vec<bool>` and `Vec<String>` need an annotation. `Vec<String>` drops its elements before freeing the header.
-- A slice `&[T]` (Phase 5b) is a heap `[ptr, len]` box viewing a Vec's buffer or a stack array (array slices are copied into the box — unobservable, since a borrowed array cannot be mutated). Slices are **Move** in v1, unlike Rust where `&[T]` is Copy: assigning a slice moves it, so its box is freed exactly once. `&v` / `&arr` produce a slice by default; a `&Vec<T>` value type also exists (B0c, G-29): it is a pointer to the Vec value's slot, produced when the context expects it — a `&self` / `&mut self` receiver on `Vec<T>`, a `&Vec<T>` parameter, annotation or return type — and it coerces to `&[T]` at value positions (call arguments, `let` annotations, returns, assignments). Supported slice forms: `&v`, `&arr`, `&v[a..b]`, `&arr[a..b]`, `&s[a..b]`, `&s` (reborrow). Not supported: open-ended ranges (`&v[..]`, `&v[..b]`, `&v[a..]`), inclusive ranges (`a..=b`), `&mut` slices, returning a slice borrowed from an owned Vec/array (it would dangle).
-- A `HashMap<String, V>` (B0c, G-10) is a heap value, **Move** like `Vec<T>`. Keys are always `String`; values are integers, `bool` or `String`. See §8.
+- `Vec<T>` (Phase 5b, `T` is `i32`/`bool`/`String`, v1.1 adds `f64`/`f32`) is a heap header `[len][cap]` followed by one 8-byte slot per element; `push` grows it with `realloc`, doubling capacity. Indexing bounds-checks at runtime (panic, exit 101). An unannotated `Vec::new()` defaults to `Vec<i32>`, like an integer literal defaults to `i32`; `Vec<bool>` and `Vec<String>` need an annotation. `Vec<String>` drops its elements before freeing the header.
+- A slice `&[T]` (Phase 5b, `T` is `i32`/`bool`, v1.1 adds `f64`/`f32`) is a heap `[ptr, len]` box viewing a Vec's buffer or a stack array (array slices are copied into the box — unobservable, since a borrowed array cannot be mutated). Slices are **Move** in v1, unlike Rust where `&[T]` is Copy: assigning a slice moves it, so its box is freed exactly once. `&v` / `&arr` produce a slice by default; a `&Vec<T>` value type also exists (B0c, G-29): it is a pointer to the Vec value's slot, produced when the context expects it — a `&self` / `&mut self` receiver on `Vec<T>`, a `&Vec<T>` parameter, annotation or return type — and it coerces to `&[T]` at value positions (call arguments, `let` annotations, returns, assignments). Supported slice forms: `&v`, `&arr`, `&v[a..b]`, `&arr[a..b]`, `&s[a..b]`, `&s` (reborrow). Not supported: open-ended ranges (`&v[..]`, `&v[..b]`, `&v[a..]`), inclusive ranges (`a..=b`), `&mut` slices, returning a slice borrowed from an owned Vec/array (it would dangle).
+- A `HashMap<String, V>` (B0c, G-10) is a heap value, **Move** like `Vec<T>`. Keys are always `String`; values are integers, `bool`, `String` or (v1.1) `f64`/`f32`. See §8.
 
 ## 8. Modules & Minimal Standard Library (v1)
 
 - One file = one module, `mod foo;` loads `foo.fer` from the same directory as the file that declares it (relative to the source file, never the working directory). Nested modules resolve relative to their own file. Each file is loaded at most once; a circular `mod` chain is a compile error naming the files. `pub` exports items; non-`pub` items are visible only inside their own module (a private type can still leak opaquely through a `pub` signature, but it cannot be named from another module). All modules are merged into a single flat namespace, so item names must be unique across the whole program.
 - v1 stdlib (implemented as compiler builtins / runtime helpers, not Ferra source):
-  - `println!`, `print!`, `panic!`
+  - `println!`, `print!`, `eprintln!`, `eprint!` (v1.1: the `e` variants print to stderr), `panic!`
   - `format!` (B0b, see below)
   - `String`, `Vec`, `Box`, `Option`, `Result`, `HashMap<String, V>`
     (B0c, see below)
@@ -259,20 +301,22 @@ fn main() {
   the same syntax as `println!`: only `{}` placeholders, with
   `{{`/`}}` escaping to literal braces; anything else in braces
   (`{:x}`, `{0}`, …) is a compile error. Arguments may be integers,
-  `bool`, `String`/`&str`, or a `char` literal (which formats as the
-  character itself). A `char` *variable* formats as its numeric code,
-  exactly like `println!` — a `char` is an integer at IR level — so
-  build a one-character string with `String::push(c)` instead.
+  floats (v1.1, printed as in §4.1), `bool`, `String`/`&str`, or a
+  `char` literal (which formats as the character itself). A `char`
+  *variable* formats as its numeric code, exactly like `println!`
+  — a `char` is an integer at IR level — so build a one-character
+  string with `String::push(c)` instead.
   `format!` with no placeholders and no arguments returns a copy of
   the literal.
 - `s.push_str(x: &str)` / `s.push_str(x: String)` appends in place
   (the `String` must be in a mutable place); `s.push(c: char)`
   appends one character. Both also work on a struct field
   (`p.name.push_str("…")`).
-- `x.to_string() -> String` on integers, `bool`, `String` and `&str`
-  (decimal for integers, `"true"`/`"false"` for `bool`). On a `char`
-  *literal* it gives the one-character string; on a `char` variable
-  it gives the numeric code, as with `format!`.
+- `x.to_string() -> String` on integers, floats (v1.1, as in §4.1),
+  `bool`, `String` and `&str` (decimal for integers,
+  `"true"`/`"false"` for `bool`). On a `char` *literal* it gives the
+  one-character string; on a `char` variable it gives the numeric
+  code, as with `format!`.
 - Read-only methods on `String` and `&str`: `.len()` (exists),
   `.is_empty() -> bool`, `.starts_with(p: &str) -> bool`,
   `.ends_with(p: &str) -> bool`, `.contains(n: &str) -> bool`,
@@ -283,24 +327,40 @@ fn main() {
   `.split(sep: &str) -> Vec<String>` (empty pieces are kept, so
   `"a,".split(",")` is `["a", ""]` and `"".split(",")` is `[""]`;
   an empty separator splits into one-character strings, except that
-  `"".split("")` gives an empty `Vec` rather than Rust's `["", ""]`).
+  `"".split("")` gives an empty `Vec` rather than Rust's `["", ""]`),
+  `.lines() -> Vec<String>` (v1.1; splits on `\n`, strips a trailing
+  `\r` per line, and a trailing newline produces no extra empty line
+  — `"a\nb\n".lines()` is `["a", "b"]`), `.to_lowercase()` /
+  `.to_uppercase() -> String` (v1.1; ASCII only, non-ASCII bytes pass
+  through unchanged), `.clone() -> String` (v1.1; a copy of the string).
+- `String` ordering (v1.1): `< <= > >=` on `String`/`&str` in any
+  combination compare lexicographically, byte-wise (shorter-is-less
+  on a common prefix), like `==`/`!=` already do.
+- `char` arithmetic (v1.1): `+ - * / %` on `char` values is integer
+  arithmetic on code points and returns a `char`, so `'a' + 1` is
+  `'b'` and `c - '0'` is the digit value; an integer literal where a
+  `char` is expected is a `char` literal (`let c: char = 65;`).
+  `c.to_ascii_lowercase()` / `c.to_ascii_uppercase() -> char`
+  (v1.1) map ASCII letters, leaving other characters unchanged.
+  Compound assignment (`+=` etc.) works on `char`.
 - `String == &str` and `String != &str` compare by contents in
   either order (previously both were rejected).
 - Known limitations (B0b): `push_str`/`push` on a `Vec<String>`
   element stores the new string but leaks the old element's buffer
   (no double free, just a leak); `.chars()` is not provided — iterate
   with `for i in 0..s.len() { let c = s[i]; … }`; `.join()`,
-  `.replace()`, `.lines()` are not provided — all three are
-  expressible in Ferra with `+`/`push_str` and a loop. There is no
-  `String` capacity: every concatenation allocates a fresh buffer.
+  `.replace()` are not provided — both are expressible in Ferra with
+  `+`/`push_str` and a loop. There is no `String` capacity: every
+  concatenation allocates a fresh buffer.
 - No networking, regex, or JSON library in v1.
 
 ### HashMap (B0c)
 
 - `HashMap<String, V>` is a string-keyed map with `V` an integer,
-  `bool` or `String` (a single 64-bit slot per value). It is the
-  builtin the Ferra compiler itself needs for its symbol tables
-  (G-10). Iteration order is insertion order of live entries.
+  `bool`, `String` or (v1.1) `f64`/`f32` (a single 64-bit slot per
+  value). It is the builtin the Ferra compiler itself needs for its
+  symbol tables (G-10). Iteration order is insertion order of live
+  entries.
 - Construction: `HashMap::new()` — the value type comes from the
   annotation or the expected type; without either it defaults to
   `HashMap<String, i32>`, like an unannotated `Vec::new()` defaults
@@ -318,6 +378,8 @@ fn main() {
     map must be in a mutable place, or behind a `&mut` reference.
     A removed `String` key/value is freed and its slot zeroed.
   - `m.len() -> i32` — the number of live entries.
+  - `m.keys() -> Vec<String>` (v1.1) — the live keys, in insertion
+    order (removed keys are skipped).
 - Maps work as `&HashMap<String, V>` / `&mut HashMap<String, V>`
   parameters and as a return type, and drop their entries when
   they go out of scope.
@@ -328,9 +390,9 @@ fn main() {
   looks up in well under a tenth of a second (see
   `tests/hashmap.fer`).
 - Not supported: keys other than `String`; values other than
-  integers / `bool` / `String` (no `Vec` or struct values); no
-  iteration over a map (use `.get()` / `.contains()` with known
-  keys); no `HashSet`.
+  integers / `bool` / `String` / `f64` / `f32` (no `Vec` or struct
+  values); no iteration over a map (use `.keys()` (v1.1), `.get()` /
+  `.contains()` with known keys); no `HashSet`.
 
 ### Diagnostics — codegen error locations (B0c)
 
@@ -365,6 +427,15 @@ Exhaustive `match`, `Result + ?`, modules, file/args reading, minimal stdlib.
 generic functions (monomorphization), `trait` declarations parsed but
 not implemented, basic codegen optimisation (constant folding of
 integer literals in the IR).
+
+**v1.1:**
+Floats (`f32`/`f64`, §4.1), `String` ordering, char arithmetic and
+case conversion, `HashMap::keys()`, `String::lines()` / `.clone()`,
+`eprintln!` / `eprint!`, flow-sensitive moves across branches (§5.3),
+`return` as a match-arm body, generic methods, `impl` on structs /
+enums / `f64` / `Vec<f64>`, float compound assignment (`+=` etc. on
+`f64`), real traits (§6). What is still missing is listed in
+V1.1.md.
 
 ## 11. Branding
 

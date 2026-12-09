@@ -56,6 +56,15 @@ pub enum IrTy {
     Bool,
     Str,
     String,
+    /// v1.1 (floats): a 64-bit floating-point value, stored as f64
+    /// bits in one stack slot. `f32` and `f64` share this
+    /// representation: an `f32` literal parses as the f64 of its
+    /// decimal text (NOT pre-rounded to single precision), all
+    /// arithmetic is f64, and only an explicit `as f32` rounds
+    /// (see `IrInstr::FloatToFloat`). `f32` is therefore a distinct
+    /// type for signatures/annotations but has f64 precision and
+    /// f64 printing in v1.1 — see SPEC.md.
+    Float,
     Ptr(Box<IrTy>),
     /// Heap pointer to one `T` (Phase 5a: `T` is `i32`/`bool` only).
     Box(Box<IrTy>),
@@ -121,6 +130,7 @@ impl fmt::Display for IrTy {
             // All Ferra integers share one 64-bit slot representation.
             IrTy::Int => write!(f, "int"),
             IrTy::Bool => write!(f, "bool"),
+            IrTy::Float => write!(f, "f64"),
             IrTy::Str => write!(f, "&str"),
             IrTy::String => write!(f, "String"),
             IrTy::Ptr(inner) => write!(f, "&{inner}"),
@@ -199,6 +209,25 @@ pub enum IrBinOp {
     /// pointers themselves: `s == ""` must compare contents.
     StrEq,
     StrNe,
+    /// v1.1 (floats): f64 arithmetic / comparisons. NaN handling is
+    /// in the emitters: comparisons are false when unordered (true
+    /// for `!=`), per IEEE 754.
+    FAdd,
+    FSub,
+    FMul,
+    FDiv,
+    FEq,
+    FNe,
+    FLt,
+    FLe,
+    FGt,
+    FGe,
+    /// v1.1 (DOGFOOD item 2): lexicographic string comparison —
+    /// `-1` if the left string sorts before the right, `0` if
+    /// equal, `1` if after (byte-wise, shorter-is-less on a common
+    /// prefix). `lower_binary` compares the result against `0` to
+    /// implement `<` / `<=` / `>` / `>=`.
+    StrCmp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +235,9 @@ pub enum IrUnOp {
     Neg,
     NotBool,
     NotInt,
+    /// v1.1 (floats): negate an f64 (flip the sign bit, so `-0.0`
+    /// is -0.0, not +0.0 as `0.0 - x` would give).
+    NegFloat,
 }
 
 /// Which heap value a `Drop` frees (Phase 5a/5b/7).
@@ -243,6 +275,19 @@ pub enum PrintKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrInstr {
     Const { dest: Temp, val: i64 },
+    /// v1.1 (floats): dest = the f64 bit pattern `bits` (a float
+    /// literal). The bits are moved as an integer — no rodata pool
+    /// is needed.
+    FloatConst { dest: Temp, bits: u64 },
+    /// v1.1 (floats): dest = src converted from i64 to f64
+    /// (`cvtsi2sd`).
+    IntToFloat { dest: Temp, src: Temp },
+    /// v1.1 (floats): dest = src converted from f64 to i64,
+    /// truncating toward zero (`cvttsd2si`).
+    FloatToInt { dest: Temp, src: Temp },
+    /// v1.1 (floats): dest = src rounded to f32 and widened back
+    /// to f64 (`cvtsd2ss` + `cvtss2sd`) — the `as f32` cast.
+    FloatToFloat { dest: Temp, src: Temp },
     /// dest = address of the string data for `label` (see `StrLit`).
     StrConst { dest: Temp, label: String },
     Copy { dest: Temp, src: Temp },
@@ -412,6 +457,18 @@ impl fmt::Display for IrInstr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             IrInstr::Const { dest, val } => write!(f, "t{dest} = {val}"),
+            IrInstr::FloatConst { dest, bits } => {
+                write!(f, "t{dest} = f64(0x{bits:x})")
+            }
+            IrInstr::IntToFloat { dest, src } => {
+                write!(f, "t{dest} = t{src} as f64")
+            }
+            IrInstr::FloatToInt { dest, src } => {
+                write!(f, "t{dest} = t{src} as i64")
+            }
+            IrInstr::FloatToFloat { dest, src } => {
+                write!(f, "t{dest} = t{src} as f32")
+            }
             IrInstr::StrConst { dest, label } => write!(f, "t{dest} = addr {label}"),
             IrInstr::Copy { dest, src } => write!(f, "t{dest} = t{src}"),
             IrInstr::Bin { dest, op, lhs, rhs } => {
@@ -422,6 +479,7 @@ impl fmt::Display for IrInstr {
                     IrUnOp::Neg => "-",
                     IrUnOp::NotBool => "!",
                     IrUnOp::NotInt => "~",
+                    IrUnOp::NegFloat => "-(f64)",
                 };
                 write!(f, "t{dest} = {s}t{src}")
             }
@@ -568,6 +626,17 @@ fn binop_str(op: IrBinOp) -> &'static str {
         IrBinOp::Shr => ">>",
         IrBinOp::StrEq => "== (str)",
         IrBinOp::StrNe => "!= (str)",
+        IrBinOp::FAdd => "+ (f64)",
+        IrBinOp::FSub => "- (f64)",
+        IrBinOp::FMul => "* (f64)",
+        IrBinOp::FDiv => "/ (f64)",
+        IrBinOp::FEq => "== (f64)",
+        IrBinOp::FNe => "!= (f64)",
+        IrBinOp::FLt => "< (f64)",
+        IrBinOp::FLe => "<= (f64)",
+        IrBinOp::FGt => "> (f64)",
+        IrBinOp::FGe => ">= (f64)",
+        IrBinOp::StrCmp => "cmp (str)",
     }
 }
 
@@ -773,6 +842,7 @@ pub fn lower(prog: &Program) -> Result<IrProgram, IrError> {
     // resolve struct/enum parameter and return types through them.
     let mut builder = FnLower::new(HashMap::new());
     builder.collect_type_defs(prog);
+    builder.collect_traits(prog);
     // Function signatures first (needed for calls). Generic
     // functions get no signature here: each call site instantiates
     // one concrete copy (see `lower_generic_call`).
@@ -927,6 +997,7 @@ fn check_enum_payload(ty: &IrTy, enum_name: &str) -> Result<(), String> {
     match ty {
         IrTy::Int
         | IrTy::Bool
+        | IrTy::Float
         | IrTy::String
         | IrTy::Box(_)
         | IrTy::Vec(_)
@@ -937,7 +1008,7 @@ fn check_enum_payload(ty: &IrTy, enum_name: &str) -> Result<(), String> {
         | IrTy::Enum { .. }
         | IrTy::Unit => Ok(()),
         _ => err(format!(
-            "type `{ty}` cannot be an `{enum_name}` payload in codegen v0.1; payloads must be i32/bool/String/Box/Vec/slice/&T, a user enum, or a nested Option/Result"
+            "type `{ty}` cannot be an `{enum_name}` payload in codegen v0.1; payloads must be i32/bool/f64/String/Box/Vec/slice/&T, a user enum, or a nested Option/Result"
         )),
     }
 }
@@ -956,9 +1027,9 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
             "char" => Ok(IrTy::Int), // a char value is its code point
             "str" => err("bare type `str` is unsized and cannot be a value in codegen v0.1; use `&str`"),
             "String" => Ok(IrTy::String),
-            "f32" | "f64" => err(format!(
-                "type `{name}` (floating point) is {NOT_SUPPORTED}; integers and bool only"
-            )),
+            // v1.1 (floats): f32 and f64 share `IrTy::Float`
+            // (f64 bits in one slot); see the `IrTy::Float` doc.
+            "f32" | "f64" => Ok(IrTy::Float),
             // Phase 5a: `Box<i32>` / `Box<bool>` only. Anything else
             // (a `Box<String>`, a nested `Box<Box<_>>`, a `Box` of a
             // reference) cannot be dropped correctly yet.
@@ -978,8 +1049,10 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                 }
             }
             // Phase 5b: `Vec<i32>` / `Vec<bool>`; Phase 7 adds
-            // `Vec<String>` (dropped element-wise). Anything else
-            // (a `Vec<Vec<_>>`) cannot be dropped yet.
+            // `Vec<String>` (dropped element-wise); v1.1 adds
+            // `Vec<f64>` / `Vec<f32>` (elements are f64 bits in
+            // 8-byte slots, like ints — no drop needed).
+            // Anything else (a `Vec<Vec<_>>`) cannot be dropped yet.
             "Vec" => {
                 if args.len() != 1 {
                     return err(format!(
@@ -989,11 +1062,11 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                 }
                 let inner = resolve_ty(&args[0], tables)?;
                 match inner {
-                    IrTy::Int | IrTy::Bool | IrTy::String => {
+                    IrTy::Int | IrTy::Bool | IrTy::String | IrTy::Float => {
                         Ok(IrTy::Vec(Box::new(inner)))
                     }
                     _ => err(format!(
-                        "type `Vec<{inner}>` is {NOT_SUPPORTED} (Phase 7 supports `Vec<i32>`, `Vec<bool>` and `Vec<String>` only)"
+                        "type `Vec<{inner}>` is {NOT_SUPPORTED} (Phase 7 supports `Vec<i32>`, `Vec<bool>` and `Vec<String>` only; v1.1 adds `Vec<f64>` / `Vec<f32>`)"
                     )),
                 }
             }
@@ -1017,11 +1090,11 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                 }
                 let value = resolve_ty(&args[1], tables)?;
                 match value {
-                    IrTy::Int | IrTy::Bool | IrTy::String => {
+                    IrTy::Int | IrTy::Bool | IrTy::String | IrTy::Float => {
                         Ok(IrTy::Map(Box::new(value)))
                     }
                     _ => err(format!(
-                        "type `HashMap<String, {value}>` is {NOT_SUPPORTED} (B0c supports integer, `bool` and `String` values only)"
+                        "type `HashMap<String, {value}>` is {NOT_SUPPORTED} (B0c supports integer, `bool`, `String` and v1.1 `f64`/`f32` values only)"
                     )),
                 }
             }
@@ -1132,9 +1205,11 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                 }
                 let elem = resolve_ty(elem, tables)?;
                 match elem {
-                    IrTy::Int | IrTy::Bool => Ok(IrTy::Slice(Box::new(elem))),
+                    IrTy::Int | IrTy::Bool | IrTy::Float => {
+                        Ok(IrTy::Slice(Box::new(elem)))
+                    }
                     _ => err(format!(
-                        "slices of `{elem}` are {NOT_SUPPORTED} (Phase 5b supports `&[i32]` and `&[bool]` only)"
+                        "slices of `{elem}` are {NOT_SUPPORTED} (Phase 5b supports `&[i32]` and `&[bool]` only; v1.1 adds `&[f64]` / `&[f32]`)"
                     )),
                 }
             }
@@ -1168,6 +1243,8 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                                     | "usize"
                                     | "bool"
                                     | "String"
+                                    | "f32"
+                                    | "f64"
                             ) =>
                     {
                         resolve_ty(&args[0], tables)?
@@ -1326,9 +1403,11 @@ fn resolve_local_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
         Type::Array { inner, size: Some(n) } => {
             let elem = resolve_ty(inner, tables)?;
             match elem {
-                IrTy::Int | IrTy::Bool => Ok(IrTy::Array(Box::new(elem), *n)),
+                IrTy::Int | IrTy::Bool | IrTy::Float => {
+                    Ok(IrTy::Array(Box::new(elem), *n))
+                }
                 _ => err(format!(
-                    "array element type `{elem}` is {NOT_SUPPORTED} (Phase 5a supports `[i32; N]` and `[bool; N]` only)"
+                    "array element type `{elem}` is {NOT_SUPPORTED} (Phase 5a supports `[i32; N]` and `[bool; N]` only; v1.1 adds `[f64; N]` / `[f32; N]`)"
                 )),
             }
         }
@@ -1350,6 +1429,10 @@ fn ir_ty_to_ast(ty: &IrTy) -> Type {
     match ty {
         IrTy::Int => Type::Named("i32".to_string(), vec![]),
         IrTy::Bool => Type::Named("bool".to_string(), vec![]),
+        // v1.1 (floats): f32 and f64 both map back to f64 (they
+        // share the representation); monomorphization therefore
+        // instantiates `f32` and `f64` arguments identically.
+        IrTy::Float => Type::Named("f64".to_string(), vec![]),
         IrTy::Str => Type::Ref {
             mutable: false,
             inner: Box::new(Type::Named("str".to_string(), vec![])),
@@ -1703,6 +1786,13 @@ struct FnLower {
     /// one concrete copy (monomorphization, see
     /// `lower_generic_call`).
     generic_fns: HashMap<String, FnItem>,
+    /// Trait declarations, by name (v1.1): method signatures as
+    /// parsed, with `Self` as the `__Self` placeholder. Used to
+    /// resolve trait method calls (see `try_lower_trait_call`).
+    traits: HashMap<String, Vec<TraitMethod>>,
+    /// Trait implementations recorded by the expansion pass
+    /// (`Program::trait_impls`, v1.1).
+    trait_impls: Vec<TraitImpl>,
     /// Monomorphized copies queued by `lower_generic_call`, drained
     /// by `lower()` after the concrete functions.
     mono_queue: Vec<(String, FnItem)>,
@@ -1754,6 +1844,8 @@ impl FnLower {
             strings: Vec::new(),
             string_ids: HashMap::new(),
             generic_fns: HashMap::new(),
+            traits: HashMap::new(),
+            trait_impls: Vec::new(),
             mono_queue: Vec::new(),
             mono_seen: HashSet::new(),
             temps: 0,
@@ -1796,6 +1888,20 @@ impl FnLower {
                 _ => {}
             }
         }
+    }
+
+    /// v1.1: record the trait declarations and implementations of
+    /// the program (the declarations are `Item::Trait` items kept
+    /// by the expansion pass; the implementations are
+    /// `Program::trait_impls`, recorded when `impl Trait for Type`
+    /// was desugared).
+    fn collect_traits(&mut self, prog: &Program) {
+        for item in &prog.items {
+            if let Item::Trait { name, methods, .. } = item {
+                self.traits.insert(name.clone(), methods.clone());
+            }
+        }
+        self.trait_impls = prog.trait_impls.clone();
     }
 
     /// B0a: a bare unit-variant name (e.g. `Red` for `enum Color {
@@ -2700,21 +2806,32 @@ impl FnLower {
                             }
                         }
                         let (tt, tty) = self.lower_place_load(target)?;
-                        if tty != IrTy::Int {
-                            return err(format!(
-                                "compound assignment is only supported on integers in codegen v0.1, not `{tty}`"
-                            ));
-                        }
+                        // v1.1 (floats): `+= -= *= /=` on f64 use
+                        // the float ops; `%=` on floats is rejected
+                        // by the type checker.
+                        let binop = match (&tty, op) {
+                            (IrTy::Float, AssignOp::AddAssign) => IrBinOp::FAdd,
+                            (IrTy::Float, AssignOp::SubAssign) => IrBinOp::FSub,
+                            (IrTy::Float, AssignOp::MulAssign) => IrBinOp::FMul,
+                            (IrTy::Float, AssignOp::DivAssign) => IrBinOp::FDiv,
+                            (IrTy::Float, _) => {
+                                return err(format!(
+                                    "compound assignment `{op:?}` is not supported on floats in codegen v0.1"
+                                ))
+                            }
+                            (IrTy::Int, AssignOp::AddAssign) => IrBinOp::Add,
+                            (IrTy::Int, AssignOp::SubAssign) => IrBinOp::Sub,
+                            (IrTy::Int, AssignOp::MulAssign) => IrBinOp::Mul,
+                            (IrTy::Int, AssignOp::DivAssign) => IrBinOp::Div,
+                            (IrTy::Int, AssignOp::ModAssign) => IrBinOp::Mod,
+                            _ => {
+                                return err(format!(
+                                    "compound assignment is only supported on integers and floats in codegen v0.1, not `{tty}`"
+                                ))
+                            }
+                        };
                         let (vt, _) = self.lower_expr(value)?;
                         let dest = self.fresh_temp();
-                        let binop = match op {
-                            AssignOp::AddAssign => IrBinOp::Add,
-                            AssignOp::SubAssign => IrBinOp::Sub,
-                            AssignOp::MulAssign => IrBinOp::Mul,
-                            AssignOp::DivAssign => IrBinOp::Div,
-                            AssignOp::ModAssign => IrBinOp::Mod,
-                            _ => unreachable!(),
-                        };
                         self.emit(IrInstr::Bin {
                             dest,
                             op: binop,
@@ -3195,9 +3312,14 @@ impl FnLower {
                 });
                 Ok((t, IrTy::Int))
             }
-            Expr::Float(_) => err(format!(
-                "floating-point literals are {NOT_SUPPORTED}"
-            )),
+            Expr::Float(s) => {
+                // v1.1 (floats): the f64 bit pattern, moved as an
+                // integer into the slot — no rodata pool needed.
+                let bits = parse_float_literal(s)?;
+                let t = self.fresh_temp();
+                self.emit(IrInstr::FloatConst { dest: t, bits });
+                Ok((t, IrTy::Float))
+            }
             Expr::Str(s) => {
                 let label = self.intern_str(s);
                 let t = self.fresh_temp();
@@ -3339,6 +3461,17 @@ impl FnLower {
                         return Ok((dest, IrTy::Int));
                     }
                     let (t, ty) = self.lower_expr(expr)?;
+                    // v1.1 (floats): `-x` on an f64 is `0.0 - x`
+                    // (so `-0.0` works).
+                    if ty == IrTy::Float {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Un {
+                            dest,
+                            op: IrUnOp::NegFloat,
+                            src: t,
+                        });
+                        return Ok((dest, IrTy::Float));
+                    }
                     if ty != IrTy::Int {
                         return err(format!("cannot negate a value of type `{ty}`"));
                     }
@@ -3695,10 +3828,12 @@ impl FnLower {
                 for (i, elem) in elems.iter().enumerate() {
                     let (t, ty) = self.lower_expr_ctx(elem, UseCtx::Move)?;
                     match ty {
-                        IrTy::Int | IrTy::Bool => {}
+                        // v1.1: float elements are f64 bits in
+                        // 8-byte slots, like ints.
+                        IrTy::Int | IrTy::Bool | IrTy::Float => {}
                         _ => {
                             return err(format!(
-                                "array element type `{ty}` is {NOT_SUPPORTED} (Phase 5a supports `[i32; N]` and `[bool; N]` only)"
+                                "array element type `{ty}` is {NOT_SUPPORTED} (Phase 5a supports `[i32; N]` and `[bool; N]` only; v1.1 adds `[f64; N]` / `[f32; N]`)"
                             ))
                         }
                     }
@@ -3755,6 +3890,30 @@ impl FnLower {
                     // `char as i32` / `bool as i32`: same representation.
                     (IrTy::Int, IrTy::Bool) => Ok((t, IrTy::Bool)),
                     (IrTy::Bool, IrTy::Int) => Ok((t, IrTy::Int)),
+                    // v1.1 (floats): `int as f64` / `f64 as int`
+                    // (truncating), and `f64 as f32` (rounds to
+                    // single precision and back; `as f64` is the
+                    // identity). The AST target type decides the
+                    // rounding — both float types share `IrTy::Float`.
+                    (IrTy::Int, IrTy::Float) => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::IntToFloat { dest, src: t });
+                        Ok((dest, IrTy::Float))
+                    }
+                    (IrTy::Float, IrTy::Int) => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::FloatToInt { dest, src: t });
+                        Ok((dest, IrTy::Int))
+                    }
+                    (IrTy::Float, IrTy::Float) => {
+                        if matches!(ty, Type::Named(n, _) if n == "f32") {
+                            let dest = self.fresh_temp();
+                            self.emit(IrInstr::FloatToFloat { dest, src: t });
+                            Ok((dest, IrTy::Float))
+                        } else {
+                            Ok((t, IrTy::Float))
+                        }
+                    }
                     _ => err(format!(
                         "cast from `{sty}` to `{tty}` is {NOT_SUPPORTED}"
                     )),
@@ -4092,6 +4251,11 @@ impl FnLower {
                     // to length-prefixed data, so `&s` IS a `&str`
                     // (same layout) — no `AddrOf` needed.
                     IrTy::String => Ok((slot.temp, IrTy::Str)),
+                    // v1.1: reborrowing a reference (`&r` / `&mut r`
+                    // where `r: &T` / `&mut T`) is the pointer
+                    // itself — the typechecker collapses the type,
+                    // so lowering must collapse the value too.
+                    IrTy::Ptr(inner) => Ok((slot.temp, IrTy::Ptr(inner.clone()))),
                     _ => {
                         let dest = self.fresh_temp();
                         self.emit(IrInstr::AddrOf {
@@ -4242,9 +4406,91 @@ impl FnLower {
                     )),
                 }
             }
-            _ => err(format!(
-                "taking a reference to this expression is {NOT_SUPPORTED}; only variables can be borrowed"
-            )),
+            _ => {
+                // v1.1: borrowing a temporary — the value of a
+                // call, an `if`/`match`, a struct literal, ...
+                // (`x.doubled().show()` borrows the result of the
+                // inner call for the outer `&self` method). Lower
+                // the expression as a value into a temp and borrow
+                // the temp; the temp lives in the current frame for
+                // the statement's duration, so the borrow is valid
+                // for the call. A `&mut` borrow of a temporary
+                // mutates the temp, which is then dropped — as in
+                // Rust. (The variable case above is separate: a
+                // `&mut self` mutation must reach the variable,
+                // not a copy.)
+                let (t, ty) = self.lower_expr_ctx(expr, UseCtx::Move)?;
+                // A String value IS its heap pointer: `&s` is a
+                // `&str`, not a pointer to the temp.
+                if matches!(ty, IrTy::String) {
+                    return Ok((t, IrTy::Str));
+                }
+                // A Vec value borrows as a slice view — unless the
+                // context expects a `&Vec<T>` (a `&self` / `&mut
+                // self` method receiver), in which case it is a
+                // pointer to the temp (mirroring the variable case
+                // above). A `&mut` borrow of a Vec as a slice is
+                // rejected, as for variables.
+                if matches!(ty, IrTy::Vec(_)) {
+                    let want_vec_ptr = matches!(
+                        &self.expected,
+                        Some(IrTy::Ptr(inner))
+                            if matches!(inner.as_ref(), IrTy::Vec(_))
+                    );
+                    if mutable && !want_vec_ptr {
+                        return err(format!(
+                            "cannot borrow a `{ty}` as mutable in Phase 5b; index the Vec or array directly"
+                        ));
+                    }
+                    if want_vec_ptr {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::AddrOf { dest, src: t });
+                        return Ok((dest, IrTy::Ptr(Box::new(ty))));
+                    }
+                    let (data, len, elem) = self.slice_source(t, &ty)?;
+                    let zero = self.fresh_temp();
+                    self.emit(IrInstr::Const { dest: zero, val: 0 });
+                    let dest = self.fresh_temp();
+                    self.emit(IrInstr::SliceNew {
+                        dest,
+                        data,
+                        len,
+                        start: zero,
+                        end: len,
+                    });
+                    return Ok((dest, IrTy::Slice(Box::new(elem))));
+                }
+                // An array value borrows as a heap-boxed slice copy
+                // (mirroring the variable case above).
+                if let IrTy::Array(elem, n) = &ty {
+                    if mutable {
+                        return err(format!(
+                            "cannot borrow a `{ty}` as mutable in Phase 5b; index the Vec or array directly"
+                        ));
+                    }
+                    let data = self.fresh_temp();
+                    self.emit(IrInstr::AddrOf { dest: data, src: t });
+                    let len = self.fresh_temp();
+                    self.emit(IrInstr::Const {
+                        dest: len,
+                        val: *n as i64,
+                    });
+                    let zero = self.fresh_temp();
+                    self.emit(IrInstr::Const { dest: zero, val: 0 });
+                    let dest = self.fresh_temp();
+                    self.emit(IrInstr::SliceOfArray {
+                        dest,
+                        data,
+                        len,
+                        start: zero,
+                        end: len,
+                    });
+                    return Ok((dest, IrTy::Slice(elem.clone())));
+                }
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::AddrOf { dest, src: t });
+                Ok((dest, IrTy::Ptr(Box::new(ty))))
+            }
         }
     }
 
@@ -4310,6 +4556,85 @@ impl FnLower {
         }
         let (lt, lty) = self.lower_expr(left)?;
         let (rt, rty) = self.lower_expr(right)?;
+        // v1.1 (DOGFOOD item 2): `String`/`&str` ordering — compare
+        // lexicographically with `ferra_str_cmp` (-1/0/1), then
+        // compare that result against 0. Either side may be `String`
+        // or `&str`: both are length-prefixed buffers.
+        if matches!(
+            op,
+            BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq
+        ) && matches!(lty, IrTy::Str | IrTy::String)
+            && matches!(rty, IrTy::Str | IrTy::String)
+        {
+            let cmp = self.fresh_temp();
+            self.emit(IrInstr::Bin {
+                dest: cmp,
+                op: IrBinOp::StrCmp,
+                lhs: lt,
+                rhs: rt,
+            });
+            let zero = self.const_val(0);
+            let dest = self.fresh_temp();
+            let int_op = match op {
+                BinOp::Lt => IrBinOp::Lt,
+                BinOp::LtEq => IrBinOp::Le,
+                BinOp::Gt => IrBinOp::Gt,
+                BinOp::GtEq => IrBinOp::Ge,
+                _ => unreachable!(),
+            };
+            self.emit(IrInstr::Bin {
+                dest,
+                op: int_op,
+                lhs: cmp,
+                rhs: zero,
+            });
+            return Ok((dest, IrTy::Bool));
+        }
+        // v1.1 (floats): arithmetic and comparisons on f64 (f32
+        // shares the representation). `%` and bitwise ops on floats
+        // are rejected by the type checker; reaching this point with
+        // them means a bug.
+        if lty == IrTy::Float || rty == IrTy::Float {
+            if lty != IrTy::Float || rty != IrTy::Float {
+                return err(format!(
+                    "operator `{op:?}` on `{lty}` and `{rty}` is {NOT_SUPPORTED}"
+                ));
+            }
+            let dest = self.fresh_temp();
+            let ir_op = match op {
+                BinOp::Add => IrBinOp::FAdd,
+                BinOp::Sub => IrBinOp::FSub,
+                BinOp::Mul => IrBinOp::FMul,
+                BinOp::Div => IrBinOp::FDiv,
+                BinOp::Eq => IrBinOp::FEq,
+                BinOp::NotEq => IrBinOp::FNe,
+                BinOp::Lt => IrBinOp::FLt,
+                BinOp::LtEq => IrBinOp::FLe,
+                BinOp::Gt => IrBinOp::FGt,
+                BinOp::GtEq => IrBinOp::FGe,
+                _ => {
+                    return err(format!(
+                        "operator `{op:?}` on floats is {NOT_SUPPORTED}; `%` and bitwise operators are not defined for floats"
+                    ))
+                }
+            };
+            self.emit(IrInstr::Bin {
+                dest,
+                op: ir_op,
+                lhs: lt,
+                rhs: rt,
+            });
+            let ty = match ir_op {
+                IrBinOp::FEq
+                | IrBinOp::FNe
+                | IrBinOp::FLt
+                | IrBinOp::FLe
+                | IrBinOp::FGt
+                | IrBinOp::FGe => IrTy::Bool,
+                _ => IrTy::Float,
+            };
+            return Ok((dest, ty));
+        }
         // B0b: `String`/`&str` concatenation — `+` borrows both
         // operands (the borrow checker treats binary operands as
         // reads) and returns a fresh `String`. Any combination of
@@ -4391,8 +4716,9 @@ impl FnLower {
             BinOp::Shr => IrBinOp::Shr,
             BinOp::And | BinOp::Or => unreachable!(),
         };
-        // Reject string ordering / arithmetic here: the type checker
-        // already forbids them, so reaching this point means a bug.
+        // Reject string arithmetic here: the type checker already
+        // forbids it, so reaching this point means a bug. (String
+        // ordering is handled above, via `StrCmp`.)
         match ir_op {
             IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Div | IrBinOp::Mod
             | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor | IrBinOp::Shl
@@ -4401,13 +4727,6 @@ impl FnLower {
                     return err(format!(
                         "operator `{}` on `{lty}` and `{rty}` is {NOT_SUPPORTED}",
                         binop_str(ir_op)
-                    ));
-                }
-            }
-            IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
-                if lty == IrTy::Str || lty == IrTy::String {
-                    return err(format!(
-                        "string ordering comparison is {NOT_SUPPORTED}"
                     ));
                 }
             }
@@ -5892,6 +6211,15 @@ impl FnLower {
         dest
     }
 
+    /// v1.1 (floats): convert the f64 in `t` to an owned `String`
+    /// via the Ferra prelude function `__ferra_f64_to_string`
+    /// (injected by `expand::expand_program`, see
+    /// `src/prelude.rs`). The caller owns the result and must drop
+    /// it when it is no longer needed.
+    fn float_to_string(&mut self, t: Temp) -> Temp {
+        self.call_runtime("__ferra_f64_to_string", vec![t])
+    }
+
     /// B0b: a fresh temp holding the constant `v`.
     fn const_val(&mut self, v: i64) -> Temp {
         let dest = self.fresh_temp();
@@ -5986,6 +6314,9 @@ impl FnLower {
                                 self.call_runtime("ferra_bool_to_string", vec![t]),
                                 true,
                             ),
+                            // v1.1 (floats): convert via the prelude
+                            // (owned — dropped below by `owned`).
+                            IrTy::Float => (self.float_to_string(t), true),
                             // A `String` produced by a call (e.g.
                             // `String::from`, another `format!`,
                             // `.trim()`) is a fresh heap value with
@@ -6358,6 +6689,160 @@ impl FnLower {
         Ok((dest, IrTy::Vec(Box::new(IrTy::String))))
     }
 
+    /// v1.1 (DOGFOOD item 8): `s.lines()` — like `split("\n")`,
+    /// but a trailing newline yields no trailing empty line (so
+    /// `"a\nb\n"` gives `["a", "b"]` and `""` gives `[]`), and a
+    /// trailing `\r` is stripped from each line (CRLF files).
+    /// An empty line in the middle is a real line and is kept.
+    fn lower_str_lines(&mut self, base: Temp) -> Result<(Temp, IrTy), String> {
+        let dest = self.fresh_temp();
+        self.emit(IrInstr::VecNew { dest });
+        let len = self.fresh_temp();
+        self.emit(IrInstr::StrLen { dest: len, src: base });
+        let one = self.const_val(1);
+        // Scan for `\n`, pushing `s[start..i]` (minus a trailing
+        // `\r`) at each match.
+        let start = self.const_val(0);
+        let i = self.const_val(0);
+        let top = self.fresh_label();
+        let done = self.fresh_label();
+        let next = self.fresh_label();
+        self.emit(IrInstr::Label(top));
+        let past_end = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: past_end,
+            op: IrBinOp::Ge,
+            lhs: i,
+            rhs: len,
+        });
+        self.emit(IrInstr::JumpIf {
+            cond: past_end,
+            label: done,
+        });
+        let byte = self.fresh_temp();
+        self.emit(IrInstr::StrIndex {
+            dest: byte,
+            base,
+            index: i,
+        });
+        let nl = self.const_val(10);
+        let is_nl = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: is_nl,
+            op: IrBinOp::Eq,
+            lhs: byte,
+            rhs: nl,
+        });
+        self.emit(IrInstr::JumpIfNot {
+            cond: is_nl,
+            label: next,
+        });
+        let piece = self.lower_str_slice_strip_cr(base, start, i);
+        self.emit(IrInstr::VecPush { vec: dest, elem: piece });
+        let i_plus = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: i_plus,
+            op: IrBinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy {
+            dest: start,
+            src: i_plus,
+        });
+        self.emit(IrInstr::Copy { dest: i, src: i_plus });
+        self.emit(IrInstr::Jump { label: top });
+        self.emit(IrInstr::Label(next));
+        let i_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: i_next,
+            op: IrBinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy {
+            dest: i,
+            src: i_next,
+        });
+        self.emit(IrInstr::Jump { label: top });
+        self.emit(IrInstr::Label(done));
+        // The tail after the last newline is a line only when there
+        // is text left (`start < len`): a trailing newline yields
+        // no extra empty line.
+        let has_tail = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: has_tail,
+            op: IrBinOp::Lt,
+            lhs: start,
+            rhs: len,
+        });
+        let end_label = self.fresh_label();
+        self.emit(IrInstr::JumpIfNot {
+            cond: has_tail,
+            label: end_label,
+        });
+        let tail = self.lower_str_slice_strip_cr(base, start, len);
+        self.emit(IrInstr::VecPush { vec: dest, elem: tail });
+        self.emit(IrInstr::Label(end_label));
+        Ok((dest, IrTy::Vec(Box::new(IrTy::String))))
+    }
+
+    /// Slice `s[start..end]` as a fresh `String`, with a trailing
+    /// `\r` removed when present (the CRLF half of `.lines()`).
+    fn lower_str_slice_strip_cr(
+        &mut self,
+        base: Temp,
+        start: Temp,
+        end: Temp,
+    ) -> Temp {
+        let end2 = self.fresh_temp();
+        self.emit(IrInstr::Copy { dest: end2, src: end });
+        let done = self.fresh_label();
+        let nonempty = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: nonempty,
+            op: IrBinOp::Gt,
+            lhs: end,
+            rhs: start,
+        });
+        self.emit(IrInstr::JumpIfNot {
+            cond: nonempty,
+            label: done,
+        });
+        let one = self.const_val(1);
+        let last_idx = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: last_idx,
+            op: IrBinOp::Sub,
+            lhs: end,
+            rhs: one,
+        });
+        let byte = self.fresh_temp();
+        self.emit(IrInstr::StrIndex {
+            dest: byte,
+            base,
+            index: last_idx,
+        });
+        let cr = self.const_val(13);
+        let is_cr = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: is_cr,
+            op: IrBinOp::Eq,
+            lhs: byte,
+            rhs: cr,
+        });
+        self.emit(IrInstr::JumpIfNot {
+            cond: is_cr,
+            label: done,
+        });
+        self.emit(IrInstr::Copy {
+            dest: end2,
+            src: last_idx,
+        });
+        self.emit(IrInstr::Label(done));
+        self.call_runtime("ferra_str_slice", vec![base, start, end2])
+    }
+
     // ---------- calls / macros ----------
 
     /// Lower a call to a generic function (Phase 8): instantiate
@@ -6381,27 +6866,46 @@ impl FnLower {
         // Lower the arguments first (as moves, like any call);
         // their IR types determine the instantiation.
         let mut arg_temps = Vec::with_capacity(args.len());
-        let mut arg_tys = Vec::with_capacity(args.len());
         for arg in args {
             let (t, ty) = self.lower_expr_ctx(arg, UseCtx::Move)?;
-            arg_temps.push(t);
-            arg_tys.push(ty);
+            arg_temps.push((t, ty));
         }
+        self.lower_generic_call_temps(gf, arg_temps)
+    }
+
+    /// Monomorphize a generic function for already-lowered
+    /// (temp, type) arguments — the second half of
+    /// `lower_generic_call`, shared with the trait-call fallback
+    /// path (whose receiver is a temp, not an expression).
+    fn lower_generic_call_temps(
+        &mut self,
+        gf: &FnItem,
+        arg_temps: Vec<(Temp, IrTy)>,
+    ) -> Result<(Temp, IrTy), String> {
+        if arg_temps.len() != gf.params.len() {
+            return err(format!(
+                "internal error: wrong argument count for generic `{}` reached codegen",
+                gf.name
+            ));
+        }
+        let arg_tys: Vec<IrTy> =
+            arg_temps.iter().map(|(_, ty)| ty.clone()).collect();
         let mut subst: HashMap<String, Type> = HashMap::new();
+        let tp_names = type_param_names(&gf.type_params);
         for (param, arg_ty) in gf.params.iter().zip(arg_tys.iter()) {
             unify_generic_arg(
                 &param.ty,
                 &ir_ty_to_ast(arg_ty),
-                &gf.type_params,
+                &tp_names,
                 &mut subst,
                 &mut self.tables,
             )?;
         }
         for tp in &gf.type_params {
-            if !subst.contains_key(tp) {
+            if !subst.contains_key(&tp.name) {
                 return err(format!(
-                    "internal error: type parameter `{tp}` of `{}` was not determined by its arguments",
-                    gf.name
+                    "internal error: type parameter `{}` of `{}` was not determined by its arguments",
+                    tp.name, gf.name
                 ));
             }
         }
@@ -6448,8 +6952,7 @@ impl FnLower {
         // `emit_call_with_ret`).
         let mut call_args: Vec<Temp> = arg_temps
             .into_iter()
-            .zip(arg_tys.iter())
-            .map(|(t, ty)| self.call_arg_temp(t, ty))
+            .map(|(t, ty)| self.call_arg_temp(t, &ty))
             .collect();
         match self.emit_call_with_ret(&mono_name, &mut call_args, &ret_ty) {
             Some(v) => Ok(v),
@@ -7063,6 +7566,56 @@ impl FnLower {
         (dest, IrTy::Option(Box::new(val_ty.clone())))
     }
 
+    /// v1.1 (DOGFOOD item 4): `m.keys()` — the live keys in
+    /// insertion order, each cloned into a fresh `Vec<String>`.
+    /// Tombstoned entries are skipped via the `live` vector.
+    fn map_keys(&mut self, map: Temp) -> (Temp, IrTy) {
+        let dest = self.fresh_temp();
+        self.emit(IrInstr::VecNew { dest });
+        let keys = self.map_load(map, Self::MAP_KEYS_OFF);
+        let live = self.map_load(map, Self::MAP_LIVE_OFF);
+        let n = self.fresh_temp();
+        self.emit(IrInstr::VecLen { dest: n, src: keys });
+        let one = self.const_val(1);
+        let i = self.const_val(0);
+        let top = self.fresh_label();
+        let done = self.fresh_label();
+        let next = self.fresh_label();
+        self.emit(IrInstr::Label(top));
+        let cond = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: cond,
+            op: IrBinOp::Lt,
+            lhs: i,
+            rhs: n,
+        });
+        self.emit(IrInstr::JumpIfNot { cond, label: done });
+        let is_live = self.map_vec_elem(live, i);
+        self.emit(IrInstr::JumpIfNot {
+            cond: is_live,
+            label: next,
+        });
+        let k = self.map_vec_elem(keys, i);
+        let cloned = self.fresh_temp();
+        self.emit(IrInstr::StrFrom {
+            dest: cloned,
+            src: k,
+        });
+        self.emit(IrInstr::VecPush { vec: dest, elem: cloned });
+        self.emit(IrInstr::Label(next));
+        let i_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: i_next,
+            op: IrBinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy { dest: i, src: i_next });
+        self.emit(IrInstr::Jump { label: top });
+        self.emit(IrInstr::Label(done));
+        (dest, IrTy::Vec(Box::new(IrTy::String)))
+    }
+
     /// `m.remove(key)` -> `bool`: a found entry is tombstoned
     /// (`live = 0`) and its `String` key/value are freed and their
     /// slots zeroed, so the later `Vec<String>` drop of the keys /
@@ -7255,6 +7808,26 @@ impl FnLower {
                     }
                 }
             }
+            // v1.1 (DOGFOOD item 4): `HashMap::keys()` — the live
+            // keys in insertion order, each cloned into a fresh
+            // `Vec<String>`.
+            if name == "keys" && args.is_empty() {
+                let (bt, bty) = self.lower_expr(base)?;
+                let map = match &bty {
+                    IrTy::Map(_) => bt,
+                    IrTy::Ptr(inner)
+                        if matches!(inner.as_ref(), IrTy::Map(_)) =>
+                    {
+                        self.load_vec_ptr(bt)
+                    }
+                    _ => {
+                        return err(format!(
+                            "type `{bty}` has no method `keys()` in codegen v0.1"
+                        ))
+                    }
+                };
+                return Ok(self.map_keys(map));
+            }
             // B0c (G-10): `HashMap` methods. The base is a map value
             // or a `&HashMap` / `&mut HashMap` (a free function
             // taking one, or a `&mut self` receiver) — either way
@@ -7404,7 +7977,7 @@ impl FnLower {
                         args.len()
                     ));
                 }
-                let (bt, bty) = self.lower_expr(base)?;
+                let (bt, bty) = self.lower_str_base(base)?;
                 return match bty {
                     IrTy::Str | IrTy::String => {
                         let (at, _) = self.lower_expr(&args[0])?;
@@ -7421,7 +7994,7 @@ impl FnLower {
                         args.len()
                     ));
                 }
-                let (bt, bty) = self.lower_expr(base)?;
+                let (bt, bty) = self.lower_str_base(base)?;
                 return match bty {
                     IrTy::Str | IrTy::String => {
                         let (at, _) = self.lower_expr(&args[0])?;
@@ -7442,7 +8015,7 @@ impl FnLower {
                         args.len()
                     ));
                 }
-                let (bt, bty) = self.lower_expr(base)?;
+                let (bt, bty) = self.lower_str_base(base)?;
                 return match bty {
                     IrTy::Str | IrTy::String => {
                         let (at, _) = self.lower_expr(&args[0])?;
@@ -7457,7 +8030,7 @@ impl FnLower {
             } else if matches!(name.as_str(), "trim" | "trim_start" | "trim_end")
                 && args.is_empty()
             {
-                let (bt, bty) = self.lower_expr(base)?;
+                let (bt, bty) = self.lower_str_base(base)?;
                 return match bty {
                     IrTy::Str | IrTy::String => self.lower_str_trim(
                         bt,
@@ -7475,7 +8048,7 @@ impl FnLower {
                         args.len()
                     ));
                 }
-                let (bt, bty) = self.lower_expr(base)?;
+                let (bt, bty) = self.lower_str_base(base)?;
                 return match bty {
                     IrTy::Str | IrTy::String => {
                         let (at, _) = self.lower_expr(&args[0])?;
@@ -7485,6 +8058,81 @@ impl FnLower {
                         "type `{bty}` has no method `split()` in codegen v0.1"
                     )),
                 }
+            } else if matches!(name.as_str(), "to_lowercase" | "to_uppercase")
+                && args.is_empty()
+            {
+                // v1.1 (DOGFOOD item 3): ASCII case conversion, via
+                // a runtime helper (non-ASCII bytes pass through).
+                let (bt, bty) = self.lower_str_base(base)?;
+                return match bty {
+                    IrTy::Str | IrTy::String => {
+                        let helper = if name == "to_lowercase" {
+                            "ferra_str_lower"
+                        } else {
+                            "ferra_str_upper"
+                        };
+                        let t = self.call_runtime(helper, vec![bt]);
+                        Ok((t, IrTy::String))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `{name}()` in codegen v0.1"
+                    )),
+                };
+            } else if matches!(
+                name.as_str(),
+                "to_ascii_lowercase" | "to_ascii_uppercase"
+            ) && args.is_empty()
+            {
+                // v1.1 (DOGFOOD item 3): ASCII case mapping on a
+                // `char` (an `IrTy::Int` code point here).
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Int => {
+                        let helper = if name == "to_ascii_lowercase" {
+                            "ferra_char_lower"
+                        } else {
+                            "ferra_char_upper"
+                        };
+                        let t = self.call_runtime(helper, vec![bt]);
+                        Ok((t, IrTy::Int))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `{name}()` in codegen v0.1"
+                    )),
+                };
+            } else if name == "clone" && args.is_empty() {
+                // v1.1 (DOGFOOD item 9): `.clone()` on a `String`
+                // / `&str` is a heap copy — the same `StrFrom` as
+                // `.to_string()` on a string.
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Str | IrTy::String => {
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::StrFrom { dest: t, src: bt });
+                        Ok((t, IrTy::String))
+                    }
+                    IrTy::Ptr(inner)
+                        if matches!(inner.as_ref(), IrTy::String) =>
+                    {
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::StrFrom { dest: t, src: bt });
+                        Ok((t, IrTy::String))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `clone()` in codegen v0.1"
+                    )),
+                };
+            } else if name == "lines" && args.is_empty() {
+                // v1.1 (DOGFOOD item 8): like `split("\n")`, but a
+                // trailing newline yields no trailing empty line,
+                // and a trailing `\r` is stripped from each line.
+                let (bt, bty) = self.lower_str_base(base)?;
+                return match bty {
+                    IrTy::Str | IrTy::String => self.lower_str_lines(bt),
+                    _ => err(format!(
+                        "type `{bty}` has no method `lines()` in codegen v0.1"
+                    )),
+                };
             } else if name == "to_string" && args.is_empty() {
                 // A `char` *literal* receiver converts to the
                 // character itself; a `char` variable is `IrTy::Int`
@@ -7514,6 +8162,11 @@ impl FnLower {
                         );
                         Ok((t, IrTy::String))
                     }
+                    // v1.1 (floats): convert via the prelude.
+                    IrTy::Float => {
+                        let t = self.float_to_string(bt);
+                        Ok((t, IrTy::String))
+                    }
                     IrTy::Str | IrTy::String => {
                         let t = self.fresh_temp();
                         self.emit(IrInstr::StrFrom { dest: t, src: bt });
@@ -7526,10 +8179,50 @@ impl FnLower {
                         self.emit(IrInstr::StrFrom { dest: t, src: bt });
                         Ok((t, IrTy::String))
                     }
+                    // v1.1: `.to_string()` on a reference to a
+                    // scalar (`self.to_string()` in a `&self`
+                    // method on `i32`/`bool`/`f64`) — load through
+                    // the pointer, then convert the value. (The
+                    // type checker already strips references for
+                    // `to_string`, so without this the IR rejected
+                    // it.)
+                    IrTy::Ptr(inner)
+                        if matches!(
+                            inner.as_ref(),
+                            IrTy::Int | IrTy::Bool | IrTy::Float
+                        ) =>
+                    {
+                        let val = self.fresh_temp();
+                        self.emit(IrInstr::Load {
+                            dest: val,
+                            addr: bt,
+                        });
+                        let t = match inner.as_ref() {
+                            IrTy::Int => self.call_runtime(
+                                "ferra_int_to_string",
+                                vec![val],
+                            ),
+                            IrTy::Bool => self.call_runtime(
+                                "ferra_bool_to_string",
+                                vec![val],
+                            ),
+                            IrTy::Float => self.float_to_string(val),
+                            _ => unreachable!(),
+                        };
+                        Ok((t, IrTy::String))
+                    }
                     _ => err(format!(
                         "type `{bty}` has no method `to_string()` in codegen v0.1"
                     )),
                 };
+            }
+            // v1.1 (real traits): a field call that is none of the
+            // builtins above may be a trait method call — resolved
+            // by receiver type against the trait declarations and
+            // impls. If no trait provides the method, fall through
+            // to the usual "no method" error below.
+            if let Some(result) = self.try_lower_trait_call(base, name, args)? {
+                return Ok(result);
             }
             return err(format!(
                 "no method `{name}` for this type in codegen v0.1 (only `.len()` on arrays, strings, Vecs and slices, `.push()` on Vecs, `.push_str()`/`.push()` on `String`, and the `String` methods `.is_empty()`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.trim()`/`.trim_start()`/`.trim_end()`, `.split()`, `.to_string()`, and methods defined in `impl` blocks on i32, bool, String, Vec<T> and Box<T>)"
@@ -7542,13 +8235,27 @@ impl FnLower {
         };
         match name.as_str() {
             "println!" => {
-                self.lower_print(args, false)?;
+                self.lower_print(args, false, false)?;
                 let t = self.fresh_temp();
                 self.emit(IrInstr::Const { dest: t, val: 0 });
                 Ok((t, IrTy::Unit))
             }
             "print!" => {
-                self.lower_print(args, true)?;
+                self.lower_print(args, true, false)?;
+                let t = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: t, val: 0 });
+                Ok((t, IrTy::Unit))
+            }
+            // v1.1 (DOGFOOD item 5): `eprintln!` / `eprint!` — the
+            // stderr twins of `println!` / `print!`.
+            "eprintln!" => {
+                self.lower_print(args, false, true)?;
+                let t = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: t, val: 0 });
+                Ok((t, IrTy::Unit))
+            }
+            "eprint!" => {
+                self.lower_print(args, true, true)?;
                 let t = self.fresh_temp();
                 self.emit(IrInstr::Const { dest: t, val: 0 });
                 Ok((t, IrTy::Unit))
@@ -7565,17 +8272,18 @@ impl FnLower {
                 // (like `Box` and arrays); an empty `vec![]` defaults
                 // its element type to `i32` (a `let` annotation wins —
                 // see Stmt::Let). Phase 7 adds `String` elements
-                // (`vec![String::from("a")]` is a `Vec<String>`).
+                // (`vec![String::from("a")]` is a `Vec<String>`);
+                // v1.1 adds `f64`/`f32` elements.
                 let dest = self.fresh_temp();
                 self.emit(IrInstr::VecNew { dest });
                 let mut elem_ty: Option<IrTy> = None;
                 for arg in args {
                     let (t, ty) = self.lower_expr_ctx(arg, UseCtx::Move)?;
                     match ty {
-                        IrTy::Int | IrTy::Bool | IrTy::String => {}
+                        IrTy::Int | IrTy::Bool | IrTy::String | IrTy::Float => {}
                         _ => {
                             return err(format!(
-                                "`vec!` element type `{ty}` is {NOT_SUPPORTED} (Phase 7 supports `vec!` of `i32`/`bool`/`String` only)"
+                                "`vec!` element type `{ty}` is {NOT_SUPPORTED} (Phase 7 supports `vec!` of `i32`/`bool`/`String` only; v1.1 adds `f64`/`f32`)"
                             ))
                         }
                     }
@@ -7997,58 +8705,624 @@ impl FnLower {
                     return Ok((dest, ty));
                 }
                 // Phase 8: a generic function is monomorphized for
-                // this call's argument types.
-                if let Some(gf) = self.generic_fns.get(name).cloned() {
-                    return self.lower_generic_call(&gf, args);
-                }
-                let sig = self.sigs.get(name).cloned().ok_or_else(|| {
-                    format!("internal error: unknown function `{name}` reached codegen")
-                })?;
-                if args.len() != sig.params.len() {
-                    return err(format!(
-                        "internal error: wrong argument count for `{name}` reached codegen"
-                    ));
-                }
-                let mut arg_temps = Vec::with_capacity(args.len());
-                for (i, arg) in args.iter().enumerate() {
-                    // Arguments are consumed by the callee: a heap
-                    // argument moves out of its variable. Phase 7:
-                    // the parameter type is the expected type for
-                    // the argument, so `Ok(x)`/`Err(e)`/`None` in
-                    // argument position recover their full type.
-                    let expected = sig.params.get(i).map(|(_, t)| t.clone());
-                    let (t, ty) = self.with_expected(expected.clone(), |s| {
-                        s.lower_expr_ctx(arg, UseCtx::Move)
-                    })?;
-                    // B0c (G-29): a `&Vec<T>` argument coerces to a
-                    // `&[T]` parameter (see `coerce_vec_ptr_to_slice`).
-                    let (t, ty) = match &expected {
-                        Some(IrTy::Slice(_)) => {
-                            self.coerce_vec_ptr_to_slice(t, &ty)
-                        }
-                        _ => (t, ty),
-                    };
-                    // B0a: struct/tuple arguments are passed by
-                    // pointer (see `call_arg_temp`).
-                    arg_temps.push(self.call_arg_temp(t, &ty));
-                }
-                let ret = sig.ret.clone();
-                match self.emit_call_with_ret(&name, &mut arg_temps, &ret) {
-                    Some(v) => Ok(v),
-                    None => {
-                        let t = self.fresh_temp();
-                        self.emit(IrInstr::Const { dest: t, val: 0 });
-                        Ok((t, IrTy::Unit))
-                    }
-                }
+                // this call's argument types; otherwise a plain
+                // call by name (also used for trait method calls,
+                // which resolve to a `__trait_...` free function —
+                // see `try_lower_trait_call`).
+                return self.lower_plain_call(name, args);
             }
         }
     }
 
-    /// Lower `println!`/`print!`. The first argument is the format
+    /// Lower a plain call `name(args)` by name: a generic function
+    /// is monomorphized for this call's argument types, otherwise
+    /// the callee's signature is looked up and the arguments are
+    /// lowered as moves. Shared by the identifier-callee path of
+    /// `lower_call` and the trait-call path.
+    fn lower_plain_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<(Temp, IrTy), String> {
+        if let Some(gf) = self.generic_fns.get(name).cloned() {
+            return self.lower_generic_call(&gf, args);
+        }
+        let sig = self.sigs.get(name).cloned().ok_or_else(|| {
+            format!("internal error: unknown function `{name}` reached codegen")
+        })?;
+        if args.len() != sig.params.len() {
+            return err(format!(
+                "internal error: wrong argument count for `{name}` reached codegen"
+            ));
+        }
+        let mut arg_temps = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            // Arguments are consumed by the callee: a heap
+            // argument moves out of its variable. Phase 7:
+            // the parameter type is the expected type for
+            // the argument, so `Ok(x)`/`Err(e)`/`None` in
+            // argument position recover their full type.
+            let expected = sig.params.get(i).map(|(_, t)| t.clone());
+            let (t, ty) = self.with_expected(expected.clone(), |s| {
+                s.lower_expr_ctx(arg, UseCtx::Move)
+            })?;
+            // B0c (G-29): a `&Vec<T>` argument coerces to a
+            // `&[T]` parameter (see `coerce_vec_ptr_to_slice`).
+            let (t, ty) = match &expected {
+                Some(IrTy::Slice(_)) => {
+                    self.coerce_vec_ptr_to_slice(t, &ty)
+                }
+                _ => (t, ty),
+            };
+            // B0a: struct/tuple arguments are passed by
+            // pointer (see `call_arg_temp`).
+            arg_temps.push(self.call_arg_temp(t, &ty));
+        }
+        let ret = sig.ret.clone();
+        match self.emit_call_with_ret(name, &mut arg_temps, &ret) {
+            Some(v) => Ok(v),
+            None => {
+                let t = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: t, val: 0 });
+                Ok((t, IrTy::Unit))
+            }
+        }
+    }
+
+    /// The IR type of a block: the type of its last statement when
+    /// that statement is an expression, `()` otherwise (v1.1).
+    fn block_ir_ty(&mut self, stmts: &[Stmt]) -> Result<Option<IrTy>, String> {
+        match stmts.last() {
+            Some(Stmt::Expr(e, _, _)) => self.base_ir_ty(e),
+            _ => Ok(Some(IrTy::Unit)),
+        }
+    }
+
+    /// The IR type of an expression, without lowering it (v1.1).
+    /// Used to resolve a trait method call's receiver type before
+    /// deciding how to lower the receiver argument: a `&mut self`
+    /// receiver must borrow the receiver's PLACE (`lower_ref`),
+    /// not a loaded copy — a mutation through a copy would be
+    /// lost, and the variable would never see it. Returns `None`
+    /// for expressions whose type cannot be determined statically
+    /// here (a generic call whose return type needs its arguments
+    /// unified, an `Option`/`Result` constructor without context)
+    /// — the caller falls back to lowering the receiver as a value
+    /// first (see `try_lower_trait_call`).
+    fn base_ir_ty(&mut self, e: &Expr) -> Result<Option<IrTy>, String> {
+        Ok(match e {
+            Expr::Int(_) => Some(IrTy::Int),
+            Expr::Float(_) => Some(IrTy::Float),
+            Expr::Str(_) => Some(IrTy::Str),
+            Expr::Char(_) => Some(IrTy::Int),
+            Expr::Bool(_) => Some(IrTy::Bool),
+            Expr::Ident(name) => self.lookup_var(name).map(|s| s.ty),
+            Expr::Tuple(elems) => {
+                let mut tys = Vec::with_capacity(elems.len());
+                for el in elems {
+                    match self.base_ir_ty(el)? {
+                        Some(t) => tys.push(t),
+                        None => return Ok(None),
+                    }
+                }
+                Some(IrTy::Tuple(tys))
+            }
+            Expr::Array(elems) => match elems.first() {
+                Some(first) => match self.base_ir_ty(first)? {
+                    Some(t) => {
+                        Some(IrTy::Array(Box::new(t), elems.len()))
+                    }
+                    None => None,
+                },
+                None => None,
+            },
+            Expr::Struct { name, .. } => {
+                if self.tables.generic_structs.contains_key(name) {
+                    None
+                } else {
+                    Some(resolve_ty(
+                        &Type::Named(name.clone(), vec![]),
+                        &mut self.tables,
+                    )?)
+                }
+            }
+            Expr::Unary { op, expr } => match op {
+                UnOp::Neg | UnOp::Not => self.base_ir_ty(expr)?,
+                UnOp::Deref => match self.base_ir_ty(expr)? {
+                    Some(IrTy::Ptr(inner)) | Some(IrTy::Box(inner)) => {
+                        Some(*inner)
+                    }
+                    _ => None,
+                },
+                UnOp::Ref | UnOp::RefMut => match self.base_ir_ty(expr)? {
+                    Some(inner) => Some(IrTy::Ptr(Box::new(inner))),
+                    None => None,
+                },
+            },
+            Expr::Binary { op, left, .. } => match op {
+                BinOp::And
+                | BinOp::Or
+                | BinOp::Eq
+                | BinOp::NotEq
+                | BinOp::Lt
+                | BinOp::LtEq
+                | BinOp::Gt
+                | BinOp::GtEq => Some(IrTy::Bool),
+                _ => self.base_ir_ty(left)?,
+            },
+            Expr::Field { base, name: fname } => {
+                let Some(bt) = self.base_ir_ty(base)? else {
+                    return Ok(None);
+                };
+                let bt = match bt {
+                    IrTy::Ptr(inner) => *inner,
+                    t => t,
+                };
+                match bt {
+                    IrTy::Struct { name, args, .. } => {
+                        let field_ty = if let Some(fields) =
+                            self.tables.structs.get(&name).cloned()
+                        {
+                            fields
+                                .iter()
+                                .find(|(n, _)| n == fname)
+                                .map(|(_, t)| t.clone())
+                        } else if let Some((params, fields)) = self
+                            .tables
+                            .generic_structs
+                            .get(&name)
+                            .cloned()
+                        {
+                            fields
+                                .iter()
+                                .find(|(n, _)| n == fname)
+                                .map(|(_, t)| {
+                                    let mut subst = HashMap::new();
+                                    for (p, a) in params.iter().zip(args.iter())
+                                    {
+                                        subst.insert(
+                                            p.clone(),
+                                            ir_ty_to_ast(a),
+                                        );
+                                    }
+                                    subst_ast_ty(t, &subst)
+                                })
+                        } else {
+                            None
+                        };
+                        match field_ty {
+                            Some(t) => {
+                                Some(resolve_ty(&t, &mut self.tables)?)
+                            }
+                            None => None,
+                        }
+                    }
+                    IrTy::Tuple(elems) => match fname.parse::<usize>() {
+                        Ok(i) => elems.get(i).cloned(),
+                        Err(_) => None,
+                    },
+                    _ => None,
+                }
+            }
+            Expr::Index { base, .. } => {
+                let Some(bt) = self.base_ir_ty(base)? else {
+                    return Ok(None);
+                };
+                let bt = match bt {
+                    IrTy::Ptr(inner) => *inner,
+                    t => t,
+                };
+                match bt {
+                    IrTy::Vec(elem)
+                    | IrTy::Array(elem, _)
+                    | IrTy::Slice(elem) => Some(*elem),
+                    IrTy::Str | IrTy::String => Some(IrTy::Int),
+                    _ => None,
+                }
+            }
+            Expr::Cast { ty, .. } => {
+                Some(resolve_ty(ty, &mut self.tables)?)
+            }
+            Expr::Try(inner) => match self.base_ir_ty(inner)? {
+                Some(IrTy::Option(ok)) | Some(IrTy::Result(ok, _)) => {
+                    Some(*ok)
+                }
+                _ => None,
+            },
+            Expr::Range { .. } => None,
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => match else_branch {
+                Some(eb) => {
+                    // Both branches agree (checked); the then
+                    // branch's type is the `if`'s type.
+                    let _ = eb;
+                    self.block_ir_ty(then_branch)?
+                }
+                None => Some(IrTy::Unit),
+            },
+            Expr::Block(stmts) => self.block_ir_ty(stmts)?,
+            Expr::Loop(_) | Expr::While { .. } | Expr::For { .. } => {
+                Some(IrTy::Unit)
+            }
+            Expr::Match { arms, .. } => match arms.first() {
+                Some(arm) => self.base_ir_ty(&arm.body)?,
+                None => None,
+            },
+            Expr::Call { callee, args } => {
+                return self.call_ir_ty(callee, args);
+            }
+        })
+    }
+
+    /// The IR type of a call expression, without lowering it (v1.1).
+    /// A plain function call looks up its signature (generic
+    /// functions unify their arguments first); a builtin method
+    /// call has a fixed return type by name; a trait method call
+    /// resolves through the trait declarations and impls, like
+    /// `try_lower_trait_call` does for lowering.
+    fn call_ir_ty(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+    ) -> Result<Option<IrTy>, String> {
+        Ok(match callee {
+            Expr::Ident(name) => {
+                match name.as_str() {
+                    "String::from" | "format!" => Some(IrTy::String),
+                    "vec!" => match args.first() {
+                        Some(first) => match self.base_ir_ty(first)? {
+                            Some(t) => Some(IrTy::Vec(Box::new(t))),
+                            None => None,
+                        },
+                        None => Some(IrTy::Vec(Box::new(IrTy::Int))),
+                    },
+                    "Box::new" => match args.first() {
+                        Some(first) => match self.base_ir_ty(first)? {
+                            Some(t) => Some(IrTy::Box(Box::new(t))),
+                            None => None,
+                        },
+                        None => None,
+                    },
+                    "std::env::args" => {
+                        Some(IrTy::Vec(Box::new(IrTy::String)))
+                    }
+                    "std::fs::read_to_string" => Some(IrTy::Result(
+                        Box::new(IrTy::String),
+                        Box::new(IrTy::String),
+                    )),
+                    "std::fs::write"
+                    | "std::fs::write_bytes"
+                    | "std::fs::set_executable" => Some(IrTy::Result(
+                        Box::new(IrTy::Unit),
+                        Box::new(IrTy::String),
+                    )),
+                    "println!" | "print!" | "eprintln!" | "eprint!" => {
+                        Some(IrTy::Unit)
+                    }
+                    _ => {
+                        if let Some((enum_name, _)) = name.split_once("::") {
+                            if self.tables.enums.contains_key(enum_name) {
+                                return Ok(Some(self.enum_ty(enum_name)?));
+                            }
+                        }
+                        if let Some(sig) = self.sigs.get(name).cloned() {
+                            Some(sig.ret)
+                        } else if let Some(gf) =
+                            self.generic_fns.get(name).cloned()
+                        {
+                            // A generic call's return type: unify the
+                            // argument types with the parameters,
+                            // then substitute into the return type.
+                            let mut subst: HashMap<String, Type> =
+                                HashMap::new();
+                            let tp_names =
+                                type_param_names(&gf.type_params);
+                            for (param, arg) in
+                                gf.params.iter().zip(args.iter())
+                            {
+                                let Some(aty) = self.base_ir_ty(arg)? else {
+                                    return Ok(None);
+                                };
+                                unify_generic_arg(
+                                    &param.ty,
+                                    &ir_ty_to_ast(&aty),
+                                    &tp_names,
+                                    &mut subst,
+                                    &mut self.tables,
+                                )?;
+                            }
+                            match &gf.ret {
+                                Some(ret) => {
+                                    let ret =
+                                        subst_ast_ty(ret, &subst);
+                                    Some(resolve_ty(
+                                        &ret,
+                                        &mut self.tables,
+                                    )?)
+                                }
+                                None => Some(IrTy::Unit),
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            Expr::Field { base, name } => {
+                match name.as_str() {
+                    "len" | "find" => Some(IrTy::Int),
+                    "to_string"
+                    | "to_lowercase"
+                    | "to_uppercase"
+                    | "trim"
+                    | "trim_start"
+                    | "trim_end" => Some(IrTy::String),
+                    "lines" | "split" | "keys" => {
+                        Some(IrTy::Vec(Box::new(IrTy::String)))
+                    }
+                    "is_empty"
+                    | "starts_with"
+                    | "ends_with"
+                    | "contains" => Some(IrTy::Bool),
+                    "to_ascii_lowercase" | "to_ascii_uppercase" => {
+                        Some(IrTy::Int)
+                    }
+                    "clone" => Some(IrTy::String),
+                    "push" | "push_str" | "insert" | "remove" => {
+                        Some(IrTy::Unit)
+                    }
+                    "get" => {
+                        // `m.get(k)` returns `Option<V>`; the map's
+                        // value type comes from the base.
+                        match self.base_ir_ty(base)? {
+                            Some(IrTy::Map(val)) => {
+                                Some(IrTy::Option(val))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => {
+                        // A trait method call: resolve it and take
+                        // its return type (with `Self` replaced by
+                        // the receiver type).
+                        let Some(bt) = self.base_ir_ty(base)? else {
+                            return Ok(None);
+                        };
+                        let recv_ty = match bt {
+                            IrTy::Ptr(inner) => *inner,
+                            t => t,
+                        };
+                        let recv_ast = ir_ty_to_ast(&recv_ty);
+                        let resolved =
+                            crate::traits::resolve_trait_method(
+                                &self.traits,
+                                &self.trait_impls,
+                                name,
+                                &recv_ast,
+                            )
+                            .map_err(|m| m)?;
+                        match resolved {
+                            Some((_, method)) => {
+                                let (_, ret) =
+                                    crate::traits::subst_trait_sig(
+                                        &method, &recv_ast,
+                                    );
+                                match ret {
+                                    Some(t) => Some(resolve_ty(
+                                        &t,
+                                        &mut self.tables,
+                                    )?),
+                                    None => Some(IrTy::Unit),
+                                }
+                            }
+                            None => None,
+                        }
+                    }
+                }
+            }
+            _ => None,
+        })
+    }
+
+    /// Lower a string base expression for a read-only string method
+    /// (v1.1): a `&String` base (`IrTy::Ptr(String)`) holds the heap
+    /// pointer directly (callers pass `&s` as a `&str`, and a
+    /// `&String` parameter receives that pointer), so it is
+    /// normalized to `IrTy::String` here — the runtime helpers and
+    /// `Str*` instructions take the heap pointer either way. (The
+    /// type checker already strips references for these methods, so
+    /// without this the IR rejected `self.to_lowercase()` inside a
+    /// `&self` method on `String`.)
+    fn lower_str_base(&mut self, base: &Expr) -> Result<(Temp, IrTy), String> {
+        let (bt, bty) = self.lower_expr(base)?;
+        match bty {
+            IrTy::Ptr(inner) if matches!(inner.as_ref(), IrTy::String) => {
+                Ok((bt, IrTy::String))
+            }
+            t => Ok((bt, t)),
+        }
+    }
+
+    /// Lower a trait method call `recv.method(args)` (v1.1).
+    /// Returns `Ok(None)` when no trait provides the method for
+    /// the receiver's type (the caller then reports its usual "no
+    /// method" error), and `Err` on an ambiguous or mismatched
+    /// call. The receiver is lowered by value for a `self` method,
+    /// or borrowed (`lower_ref`, i.e. the receiver's PLACE) for a
+    /// `&self` / `&mut self` method — never as a loaded copy, so a
+    /// `&mut self` mutation reaches the receiver's variable. When
+    /// the receiver's type cannot be determined without lowering
+    /// (see `base_ir_ty`), the receiver is lowered as a value
+    /// first and the call is dispatched from temps (see
+    /// `lower_call_from_temps`); a `&mut self` method on such a
+    /// receiver is rejected, since the mutation would be lost.
+    fn try_lower_trait_call(
+        &mut self,
+        base: &Expr,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Option<(Temp, IrTy)>, String> {
+        // The receiver's type, without lowering it when possible.
+        let (recv_ast, recv_is_ref, fallback) = match self.base_ir_ty(base)? {
+            Some(bt) => {
+                let (recv, is_ref) = match bt {
+                    IrTy::Ptr(inner) => (*inner, true),
+                    t => (t, false),
+                };
+                (ir_ty_to_ast(&recv), is_ref, None)
+            }
+            None => {
+                // Fallback: lower the receiver as a value to learn
+                // its type. The lowered temp is reused below as the
+                // receiver argument (by value, or borrowed through
+                // its address for `&self`).
+                let (bt, bty) = self.lower_expr_ctx(base, UseCtx::Move)?;
+                let (recv, is_ref) = match bty.clone() {
+                    IrTy::Ptr(inner) => (*inner, true),
+                    t => (t, false),
+                };
+                (ir_ty_to_ast(&recv), is_ref, Some((bt, bty)))
+            }
+        };
+        let resolved = crate::traits::resolve_trait_method(
+            &self.traits,
+            &self.trait_impls,
+            name,
+            &recv_ast,
+        )
+        .map_err(|m| m)?;
+        let Some((trait_name, method)) = resolved else {
+            return Ok(None);
+        };
+        let Some(kind) = crate::traits::trait_self_kind(&method) else {
+            return err(format!(
+                "internal error: trait method `{name}` of trait `{trait_name}` has no `self` parameter"
+            ));
+        };
+        if kind == SelfKind::ByValue && recv_is_ref {
+            return err(format!(
+                "method `{name}` takes `self` by value, but the receiver is a reference; dereference it first"
+            ));
+        }
+        if kind == SelfKind::RefMut && fallback.is_some() {
+            return err(format!(
+                "cannot call a `&mut self` trait method `{name}` on this receiver in codegen v0.1; bind it to a variable first"
+            ));
+        }
+        let mangled = trait_method_fn_name(&trait_name, &recv_ast, name);
+        if let Some((recv_temp, recv_ty)) = fallback {
+            // The receiver is already a temp: build the receiver
+            // argument from it (by value, or borrowed through its
+            // address for `&self` — a reference temp is passed
+            // through as-is) and dispatch from temps.
+            let recv_arg: (Temp, IrTy) = match kind {
+                SelfKind::ByValue => (recv_temp, recv_ty),
+                SelfKind::Ref => {
+                    if recv_is_ref {
+                        (recv_temp, recv_ty)
+                    } else {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::AddrOf {
+                            dest,
+                            src: recv_temp,
+                        });
+                        (dest, IrTy::Ptr(Box::new(recv_ty)))
+                    }
+                }
+                SelfKind::RefMut => unreachable!(),
+            };
+            let mut arg_temps = vec![recv_arg];
+            for arg in args {
+                let (t, ty) = self.lower_expr_ctx(arg, UseCtx::Move)?;
+                arg_temps.push((t, ty));
+            }
+            return Ok(Some(self.lower_call_from_temps(&mangled, arg_temps)?));
+        }
+        // Build the receiver argument as an expression: by value
+        // as-is, `&self` / `&mut self` by borrowing the receiver
+        // (or passing the reference through when the base already
+        // is one), then lower as a plain call.
+        let recv_expr: Expr = match kind {
+            SelfKind::ByValue => (*base).clone(),
+            SelfKind::Ref => {
+                if recv_is_ref {
+                    (*base).clone()
+                } else {
+                    Expr::Unary {
+                        op: UnOp::Ref,
+                        expr: Box::new((*base).clone()),
+                    }
+                }
+            }
+            SelfKind::RefMut => {
+                if recv_is_ref {
+                    (*base).clone()
+                } else {
+                    Expr::Unary {
+                        op: UnOp::RefMut,
+                        expr: Box::new((*base).clone()),
+                    }
+                }
+            }
+        };
+        let mut call_args: Vec<Expr> = Vec::with_capacity(args.len() + 1);
+        call_args.push(recv_expr);
+        call_args.extend(args.iter().cloned());
+        Ok(Some(self.lower_plain_call(&mangled, &call_args)?))
+    }
+
+    /// Lower a call by name from already-lowered (temp, type)
+    /// arguments (v1.1): a generic function monomorphizes for the
+    /// argument types, otherwise the callee's signature is looked
+    /// up. Shared by the trait-call fallback path (whose receiver
+    /// is a temp, not an expression).
+    fn lower_call_from_temps(
+        &mut self,
+        name: &str,
+        arg_temps: Vec<(Temp, IrTy)>,
+    ) -> Result<(Temp, IrTy), String> {
+        if let Some(gf) = self.generic_fns.get(name).cloned() {
+            return self.lower_generic_call_temps(&gf, arg_temps);
+        }
+        let sig = self.sigs.get(name).cloned().ok_or_else(|| {
+            format!("internal error: unknown function `{name}` reached codegen")
+        })?;
+        if arg_temps.len() != sig.params.len() {
+            return err(format!(
+                "internal error: wrong argument count for `{name}` reached codegen"
+            ));
+        }
+        let mut call_args = Vec::with_capacity(arg_temps.len());
+        for ((t, ty), (_, pty)) in
+            arg_temps.into_iter().zip(sig.params.iter())
+        {
+            // B0c (G-29): a `&Vec<T>` argument coerces to a `&[T]`
+            // parameter (see `coerce_vec_ptr_to_slice`).
+            let (t, ty) = match pty {
+                IrTy::Slice(_) => self.coerce_vec_ptr_to_slice(t, &ty),
+                _ => (t, ty),
+            };
+            call_args.push(self.call_arg_temp(t, &ty));
+        }
+        let ret = sig.ret.clone();
+        match self.emit_call_with_ret(name, &mut call_args, &ret) {
+            Some(v) => Ok(v),
+            None => {
+                let t = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: t, val: 0 });
+                Ok((t, IrTy::Unit))
+            }
+        }
+    }
+
+    /// Lower `println!`/`print!` (and the stderr twins
+    /// `eprintln!`/`eprint!`). The first argument is the format
     /// string literal; each `{}` is replaced by one argument, printed
     /// according to its type. `{{`/`}}` escape to literal braces.
-    fn lower_print(&mut self, args: &[Expr], no_newline: bool) -> Result<(), String> {
+    fn lower_print(&mut self, args: &[Expr], no_newline: bool, stderr: bool) -> Result<(), String> {
         let fmt = match args.first() {
             Some(Expr::Str(s)) => s.clone(),
             _ => {
@@ -8071,10 +9345,7 @@ impl FnLower {
                 FormatPart::Lit(text) => {
                     if !text.is_empty() {
                         let label = self.intern_str(text);
-                        self.emit(IrInstr::PrintLit {
-                            label,
-                            stderr: false,
-                        });
+                        self.emit(IrInstr::PrintLit { label, stderr });
                     }
                 }
                 FormatPart::Arg => {
@@ -8082,6 +9353,14 @@ impl FnLower {
                         "internal error: format argument missing".to_string()
                     })?;
                     let (t, ty) = self.lower_expr(arg)?;
+                    // v1.1 (floats): convert to a `String` first
+                    // (owned — drop it after printing).
+                    let (t, ty, drop_after) = if ty == IrTy::Float {
+                        let s = self.float_to_string(t);
+                        (s, IrTy::String, Some(s))
+                    } else {
+                        (t, ty, None)
+                    };
                     let kind = match ty {
                         IrTy::Int => PrintKind::Int,
                         IrTy::Bool => PrintKind::Bool,
@@ -8110,17 +9389,21 @@ impl FnLower {
                                 "cannot print a value of type `{ty}` with `{{}}` in codegen v0.1 (print its fields (`p.x`, `t.0`) instead)"
                             ))
                         }
+                        IrTy::Float => unreachable!(),
                     };
                     self.emit(IrInstr::Print {
                         kind,
                         src: t,
-                        stderr: false,
+                        stderr,
                     });
+                    if let Some(s) = drop_after {
+                        self.emit_drop_value(s, &IrTy::String);
+                    }
                 }
             }
         }
         if !no_newline {
-            self.emit(IrInstr::PrintNewline { stderr: false });
+            self.emit(IrInstr::PrintNewline { stderr });
         }
         Ok(())
     }
@@ -8172,6 +9455,14 @@ impl FnLower {
                         "internal error: format argument missing".to_string()
                     })?;
                     let (t, ty) = self.lower_expr(arg)?;
+                    // v1.1 (floats): convert to a `String` first
+                    // (owned — drop it after printing).
+                    let (t, ty, drop_after) = if ty == IrTy::Float {
+                        let s = self.float_to_string(t);
+                        (s, IrTy::String, Some(s))
+                    } else {
+                        (t, ty, None)
+                    };
                     let kind = match ty {
                         IrTy::Int => PrintKind::Int,
                         IrTy::Bool => PrintKind::Bool,
@@ -8187,6 +9478,9 @@ impl FnLower {
                         src: t,
                         stderr: true,
                     });
+                    if let Some(s) = drop_after {
+                        self.emit_drop_value(s, &IrTy::String);
+                    }
                 }
             }
         }
@@ -8275,6 +9569,25 @@ fn parse_int_literal(s: &str) -> Result<i64, String> {
     }
 }
 
+/// v1.1 (floats): parse a float literal (`1.5`, `2.0f32`) to its
+/// f64 bit pattern. An `f32` literal is NOT pre-rounded: the
+/// decimal text parses as f64 (see the `IrTy::Float` doc); only an
+/// explicit `as f32` rounds. A literal whose value overflows f64
+/// (e.g. hundreds of digits) parses to infinity in Rust, so it is
+/// rejected here instead of silently becoming `inf`.
+fn parse_float_literal(s: &str) -> Result<u64, String> {
+    let idx = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
+    let (digits, _) = s.split_at(idx);
+    let clean: String = digits.chars().filter(|c| *c != '_').collect();
+    match clean.parse::<f64>() {
+        Ok(v) if v.is_infinite() => {
+            err(format!("float literal `{s}` is out of range"))
+        }
+        Ok(v) => Ok(v.to_bits()),
+        Err(_) => err(format!("float literal `{s}` is out of range")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8288,9 +9601,10 @@ mod tests {
     #[test]
     fn const_fn_lowers_to_const_and_return() {
         let ir = lower_src("fn main() -> i32 { 42 }").unwrap();
-        assert_eq!(ir.fns.len(), 1);
-        let f = &ir.fns[0];
-        assert_eq!(f.name, "main");
+        // v1.1: the float prelude is injected as a second function.
+        assert_eq!(ir.fns.len(), 2);
+        assert!(ir.fns.iter().any(|f| f.name == "__ferra_f64_to_string"));
+        let f = ir.fns.iter().find(|f| f.name == "main").unwrap();
         assert_eq!(f.ret, IrTy::Int);
         assert!(f.instrs.contains(&IrInstr::Const { dest: 0, val: 42 }));
         assert!(f.instrs.contains(&IrInstr::Return { src: Some(0) }));
@@ -8335,7 +9649,10 @@ mod tests {
             .instrs
             .iter()
             .any(|i| matches!(i, IrInstr::PrintNewline { stderr: false })));
-        assert_eq!(ir.strings.len(), 2); // "a=" and " b="
+        // "a=" and " b=" are interned (the v1.1 float prelude adds
+        // its own string literals, so the total is no longer 2).
+        assert!(ir.strings.iter().any(|s| s.bytes == b"a="));
+        assert!(ir.strings.iter().any(|s| s.bytes == b" b="));
     }
 
     // B0b: string concatenation lowers to a `ferra_str_concat`
@@ -8414,18 +9731,87 @@ mod tests {
     #[test]
     fn const_folding_folds_integer_literals() {
         // Phase 8: `1 + 2 * 3` lowers to a single `tN = 7` — no
-        // `Bin` instruction for the folded arithmetic.
+        // `Bin` instruction for the folded arithmetic. (Checked on
+        // `main` only: the v1.1 float prelude has its own `+`/`*`
+        // instructions.)
         let ir = lower_src("fn main() { let x = 1 + 2 * 3; println!(\"{}\", x); }")
             .unwrap();
-        let text = format!("{ir}");
+        let main = ir.fns.iter().find(|f| f.name == "main").unwrap();
+        let text = format!("{main}");
         assert!(text.contains(" = 7"), "{text}");
         assert!(!text.contains(" + t"), "{text}");
         assert!(!text.contains(" * t"), "{text}");
         // ...but division by zero is NOT folded, so the runtime
         // panic still fires (see the e2e div-by-zero test).
         let ir = lower_src("fn main() { let x = 1 / 0; println!(\"{}\", x); }").unwrap();
-        let text = format!("{ir}");
+        let main = ir.fns.iter().find(|f| f.name == "main").unwrap();
+        let text = format!("{main}");
         assert!(text.contains(" / t"), "{text}");
+    }
+
+    #[test]
+    fn floats_lower_to_float_ir() {
+        // v1.1: float literals, arithmetic, comparisons, casts and
+        // negation lower to the float IR; the prelude printer is
+        // injected as a second function.
+        let ir = lower_src(
+            "fn main() { let x = 1.5 + 2.5; let y = x as i32; let z = 3 as f64; let w = -x; let b = x > 2.0; let f = 0.1f64 as f32; let s = x.to_string(); println!(\"{}\", x); }",
+        )
+        .unwrap();
+        let prelude = ir
+            .fns
+            .iter()
+            .find(|f| f.name == "__ferra_f64_to_string")
+            .unwrap();
+        assert_eq!(prelude.ret, IrTy::String);
+        assert_eq!(prelude.params, vec![("x".to_string(), IrTy::Float)]);
+        let main = ir.fns.iter().find(|f| f.name == "main").unwrap();
+        assert!(main.instrs.iter().any(|i| matches!(
+            i,
+            IrInstr::FloatConst { bits, .. } if *bits == 0x3FF8_0000_0000_0000 // 1.5
+        )));
+        assert!(main
+            .instrs
+            .iter()
+            .any(|i| matches!(i, IrInstr::Bin { op: IrBinOp::FAdd, .. })));
+        assert!(main
+            .instrs
+            .iter()
+            .any(|i| matches!(i, IrInstr::Bin { op: IrBinOp::FGt, .. })));
+        assert!(main
+            .instrs
+            .iter()
+            .any(|i| matches!(i, IrInstr::FloatToInt { .. })));
+        assert!(main
+            .instrs
+            .iter()
+            .any(|i| matches!(i, IrInstr::IntToFloat { .. })));
+        assert!(main
+            .instrs
+            .iter()
+            .any(|i| matches!(i, IrInstr::FloatToFloat { .. })));
+        assert!(main.instrs.iter().any(|i| matches!(
+            i,
+            IrInstr::Un {
+                op: IrUnOp::NegFloat,
+                ..
+            }
+        )));
+        // `println!` on a float calls the prelude printer, and
+        // `.to_string()` on a float does too.
+        assert_eq!(
+            main.instrs
+                .iter()
+                .filter(|i| matches!(
+                    i,
+                    IrInstr::Call {
+                        name,
+                        ..
+                    } if name == "__ferra_f64_to_string"
+                ))
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -8471,8 +9857,10 @@ mod tests {
 
     #[test]
     fn unsupported_constructs_fail_with_clear_errors() {
-        let err = lower_src("fn main() { let x = 1.5; }").unwrap_err();
-        assert!(err.contains("floating-point"), "{err}");
+        // v1.1: float literals lower fine now; `%` on floats is
+        // still rejected with a clear error.
+        let err = lower_src("fn main() { let x = 1.5 % 2.0; }").unwrap_err();
+        assert!(err.contains("floats"), "{err}");
         // B0a supports struct literals (fields are stored in
         // declaration order regardless of literal order).
         let ir =
@@ -8901,12 +10289,13 @@ fn main() {
         assert_eq!(err.line, 2, "{err:?}");
         assert_eq!(err.col, 1, "{err:?}");
         assert!(err.message.contains("Vec<Vec"), "{err:?}");
-        // A float literal on line 3, inside a nested block.
+        // A float `%` on line 3, inside a nested block (v1.1:
+        // float literals lower fine now; `%` on floats does not).
         let err = lower_loc(
-            "fn main() {\n    if true {\n        let x = 1.5;\n    }\n}",
+            "fn main() {\n    if true {\n        let x = 1.5 % 2.0;\n    }\n}",
         );
         assert_eq!(err.line, 3, "{err:?}");
-        assert!(err.message.contains("floating-point"), "{err:?}");
+        assert!(err.message.contains("floats"), "{err:?}");
         // An unsupported construct in a helper fn on line 5, not in
         // `main` — the location is the construct's, not the entry
         // point's.
@@ -8914,10 +10303,12 @@ fn main() {
             "fn helper() -> i32 {\n    let a = [1, 2, 3];\n    a[0]\n}\nfn main() {\n    let v: Vec<Vec<i32>> = Vec::new();\n}",
         );
         assert_eq!(err.line, 6, "{err:?}");
-        // A signature-level rejection reports the fn's line.
-        let err = lower_loc("fn f(x: f64) -> i32 { 0 }\nfn main() {}");
+        // A signature-level rejection reports the fn's line (v1.1:
+        // `f64` parameters are supported now, so this uses a
+        // `Vec<Vec<i32>>` parameter instead).
+        let err = lower_loc("fn f(x: Vec<Vec<i32>>) -> i32 { 0 }\nfn main() {}");
         assert_eq!(err.line, 1, "{err:?}");
-        assert!(err.message.contains("f64"), "{err:?}");
+        assert!(err.message.contains("Vec<Vec"), "{err:?}");
         // A missing `fn main` has no location (line 0).
         let err = lower_loc("fn f() {}");
         assert_eq!(err.line, 0, "{err:?}");

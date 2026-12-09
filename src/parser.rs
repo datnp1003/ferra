@@ -24,7 +24,7 @@ impl std::error::Error for ParseError {}
 /// functions, `impl` methods and `trait` method signatures.
 struct FnHeader {
     name: String,
-    type_params: Vec<String>,
+    type_params: Vec<TypeParam>,
     params: Vec<Param>,
     ret: Option<Type>,
     line: usize,
@@ -343,7 +343,11 @@ impl Parser {
                 }
             }
         }
-        Ok(Program { items, visibility })
+        Ok(Program {
+            items,
+            visibility,
+            trait_impls: Vec::new(),
+        })
     }
 
     fn parse_fn(&mut self) -> Result<FnItem, ParseError> {
@@ -373,17 +377,32 @@ impl Parser {
         let fn_tok = self.expect(&TokenKind::KwFn, "'fn'")?;
         let (name, _, _) = self.expect_ident()?;
         // Phase 8: generic parameters `fn id<T>(x: T) -> T`.
+        // v1.1: trait bounds `fn f<T: Trait>(x: T)`,
+        // `fn f<T: A + B, U: C>(...)`.
         let mut type_params = Vec::new();
         if self.check(&TokenKind::Lt) {
             if in_trait {
                 return self.err(
-                    "generic trait methods are not supported in v1.0".to_string(),
+                    "generic trait methods are not supported in v1.1".to_string(),
                 );
             }
             self.advance();
             loop {
                 let (tp, _, _) = self.expect_ident()?;
-                type_params.push(tp);
+                let mut bounds = Vec::new();
+                if self.check(&TokenKind::Colon) {
+                    self.advance();
+                    loop {
+                        let (b, _, _) = self.expect_ident()?;
+                        bounds.push(b);
+                        if self.check(&TokenKind::Plus) {
+                            self.advance();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                type_params.push(TypeParam { name: tp, bounds });
                 if self.check(&TokenKind::Comma) {
                     self.advance();
                     continue;
@@ -1399,7 +1418,24 @@ impl Parser {
             }
             let pattern = self.parse_pattern()?;
             self.expect(&TokenKind::FatArrow, "'=>'")?;
-            let body = self.parse_expr()?;
+            // v1.1 (DOGFOOD item 7): `return` is allowed as a bare
+            // match-arm body (`Ok(code) => return code,`), not only
+            // inside a block. It desugars to a block holding the
+            // return statement, so the arm's type is `Never` (see
+            // `typecheck::check_block_stmts`).
+            let body = if self.check(&TokenKind::KwReturn) {
+                let ret_tok = self.advance();
+                let expr = if self.check(&TokenKind::Comma)
+                    || self.check(&TokenKind::RBrace)
+                {
+                    None
+                } else {
+                    Some(self.parse_expr()?)
+                };
+                Expr::Block(vec![Stmt::Return(expr, ret_tok.line)])
+            } else {
+                self.parse_expr()?
+            };
             if self.check(&TokenKind::Comma) {
                 self.advance();
             }
@@ -1788,7 +1824,7 @@ fn main() {
         match &prog.items[2] {
             Item::Fn(f) => {
                 assert_eq!(f.name, "id");
-                assert_eq!(f.type_params, vec!["T"]);
+                assert_eq!(f.type_params, vec![TypeParam::unbounded("T")]);
             }
             _ => panic!("expected fn"),
         }
@@ -1833,5 +1869,45 @@ fn main() {
             } => assert_eq!(t, "Shout"),
             _ => panic!("expected trait impl"),
         }
+    }
+
+    #[test]
+    fn parse_trait_bounds_v11() {
+        // v1.1: `fn f<T: Trait>`, multiple bounds with `+`, and
+        // several bounded parameters.
+        let prog = parse(
+            "fn show_it<T: Show>(x: T) -> String { x.show() }\nfn both<T: Show + Doubled, U>(a: T, b: U) -> T { a }\nfn plain<T>(x: T) -> T { x }\nfn main() {}",
+        )
+        .unwrap();
+        match &prog.items[0] {
+            Item::Fn(f) => {
+                assert_eq!(f.type_params.len(), 1);
+                assert_eq!(f.type_params[0].name, "T");
+                assert_eq!(f.type_params[0].bounds, vec!["Show"]);
+            }
+            _ => panic!("expected fn"),
+        }
+        match &prog.items[1] {
+            Item::Fn(f) => {
+                assert_eq!(f.type_params.len(), 2);
+                assert_eq!(f.type_params[0].bounds, vec!["Show", "Doubled"]);
+                assert_eq!(f.type_params[1].name, "U");
+                assert!(f.type_params[1].bounds.is_empty());
+            }
+            _ => panic!("expected fn"),
+        }
+        match &prog.items[2] {
+            Item::Fn(f) => {
+                assert_eq!(f.type_params, vec![TypeParam::unbounded("T")]);
+            }
+            _ => panic!("expected fn"),
+        }
+        // A generic trait method is still a parse error.
+        let err = parse("trait T { fn m<U>(x: U); }").unwrap_err();
+        assert!(
+            err.message.contains("generic trait methods are not supported"),
+            "{}",
+            err.message
+        );
     }
 }

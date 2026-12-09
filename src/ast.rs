@@ -12,6 +12,14 @@ pub struct Program {
     /// loaded from another file. The type checker enforces it: a
     /// non-`pub` item is visible only inside its own module.
     pub visibility: HashMap<String, ItemVis>,
+    /// Trait implementations, recorded by the expansion pass (v1.1)
+    /// when it turns `impl Trait for Type` into free functions
+    /// named `__trait_{Trait}_{mangle}_{method}`. The later passes
+    /// (type checker, borrow checker, IR) resolve trait method
+    /// calls from this list plus the `Item::Trait` declarations
+    /// kept in `items`. Empty for a freshly parsed program; carried
+    /// over unchanged when `expand_program` re-runs (idempotent).
+    pub trait_impls: Vec<TraitImpl>,
 }
 
 /// Where a top-level item came from, for `mod`/`pub` visibility.
@@ -34,17 +42,20 @@ pub enum Item {
     /// typechecking; it never reaches the later passes.
     Mod { name: String, line: usize },
     /// `impl Type { ... }` / `impl Trait for Type { ... }` (Phase 8).
-    /// The expansion pass (`expand.rs`) turns inherent impls on
-    /// supported types into free functions and rejects trait impls
-    /// before typechecking, so later passes never see this item.
+    /// The expansion pass (`expand.rs`) turns inherent impls into
+    /// free functions and trait impls into `__trait_...` free
+    /// functions (recording them in `Program::trait_impls`), so
+    /// later passes never see this item.
     Impl {
         target: Type,
         trait_name: Option<String>,
         methods: Vec<FnItem>,
         line: usize,
     },
-    /// `trait Name { fn sig; ... }` (Phase 8). Parsed, then dropped
-    /// by the expansion pass: traits have no effect in v1.0.
+    /// `trait Name { fn sig; ... }` (Phase 8). Parsed, and kept by
+    /// the expansion pass since v1.1: the type checker registers
+    /// the method signatures, and trait method calls resolve
+    /// against them (see `Program::trait_impls`).
     Trait {
         name: String,
         methods: Vec<TraitMethod>,
@@ -61,17 +72,68 @@ pub struct TraitMethod {
     pub line: usize,
 }
 
+/// One trait implementation, as recorded by the expansion pass
+/// (v1.1): `impl Trait for Type { ... }` becomes free functions
+/// named `__trait_{Trait}_{mangle(Type)}_{method}` (see
+/// `trait_method_fn_name`), and this record is what the later
+/// passes use to resolve a trait method call on a value of the
+/// target type. `methods` lists the trait method names this impl
+/// provides (all of the trait's methods, validated by expand).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitImpl {
+    pub trait_name: String,
+    pub target: Type,
+    pub methods: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnItem {
     pub name: String,
-    /// Type parameter names (`fn id<T>(...)`), empty for a plain fn
-    /// (Phase 8 generics).
-    pub type_params: Vec<String>,
+    /// Type parameters with their trait bounds
+    /// (`fn id<T>(...)`, `fn show<T: Show>(x: T)`), empty for a
+    /// plain fn (Phase 8 generics; v1.1 bounds).
+    pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub ret: Option<Type>,
     pub body: Vec<Stmt>,
     pub line: usize,
     pub col: usize,
+}
+
+/// One generic type parameter and its trait bounds
+/// (`T` in `fn f<T>`, `T: Show` in `fn f<T: Show>`,
+/// `T: Show + Doubled` in `fn f<T: Show + Doubled>`). Bounds are
+/// trait names; an empty list means unbounded (v1.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeParam {
+    pub name: String,
+    pub bounds: Vec<String>,
+}
+
+impl TypeParam {
+    pub fn unbounded(name: &str) -> Self {
+        TypeParam {
+            name: name.to_string(),
+            bounds: Vec::new(),
+        }
+    }
+}
+
+/// The names of a `Vec<TypeParam>` list, for the places that only
+/// need names (generic-fn inference, `check_type_params`).
+pub fn type_param_names(params: &[TypeParam]) -> Vec<String> {
+    params.iter().map(|tp| tp.name.clone()).collect()
+}
+
+/// How a method receives its `self`: by value, `&self`, `&mut self`.
+/// (Shared by expand, typecheck, borrowck and IR — the trait
+/// method's self kind decides whether a call moves, borrows, or
+/// mutably borrows its receiver.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelfKind {
+    ByValue,
+    Ref,
+    RefMut,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -344,4 +406,77 @@ pub fn type_mangle(t: &Type) -> String {
 /// to resolve a call.
 pub fn method_fn_name(target: &Type, method: &str) -> String {
     format!("__method_{}_{}", type_mangle(target), method)
+}
+
+/// The internal free-function name for a trait method `method` of
+/// trait `Trait` implemented for `target` (v1.1). Unlike inherent
+/// methods, trait methods are NOT rewritten syntactically by the
+/// expansion pass: the receiver type decides which trait's method a
+/// call resolves to, so the name carries the trait and the target
+/// type, and the type checker / borrow checker / IR resolve the
+/// call from the `Program::trait_impls` record.
+pub fn trait_method_fn_name(trait_name: &str, target: &Type, method: &str) -> String {
+    format!(
+        "__trait_{}_{}_{}",
+        trait_name,
+        type_mangle(target),
+        method
+    )
+}
+
+/// Is this type the `Self` placeholder of a trait declaration?
+/// The parser writes `self` / `&self` / `&mut self` in a `trait`
+/// method as the placeholder type `__Self`, and a user-written
+/// `Self` in a signature (e.g. `fn add(self, other: Self) -> Self`)
+/// parses as `Named("Self")`; both mean "the implementing type".
+pub fn is_self_ty(t: &Type) -> bool {
+    matches!(t, Type::Named(name, args) if args.is_empty() && (name == "Self" || name == "__Self"))
+}
+
+/// Substitute the implementing type for `Self` throughout a type
+/// (v1.1): the `Self` in a trait method's signature becomes the
+/// `impl Trait for Type` target, or a type parameter `T` when the
+/// call is checked inside a generic function bounded by the trait.
+pub fn subst_self_ty(t: &Type, target: &Type) -> Type {
+    if is_self_ty(t) {
+        return target.clone();
+    }
+    match t {
+        Type::Named(name, args) => Type::Named(
+            name.clone(),
+            args.iter().map(|a| subst_self_ty(a, target)).collect(),
+        ),
+        Type::Ref { mutable, inner } => Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(subst_self_ty(inner, target)),
+        },
+        Type::Array { inner, size } => Type::Array {
+            inner: Box::new(subst_self_ty(inner, target)),
+            size: *size,
+        },
+        Type::Slice(inner) => Type::Slice(Box::new(subst_self_ty(inner, target))),
+        Type::Tuple(tys) => {
+            Type::Tuple(tys.iter().map(|t| subst_self_ty(t, target)).collect())
+        }
+        Type::Unit => Type::Unit,
+    }
+}
+
+/// The self kind of a method parameter type: `Self` (by value),
+/// `&Self` or `&mut Self`. Used by the type checker, borrow
+/// checker and IR to decide how a trait method call treats its
+/// receiver. Returns `None` when the type is not a self form at
+/// all (a plain parameter type, never a `self` parameter).
+pub fn self_kind_of(t: &Type) -> Option<SelfKind> {
+    match t {
+        t if is_self_ty(t) => Some(SelfKind::ByValue),
+        Type::Ref { mutable, inner } if is_self_ty(inner) => {
+            if *mutable {
+                Some(SelfKind::RefMut)
+            } else {
+                Some(SelfKind::Ref)
+            }
+        }
+        _ => None,
+    }
 }

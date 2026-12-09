@@ -1,0 +1,137 @@
+// v1.1 floats: f32/f64 literals, arithmetic, comparisons,
+// printing (via the `__ferra_f64_to_string` prelude), casts,
+// `format!` / `.to_string()` / `eprintln!`, and floats inside
+// `Vec`, structs, tuples, `Option`/`Result`, `HashMap`, arrays,
+// slices and generic functions.
+//
+// Expected stdout (in order):
+//   3.75 / 6.5 / 6 / 3.5 — arithmetic
+//   0.1 / 2.5 / 100 / 0.0001 / 1e-5 / 10000000000000000 / 1e+17 — printing
+//   true x6 — comparisons
+//   3 / -3 / 42.5 / 0.10000000149011612 / 0.1 — casts (`as`)
+//   -1.5 / -0 — negation
+//   NaN / true / false — NaN (`0.0 / 0.0`)
+//   inf / -inf — infinities
+//   pi=3.14159 — `format!`
+//   2.5 — `.to_string()`
+//   2.5 / 7.5 — `Vec<f64>` index and `for` sum
+//   12.56636 — fn taking/returning `f64`
+//   0.6666666666666666 / 0.3333333333333333 — division
+//   3 / 12.5 — struct field, fn on a struct
+//   1.5 / 2 — tuple
+//   9.5 — `Option<f64>`
+//   7.25 — `Result<f64, String>`
+//   3.14159 — `HashMap<String, f64>`
+//   3 — `[f64; 3]`
+//   10 — `&[f64]`
+//   4.5 / 7 — generic fn
+//   3 — `f32` arithmetic
+//   2.5 — `(10 as f64) / 4.0`
+//   -0 — a `-0.0` variable
+//   1e-9 — small value
+// Expected stderr: `err 1.5` (from `eprintln!`).
+
+struct Point {
+    x: f64,
+    y: f64,
+}
+
+fn dist2(p: Point) -> f64 {
+    return (p.x * p.x + p.y * p.y) / 2.0;
+}
+
+fn area(r: f64) -> f64 {
+    return 3.14159 * r * r;
+}
+
+fn idf<T>(x: T) -> T {
+    return x;
+}
+
+fn main() {
+    let a = 1.5 + 2.25;
+    println!("{}", a);
+    println!("{}", 10.0 - 3.5);
+    println!("{}", 2.0 * 3.0);
+    println!("{}", 7.0 / 2.0);
+    println!("{}", 0.1);
+    println!("{}", 2.5);
+    println!("{}", 100.0);
+    println!("{}", 0.0001);
+    println!("{}", 0.00001);
+    println!("{}", 10000000000000000.0);
+    println!("{}", 100000000000000000.0);
+    println!("{}", 1.5 < 2.5);
+    println!("{}", 2.5 > 1.5);
+    println!("{}", 1.5 == 1.5);
+    println!("{}", 1.5 != 2.5);
+    println!("{}", 1.5 <= 1.5);
+    println!("{}", 2.5 >= 2.5);
+    println!("{}", 3.7 as i32);
+    println!("{}", -3.7 as i32);
+    println!("{}", 42 as f64 + 0.5);
+    println!("{}", 0.1f64 as f32);
+    let xf: f32 = 0.1;
+    println!("{}", xf);
+    println!("{}", -1.5);
+    println!("{}", -0.0);
+    let nan = 0.0 / 0.0;
+    println!("{}", nan);
+    println!("{}", nan != nan);
+    println!("{}", nan < 1.0);
+    let inf = 1.0 / 0.0;
+    println!("{}", inf);
+    let ninf = -1.0 / 0.0;
+    println!("{}", ninf);
+    println!("{}", format!("pi={}", 3.14159));
+    println!("{}", (2.5).to_string());
+    eprintln!("err {}", 1.5);
+    let v = vec![1.5, 2.5, 3.5];
+    println!("{}", v[1]);
+    let mut sum = 0.0;
+    for x in v {
+        sum = sum + x;
+    }
+    println!("{}", sum);
+    println!("{}", area(2.0));
+    println!("{}", 2.0 / 3.0);
+    println!("{}", 1.0 / 3.0);
+    let p = Point { x: 3.0, y: 4.0 };
+    println!("{}", p.x);
+    println!("{}", dist2(p));
+    let t = (1.5, 2);
+    println!("{}", t.0);
+    println!("{}", t.1);
+    let o: Option<f64> = Some(9.5);
+    match o {
+        Some(v) => println!("{}", v),
+        None => println!("none"),
+    }
+    let r: Result<f64, String> = Ok(7.25);
+    match r {
+        Ok(v) => println!("{}", v),
+        Err(e) => println!("{}", e),
+    }
+    let mut m: HashMap<String, f64> = HashMap::new();
+    m.insert(String::from("pi"), 3.14159);
+    let key = String::from("pi");
+    let g = m.get(&key);
+    match g {
+        Some(v) => println!("{}", v),
+        None => println!("missing"),
+    }
+    let arr: [f64; 3] = [1.0, 2.0, 3.0];
+    println!("{}", arr[2]);
+    let v2 = vec![10.0, 20.0];
+    let s: &[f64] = &v2;
+    println!("{}", s[0]);
+    println!("{}", idf(4.5));
+    println!("{}", idf(7));
+    let f: f32 = 1.5;
+    println!("{}", f + 1.5);
+    println!("{}", (10 as f64) / 4.0);
+    let neg = -0.0;
+    println!("{}", neg);
+    let small = 0.000000001;
+    println!("{}", small);
+}
