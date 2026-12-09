@@ -1,0 +1,4 @@
+impl Nope for i32 {
+    fn a(&self) -> i32 { return 1; }
+}
+fn main() {}

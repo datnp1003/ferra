@@ -19,13 +19,29 @@
 //       `String` methods are builtins, not methods, and are
 //       left alone; an unknown method name is also left alone
 //       so the type checker reports it.
-//   (2) `impl Trait for Type` is rejected.
-//   (3) `trait` declarations are dropped (no effect in v1.0).
-//   (4) `impl` on structs/enums/unsupported types is rejected.
-//   (5) Generic methods, methods without `self`, and a `self`
-//       type that is not the target / `&target` / `&mut target`
-//       are rejected; a generated name colliding with an
-//       existing function is rejected.
+//   (2) `impl Trait for Type` (v1.1, real traits) is desugared
+//       into free functions named
+//       `__trait_{Trait}_{mangle}_{method}` and recorded in
+//       `Program.trait_impls`, so the type checker, borrow
+//       checker and IR can resolve trait method calls by
+//       receiver type. The impl must provide every method of
+//       the trait with a matching signature (after `Self`
+//       substitution), and no extra methods. Trait method calls
+//       are NOT rewritten here — the receiver type decides which
+//       trait's method a call resolves to, so they stay as
+//       field calls until typechecking.
+//   (3) `trait` declarations are kept (v1.1): the type checker
+//       registers their method signatures.
+//   (4) `impl` on concrete structs/enums is supported (v1.1);
+//       a generic `impl Pair<T>` and unsupported types are
+//       rejected.
+//   (5) Generic methods are supported (v1.1): the method's type
+//       parameters pass through to the generated free function,
+//       which monomorphizes like a generic free function.
+//       Methods without `self`, and a `self` type that is not
+//       the target / `&target` / `&mut target`, are rejected; a
+//       generated name colliding with an existing function is
+//       rejected.
 //
 // REPRESENTATION — works on the loader's flat arena
 // (`Program` in `modules_loader.fer`): `expand_program` takes
@@ -35,11 +51,14 @@
 // method functions are COPIES of the method nodes (same params,
 // return type, body list — the body nodes are shared, not
 // duplicated) with the `text` slot renamed to the mangled name;
-// the `Impl`/`Trait` roots are dropped. Node indices are stable
-// across the copy, so every child reference stays valid.
-// Idempotence: after expansion no `Impl`/`Trait` items and no
-// method calls remain, so a second run appends nothing and
-// returns a bit-identical arena (verified by the test driver).
+// the `Impl` roots are dropped (`Trait` roots are kept, v1.1).
+// Node indices are stable across the copy, so every child
+// reference stays valid.
+// Idempotence: after expansion no `Impl` items and no inherent
+// method calls remain (trait declarations are kept, and
+// `Program.trait_impls` is carried over), so a second run
+// appends nothing and returns a bit-identical arena (verified
+// by the test driver).
 //
 // The type helpers (`expand_type_to_string` /
 // `expand_type_mangle` / `expand_method_fn_name`) mirror
@@ -342,6 +361,430 @@ pub fn expand_self_kind(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, target: 
     return -1;
 }
 
+// ---------- trait helpers (v1.1, mirrors src/traits.rs) ----------
+
+// Is `name` a builtin method name (`.len()`, `.push()`, the
+// `String`/`HashMap` methods)? A trait method of the same name
+// would be silently shadowed (builtins resolve first), so
+// expansion rejects it.
+pub fn expand_is_builtin_method_name(name: &str) -> bool {
+    return name == "len" || name == "push" || name == "push_str" || name == "is_empty" || name == "starts_with" || name == "ends_with" || name == "contains" || name == "find" || name == "trim" || name == "trim_start" || name == "trim_end" || name == "split" || name == "to_lowercase" || name == "to_uppercase" || name == "to_ascii_lowercase" || name == "to_ascii_uppercase" || name == "clone" || name == "lines" || name == "keys" || name == "to_string" || name == "insert" || name == "get" || name == "remove";
+}
+
+// The internal free-function name for a trait method: the
+// erased mangle of the target is part of the name (unlike
+// inherent methods, trait calls are NOT rewritten here — the
+// receiver type decides resolution in the later passes).
+pub fn expand_trait_method_fn_name(trait_name: &str, mangled: &str, method: &str) -> String {
+    return format!("__trait_{}_{}_{}", trait_name, mangled, method);
+}
+
+// Erased mangle of a syntactic type (mirrors
+// `expand_type_mangle`, but every integer width is `i32` and
+// every float is `f64`): the IR erases those distinctions,
+// so the type checker / borrow checker / IR must compute the
+// same name from their own type representations
+// (`ty_mangle_erased` / `ir_ty_mangle`).
+pub fn expand_type_mangle_erased(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: i32) -> String {
+    let kind = ast_kind(nd, ty);
+    if kind == AST_TYPE_UNIT {
+        return "unit".to_string();
+    }
+    if kind == AST_TYPE_NAMED {
+        let t = ast_text(nd, ty);
+        let mut s = format!("{}", ss[t]);
+        if s == "i8" || s == "i16" || s == "i32" || s == "i64" || s == "u8" || s == "u16" || s == "u32" || s == "u64" || s == "isize" || s == "usize" {
+            s = String::from("i32");
+        } else if s == "f32" || s == "f64" {
+            s = String::from("f64");
+        }
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut j = 0;
+        while j < llen {
+            let arg = ch[lst + j];
+            s.push_str("_");
+            let tmp2 = expand_type_mangle_erased(nd, ch, ss, arg);
+            s.push_str(&tmp2);
+            j += 1;
+        }
+        return s;
+    }
+    if kind == AST_TYPE_REF {
+        let inner = ast_a(nd, ty);
+        let inner_s = expand_type_mangle_erased(nd, ch, ss, inner);
+        if ast_ch(nd, ty) == 1 {
+            return format!("refmut_{}", inner_s);
+        }
+        return format!("ref_{}", inner_s);
+    }
+    if kind == AST_TYPE_ARRAY {
+        let inner = ast_a(nd, ty);
+        let inner_s = expand_type_mangle_erased(nd, ch, ss, inner);
+        let size = ast_i0(nd, ty);
+        if size >= 0 {
+            return format!("array_{}_{}", inner_s, size);
+        }
+        return format!("array_{}", inner_s);
+    }
+    if kind == AST_TYPE_SLICE {
+        let inner = ast_a(nd, ty);
+        let inner_s = expand_type_mangle_erased(nd, ch, ss, inner);
+        return format!("slice_{}", inner_s);
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut s = String::from("tuple");
+        let mut j = 0;
+        while j < llen {
+            let el = ch[lst + j];
+            s.push_str("_");
+            let tmp3 = expand_type_mangle_erased(nd, ch, ss, el);
+            s.push_str(&tmp3);
+            j += 1;
+        }
+        return s;
+    }
+    return format!("type{}", kind);
+}
+
+// Is this type node the `Self` placeholder of a trait
+// declaration? The parser writes `self` / `&self` / `&mut
+// self` in a `trait` method as `__Self`, and a user-written
+// `Self` parses as `Named("Self")`; both mean "the
+// implementing type".
+pub fn expand_is_self_ty(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: i32) -> bool {
+    if ast_kind(nd, ty) != AST_TYPE_NAMED {
+        return false;
+    }
+    let t = ast_text(nd, ty);
+    let nm = format!("{}", ss[t]);
+    if nm != "Self" && nm != "__Self" {
+        return false;
+    }
+    let mut llen = ast_llen(nd, ty);
+    if llen < 0 {
+        llen = 0;
+    }
+    return llen == 0;
+}
+
+// The self kind of a trait method's first parameter type: 0
+// by value, 1 `&self`, 2 `&mut self`, -1 not a self form.
+pub fn expand_trait_self_kind(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: i32) -> i32 {
+    if expand_is_self_ty(nd, ch, ss, ty) {
+        return EXPAND_SELF_BYVALUE;
+    }
+    if ast_kind(nd, ty) == AST_TYPE_REF {
+        let inner = ast_a(nd, ty);
+        if expand_is_self_ty(nd, ch, ss, inner) {
+            if ast_ch(nd, ty) == 1 {
+                return EXPAND_SELF_REFMUT;
+            }
+            return EXPAND_SELF_REF;
+        }
+    }
+    return -1;
+}
+
+// Structural type equality with `Self` substituted by
+// `target` on either side (used to compare a trait method's
+// signature against an impl method's, both of which may
+// write `Self`).
+pub fn expand_type_eq_self(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, a: i32, b: i32, target: i32) -> bool {
+    if expand_is_self_ty(nd, ch, ss, a) && expand_is_self_ty(nd, ch, ss, b) {
+        return true;
+    }
+    if expand_is_self_ty(nd, ch, ss, a) {
+        return expand_type_eq(nd, ch, ss, target, b);
+    }
+    if expand_is_self_ty(nd, ch, ss, b) {
+        return expand_type_eq(nd, ch, ss, a, target);
+    }
+    let ka = ast_kind(nd, a);
+    let kb = ast_kind(nd, b);
+    if ka != kb {
+        return false;
+    }
+    if ka == AST_TYPE_UNIT {
+        return true;
+    }
+    if ka == AST_TYPE_NAMED {
+        let ta = ast_text(nd, a);
+        let tb = ast_text(nd, b);
+        let na = format!("{}", ss[ta]);
+        let nb = format!("{}", ss[tb]);
+        if na != nb {
+            return false;
+        }
+        let la = ast_lst(nd, a);
+        let mut lla = ast_llen(nd, a);
+        if lla < 0 {
+            lla = 0;
+        }
+        let lb = ast_lst(nd, b);
+        let mut llb = ast_llen(nd, b);
+        if llb < 0 {
+            llb = 0;
+        }
+        if lla != llb {
+            return false;
+        }
+        let mut j = 0;
+        while j < lla {
+            let ea = ch[la + j];
+            let eb = ch[lb + j];
+            if !expand_type_eq_self(nd, ch, ss, ea, eb, target) {
+                return false;
+            }
+            j += 1;
+        }
+        return true;
+    }
+    if ka == AST_TYPE_REF {
+        if ast_ch(nd, a) != ast_ch(nd, b) {
+            return false;
+        }
+        let ia = ast_a(nd, a);
+        let ib = ast_a(nd, b);
+        return expand_type_eq_self(nd, ch, ss, ia, ib, target);
+    }
+    if ka == AST_TYPE_ARRAY {
+        if ast_i0(nd, a) != ast_i0(nd, b) {
+            return false;
+        }
+        let ia = ast_a(nd, a);
+        let ib = ast_a(nd, b);
+        return expand_type_eq_self(nd, ch, ss, ia, ib, target);
+    }
+    if ka == AST_TYPE_SLICE {
+        let ia = ast_a(nd, a);
+        let ib = ast_a(nd, b);
+        return expand_type_eq_self(nd, ch, ss, ia, ib, target);
+    }
+    if ka == AST_TYPE_TUPLE {
+        let la = ast_lst(nd, a);
+        let mut lla = ast_llen(nd, a);
+        if lla < 0 {
+            lla = 0;
+        }
+        let lb = ast_lst(nd, b);
+        let mut llb = ast_llen(nd, b);
+        if llb < 0 {
+            llb = 0;
+        }
+        if lla != llb {
+            return false;
+        }
+        let mut j = 0;
+        while j < lla {
+            let ea = ch[la + j];
+            let eb = ch[lb + j];
+            if !expand_type_eq_self(nd, ch, ss, ea, eb, target) {
+                return false;
+            }
+            j += 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Render a type with `Self` replaced by `target` (for the
+// expected/found signature in a trait-signature mismatch).
+pub fn expand_type_to_string_self(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: i32, target: i32) -> String {
+    if expand_is_self_ty(nd, ch, ss, ty) {
+        return expand_type_to_string(nd, ch, ss, target);
+    }
+    let kind = ast_kind(nd, ty);
+    if kind == AST_TYPE_UNIT {
+        return "()".to_string();
+    }
+    if kind == AST_TYPE_NAMED {
+        let t = ast_text(nd, ty);
+        let name = format!("{}", ss[t]);
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        if llen <= 0 {
+            return str_copy(&name);
+        }
+        let mut s = name;
+        s.push_str("<");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let arg = ch[lst + j];
+            let tmp0 = expand_type_to_string_self(nd, ch, ss, arg, target);
+            s.push_str(&tmp0);
+            j += 1;
+        }
+        s.push_str(">");
+        return s;
+    }
+    if kind == AST_TYPE_REF {
+        let inner = ast_a(nd, ty);
+        let inner_s = expand_type_to_string_self(nd, ch, ss, inner, target);
+        if ast_ch(nd, ty) == 1 {
+            return format!("&mut {}", inner_s);
+        }
+        return format!("&{}", inner_s);
+    }
+    if kind == AST_TYPE_ARRAY {
+        let inner = ast_a(nd, ty);
+        let inner_s = expand_type_to_string_self(nd, ch, ss, inner, target);
+        let size = ast_i0(nd, ty);
+        if size >= 0 {
+            return format!("[{}; {}]", inner_s, size);
+        }
+        return format!("[{}]", inner_s);
+    }
+    if kind == AST_TYPE_SLICE {
+        let inner = ast_a(nd, ty);
+        let inner_s = expand_type_to_string_self(nd, ch, ss, inner, target);
+        return format!("[{}]", inner_s);
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut s = String::from("(");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let el = ch[lst + j];
+            let tmp1 = expand_type_to_string_self(nd, ch, ss, el, target);
+            s.push_str(&tmp1);
+            j += 1;
+        }
+        s.push_str(")");
+        return s;
+    }
+    return format!("?type{}", kind);
+}
+
+// Substitute the target type for `Self` / `__Self` in a type
+// node, building new nodes in `nd`/`ch` as needed (unchanged
+// nodes are reused). New nodes are tagged with `fidx` in
+// `node_files`, like the generated function node itself.
+fn expand_subst_self_ty(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, ty: i32, target: i32, fidx: i32) -> i32 {
+    let kind = ast_kind(&*nd, ty);
+    if kind == AST_TYPE_NAMED {
+        let t = ast_text(&*nd, ty);
+        let nm = format!("{}", ss[t]);
+        if nm == "Self" || nm == "__Self" {
+            return target;
+        }
+        let llen = ast_llen(&*nd, ty);
+        if llen <= 0 {
+            return ty;
+        }
+        let lst = ast_lst(&*nd, ty);
+        let line = ast_line(&*nd, ty);
+        let col = ast_col(&*nd, ty);
+        let mut args: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            let arg_node = ch[lst + j];
+            let a = expand_subst_self_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, arg_node, target, fidx);
+            args.push(a);
+            j += 1;
+        }
+        let args_start = ast_ch_append(&mut *ch, &args);
+        let n = ast_node_new(&mut *nd, AST_TYPE_NAMED, t, -1, -1, -1, -1, -1, -1, args_start, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_TYPE_REF {
+        let inner_node = ast_a(&*nd, ty);
+        let mutable = ast_ch(&*nd, ty);
+        let line = ast_line(&*nd, ty);
+        let col = ast_col(&*nd, ty);
+        let inner = expand_subst_self_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, inner_node, target, fidx);
+        if inner == inner_node {
+            return ty;
+        }
+        let n = ast_node_new(&mut *nd, AST_TYPE_REF, -1, mutable, -1, inner, -1, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_TYPE_ARRAY {
+        let inner_node = ast_a(&*nd, ty);
+        let size = ast_i0(&*nd, ty);
+        let line = ast_line(&*nd, ty);
+        let col = ast_col(&*nd, ty);
+        let inner = expand_subst_self_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, inner_node, target, fidx);
+        if inner == inner_node {
+            return ty;
+        }
+        let n = ast_node_new(&mut *nd, AST_TYPE_ARRAY, -1, -1, size, inner, -1, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_TYPE_SLICE {
+        let inner_node = ast_a(&*nd, ty);
+        let line = ast_line(&*nd, ty);
+        let col = ast_col(&*nd, ty);
+        let inner = expand_subst_self_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, inner_node, target, fidx);
+        if inner == inner_node {
+            return ty;
+        }
+        let n = ast_node_new(&mut *nd, AST_TYPE_SLICE, -1, -1, -1, inner, -1, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(&*nd, ty);
+        let llen = ast_llen(&*nd, ty);
+        let line = ast_line(&*nd, ty);
+        let col = ast_col(&*nd, ty);
+        let mut elems: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            let el_node = ch[lst + j];
+            let el = expand_subst_self_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, el_node, target, fidx);
+            elems.push(el);
+            j += 1;
+        }
+        let elems_start = ast_ch_append(&mut *ch, &elems);
+        let n = ast_node_new(&mut *nd, AST_TYPE_TUPLE, -1, -1, -1, -1, -1, -1, -1, elems_start, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    return ty;
+}
+
+// Format a method's signature as `(param, ...) -> ret`
+// with `Self` replaced by `target` (for a trait-signature
+// mismatch error).
+pub fn expand_fmt_trait_sig(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, method_node: i32, target: i32) -> String {
+    let pstart = ast_lst(nd, method_node);
+    let plen = ast_llen(nd, method_node);
+    let mut s = String::from("(");
+    let mut k = 0;
+    while k * 2 < plen {
+        if k > 0 {
+            s.push_str(", ");
+        }
+        let ty_node = ch[pstart + k * 2 + 1];
+        let ts = expand_type_to_string_self(nd, ch, ss, ty_node, target);
+        s.push_str(&ts);
+        k += 1;
+    }
+    s.push_str(") -> ");
+    let ret = ast_a(nd, method_node);
+    if ret < 0 {
+        s.push_str("()");
+    } else {
+        let rs = expand_type_to_string_self(nd, ch, ss, ret, target);
+        s.push_str(&rs);
+    }
+    return s;
+}
+
 // `impl` target check (mirrors `check_impl_target` in
 // `src/expand.rs`). Returns "" when the target is supported,
 // else the exact error message.
@@ -349,7 +792,7 @@ pub fn expand_check_target(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, targe
     let kind = ast_kind(nd, target);
     let tstr = expand_type_to_string(nd, ch, ss, target);
     if kind != AST_TYPE_NAMED {
-        return format!("impl for type `{}` is not supported in v1.0; methods are supported for i32, bool, String, Vec<i32|bool|String> and Box<i32|bool>", tstr);
+        return format!("impl for type `{}` is not supported in v1.1; methods are supported for i32, bool, String, f64/f32, Vec<i32|bool|String|f64> and Box<i32|bool>, and for user structs/enums", tstr);
     }
     let t = ast_text(nd, target);
     let name = format!("{}", ss[t]);
@@ -358,10 +801,13 @@ pub fn expand_check_target(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, targe
         if nargs <= 0 {
             return String::from("");
         }
-        return format!("impl for type `{}` is not supported in v1.0", tstr);
+        return format!("impl for type `{}` is not supported in v1.1", tstr);
     }
     if name == "f32" || name == "f64" {
-        return format!("impl for `{}` is not supported in v1.0: floating-point values are not supported in codegen", name);
+        if nargs <= 0 {
+            return String::from("");
+        }
+        return format!("impl for type `{}` is not supported in v1.1", tstr);
     }
     if name == "Vec" {
         if nargs == 1 {
@@ -370,12 +816,12 @@ pub fn expand_check_target(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, targe
             if ast_kind(nd, arg) == AST_TYPE_NAMED && ast_llen(nd, arg) <= 0 {
                 let at = ast_text(nd, arg);
                 let an = format!("{}", ss[at]);
-                if expand_is_int_name(&an) || an == "bool" || an == "String" {
+                if expand_is_int_name(&an) || an == "bool" || an == "String" || an == "f32" || an == "f64" {
                     return String::from("");
                 }
             }
         }
-        return format!("impl for type `{}` is not supported in v1.0; methods on `Vec` are supported for `Vec<i32>`, `Vec<bool>` and `Vec<String>` only", tstr);
+        return format!("impl for type `{}` is not supported in v1.1; methods on `Vec` are supported for `Vec<i32>`, `Vec<bool>`, `Vec<String>` and `Vec<f64>`/`Vec<f32>` only", tstr);
     }
     if name == "Box" {
         if nargs == 1 {
@@ -395,15 +841,24 @@ pub fn expand_check_target(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, targe
         return format!("impl for `{}` is not supported in v1.0", name);
     }
     if expand_str_in(struct_names, &name) {
-        return format!("impl for struct `{}` is not supported in v1.0: struct values cannot be built or passed in codegen; use free functions instead", name);
+        // v1.1: `impl` on a concrete user struct works — struct
+        // values are passed by pointer (B0a ABI). A generic
+        // `impl` (`impl Pair<T>`) is still out of scope.
+        if nargs <= 0 {
+            return String::from("");
+        }
+        return format!("impl for generic struct `{}` is not supported in v1.1: `impl` on a generic struct is not implemented; use a concrete struct or a free function", name);
     }
     if expand_str_in(enum_names, &name) {
-        return format!("impl for enum `{}` is not supported in v1.0: enum values cannot be built or passed in codegen; use free functions instead", name);
+        if nargs <= 0 {
+            return String::from("");
+        }
+        return format!("impl for generic enum `{}` is not supported in v1.1", name);
     }
     if nargs <= 0 {
         return format!("unknown type `{}` in `impl` block", name);
     }
-    return format!("impl for type `{}` is not supported in v1.0", tstr);
+    return format!("impl for type `{}` is not supported in v1.1", tstr);
 }
 
 // Record the first error at `item`'s span (file from
@@ -746,6 +1201,69 @@ pub fn expand_program(p: &Program) -> Program {
         }
         a += 1;
     }
+    // Trait declarations, by name — needed to validate `impl
+    // Trait for Type` (the trait must exist, and the impl must
+    // match its signatures). A trait method's first parameter
+    // must be a `self` form; method names must be unique within
+    // one trait and may not be builtin method names. (First
+    // declaration wins on a duplicate trait name, like the
+    // type checker's first-wins registration.)
+    let mut trait_names: Vec<String> = Vec::new();
+    let mut trait_items: Vec<i32> = Vec::new();
+    let mut ta = 0;
+    while ta < roots2.len() && es[0] == 1 {
+        let item = roots2[ta];
+        if ast_kind(&nodes2, item) == AST_ITEM_TRAIT {
+            let tname = expand_node_text(&nodes2, &strs2, item);
+            if !expand_str_in(&trait_names, &tname) {
+                trait_names.push(format!("{}", tname));
+                trait_items.push(item);
+                let mstart = ast_lst(&nodes2, item);
+                let mlen = ast_llen(&nodes2, item);
+                let mut seen_methods: Vec<String> = Vec::new();
+                let mut w = 0;
+                while w < mlen && es[0] == 1 {
+                    let meth = children2[mstart + w];
+                    let mname = expand_node_text(&nodes2, &strs2, meth);
+                    let plen = ast_llen(&nodes2, meth);
+                    if plen == 0 {
+                        let msg = format!("trait method `{}` of trait `{}` must take `self`, `&self` or `&mut self` as its first parameter", mname, tname);
+                        expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                    } else {
+                        let pstart = ast_lst(&nodes2, meth);
+                        let self_ty = children2[pstart + 1];
+                        if expand_trait_self_kind(&nodes2, &children2, &strs2, self_ty) < 0 {
+                            let msg = format!("trait method `{}` of trait `{}` must take `self`, `&self` or `&mut self` as its first parameter", mname, tname);
+                            expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                        } else if expand_str_in(&seen_methods, &mname) {
+                            let msg = format!("duplicate method `{}` in trait `{}`", mname, tname);
+                            expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                        } else if expand_is_builtin_method_name(&mname) {
+                            let msg = format!("trait method `{}` of trait `{}` has the same name as a builtin method (`.{}()`); rename it", mname, tname, mname);
+                            expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                        } else {
+                            seen_methods.push(format!("{}", mname));
+                        }
+                    }
+                    w += 1;
+                }
+            }
+        }
+        ta += 1;
+    }
+    // Trait method names from trait impls, for the collision
+    // check against inherent methods (a name may not be both).
+    let mut trait_method_names: Vec<String> = Vec::new();
+    // Trait implementations recorded by earlier expansions are
+    // carried over (idempotency); new ones are appended below.
+    // Flat records `[trait_str_idx, mangled_str_idx, n_methods,
+    // m1_str_idx, ...]` (see `Program.trait_impls`).
+    let mut trait_impls2: Vec<i32> = Vec::new();
+    let mut ti = 0;
+    while ti < p.trait_impls.len() {
+        trait_impls2.push(p.trait_impls[ti]);
+        ti += 1;
+    }
     // Method table: name -> (mangled name, self kind).
     let mut m_names: Vec<String> = Vec::new();
     let mut m_mangled: Vec<String> = Vec::new();
@@ -759,11 +1277,258 @@ pub fn expand_program(p: &Program) -> Program {
         if kind == AST_ITEM_IMPL {
             let trait_idx = ast_text(&nodes2, item);
             if trait_idx >= 0 {
+                // v1.1 (real traits): `impl Trait for Type`.
                 let tname = format!("{}", strs2[trait_idx]);
                 let target = ast_a(&nodes2, item);
                 let tstr = expand_type_to_string(&nodes2, &children2, &strs2, target);
-                let msg = format!("impl of trait `{}` for `{}` is not supported in v1.0: traits are parsed but not implemented; use an inherent `impl` block or a free function", tname, tstr);
-                expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                // The trait must be declared before it is
+                // implemented.
+                let mut trait_item = -1;
+                let mut tpos = 0;
+                while tpos < trait_names.len() {
+                    if trait_names[tpos] == tname {
+                        trait_item = trait_items[tpos];
+                    }
+                    tpos += 1;
+                }
+                if trait_item < 0 {
+                    let msg = format!("unknown trait `{}` in `impl {} for {}`; the trait must be declared before it is implemented", tname, tname, tstr);
+                    expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                } else {
+                    let chk = expand_check_target(&nodes2, &children2, &strs2, target, &struct_names, &enum_names);
+                    if chk != "" {
+                        expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, chk);
+                    } else {
+                        let mangled = expand_type_mangle_erased(&nodes2, &children2, &strs2, target);
+                        // Duplicate impl, or two impls of the
+                        // same trait for types sharing one
+                        // machine representation.
+                        let mut dup = false;
+                        let mut coll_other = String::from("");
+                        let mut pos = 0;
+                        while pos < trait_impls2.len() {
+                            let rt = format!("{}", strs2[trait_impls2[pos]]);
+                            let rm = format!("{}", strs2[trait_impls2[pos + 1]]);
+                            let rtarget = format!("{}", strs2[trait_impls2[pos + 2]]);
+                            let rn = trait_impls2[pos + 3];
+                            if rt == tname && rm == mangled {
+                                if rtarget == tstr {
+                                    dup = true;
+                                } else if coll_other == "" {
+                                    coll_other = rtarget;
+                                }
+                            }
+                            pos += 4 + rn;
+                        }
+                        if dup {
+                            let msg = format!("trait `{}` is already implemented for `{}`", tname, tstr);
+                            expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                        } else if coll_other != "" {
+                            let msg = format!("trait `{}` is implemented for both `{}` and `{}`, but they share one machine representation in v1.1 (all integers are one 64-bit slot, `f32`/`f64` share the float slot); implement the trait for only one of them", tname, coll_other, tstr);
+                            expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                        } else {
+                            let tm_start = ast_lst(&nodes2, trait_item);
+                            let tm_len = ast_llen(&nodes2, trait_item);
+                            let mstart = ast_lst(&nodes2, item);
+                            let mlen = ast_llen(&nodes2, item);
+                            // Every trait method must be
+                            // implemented.
+                            let mut missing = String::from("");
+                            let mut q = 0;
+                            while q < tm_len && missing == "" {
+                                let tm = children2[tm_start + q];
+                                let tmname = expand_node_text(&nodes2, &strs2, tm);
+                                let mut found = false;
+                                let mut w2 = 0;
+                                while w2 < mlen {
+                                    let meth2 = children2[mstart + w2];
+                                    if expand_node_text(&nodes2, &strs2, meth2) == tmname {
+                                        found = true;
+                                    }
+                                    w2 += 1;
+                                }
+                                if !found {
+                                    missing = tmname;
+                                }
+                                q += 1;
+                            }
+                            if missing != "" {
+                                let msg = format!("impl of trait `{}` for `{}` does not implement method `{}`", tname, tstr, missing);
+                                expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                            } else {
+                                let fidx = node_files2[item];
+                                let pubf = ast_ch(&nodes2, item);
+                                let modpath = format!("{}", file_modules2[fidx]);
+                                let mut impl_methods: Vec<i32> = Vec::new();
+                                let mut w = 0;
+                                while w < mlen && es[0] == 1 {
+                                    let meth = children2[mstart + w];
+                                    let mname = expand_node_text(&nodes2, &strs2, meth);
+                                    // Find the trait method.
+                                    let mut tm_node = -1;
+                                    let mut q2 = 0;
+                                    while q2 < tm_len {
+                                        let tm2 = children2[tm_start + q2];
+                                        if expand_node_text(&nodes2, &strs2, tm2) == mname {
+                                            tm_node = tm2;
+                                        }
+                                        q2 += 1;
+                                    }
+                                    if tm_node < 0 {
+                                        let msg = format!("method `{}` in `impl {} for {}` is not a method of trait `{}`", mname, tname, tstr, tname);
+                                        expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
+                                    } else if expand_str_in(&m_names, &mname) {
+                                        let msg = format!("method `{}` is defined both as an inherent method and as a method of trait `{}`; a method name may not be both (inherent calls are rewritten by name alone)", mname, tname);
+                                        expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
+                                    } else {
+                                        let plen = ast_llen(&nodes2, meth);
+                                        if plen == 0 {
+                                            let msg = format!("method `{}` in `impl {} for {}` has no `self` parameter; trait methods must take `self`, `&self` or `&mut self`", mname, tname, tstr);
+                                            expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
+                                        } else {
+                                            let pstart = ast_lst(&nodes2, meth);
+                                            let pname_idx = children2[pstart];
+                                            let pname = format!("{}", strs2[pname_idx]);
+                                            if pname != "self" {
+                                                let msg = format!("method `{}` in `impl {} for {}` has no `self` parameter; trait methods must take `self`, `&self` or `&mut self`", mname, tname, tstr);
+                                                expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
+                                            } else {
+                                                // The signature must
+                                                // match the trait's
+                                                // (after `Self`
+                                                // substitution).
+                                                let tm_pstart = ast_lst(&nodes2, tm_node);
+                                                let tm_plen = ast_llen(&nodes2, tm_node);
+                                                let tm_ret = ast_a(&nodes2, tm_node);
+                                                let m_ret = ast_a(&nodes2, meth);
+                                                let mut sig_ok = true;
+                                                if tm_plen != plen {
+                                                    sig_ok = false;
+                                                } else {
+                                                    let mut k = 0;
+                                                    while k * 2 < tm_plen && sig_ok {
+                                                        let tm_ty = children2[tm_pstart + k * 2 + 1];
+                                                        let m_ty = children2[pstart + k * 2 + 1];
+                                                        if !expand_type_eq_self(&nodes2, &children2, &strs2, tm_ty, m_ty, target) {
+                                                            sig_ok = false;
+                                                        }
+                                                        k += 1;
+                                                    }
+                                                    if sig_ok {
+                                                        if tm_ret < 0 && m_ret >= 0 {
+                                                            sig_ok = false;
+                                                        } else if tm_ret >= 0 && m_ret < 0 {
+                                                            sig_ok = false;
+                                                        } else if tm_ret >= 0 && m_ret >= 0 && !expand_type_eq_self(&nodes2, &children2, &strs2, tm_ret, m_ret, target) {
+                                                            sig_ok = false;
+                                                        }
+                                                    }
+                                                }
+                                                if !sig_ok {
+                                                    let exp_sig = expand_fmt_trait_sig(&nodes2, &children2, &strs2, tm_node, target);
+                                                    let found_sig = expand_fmt_trait_sig(&nodes2, &children2, &strs2, meth, target);
+                                                    let msg = format!("method `{}` in `impl {} for {}` does not match trait `{}`'s signature: expected {}, found {}", mname, tname, tstr, tname, exp_sig, found_sig);
+                                                    expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
+                                                } else {
+                                                    let m_mangled = expand_trait_method_fn_name(&tname, &mangled, &mname);
+                                                    if expand_str_in(&fn_names, &m_mangled) {
+                                                        let msg = format!("method `{}` on `{}` conflicts with an existing function named `{}`; rename one of them", mname, tstr, m_mangled);
+                                                        expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
+                                                    } else {
+                                                        trait_method_names.push(format!("{}", mname));
+                                                        impl_methods.push(ast_text(&nodes2, meth));
+                                                        // Visibility of the
+                                                        // generated function
+                                                        // (already recorded
+                                                        // by the loader; add
+                                                        // it when missing).
+                                                        let mut vi = 0;
+                                                        let mut vfound = false;
+                                                        while vi < vis_names2.len() {
+                                                            if vis_names2[vi] == m_mangled {
+                                                                vfound = true;
+                                                            }
+                                                            vi += 1;
+                                                        }
+                                                        if !vfound {
+                                                            vis_names2.push(format!("{}", m_mangled));
+                                                            // Copy, not a move: `modpath`
+                                                            // is shared across the
+                                                            // methods of this `impl`
+                                                            // (pushing the same `String`
+                                                            // twice would free it
+                                                            // twice — the 2-method
+                                                            // trait impl segfaulted on
+                                                            // drop until this was a
+                                                            // copy).
+                                                            vis_modules2.push(format!("{}", modpath));
+                                                            vis_public2.push(pubf);
+                                                        }
+                                                        // Generated free
+                                                        // function: the
+                                                        // method node with
+                                                        // `Self` replaced
+                                                        // by the target in
+                                                        // its signature (a
+                                                        // raw `Self` would
+                                                        // be an unknown type
+                                                        // to the later
+                                                        // passes). The body
+                                                        // nodes are shared,
+                                                        // not duplicated.
+                                                        let tp = ast_i0(&nodes2, meth);
+                                                        let ds = ast_d(&nodes2, meth);
+                                                        let bs = ast_b(&nodes2, meth);
+                                                        let bl = ast_c(&nodes2, meth);
+                                                        let mline = ast_line(&nodes2, meth);
+                                                        let mcol = ast_col(&nodes2, meth);
+                                                        let mut params_acc: Vec<i32> = Vec::new();
+                                                        let mut k2 = 0;
+                                                        while k2 * 2 < plen {
+                                                            let pn = children2[pstart + k2 * 2];
+                                                            let pt = children2[pstart + k2 * 2 + 1];
+                                                            let nt = expand_subst_self_ty(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, pt, target, fidx);
+                                                            params_acc.push(pn);
+                                                            params_acc.push(nt);
+                                                            k2 += 1;
+                                                        }
+                                                        let ps = ast_ch_append(&mut children2, &params_acc);
+                                                        let pl = params_acc.len();
+                                                        let mut ret = -1;
+                                                        if m_ret >= 0 {
+                                                            ret = expand_subst_self_ty(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, m_ret, target, fidx);
+                                                        }
+                                                        let text_idx = ast_ss_push(&mut strs2, format!("{}", m_mangled));
+                                                        let gen = ast_node_new(&mut nodes2, AST_ITEM_FN, text_idx, pubf, tp, ret, bs, bl, ds, ps, pl, mline, mcol);
+                                                        node_files2.push(fidx);
+                                                        gen_fns.push(gen);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    w += 1;
+                                }
+                                // Record the impl (only when every
+                                // method validated).
+                                if es[0] == 1 {
+                                    let trait_ss = ast_ss_push(&mut strs2, format!("{}", tname));
+                                    let mangled_ss = ast_ss_push(&mut strs2, format!("{}", mangled));
+                                    let target_ss = ast_ss_push(&mut strs2, format!("{}", tstr));
+                                    trait_impls2.push(trait_ss);
+                                    trait_impls2.push(mangled_ss);
+                                    trait_impls2.push(target_ss);
+                                    trait_impls2.push(impl_methods.len());
+                                    let mut z = 0;
+                                    while z < impl_methods.len() {
+                                        trait_impls2.push(impl_methods[z]);
+                                        z += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
                 let target = ast_a(&nodes2, item);
                 let chk = expand_check_target(&nodes2, &children2, &strs2, target, &struct_names, &enum_names);
@@ -776,12 +1541,12 @@ pub fn expand_program(p: &Program) -> Program {
                     while w < mlen && es[0] == 1 {
                         let meth = children2[mstart + w];
                         let mname = expand_node_text(&nodes2, &strs2, meth);
-                        let tp_len = ast_i0(&nodes2, meth);
-                        if tp_len > 0 {
-                            let msg = format!("generic method `{}` is not supported in v1.0; generic free functions are supported, generic methods are not", mname);
-                            expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
-                        } else {
-                            let plen = ast_llen(&nodes2, meth);
+                        // v1.1: generic methods are supported — the
+                        // method's type parameters pass through to
+                        // the generated free function (copied below
+                        // via `tp`/`ds`), which monomorphizes like
+                        // a generic free fn.
+                        let plen = ast_llen(&nodes2, meth);
                             if plen == 0 {
                                 let tstr = expand_type_to_string(&nodes2, &children2, &strs2, target);
                                 let msg = format!("method `{}` in `impl {}` has no `self` parameter; v1.0 methods must take `self`, `&self` or `&mut self`", mname, tstr);
@@ -804,6 +1569,9 @@ pub fn expand_program(p: &Program) -> Program {
                                         expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
                                     } else if expand_str_in(&m_names, &mname) {
                                         let msg = format!("method `{}` is defined in more than one `impl` block; v1.0 requires method names to be unique across all `impl` blocks", mname);
+                                        expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
+                                    } else if expand_str_in(&trait_method_names, &mname) {
+                                        let msg = format!("method `{}` is defined both as an inherent method and as a method of a trait; a method name may not be both (inherent calls are rewritten by name alone)", mname);
                                         expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
                                     } else {
                                         let mangled = expand_method_fn_name(&nodes2, &children2, &strs2, target, &mname);
@@ -854,18 +1622,30 @@ pub fn expand_program(p: &Program) -> Program {
                                             let mcol = ast_col(&nodes2, meth);
                                             let text_idx = ast_ss_push(&mut strs2, format!("{}", mangled));
                                             let gen = ast_node_new(&mut nodes2, AST_ITEM_FN, text_idx, pubf, tp, ret, bs, bl, ds, ps, pl, mline, mcol);
+                                            // The generated function belongs to the
+                                            // `impl`'s file: tag it in `node_files`
+                                            // (the loader tags every parsed node;
+                                            // without this, any later error located
+                                            // at the generated fn — e.g. an
+                                            // unsupported type in its signature —
+                                            // indexes `node_files` out of bounds
+                                            // and the compiler panics instead of
+                                            // reporting the error).
+                                            node_files2.push(fidx);
                                             gen_fns.push(gen);
                                         }
                                     }
                                 }
                             }
-                        }
                         w += 1;
                     }
                 }
             }
         } else if kind == AST_ITEM_TRAIT {
-            // Trait declarations declare no code; dropped.
+            // v1.1: trait declarations are kept — the type
+            // checker registers their method signatures, and
+            // trait method calls resolve against them.
+            new_roots.push(item);
         } else {
             new_roots.push(item);
         }
@@ -893,6 +1673,30 @@ pub fn expand_program(p: &Program) -> Program {
             f += 1;
         }
     }
+    // v1.1 (floats): inject the float prelude (idempotently)
+    // — the `__ferra_f64_to_string` printer that `println!` /
+    // `format!` / `.to_string()` on floats call. It is merged
+    // AFTER the method rewrite, so its own calls (`.push()`,
+    // `.push_str()`, `.to_string()` — all builtins) are left
+    // alone. If a function with the same name already exists,
+    // the prelude is skipped (an override changes float
+    // printing). Mirrors `src/expand.rs` + `src/prelude.rs`.
+    if es[0] == 1 && !expand_str_in(&fn_names, "__ferra_f64_to_string") {
+        let psrc = expand_float_prelude_src();
+        let pr = parse_source(psrc, String::from("<prelude>"));
+        if !pr.ok {
+            es[0] = 0;
+            em[0] = format!("internal error: float prelude failed to parse: {}", pr.err_message);
+            em[1] = format!("{}", pr.file);
+            es[1] = pr.err_line;
+            es[2] = pr.err_col;
+        } else {
+            let fidx = files2.len();
+            files2.push(String::from("<prelude>"));
+            file_modules2.push(String::from(""));
+            loader_merge(&pr, "", fidx, &mut new_roots, &mut nodes2, &mut children2, &mut strs2, &mut node_files2, &mut vis_names2, &mut vis_modules2, &mut vis_public2);
+        }
+    }
     let mut out_ok = true;
     if es[0] == 0 {
         out_ok = false;
@@ -901,5 +1705,13 @@ pub fn expand_program(p: &Program) -> Program {
     let efile = format!("{}", em[1]);
     let eline = es[1];
     let ecol = es[2];
-    return program_new(out_ok, emsg, efile, eline, ecol, new_roots, nodes2, children2, strs2, files2, file_modules2, node_files2, vis_names2, vis_modules2, vis_public2);
+    return program_new(out_ok, emsg, efile, eline, ecol, new_roots, nodes2, children2, strs2, files2, file_modules2, node_files2, vis_names2, vis_modules2, vis_public2, trait_impls2);
+}
+
+// The float-printing prelude, as Ferra source (see `src/prelude.rs`:
+// the `__ferra_f64_to_string` printer). Parsed by `expand_program`
+// on every compile. Generated from `src/prelude.rs` — do not edit
+// by hand; regenerate from the Rust prelude instead.
+pub fn expand_float_prelude_src() -> String {
+    return "fn __ferra_f64_to_string(x: f64) -> String {\n    if x != x {\n        return String::from(\"NaN\");\n    }\n    if x != 0.0 && x / 2.0 == x {\n        if x > 0.0 {\n            return String::from(\"inf\");\n        }\n        return String::from(\"-inf\");\n    }\n    let mut sign = String::from(\"\");\n    let mut v = x;\n    if v < 0.0 {\n        sign = String::from(\"-\");\n        v = 0.0 - v;\n    }\n    if v == 0.0 {\n        // -0.0 compares equal to 0.0 but keeps its sign bit:\n        // `1.0 / -0.0` is -inf, `1.0 / 0.0` is +inf.\n        if 1.0 / v < 0.0 {\n            return String::from(\"-0\");\n        }\n        return sign + \"0\";\n    }\n    let orig = v;\n    let mut e = 0;\n    while v >= 10.0 {\n        v = v / 10.0;\n        e = e + 1;\n    }\n    while v < 1.0 {\n        v = v * 10.0;\n        e = e - 1;\n    }\n    // 18 digits: 17 significant + 1 guard digit (digits[17]).\n    let mut digits: Vec<i32> = Vec::new();\n    let mut i = 0;\n    while i < 18 {\n        let d = v as i32;\n        digits.push(d);\n        v = (v - d as f64) * 10.0;\n        i = i + 1;\n    }\n    // Shortest prefix that round-trips: for k = 1..=17, round\n    // the k-digit prefix (guard digit digits[k], or digits[17]\n    // for k = 17) and check whether it rebuilds to `orig`.\n    let mut used = 17;\n    let mut round_up = false;\n    let mut k = 1;\n    while k <= 17 {\n        let guard = if k < 17 { digits[k] >= 5 } else { digits[17] >= 5 };\n        let mut cand = 0.0;\n        let mut i = 0;\n        while i < k {\n            cand = cand * 10.0 + digits[i] as f64;\n            i = i + 1;\n        }\n        if guard {\n            cand = cand + 1.0;\n        }\n        let mut exp = e - k + 1;\n        while exp > 0 {\n            cand = cand * 10.0;\n            exp = exp - 1;\n        }\n        while exp < 0 {\n            cand = cand / 10.0;\n            exp = exp + 1;\n        }\n        if cand == orig {\n            used = k;\n            round_up = guard;\n            break;\n        }\n        k = k + 1;\n    }\n    if used == 17 && !round_up {\n        // No shorter prefix round-trips: print all 17 digits,\n        // correctly rounded with the guard digit.\n        round_up = digits[17] >= 5;\n    }\n    if round_up {\n        // Increment digits[used - 1] with carry; if it carries\n        // past digits[0] the value becomes 1.0 x 10^(e+1).\n        let mut j = used - 1;\n        let mut done = false;\n        while !done {\n            if digits[j] < 9 {\n                digits[j] = digits[j] + 1;\n                done = true;\n            } else {\n                digits[j] = 0;\n                if j == 0 {\n                    digits[0] = 1;\n                    e = e + 1;\n                    done = true;\n                } else {\n                    j = j - 1;\n                }\n            }\n        }\n    }\n    let mut last = used - 1;\n    while last > 0 && digits[last] == 0 {\n        last = last - 1;\n    }\n    let mut out = String::from(\"\");\n    if e >= -4 && e <= 16 {\n        if e >= 0 {\n            let mut j = 0;\n            while j <= e {\n                out.push((48 + digits[j]) as char);\n                j = j + 1;\n            }\n            if last > e {\n                out.push('.');\n                let mut j = e + 1;\n                while j <= last {\n                    out.push((48 + digits[j]) as char);\n                    j = j + 1;\n                }\n            }\n        } else {\n            out.push('0');\n            out.push('.');\n            let mut j = e + 1;\n            while j < 0 {\n                out.push('0');\n                j = j + 1;\n            }\n            let mut k = 0;\n            while k <= last {\n                out.push((48 + digits[k]) as char);\n                k = k + 1;\n            }\n        }\n    } else {\n        out.push((48 + digits[0]) as char);\n        if last > 0 {\n            out.push('.');\n            let mut j = 1;\n            while j <= last {\n                out.push((48 + digits[j]) as char);\n                j = j + 1;\n            }\n        }\n        out.push('e');\n        if e >= 0 {\n            out.push('+');\n        }\n        let es = e.to_string();\n        out.push_str(&es);\n    }\n    return sign + out;\n}\n".to_string();
 }

@@ -150,6 +150,7 @@ fn main() -> i32 {
     if expect_ok("tests/string_methods.fer".to_string(), "valid-string-methods") { passed += 1; } else { failed += 1; }
     if expect_ok("tests/impl_methods.fer".to_string(), "valid-impl-methods") { passed += 1; } else { failed += 1; }
     if expect_ok("tests/generics.fer".to_string(), "valid-generics") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/traits.fer".to_string(), "valid-traits") { passed += 1; } else { failed += 1; }
     if expect_ok("tests/ownership.fer".to_string(), "valid-ownership") { passed += 1; } else { failed += 1; }
 
     // Rust oracle: tests/type_errors (must fail typechecking).
@@ -190,6 +191,10 @@ fn main() -> i32 {
     if expect_borrow_err("ferra-src/borrowck_cases/push_while_borrowed2.fer".to_string(), "cannot assign to `v` because it is borrowed", 4, "synth-push-while-borrowed2") { passed += 1; } else { failed += 1; }
     if expect_borrow_err("ferra-src/borrowck_cases/reborrow_freeze.fer".to_string(), "cannot move out of `m` because it is borrowed", 5, "synth-reborrow-freeze") { passed += 1; } else { failed += 1; }
     if expect_borrow_err("ferra-src/borrowck_cases/move_in_loop2.fer".to_string(), "use of moved value `s` (moved at line 5)", 8, "synth-move-in-loop2") { passed += 1; } else { failed += 1; }
+    // v1.1 traits: a by-value trait method moves its receiver;
+    // a `&mut self` trait method writes through its receiver.
+    if expect_borrow_err("ferra-src/borrowck_cases/trait_use_after_move.fer".to_string(), "use of moved value `p` (moved at line 12)", 13, "synth-trait-use-after-move") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/trait_mut_while_borrowed.fer".to_string(), "cannot assign to `c` because it is borrowed", 10, "synth-trait-mut-while-borrowed") { passed += 1; } else { failed += 1; }
 
     // Synthetic valid cases.
     if expect_ok("ferra-src/borrowck_cases/valid_reborrow.fer".to_string(), "synth-valid-reborrow") { passed += 1; } else { failed += 1; }

@@ -345,6 +345,178 @@ pub(crate) fn contains_ref(ty: &Ty) -> bool {
     }
 }
 
+/// v1.2 (`Send` / `Sync`, see V1.2.md §2): whether a value of this
+/// type may be moved to another thread (`Send`), and whether a `&T`
+/// may be shared between threads (`Sync`).
+///
+/// `Send`: scalars, `bool`, `char`, `String` are always `Send`;
+/// `Vec`/`Box`/`HashMap`/`Option`/`Result` are `Send` iff their
+/// inner type(s) are; `Mutex<T>` / `JoinHandle<T>` iff `T: Send`;
+/// structs/enums iff every field / variant payload is `Send`.
+/// References are **never** `Send` in v1.2 (no borrowed value may
+/// cross a thread boundary, §2.3), `MutexGuard<T>` is never `Send`,
+/// and a bare type parameter is never `Send` (v1.2 has no `Send`
+/// bounds, so a generic spawn argument is rejected). `!` and the
+/// error type count as `Send` so one error does not cascade.
+///
+/// `Sync`: scalars/`String` always; `Vec`/`Box`/`HashMap` iff the
+/// inner type(s) are `Sync`; `Mutex<T>` iff `T: Send`; structs/enums
+/// iff every field / payload is `Sync`; `&T` / `&mut T` iff `T: Sync`;
+/// `MutexGuard<T>` never. `Sync` has no enforcement site in v1.2
+/// (references cannot cross threads at all) — it is specified now so
+/// the predicates are total.
+pub(crate) fn ty_is_send(
+    ty: &Ty,
+    structs: &std::collections::HashMap<String, Vec<(String, Ty)>>,
+    enums: &std::collections::HashMap<String, Vec<(String, Vec<Ty>)>>,
+    generic_structs: &std::collections::HashMap<String, Vec<String>>,
+) -> bool {
+    match ty {
+        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::String | Ty::Unit => true,
+        Ty::Never | Ty::Error => true,
+        Ty::Str => false,
+        Ty::Ref { .. } | Ty::Slice(_) => false,
+        Ty::Array(inner, _) | Ty::Vec(inner) | Ty::Box(inner) | Ty::Range(inner) => {
+            ty_is_send(inner, structs, enums, generic_structs)
+        }
+        Ty::Tuple(elems) => elems
+            .iter()
+            .all(|e| ty_is_send(e, structs, enums, generic_structs)),
+        Ty::Named(name, args) => match name.as_str() {
+            "Mutex" | "JoinHandle" => args
+                .iter()
+                .all(|a| ty_is_send(a, structs, enums, generic_structs)),
+            "MutexGuard" => false,
+            "Option" | "Result" | "HashMap" => args
+                .iter()
+                .all(|a| ty_is_send(a, structs, enums, generic_structs)),
+            _ => {
+                if let Some(fields) = structs.get(name) {
+                    let bindings: std::collections::HashMap<String, Ty> =
+                        match generic_structs.get(name) {
+                            Some(params) => params
+                                .iter()
+                                .cloned()
+                                .zip(args.iter().cloned())
+                                .collect(),
+                            None => std::collections::HashMap::new(),
+                        };
+                    fields.iter().all(|(_, f)| {
+                        ty_is_send(
+                            &subst_ty(f, &bindings),
+                            structs,
+                            enums,
+                            generic_structs,
+                        )
+                    })
+                } else if let Some(variants) = enums.get(name) {
+                    variants.iter().all(|(_, fs)| {
+                        fs.iter().all(|f| {
+                            ty_is_send(f, structs, enums, generic_structs)
+                        })
+                    })
+                } else {
+                    // A bare type parameter, or an unknown type
+                    // (the type checker rejects unknown types
+                    // elsewhere): conservatively not `Send`.
+                    false
+                }
+            }
+        },
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn ty_is_sync(
+    ty: &Ty,
+    structs: &std::collections::HashMap<String, Vec<(String, Ty)>>,
+    enums: &std::collections::HashMap<String, Vec<(String, Vec<Ty>)>>,
+    generic_structs: &std::collections::HashMap<String, Vec<String>>,
+) -> bool {
+    match ty {
+        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::String | Ty::Unit => true,
+        Ty::Never | Ty::Error => true,
+        Ty::Str => false,
+        Ty::Ref { inner, .. } => ty_is_sync(inner, structs, enums, generic_structs),
+        Ty::Slice(inner) => ty_is_sync(inner, structs, enums, generic_structs),
+        Ty::Array(inner, _) | Ty::Vec(inner) | Ty::Box(inner) | Ty::Range(inner) => {
+            ty_is_sync(inner, structs, enums, generic_structs)
+        }
+        Ty::Tuple(elems) => elems
+            .iter()
+            .all(|e| ty_is_sync(e, structs, enums, generic_structs)),
+        Ty::Named(name, args) => match name.as_str() {
+            "Mutex" => args
+                .iter()
+                .all(|a| ty_is_send(a, structs, enums, generic_structs)),
+            "MutexGuard" | "JoinHandle" => false,
+            "Option" | "Result" | "HashMap" => args
+                .iter()
+                .all(|a| ty_is_sync(a, structs, enums, generic_structs)),
+            _ => {
+                if let Some(fields) = structs.get(name) {
+                    let bindings: std::collections::HashMap<String, Ty> =
+                        match generic_structs.get(name) {
+                            Some(params) => params
+                                .iter()
+                                .cloned()
+                                .zip(args.iter().cloned())
+                                .collect(),
+                            None => std::collections::HashMap::new(),
+                        };
+                    fields.iter().all(|(_, f)| {
+                        ty_is_sync(
+                            &subst_ty(f, &bindings),
+                            structs,
+                            enums,
+                            generic_structs,
+                        )
+                    })
+                } else if let Some(variants) = enums.get(name) {
+                    variants.iter().all(|(_, fs)| {
+                        fs.iter().all(|f| {
+                            ty_is_sync(f, structs, enums, generic_structs)
+                        })
+                    })
+                } else {
+                    false
+                }
+            }
+        },
+    }
+}
+
+/// v1.2: whether a value of this type fits in one 64-bit slot, so it
+/// can be passed to / returned from a thread function (§1.3) or held
+/// in a `Mutex` box. User structs, enums, tuples and arrays are
+/// multi-slot (they use the by-pointer / flattened ABI) and are
+/// rejected at thread boundaries even when they have a single field.
+pub(crate) fn ty_is_single_slot(ty: &Ty) -> bool {
+    match ty {
+        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit | Ty::String => true,
+        Ty::Vec(_) | Ty::Box(_) | Ty::Ref { .. } | Ty::Slice(_) => true,
+        Ty::Named(name, _) => matches!(
+            name.as_str(),
+            "Option" | "Result" | "HashMap" | "Mutex" | "MutexGuard" | "JoinHandle"
+        ),
+        Ty::Never | Ty::Error => true,
+        _ => false,
+    }
+}
+
+/// v1.2: whether `ty` may be the protected value of a `Mutex<T>`.
+/// Only single-slot values whose drop (if any) the guard store can
+/// perform: integers, `bool`, `char`, `f32`/`f64` and `String`.
+/// (`Vec`/`Box`/`HashMap` inside a mutex are a v1.2 limitation:
+/// method calls through `*guard` cannot store a possibly-moved
+/// collection back into the box yet.)
+pub(crate) fn ty_mutex_inner_ok(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::String
+    )
+}
+
 /// True if values of this type are `Copy`: assignment copies instead of
 /// moving (SPEC §4). `&mut T` is deliberately NOT `Copy`; neither are
 /// `String`, `Vec<T>`, `Box<T>`, `str`, slices, or user structs/enums
@@ -363,6 +535,11 @@ pub(crate) fn contains_ref(ty: &Ty) -> bool {
 /// `Copy`): an `Option`/`Result` value is a heap-allocated
 /// `[tag, payload]` box, so copying it would alias the box and free
 /// it twice. A v1 simplification, documented in SPEC §4.
+///
+/// v1.2: `Mutex<T>` IS `Copy` — it is a handle (a pointer to a heap
+/// box), and copying the handle shares the box, so many threads can
+/// hold the same mutex. Dropping a `Mutex` never frees the box (see
+/// V1.2.md §3.1). `MutexGuard<T>` and `JoinHandle<T>` are Move.
 pub fn is_copy(ty: &Ty) -> bool {
     match ty {
         Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit => true,
@@ -373,6 +550,7 @@ pub fn is_copy(ty: &Ty) -> bool {
         Ty::Array(inner, _) => is_copy(inner),
         Ty::Tuple(elems) => elems.iter().all(is_copy),
         Ty::Named(name, _) if name == "Option" || name == "Result" => false,
+        Ty::Named(name, _) if name == "Mutex" => true,
         Ty::Range(inner) => is_copy(inner),
         Ty::Never | Ty::Error => true,
         _ => false,
@@ -1123,6 +1301,53 @@ impl Checker {
                             )),
                         }
                     }
+                    // v1.2: `Mutex<T>` / `MutexGuard<T>` /
+                    // `JoinHandle<T>` (see V1.2.md). The protected
+                    // value / guard payload must be an integer,
+                    // `bool`, `char`, `f32`/`f64` or `String`; a
+                    // handle's `T` must be a single-slot type.
+                    "Mutex" | "MutexGuard" => {
+                        if args.len() != 1 {
+                            return Err(TypeError::new(
+                                format!(
+                                    "type `{name}` takes 1 type argument, got {}",
+                                    args.len()
+                                ),
+                                1, 1,
+                            ));
+                        }
+                        let inner = self.resolve_type(&args[0])?;
+                        if !ty_mutex_inner_ok(&inner) {
+                            return Err(TypeError::new(
+                                format!(
+                                    "type `{name}<{inner}>` is not supported in v1.2: a mutex can only protect an integer, `bool`, `char`, `f32`/`f64` or `String` value"
+                                ),
+                                1, 1,
+                            ));
+                        }
+                        Ok(Ty::Named(name.clone(), vec![inner]))
+                    }
+                    "JoinHandle" => {
+                        if args.len() != 1 {
+                            return Err(TypeError::new(
+                                format!(
+                                    "type `JoinHandle` takes 1 type argument, got {}",
+                                    args.len()
+                                ),
+                                1, 1,
+                            ));
+                        }
+                        let inner = self.resolve_type(&args[0])?;
+                        if !ty_is_single_slot(&inner) {
+                            return Err(TypeError::new(
+                                format!(
+                                    "type `JoinHandle<{inner}>` is not supported in v1.2: only single-slot values can cross a thread boundary"
+                                ),
+                                1, 1,
+                            ));
+                        }
+                        Ok(Ty::Named(name.clone(), vec![inner]))
+                    }
                     _ => {
                         // Phase 8: a type parameter in scope (e.g.
                         // `T` in `fn id<T>(x: T) -> T`) resolves to
@@ -1676,6 +1901,13 @@ impl Checker {
                     let t = self.infer(expr, None)?;
                     match t {
                         Ty::Ref { inner, .. } | Ty::Box(inner) => Ok(*inner),
+                        // v1.2: `*guard` is the mutex's protected
+                        // value (stored at box offset 8; see `ir`).
+                        Ty::Named(n, a)
+                            if n == "MutexGuard" && a.len() == 1 =>
+                        {
+                            Ok(a[0].clone())
+                        }
                         Ty::Error => Ok(Ty::Error),
                         _ => self.err(format!(
                             "cannot dereference a value of type `{t}`; only references and `Box<T>` can be dereferenced"
@@ -2813,6 +3045,35 @@ impl Checker {
                     let at = self.infer(&args[0], inner_expected.as_ref())?;
                     return Ok(Ty::Box(Box::new(at)));
                 }
+                // v1.2: `Mutex::new(v)` moves `v` into a mutex
+                // box. The protected type comes from the expected
+                // type (a `let` annotation, a parameter or a return
+                // type), like `Box::new`; with no annotation it is
+                // inferred from `v`. Only integers, `bool`, `char`,
+                // `f32`/`f64` and `String` can be protected.
+                "Mutex::new" => {
+                    if args.len() != 1 {
+                        return self.err(format!(
+                            "`Mutex::new` takes 1 argument, got {}",
+                            args.len()
+                        ));
+                    }
+                    let inner_expected = match expected {
+                        Some(Ty::Named(n, a))
+                            if n == "Mutex" && a.len() == 1 =>
+                        {
+                            Some(a[0].clone())
+                        }
+                        _ => None,
+                    };
+                    let at = self.infer(&args[0], inner_expected.as_ref())?;
+                    if !ty_mutex_inner_ok(&at) {
+                        return self.err(format!(
+                            "type `Mutex<{at}>` is not supported in v1.2: a mutex can only protect an integer, `bool`, `char`, `f32`/`f64` or `String` value"
+                        ));
+                    }
+                    return Ok(Ty::Named("Mutex".to_string(), vec![at]));
+                }
                 // Phase 5b: `Vec::new()` allocates an empty Vec. The
                 // element type comes from the expected type (a `let`
                 // annotation, a parameter or a return type); with no
@@ -2992,6 +3253,96 @@ impl Checker {
                     vec![Ty::Unit, Ty::String],
                 ));
             }
+            // v1.2: `std::thread::spawn(f, arg)` spawns a thread
+            // running the free function `f` (a bare function name,
+            // not a value — Ferra has no closures or function
+            // pointers) with the owned argument `arg`, returning a
+            // `JoinHandle<T>` where `T` is `f`'s return type. The
+            // argument must be `Send` and contain no reference at
+            // any depth; both the argument and the return type must
+            // fit in one 64-bit slot (see V1.2.md §1–§2).
+            if name == "std::thread::spawn" {
+                if args.len() != 2 {
+                    return self.err(format!(
+                        "`std::thread::spawn` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let fname = match &args[0] {
+                    Expr::Ident(n) => n.clone(),
+                    _ => {
+                        return self.err(
+                            "`std::thread::spawn` expects a function name as its first argument"
+                                .to_string(),
+                        );
+                    }
+                };
+                let Some(sig) = self.fns.get(&fname).cloned() else {
+                    return self.err(format!(
+                        "thread function `{fname}` not found"
+                    ));
+                };
+                if !sig.type_params.is_empty() {
+                    return self.err(format!(
+                        "thread function `{fname}` is generic; generic thread functions are not supported in v1.2"
+                    ));
+                }
+                if sig.params.len() != 1 {
+                    return self.err(format!(
+                        "thread function `{fname}` must take exactly 1 argument, got {}",
+                        sig.params.len()
+                    ));
+                }
+                let param_ty = sig.params[0].1.clone();
+                let ret_ty = sig.ret.clone();
+                let at = self.infer(&args[1], Some(&param_ty))?;
+                if !types_match_or_coerce(&at, &param_ty) {
+                    return self.err(format!(
+                        "argument to thread function `{fname}` has wrong type: expected `{param_ty}`, found `{at}`"
+                    ));
+                }
+                if contains_ref(&at) {
+                    return self.err(format!(
+                        "cannot send a borrowed value to another thread: type `{at}` contains a reference"
+                    ));
+                }
+                if !ty_is_send(
+                    &at,
+                    &self.structs,
+                    &self.enums,
+                    &self.generic_structs,
+                ) {
+                    return self.err(format!(
+                        "type `{at}` is not Send and cannot be sent to another thread"
+                    ));
+                }
+                if !ty_is_single_slot(&at) {
+                    return self.err(format!(
+                        "type `{at}` cannot be sent to another thread: only single-slot values can cross a thread boundary"
+                    ));
+                }
+                if contains_ref(&ret_ty) {
+                    return self.err(format!(
+                        "cannot return a borrowed value from a thread: type `{ret_ty}` contains a reference"
+                    ));
+                }
+                if !ty_is_send(
+                    &ret_ty,
+                    &self.structs,
+                    &self.enums,
+                    &self.generic_structs,
+                ) {
+                    return self.err(format!(
+                        "type `{ret_ty}` is not Send and cannot be returned from a thread"
+                    ));
+                }
+                if !ty_is_single_slot(&ret_ty) {
+                    return self.err(format!(
+                        "type `{ret_ty}` cannot be returned from a thread: only single-slot values can cross a thread boundary"
+                    ));
+                }
+                return Ok(Ty::Named("JoinHandle".to_string(), vec![ret_ty]));
+            }
             if let Some(sig) = self.fns.get(name).cloned() {
                 // Phase 7: a function from another module must be
                 // `pub` to be called here.
@@ -3045,6 +3396,37 @@ impl Checker {
         // Anything else with a field callee is still rejected below.
         // Phase 5b adds `.push(x)` on `Vec<T>`.
         if let Expr::Field { base, name } = callee {
+            // v1.2: `m.lock() -> MutexGuard<T>` acquires the mutex
+            // (spinning until free) and `h.join() -> T` blocks until
+            // the thread finishes and returns its value. Neither
+            // needs the base to be a mutable place: `lock()` mutates
+            // the heap box, not the handle variable, and `join()`
+            // consumes the handle (the borrow checker treats the
+            // base as a move — see `borrowck::check_call`).
+            if name == "lock" && args.is_empty() {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, a) if n == "Mutex" && a.len() == 1 => Ok(
+                        Ty::Named("MutexGuard".to_string(), vec![a[0].clone()]),
+                    ),
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `lock()`"
+                    )),
+                };
+            }
+            if name == "join" && args.is_empty() {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, a) if n == "JoinHandle" && a.len() == 1 => {
+                        Ok(a[0].clone())
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `join()`"
+                    )),
+                };
+            }
             if name == "len" && args.is_empty() {
                 let bt = self.infer(base, None)?;
                 let bt = strip_refs(bt);

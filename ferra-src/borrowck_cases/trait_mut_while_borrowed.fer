@@ -1,0 +1,12 @@
+trait Counter { fn inc(&mut self); fn value(&self) -> i32; }
+struct Count { n: i32 }
+impl Counter for Count {
+    fn inc(&mut self) { self.n += 1; }
+    fn value(&self) -> i32 { return self.n; }
+}
+fn main() {
+    let mut c = Count { n: 0 };
+    let r = &c;
+    c.inc();
+    println!("{}", r.n);
+}

@@ -1,0 +1,4 @@
+trait T { fn m(&self) -> i32; }
+impl T for i32 { fn m(&self) -> i32 { return 1; } }
+impl T for i64 { fn m(&self) -> i32 { return 2; } }
+fn main() {}

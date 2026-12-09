@@ -89,6 +89,19 @@ pub enum IrTy {
     Map(Box<IrTy>),
     /// Heap slice `&[T]` (Phase 5b: `T` is `i32`/`bool` only).
     Slice(Box<IrTy>),
+    /// v1.2: a `Mutex<T>` handle — a single 64-bit slot holding a
+    /// pointer to a heap box `[lock:8][value:8]`. `Copy`: copying
+    /// the handle shares the box; dropping it never frees the box.
+    Mutex(Box<IrTy>),
+    /// v1.2: a `MutexGuard<T>` — a single 64-bit slot holding the
+    /// mutex box pointer while the lock is held. Dropping it
+    /// unlocks the mutex (`DropKind::MutexGuard`).
+    Guard(Box<IrTy>),
+    /// v1.2: a `JoinHandle<T>` — a single 64-bit slot holding a
+    /// pointer to a heap box `[child_tid:8][stack_ptr:8][result:8]`.
+    /// Dropping it without joining detaches the thread (the box
+    /// and the stack leak).
+    Handle(Box<IrTy>),
     Unit,
     /// Heap box `[tag:8][payload:8]` (Phase 7): `None` = tag 0,
     /// `Some` = tag 1. The payload slot is unused for `None`.
@@ -139,6 +152,9 @@ impl fmt::Display for IrTy {
             IrTy::Vec(inner) => write!(f, "Vec<{inner}>"),
             IrTy::Map(inner) => write!(f, "HashMap<String, {inner}>"),
             IrTy::Slice(inner) => write!(f, "&[{inner}]"),
+            IrTy::Mutex(inner) => write!(f, "Mutex<{inner}>"),
+            IrTy::Guard(inner) => write!(f, "MutexGuard<{inner}>"),
+            IrTy::Handle(inner) => write!(f, "JoinHandle<{inner}>"),
             IrTy::Unit => write!(f, "()"),
             IrTy::Option(inner) => write!(f, "Option<{inner}>"),
             IrTy::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
@@ -260,6 +276,11 @@ pub enum DropKind {
     /// A `Vec<String>`: drop every element `String` first, then
     /// free the Vec header (Phase 7).
     VecStr,
+    /// v1.2: a `MutexGuard<T>`: unlock the mutex whose box pointer
+    /// is in `src` (store 0 to its lock word). The box itself is
+    /// never freed here — the `Mutex<T>` handle owns it, and a
+    /// `Mutex` drop never frees it either (see `IrTy::Mutex`).
+    MutexGuard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,6 +339,10 @@ pub enum IrInstr {
     StoreOff { base: Temp, offset: i64, src: Temp },
     /// dest = address of src's stack slot.
     AddrOf { dest: Temp, src: Temp },
+    /// dest = address of the function `name` (v1.2:
+    /// `std::thread::spawn` passes a thread function's address to
+    /// the `clone` trampoline).
+    FnAddr { dest: Temp, name: String },
     /// dest = heap copy of the `&str`/`String` in src: malloc the
     /// length-prefixed buffer and copy the bytes (Phase 5a).
     StrFrom { dest: Temp, src: Temp },
@@ -492,6 +517,9 @@ impl fmt::Display for IrInstr {
                 write!(f, "*(t{base} + {offset}) = t{src}")
             }
             IrInstr::AddrOf { dest, src } => write!(f, "t{dest} = &t{src}"),
+            IrInstr::FnAddr { dest, name } => {
+                write!(f, "t{dest} = fnaddr {name}")
+            }
             IrInstr::StrFrom { dest, src } => {
                 write!(f, "t{dest} = String::from(t{src})")
             }
@@ -564,6 +592,7 @@ impl fmt::Display for IrInstr {
                     DropKind::Slice => "slice",
                     DropKind::Enum => "enum",
                     DropKind::VecStr => "Vec<String>",
+                    DropKind::MutexGuard => "MutexGuard",
                 };
                 write!(f, "drop[{k}] t{src}")
             }
@@ -1098,6 +1127,52 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                     )),
                 }
             }
+            // v1.2: `Mutex<T>` / `MutexGuard<T>` — a heap box
+            // `[lock:8][value:8]`; the protected value must be an
+            // integer, `bool`, `char`, `f32`/`f64` or `String`
+            // (the type checker enforces this, so this arm is a
+            // defence in depth for IR built without it).
+            "Mutex" | "MutexGuard" => {
+                if args.len() != 1 {
+                    return err(format!(
+                        "type `{name}` takes 1 type argument, got {}",
+                        args.len()
+                    ));
+                }
+                let inner = resolve_ty(&args[0], tables)?;
+                match inner {
+                    IrTy::Int | IrTy::Bool | IrTy::String | IrTy::Float => {
+                        if name == "Mutex" {
+                            Ok(IrTy::Mutex(Box::new(inner)))
+                        } else {
+                            Ok(IrTy::Guard(Box::new(inner)))
+                        }
+                    }
+                    _ => err(format!(
+                        "type `{name}<{inner}>` is {NOT_SUPPORTED} (v1.2 supports integer, `bool`, `String` and `f32`/`f64` mutex values only)"
+                    )),
+                }
+            }
+            // v1.2: `JoinHandle<T>` — a heap box
+            // `[child_tid:8][stack_ptr:8][result:8]`; `T` must fit
+            // in one 64-bit slot.
+            "JoinHandle" => {
+                if args.len() != 1 {
+                    return err(format!(
+                        "type `JoinHandle` takes 1 type argument, got {}",
+                        args.len()
+                    ));
+                }
+                let inner = resolve_ty(&args[0], tables)?;
+                match inner {
+                    IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Array(_, _) => {
+                        err(format!(
+                            "type `JoinHandle<{inner}>` is {NOT_SUPPORTED} (only single-slot values can cross a thread boundary)"
+                        ))
+                    }
+                    _ => Ok(IrTy::Handle(Box::new(inner))),
+                }
+            }
             // Phase 7: `Option<T>` / `Result<T, E>` as heap boxes
             // `[tag:8][payload:8]` (see the `IrTy` doc comment).
             // Payload types are the ones that fit in one 64-bit
@@ -1455,6 +1530,18 @@ fn ir_ty_to_ast(ty: &IrTy) -> Type {
                 ir_ty_to_ast(inner),
             ],
         ),
+        // v1.2: thread types round-trip by name (monomorphization
+        // never instantiates them — thread functions cannot be
+        // generic — but the match must stay exhaustive).
+        IrTy::Mutex(inner) => {
+            Type::Named("Mutex".to_string(), vec![ir_ty_to_ast(inner)])
+        }
+        IrTy::Guard(inner) => {
+            Type::Named("MutexGuard".to_string(), vec![ir_ty_to_ast(inner)])
+        }
+        IrTy::Handle(inner) => {
+            Type::Named("JoinHandle".to_string(), vec![ir_ty_to_ast(inner)])
+        }
         IrTy::Slice(inner) => Type::Ref {
             mutable: false,
             inner: Box::new(Type::Slice(Box::new(ir_ty_to_ast(inner)))),
@@ -2076,7 +2163,7 @@ impl FnLower {
         match ty {
             IrTy::String | IrTy::Box(_) | IrTy::Vec(_) | IrTy::Slice(_)
             | IrTy::Option(_) | IrTy::Result(_, _) | IrTy::Enum { .. }
-            | IrTy::Map(_) => true,
+            | IrTy::Map(_) | IrTy::Guard(_) => true,
             IrTy::Struct { fields, .. } => fields.iter().any(Self::is_heap_ty),
             IrTy::Tuple(elems) => elems.iter().any(Self::is_heap_ty),
             IrTy::Array(elem, _) => Self::is_heap_ty(elem),
@@ -2188,6 +2275,16 @@ impl FnLower {
                 self.emit(IrInstr::Drop {
                     src,
                     kind: DropKind::Enum,
+                });
+            }
+            // v1.2: dropping a guard unlocks its mutex (the box
+            // itself is never freed — see `IrTy::Mutex`). The
+            // `Drop` emitter calls `ferra_mutex_unlock`, which
+            // stores 0 to the lock word.
+            IrTy::Guard(_) => {
+                self.emit(IrInstr::Drop {
+                    src,
+                    kind: DropKind::MutexGuard,
                 });
             }
             _ => {
@@ -3094,7 +3191,28 @@ impl FnLower {
                 op: UnOp::Deref,
                 expr,
             } => {
-                let (at, _) = self.lower_expr(expr)?;
+                let (at, aty) = self.lower_expr(expr)?;
+                // v1.2: `*guard = v` stores through the mutex box
+                // at offset 8 (offset 0 is the lock word). A heap
+                // protected value (`String`) is dropped first, so
+                // overwriting it does not leak its buffer.
+                if let IrTy::Guard(inner) = &aty {
+                    if Self::is_heap_ty(inner) {
+                        let old = self.fresh_temp();
+                        self.emit(IrInstr::LoadOff {
+                            dest: old,
+                            base: at,
+                            offset: 8,
+                        });
+                        self.emit_drop_value(old, inner);
+                    }
+                    self.emit(IrInstr::StoreOff {
+                        base: at,
+                        offset: 8,
+                        src,
+                    });
+                    return Ok(());
+                }
                 self.emit(IrInstr::Store { addr: at, src });
                 Ok(())
             }
@@ -3190,6 +3308,18 @@ impl FnLower {
                     IrTy::Ptr(inner) | IrTy::Box(inner) => {
                         let dest = self.fresh_temp();
                         self.emit(IrInstr::Load { dest, addr: at });
+                        Ok((dest, *inner))
+                    }
+                    // v1.2: `*guard` loads the protected value at
+                    // box offset 8 (used by compound assignment,
+                    // e.g. `*g += 1`).
+                    IrTy::Guard(inner) => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::LoadOff {
+                            dest,
+                            base: at,
+                            offset: 8,
+                        });
                         Ok((dest, *inner))
                     }
                     _ => err(format!(
@@ -3523,6 +3653,17 @@ impl FnLower {
                         IrTy::Ptr(inner) | IrTy::Box(inner) => {
                             let dest = self.fresh_temp();
                             self.emit(IrInstr::Load { dest, addr: t });
+                            Ok((dest, *inner))
+                        }
+                        // v1.2: `*guard` reads the protected value
+                        // at box offset 8 (offset 0 is the lock word).
+                        IrTy::Guard(inner) => {
+                            let dest = self.fresh_temp();
+                            self.emit(IrInstr::LoadOff {
+                                dest,
+                                base: t,
+                                offset: 8,
+                            });
                             Ok((dest, *inner))
                         }
                         _ => err(format!(
@@ -7672,6 +7813,40 @@ impl FnLower {
         // and slices. The base is only borrowed, so a heap value is
         // not moved. `.push(x)` mutates a Vec in place.
         if let Expr::Field { base, name } = callee {
+            // v1.2: `m.lock()` spins until the mutex is free and
+            // returns a guard holding the box pointer;
+            // `h.join()` consumes the handle, blocks until the
+            // thread exits, and returns its return value.
+            if name == "lock" && args.is_empty() {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Mutex(inner) => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_mutex_lock".to_string(),
+                            args: vec![bt],
+                        });
+                        Ok((dest, IrTy::Guard(inner)))
+                    }
+                    _ => err(format!("type `{bty}` has no method `lock()`")),
+                };
+            }
+            if name == "join" && args.is_empty() {
+                let (bt, bty) = self.lower_expr_ctx(base, UseCtx::Move)?;
+                return match bty {
+                    IrTy::Handle(inner) => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_thread_join".to_string(),
+                            args: vec![bt],
+                        });
+                        Ok((dest, *inner))
+                    }
+                    _ => err(format!("type `{bty}` has no method `join()`")),
+                };
+            }
             if name == "len" && args.is_empty() {
                 let (bt, bty) = self.lower_expr(base)?;
                 return match bty {
@@ -8371,6 +8546,37 @@ impl FnLower {
                     )),
                 }
             }
+            // v1.2: `Mutex::new(v)` moves `v` into a mutex box
+            // `[lock:8][value:8]` via `ferra_mutex_new`. The
+            // protected type comes from the expected type when
+            // there is one (a `let` annotation, a parameter or a
+            // return type) and is inferred from `v` otherwise.
+            "Mutex::new" => {
+                if args.len() != 1 {
+                    return err("`Mutex::new` takes 1 argument".to_string());
+                }
+                let inner_expected = match &self.expected {
+                    Some(IrTy::Mutex(t)) => Some((**t).clone()),
+                    _ => None,
+                };
+                let (t, ty) = self.with_expected(inner_expected, |s| {
+                    s.lower_expr_ctx(&args[0], UseCtx::Move)
+                })?;
+                match ty {
+                    IrTy::Int | IrTy::Bool | IrTy::String | IrTy::Float => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_mutex_new".to_string(),
+                            args: vec![t],
+                        });
+                        Ok((dest, IrTy::Mutex(Box::new(ty))))
+                    }
+                    _ => err(format!(
+                        "`Mutex::new` with a value of type `{ty}` is {NOT_SUPPORTED} (v1.2 supports integer, `bool`, `String` and `f32`/`f64` mutex values only)"
+                    )),
+                }
+            }
             "Some" | "Ok" | "Err" => {
                 // Phase 7: enum constructors. The full enum type
                 // comes from the expected type when there is one (a
@@ -8471,6 +8677,50 @@ impl FnLower {
                     args: vec![],
                 });
                 Ok((dest, IrTy::Vec(Box::new(IrTy::String))))
+            }
+            // v1.2: `std::thread::spawn(f, arg)` — the thread
+            // function `f` is passed by address (`FnAddr`) to the
+            // `ferra_thread_spawn` runtime helper, which clones a
+            // thread with its own stack and returns a handle box.
+            // The type checker already validated `f` (a plain
+            // one-argument free function) and the argument's
+            // `Send` / single-slot properties.
+            "std::thread::spawn" => {
+                if args.len() != 2 {
+                    return err(
+                        "`std::thread::spawn` takes 2 arguments".to_string()
+                    );
+                }
+                let fname = match &args[0] {
+                    Expr::Ident(n) => n.clone(),
+                    _ => {
+                        return err(
+                            "`std::thread::spawn` expects a function name as its first argument"
+                                .to_string(),
+                        )
+                    }
+                };
+                let ret_ty = match self.sigs.get(&fname) {
+                    Some(sig) => sig.ret.clone(),
+                    None => {
+                        return err(format!(
+                            "internal error: thread function `{fname}` has no signature"
+                        ))
+                    }
+                };
+                let fn_temp = self.fresh_temp();
+                self.emit(IrInstr::FnAddr {
+                    dest: fn_temp,
+                    name: fname,
+                });
+                let (at, _) = self.lower_expr_ctx(&args[1], UseCtx::Move)?;
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_thread_spawn".to_string(),
+                    args: vec![fn_temp, at],
+                });
+                Ok((dest, IrTy::Handle(Box::new(ret_ty))))
             }
             "format!" => {
                 // B0b: `format!("...", args)` builds a `String`
@@ -9384,7 +9634,10 @@ impl FnLower {
                         | IrTy::Result(_, _)
                         | IrTy::Struct { .. }
                         | IrTy::Tuple(_)
-                        | IrTy::Enum { .. } => {
+                        | IrTy::Enum { .. }
+                        | IrTy::Mutex(_)
+                        | IrTy::Guard(_)
+                        | IrTy::Handle(_) => {
                             return err(format!(
                                 "cannot print a value of type `{ty}` with `{{}}` in codegen v0.1 (print its fields (`p.x`, `t.0`) instead)"
                             ))

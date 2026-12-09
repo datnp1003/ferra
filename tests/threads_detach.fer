@@ -1,0 +1,14 @@
+fn work(n: i32) -> i32 {
+    let mut s = 0;
+    let mut i = 0;
+    while i < n {
+        s += i;
+        i += 1;
+    }
+    return s;
+}
+
+fn main() {
+    let h = std::thread::spawn(work, 1000000);
+    println!("main done");
+}

@@ -208,6 +208,60 @@ fn strip_ok_line(s: &str) -> String {
     return out;
 }
 
+// Remove the `fn __ferra_f64_to_string(...)` block from a
+// printed IR text (from its `fn ` header line to the next
+// `fn ` header line, or to the end of the text). Same
+// reason as in `test_ir.fer`: the Rust oracle builds the
+// prelude's float literals as `FloatConst` bit patterns,
+// while the Ferra lowerer constructs them at runtime, so
+// the two spellings of the same values can never match
+// byte-for-byte. Stripped from BOTH sides of the oracle
+// comparison in `check_ir_oracle`.
+fn strip_prelude_fn(s: &str) -> String {
+    let needle = "fn __ferra_f64_to_string(";
+    let n = s.len();
+    let m = needle.len();
+    let mut start = -1;
+    let mut i = 0;
+    while i + m <= n && start < 0 {
+        let mut ok = 1;
+        let mut j = 0;
+        while j < m {
+            if s[i + j] != needle[j] {
+                ok = 0;
+            }
+            j += 1;
+        }
+        if ok == 1 {
+            start = i;
+        }
+        i += 1;
+    }
+    if start < 0 {
+        return format!("{}", s);
+    }
+    let mut end = n;
+    let mut k = start + m;
+    while k + 4 <= n && end == n {
+        if s[k] == '\n' && s[k + 1] == 'f' && s[k + 2] == 'n' && s[k + 3] == ' ' {
+            end = k + 1;
+        }
+        k += 1;
+    }
+    let mut out = String::from("");
+    let mut t = 0;
+    while t < start {
+        out.push(s[t]);
+        t += 1;
+    }
+    t = end;
+    while t < n {
+        out.push(s[t]);
+        t += 1;
+    }
+    return out;
+}
+
 fn lower_fixture(path: String) -> IrLowerResult {
     let prog = loader_load_program(format!("{}", path));
     if !prog.ok {
@@ -262,8 +316,9 @@ fn check_ir_oracle(path: &str, oracle: &str, name: &str) -> bool {
         println!("FAIL {}: cannot read oracle {}", name, oracle_path);
         return false;
     }
-    let want = strip_ok_line(&snap);
-    if text == want {
+    let want = strip_prelude_fn(&strip_ok_line(&snap));
+    let got = strip_prelude_fn(&text);
+    if got == want {
         return report(true, name);
     }
     println!("FAIL {}: printed IR differs from oracle {}", name, oracle_path);
@@ -423,9 +478,10 @@ fn main() -> i32 {
         ok_fib_ast = 0;
     }
     if report(ok_fib_ast == 1, "dump-ast-fib") { pass += 1; } else { fail += 1; }
-    // Rust `ferra check tests/impl_methods.fer` reports 9 items
-    // (desugared methods included); the driver must agree.
-    if report(expanded_item_count("tests/impl_methods.fer".to_string()) == 9, "dump-ast-impl-item-count-9") { pass += 1; } else { fail += 1; }
+    // Rust `ferra check tests/impl_methods.fer` reports 10 items
+    // (desugared methods plus the float prelude included); the
+    // driver must agree.
+    if report(expanded_item_count("tests/impl_methods.fer".to_string()) == 10, "dump-ast-impl-item-count-10") { pass += 1; } else { fail += 1; }
     if expect_code("ferra check examples/hello.fer --dump-ast", 0, "check-dump-ast") { pass += 1; } else { fail += 1; }
     if expect_code("ferra check tests/fib.fer --dump-ast", 0, "check-dump-ast-fib") { pass += 1; } else { fail += 1; }
 

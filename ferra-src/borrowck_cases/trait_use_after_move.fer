@@ -1,0 +1,14 @@
+trait Doubled { fn doubled(self) -> Self; }
+struct Point { x: i32, y: i32 }
+impl Doubled for Point {
+    fn doubled(self) -> Self { return Point { x: self.x * 2, y: self.y * 2 }; }
+}
+trait Show { fn show(&self) -> String; }
+impl Show for Point {
+    fn show(&self) -> String { return format!("({}, {})", self.x, self.y); }
+}
+fn main() {
+    let p = Point { x: 1, y: 2 };
+    let q = p.doubled();
+    println!("{}", p.show());
+}

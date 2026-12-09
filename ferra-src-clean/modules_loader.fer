@@ -89,10 +89,103 @@ pub struct Program {
     vis_names: Vec<String>,
     vis_modules: Vec<String>,
     vis_public: Vec<i32>,
+    // Trait implementations recorded by expansion (v1.1):
+    // flat records, one per `impl Trait for Type`, of
+    // `[trait_str_idx, mangled_str_idx, target_str_idx,
+    // n_methods, m1_str_idx, ...]` where `mangled_str_idx`
+    // is the ERASED mangle of the target type, `target_str_idx`
+    // its rendered type string (for the duplicate-impl check),
+    // and the `m*_str_idx` are the implemented method names.
+    // (`strs` entries are compared by VALUE, never by index:
+    // `ast_ss_push` does not dedup, so the same name may sit
+    // at several indices.)
+    trait_impls: Vec<i32>,
 }
 
-pub fn program_new(ok: bool, err_message: String, err_file: String, err_line: i32, err_col: i32, roots: Vec<i32>, nodes: Vec<i32>, children: Vec<i32>, strs: Vec<String>, files: Vec<String>, file_modules: Vec<String>, node_files: Vec<i32>, vis_names: Vec<String>, vis_modules: Vec<String>, vis_public: Vec<i32>) -> Program {
-    return Program { ok: ok, err_message: err_message, err_file: err_file, err_line: err_line, err_col: err_col, roots: roots, nodes: nodes, children: children, strs: strs, files: files, file_modules: file_modules, node_files: node_files, vis_names: vis_names, vis_modules: vis_modules, vis_public: vis_public };
+pub fn program_new(ok: bool, err_message: String, err_file: String, err_line: i32, err_col: i32, roots: Vec<i32>, nodes: Vec<i32>, children: Vec<i32>, strs: Vec<String>, files: Vec<String>, file_modules: Vec<String>, node_files: Vec<i32>, vis_names: Vec<String>, vis_modules: Vec<String>, vis_public: Vec<i32>, trait_impls: Vec<i32>) -> Program {
+    return Program { ok: ok, err_message: err_message, err_file: err_file, err_line: err_line, err_col: err_col, roots: roots, nodes: nodes, children: children, strs: strs, files: files, file_modules: file_modules, node_files: node_files, vis_names: vis_names, vis_modules: vis_modules, vis_public: vis_public, trait_impls: trait_impls };
+}
+
+// All traits implemented for the erased target mangle
+// `mangled` that provide method `method` (by name). Returns
+// the trait names, in record order. Empty when none — the
+// caller then reports its usual "no method" error; more than
+// one is an ambiguity error.
+pub fn program_trait_impls_for(p: &Program, mangled: &str, method: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut pos = 0;
+    while pos < p.trait_impls.len() {
+        let tss = p.trait_impls[pos];
+        let mss = p.trait_impls[pos + 1];
+        let n = p.trait_impls[pos + 3];
+        let ms = format!("{}", p.strs[mss]);
+        if ms == mangled {
+            let mut j = 0;
+            while j < n {
+                let mn = format!("{}", p.strs[p.trait_impls[pos + 4 + j]]);
+                if mn == method {
+                    out.push(format!("{}", p.strs[tss]));
+                }
+                j += 1;
+            }
+        }
+        pos += 4 + n;
+    }
+    return out;
+}
+
+// The method node of `method` in the trait item `trait_item`
+// (an `AST_ITEM_TRAIT` node), or -1 when the trait has no
+// such method.
+pub fn program_trait_method(p: &Program, trait_item: i32, method: &str) -> i32 {
+    let start = ast_lst(&p.nodes, trait_item);
+    let len = ast_llen(&p.nodes, trait_item);
+    let mut i = 0;
+    while i < len {
+        let m = p.children[start + i];
+        let mn = program_node_text(p, m);
+        if mn == method {
+            return m;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// The self kind of a trait method node: 0 by value (`self` /
+// `Self`), 1 `&self`, 2 `&mut self`, -1 when the first
+// parameter is not a self form at all.
+pub fn program_trait_method_self_kind(p: &Program, method_node: i32) -> i32 {
+    let plen = ast_llen(&p.nodes, method_node);
+    if plen == 0 {
+        return -1;
+    }
+    let pstart = ast_lst(&p.nodes, method_node);
+    let ty_node = p.children[pstart + 1];
+    let kind = ast_kind(&p.nodes, ty_node);
+    if kind == AST_TYPE_NAMED {
+        let t = ast_text(&p.nodes, ty_node);
+        let nm = format!("{}", p.strs[t]);
+        if nm == "Self" || nm == "__Self" {
+            return 0;
+        }
+        return -1;
+    }
+    if kind == AST_TYPE_REF {
+        let inner = ast_a(&p.nodes, ty_node);
+        if ast_kind(&p.nodes, inner) == AST_TYPE_NAMED {
+            let t = ast_text(&p.nodes, inner);
+            let nm = format!("{}", p.strs[t]);
+            if nm == "Self" || nm == "__Self" {
+                if ast_ch(&p.nodes, ty_node) == 1 {
+                    return 2;
+                }
+                return 1;
+            }
+        }
+        return -1;
+    }
+    return -1;
 }
 
 // The shared error type for a failed load/expand (stage "load"
@@ -126,13 +219,22 @@ pub fn program_item_name(p: &Program, i: i32) -> String {
 // File path / module path of root item `i`.
 pub fn program_item_file(p: &Program, i: i32) -> String {
     let node = p.roots[i];
-    let fidx = p.node_files[node];
+    // Generated roots (method functions) are tagged by expand,
+    // but stay defensive: a missing entry falls back to file 0
+    // rather than panicking (same guard as `bc_node_file`).
+    let mut fidx = 0;
+    if node >= 0 && node < p.node_files.len() {
+        fidx = p.node_files[node];
+    }
     return format!("{}", p.files[fidx]);
 }
 
 pub fn program_item_module(p: &Program, i: i32) -> String {
     let node = p.roots[i];
-    let fidx = p.node_files[node];
+    let mut fidx = 0;
+    if node >= 0 && node < p.node_files.len() {
+        fidx = p.node_files[node];
+    }
     return format!("{}", p.file_modules[fidx]);
 }
 
@@ -466,7 +568,7 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
 // for `impl` blocks it is recorded per method, under the
 // mangled free-function name the expansion pass will use
 // (mirrors `src/parser.rs` + `src/modules.rs`).
-fn loader_merge(pr: &ParseResult, module: &str, file_idx: i32, roots: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, vis_names: &mut Vec<String>, vis_modules: &mut Vec<String>, vis_public: &mut Vec<i32>) {
+pub fn loader_merge(pr: &ParseResult, module: &str, file_idx: i32, roots: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, vis_names: &mut Vec<String>, vis_modules: &mut Vec<String>, vis_public: &mut Vec<i32>) {
     let node_off = nd.len() / AST_STRIDE;
     let strs_off = ss.len();
     let ch_off = ch.len();
@@ -736,5 +838,8 @@ pub fn loader_load_program(root: String) -> Program {
     let efile = format!("{}", em[1]);
     let eline = ld[1];
     let ecol = ld[2];
-    return program_new(err_ok, emsg, efile, eline, ecol, roots, nodes, children, strs, files, file_modules, node_files, vis_names, vis_modules, vis_public);
+    // Trait implementations are recorded by expansion, not
+    // loading: the loaded program carries none.
+    let trait_impls: Vec<i32> = Vec::new();
+    return program_new(err_ok, emsg, efile, eline, ecol, roots, nodes, children, strs, files, file_modules, node_files, vis_names, vis_modules, vis_public, trait_impls);
 }

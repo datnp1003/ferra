@@ -1042,6 +1042,11 @@ fn check_idempotent(path: String, test_name: &str) -> bool {
     return report(true, test_name);
 }
 
+// v1.1 (floats): expansion now always appends the float
+// prelude (`__ferra_f64_to_string`) to a program with no
+// impl/trait/method calls, so "untouched" means: the original
+// roots are unchanged and in order, and exactly one root —
+// the prelude fn — was appended.
 fn check_generics_untouched() -> bool {
     let p = load_prog("tests/generics.fer".to_string());
     if !p.ok {
@@ -1053,8 +1058,21 @@ fn check_generics_untouched() -> bool {
         println!("FAIL expand-generics-untouched: unexpected expand error: {}", e.err_message);
         return false;
     }
-    if !prog_arena_eq(&p, &e) {
-        println!("FAIL expand-generics-untouched: expand changed a program with no impl/trait/method calls");
+    if e.roots.len() != p.roots.len() + 1 {
+        println!("FAIL expand-generics-untouched: expand added {} roots, expected 1 (the float prelude)", e.roots.len() - p.roots.len());
+        return false;
+    }
+    let mut i = 0;
+    while i < p.roots.len() {
+        if e.roots[i] != p.roots[i] {
+            println!("FAIL expand-generics-untouched: expand changed root {}", i);
+            return false;
+        }
+        i += 1;
+    }
+    let last_name = program_item_name(&e, e.roots.len() - 1);
+    if last_name != "__ferra_f64_to_string" {
+        println!("FAIL expand-generics-untouched: appended root is \"{}\", expected \"__ferra_f64_to_string\"", last_name);
         return false;
     }
     return report(true, "expand-generics-untouched");
@@ -1131,30 +1149,43 @@ fn main() -> i32 {
     if expect_load_err("ferra-src/loader_cases/badlex/main.fer".to_string(), "unterminated string", "badlex/bad.fer", 2, 13, "loader-badlex") { passed += 1; } else { failed += 1; }
     if expect_load_items("ferra-src/loader_cases/modimpl/main.fer".to_string(), "FI", "main,", "loader-modimpl-items") { passed += 1; } else { failed += 1; }
     if check_loader_modimpl_vis() { passed += 1; } else { failed += 1; }
-    if expect_expand_items("ferra-src/loader_cases/modimpl/main.fer".to_string(), "FF", "main,__method_i32_dbl2", "loader-modimpl-expand") { passed += 1; } else { failed += 1; }
+    if expect_expand_items("ferra-src/loader_cases/modimpl/main.fer".to_string(), "FFF", "main,__method_i32_dbl2,__ferra_f64_to_string", "loader-modimpl-expand") { passed += 1; } else { failed += 1; }
     if check_loader_modimpl_call() { passed += 1; } else { failed += 1; }
     // Expand: impl desugaring.
-    if expect_expand_items("tests/impl_methods.fer".to_string(), "FFFFFFFFF", "main,__method_i32_double,__method_i32_is_zero,__method_i32_inc,__method_i32_plus,__method_String_shout_len,__method_String_into_len,__method_Vec_i32_total,__method_Box_i32_get", "expand-impl-methods") { passed += 1; } else { failed += 1; }
+    if expect_expand_items("tests/impl_methods.fer".to_string(), "FFFFFFFFFF", "main,__method_i32_double,__method_i32_is_zero,__method_i32_inc,__method_i32_plus,__method_String_shout_len,__method_String_into_len,__method_Vec_i32_total,__method_Box_i32_get,__ferra_f64_to_string", "expand-impl-methods") { passed += 1; } else { failed += 1; }
     if check_impl_methods_calls() { passed += 1; } else { failed += 1; }
     if check_impl_methods_params() { passed += 1; } else { failed += 1; }
     if check_builtins_kept() { passed += 1; } else { failed += 1; }
     if expect_load_items("tests/vec_self_methods.fer".to_string(), "FFFIIF", "sum_slice,first_of,bump,,,main", "expand-vec-self-load") { passed += 1; } else { failed += 1; }
-    if expect_expand_items("tests/vec_self_methods.fer".to_string(), "FFFFFFFFFFFF", "sum_slice,first_of,bump,main,__method_Vec_i32_first,__method_Vec_i32_count,__method_Vec_i32_total_self,__method_Vec_i32_total_slice,__method_Vec_i32_set_first,__method_Vec_i32_append,__method_Vec_i32_append_two,__method_Vec_String_first_str_len", "expand-vec-self") { passed += 1; } else { failed += 1; }
+    if expect_expand_items("tests/vec_self_methods.fer".to_string(), "FFFFFFFFFFFFF", "sum_slice,first_of,bump,main,__method_Vec_i32_first,__method_Vec_i32_count,__method_Vec_i32_total_self,__method_Vec_i32_total_slice,__method_Vec_i32_set_first,__method_Vec_i32_append,__method_Vec_i32_append_two,__method_Vec_String_first_str_len,__ferra_f64_to_string", "expand-vec-self") { passed += 1; } else { failed += 1; }
     if check_vec_self_calls() { passed += 1; } else { failed += 1; }
-    // Expand: trait dropped.
-    if expect_expand_items("ferra-src/loader_cases/expand_trait.fer".to_string(), "F", "main", "expand-trait-dropped") { passed += 1; } else { failed += 1; }
-    // Expand: rejections (exact messages; columns are the real
-    // node columns, see the file header).
-    if expect_expand_err("ferra-src/loader_cases/expand_trait_impl.fer".to_string(), "impl of trait `Greet` for `i32` is not supported in v1.0: traits are parsed but not implemented; use an inherent `impl` block or a free function", "expand_trait_impl.fer", 4, 1, "expand-trait-impl-rejected") { passed += 1; } else { failed += 1; }
-    if expect_expand_err("ferra-src/loader_cases/expand_struct_impl.fer".to_string(), "impl for struct `P` is not supported in v1.0: struct values cannot be built or passed in codegen; use free functions instead", "expand_struct_impl.fer", 4, 1, "expand-struct-impl-rejected") { passed += 1; } else { failed += 1; }
+    // Expand: trait decls are kept in v1.1 (they are registered
+    // by the type checker).
+    if expect_expand_items("ferra-src/loader_cases/expand_trait.fer".to_string(), "TFF", "Shout,main,__ferra_f64_to_string", "expand-trait-kept") { passed += 1; } else { failed += 1; }
+    // Expand: trait impls desugar to `__trait_{Trait}_{mangle}_{method}`
+    // free functions in v1.1.
+    if expect_expand_items("ferra-src/loader_cases/expand_trait_impl.fer".to_string(), "TFFF", "Greet,main,__trait_Greet_i32_greet,__ferra_f64_to_string", "expand-trait-impl") { passed += 1; } else { failed += 1; }
+    // Expand: trait-impl validation errors (exact messages;
+    // columns are the real node columns, see the file header).
+    if expect_expand_err("ferra-src/loader_cases/expand_trait_missing.fer".to_string(), "impl of trait `Shout` for `i32` does not implement method `whisper`", "expand_trait_missing.fer", 5, 1, "expand-trait-missing-method") { passed += 1; } else { failed += 1; }
+    if expect_expand_err("ferra-src/loader_cases/expand_trait_unknown.fer".to_string(), "unknown trait `Nope` in `impl Nope for i32`; the trait must be declared before it is implemented", "expand_trait_unknown.fer", 1, 1, "expand-trait-unknown") { passed += 1; } else { failed += 1; }
+    if expect_expand_err("ferra-src/loader_cases/expand_trait_collision.fer".to_string(), "trait `T` is implemented for both `i32` and `i64`, but they share one machine representation in v1.1 (all integers are one 64-bit slot, `f32`/`f64` share the float slot); implement the trait for only one of them", "expand_trait_collision.fer", 3, 1, "expand-trait-collision") { passed += 1; } else { failed += 1; }
+    // v1.1: `impl` on a concrete struct works now — the method
+    // becomes a free function `__method_P_get`.
+    if expect_expand_items("ferra-src/loader_cases/expand_struct_impl.fer".to_string(), "SFFF", "P,main,__method_P_get,__ferra_f64_to_string", "expand-struct-impl") { passed += 1; } else { failed += 1; }
+    if expect_expand_err("ferra-src/loader_cases/expand_generic_impl.fer".to_string(), "impl for generic struct `Pair` is not supported in v1.1: `impl` on a generic struct is not implemented; use a concrete struct or a free function", "expand_generic_impl.fer", 5, 1, "expand-generic-impl-rejected") { passed += 1; } else { failed += 1; }
     if expect_expand_err("ferra-src/loader_cases/expand_dup_method.fer".to_string(), "method `dbl` is defined in more than one `impl` block; v1.0 requires method names to be unique across all `impl` blocks", "expand_dup_method.fer", 7, 5, "expand-dup-method") { passed += 1; } else { failed += 1; }
-    if expect_expand_err("ferra-src/loader_cases/expand_generic_method.fer".to_string(), "generic method `id` is not supported in v1.0; generic free functions are supported, generic methods are not", "expand_generic_method.fer", 2, 5, "expand-generic-method") { passed += 1; } else { failed += 1; }
+    // v1.1: generic methods work now — the method's type
+    // parameters pass through to the generated free function.
+    if expect_expand_items("ferra-src/loader_cases/expand_generic_method.fer".to_string(), "FFF", "main,__method_i32_id,__ferra_f64_to_string", "expand-generic-method") { passed += 1; } else { failed += 1; }
     if expect_expand_err("ferra-src/loader_cases/expand_no_self.fer".to_string(), "method `bad` in `impl i32` has no `self` parameter; v1.0 methods must take `self`, `&self` or `&mut self`", "expand_no_self.fer", 2, 5, "expand-no-self") { passed += 1; } else { failed += 1; }
     if expect_expand_err("ferra-src/loader_cases/expand_bad_self.fer".to_string(), "method `bad` declares `self` with type `bool`, but `self` in `impl i32` must be `i32`, `&i32` or `&mut i32`", "expand_bad_self.fer", 2, 5, "expand-bad-self") { passed += 1; } else { failed += 1; }
     if expect_expand_err("ferra-src/loader_cases/expand_mangled_collision.fer".to_string(), "method `double` on `i32` conflicts with an existing function named `__method_i32_double`; rename one of them", "expand_mangled_collision.fer", 5, 5, "expand-mangled-collision") { passed += 1; } else { failed += 1; }
-    if expect_expand_err("ferra-src/loader_cases/expand_float_impl.fer".to_string(), "impl for `f32` is not supported in v1.0: floating-point values are not supported in codegen", "expand_float_impl.fer", 1, 1, "expand-float-impl") { passed += 1; } else { failed += 1; }
+    // v1.1: `impl f32` works now (floats themselves land in
+    // Phase F — this only checks the expansion).
+    if expect_expand_items("ferra-src/loader_cases/expand_float_impl.fer".to_string(), "FFF", "main,__method_f32_x,__ferra_f64_to_string", "expand-float-impl") { passed += 1; } else { failed += 1; }
     if expect_expand_err("ferra-src/loader_cases/expand_unknown_impl.fer".to_string(), "unknown type `Nope` in `impl` block", "expand_unknown_impl.fer", 1, 1, "expand-unknown-impl") { passed += 1; } else { failed += 1; }
-    if expect_expand_err("ferra-src/loader_cases/expand_vec_bad.fer".to_string(), "impl for type `Vec<Vec<i32>>` is not supported in v1.0; methods on `Vec` are supported for `Vec<i32>`, `Vec<bool>` and `Vec<String>` only", "expand_vec_bad.fer", 1, 1, "expand-vec-bad") { passed += 1; } else { failed += 1; }
+    if expect_expand_err("ferra-src/loader_cases/expand_vec_bad.fer".to_string(), "impl for type `Vec<Vec<i32>>` is not supported in v1.1; methods on `Vec` are supported for `Vec<i32>`, `Vec<bool>`, `Vec<String>` and `Vec<f64>`/`Vec<f32>` only", "expand_vec_bad.fer", 1, 1, "expand-vec-bad") { passed += 1; } else { failed += 1; }
     // Expand: idempotence + generics untouched.
     if check_idempotent("tests/impl_methods.fer".to_string(), "expand-idempotent-impl-methods") { passed += 1; } else { failed += 1; }
     if check_idempotent("tests/vec_self_methods.fer".to_string(), "expand-idempotent-vec-self") { passed += 1; } else { failed += 1; }
@@ -1163,10 +1194,10 @@ fn main() -> i32 {
     // Expand: visibility of generated functions.
     if check_expand_vis() { passed += 1; } else { failed += 1; }
     // End-to-end item counts (match the Rust `check` counts).
-    if expect_expand_items("examples/hello.fer".to_string(), "F", "main", "e2e-hello") { passed += 1; } else { failed += 1; }
-    if expect_expand_items("tests/fib.fer".to_string(), "FF", "fib,main", "e2e-fib") { passed += 1; } else { failed += 1; }
-    if expect_expand_items("examples/wc.fer".to_string(), "FF", "run,main", "e2e-wc") { passed += 1; } else { failed += 1; }
-    if expect_expand_items("tests/hashmap.fer".to_string(), "FFFF", "lookup,add_one,make_map,main", "e2e-hashmap") { passed += 1; } else { failed += 1; }
+    if expect_expand_items("examples/hello.fer".to_string(), "FF", "main,__ferra_f64_to_string", "e2e-hello") { passed += 1; } else { failed += 1; }
+    if expect_expand_items("tests/fib.fer".to_string(), "FFF", "fib,main,__ferra_f64_to_string", "e2e-fib") { passed += 1; } else { failed += 1; }
+    if expect_expand_items("examples/wc.fer".to_string(), "FFF", "run,main,__ferra_f64_to_string", "e2e-wc") { passed += 1; } else { failed += 1; }
+    if expect_expand_items("tests/hashmap.fer".to_string(), "FFFFF", "lookup,add_one,make_map,main,__ferra_f64_to_string", "e2e-hashmap") { passed += 1; } else { failed += 1; }
     println!("{} passed, {} failed", passed, failed);
     if failed > 0 {
         return 1;

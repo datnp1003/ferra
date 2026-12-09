@@ -272,6 +272,14 @@ struct BChecker<'a> {
     /// Last statement sequence number at which each variable was used
     /// (Analyze pass). A variable never used has no entry.
     last_use: HashMap<VarId, usize>,
+    /// v1.2: variables holding a `MutexGuard` (or a value a guard
+    /// flowed into, e.g. a struct holding one). Their loans are
+    /// extended to the end of their scope in the Analyze pass (see
+    /// `pop_scope`): the IR unlocks a guard when its scope ends,
+    /// not at its last use, so expiring the loan any earlier would
+    /// let a second `lock()` compile while the first guard still
+    /// holds the runtime lock (a deadlock, not a borrow error).
+    guard_vars: HashSet<VarId>,
     loans: Vec<Loan>,
     /// One set per enclosing loop, collecting the variables used inside
     /// that loop's body so their last use can be bumped to the end of the
@@ -315,6 +323,7 @@ impl<'a> BChecker<'a> {
             cur_line: 1,
             cur_fn: String::new(),
             last_use: HashMap::new(),
+            guard_vars: HashSet::new(),
             loans: Vec::new(),
             loop_stack: Vec::new(),
         }
@@ -369,6 +378,7 @@ impl<'a> BChecker<'a> {
             .map(|tp| (tp.name.clone(), tp.bounds.clone()))
             .collect();
         self.loans = Vec::new();
+        self.guard_vars = HashSet::new();
         self.loop_stack = Vec::new();
     }
 
@@ -599,6 +609,22 @@ impl<'a> BChecker<'a> {
                 }
             }
         }
+        if self.mode == Mode::Analyze {
+            // v1.2: a guard variable's loan must survive until its
+            // scope ends (the IR unlocks a guard at scope end, not
+            // at its last use). Extend its last use to the current
+            // statement, so `kill_dead_loans` keeps the loan alive
+            // through the rest of the scope.
+            for v in &dying {
+                if self.guard_vars.contains(v) {
+                    let seq = self.seq;
+                    self.last_use
+                        .entry(*v)
+                        .and_modify(|lu| *lu = (*lu).max(seq))
+                        .or_insert(seq);
+                }
+            }
+        }
         self.loans.retain(|l| {
             !dying.contains(&l.root)
                 && !matches!(l.borrower, Borrower::Var(b) if dying.contains(&b))
@@ -665,6 +691,10 @@ impl<'a> BChecker<'a> {
                 UnOp::Neg | UnOp::Not => self.expr_ty(expr),
                 UnOp::Deref => match self.expr_ty(expr) {
                     Ty::Ref { inner, .. } | Ty::Box(inner) => *inner,
+                    // v1.2: `*guard` is the mutex's protected value.
+                    Ty::Named(n, a) if n == "MutexGuard" && a.len() == 1 => {
+                        a[0].clone()
+                    }
                     _ => Ty::Error,
                 },
                 // Phase 5b: `&v` / `&arr` is a slice `&[T]`, and
@@ -771,6 +801,30 @@ impl<'a> BChecker<'a> {
                                 .unwrap_or(Ty::Error);
                             return Ty::Box(Box::new(t));
                         }
+                        // v1.2: `Mutex::new(v)` has type `Mutex<T>`.
+                        "Mutex::new" => {
+                            let t = args
+                                .first()
+                                .map(|a| self.expr_ty(a))
+                                .unwrap_or(Ty::Error);
+                            return Ty::Named("Mutex".to_string(), vec![t]);
+                        }
+                        // v1.2: `std::thread::spawn(f, arg)` returns
+                        // `JoinHandle<T>` where `T` is `f`'s return
+                        // type (from the type checker's signatures).
+                        "std::thread::spawn" => {
+                            let fname = match args.first() {
+                                Some(Expr::Ident(n)) => n.clone(),
+                                _ => return Ty::Error,
+                            };
+                            return match self.info.fns.get(&fname) {
+                                Some(sig) => Ty::Named(
+                                    "JoinHandle".to_string(),
+                                    vec![sig.ret.clone()],
+                                ),
+                                None => Ty::Error,
+                            };
+                        }
                         "Some" => {
                             let t = args
                                 .first()
@@ -813,6 +867,27 @@ impl<'a> BChecker<'a> {
                     }
                     if name == "push" || name == "push_str" || name == "insert" {
                         return Ty::Unit;
+                    }
+                    // v1.2: `m.lock()` returns the guard holding the
+                    // mutex's protected value; `h.join()` returns
+                    // the thread's return value.
+                    if name == "lock" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, a) if n == "Mutex" && a.len() == 1 => {
+                                Ty::Named("MutexGuard".to_string(), vec![a[0].clone()])
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "join" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, a)
+                                if n == "JoinHandle" && a.len() == 1 =>
+                            {
+                                a[0].clone()
+                            }
+                            _ => Ty::Error,
+                        };
                     }
                     if name == "remove" {
                         return Ty::Bool;
@@ -1539,6 +1614,13 @@ impl<'a> BChecker<'a> {
                             // B0b: these return owned values (or
                             // `()`) that borrow from nothing local;
                             // their arguments are only read.
+                            return vec![];
+                        }
+                        // v1.2: a `Mutex` / `JoinHandle` borrows from
+                        // nothing local — the mutex box and the handle
+                        // box are heap values, and the spawn argument
+                        // is moved into the thread.
+                        "Mutex::new" | "std::thread::spawn" => {
                             return vec![];
                         }
                         "vec!" => {
@@ -2722,6 +2804,15 @@ impl<'a> BChecker<'a> {
                         state.moved_line = self.cur_line;
                     }
                     self.transfer_loans(id, dest, false);
+                    // v1.2: a moved guard's loan moves with it, so
+                    // the destination is a guard holder too (its
+                    // loan is extended to its scope end like the
+                    // original's — see `pop_scope`).
+                    if self.guard_vars.contains(&id) {
+                        if let Dest::Var(d) = dest {
+                            self.guard_vars.insert(d);
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -2802,6 +2893,24 @@ impl<'a> BChecker<'a> {
                         );
                     }
                     Ok(())
+                } else if let Ty::Named(n, a) = &op_ty {
+                    if n == "MutexGuard" && a.len() == 1 {
+                        // v1.2: moving the protected value out of a
+                        // guard would leave the mutex box holding a
+                        // moved value (use-after-free for the next
+                        // locker). Only `Copy` values may be copied
+                        // out; anything else must be cloned or read
+                        // in place.
+                        self.check_expr(operand, Ctx::Read, Dest::Transient)?;
+                        if !is_copy(&a[0]) {
+                            return self.err(
+                                "cannot move out of a mutex guard; the protected value stays in the mutex"
+                                    .to_string(),
+                            );
+                        }
+                        return Ok(());
+                    }
+                    self.check_expr(operand, Ctx::Read, Dest::Transient)
                 } else {
                     self.check_expr(operand, Ctx::Read, Dest::Transient)
                 }
@@ -2976,6 +3085,15 @@ impl<'a> BChecker<'a> {
                     }
                     return Ok(());
                 }
+                // v1.2: `std::thread::spawn(f, arg)` — the first
+                // argument is a function name, not a value; the
+                // second is moved into the new thread.
+                "std::thread::spawn" => {
+                    if let Some(arg) = args.get(1) {
+                        self.check_expr(arg, Ctx::Move, Dest::Transient)?;
+                    }
+                    return Ok(());
+                }
                 _ => {}
             }
             if name.ends_with('!') {
@@ -3065,6 +3183,35 @@ impl<'a> BChecker<'a> {
                     self.check_expr(arg, Ctx::Read, Dest::Transient)?;
                 }
                 self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                return Ok(());
+            }
+            // v1.2: `m.lock()` is a write use of the mutex (like
+            // `push`), and the returned guard holds a mutable loan
+            // of the mutex until the guard's last use — a second
+            // `lock()` while it is live is a borrow error, and the
+            // mutex cannot be moved while locked. The loan is
+            // created by `create_borrow`, so it gets the same
+            // conflict checks and liveness expiry as a `&mut`
+            // borrow; `lock()`'s destination variable is recorded
+            // in `guard_vars` so its loan is extended to the end
+            // of its scope (the IR unlocks a guard at scope end,
+            // not at last use — see `pop_scope`).
+            if name == "lock" {
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                if let Dest::Var(v) = dest {
+                    self.guard_vars.insert(v);
+                }
+                if self.mode == Mode::Check {
+                    let res = self.resolve_place(base);
+                    self.check_place_intermediates(&res)?;
+                    self.check_place_roots(&res.roots, UseKind::Write)?;
+                    self.create_borrow(&res, true, dest, self.cur_line)?;
+                }
+                return Ok(());
+            }
+            // v1.2: `h.join()` consumes the handle (a move).
+            if name == "join" {
+                self.check_expr(base, Ctx::Move, Dest::Transient)?;
                 return Ok(());
             }
             // v1.1: a trait method call — the receiver moves (by

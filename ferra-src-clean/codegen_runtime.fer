@@ -342,6 +342,104 @@ pub fn runtime_str_eq(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>,
     x86_ret(&mut *code);
 }
 
+// `ferra_str_cmp(ptr1 in %rdi, ptr2 in %rsi)`: -1/0/1,
+// lexicographic (byte-wise, shorter-is-less on a common
+// prefix). v1.1 (DOGFOOD item 2).
+pub fn runtime_str_cmp(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_str_cmp");
+    x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_RDI, -8);
+    x86_mem_base(&mut *code, 139, -1, X86_RDX, X86_RSI, -8);
+    x86_rr(&mut *code, 137, -1, X86_RCX, X86_R8);
+    x86_rr(&mut *code, 57, -1, X86_RDX, X86_R8);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JBE, "sc_min");
+    x86_rr(&mut *code, 137, -1, X86_RDX, X86_R8);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "sc_min");
+    let bs0 = vec![49, 192];
+    x86_raw(&mut *code, &bs0);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "sc_loop");
+    x86_rr(&mut *code, 57, -1, X86_R8, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "sc_len");
+    x86_movzbq_indexed(&mut *code, X86_R9, X86_RDI);
+    x86_movzbq_indexed(&mut *code, X86_R10, X86_RSI);
+    x86_rr(&mut *code, 57, -1, X86_R10, X86_R9);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "sc_diff");
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "sc_loop");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "sc_diff");
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 1);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "sc_ret");
+    x86_mov_imm32_reg(&mut *code, X86_RAX, -1);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "sc_len");
+    x86_rr(&mut *code, 57, -1, X86_RDX, X86_RCX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "sc_eq");
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 1);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "sc_ret");
+    x86_mov_imm32_reg(&mut *code, X86_RAX, -1);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "sc_eq");
+    let bs1 = vec![49, 192];
+    x86_raw(&mut *code, &bs1);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "sc_ret");
+    x86_ret(&mut *code);
+}
+
+// v1.1 (DOGFOOD item 3): `ferra_str_lower` / `ferra_str_upper`
+// (src ptr in `%rdi`): a fresh `String` with ASCII letters
+// mapped to lower/upper case; non-ASCII bytes pass through
+// unchanged. `lo`/`hi` bound the source range, `adj_ext` is
+// the 0x83 group extension (0 = add 32, 5 = sub 32).
+pub fn runtime_str_case(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>, name: &str, lp: &str, st: &str, dn: &str, lo_b: i32, hi_b: i32, adj_ext: i32) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, name);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, -8);
+    x86_push_reg(&mut *code, X86_RDI);
+    x86_push_reg(&mut *code, X86_RAX);
+    x86_mem_base(&mut *code, 141, -1, X86_RDI, X86_RAX, 8);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
+    x86_pop_reg(&mut *code, X86_RCX);
+    x86_pop_reg(&mut *code, X86_RSI);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_oom");
+    x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RAX, 0);
+    x86_mem_base(&mut *code, 141, -1, X86_R10, X86_RAX, 8);
+    // Note: the source stays in %rsi — `movzbq_indexed` only
+    // supports low base registers, so it reads `(%rsi,%rax)`.
+    let bs0 = vec![49, 192];
+    x86_raw(&mut *code, &bs0);
+    x86_local_add(&mut *ln, &mut *lo, &*code, lp);
+    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, dn);
+    x86_movzbq_indexed(&mut *code, X86_R8, X86_RSI);
+    x86_imm8_reg(&mut *code, 7, X86_R8, lo_b);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, st);
+    x86_imm8_reg(&mut *code, 7, X86_R8, hi_b);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, st);
+    x86_imm8_reg(&mut *code, adj_ext, X86_R8, 32);
+    x86_local_add(&mut *ln, &mut *lo, &*code, st);
+    let bs1 = vec![69, 136, 4, 2];
+    x86_raw(&mut *code, &bs1);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, lp);
+    x86_local_add(&mut *ln, &mut *lo, &*code, dn);
+    x86_rr(&mut *code, 137, -1, X86_R10, X86_RAX);
+    x86_ret(&mut *code);
+}
+
+// v1.1 (DOGFOOD item 3): `ferra_char_lower` /
+// `ferra_char_upper` (code point in `%rdi`): the ASCII case
+// mapping, or the input unchanged.
+pub fn runtime_char_case(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>, name: &str, dn: &str, lo_b: i32, hi_b: i32, adj_ext: i32) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, name);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX);
+    x86_imm8_reg(&mut *code, 7, X86_RAX, lo_b);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, dn);
+    x86_imm8_reg(&mut *code, 7, X86_RAX, hi_b);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, dn);
+    x86_imm8_reg(&mut *code, adj_ext, X86_RAX, 32);
+    x86_local_add(&mut *ln, &mut *lo, &*code, dn);
+    x86_ret(&mut *code);
+}
+
 // A panic helper: write `len` bytes of `data` to stderr,
 // then exit 101.
 pub fn runtime_panic(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>, sym: &str, data: &str, len: i32) {
@@ -1275,6 +1373,11 @@ pub fn runtime_emit(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, f
     runtime_write_bool(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_write_str(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_str_eq(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_str_cmp(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_str_case(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_str_lower", "sl_loop", "sl_store", "sl_done", 65, 90, 0);
+    runtime_str_case(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_str_upper", "su_loop", "su_store", "su_done", 97, 122, 5);
+    runtime_char_case(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_char_lower", "cl_done", 65, 90, 0);
+    runtime_char_case(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_char_upper", "cu_done", 97, 122, 5);
     runtime_panic(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_panic_divzero", ".Lferra_divzero", 26);
     runtime_string_from(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_box_new(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);

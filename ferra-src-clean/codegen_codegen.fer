@@ -281,6 +281,68 @@ pub fn codegen_emit_call(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i3
 // ---------- binary operations ----------
 
 pub fn codegen_emit_bin(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, dest: i32, op: i32, lhs: i32, rhs: i32) {
+    // v1.1 (floats): f64 arithmetic in %xmm0/%xmm1.
+    // addsd/subsd/mulsd/divsd %xmm1, %xmm0: F2 0F <op> C1.
+    if op == IR_BIN_FADD || op == IR_BIN_FSUB || op == IR_BIN_FMUL || op == IR_BIN_FDIV {
+        let mut opcode = 88;
+        if op == IR_BIN_FSUB {
+            opcode = 92;
+        }
+        if op == IR_BIN_FMUL {
+            opcode = 89;
+        }
+        if op == IR_BIN_FDIV {
+            opcode = 94;
+        }
+        x86_movsd_slot_to_xmm(&mut *code, 0, lhs);
+        x86_movsd_slot_to_xmm(&mut *code, 1, rhs);
+        let bs = vec![242, 15, opcode, 193];
+        x86_raw(&mut *code, &bs);
+        x86_movsd_xmm_to_slot(&mut *code, 0, dest);
+        return;
+    }
+    // v1.1 (floats): `ucomisd %xmm1, %xmm0` (66 0F 2E C1)
+    // sets PF=1 when unordered (NaN); the primary condition
+    // is combined with `setnp` (NaN comparisons are false)
+    // or `setp` for `!=` (NaN != x is true).
+    // `and/or %cl, %al` is 20/08 C8; `movzbq %al, %rax`
+    // is 48 0F B6 C0.
+    if op == IR_BIN_FEQ || op == IR_BIN_FNE || op == IR_BIN_FLT || op == IR_BIN_FLE || op == IR_BIN_FGT || op == IR_BIN_FGE {
+        let mut setcc = 148;
+        let mut setpf = 155;
+        let mut combine = 32;
+        if op == IR_BIN_FNE {
+            setcc = 149;
+            setpf = 154;
+            combine = 8;
+        }
+        if op == IR_BIN_FLT {
+            setcc = 146;
+        }
+        if op == IR_BIN_FLE {
+            setcc = 150;
+        }
+        if op == IR_BIN_FGT {
+            setcc = 151;
+        }
+        if op == IR_BIN_FGE {
+            setcc = 147;
+        }
+        x86_movsd_slot_to_xmm(&mut *code, 0, lhs);
+        x86_movsd_slot_to_xmm(&mut *code, 1, rhs);
+        let bs = vec![102, 15, 46, 193];
+        x86_raw(&mut *code, &bs);
+        let bs2 = vec![15, setcc, 192];
+        x86_raw(&mut *code, &bs2);
+        let bs3 = vec![15, setpf, 193];
+        x86_raw(&mut *code, &bs3);
+        let bs4 = vec![combine, 200];
+        x86_raw(&mut *code, &bs4);
+        let bs5 = vec![72, 15, 182, 192];
+        x86_raw(&mut *code, &bs5);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
     if op == IR_BIN_ADD || op == IR_BIN_SUB || op == IR_BIN_MUL || op == IR_BIN_BITAND || op == IR_BIN_BITOR || op == IR_BIN_BITXOR {
         let mut op1 = 3;
         let mut op2 = -1;
@@ -359,6 +421,13 @@ pub fn codegen_emit_bin(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32
         x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
         return;
     }
+    if op == IR_BIN_STRCMP {
+        x86_mov_slot_to_reg(&mut *code, lhs, X86_RDI);
+        x86_mov_slot_to_reg(&mut *code, rhs, X86_RSI);
+        x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_str_cmp");
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
     // StrEq / StrNe.
     x86_mov_slot_to_reg(&mut *code, lhs, X86_RDI);
     x86_mov_slot_to_reg(&mut *code, rhs, X86_RSI);
@@ -386,6 +455,36 @@ pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i
         x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
         return;
     }
+    // v1.1 (floats): the bit pattern goes straight into the
+    // slot as an integer — no rodata pool needed.
+    if kind == IR_FLOATCONST {
+        x86_mov_imm64_reg(&mut *code, X86_RAX, a);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_INTTOFLOAT {
+        x86_cvtsi2sd_slot_to_xmm(&mut *code, 0, a);
+        x86_movsd_xmm_to_slot(&mut *code, 0, dest);
+        return;
+    }
+    if kind == IR_FLOATTOINT {
+        x86_movsd_slot_to_xmm(&mut *code, 0, a);
+        // cvttsd2si %rax, %xmm0: F2 48 0F 2C C0
+        let bs = vec![242, 72, 15, 44, 192];
+        x86_raw(&mut *code, &bs);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_FLOATTOFLOAT {
+        // `as f32`: round to single precision, then widen back.
+        x86_movsd_slot_to_xmm(&mut *code, 0, a);
+        let bs = vec![242, 15, 90, 192];
+        x86_raw(&mut *code, &bs);
+        let bs2 = vec![243, 15, 90, 192];
+        x86_raw(&mut *code, &bs2);
+        x86_movsd_xmm_to_slot(&mut *code, 0, dest);
+        return;
+    }
     if kind == IR_STRCONST {
         let label = format!(".Lstr{}", a);
         x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RAX, &label);
@@ -404,6 +503,20 @@ pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i
         return;
     }
     if kind == IR_UN {
+        if a == IR_UN_NEGFLOAT {
+            // `-x` flips the sign bit (so `-0.0` is -0.0, not
+            // +0.0 as `0.0 - x` would give).
+            // movq %xmm1, %rax: 66 48 0F 6E C8; xorpd
+            // %xmm1, %xmm0: 66 0F EF C1.
+            x86_movsd_slot_to_xmm(&mut *code, 0, b);
+            x86_mov_imm64_reg(&mut *code, X86_RAX, 1 << 63);
+            let bs = vec![102, 72, 15, 110, 200];
+            x86_raw(&mut *code, &bs);
+            let bs2 = vec![102, 15, 239, 193];
+            x86_raw(&mut *code, &bs2);
+            x86_movsd_xmm_to_slot(&mut *code, 0, dest);
+            return;
+        }
         x86_mov_slot_to_reg(&mut *code, b, X86_RAX);
         if a == IR_UN_NEG {
             x86_reg_op(&mut *code, 247, -1, 3, X86_RAX);
@@ -830,7 +943,7 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
     let mut ri = 0;
     while ri < ir_ins_count(&ins) {
         let k = ir_ins_kind(&ins, ri);
-        if k < 0 || k > IR_EXIT {
+        if k < 0 || k > IR_FLOATTOFLOAT {
             let msg = format!("unsupported IR instruction kind {}", k);
             return codegen_result_err(msg, "".to_string(), 0, 1);
         }

@@ -1021,6 +1021,103 @@ mod tests {
     }
 
     #[test]
+    fn e2e_threads_spawn() {
+        // v1.2: spawn one thread, join it, get the return value.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/threads_spawn.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "5050\n");
+    }
+
+    #[test]
+    fn e2e_threads_parallel() {
+        // v1.2: four threads each sum a quarter of 1..=100; the
+        // joined partial sums must be exactly 5050.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/threads_parallel.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "5050\n");
+    }
+
+    #[test]
+    fn e2e_threads_mutex() {
+        // v1.2: four threads x 1000 `Mutex<i32>` increments must
+        // be exactly 4000 — no lost updates.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/threads_mutex.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "4000\n");
+    }
+
+    #[test]
+    fn e2e_threads_detach() {
+        // v1.2: dropping a `JoinHandle` without joining detaches
+        // the thread; `main` returning ends the process with 0.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/threads_detach.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "main done\n");
+    }
+
+    #[test]
+    fn e2e_threads_spawn_asm() {
+        // Same spawn/join fixture through the v0.1 `--emit-asm`
+        // path: the asm-text runtime helpers in `codegen.rs` must
+        // match `elf.rs`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/threads_spawn.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "5050\n");
+    }
+
+    #[test]
+    fn e2e_threads_mutex_asm() {
+        // Same mutex fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/threads_mutex.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "4000\n");
+    }
+
+    #[test]
+    fn e2e_threads_rejected() {
+        // v1.2: the borrow checker / type checker reject borrowed
+        // values, non-Send values and oversized values at thread
+        // boundaries, a second lock while a guard is live, and a
+        // second join of a moved handle — with exact messages.
+        check_fails_with(
+            "fn worker(r: &mut i32) -> i32 { *r += 1; return *r; }\nfn main() { let mut v = 41; let h = std::thread::spawn(worker, &mut v); println!(\"{}\", h.join()); }",
+            "cannot send a borrowed value to another thread: type `&mut i32` contains a reference",
+        );
+        check_fails_with(
+            "fn worker(g: MutexGuard<i32>) -> i32 { return *g; }\nfn main() { let m = Mutex::new(7); let g = m.lock(); let h = std::thread::spawn(worker, g); println!(\"{}\", h.join()); }",
+            "type `MutexGuard<i32>` is not Send and cannot be sent to another thread",
+        );
+        check_fails_with(
+            "struct Point { x: i32, y: i32, }\nfn worker(p: Point) -> i32 { return p.x + p.y; }\nfn main() { let p = Point { x: 1, y: 2 }; let h = std::thread::spawn(worker, p); println!(\"{}\", h.join()); }",
+            "type `Point` cannot be sent to another thread: only single-slot values can cross a thread boundary",
+        );
+        check_fails_with(
+            "fn main() { let h = std::thread::spawn(nope, 1); println!(\"{}\", h.join()); }",
+            "thread function `nope` not found",
+        );
+        check_fails_with(
+            "fn main() { let m = Mutex::new(0); let g = m.lock(); let g2 = m.lock(); println!(\"{}\", *g); }",
+            "cannot use `m` because it is mutably borrowed",
+        );
+        check_fails_with(
+            "fn worker(x: i32) -> i32 { return x + 1; }\nfn main() { let h = std::thread::spawn(worker, 41); let a = h.join(); let b = h.join(); println!(\"{} {}\", a, b); }",
+            "use of moved value `h`",
+        );
+    }
+
+    #[test]
     fn e2e_fs_write() {
         // B0b: `std::fs::write` / `write_bytes` /
         // `set_executable` write real files; the test runs the

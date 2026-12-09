@@ -1,0 +1,8 @@
+trait Shout {
+    fn shout(&self) -> String;
+    fn whisper(&self) -> String;
+}
+impl Shout for i32 {
+    fn shout(&self) -> String { return self.to_string(); }
+}
+fn main() {}

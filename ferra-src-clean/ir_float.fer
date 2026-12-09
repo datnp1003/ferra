@@ -1,0 +1,484 @@
+// ir/float.fer  (v1.1 Phase F)
+//
+// Decimal literal -> f64 bit pattern, in pure integer
+// arithmetic. The compiler source itself uses only the v1.0
+// language subset (no float literals, no traits, no generic
+// methods), so this conversion cannot use floating-point
+// arithmetic at all: it builds the IEEE 754 bit pattern
+// (as a 64-bit slot value, possibly negative) from the
+// literal text with big integers, and `ir_lower.fer` emits
+// it as an `IR_FLOATCONST`.
+//
+// ALGORITHM (exactly rounded, no table): parse the literal
+// into significant decimal digits `D` (a big integer) and a
+// decimal exponent `e`, so the value is `D * 10^e`.
+//   * e >= 0: `M = D * 5^e`, value = `M * 2^e` — take the top
+//     53 bits of `M`, round-half-even with the dropped bits
+//     (guard + sticky), assemble exponent + mantissa.
+//   * e < 0: value = `D / 10^k` (`k = -e`). No exact
+//     `M * 2^e` form exists (a dyadic rational cannot
+//     represent `D / 10^k` in general), so binary-search the
+//     53-bit significand (and the exponent, from a
+//     `log2(10)` estimate adjusted by exact comparisons).
+//     Each comparison `m * 2^j <= value` is decided exactly
+//     as a big-integer comparison: `m * 5^k * 2^(j+k) <= D`,
+//     with `m * 5^k` computed by two 32-bit multiplies.
+//     Rounding uses the exact midpoint comparison, so ties
+//     round to even.
+// Big integers are base-2^16 limbs (`Vec<i32>`,
+// little-endian), so every intermediate product fits in a
+// signed 64-bit slot: limb (16 bits) * multiplier (32 bits)
+// is at most 48 bits. `1 << 32` / `1 << 52` / `1 << 53`
+// are computed by shift, never written as literals: an
+// unsuffixed literal must fit in `i32`, and `i64`-suffixed
+// literals are rejected by the Ferra lowerer's
+// `ir_parse_int_lit`.
+//
+// Early exits (before any big-int work): with `d`
+// significant digits, the value lies in
+// `[10^(d-1+e), 10^(d+e))`, so `d-1+e >= 309` is `+inf`
+// and `d+e <= -324` is `0`.
+
+// Multiply the big integer `limbs` by a small int `m`
+// (`m <= 10`), in place.
+fn fbits_mul_small(limbs: &mut Vec<i32>, m: i32) {
+    let mut carry = 0;
+    let mut i = 0;
+    while i < limbs.len() {
+        let t = limbs[i] * m + carry;
+        limbs[i] = t - (t / 65536) * 65536;
+        carry = t / 65536;
+        i += 1;
+    }
+    while carry > 0 {
+        limbs.push(carry - (carry / 65536) * 65536);
+        carry = carry / 65536;
+    }
+}
+
+// Add a small int `d` (`d <= 9`) to the big integer `limbs`,
+// in place.
+fn fbits_add_small(limbs: &mut Vec<i32>, d: i32) {
+    let mut carry = d;
+    let mut i = 0;
+    while carry > 0 {
+        if i >= limbs.len() {
+            limbs.push(0);
+        }
+        let t = limbs[i] + carry;
+        limbs[i] = t - (t / 65536) * 65536;
+        carry = t / 65536;
+        i += 1;
+    }
+}
+
+// Effective limb count (trailing zero limbs ignored).
+fn fbits_len(limbs: &Vec<i32>) -> i32 {
+    let mut n = limbs.len();
+    while n > 0 && limbs[n - 1] == 0 {
+        n -= 1;
+    }
+    return n;
+}
+
+// Bit length of the big integer (0 when it is zero).
+fn fbits_bitlen(limbs: &Vec<i32>) -> i32 {
+    let n = fbits_len(limbs);
+    if n == 0 {
+        return 0;
+    }
+    let mut top = limbs[n - 1];
+    let mut b = 0;
+    while top > 0 {
+        top = top / 2;
+        b += 1;
+    }
+    return (n - 1) * 16 + b;
+}
+
+// Compare two big integers: -1, 0 or 1.
+fn fbits_cmp(a: &Vec<i32>, b: &Vec<i32>) -> i32 {
+    let na = fbits_len(a);
+    let nb = fbits_len(b);
+    if na != nb {
+        if na > nb {
+            return 1;
+        }
+        return -1;
+    }
+    let mut i = na - 1;
+    while i >= 0 {
+        if a[i] != b[i] {
+            if a[i] > b[i] {
+                return 1;
+            }
+            return -1;
+        }
+        i -= 1;
+    }
+    return 0;
+}
+
+// Shift a big integer left by `shift` bits (new limbs).
+fn fbits_shl(limbs: &Vec<i32>, shift: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let words = shift / 16;
+    let bits = shift - words * 16;
+    let mut i = 0;
+    while i < words {
+        out.push(0);
+        i += 1;
+    }
+    let mut carry = 0;
+    let mut j = 0;
+    while j < limbs.len() {
+        let t = limbs[j] * (1 << bits) + carry;
+        out.push(t - (t / 65536) * 65536);
+        carry = t / 65536;
+        j += 1;
+    }
+    if carry > 0 {
+        out.push(carry);
+    }
+    return out;
+}
+
+// Shift a big integer right by `shift` bits (new limbs;
+// dropped low limbs are gone).
+fn fbits_shr(limbs: &Vec<i32>, shift: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let words = shift / 16;
+    let bits = shift - words * 16;
+    let mut i = words;
+    while i < limbs.len() {
+        let mut v = limbs[i] >> bits;
+        if bits > 0 && i + 1 < limbs.len() {
+            let nxt = limbs[i + 1];
+            let lo = nxt - ((nxt >> bits) << bits);
+            v = v + (lo << (16 - bits));
+        }
+        out.push(v);
+        i += 1;
+    }
+    return out;
+}
+
+// Bit `idx` of the big integer (0 or 1).
+fn fbits_bit(limbs: &Vec<i32>, idx: i32) -> i32 {
+    let w = idx / 16;
+    if w >= limbs.len() {
+        return 0;
+    }
+    let b = idx - w * 16;
+    return (limbs[w] >> b) & 1;
+}
+
+// 1 when any bit below `idx` is set, else 0 (the sticky bit).
+fn fbits_any_below(limbs: &Vec<i32>, idx: i32) -> i32 {
+    let w = idx / 16;
+    let b = idx - w * 16;
+    let mut i = 0;
+    while i < w {
+        if i < limbs.len() && limbs[i] != 0 {
+            return 1;
+        }
+        i += 1;
+    }
+    if w < limbs.len() && b > 0 {
+        let hi = limbs[w] >> b;
+        let lo = limbs[w] - (hi << b);
+        if lo != 0 {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The big integer's value mod 2^64 (low four limbs).
+fn fbits_low64(limbs: &Vec<i32>) -> i32 {
+    let mut v = 0;
+    if limbs.len() > 0 {
+        v = limbs[0];
+    }
+    if limbs.len() > 1 {
+        v = v + limbs[1] * (1 << 16);
+    }
+    if limbs.len() > 2 {
+        v = v + limbs[2] * (1 << 32);
+    }
+    if limbs.len() > 3 {
+        v = v + limbs[3] * (1 << 48);
+    }
+    return v;
+}
+
+// Multiply a big integer by a 32-bit int `m` (new limbs).
+// `m` is non-negative and below 2^32, so each step's
+// product is below 2^49 and the carry below 2^33.
+fn fbits_mul_32(limbs: &Vec<i32>, m: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut carry = 0;
+    let mut i = 0;
+    while i < limbs.len() {
+        let t = limbs[i] * m + carry;
+        out.push(t - (t / 65536) * 65536);
+        carry = t / 65536;
+        i += 1;
+    }
+    while carry > 0 {
+        out.push(carry - (carry / 65536) * 65536);
+        carry = carry / 65536;
+    }
+    return out;
+}
+
+// `dst += src << (word_shift * 16)`, in place.
+fn fbits_add_shl(dst: &mut Vec<i32>, src: &Vec<i32>, word_shift: i32) {
+    let mut carry = 0;
+    let mut i = 0;
+    while i < src.len() {
+        let idx = i + word_shift;
+        while dst.len() <= idx {
+            dst.push(0);
+        }
+        let t = dst[idx] + src[i] + carry;
+        dst[idx] = t - (t / 65536) * 65536;
+        carry = t / 65536;
+        i += 1;
+    }
+    let mut idx = src.len() + word_shift;
+    while carry > 0 {
+        while dst.len() <= idx {
+            dst.push(0);
+        }
+        let t = dst[idx] + carry;
+        dst[idx] = t - (t / 65536) * 65536;
+        carry = t / 65536;
+        idx += 1;
+    }
+}
+
+// Multiply a big integer by `m` (`0 <= m < 2^54`), split
+// into two 32-bit multiplies (new limbs).
+fn fbits_mul_53(m: i32, p: &Vec<i32>) -> Vec<i32> {
+    let p32 = 1 << 32;
+    let a = m - (m / p32) * p32;
+    let b = m / p32;
+    let mut out = fbits_mul_32(p, a);
+    if b > 0 {
+        let hi = fbits_mul_32(p, b);
+        fbits_add_shl(&mut out, &hi, 2);
+    }
+    return out;
+}
+
+// Compare the candidate `m * 2^j` against the value
+// `D / 10^k` (the `e < 0` case): -1, 0 or 1. Exact:
+// `m * 2^j <= D / (2^k * 5^k)` iff
+// `m * 5^k * 2^(j+k) <= D`; with `s = j + k`, the left
+// side is `(m * 5^k) << s` for `s >= 0`, and `m * 5^k`
+// against `D << -s` for `s < 0`.
+fn fbits_cmp_candidate(m: i32, j: i32, d: &Vec<i32>, p5: &Vec<i32>, k: i32) -> i32 {
+    let x = fbits_mul_53(m, p5);
+    let s = j + k;
+    if s >= 0 {
+        let xs = fbits_shl(&x, s);
+        return fbits_cmp(&xs, d);
+    }
+    let ds = fbits_shl(d, 0 - s);
+    return fbits_cmp(&x, &ds);
+}
+
+// The `e >= 0` case: value = `M * 2^e` with `M = D * 5^e`.
+// Direct bit extraction + round-half-even.
+fn fbits_from_e_pos(dlimbs: &Vec<i32>, e: i32) -> i32 {
+    let mut m: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < dlimbs.len() {
+        m.push(dlimbs[i]);
+        i += 1;
+    }
+    let mut k = 0;
+    while k < e {
+        fbits_mul_small(&mut m, 5);
+        k += 1;
+    }
+    let l = fbits_bitlen(&m);
+    let mut ex = l - 1 + e;
+    if ex > 1023 {
+        return 2047 << 52;
+    }
+    let shift = l - 53;
+    let mut q = 0;
+    let mut guard = 0;
+    let mut sticky = 0;
+    if shift >= 0 {
+        let qs = fbits_shr(&m, shift);
+        q = fbits_low64(&qs);
+        if shift > 0 {
+            guard = fbits_bit(&m, shift - 1);
+            sticky = fbits_any_below(&m, shift - 1);
+        }
+    } else {
+        let qs = fbits_shl(&m, 0 - shift);
+        q = fbits_low64(&qs);
+    }
+    if guard == 1 && (sticky == 1 || q % 2 == 1) {
+        q += 1;
+        if q == 1 << 53 {
+            q = 1 << 52;
+            ex += 1;
+        }
+    }
+    if ex > 1023 {
+        return 2047 << 52;
+    }
+    let exp_field = ex + 1023;
+    let mantissa = q - (1 << 52);
+    return (exp_field << 52) | mantissa;
+}
+
+// The `e < 0` case: value = `D / 10^k` (`k = -e`).
+// Binary-search the significand with exact comparisons.
+fn fbits_from_e_neg(dlimbs: &Vec<i32>, e: i32, d: i32) -> i32 {
+    let k = 0 - e;
+    let mut p5: Vec<i32> = Vec::new();
+    p5.push(1);
+    let mut t = 0;
+    while t < k {
+        fbits_mul_small(&mut p5, 5);
+        t += 1;
+    }
+    // Binary-exponent estimate: `log2(10) ~= 3.3219`, then
+    // adjust with exact comparisons until
+    // `2^ex <= value < 2^(ex+1)`.
+    let num = (d - 1 - k) * 33219;
+    let mut ex = num / 10000;
+    if num < 0 && num % 10000 != 0 {
+        ex -= 1;
+    }
+    while fbits_cmp_candidate(1, ex, dlimbs, &p5, k) > 0 {
+        ex -= 1;
+    }
+    while fbits_cmp_candidate(1, ex + 1, dlimbs, &p5, k) <= 0 {
+        ex += 1;
+    }
+    if ex >= -1022 {
+        // Normal: binary-search m in [2^52, 2^53), the
+        // largest m with `m * 2^(ex-52) <= value`.
+        let mut lo = 1 << 52;
+        let mut hi = 1 << 53;
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if fbits_cmp_candidate(mid, ex - 52, dlimbs, &p5, k) <= 0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut m = lo;
+        // Round against the exact midpoint
+        // `(2m+1) * 2^(ex-53)`: below it round up, exactly
+        // on it round to even.
+        let c = fbits_cmp_candidate(2 * m + 1, ex - 53, dlimbs, &p5, k);
+        if c < 0 || (c == 0 && m % 2 == 1) {
+            m += 1;
+            if m == 1 << 53 {
+                m = 1 << 52;
+                ex += 1;
+            }
+        }
+        if ex > 1023 {
+            return 2047 << 52;
+        }
+        let exp_field = ex + 1023;
+        let mantissa = m - (1 << 52);
+        return (exp_field << 52) | mantissa;
+    }
+    // Subnormal: binary-search q in [0, 2^52), the largest
+    // q with `q * 2^-1074 <= value`, then round against
+    // the midpoint `(2q+1) * 2^-1075`.
+    let mut lo = 0;
+    let mut hi = 1 << 52;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if fbits_cmp_candidate(mid, -1074, dlimbs, &p5, k) <= 0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut q = lo;
+    let c = fbits_cmp_candidate(2 * q + 1, -1075, dlimbs, &p5, k);
+    if c < 0 || (c == 0 && q % 2 == 1) {
+        q += 1;
+    }
+    if q == 1 << 52 {
+        // Rounded up to the smallest normal.
+        return 1 << 52;
+    }
+    return q;
+}
+
+// Parse a float literal's text (digits, `_` separators,
+// `.`, and an `f32`/`f64` suffix) into the f64 bit
+// pattern, as a 64-bit slot value (possibly negative).
+pub fn ir_parse_float_bits(text: &str) -> i32 {
+    let mut digs: Vec<i32> = Vec::new();
+    let mut frac = 0;
+    let mut seen_dot = false;
+    let mut i = 0;
+    let n = text.len();
+    while i < n {
+        let c = text[i];
+        if c == '_' {
+            i += 1;
+        } else if c == '.' {
+            seen_dot = true;
+            i += 1;
+        } else if c >= '0' && c <= '9' {
+            digs.push(c - 48);
+            if seen_dot {
+                frac += 1;
+            }
+            i += 1;
+        } else {
+            // Suffix (`f32`/`f64`) or anything else: stop.
+            i = n;
+        }
+    }
+    // Strip leading zeros (they change neither D nor e).
+    let mut lead = 0;
+    while lead < digs.len() && digs[lead] == 0 {
+        lead += 1;
+    }
+    // Strip trailing zeros; each one raises e by 1.
+    let mut e = 0 - frac;
+    let mut last = digs.len();
+    while last > lead && digs[last - 1] == 0 {
+        last -= 1;
+        e += 1;
+    }
+    if last <= lead {
+        return 0;
+    }
+    let mut dlimbs: Vec<i32> = Vec::new();
+    dlimbs.push(0);
+    let mut di = lead;
+    while di < last {
+        fbits_mul_small(&mut dlimbs, 10);
+        fbits_add_small(&mut dlimbs, digs[di]);
+        di += 1;
+    }
+    let d = last - lead;
+    if d - 1 + e >= 309 {
+        return 2047 << 52;
+    }
+    if d + e <= -324 {
+        return 0;
+    }
+    if e >= 0 {
+        return fbits_from_e_pos(&dlimbs, e);
+    }
+    return fbits_from_e_neg(&dlimbs, e, d);
+}

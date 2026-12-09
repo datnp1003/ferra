@@ -300,6 +300,7 @@ fn main() -> i32 {
     if expect_ok("tests/string_methods.fer".to_string(), "valid-string-methods") { passed += 1; } else { failed += 1; }
     if expect_ok("tests/impl_methods.fer".to_string(), "valid-impl-methods") { passed += 1; } else { failed += 1; }
     if expect_ok("tests/generics.fer".to_string(), "valid-generics") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/traits.fer".to_string(), "valid-traits") { passed += 1; } else { failed += 1; }
     if expect_ok("tests/ownership.fer".to_string(), "valid-ownership") { passed += 1; } else { failed += 1; }
 
     // ProgramInfo spot-checks.
@@ -343,6 +344,10 @@ fn main() -> i32 {
     if expect_err("ferra-src/typecheck_cases/unknown_fn.fer".to_string(), "unknown function `nosuchfn`", 3, "synth-unknown-fn") { passed += 1; } else { failed += 1; }
     if expect_err("ferra-src/typecheck_cases/wrong_arg_count.fer".to_string(), "function `add` takes 2 argument(s), got 1", 7, "synth-wrong-arg-count") { passed += 1; } else { failed += 1; }
     if expect_err("ferra-src/typecheck_cases/wrong_arg_type.fer".to_string(), "argument to `add` has wrong type: expected `i32`, found `&str`", 7, "synth-wrong-arg-type") { passed += 1; } else { failed += 1; }
+    // v1.1 traits: ambiguous method (two traits, one type) and
+    // an unknown trait in a bound.
+    if expect_err("ferra-src/typecheck_cases/trait_ambiguous.fer".to_string(), "method `a` is ambiguous for type `i32`: it is provided by traits A, B — v1.1 has no qualified-call syntax to disambiguate", 5, "synth-trait-ambiguous") { passed += 1; } else { failed += 1; }
+    if expect_err("ferra-src/typecheck_cases/trait_unknown_bound.fer".to_string(), "unknown trait `Nope` in bound of type parameter `T`", 1, "synth-trait-unknown-bound") { passed += 1; } else { failed += 1; }
     if expect_err("ferra-src/typecheck_cases/if_not_bool.fer".to_string(), "`if` condition must be `bool`, found `i32`", 3, "synth-if-not-bool") { passed += 1; } else { failed += 1; }
     if expect_err("ferra-src/typecheck_cases/return_mismatch.fer".to_string(), "return type mismatch: expected `i32`, found `&str`", 3, "synth-return-mismatch") { passed += 1; } else { failed += 1; }
     if expect_err("ferra-src/typecheck_cases/no_field.fer".to_string(), "struct `Point` has no field `z`", 6, "synth-no-field") { passed += 1; } else { failed += 1; }

@@ -1,0 +1,19 @@
+fn range_sum(k: i32) -> i32 {
+    let mut s = 0;
+    let mut i = k * 25 + 1;
+    let end = (k + 1) * 25;
+    while i <= end {
+        s += i;
+        i += 1;
+    }
+    return s;
+}
+
+fn main() {
+    let h0 = std::thread::spawn(range_sum, 0);
+    let h1 = std::thread::spawn(range_sum, 1);
+    let h2 = std::thread::spawn(range_sum, 2);
+    let h3 = std::thread::spawn(range_sum, 3);
+    let total = h0.join() + h1.join() + h2.join() + h3.join();
+    println!("{}", total);
+}

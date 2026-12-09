@@ -9,7 +9,12 @@
 // Oracle snapshots live in `ferra-src/ir_oracle/` (generated
 // with `ferra check <file> --dump-ir` on the frozen Rust
 // compiler; each file ends with the trailing `ok: ...` line,
-// which is stripped before comparing).
+// which is stripped before comparing). The float prelude fn
+// (`__ferra_f64_to_string`) is stripped from BOTH sides
+// before comparing (see `strip_prelude_fn`): the Rust oracle
+// builds its float literals as `FloatConst` bit patterns,
+// while the Ferra lowerer constructs them at runtime — the
+// documented Phase F deviation.
 //
 // Known systematic difference (see the header of
 // `ir_lower.fer`): `tests/hashmap.fer` does NOT match the
@@ -26,6 +31,65 @@ mod expand_expand;
 mod borrowck_borrowck;
 mod ir_lower;
 mod ir_opt;
+
+// Remove the `fn __ferra_f64_to_string(...)` block from a
+// printed IR text (from its `fn ` header line to the next
+// `fn ` header line, or to the end of the text). The prelude
+// fn is stripped from BOTH sides of an oracle comparison:
+// the Rust oracle builds float literals as `FloatConst` bit
+// patterns, while the Ferra lowerer constructs them at
+// runtime (`IntToFloat` + `FMul` / `FDiv`) — the documented
+// Phase F deviation (see the header of `ir_lower.fer`) —
+// so the two spellings of the same values can never match
+// byte-for-byte. Everything else (including the string
+// table, which both sides share) is compared exactly.
+fn strip_prelude_fn(s: &str) -> String {
+    let needle = "fn __ferra_f64_to_string(";
+    let n = s.len();
+    let m = needle.len();
+    // Find the needle.
+    let mut start = -1;
+    let mut i = 0;
+    while i + m <= n && start < 0 {
+        let mut ok = 1;
+        let mut j = 0;
+        while j < m {
+            if s[i + j] != needle[j] {
+                ok = 0;
+            }
+            j += 1;
+        }
+        if ok == 1 {
+            start = i;
+        }
+        i += 1;
+    }
+    if start < 0 {
+        return format!("{}", s);
+    }
+    // Find the next fn header after the prelude fn: the
+    // "\nfn " that starts it.
+    let mut end = n;
+    let mut k = start + m;
+    while k + 4 <= n && end == n {
+        if s[k] == '\n' && s[k + 1] == 'f' && s[k + 2] == 'n' && s[k + 3] == ' ' {
+            end = k + 1;
+        }
+        k += 1;
+    }
+    let mut out = String::from("");
+    let mut t = 0;
+    while t < start {
+        out.push(s[t]);
+        t += 1;
+    }
+    t = end;
+    while t < n {
+        out.push(s[t]);
+        t += 1;
+    }
+    return out;
+}
 
 // Strip the trailing `ok: ...` line from an oracle snapshot
 // (the file ends with a newline; the result keeps the newline
@@ -129,8 +193,9 @@ fn check_fixture(path: &str, oracle: &str, expected_diff: i32) -> i32 {
     if read_ok == 0 {
         return 2;
     }
-    let want = strip_ok_line(&snap);
-    if text == want {
+    let want = strip_prelude_fn(&strip_ok_line(&snap));
+    let got = strip_prelude_fn(&text);
+    if got == want {
         println!("PASS {}", path);
         return 0;
     }
@@ -192,7 +257,10 @@ fn main() -> i32 {
         fail += 1;
     } else {
         let opt = ir_optimise(&fr.prog);
-        let otext = ir_print(&opt);
+        // The prelude fn's float multiplications are not
+        // constant-foldable (see `ir_opt_binop_foldable`), so
+        // strip it before counting ` * ` in the user code.
+        let otext = strip_prelude_fn(&ir_print(&opt));
         let mut ok_fold = 0;
         if otext.contains("= 7") {
             ok_fold = 1;
@@ -246,6 +314,48 @@ fn main() -> i32 {
             pass += 1;
         } else {
             println!("FAIL mono: a monomorphised fn is missing from the IR");
+            fail += 1;
+        }
+    }
+
+    // Float lowering (v1.1 Phase F): `tests/floats.fer`
+    // lowers with float arithmetic (`* (f64)`, `+ (f64)`),
+    // int-to-float casts (`as f64`), float comparisons
+    // (`> (f64)`, `== (f64)`), and calls the prelude printer
+    // for `println!` / `.to_string()` on floats.
+    let fl = lower_fixture("tests/floats.fer".to_string());
+    if !fl.ok {
+        println!("FAIL float-lower: lower failed: {} at {}:{}:{}", fl.err_message, fl.err_file, fl.err_line, fl.err_col);
+        fail += 1;
+    } else {
+        let ftext = ir_print(&fl.prog);
+        let mut ok_float = 1;
+        if !ftext.contains(" * (f64) ") {
+            ok_float = 0;
+        }
+        if !ftext.contains(" + (f64) ") {
+            ok_float = 0;
+        }
+        if !ftext.contains(" as f64") {
+            ok_float = 0;
+        }
+        if !ftext.contains("> (f64)") {
+            ok_float = 0;
+        }
+        if !ftext.contains("== (f64)") {
+            ok_float = 0;
+        }
+        if !ftext.contains("fn __ferra_f64_to_string(") {
+            ok_float = 0;
+        }
+        if !ftext.contains("call __ferra_f64_to_string(") {
+            ok_float = 0;
+        }
+        if ok_float == 1 {
+            println!("PASS float-lower (FAdd/FMul/IntToFloat/FGt/FEq + prelude call)");
+            pass += 1;
+        } else {
+            println!("FAIL float-lower: a float instr or the prelude call is missing from the IR");
             fail += 1;
         }
     }

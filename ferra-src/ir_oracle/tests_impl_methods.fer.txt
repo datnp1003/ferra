@@ -1,4 +1,11 @@
 str .Lstr0 = "hello" (5 bytes)
+str .Lstr1 = "NaN" (3 bytes)
+str .Lstr2 = "inf" (3 bytes)
+str .Lstr3 = "-inf" (4 bytes)
+str .Lstr4 = "" (0 bytes)
+str .Lstr5 = "-" (1 bytes)
+str .Lstr6 = "-0" (2 bytes)
+str .Lstr7 = "0" (1 bytes)
 fn main() -> ():
     t0 = 21
     t1 = t0
@@ -106,5 +113,551 @@ fn __method_Box_i32_get(self: Box<int> in t0) -> int:
     t1 = *t0
     drop[Box] t0
     return t1
+fn __ferra_f64_to_string(x: f64 in t0) -> String:
+    t1 = t0 != (f64) t0
+    jump L3 if !t1
+    t2 = addr .Lstr1
+    t3 = String::from(t2)
+    return t3
+    jump L4
+  L3:
+  L4:
+    t4 = 0
+    t5 = f64(0x0)
+    t6 = t0 != (f64) t5
+    t7 = 0
+    jump L5 if !t6
+    t8 = f64(0x4000000000000000)
+    t9 = t0 / (f64) t8
+    t10 = t9 == (f64) t0
+    t7 = t10
+  L5:
+    jump L6 if !t7
+    t11 = f64(0x0)
+    t12 = t0 > (f64) t11
+    jump L8 if !t12
+    t13 = addr .Lstr2
+    t14 = String::from(t13)
+    return t14
+    jump L9
+  L8:
+  L9:
+    t15 = 0
+    t16 = addr .Lstr3
+    t17 = String::from(t16)
+    return t17
+    jump L7
+  L6:
+  L7:
+    t18 = 0
+    t19 = addr .Lstr4
+    t20 = String::from(t19)
+    t21 = t20
+    t22 = t0
+    t23 = f64(0x0)
+    t24 = t22 < (f64) t23
+    jump L10 if !t24
+    t25 = addr .Lstr5
+    t26 = String::from(t25)
+    drop[String] t21
+    t21 = t26
+    t27 = f64(0x0)
+    t28 = t27 - (f64) t22
+    t22 = t28
+    jump L11
+  L10:
+  L11:
+    t29 = 0
+    t30 = f64(0x0)
+    t31 = t22 == (f64) t30
+    jump L12 if !t31
+    t32 = f64(0x3ff0000000000000)
+    t33 = t32 / (f64) t22
+    t34 = f64(0x0)
+    t35 = t33 < (f64) t34
+    jump L14 if !t35
+    t36 = addr .Lstr6
+    t37 = String::from(t36)
+    drop[String] t21
+    return t37
+    jump L15
+  L14:
+  L15:
+    t38 = 0
+    t39 = addr .Lstr7
+    t40 = call ferra_str_concat(t21, t39)
+    drop[String] t21
+    return t40
+    jump L13
+  L12:
+  L13:
+    t41 = 0
+    t42 = t22
+    t43 = 0
+    t44 = t43
+  L16:
+    t45 = f64(0x4024000000000000)
+    t46 = t22 >= (f64) t45
+    jump L17 if !t46
+    t47 = f64(0x4024000000000000)
+    t48 = t22 / (f64) t47
+    t22 = t48
+    t49 = 1
+    t50 = t44 + t49
+    t44 = t50
+    jump L16
+  L17:
+    t51 = 0
+  L18:
+    t52 = f64(0x3ff0000000000000)
+    t53 = t22 < (f64) t52
+    jump L19 if !t53
+    t54 = f64(0x4024000000000000)
+    t55 = t22 * (f64) t54
+    t22 = t55
+    t56 = 1
+    t57 = t44 - t56
+    t44 = t57
+    jump L18
+  L19:
+    t58 = 0
+    t59 = Vec::new()
+    t60 = t59
+    t61 = 0
+    t62 = t61
+  L20:
+    t63 = 18
+    t64 = t62 < t63
+    jump L21 if !t64
+    t65 = t22 as i64
+    t66 = t65
+    t60.push(t66)
+    t67 = 0
+    t68 = t66 as f64
+    t69 = t22 - (f64) t68
+    t70 = f64(0x4024000000000000)
+    t71 = t69 * (f64) t70
+    t22 = t71
+    t72 = 1
+    t73 = t62 + t72
+    t62 = t73
+    jump L20
+  L21:
+    t74 = 0
+    t75 = 17
+    t76 = t75
+    t77 = 0
+    t78 = t77
+    t79 = 1
+    t80 = t79
+  L22:
+    t81 = 17
+    t82 = t80 <= t81
+    jump L23 if !t82
+    t83 = 17
+    t84 = t80 < t83
+    jump L24 if !t84
+    t85 = &t60[t80] (vec)
+    t86 = *t85
+    t87 = 5
+    t88 = t86 >= t87
+    t89 = t88
+    jump L25
+  L24:
+    t90 = 17
+    t91 = &t60[t90] (vec)
+    t92 = *t91
+    t93 = 5
+    t94 = t92 >= t93
+    t89 = t94
+  L25:
+    t95 = t89
+    t96 = f64(0x0)
+    t97 = t96
+    t98 = 0
+    t99 = t98
+  L26:
+    t100 = t99 < t80
+    jump L27 if !t100
+    t101 = f64(0x4024000000000000)
+    t102 = t97 * (f64) t101
+    t103 = &t60[t99] (vec)
+    t104 = *t103
+    t105 = t104 as f64
+    t106 = t102 + (f64) t105
+    t97 = t106
+    t107 = 1
+    t108 = t99 + t107
+    t99 = t108
+    jump L26
+  L27:
+    t109 = 0
+    jump L28 if !t95
+    t110 = f64(0x3ff0000000000000)
+    t111 = t97 + (f64) t110
+    t97 = t111
+    jump L29
+  L28:
+  L29:
+    t112 = 0
+    t113 = t44 - t80
+    t114 = 1
+    t115 = t113 + t114
+    t116 = t115
+  L30:
+    t117 = 0
+    t118 = t116 > t117
+    jump L31 if !t118
+    t119 = f64(0x4024000000000000)
+    t120 = t97 * (f64) t119
+    t97 = t120
+    t121 = 1
+    t122 = t116 - t121
+    t116 = t122
+    jump L30
+  L31:
+    t123 = 0
+  L32:
+    t124 = 0
+    t125 = t116 < t124
+    jump L33 if !t125
+    t126 = f64(0x4024000000000000)
+    t127 = t97 / (f64) t126
+    t97 = t127
+    t128 = 1
+    t129 = t116 + t128
+    t116 = t129
+    jump L32
+  L33:
+    t130 = 0
+    t131 = t97 == (f64) t42
+    jump L34 if !t131
+    t76 = t80
+    t78 = t95
+    jump L23
+    jump L35
+  L34:
+  L35:
+    t132 = 0
+    t133 = 1
+    t134 = t80 + t133
+    t80 = t134
+    jump L22
+  L23:
+    t135 = 0
+    t136 = 17
+    t137 = t76 == t136
+    t138 = 0
+    jump L36 if !t137
+    t139 = !t78
+    t138 = t139
+  L36:
+    jump L37 if !t138
+    t140 = 17
+    t141 = &t60[t140] (vec)
+    t142 = *t141
+    t143 = 5
+    t144 = t142 >= t143
+    t78 = t144
+    jump L38
+  L37:
+  L38:
+    t145 = 0
+    jump L39 if !t78
+    t146 = 1
+    t147 = t76 - t146
+    t148 = t147
+    t149 = 0
+    t150 = t149
+  L41:
+    t151 = !t150
+    jump L42 if !t151
+    t152 = &t60[t148] (vec)
+    t153 = *t152
+    t154 = 9
+    t155 = t153 < t154
+    jump L43 if !t155
+    t156 = &t60[t148] (vec)
+    t157 = *t156
+    t158 = 1
+    t159 = t157 + t158
+    t160 = &t60[t148] (vec)
+    *t160 = t159
+    t161 = 1
+    t150 = t161
+    jump L44
+  L43:
+    t162 = 0
+    t163 = &t60[t148] (vec)
+    *t163 = t162
+    t164 = 0
+    t165 = t148 == t164
+    jump L45 if !t165
+    t166 = 1
+    t167 = 0
+    t168 = &t60[t167] (vec)
+    *t168 = t166
+    t169 = 1
+    t170 = t44 + t169
+    t44 = t170
+    t171 = 1
+    t150 = t171
+    jump L46
+  L45:
+    t172 = 1
+    t173 = t148 - t172
+    t148 = t173
+    t174 = 0
+  L46:
+    t175 = 0
+  L44:
+    t176 = 0
+    jump L41
+  L42:
+    t177 = 0
+    jump L40
+  L39:
+  L40:
+    t178 = 0
+    t179 = 1
+    t180 = t76 - t179
+    t181 = t180
+  L47:
+    t182 = 0
+    t183 = t181 > t182
+    t184 = 0
+    jump L49 if !t183
+    t185 = &t60[t181] (vec)
+    t186 = *t185
+    t187 = 0
+    t188 = t186 == t187
+    t184 = t188
+  L49:
+    jump L48 if !t184
+    t189 = 1
+    t190 = t181 - t189
+    t181 = t190
+    jump L47
+  L48:
+    t191 = 0
+    t192 = addr .Lstr4
+    t193 = String::from(t192)
+    t194 = t193
+    t195 = -4
+    t196 = t44 >= t195
+    t197 = 0
+    jump L50 if !t196
+    t198 = 16
+    t199 = t44 <= t198
+    t197 = t199
+  L50:
+    jump L51 if !t197
+    t200 = 0
+    t201 = t44 >= t200
+    jump L53 if !t201
+    t202 = 0
+    t203 = t202
+  L55:
+    t204 = t203 <= t44
+    jump L56 if !t204
+    t205 = 48
+    t206 = &t60[t203] (vec)
+    t207 = *t206
+    t208 = t205 + t207
+    t209 = call ferra_string_from_char(t208)
+    t210 = call ferra_str_concat(t194, t209)
+    drop[String] t209
+    drop[String] t194
+    t194 = t210
+    t211 = 0
+    t212 = 1
+    t213 = t203 + t212
+    t203 = t213
+    jump L55
+  L56:
+    t214 = 0
+    t215 = t181 > t44
+    jump L57 if !t215
+    t216 = 46
+    t217 = call ferra_string_from_char(t216)
+    t218 = call ferra_str_concat(t194, t217)
+    drop[String] t217
+    drop[String] t194
+    t194 = t218
+    t219 = 0
+    t220 = 1
+    t221 = t44 + t220
+    t222 = t221
+  L59:
+    t223 = t222 <= t181
+    jump L60 if !t223
+    t224 = 48
+    t225 = &t60[t222] (vec)
+    t226 = *t225
+    t227 = t224 + t226
+    t228 = call ferra_string_from_char(t227)
+    t229 = call ferra_str_concat(t194, t228)
+    drop[String] t228
+    drop[String] t194
+    t194 = t229
+    t230 = 0
+    t231 = 1
+    t232 = t222 + t231
+    t222 = t232
+    jump L59
+  L60:
+    t233 = 0
+    jump L58
+  L57:
+  L58:
+    t234 = 0
+    jump L54
+  L53:
+    t235 = 48
+    t236 = call ferra_string_from_char(t235)
+    t237 = call ferra_str_concat(t194, t236)
+    drop[String] t236
+    drop[String] t194
+    t194 = t237
+    t238 = 0
+    t239 = 46
+    t240 = call ferra_string_from_char(t239)
+    t241 = call ferra_str_concat(t194, t240)
+    drop[String] t240
+    drop[String] t194
+    t194 = t241
+    t242 = 0
+    t243 = 1
+    t244 = t44 + t243
+    t245 = t244
+  L61:
+    t246 = 0
+    t247 = t245 < t246
+    jump L62 if !t247
+    t248 = 48
+    t249 = call ferra_string_from_char(t248)
+    t250 = call ferra_str_concat(t194, t249)
+    drop[String] t249
+    drop[String] t194
+    t194 = t250
+    t251 = 0
+    t252 = 1
+    t253 = t245 + t252
+    t245 = t253
+    jump L61
+  L62:
+    t254 = 0
+    t255 = 0
+    t256 = t255
+  L63:
+    t257 = t256 <= t181
+    jump L64 if !t257
+    t258 = 48
+    t259 = &t60[t256] (vec)
+    t260 = *t259
+    t261 = t258 + t260
+    t262 = call ferra_string_from_char(t261)
+    t263 = call ferra_str_concat(t194, t262)
+    drop[String] t262
+    drop[String] t194
+    t194 = t263
+    t264 = 0
+    t265 = 1
+    t266 = t256 + t265
+    t256 = t266
+    jump L63
+  L64:
+    t267 = 0
+  L54:
+    t268 = 0
+    jump L52
+  L51:
+    t269 = 48
+    t270 = 0
+    t271 = &t60[t270] (vec)
+    t272 = *t271
+    t273 = t269 + t272
+    t274 = call ferra_string_from_char(t273)
+    t275 = call ferra_str_concat(t194, t274)
+    drop[String] t274
+    drop[String] t194
+    t194 = t275
+    t276 = 0
+    t277 = 0
+    t278 = t181 > t277
+    jump L65 if !t278
+    t279 = 46
+    t280 = call ferra_string_from_char(t279)
+    t281 = call ferra_str_concat(t194, t280)
+    drop[String] t280
+    drop[String] t194
+    t194 = t281
+    t282 = 0
+    t283 = 1
+    t284 = t283
+  L67:
+    t285 = t284 <= t181
+    jump L68 if !t285
+    t286 = 48
+    t287 = &t60[t284] (vec)
+    t288 = *t287
+    t289 = t286 + t288
+    t290 = call ferra_string_from_char(t289)
+    t291 = call ferra_str_concat(t194, t290)
+    drop[String] t290
+    drop[String] t194
+    t194 = t291
+    t292 = 0
+    t293 = 1
+    t294 = t284 + t293
+    t284 = t294
+    jump L67
+  L68:
+    t295 = 0
+    jump L66
+  L65:
+  L66:
+    t296 = 0
+    t297 = 101
+    t298 = call ferra_string_from_char(t297)
+    t299 = call ferra_str_concat(t194, t298)
+    drop[String] t298
+    drop[String] t194
+    t194 = t299
+    t300 = 0
+    t301 = 0
+    t302 = t44 >= t301
+    jump L69 if !t302
+    t303 = 43
+    t304 = call ferra_string_from_char(t303)
+    t305 = call ferra_str_concat(t194, t304)
+    drop[String] t304
+    drop[String] t194
+    t194 = t305
+    t306 = 0
+    jump L70
+  L69:
+  L70:
+    t307 = 0
+    t308 = call ferra_int_to_string(t44)
+    t309 = t308
+    t310 = call ferra_str_concat(t194, t309)
+    drop[String] t194
+    t194 = t310
+    t311 = 0
+    drop[String] t309
+    t312 = 0
+  L52:
+    t313 = 0
+    t314 = call ferra_str_concat(t21, t194)
+    drop[String] t194
+    drop[Vec] t60
+    drop[String] t21
+    return t314
+    drop[String] t194
+    drop[Vec] t60
+    drop[String] t21
+    t315 = 0
+    return t315
 
-ok: parsed 9 items, typechecked ok, borrowchecked ok
+ok: parsed 10 items, typechecked ok, borrowchecked ok

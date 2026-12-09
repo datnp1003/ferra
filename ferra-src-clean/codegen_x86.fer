@@ -536,6 +536,57 @@ pub fn x86_mov_slot_to_reg(code: &mut Vec<i32>, t: i32, reg: i32) {
     x86_mem_rbp(&mut *code, 139, -1, reg, x86_slot_disp(t));
 }
 
+// ---------- SSE (v1.1 floats) ----------
+
+// `movsd [rbp+disp], %xmmN` (load a slot's f64 bits).
+// F2 0F 10 /r; no REX prefix. `xmm` is 0 or 1 here.
+pub fn x86_movsd_slot_to_xmm(code: &mut Vec<i32>, xmm: i32, t: i32) {
+    let disp = x86_slot_disp(t);
+    x86_b(&mut *code, 242);
+    x86_b(&mut *code, 15);
+    x86_b(&mut *code, 16);
+    if disp >= -128 && disp < 128 {
+        x86_b(&mut *code, x86_modrm(1, xmm, X86_RBP));
+        x86_b(&mut *code, disp);
+    } else {
+        x86_b(&mut *code, x86_modrm(2, xmm, X86_RBP));
+        x86_u32(&mut *code, disp);
+    }
+}
+
+// `movsd %xmmN, [rbp+disp]` (store f64 bits into a slot).
+// F2 0F 11 /r; no REX prefix.
+pub fn x86_movsd_xmm_to_slot(code: &mut Vec<i32>, xmm: i32, t: i32) {
+    let disp = x86_slot_disp(t);
+    x86_b(&mut *code, 242);
+    x86_b(&mut *code, 15);
+    x86_b(&mut *code, 17);
+    if disp >= -128 && disp < 128 {
+        x86_b(&mut *code, x86_modrm(1, xmm, X86_RBP));
+        x86_b(&mut *code, disp);
+    } else {
+        x86_b(&mut *code, x86_modrm(2, xmm, X86_RBP));
+        x86_u32(&mut *code, disp);
+    }
+}
+
+// `cvtsi2sd %xmmN, [rbp+disp]` (64-bit int in the slot):
+// F2 REX.W 0F 2A /r.
+pub fn x86_cvtsi2sd_slot_to_xmm(code: &mut Vec<i32>, xmm: i32, t: i32) {
+    let disp = x86_slot_disp(t);
+    x86_b(&mut *code, 242);
+    x86_b(&mut *code, 72);
+    x86_b(&mut *code, 15);
+    x86_b(&mut *code, 42);
+    if disp >= -128 && disp < 128 {
+        x86_b(&mut *code, x86_modrm(1, xmm, X86_RBP));
+        x86_b(&mut *code, disp);
+    } else {
+        x86_b(&mut *code, x86_modrm(2, xmm, X86_RBP));
+        x86_u32(&mut *code, disp);
+    }
+}
+
 // ---------- fixup patching ----------
 
 // Resolve all fixups against the final layout and patch the

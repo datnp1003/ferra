@@ -1,7 +1,8 @@
-# Ferra Language Specification — v1.1
+# Ferra Language Specification — v1.2
 > Name confirmed on 2026-12-08: **Ferra** (from *ferrum* = iron, evoking Rust without colliding). Rejected alternative: ByteLang (BL).
 > Goal: a compiler that compiles **straight to x86-64 machine code, as a Linux ELF executable**, and is **memory-safe like Rust** — no GC, no null, no use-after-free, no data race in safe code.
 > v1.1 (2026-12-09): floats (`f32`/`f64`), `String` ordering, char arithmetic and case conversion, `HashMap::keys()`, `.lines()`, `.clone()`, `eprintln!`/`eprint!`, flow-sensitive moves across branches, `return` as a match-arm body, generic methods, `impl` on structs/enums/`f64`/`Vec<f64>`, float compound assignment, real traits (`trait` definitions, `impl Trait for Type`, trait bounds on generic functions, static dispatch — §6).
+> v1.2 (2026-12-09): multithreading — `std::thread::spawn` / `JoinHandle::join`, `Mutex<T>` / `MutexGuard<T>`, compiler-known `Send`/`Sync` predicates enforced by the type checker and borrow checker (no borrowed values cross threads, no data races in safe code — §8 and V1.2.md). Threads run in parallel via raw `clone`/`futex` syscalls; no libc, no pthread. No channels, no async/await, no atomics, no scoped threads.
 
 ## 1. Philosophy & Goals
 
@@ -15,7 +16,7 @@
 - No VM, JIT, or interpreter as the main runtime.
 - No Windows/macOS support in v1 — Linux x86-64 only.
 - No package manager, LSP, or formatter in v1.
-- No multithreading in v1.
+- No multithreading in v1 — added in v1.2 (threads, `Mutex<T>`, `Send`/`Sync` — see §8 and V1.2.md).
 
 ## 2. Compiler Pipeline Overview
 
@@ -288,6 +289,11 @@ fn main() {
   - `std::fs::write(path: &str, content: &str) -> Result<(), String>` (B0b) — creates or truncates the file and writes the whole content; on failure returns `Err("cannot open file")` or `Err("cannot write file")`. The content is only borrowed.
   - `std::fs::write_bytes(path: &str, bytes) -> Result<(), String>` (B0b) — writes raw bytes, where `bytes` is a `Vec<u8>` (any `Vec` of integers works — each element's low byte is written) or a `&[u8]` slice (`&v`, `&v[a..b]`). This is the form a compiler uses to write ELF output. Same `Err` messages as `write`.
   - `std::fs::set_executable(path: &str) -> Result<(), String>` (B0b) — marks a file executable (mode `0o755`); on failure returns `Err("cannot set executable")`. A compiler writes its output with `write_bytes` and then calls this.
+  - Multithreading (v1.2, see V1.2.md for the full design):
+    - `std::thread::spawn(f, arg) -> JoinHandle<T>` — spawns a thread running the named free function `f` (one owned argument, no closures, no generic thread functions); `h.join() -> T` consumes the handle and returns the thread's value. Dropping a handle without joining detaches the thread. A panic in any thread, or `main` returning, ends the whole process (exit 101 on panic).
+    - `Mutex<T>` (`Mutex::new(v)`, `Copy` handle to a heap box) and `MutexGuard<T>` (`m.lock() -> MutexGuard<T>`; `*g` is the protected value, unlocked when the guard drops). `Mutex` can only protect an integer, `bool`, `char`, `f32`/`f64` or `String` in v1.2. Only one guard per mutex may be live per function (borrow checker).
+    - `Send`/`Sync` are compiler-known predicates, not traits: only owned, single-slot values cross a thread boundary — no `&T`, `&mut T` or `&[T]` at any depth, no `MutexGuard`, no struct/tuple/array/user-enum argument or return value. Violations are compile errors (exact messages in V1.2.md §2.4).
+    - Not in v1.2: channels, `async`/`await`, user-facing atomics, thread-local storage, scoped threads, `try_lock`, poisoning, `sleep`/`yield`.
   - String indexing: `s[i]` returns the `i`-th byte as a `char` (bounds-checked; multi-byte UTF-8 characters yield individual bytes, not a `char`). `&String` coerces to `&str`. Assigning to a byte of a `String`/`&str` is a compile error.
   - String building and methods (B0b, see below).
 
@@ -436,6 +442,14 @@ case conversion, `HashMap::keys()`, `String::lines()` / `.clone()`,
 enums / `f64` / `Vec<f64>`, float compound assignment (`+=` etc. on
 `f64`), real traits (§6). What is still missing is listed in
 V1.1.md.
+
+**v1.2:**
+Multithreading: `std::thread::spawn` / `JoinHandle::join`,
+`Mutex<T>` / `MutexGuard<T>`, `Send`/`Sync` enforced by the type
+checker and borrow checker (no borrowed values cross threads, no
+data races in safe code). Runtime: raw `clone`/`futex` syscalls,
+8 MiB stack per thread, no libc, no pthread. What is still
+missing is listed in V1.2.md (channels first in v1.3).
 
 ## 11. Branding
 

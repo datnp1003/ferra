@@ -93,6 +93,9 @@ pub const IR_TY_RESULT: i32 = 12;
 pub const IR_TY_STRUCT: i32 = 13;
 pub const IR_TY_TUPLE: i32 = 14;
 pub const IR_TY_ENUM: i32 = 15;
+// v1.1 (floats): `f32` and `f64` share one IrTy (f64 bits in
+// one slot); see `ir_ty_float`.
+pub const IR_TY_FLOAT: i32 = 16;
 
 // ---------- IrBinOp codes ----------
 
@@ -114,12 +117,28 @@ pub const IR_BIN_SHL: i32 = 14;
 pub const IR_BIN_SHR: i32 = 15;
 pub const IR_BIN_STREQ: i32 = 16;
 pub const IR_BIN_STRNE: i32 = 17;
+pub const IR_BIN_STRCMP: i32 = 18;
+// v1.1 (floats): f64 arithmetic and comparisons (f32 shares
+// the representation).
+pub const IR_BIN_FADD: i32 = 19;
+pub const IR_BIN_FSUB: i32 = 20;
+pub const IR_BIN_FMUL: i32 = 21;
+pub const IR_BIN_FDIV: i32 = 22;
+pub const IR_BIN_FEQ: i32 = 23;
+pub const IR_BIN_FNE: i32 = 24;
+pub const IR_BIN_FLT: i32 = 25;
+pub const IR_BIN_FLE: i32 = 26;
+pub const IR_BIN_FGT: i32 = 27;
+pub const IR_BIN_FGE: i32 = 28;
 
 // ---------- IrUnOp codes ----------
 
 pub const IR_UN_NEG: i32 = 0;
 pub const IR_UN_NOTBOOL: i32 = 1;
 pub const IR_UN_NOTINT: i32 = 2;
+// v1.1 (floats): negate an f64 (flip the sign bit, so `-0.0`
+// is -0.0, not +0.0 as `0.0 - x` would give).
+pub const IR_UN_NEGFLOAT: i32 = 3;
 
 // ---------- DropKind codes ----------
 
@@ -184,6 +203,10 @@ pub const IR_PRINT_STR: i32 = 2;
 //   LABEL       a = label
 //   RETURN      a = src temp, or -1 (dest = -1)
 //   EXIT        a = code
+//   FLOATCONST  a = f64 bit pattern (one 64-bit slot value)
+//   INTTOFLOAT  a = src
+//   FLOATTOINT  a = src
+//   FLOATTOFLOAT a = src
 //
 // CALL callee names: a call's callee is a String, not an
 // `i32`, so callee names live in a parallel `Vec<String>`
@@ -233,6 +256,14 @@ pub const IR_JUMPIFNOT: i32 = 36;
 pub const IR_LABEL: i32 = 37;
 pub const IR_RETURN: i32 = 38;
 pub const IR_EXIT: i32 = 39;
+// v1.1 (floats): FLOATCONST a = f64 bit pattern (one 64-bit
+// slot value; the bits are moved as an integer — no rodata
+// pool is needed). INTTOFLOAT / FLOATTOINT / FLOATTOFLOAT:
+// a = src temp (the casts).
+pub const IR_FLOATCONST: i32 = 40;
+pub const IR_INTTOFLOAT: i32 = 41;
+pub const IR_FLOATTOINT: i32 = 42;
+pub const IR_FLOATTOFLOAT: i32 = 43;
 
 // ---------- IrFn meta ----------
 //
@@ -273,6 +304,14 @@ pub fn ir_ty_int(irt: &mut Vec<i32>) -> i32 {
 
 pub fn ir_ty_bool(irt: &mut Vec<i32>) -> i32 {
     return ir_ty_new(&mut *irt, IR_TY_BOOL, -1, -1, -1, -1);
+}
+
+// v1.1 (floats): `f32` and `f64` share one IrTy — the f64 bit
+// pattern in one 64-bit slot (mirrors `IrTy::Float` in
+// `src/ir.rs`; `f32` literals are NOT pre-rounded, `as f32`
+// rounds via `IR_FLOATTOFLOAT`).
+pub fn ir_ty_float(irt: &mut Vec<i32>) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_FLOAT, -1, -1, -1, -1);
 }
 
 pub fn ir_ty_str(irt: &mut Vec<i32>) -> i32 {
@@ -559,7 +598,7 @@ pub fn ir_ty_eq(irt: &Vec<i32>, irch: &Vec<i32>, a: i32, b: i32) -> bool {
     if ka != kb {
         return false;
     }
-    if ka == IR_TY_INT || ka == IR_TY_BOOL || ka == IR_TY_STR || ka == IR_TY_STRING || ka == IR_TY_UNIT {
+    if ka == IR_TY_INT || ka == IR_TY_BOOL || ka == IR_TY_STR || ka == IR_TY_STRING || ka == IR_TY_UNIT || ka == IR_TY_FLOAT {
         return true;
     }
     if ka == IR_TY_PTR || ka == IR_TY_BOX || ka == IR_TY_VEC || ka == IR_TY_MAP || ka == IR_TY_SLICE || ka == IR_TY_OPTION {
@@ -655,6 +694,9 @@ pub fn ir_ty_to_string(irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, t: i3
     }
     if k == IR_TY_STRING {
         return "String".to_string();
+    }
+    if k == IR_TY_FLOAT {
+        return "f64".to_string();
     }
     if k == IR_TY_PTR {
         let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
@@ -753,6 +795,9 @@ pub fn ir_ty_mangle(irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, t: i32) 
     }
     if k == IR_TY_STRING {
         return "String".to_string();
+    }
+    if k == IR_TY_FLOAT {
+        return "f64".to_string();
     }
     if k == IR_TY_PTR {
         let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
@@ -980,6 +1025,39 @@ pub fn ir_binop_str(op: i32) -> String {
     if op == IR_BIN_STRNE {
         return "!= (str)".to_string();
     }
+    if op == IR_BIN_STRCMP {
+        return "cmp (str)".to_string();
+    }
+    if op == IR_BIN_FADD {
+        return "+ (f64)".to_string();
+    }
+    if op == IR_BIN_FSUB {
+        return "- (f64)".to_string();
+    }
+    if op == IR_BIN_FMUL {
+        return "* (f64)".to_string();
+    }
+    if op == IR_BIN_FDIV {
+        return "/ (f64)".to_string();
+    }
+    if op == IR_BIN_FEQ {
+        return "== (f64)".to_string();
+    }
+    if op == IR_BIN_FNE {
+        return "!= (f64)".to_string();
+    }
+    if op == IR_BIN_FLT {
+        return "< (f64)".to_string();
+    }
+    if op == IR_BIN_FLE {
+        return "<= (f64)".to_string();
+    }
+    if op == IR_BIN_FGT {
+        return "> (f64)".to_string();
+    }
+    if op == IR_BIN_FGE {
+        return ">= (f64)".to_string();
+    }
     return format!("?binop{}", op);
 }
 
@@ -1015,6 +1093,31 @@ pub fn ir_print_kind_str(kind: i32) -> String {
     return "str".to_string();
 }
 
+// Render a 64-bit bit pattern as lowercase hex without leading
+// zeros (for `IR_FLOATCONST` in `--dump-ir`, mirroring
+// `format!("0x{:x}")` in `src/ir.rs`). The value is a bit
+// pattern, so nibbles are extracted with arithmetic shifts
+// masked to 4 bits — never a `!= 0` loop, because a negative
+// pattern arithmetic-shifts to -1 forever.
+pub fn ir_hex_u64(v: i32) -> String {
+    let mut out = String::from("");
+    let mut started = false;
+    let mut i = 15;
+    while i >= 0 {
+        let d = (v >> (i * 4)) & 15;
+        if d != 0 || started || i == 0 {
+            started = true;
+            if d < 10 {
+                out.push((48 + d) as char);
+            } else {
+                out.push((87 + d) as char);
+            }
+        }
+        i -= 1;
+    }
+    return out;
+}
+
 // One instruction, rendered exactly like the Rust `--dump-ir`
 // output. `ich` is the shared child list, `call_names` the
 // callee-name table (CALL rows index into it via slot a).
@@ -1027,6 +1130,18 @@ pub fn ir_instr_to_string(ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<Strin
     let d = ir_ins_d(ins, i);
     if kind == IR_CONST {
         return format!("t{} = {}", dest, a);
+    }
+    if kind == IR_FLOATCONST {
+        return format!("t{} = f64(0x{})", dest, ir_hex_u64(a));
+    }
+    if kind == IR_INTTOFLOAT {
+        return format!("t{} = t{} as f64", dest, a);
+    }
+    if kind == IR_FLOATTOINT {
+        return format!("t{} = t{} as i64", dest, a);
+    }
+    if kind == IR_FLOATTOFLOAT {
+        return format!("t{} = t{} as f32", dest, a);
     }
     if kind == IR_STRCONST {
         return format!("t{} = addr .Lstr{}", dest, a);
@@ -1045,6 +1160,9 @@ pub fn ir_instr_to_string(ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<Strin
         }
         if a == IR_UN_NOTINT {
             s = "~".to_string();
+        }
+        if a == IR_UN_NEGFLOAT {
+            s = "-(f64)".to_string();
         }
         return format!("t{} = {}t{}", dest, s, b);
     }

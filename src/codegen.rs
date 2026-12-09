@@ -65,7 +65,7 @@ pub fn emit(prog: &IrProgram) -> String {
     writeln!(out, "    mov %rax, ferra_argv(%rip)").unwrap();
     writeln!(out, "    call main").unwrap();
     writeln!(out, "    mov %rax, %rdi        # exit code = main's return value").unwrap();
-    writeln!(out, "    mov $60, %rax").unwrap();
+    writeln!(out, "    mov $231, %rax").unwrap();
     writeln!(out, "    syscall").unwrap();
     writeln!(out).unwrap();
 
@@ -292,6 +292,12 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
             writeln!(out, "    lea {}, %rax", slot(*src)).unwrap();
             writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
         }
+        IrInstr::FnAddr { dest, name } => {
+            // v1.2: address of a thread function, for
+            // `ferra_thread_spawn`.
+            writeln!(out, "    lea {name}(%rip), %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
         IrInstr::StrFrom { dest, src } => {
             // Heap-allocate a length-prefixed copy of a `&str`/`String`.
             writeln!(out, "    mov {}, %rdi", slot(*src)).unwrap();
@@ -499,6 +505,9 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
                 DropKind::Slice => "ferra_drop_slice",
                 DropKind::Enum => "ferra_drop_box",
                 DropKind::VecStr => "ferra_drop_vec_string",
+                // v1.2: unlocking stores 0 to the mutex box's lock
+                // word (a null guard is a no-op).
+                DropKind::MutexGuard => "ferra_mutex_unlock",
             };
             writeln!(out, "    mov {}, %rdi", slot(*src)).unwrap();
             writeln!(out, "    call {helper}").unwrap();
@@ -566,7 +575,7 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
             writeln!(out, "    ret").unwrap();
         }
         IrInstr::Exit { code } => {
-            writeln!(out, "    mov $60, %rax").unwrap();
+            writeln!(out, "    mov $231, %rax").unwrap();
             writeln!(out, "    mov ${code}, %rdi").unwrap();
             writeln!(out, "    syscall").unwrap();
         }
@@ -916,7 +925,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    lea .Lferra_divzero(%rip), %rsi").unwrap();
     writeln!(out, "    mov ${}, %rdx", b"attempt to divide by zero\n".len()).unwrap();
     writeln!(out, "    syscall").unwrap();
-    writeln!(out, "    mov $60, %rax").unwrap();
+    writeln!(out, "    mov $231, %rax").unwrap();
     writeln!(out, "    mov $101, %rdi").unwrap();
     writeln!(out, "    syscall").unwrap();
 
@@ -1776,7 +1785,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    lea .Lferra_index(%rip), %rsi").unwrap();
     writeln!(out, "    mov ${}, %rdx", b"index out of bounds\n".len()).unwrap();
     writeln!(out, "    syscall").unwrap();
-    writeln!(out, "    mov $60, %rax").unwrap();
+    writeln!(out, "    mov $231, %rax").unwrap();
     writeln!(out, "    mov $101, %rdi").unwrap();
     writeln!(out, "    syscall").unwrap();
 
@@ -1787,9 +1796,146 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    lea .Lferra_oom(%rip), %rsi").unwrap();
     writeln!(out, "    mov ${}, %rdx", b"out of memory\n".len()).unwrap();
     writeln!(out, "    syscall").unwrap();
-    writeln!(out, "    mov $60, %rax").unwrap();
+    writeln!(out, "    mov $231, %rax").unwrap();
     writeln!(out, "    mov $101, %rdi").unwrap();
     writeln!(out, "    syscall").unwrap();
+
+    // v1.2: `ferra_mutex_new(value in %rdi) -> %rax`: malloc a
+    // 16-byte box `[lock:8][value:8]`, lock word 0. Mirrors
+    // `ferra_box_new` (the push aligns the stack for `malloc`).
+    writeln!(out, "ferra_mutex_new:").unwrap();
+    writeln!(out, "    push %rdi                      # save value").unwrap();
+    writeln!(out, "    mov $16, %rdi").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    pop %rcx                       # value").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    movq $0, (%rax)               # lock = 0").unwrap();
+    writeln!(out, "    mov %rcx, 8(%rax)              # value").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // v1.2: `ferra_mutex_lock(box in %rdi) -> %rax`: spin on the
+    // lock word with a locked `xchg` of 1; `pause` while contended.
+    // Returns the box pointer — the guard IS the box pointer, so
+    // the caller reads the protected value at offset 8.
+    writeln!(out, "ferra_mutex_lock:").unwrap();
+    writeln!(out, ".Lml_spin:").unwrap();
+    writeln!(out, "    mov $1, %eax").unwrap();
+    writeln!(out, "    xchg %eax, (%rdi)").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz .Lml_done").unwrap();
+    writeln!(out, "    pause").unwrap();
+    writeln!(out, "    jmp .Lml_spin").unwrap();
+    writeln!(out, ".Lml_done:").unwrap();
+    writeln!(out, "    mov %rdi, %rax                # return the box").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // v1.2: `ferra_mutex_unlock(box in %rdi)`: release with a
+    // locked exchange of 0 (a full barrier). A null pointer is a
+    // no-op (a moved-from guard slot is zeroed by its `Drop`).
+    writeln!(out, "ferra_mutex_unlock:").unwrap();
+    writeln!(out, "    test %rdi, %rdi").unwrap();
+    writeln!(out, "    jz .Lmu_done").unwrap();
+    writeln!(out, "    xor %eax, %eax").unwrap();
+    writeln!(out, "    xchg %eax, (%rdi)").unwrap();
+    writeln!(out, ".Lmu_done:").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // v1.2: `ferra_thread_spawn(fn_ptr in %rdi, arg in %rsi) ->
+    // %rax`: clone a thread with a fresh 8 MiB malloc'd stack,
+    // returning a handle box `[done:8][stack_ptr:8][result:8]`
+    // (see the direct-ELF `emit_thread_spawn` in elf.rs for the
+    // full design note — in particular the handle's `done` flag
+    // is written by the child, not by the kernel, because the
+    // kernel writes the CLONE_CHILD_SETTID word asynchronously).
+    // Flags: CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+    // CLONE_THREAD | CLONE_SYSVSEM = 0x00050F00.
+    writeln!(out, "ferra_thread_spawn:").unwrap();
+    writeln!(out, "    push %rbx").unwrap();
+    writeln!(out, "    push %r12").unwrap();
+    writeln!(out, "    push %r13").unwrap();
+    writeln!(out, "    push %r14").unwrap();
+    writeln!(out, "    mov %rdi, %r12                # fn_ptr").unwrap();
+    writeln!(out, "    mov %rsi, %r13                # arg").unwrap();
+    writeln!(out, "    sub $8, %rsp                  # align for malloc").unwrap();
+    writeln!(out, "    mov $24, %rdi").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, %r14                # handle").unwrap();
+    writeln!(out, "    movq $0, (%rax)               # done = 0").unwrap();
+    writeln!(out, "    movq $0, 16(%rax)             # result = 0").unwrap();
+    writeln!(out, "    sub $8, %rsp                  # align for malloc").unwrap();
+    writeln!(out, "    mov $8388608, %rdi            # 8 MiB stack").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, %rbx                # stack ptr").unwrap();
+    writeln!(out, "    mov %rbx, 8(%r14)             # stack ptr").unwrap();
+    writeln!(out, "    add $8388608, %rax            # stack top").unwrap();
+    writeln!(out, "    mov %rax, %rsi").unwrap();
+    writeln!(out, "    mov $0x50f00, %rdi            # clone flags").unwrap();
+    writeln!(out, "    xor %edx, %edx                # parent_tid = NULL").unwrap();
+    writeln!(out, "    xor %r10d, %r10d              # tls = NULL").unwrap();
+    writeln!(out, "    xor %r8d, %r8d                # child_tid = NULL").unwrap();
+    writeln!(out, "    mov $56, %rax                 # clone").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js ferra_panic_oom            # clone failed").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz .Lts_child").unwrap();
+    writeln!(out, "    mov %r14, %rax                # parent: return handle").unwrap();
+    writeln!(out, "    pop %r14").unwrap();
+    writeln!(out, "    pop %r13").unwrap();
+    writeln!(out, "    pop %r12").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lts_child:").unwrap();
+    writeln!(out, "    mov %r13, %rdi                # arg").unwrap();
+    writeln!(out, "    call *%r12").unwrap();
+    writeln!(out, "    mov %rax, 16(%r14)            # result").unwrap();
+    writeln!(out, "    movq $1, (%r14)               # done = 1").unwrap();
+    writeln!(out, "    mov %r14, %rdi                # futex uaddr = handle").unwrap();
+    writeln!(out, "    mov $202, %rax                # futex").unwrap();
+    writeln!(out, "    mov $1, %rsi                  # FUTEX_WAKE").unwrap();
+    writeln!(out, "    mov $1, %rdx                  # wake 1 waiter").unwrap();
+    writeln!(out, "    xor %r10d, %r10d              # timeout = NULL").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov $60, %rax                 # exit (this thread only)").unwrap();
+    writeln!(out, "    xor %edi, %edi").unwrap();
+    writeln!(out, "    syscall").unwrap();
+
+    // v1.2: `ferra_thread_join(handle in %rdi) -> %rax`:
+    // FUTEX_WAIT on the handle's `done` word until the child sets
+    // it, then read the result, free the stack and the handle.
+    writeln!(out, "ferra_thread_join:").unwrap();
+    writeln!(out, "    push %rbx").unwrap();
+    writeln!(out, "    push %r13").unwrap();
+    writeln!(out, "    mov %rdi, %r13                # handle").unwrap();
+    writeln!(out, ".Ltj_loop:").unwrap();
+    writeln!(out, "    mov (%r13), %rax              # done").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jne .Ltj_done").unwrap();
+    writeln!(out, "    mov %r13, %rdi                # futex uaddr").unwrap();
+    writeln!(out, "    mov $202, %rax                # futex").unwrap();
+    writeln!(out, "    xor %esi, %esi                # FUTEX_WAIT").unwrap();
+    writeln!(out, "    xor %edx, %edx                # val = 0").unwrap();
+    writeln!(out, "    xor %r10d, %r10d              # timeout = NULL").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    jmp .Ltj_loop").unwrap();
+    writeln!(out, ".Ltj_done:").unwrap();
+    writeln!(out, "    mov 16(%r13), %rax            # result").unwrap();
+    writeln!(out, "    push %rax                      # save result").unwrap();
+    writeln!(out, "    mov 8(%r13), %rdi             # stack ptr").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov %r13, %rdi                # handle").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    pop %rax                       # result").unwrap();
+    writeln!(out, "    pop %r13").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    ret").unwrap();
 }
 
 // (String lengths for PrintLit are resolved through
@@ -1817,7 +1963,7 @@ mod tests {
         assert!(asm.contains("leave"), "{asm}");
         assert!(asm.contains("ret"), "{asm}");
         // exit syscall in _start
-        assert!(asm.contains("mov $60, %rax"), "{asm}");
+        assert!(asm.contains("mov $231, %rax"), "{asm}");
     }
 
     #[test]

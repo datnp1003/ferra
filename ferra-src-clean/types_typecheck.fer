@@ -92,7 +92,14 @@ pub const TC_CK_VAR_LEN: i32 = 8;
 pub const TC_CK_TP_START: i32 = 9;
 pub const TC_CK_TP_LEN: i32 = 10;
 pub const TC_CK_ERR_TY: i32 = 11;
-pub const TC_CK_NSLOTS: i32 = 12;
+// The type `Self` / `__Self` resolves to while a trait
+// method signature is being resolved (a `Ty` index, -1 when
+// unset — v1.1 traits). Set by `tc_register_trait` (dummy
+// `i32`, errors only) and by `tc_try_trait_call` /
+// `tc_check_trait_call_sig` (the receiver type); restored
+// after each use. Everywhere else `Self` is an unknown type.
+pub const TC_CK_SELF_TY: i32 = 12;
+pub const TC_CK_NSLOTS: i32 = 13;
 
 // Scope variable entry stride in `vars`.
 pub const TC_VAR_STRIDE: i32 = 4;
@@ -185,6 +192,39 @@ pub fn tc_info_fn_type_params(info: &ProgramInfo, f: i32) -> Vec<String> {
     while i < len {
         out.push(format!("{}", info.ss[info.ch[start + i]]));
         i += 1;
+    }
+    return out;
+}
+
+// Bound trait names of type parameter `tp_name` of function
+// `f` (its fn-def slot 7 holds the flat `[n_bounds, b1, ...]`
+// list per type parameter, in the same order as the
+// type-parameter names in slots 5/6 — see `tc_cur_tp_bounds`).
+// Empty when the function has no such type parameter or no
+// bounds for it.
+pub fn tc_info_fn_tp_bounds(info: &ProgramInfo, f: i32, tp_name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let tp_start = info.defs[f * TC_DEFS_STRIDE + 5];
+    let tp_len = info.defs[f * TC_DEFS_STRIDE + 6];
+    let bstart = info.defs[f * TC_DEFS_STRIDE + 7];
+    if bstart >= 0 {
+        let mut pos = bstart;
+        let mut i = 0;
+        let mut done = false;
+        while i < tp_len && !done {
+            let n = info.ch[pos];
+            let name = format!("{}", info.ss[info.ch[tp_start + i]]);
+            if name == tp_name {
+                let mut j = 0;
+                while j < n {
+                    out.push(format!("{}", info.ss[info.ch[pos + 1 + j]]));
+                    j += 1;
+                }
+                done = true;
+            }
+            pos += 1 + n;
+            i += 1;
+        }
     }
     return out;
 }
@@ -550,7 +590,14 @@ fn tc_fail(ck: &mut Vec<i32>, em: &mut Vec<String>, p: &Program, node: i32, msg:
     ck[TC_CK_OK] = 0;
     ck[TC_CK_ERR_LINE] = ast_line(&p.nodes, node);
     ck[TC_CK_ERR_COL] = ast_col(&p.nodes, node);
-    let fidx = p.node_files[node];
+    // Generated nodes from the method-call rewrite (the mangled
+    // callee ident, `&`/`&mut` receiver wrappers) have no file
+    // entry; fall back to file 0 rather than panicking (same
+    // guard as `bc_node_file`).
+    let mut fidx = 0;
+    if node >= 0 && node < p.node_files.len() {
+        fidx = p.node_files[node];
+    }
     em[0] = msg;
     em[1] = format!("{}", p.files[fidx]);
 }
@@ -805,21 +852,97 @@ fn tc_check_type_params(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, ss
 }
 
 // Build the `ss`-index list of an item's type parameters from
-// its AST list (slots `d`/`i0`, entries are `p.strs` indices),
-// interning each name.
+// its AST list (slots `d`/`i0`). v1.1: the children layout is
+// interleaved — per parameter `[name, n_bounds, b1, ...]`
+// (bounds are trait-name `strs` indices; structs always have
+// `n_bounds` 0) — so the walk skips each parameter's bounds.
 fn tc_build_tp_list(p: &Program, ss: &mut Vec<String>, item: i32) -> Vec<i32> {
     let mut out: Vec<i32> = Vec::new();
     let start = ast_d(&p.nodes, item);
     let len = ast_i0(&p.nodes, item);
+    let mut pos = start;
     let mut i = 0;
     while i < len {
-        let sidx = p.children[start + i];
+        let sidx = p.children[pos];
         let name = format!("{}", p.strs[sidx]);
         let nss = ty_ss_intern(&mut *ss, &name);
         out.push(nss);
+        let nb = p.children[pos + 1];
+        pos += 2 + nb;
         i += 1;
     }
     return out;
+}
+
+// Build the flat bounds list of an item's type parameters
+// (v1.1): one `[n_bounds, b1, ...]` group per type parameter,
+// in order, bounds as interned `ss` indices. Stored in
+// fn-def slot 7 by `tc_register_fn`; read back by
+// `tc_cur_tp_bounds` for trait calls on type parameters.
+fn tc_build_tp_bounds(p: &Program, ss: &mut Vec<String>, item: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let start = ast_d(&p.nodes, item);
+    let len = ast_i0(&p.nodes, item);
+    let mut pos = start;
+    let mut i = 0;
+    while i < len {
+        let nb = p.children[pos + 1];
+        out.push(nb);
+        let mut j = 0;
+        while j < nb {
+            let bidx = p.children[pos + 2 + j];
+            let bname = format!("{}", p.strs[bidx]);
+            let bss = ty_ss_intern(&mut *ss, &bname);
+            out.push(bss);
+            j += 1;
+        }
+        pos += 2 + nb;
+        i += 1;
+    }
+    return out;
+}
+
+// True when `name_ss` is a declared trait (a `TC_DEF_TRAIT`
+// def, registered by `tc_register_trait` in pass 2b).
+fn tc_is_trait_name(defs: &Vec<i32>, name_ss: i32) -> bool {
+    let n = defs.len() / TC_DEFS_STRIDE;
+    let mut i = 0;
+    while i < n {
+        if defs[i * TC_DEFS_STRIDE + 0] == TC_DEF_TRAIT && defs[i * TC_DEFS_STRIDE + 1] == name_ss {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Validate the bounds of a fn's type parameters (v1.1):
+// every bound must name a declared trait.
+fn tc_check_fn_bounds(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, ss: &mut Vec<String>, defs: &Vec<i32>, item: i32) -> bool {
+    let start = ast_d(&p.nodes, item);
+    let len = ast_i0(&p.nodes, item);
+    let mut pos = start;
+    let mut i = 0;
+    while i < len {
+        let name_idx = p.children[pos];
+        let pname = format!("{}", p.strs[name_idx]);
+        let nb = p.children[pos + 1];
+        let mut j = 0;
+        while j < nb {
+            let b_idx = p.children[pos + 2 + j];
+            let bname = format!("{}", p.strs[b_idx]);
+            let bss = ty_ss_intern(&mut *ss, &bname);
+            if !tc_is_trait_name(defs, bss) {
+                let msg = format!("unknown trait `{}` in bound of type parameter `{}`", bname, pname);
+                tc_fail(&mut *ck, &mut *em, p, item, msg);
+                return false;
+            }
+            j += 1;
+        }
+        pos += 2 + nb;
+        i += 1;
+    }
+    return true;
 }
 
 // ---------- type resolution ----------
@@ -877,6 +1000,14 @@ fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
     // Named.
     let name = program_node_text(p, ty_node);
     let name_ss = ty_ss_intern(&mut *ss, &name);
+    // v1.1 traits: `Self` / `__Self` resolves to the type the
+    // checker is substituting in (the receiver type while a
+    // trait signature is resolved, a dummy `i32` while a trait
+    // declaration is validated). Unset everywhere else, so a
+    // stray `Self` is still an unknown type.
+    if (name == "Self" || name == "__Self") && ck[TC_CK_SELF_TY] >= 0 {
+        return ck[TC_CK_SELF_TY];
+    }
     let lst = ast_lst(&p.nodes, ty_node);
     let mut llen = ast_llen(&p.nodes, ty_node);
     if llen < 0 {
@@ -992,9 +1123,9 @@ fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
             return tc_err_ty(&*ck);
         }
         let vk = ty_kind(&*tys, value);
-        if vk != TY_INT && vk != TY_BOOL && vk != TY_STRING {
+        if vk != TY_INT && vk != TY_BOOL && vk != TY_STRING && vk != TY_FLOAT {
             let value_s = ty_to_string(&*tys, &*tych, &*ss, value);
-            let msg = format!("`HashMap<String, {}>` values must be an integer, `bool` or `String` in v1.1; use an index into a `Vec` for other value types", value_s);
+            let msg = format!("`HashMap<String, {}>` values must be an integer, `bool`, `String` or `f64`/`f32` in v1.1; use an index into a `Vec` for other value types", value_s);
             tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
             return tc_err_ty(&*ck);
         }
@@ -1058,6 +1189,89 @@ fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
 }
 
 // ---------- registration ----------
+
+// Register a trait declaration (v1.1, pass 2b): validate that
+// every method takes `self` / `&self` / `&mut self` first, that
+// method names are unique, and that the other parameter and
+// return types name real types (checked with `Self` replaced
+// by a dummy concrete type — the resolved types are
+// discarded; only the error matters). The signatures are
+// stored as parsed (with the `__Self` placeholder); each call
+// site substitutes the receiver type in. Mirrors
+// `register_trait` in `src/typecheck.rs`.
+fn tc_register_trait(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, item: i32) -> bool {
+    let name = program_node_text(p, item);
+    let name_ss = ty_ss_intern(&mut *ss, &name);
+    // Trait methods have no type parameters of their own
+    // (generic trait methods are rejected by the parser).
+    ck[TC_CK_TP_START] = 0;
+    ck[TC_CK_TP_LEN] = 0;
+    let mstart = ast_lst(&p.nodes, item);
+    let mlen = ast_llen(&p.nodes, item);
+    let mut seen: Vec<i32> = Vec::new();
+    let dummy = ty_int(&mut *tys, ty_int_from_name("i32"));
+    let saved_self = ck[TC_CK_SELF_TY];
+    ck[TC_CK_SELF_TY] = dummy;
+    let mut i = 0;
+    while i < mlen {
+        let m = p.children[mstart + i];
+        let mname = program_node_text(p, m);
+        let mname_ss = ty_ss_intern(&mut *ss, &mname);
+        let mut dup = false;
+        let mut j = 0;
+        while j < seen.len() {
+            if seen[j] == mname_ss {
+                dup = true;
+            }
+            j += 1;
+        }
+        if dup {
+            ck[TC_CK_SELF_TY] = saved_self;
+            let msg = format!("duplicate method `{}` in trait `{}`", mname, name);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
+        seen.push(mname_ss);
+        if program_trait_method_self_kind(p, m) < 0 {
+            ck[TC_CK_SELF_TY] = saved_self;
+            let msg = format!("trait method `{}` of trait `{}` must take `self`, `&self` or `&mut self` as its first parameter", mname, name);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
+        let pstart = ast_lst(&p.nodes, m);
+        let plen = ast_llen(&p.nodes, m);
+        let nparams = plen / 2;
+        let mut k = 0;
+        while k < nparams {
+            let pty_node = p.children[pstart + k * 2 + 1];
+            let _t = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, tnames, pty_node);
+            if !tc_ok(&*ck) {
+                ck[TC_CK_SELF_TY] = saved_self;
+                return false;
+            }
+            k += 1;
+        }
+        let ret_node = ast_a(&p.nodes, m);
+        if ret_node >= 0 {
+            let _r = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, tnames, ret_node);
+            if !tc_ok(&*ck) {
+                ck[TC_CK_SELF_TY] = saved_self;
+                return false;
+            }
+        }
+        i += 1;
+    }
+    ck[TC_CK_SELF_TY] = saved_self;
+    defs.push(TC_DEF_TRAIT);
+    defs.push(name_ss);
+    defs.push(-1);
+    defs.push(-1);
+    defs.push(-1);
+    defs.push(-1);
+    defs.push(-1);
+    defs.push(-1);
+    return true;
+}
 
 fn tc_register_struct(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, item: i32) -> bool {
     let name = program_node_text(p, item);
@@ -1213,6 +1427,16 @@ fn tc_register_fn(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mu
     if !tc_check_type_params(p, &mut *ck, &mut *em, &*ss, tnames, &tps, item) {
         return false;
     }
+    // v1.1: every bound must name a declared trait (traits
+    // were registered in pass 2b, before this pass), and the
+    // bounds are stored in fn-def slot 7 as a flat
+    // `[n_bounds, b1, ...]` list per type parameter, for trait
+    // calls on type parameters.
+    if !tc_check_fn_bounds(p, &mut *ck, &mut *em, &mut *ss, &*defs, item) {
+        return false;
+    }
+    let bounds = tc_build_tp_bounds(p, &mut *ss, item);
+    let bounds_start = ast_ch_append(&mut *ch, &bounds);
     let tp_start = ast_ch_append(&mut *ch, &tps);
     let tp_len = tps.len();
     ck[TC_CK_TP_START] = tp_start;
@@ -1282,7 +1506,7 @@ fn tc_register_fn(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mu
     defs.push(ret_ty);
     defs.push(tp_start);
     defs.push(tp_len);
-    defs.push(-1);
+    defs.push(bounds_start);
     return true;
 }
 
@@ -1303,10 +1527,10 @@ fn tc_check_program(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &
             tc_fail(&mut *ck, &mut *em, p, item, msg);
             return false;
         }
-        if kind == AST_ITEM_IMPL || kind == AST_ITEM_TRAIT {
+        if kind == AST_ITEM_IMPL {
             let fidx = p.node_files[item];
             let file = format!("{}", p.files[fidx]);
-            tc_fail_at(&mut *ck, &mut *em, file, 1, 1, "internal error: `impl`/`trait` item reached the type checker without expansion".to_string());
+            tc_fail_at(&mut *ck, &mut *em, file, 1, 1, "internal error: `impl` item reached the type checker without expansion".to_string());
             return false;
         }
         let name = program_node_text(p, item);
@@ -1351,6 +1575,23 @@ fn tc_check_program(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &
             }
         }
         a += 1;
+    }
+    // Pass 2b (v1.1): trait declarations, before function
+    // signatures — bounds validation in pass 3 needs the trait
+    // names, and trait calls in bodies need the declarations.
+    let mut e = 0;
+    while e < p.roots.len() {
+        let item = p.roots[e];
+        if ast_kind(&p.nodes, item) == AST_ITEM_TRAIT {
+            let name = program_node_text(p, item);
+            let m = tc_module_of(p, &name);
+            let m_ss = ty_ss_intern(&mut *ss, &m);
+            ck[TC_CK_CUR_MODULE] = m_ss;
+            if !tc_register_trait(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &*tnames, item) {
+                return false;
+            }
+        }
+        e += 1;
     }
     // Pass 3: function signatures.
     let mut b = 0;
@@ -1701,6 +1942,12 @@ fn tc_check_assign(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
             return;
         }
     }
+    // v1.1 (floats): `%=` is not defined for floats, like `%`
+    // (see `tc_infer_binary`).
+    if op == AST_ASSIGN_MOD && ty_kind(&*tys, tt) == TY_FLOAT {
+        tc_fail(&mut *ck, &mut *em, p, stmt, "cannot apply `%=` to values of type `f64`; `%` is not defined for floats".to_string());
+        return;
+    }
     if !ty_is_numeric(&*tys, tt) || !ty_match(&*tys, &*tych, vt, tt) {
         let sym = ast_assignop_name(op);
         let tt_s = ty_to_string(&*tys, &*tych, &*ss, tt);
@@ -1734,7 +1981,24 @@ fn tc_check_assignable(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys
         return;
     }
     if kind == AST_EXPR_FIELD {
+        // v1.1 (DOGFOOD item 10): mirrors the Index arm —
+        // assigning to a field through a `&mut` reference
+        // (`self.x = ...` in a `&mut self` method) goes through
+        // the reference, so the binding itself need not be `mut`,
+        // while assigning through a shared `&T` is forbidden
+        // (the old code only checked the binding's mutability,
+        // so `let mut r = &p; r.x = 2;` wrongly passed).
         let base = ast_a(&p.nodes, target);
+        let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+        if !tc_ok(&*ck) {
+            return;
+        }
+        if ty_kind(&*tys, bt) == TY_REF {
+            if ty_b(&*tys, bt) == 0 {
+                tc_fail(&mut *ck, &mut *em, p, target, "cannot assign through an immutable reference".to_string());
+            }
+            return;
+        }
         tc_check_assignable(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base);
         return;
     }
@@ -1778,6 +2042,15 @@ fn tc_check_mutable_place(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, 
         let name_ss = ty_ss_intern(&mut *ss, &name);
         let vi = tc_lookup_var(&*vars, &*ck, name_ss);
         if vi >= 0 {
+            // v1.1: reborrowing through a variable that already
+            // holds a `&mut T` (`&mut self` inside a `&mut self`
+            // method, or `&mut *r` where `r: &mut T`) is a
+            // mutable place — the `&mut` already proves exclusive
+            // access, so the binding itself need not be `mut`.
+            let vty = vars[vi * TC_VAR_STRIDE + 1];
+            if ty_kind(&*tys, vty) == TY_REF && ty_b(&*tys, vty) == 1 {
+                return;
+            }
             if vars[vi * TC_VAR_STRIDE + 2] == 0 {
                 let msg = format!("cannot borrow `{}` as mutable because it is not declared as mutable", name);
                 tc_fail(&mut *ck, &mut *em, p, e, msg);
@@ -1911,6 +2184,35 @@ fn tc_int_literal(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mu
             return tc_err_ty(&*ck);
         }
         return ty_int(&mut *tys, code);
+    }
+    // v1.1 (DOGFOOD item 3): an integer literal where a `char`
+    // is expected is a `char` literal (`'a' + 1`, `let c: char
+    // = 65;`) — it must be a valid Unicode scalar value.
+    if expected >= 0 && ty_kind(&*tys, expected) == TY_CHAR {
+        let mut v = 0;
+        let mut bad = false;
+        let mut i = 0;
+        while i < digits.len() {
+            let c = digits[i];
+            if c == '_' {
+                i += 1;
+            } else if c >= '0' && c <= '9' {
+                v = v * 10 + (c as i32) - 48;
+                if v > 1114111 {
+                    bad = true;
+                }
+                i += 1;
+            } else {
+                bad = true;
+                i += 1;
+            }
+        }
+        if bad || v > 1114111 || (v >= 55296 && v <= 57343) {
+            let msg = format!("integer literal `{}` is not a valid `char`", lit);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ty_char(&mut *tys);
     }
     if expected >= 0 && ty_kind(&*tys, expected) == TY_INT {
         let code = ty_a(&*tys, expected);
@@ -2125,16 +2427,21 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
             return tc_err_ty(&*ck);
         }
         if !ty_match(&*tys, &*tych, lt, rt) {
-            let sym = ast_binop_name(op);
-            let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt);
-            let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
-            let msg = format!("cannot compare `{}` with `{}` using `{}`", lt_s, rt_s, sym);
-            tc_fail(&mut *ck, &mut *em, p, node, msg);
-            return tc_err_ty(&*ck);
+            // v1.1 (DOGFOOD item 2): `String` and `&str` compare
+            // by contents in either order, like `==`/`!=`.
+            let str_pair = tc_is_stringy(&*tys, lt) && tc_is_stringy(&*tys, rt);
+            if !str_pair {
+                let sym = ast_binop_name(op);
+                let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt);
+                let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
+                let msg = format!("cannot compare `{}` with `{}` using `{}`", lt_s, rt_s, sym);
+                tc_fail(&mut *ck, &mut *em, p, node, msg);
+                return tc_err_ty(&*ck);
+            }
         }
-        if !ty_is_numeric(&*tys, lt) && ty_kind(&*tys, lt) != TY_CHAR && ty_kind(&*tys, lt) != TY_ERROR {
+        if !ty_is_numeric(&*tys, lt) && ty_kind(&*tys, lt) != TY_CHAR && !tc_is_stringy(&*tys, lt) && ty_kind(&*tys, lt) != TY_ERROR {
             let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt);
-            let msg = format!("cannot order values of type `{}`; only numbers and `char` can be compared with `<`, `<=`, `>`, `>=`", lt_s);
+            let msg = format!("cannot order values of type `{}`; only numbers, `char` and strings can be compared with `<`, `<=`, `>`, `>=`", lt_s);
             tc_fail(&mut *ck, &mut *em, p, node, msg);
             return tc_err_ty(&*ck);
         }
@@ -2175,6 +2482,18 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
             let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
             let msg = format!("cannot apply `{}` to values of types `{}` and `{}`", sym, lt_s, rt_s);
             tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        // v1.1 (DOGFOOD item 3): `char` arithmetic — `c - '0'`,
+        // `'a' + 1` — is integer arithmetic on code points, and
+        // the result is a `char`.
+        if ty_kind(&*tys, lt) == TY_CHAR {
+            return ty_char(&mut *tys);
+        }
+        // v1.1 (floats): `%` is not defined for floats (no
+        // `fmod` yet); `+ - * /` work on f32/f64.
+        if op == AST_BIN_MOD && ty_kind(&*tys, lt) == TY_FLOAT {
+            tc_fail(&mut *ck, &mut *em, p, node, "cannot apply `%` to values of type `f64`; `%` is not defined for floats".to_string());
             return tc_err_ty(&*ck);
         }
         if !ty_is_numeric(&*tys, lt) && ty_kind(&*tys, lt) != TY_ERROR {
@@ -2358,10 +2677,12 @@ pub fn tc_infer(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut 
                 return ty_ref(&mut *tys, 0, sl);
             }
             if tk == TY_REF {
+                // v1.1: reborrowing a reference (`&r` where `r:
+                // `&T`, or `&self` where `self: &mut T` — the
+                // autoref of a method call on an already-borrowed
+                // receiver) is the reference itself, not `&&T`.
                 let inner_ty = ty_a(&*tys, t);
-                if ty_kind(&*tys, inner_ty) == TY_SLICE {
-                    return t;
-                }
+                return ty_ref(&mut *tys, 0, inner_ty);
             }
             return ty_ref(&mut *tys, 0, t);
         }
@@ -2376,6 +2697,22 @@ pub fn tc_infer(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut 
             }
             let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, inner, inner_exp);
             if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            // v1.1: reborrowing (`&mut r` where `r: &mut T` —
+            // the autoref of a `&mut self` method call on an
+            // already mutably-borrowed receiver) is the
+            // reference itself, not `&mut &mut T`. Borrowing a
+            // shared `&T` as mutable is an error (this also
+            // closes the `&mut <expr>` hole: `check_mutable_place`
+            // returns Ok for non-place expressions, so an
+            // expression returning `&T` reached here before).
+            if ty_kind(&*tys, t) == TY_REF {
+                if ty_b(&*tys, t) == 1 {
+                    let inner_ty = ty_a(&*tys, t);
+                    return ty_ref(&mut *tys, 1, inner_ty);
+                }
+                tc_fail(&mut *ck, &mut *em, p, expr, "cannot borrow as mutable through an immutable reference".to_string());
                 return tc_err_ty(&*ck);
             }
             if ty_kind(&*tys, t) == TY_VEC {
@@ -2611,7 +2948,16 @@ pub fn tc_infer(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut 
         }
         let els = ast_b(&p.nodes, expr);
         if els >= 0 {
-            let et = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, els, then_ty);
+            // v1.1: a diverging then-branch does not constrain
+            // the else branch — `Never` is not an expected type
+            // (passing it would make a bare `if` without `else`,
+            // or a `match`, in the else branch fail with "`if`
+            // without `else` has type `()`, but expected `!`").
+            let mut else_exp = then_ty;
+            if ty_kind(&*tys, then_ty) == TY_NEVER {
+                else_exp = -1;
+            }
+            let et = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, els, else_exp);
             if !tc_ok(&*ck) {
                 return tc_err_ty(&*ck);
             }
@@ -2621,6 +2967,11 @@ pub fn tc_infer(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut 
                 let msg = format!("`if` and `else` branches have different types: `{}` vs `{}`", then_s, et_s);
                 tc_fail(&mut *ck, &mut *em, p, expr, msg);
                 return tc_err_ty(&*ck);
+            }
+            // v1.1 (DOGFOOD item 7): a diverging branch has type
+            // `Never`; the `if` takes the other branch's type.
+            if ty_kind(&*tys, then_ty) == TY_NEVER {
+                return et;
             }
             return then_ty;
         }
@@ -3111,14 +3462,25 @@ fn tc_infer_match(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mu
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
         }
-        let arm_exp = if result_ty >= 0 { result_ty } else { expected };
+        // `Never` is not an expected type (see the `if` arm
+        // above): skip it, so a diverging outer context cannot
+        // leak into an arm.
+        let mut arm_exp = if result_ty >= 0 { result_ty } else { expected };
+        if arm_exp >= 0 && ty_kind(&*tys, arm_exp) == TY_NEVER {
+            arm_exp = -1;
+        }
         let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, body, arm_exp);
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
         }
         tc_pop_scope(&*vars, &mut *ck);
         if result_ty < 0 {
-            result_ty = at;
+            // v1.1 (DOGFOOD item 7): a diverging arm (`return ...`)
+            // has type `Never` and does not set the match's type —
+            // the value comes from the other arms.
+            if ty_kind(&*tys, at) != TY_NEVER {
+                result_ty = at;
+            }
         } else if !ty_match(&*tys, &*tych, at, result_ty) {
             let r_s = ty_to_string(&*tys, &*tych, &*ss, result_ty);
             let a_s = ty_to_string(&*tys, &*tych, &*ss, at);
@@ -3134,7 +3496,8 @@ fn tc_infer_match(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mu
         return tc_err_ty(&*ck);
     }
     if result_ty < 0 {
-        return tc_err_ty(&*ck);
+        // v1.1: every arm diverges — the match itself is `Never`.
+        return ty_never(&mut *tys);
     }
     return result_ty;
 }
@@ -3514,6 +3877,319 @@ fn tc_try_variant_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys
 // NOT resolve `x.foo()` calls against them — method calls are
 // handled by the builtin arms below, and anything else is the
 // long "no method" error — so neither does this checker.
+// ---------- trait calls (v1.1) ----------
+
+// The trait item node named `name`, or -1. (Public: the IR
+// lowering resolves trait calls the same way.)
+pub fn tc_trait_item(p: &Program, name: &str) -> i32 {
+    let mut i = 0;
+    while i < p.roots.len() {
+        let item = p.roots[i];
+        if ast_kind(&p.nodes, item) == AST_ITEM_TRAIT {
+            if program_node_text(p, item) == name {
+                return item;
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Bound trait names (`ss` indices) of type parameter `tp_ss`
+// in the function currently being checked (its fn-def slot 7
+// holds the flat `[n_bounds, b1, ...]` list per type
+// parameter, in the same order as the type-parameter names
+// in slot 5/6). Empty when the current function has no such
+// type parameter or no bounds for it.
+fn tc_cur_tp_bounds(ck: &Vec<i32>, defs: &Vec<i32>, ch: &Vec<i32>, tp_ss: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let cur = ck[TC_CK_CUR_FN];
+    if cur >= 0 {
+        let fidx = tc_defs_find(defs, TC_DEF_FN, cur);
+        if fidx >= 0 {
+            let tp_start = tc_defs_slot(defs, fidx, 5);
+            let tp_len = tc_defs_slot(defs, fidx, 6);
+            let bstart = tc_defs_slot(defs, fidx, 7);
+            if bstart >= 0 {
+                let mut pos = bstart;
+                let mut i = 0;
+                let mut done = false;
+                while i < tp_len && !done {
+                    let n = ch[pos];
+                    if ch[tp_start + i] == tp_ss {
+                        let mut j = 0;
+                        while j < n {
+                            out.push(ch[pos + 1 + j]);
+                            j += 1;
+                        }
+                        done = true;
+                    }
+                    pos += 1 + n;
+                    i += 1;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Check a resolved trait method call: self-kind checks, then
+// the signature with `Self` replaced by the receiver type.
+// Mirrors the second half of `try_trait_call` in
+// `src/typecheck.rs`. Returns the call's return type; on
+// failure the error channel is set and the error type is
+// returned.
+fn tc_check_trait_call_sig(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, base: i32, mname: &str, lst: i32, llen: i32, recv_ty: i32, trait_name: &str, mnode: i32, is_ref: bool, is_mut_ref: bool) -> i32 {
+    let kind = program_trait_method_self_kind(p, mnode);
+    if kind < 0 {
+        let msg = format!("internal error: trait method `{}` of trait `{}` has no `self` parameter", mname, trait_name);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    if kind == 0 && is_ref {
+        let msg = format!("method `{}` takes `self` by value, but the receiver is a reference; dereference it first", mname);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    if kind == 2 {
+        if is_ref && !is_mut_ref {
+            tc_fail(&mut *ck, &mut *em, p, expr, "cannot borrow as mutable through an immutable reference".to_string());
+            return tc_err_ty(&*ck);
+        }
+        if !is_ref {
+            tc_check_mutable_place(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+        }
+    }
+    // The method's signature, with `Self` replaced by the
+    // receiver type (or the type parameter, for a bound call).
+    let saved_self = ck[TC_CK_SELF_TY];
+    ck[TC_CK_SELF_TY] = recv_ty;
+    let pstart = ast_lst(&p.nodes, mnode);
+    let plen = ast_llen(&p.nodes, mnode);
+    let nparams = plen / 2;
+    if llen + 1 != nparams {
+        ck[TC_CK_SELF_TY] = saved_self;
+        let msg = format!("method `{}` takes {} argument(s), got {}", mname, nparams - 1, llen);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    let mut param_tys: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < nparams {
+        let pty_node = p.children[pstart + i * 2 + 1];
+        let pt = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, tnames, pty_node);
+        if !tc_ok(&*ck) {
+            ck[TC_CK_SELF_TY] = saved_self;
+            return tc_err_ty(&*ck);
+        }
+        param_tys.push(pt);
+        i += 1;
+    }
+    let ret_node = ast_a(&p.nodes, mnode);
+    let mut ret_ty = ty_unit(&mut *tys);
+    if ret_node >= 0 {
+        let r = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &*ch, &*defs, tnames, ret_node);
+        if !tc_ok(&*ck) {
+            ck[TC_CK_SELF_TY] = saved_self;
+            return tc_err_ty(&*ck);
+        }
+        ret_ty = r;
+    }
+    ck[TC_CK_SELF_TY] = saved_self;
+    // A generic method in the trait impl (its own type
+    // parameters pass through to the generated free fn) infers
+    // them from the non-receiver arguments, like a generic
+    // free function.
+    let mangled = ty_mangle_erased(&*tys, &*tych, &*ss, recv_ty);
+    let gen_name = expand_trait_method_fn_name(trait_name, &mangled, mname);
+    let gen_ss = ty_ss_intern(&mut *ss, &gen_name);
+    let fidx = tc_defs_find(&*defs, TC_DEF_FN, gen_ss);
+    if fidx >= 0 {
+        let gtp_start = tc_defs_slot(&*defs, fidx, 5);
+        let gtp_len = tc_defs_slot(&*defs, fidx, 6);
+        if gtp_len > 0 {
+            let mut params: Vec<i32> = Vec::new();
+            let mut q = 0;
+            while q < gtp_len {
+                params.push(ch[gtp_start + q]);
+                q += 1;
+            }
+            let mut subst: Vec<i32> = Vec::new();
+            let mut a = 0;
+            while a < llen {
+                let pty = param_tys[a + 1];
+                let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + a], pty);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                let umsg = tc_unify_param(&*tys, &*tych, &*ss, pty, at, &params, &mut subst);
+                if umsg != "" {
+                    tc_fail(&mut *ck, &mut *em, p, expr, umsg);
+                    return tc_err_ty(&*ck);
+                }
+                a += 1;
+            }
+            let mut q = 0;
+            while q < gtp_len {
+                let tp_ss = ch[gtp_start + q];
+                let mut bound = false;
+                let mut r = 0;
+                while r + 1 < subst.len() {
+                    if subst[r] == tp_ss {
+                        bound = true;
+                    }
+                    r += 2;
+                }
+                if !bound {
+                    let tp_name = format!("{}", ss[tp_ss]);
+                    let msg = format!("cannot infer type parameter `{}` for method `{}`; every type parameter must appear in a parameter type (v1.1 has no turbofish syntax)", tp_name, mname);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                q += 1;
+            }
+            return ty_subst(&mut *tys, &mut *tych, &mut *ss, ret_ty, &subst);
+        }
+    }
+    let mut a = 0;
+    while a < llen {
+        let pty = param_tys[a + 1];
+        let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + a], pty);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_match_or_coerce(&*tys, &*tych, at, pty) {
+            let pty_s = ty_to_string(&*tys, &*tych, &*ss, pty);
+            let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+            let msg = format!("argument to method `{}` has wrong type: expected `{}`, found `{}`", mname, pty_s, at_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        a += 1;
+    }
+    return ret_ty;
+}
+
+// Try to resolve `base.mname(args)` as a trait method call
+// (v1.1). Returns the call's return type on success, the error
+// type when the call resolves but is ill-typed (error channel
+// set), and -1 when it is not a trait call at all — the caller
+// then reports its usual "no method" error. Mirrors
+// `try_trait_call` in `src/typecheck.rs`.
+fn tc_try_trait_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, base: i32, mname: &str, lst: i32, llen: i32) -> i32 {
+    let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+    if !tc_ok(&*ck) {
+        return tc_err_ty(&*ck);
+    }
+    if ty_kind(&*tys, bt0) == TY_ERROR {
+        return tc_err_ty(&*ck);
+    }
+    // The receiver type, with any reference stripped;
+    // `is_ref` / `is_mut_ref` record how it was borrowed,
+    // for the self-kind check.
+    let mut recv_ty = bt0;
+    let mut is_ref = false;
+    let mut is_mut_ref = false;
+    if ty_kind(&*tys, bt0) == TY_REF {
+        recv_ty = ty_a(&*tys, bt0);
+        is_ref = true;
+        is_mut_ref = ty_b(&*tys, bt0) == 1;
+    }
+    let rk = ty_kind(&*tys, recv_ty);
+    // A type-parameter receiver resolves through its bounds.
+    if rk == TY_NAMED && ty_nargs(&*tys, recv_ty) == 0 {
+        let tname = ty_named_name(&*tys, &*ss, recv_ty);
+        let tname_ss = ty_ss_intern(&mut *ss, &tname);
+        if tc_tp_contains(&*ck, &*ch, tname_ss) {
+            let bounds = tc_cur_tp_bounds(&*ck, &*defs, &*ch, tname_ss);
+            let mut found_traits: Vec<String> = Vec::new();
+            let mut found_methods: Vec<i32> = Vec::new();
+            let mut bi = 0;
+            while bi < bounds.len() {
+                let bname = format!("{}", ss[bounds[bi]]);
+                let titem = tc_trait_item(p, &bname);
+                if titem >= 0 {
+                    let mnode = program_trait_method(p, titem, mname);
+                    if mnode >= 0 {
+                        found_traits.push(format!("{}", bname));
+                        found_methods.push(mnode);
+                    }
+                }
+                bi += 1;
+            }
+            if found_traits.len() == 0 {
+                return -1;
+            }
+            if found_traits.len() > 1 {
+                let mut bstr = String::from("");
+                let mut j = 0;
+                while j < bounds.len() {
+                    if j > 0 {
+                        bstr.push_str(" + ");
+                    }
+                    let bn = format!("{}", ss[bounds[j]]);
+                    bstr.push_str(&bn);
+                    j += 1;
+                }
+                let mut nstr = String::from("");
+                let mut k = 0;
+                while k < found_traits.len() {
+                    if k > 0 {
+                        nstr.push_str(", ");
+                    }
+                    nstr.push_str(&found_traits[k]);
+                    k += 1;
+                }
+                let msg = format!("method `{}` is ambiguous for a type parameter bounded by {}: it is provided by traits {} — v1.1 has no qualified-call syntax to disambiguate", mname, bstr, nstr);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let trait_name = format!("{}", found_traits[0]);
+            let mnode = found_methods[0];
+            return tc_check_trait_call_sig(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr, base, mname, lst, llen, recv_ty, &trait_name, mnode, is_ref, is_mut_ref);
+        }
+    }
+    // Types no trait impl can target (slices, arrays, tuples,
+    // `&str`, `()`, ranges, `!`, error recovery) simply find no
+    // impl — same set as `ty_to_ast` in `src/traits.rs`.
+    if rk == TY_SLICE || rk == TY_ARRAY || rk == TY_TUPLE || rk == TY_STR || rk == TY_UNIT || rk == TY_RANGE || rk == TY_NEVER || rk == TY_ERROR {
+        return -1;
+    }
+    let mangled = ty_mangle_erased(&*tys, &*tych, &*ss, recv_ty);
+    let traits = program_trait_impls_for(p, &mangled, mname);
+    if traits.len() == 0 {
+        return -1;
+    }
+    if traits.len() > 1 {
+        let recv_s = ty_to_string(&*tys, &*tych, &*ss, recv_ty);
+        let mut nstr = String::from("");
+        let mut k = 0;
+        while k < traits.len() {
+            if k > 0 {
+                nstr.push_str(", ");
+            }
+            nstr.push_str(&traits[k]);
+            k += 1;
+        }
+        let msg = format!("method `{}` is ambiguous for type `{}`: it is provided by traits {} — v1.1 has no qualified-call syntax to disambiguate", mname, recv_s, nstr);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    let trait_name = format!("{}", traits[0]);
+    let titem = tc_trait_item(p, &trait_name);
+    if titem < 0 {
+        return -1;
+    }
+    let mnode = program_trait_method(p, titem, mname);
+    if mnode < 0 {
+        return -1;
+    }
+    return tc_check_trait_call_sig(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr, base, mname, lst, llen, recv_ty, &trait_name, mnode, is_ref, is_mut_ref);
+}
+
 fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, expected: i32) -> i32 {
     let callee = ast_a(&p.nodes, expr);
     let lst = ast_lst(&p.nodes, expr);
@@ -3521,7 +4197,7 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
     let callee_kind = ast_kind(&p.nodes, callee);
     if callee_kind == AST_EXPR_IDENT {
         let name = program_node_text(p, callee);
-        if name == "println!" || name == "print!" {
+        if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" {
             if llen > 0 {
                 let first = p.children[lst];
                 if ast_kind(&p.nodes, first) != AST_EXPR_STR {
@@ -4040,6 +4716,29 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
                 return ty_bool(&mut *tys);
             }
         }
+        // v1.1 (DOGFOOD item 7): `HashMap::keys()` — the live keys
+        // in insertion order, each cloned, as `Vec<String>`.
+        if mname == "keys" && llen == 0 {
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            if ty_kind(&*tys, bt) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "HashMap" && ty_nargs(&*tys, bt) == 2 {
+                    let elem = ty_string(&mut *tys);
+                    return ty_vec(&mut *tys, elem);
+                }
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `keys()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
         if mname == "push_str" {
             if llen != 1 {
                 let msg = format!("`push_str` takes 1 argument, got {}", llen);
@@ -4214,7 +4913,9 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             }
             let bt = ty_strip_refs(&*tys, bt0);
             let bk = ty_kind(&*tys, bt);
-            if bk == TY_INT || bk == TY_BOOL || bk == TY_CHAR || bk == TY_STRING || bk == TY_STR {
+            // v1.1 (floats): `f64`/`f32` print via the prelude
+            // `__ferra_f64_to_string` (see `ir_lower.fer`).
+            if bk == TY_INT || bk == TY_BOOL || bk == TY_CHAR || bk == TY_STRING || bk == TY_STR || bk == TY_FLOAT {
                 return ty_string(&mut *tys);
             }
             if bk == TY_ERROR {
@@ -4225,7 +4926,94 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             tc_fail(&mut *ck, &mut *em, p, expr, msg);
             return tc_err_ty(&*ck);
         }
-        let msg = format!("no method `{}` for this type; v1.0 methods come from `impl` blocks on i32, bool, String, Vec<T> and Box<T> (plus `.len()` and `.push()`, and the `String` methods `.push_str()`, `.is_empty()`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.trim()` / `.trim_start()` / `.trim_end()`, `.split()` and `.to_string()`, and the `HashMap` methods `.insert()`, `.get()`, `.contains()` and `.remove()`), and method names must be unique across `impl` blocks", mname);
+        // v1.1 (DOGFOOD item 3): ASCII case conversion on
+        // `String`/`&str` and `char`.
+        if (mname == "to_lowercase" || mname == "to_uppercase") && llen == 0 {
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            let bk = ty_kind(&*tys, bt);
+            if bk == TY_STRING || bk == TY_STR {
+                return ty_string(&mut *tys);
+            }
+            if bk == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `{}()`", bt_s, mname);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if (mname == "to_ascii_lowercase" || mname == "to_ascii_uppercase") && llen == 0 {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_CHAR {
+                return ty_char(&mut *tys);
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `{}()`", bt_s, mname);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        // v1.1 (DOGFOOD item 7): `String::clone()` and
+        // `String::lines()` (`Vec<String>`, no trailing empty line
+        // for a trailing newline, `\r` stripped per line).
+        if mname == "clone" && llen == 0 {
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            let bk = ty_kind(&*tys, bt);
+            if bk == TY_STRING || bk == TY_STR {
+                return ty_string(&mut *tys);
+            }
+            if bk == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `clone()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if mname == "lines" && llen == 0 {
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            let bk = ty_kind(&*tys, bt);
+            if bk == TY_STRING || bk == TY_STR {
+                let elem = ty_string(&mut *tys);
+                return ty_vec(&mut *tys, elem);
+            }
+            if bk == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `lines()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        // v1.1 traits: a method call on a receiver whose type
+        // has a trait impl, or a type-parameter receiver whose
+        // bounds provide the method. Returns -1 when it is not
+        // a trait call; the "no method" error below then fires.
+        let tt = tc_try_trait_call(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr, base, &mname, lst, llen);
+        if tt >= 0 {
+            return tt;
+        }
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let msg = format!("no method `{}` for this type; v1.0 methods come from `impl` blocks on i32, bool, String, Vec<T> and Box<T> (plus `.len()` and `.push()`, and the `String` methods `.push_str()`, `.is_empty()`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.trim()` / `.trim_start()` / `.trim_end()`, `.split()`, `.to_lowercase()`, `.to_uppercase()`, `.clone()`, `.lines()` and `.to_string()`, the `char` methods `.to_ascii_lowercase()` and `.to_ascii_uppercase()`, and the `HashMap` methods `.insert()`, `.get()`, `.contains()`, `.remove()` and `.keys()`), and method names must be unique across `impl` blocks", mname);
         tc_fail(&mut *ck, &mut *em, p, expr, msg);
         return tc_err_ty(&*ck);
     }
@@ -4488,6 +5276,7 @@ pub fn typecheck_check_with_info(p: &Program) -> ProgramInfo {
         i += 1;
     }
     ck[TC_CK_OK] = 1;
+    ck[TC_CK_SELF_TY] = -1;
     let err_ty = ty_error(&mut tys);
     ck[TC_CK_ERR_TY] = err_ty;
     ck[TC_CK_CUR_RET] = err_ty;

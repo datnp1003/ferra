@@ -106,9 +106,13 @@ pub fn ir_opt_const_binop(op: i32, l: i32, r: i32) -> i32 {
 }
 
 // True when `op` may be folded (Div/Mod by zero and the
-// string comparisons may not).
+// string comparisons may not; float ops never fold —
+// their operands are f64 bits, not integer constants).
 pub fn ir_opt_binop_foldable(op: i32, r: i32) -> bool {
     if op == IR_BIN_STREQ || op == IR_BIN_STRNE {
+        return false;
+    }
+    if op == IR_BIN_FADD || op == IR_BIN_FSUB || op == IR_BIN_FMUL || op == IR_BIN_FDIV || op == IR_BIN_FEQ || op == IR_BIN_FNE || op == IR_BIN_FLT || op == IR_BIN_FLE || op == IR_BIN_FGT || op == IR_BIN_FGE {
         return false;
     }
     if op == IR_BIN_DIV || op == IR_BIN_MOD {

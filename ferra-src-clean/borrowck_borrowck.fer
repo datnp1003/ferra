@@ -1182,7 +1182,7 @@ fn bc_expr_borrow_of(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &
         let callee_kind = ast_kind(&p.nodes, callee);
         if callee_kind == AST_EXPR_IDENT {
             let name = program_node_text(p, callee);
-            if name == "println!" || name == "print!" || name == "panic!" || name == "String::from" || name == "format!" {
+            if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" || name == "String::from" || name == "format!" {
                 let out: Vec<i32> = Vec::new();
                 return out;
             }
@@ -1504,7 +1504,7 @@ fn bc_check_escaped_value(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em
         let callee = ast_a(&p.nodes, e);
         if ast_kind(&p.nodes, callee) == AST_EXPR_IDENT {
             let name = program_node_text(p, callee);
-            if name == "println!" || name == "print!" || name == "panic!" || name == "String::from" || name == "vec!" {
+            if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" || name == "String::from" || name == "vec!" {
                 return;
             }
         }
@@ -1852,13 +1852,190 @@ fn bc_expr_ty(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32
     return -1;
 }
 
+// ---------- v1.1 traits (borrowck) ----------
+
+// Render an AST type node as a string, with `Self` /
+// `__Self` replaced by the receiver type string `recv`.
+// Mirrors `ast_type_to_string` (`ast_ast.fer`) plus the
+// substitution `expand` does for trait signatures.
+fn bc_ast_ty_str_self(p: &Program, ty: i32, recv: &str) -> String {
+    let kind = ast_kind(&p.nodes, ty);
+    if kind == AST_TYPE_UNIT {
+        return "()".to_string();
+    }
+    if kind == AST_TYPE_NAMED {
+        let name = program_node_text(p, ty);
+        let llen = ast_llen(&p.nodes, ty);
+        if (name == "Self" || name == "__Self") && llen <= 0 {
+            return format!("{}", recv);
+        }
+        if llen <= 0 {
+            return format!("{}", name);
+        }
+        let lst = ast_lst(&p.nodes, ty);
+        let mut s = name;
+        s.push_str("<");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let arg = p.children[lst + j];
+            let tmp = bc_ast_ty_str_self(p, arg, recv);
+            s.push_str(&tmp);
+            j += 1;
+        }
+        s.push_str(">");
+        return s;
+    }
+    if kind == AST_TYPE_REF {
+        let inner = ast_a(&p.nodes, ty);
+        let inner_s = bc_ast_ty_str_self(p, inner, recv);
+        if ast_ch(&p.nodes, ty) == 1 {
+            return format!("&mut {}", inner_s);
+        }
+        return format!("&{}", inner_s);
+    }
+    if kind == AST_TYPE_ARRAY {
+        let inner = ast_a(&p.nodes, ty);
+        let inner_s = bc_ast_ty_str_self(p, inner, recv);
+        let size = ast_i0(&p.nodes, ty);
+        if size >= 0 {
+            return format!("[{}; {}]", inner_s, size);
+        }
+        return format!("[{}]", inner_s);
+    }
+    if kind == AST_TYPE_SLICE {
+        let inner = ast_a(&p.nodes, ty);
+        let inner_s = bc_ast_ty_str_self(p, inner, recv);
+        return format!("[{}]", inner_s);
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(&p.nodes, ty);
+        let llen = ast_llen(&p.nodes, ty);
+        let mut s = String::from("(");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let el = p.children[lst + j];
+            let tmp = bc_ast_ty_str_self(p, el, recv);
+            s.push_str(&tmp);
+            j += 1;
+        }
+        s.push_str(")");
+        return s;
+    }
+    return format!("?type{}", kind);
+}
+
+// Resolve a method call on `base` to its trait method node,
+// or -1 when it is not a trait call (a builtin, an inherent
+// method, or a type with no impl target). The stripped
+// receiver type is pushed into `recv_out` when a method is
+// found. Mirrors `resolve_trait_call` in `src/borrowck.rs`:
+// a type-parameter receiver resolves through the current
+// function's bounds (only when `fname` names a function —
+// pass "" for the concrete-only case, where no bounds are
+// in scope); a concrete receiver resolves through
+// `trait_impls` by erased mangle. Ambiguity is swallowed
+// here (returns -1): the type checker already rejected it.
+// Types with no impl target (slices, arrays, tuples, `&str`,
+// `()`, ranges, `!`, errors) never resolve.
+fn bc_trait_method_for(p: &Program, info: &ProgramInfo, fname: &str, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &Vec<i32>, base: i32, mname: &str, recv_out: &mut Vec<i32>) -> i32 {
+    let bt = bc_expr_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  base);
+    if bt < 0 {
+        return -1;
+    }
+    let stripped = tc_info_ty_strip_refs(info, bt);
+    let fidx = tc_info_fn(info, fname);
+    if fidx >= 0 && tc_info_ty_kind(info, stripped) == TY_NAMED && tc_info_ty_nargs(info, stripped) == 0 {
+        let tname = tc_info_ty_named_name(info, stripped);
+        let tps = tc_info_fn_type_params(info, fidx);
+        let mut is_tp = false;
+        let mut ti = 0;
+        while ti < tps.len() {
+            if tps[ti] == tname {
+                is_tp = true;
+            }
+            ti += 1;
+        }
+        if is_tp {
+            let bounds = tc_info_fn_tp_bounds(info, fidx, &tname);
+            let mut bi = 0;
+            while bi < bounds.len() {
+                let titem = tc_trait_item(p, &bounds[bi]);
+                if titem >= 0 {
+                    let mnode = program_trait_method(p, titem, mname);
+                    if mnode >= 0 {
+                        recv_out.push(stripped);
+                        return mnode;
+                    }
+                }
+                bi += 1;
+            }
+            return -1;
+        }
+    }
+    let k = tc_info_ty_kind(info, stripped);
+    if k == TY_SLICE || k == TY_ARRAY || k == TY_TUPLE || k == TY_STR || k == TY_UNIT || k == TY_RANGE || k == TY_NEVER || k == TY_ERROR {
+        return -1;
+    }
+    let mangled = ty_mangle_erased(&info.tys, &info.tych, &info.ss, stripped);
+    let traits = program_trait_impls_for(p, &mangled, mname);
+    if traits.len() != 1 {
+        return -1;
+    }
+    let titem = tc_trait_item(p, &traits[0]);
+    if titem < 0 {
+        return -1;
+    }
+    let mnode = program_trait_method(p, titem, mname);
+    if mnode < 0 {
+        return -1;
+    }
+    recv_out.push(stripped);
+    return mnode;
+}
+
+// Self kind of a trait call on `base` (0 by value, 1 `&self`,
+// 2 `&mut self`), or -1 when it is not a trait call.
+fn bc_resolve_trait_call(p: &Program, info: &ProgramInfo, fname: &str, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &Vec<i32>, base: i32, mname: &str) -> i32 {
+    let mut recv_out: Vec<i32> = Vec::new();
+    let mnode = bc_trait_method_for(p, info, fname, vars, scopes, bc, origins, paths, base, mname, &mut recv_out);
+    if mnode < 0 {
+        return -1;
+    }
+    return program_trait_method_self_kind(p, mnode);
+}
+
+// Return type of a trait call on `base`, or -1 when it is
+// not a trait call or the type cannot be determined. The
+// trait method's return type is rendered with `Self`
+// replaced by the receiver type, then looked up in the type
+// arena (mirrors `expr_ty`'s trait arm in
+// `src/borrowck.rs`).
+fn bc_trait_ret_ty(p: &Program, info: &ProgramInfo, fname: &str, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &Vec<i32>, base: i32, mname: &str) -> i32 {
+    let mut recv_out: Vec<i32> = Vec::new();
+    let mnode = bc_trait_method_for(p, info, fname, vars, scopes, bc, origins, paths, base, mname, &mut recv_out);
+    if mnode < 0 {
+        return -1;
+    }
+    let recv_ty = recv_out[0];
+    let recv_str = tc_info_ty_string(info, recv_ty);
+    let ret_node = ast_a(&p.nodes, mnode);
+    let s = bc_ast_ty_str_self(p, ret_node, &recv_str);
+    return tc_info_find_ty(info, &s);
+}
+
 fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &Vec<i32>, e: i32) -> i32 {
     let callee = ast_a(&p.nodes, e);
     let lst = ast_lst(&p.nodes, e);
     let llen = ast_llen(&p.nodes, e);
     if ast_kind(&p.nodes, callee) == AST_EXPR_IDENT {
         let name = program_node_text(p, callee);
-        if name == "println!" || name == "print!" {
+        if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" {
             return tc_info_find_ty(info, "()");
         }
         if name == "panic!" {
@@ -1976,11 +2153,25 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         if mname == "find" {
             return tc_info_find_ty(info, "i32");
         }
-        if mname == "trim" || mname == "trim_start" || mname == "trim_end" || mname == "to_string" {
+        if mname == "trim" || mname == "trim_start" || mname == "trim_end" || mname == "to_string" || mname == "to_lowercase" || mname == "to_uppercase" || mname == "clone" {
             return tc_info_find_ty(info, "String");
         }
-        if mname == "split" {
+        if mname == "split" || mname == "lines" || mname == "keys" {
             return tc_info_find_ty(info, "Vec<String>");
+        }
+        if mname == "to_ascii_lowercase" || mname == "to_ascii_uppercase" {
+            return tc_info_find_ty(info, "char");
+        }
+        // v1.1 traits: the return type comes from the trait
+        // method's signature with `Self` replaced by the
+        // receiver type. No function name is in scope here, so
+        // only concrete receivers resolve (a type-parameter
+        // receiver needs the current function's bounds, which
+        // `bc_check_call` has but this type query does not).
+        let base = ast_a(&p.nodes, callee);
+        let trt = bc_trait_ret_ty(p, info, "", vars, scopes, bc, origins, paths, base, &mname);
+        if trt >= 0 {
+            return trt;
         }
         return -1;
     }
@@ -2733,6 +2924,58 @@ fn bc_walk_place_parts(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &
     bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  e,  BC_CTX_READ,  BC_DEST_TRANSIENT);
 }
 
+// v1.1 (DOGFOOD item 1): flow-sensitive moves. A moved-state
+// snapshot is a flat `Vec<i32>` of triples `(var id, moved,
+// moved line)` for every variable declared so far. `If` and
+// `Match` check each branch from the pre-branch state and join
+// afterwards: a variable counts as moved when it was moved
+// before or in any branch (maybe-moved counts as moved, like
+// Rust). Loans are not snapshotted (Rust does not either).
+fn bc_snapshot_moved(vars: &Vec<i32>, bc: &Vec<i32>) -> Vec<i32> {
+    let mut snap: Vec<i32> = Vec::new();
+    let mut id = 0;
+    while id < bc[BC_NEXT_VAR] {
+        snap.push(id);
+        snap.push(vars[id * BC_VAR_STRIDE + BC_VAR_MOVED]);
+        snap.push(vars[id * BC_VAR_STRIDE + BC_VAR_MOVED_LINE]);
+        id += 1;
+    }
+    return snap;
+}
+
+fn bc_snapshot_copy(snap: &Vec<i32>) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut j = 0;
+    while j < snap.len() {
+        out.push(snap[j]);
+        j += 1;
+    }
+    return out;
+}
+
+fn bc_restore_moved(vars: &mut Vec<i32>, snap: &Vec<i32>) {
+    let mut j = 0;
+    while j < snap.len() {
+        let id = snap[j];
+        vars[id * BC_VAR_STRIDE + BC_VAR_MOVED] = snap[j + 1];
+        vars[id * BC_VAR_STRIDE + BC_VAR_MOVED_LINE] = snap[j + 2];
+        j += 3;
+    }
+}
+
+// `acc = acc OR branch`, keeping the earliest move line for
+// each variable. `branch` must cover at least the ids in `acc`.
+fn bc_join_moved_into(acc: &mut Vec<i32>, branch: &Vec<i32>) {
+    let mut j = 0;
+    while j < acc.len() {
+        if acc[j + 1] == 0 && branch[j + 1] == 1 {
+            acc[j + 1] = 1;
+            acc[j + 2] = branch[j + 2];
+        }
+        j += 3;
+    }
+}
+
 fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, e: i32, ctx: i32, dest: i32) {
     if bc[BC_OK] == 0 {
         return;
@@ -2824,25 +3067,48 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         }
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
+        // v1.1 (DOGFOOD item 1): flow-sensitive moves — each
+        // branch starts from the pre-`if` moved-state, and after
+        // the `if` a variable counts as moved when it was moved
+        // before or in any branch.
+        let before = bc_snapshot_moved(&*vars, &*bc);
+        let mut acc = bc_snapshot_copy(&before);
         if ctx == BC_CTX_DROP {
             bc_check_block(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  lst,  llen,  BC_DEST_TRANSIENT,  -1,  BC_ESC_BLOCK_TAIL);
             if bc[BC_OK] == 0 {
                 return;
             }
+            let then_snap = bc_snapshot_moved(&*vars, &*bc);
+            bc_join_moved_into(&mut acc, &then_snap);
+            bc_restore_moved(&mut *vars, &before);
             let els = ast_b(&p.nodes, e);
             if els >= 0 {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  els,  BC_CTX_DROP,  BC_DEST_TRANSIENT);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                let else_snap = bc_snapshot_moved(&*vars, &*bc);
+                bc_join_moved_into(&mut acc, &else_snap);
             }
         } else {
             bc_check_block(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  lst,  llen,  dest,  ctx,  BC_ESC_BLOCK_TAIL);
             if bc[BC_OK] == 0 {
                 return;
             }
+            let then_snap = bc_snapshot_moved(&*vars, &*bc);
+            bc_join_moved_into(&mut acc, &then_snap);
+            bc_restore_moved(&mut *vars, &before);
             let els = ast_b(&p.nodes, e);
             if els >= 0 {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  els,  ctx,  dest);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                let else_snap = bc_snapshot_moved(&*vars, &*bc);
+                bc_join_moved_into(&mut acc, &else_snap);
             }
         }
+        bc_restore_moved(&mut *vars, &acc);
         return;
     }
     if kind == AST_EXPR_BLOCK {
@@ -2940,10 +3206,17 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             return;
         }
         let scrut_ty = bc_expr_ty(p,  info, &*vars, &*scopes, &*bc, &*origins, &*paths,  scrut);
+        // v1.1 (DOGFOOD item 1): flow-sensitive moves — each arm
+        // starts from the pre-`match` moved-state, and after the
+        // `match` a variable counts as moved when it was moved
+        // before or in any arm.
+        let before = bc_snapshot_moved(&*vars, &*bc);
+        let mut acc = bc_snapshot_copy(&before);
         let mut k = 0;
         while k + 1 < llen {
             let pat = p.children[lst + k];
             let body = p.children[lst + k + 1];
+            bc_restore_moved(&mut *vars, &before);
             bc_push_scope(&mut *bc);
             bc_bind_pattern(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *origins, &*paths,  pat,  scrut_ty,  &scrut_origins);
             if ctx == BC_CTX_DROP {
@@ -2952,12 +3225,15 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  body,  ctx,  dest);
             }
             let body_ok = bc[BC_OK];
+            let arm_snap = bc_snapshot_moved(&*vars, &*bc);
             bc_pop_scope(p, &mut *bc, &mut *em, &*vars, &mut *scopes, &mut *loans);
             if body_ok == 0 {
                 return;
             }
+            bc_join_moved_into(&mut acc, &arm_snap);
             k += 2;
         }
+        bc_restore_moved(&mut *vars, &acc);
         return;
     }
     if kind == AST_EXPR_RANGE {
@@ -3168,7 +3444,7 @@ fn bc_check_field(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut V
 fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, callee: i32, args_start: i32, args_len: i32, dest: i32) {
     if ast_kind(&p.nodes, callee) == AST_EXPR_IDENT {
         let name = program_node_text(p, callee);
-        if name == "println!" || name == "print!" || name == "panic!" {
+        if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" {
             let mut i = 0;
             while i < args_len {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_READ,  BC_DEST_TRANSIENT);
@@ -3324,6 +3600,40 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
                 i += 1;
             }
             bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_READ,  BC_DEST_TRANSIENT);
+            return;
+        }
+        // v1.1 traits: resolve by self kind — the arguments
+        // are always moves; a by-value receiver is moved, a
+        // `&self` receiver is read, a `&mut self` receiver is
+        // read and then write-checked through its place (as
+        // for `.push_str()` above). Falls through to the
+        // read treatment below when it is not a trait call.
+        let tkind = bc_resolve_trait_call(p,  info,  fname, &*vars, &*scopes, &*bc, &*origins, &*paths,  base, &mname);
+        if tkind >= 0 {
+            let mut i = 0;
+            while i < args_len {
+                bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                i += 1;
+            }
+            if tkind == 0 {
+                bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
+                return;
+            }
+            bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_READ,  BC_DEST_TRANSIENT);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+            if tkind == 2 {
+                let res = bc_resolve_place(p,  info, &*vars, &*scopes, &*bc, &*origins, &*paths,  base);
+                bc_check_place_intermediates(p, &mut *bc, &mut *em, &*vars, &*loans, &*paths,  &res);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                bc_check_place_roots(p, &mut *bc, &mut *em, &*vars, &*loans, &*paths,  &res,  BC_USE_WRITE);
+            }
             return;
         }
     }

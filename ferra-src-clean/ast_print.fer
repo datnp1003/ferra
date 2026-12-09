@@ -175,6 +175,41 @@ pub fn ast_print(r: &ParseResult) -> String {
 
 // ---------- items ----------
 
+// Render an item's type-parameter list (interleaved layout:
+// per parameter `[name, n_bounds, b1, ...]`), as
+// ` "T" "U: Show + Doubled"` (empty when there are none).
+fn ast_print_type_params(r: &ParseResult, d: i32, tp_len: i32) -> String {
+    let mut s = String::from("");
+    let mut pos = d;
+    let mut j = 0;
+    while j < tp_len {
+        let tp = r.children[pos];
+        let tp_s = format!("{}", r.strs[tp]);
+        pos += 1;
+        let nb = r.children[pos];
+        pos += 1;
+        let mut disp = tp_s;
+        if nb > 0 {
+            disp.push_str(": ");
+            let mut k = 0;
+            while k < nb {
+                if k > 0 {
+                    disp.push_str(" + ");
+                }
+                let b = r.children[pos];
+                pos += 1;
+                let bs = format!("{}", r.strs[b]);
+                disp.push_str(&bs);
+                k += 1;
+            }
+        }
+        let tmp = format!(" {}", ast_print_quoted(&disp));
+        s.push_str(&tmp);
+        j += 1;
+    }
+    return s;
+}
+
 pub fn ast_print_item(r: &ParseResult, item: i32, depth: i32) -> String {
     let kind = ast_kind(&r.nodes, item);
     let ind = astp_indent(depth);
@@ -201,14 +236,8 @@ pub fn ast_print_item(r: &ParseResult, item: i32, depth: i32) -> String {
         let tp_len = ast_i0(&r.nodes, item);
         let tmp6 = format!("{}  type_params:", ind);
         s.push_str(&tmp6);
-        let mut j = 0;
-        while j < tp_len {
-            let tp = r.children[d + j];
-            let tp_s = format!("{}", r.strs[tp]);
-            let tmp7 = format!(" {}", ast_print_quoted(&tp_s));
-            s.push_str(&tmp7);
-            j += 1;
-        }
+        let tps = ast_print_type_params(r, d, tp_len);
+        s.push_str(&tps);
         s.push_str("\n");
         // params: (name, type) pairs
         let lst = ast_lst(&r.nodes, item);
@@ -251,14 +280,8 @@ pub fn ast_print_item(r: &ParseResult, item: i32, depth: i32) -> String {
         let tp_len = ast_i0(&r.nodes, item);
         let tmp14 = format!("{}  type_params:", ind);
         s.push_str(&tmp14);
-        let mut j = 0;
-        while j < tp_len {
-            let tp = r.children[d + j];
-            let tp_s = format!("{}", r.strs[tp]);
-            let tmp15 = format!(" {}", ast_print_quoted(&tp_s));
-            s.push_str(&tmp15);
-            j += 1;
-        }
+        let tps = ast_print_type_params(r, d, tp_len);
+        s.push_str(&tps);
         s.push_str("\n");
         let lst = ast_lst(&r.nodes, item);
         let llen = ast_llen(&r.nodes, item);

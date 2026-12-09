@@ -469,7 +469,10 @@ pub fn driver_run(args: Vec<String>) -> i32 {
             let x = std::fs::set_executable(&out_b);
             match x {
                 Ok(()) => {
-                    println!("built {}", out);
+                    // v1.1 (DOGFOOD item 6): the build notice goes
+                    // to stderr, so `ferra run` output stays clean
+                    // for piping the program's own stdout.
+                    eprintln!("built {}", out);
                     if cmd == "run" {
                         let mut sugg = format!("{}", out);
                         if !driver_has_slash(&out) {

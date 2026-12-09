@@ -1,0 +1,10 @@
+struct Pair<T> {
+    a: T,
+    b: T,
+}
+impl Pair<T> {
+    fn first(&self) -> T {
+        self.a
+    }
+}
+fn main() {}

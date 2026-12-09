@@ -604,12 +604,18 @@ fn parse_fn_header(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut
     if name < 0 {
         return parse_fn_header_bad(line, col);
     }
-    // Generic parameters `fn id<T>(x: T) -> T`.
+    // Generic parameters `fn id<T>(x: T) -> T`, with optional
+    // trait bounds `fn f<T: Show + Doubled, U>(...)` (v1.1).
+    // Layout in `ch`: per parameter `[name, n_bounds, b1, ...]`
+    // (bounds are `strs` indices of trait names); `tp_len`
+    // still counts parameters. Struct type params use the same
+    // layout with `n_bounds` always 0 (bounds are not parsed
+    // for structs).
     let tp_start = ch.len();
     let mut tp_len = 0;
     if parse_peek_code(t, &mut *st) == 53 {
         if in_trait == 1 {
-            parse_err(t, &mut *st, &mut *ss, "generic trait methods are not supported in v1.0".to_string());
+            parse_err(t, &mut *st, &mut *ss, "generic trait methods are not supported in v1.1".to_string());
             return parse_fn_header_bad(line, col);
         }
         parse_advance(t, &mut *st);
@@ -620,6 +626,29 @@ fn parse_fn_header(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut
             }
             ch.push(tp);
             tp_len += 1;
+            // Optional bounds `: A + B`.
+            let mut bounds_acc: Vec<i32> = Vec::new();
+            if parse_peek_code(t, &mut *st) == 70 {
+                parse_advance(t, &mut *st);
+                loop {
+                    let b = parse_expect_ident(t, &mut *st, &mut *ss);
+                    if b < 0 {
+                        return parse_fn_header_bad(line, col);
+                    }
+                    bounds_acc.push(b);
+                    if parse_peek_code(t, &mut *st) == 40 {
+                        parse_advance(t, &mut *st);
+                        continue;
+                    }
+                    break;
+                }
+            }
+            ch.push(bounds_acc.len());
+            let mut bi = 0;
+            while bi < bounds_acc.len() {
+                ch.push(bounds_acc[bi]);
+                bi += 1;
+            }
             if parse_peek_code(t, &mut *st) == 69 {
                 parse_advance(t, &mut *st);
                 continue;
@@ -887,6 +916,10 @@ fn parse_struct(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Ve
     if name < 0 {
         return -1;
     }
+    // Same interleaved layout as `parse_fn_header` (per
+    // parameter `[name, n_bounds, b1, ...]`), with `n_bounds`
+    // always 0: bounds are not parsed for structs (Rust
+    // `parse_struct` takes plain idents too).
     let tp_start = ch.len();
     let mut tp_len = 0;
     if parse_peek_code(t, &mut *st) == 53 {
@@ -897,6 +930,7 @@ fn parse_struct(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Ve
                 return -1;
             }
             ch.push(tp);
+            ch.push(0);
             tp_len += 1;
             if parse_peek_code(t, &mut *st) == 69 {
                 parse_advance(t, &mut *st);
@@ -2062,9 +2096,33 @@ fn parse_match(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec
         if !parse_expect(t, &mut *st, &mut *ss, 66, "'=>'") {
             return -1;
         }
-        let body = parse_expr(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
-        if body < 0 {
-            return -1;
+        // v1.1 (DOGFOOD item 7): `return` is allowed as a bare
+        // match-arm body (`Ok(code) => return code,`), not only
+        // inside a block. It desugars to a block holding the
+        // return statement, so the arm's type is `Never`.
+        let mut body = -1;
+        if parse_peek_code(t, &mut *st) == 25 {
+            let rline = parse_peek_line(t, &mut *st);
+            let rcol = parse_peek_col(t, &mut *st);
+            parse_advance(t, &mut *st);
+            let mut rexpr = -1;
+            let pk = parse_peek_code(t, &mut *st);
+            if pk != 69 && pk != 76 {
+                rexpr = parse_expr(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+                if rexpr < 0 {
+                    return -1;
+                }
+            }
+            let rstmt = ast_node_new(&mut *nd, AST_STMT_RETURN, -1, -1, -1, rexpr, -1, -1, -1, 0, 0, rline, rcol);
+            let mut one: Vec<i32> = Vec::new();
+            one.push(rstmt);
+            let rstart = ast_ch_append(&mut *ch, &one);
+            body = ast_node_new(&mut *nd, AST_EXPR_BLOCK, -1, -1, -1, -1, -1, -1, -1, rstart, 1, rline, rcol);
+        } else {
+            body = parse_expr(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+            if body < 0 {
+                return -1;
+            }
         }
         if parse_peek_code(t, &mut *st) == 69 {
             parse_advance(t, &mut *st);

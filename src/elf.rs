@@ -266,7 +266,13 @@ impl Emitter {
         debug_assert!(base != RSP && base != RBP);
         self.b(rex(true, reg >= 8, base >= 8));
         self.bytes(opcode);
-        if disp == 0 {
+        if disp == 0 && (base & 7) == 5 {
+            // v1.2: mod=00 with rm=101 is RIP-relative addressing,
+            // not `[r13]` — r13 (like rbp) has no no-displacement
+            // encoding, so use a disp8 of 0 instead.
+            self.b(modrm(1, reg, base));
+            self.b(0);
+        } else if disp == 0 {
             self.b(modrm(0, reg, base));
         } else if (-128..128).contains(&disp) {
             self.b(modrm(1, reg, base));
@@ -306,6 +312,17 @@ impl Emitter {
         self.b(0x8D);
         self.b(modrm(0, reg, 5));
         self.fixup(Target::Data(symbol.to_string()));
+    }
+
+    /// v1.2: `lea <code symbol>(%rip), %reg` — the address of a
+    /// function or runtime helper (used by `FnAddr` for thread
+    /// entry points). Unlike `lea_rip`, the target is a code
+    /// symbol, resolved from `syms`.
+    fn lea_code_rip(&mut self, reg: u8, symbol: &str) {
+        self.b(rex(true, reg >= 8, false));
+        self.b(0x8D);
+        self.b(modrm(0, reg, 5));
+        self.fixup(Target::Code(symbol.to_string()));
     }
 
     /// `mov %reg, <data symbol>(%rip)` (store to a `.rodata` quad,
@@ -622,7 +639,11 @@ impl Emitter {
         self.store_rip(RAX, "ferra_argv");
         self.call_sym("main");
         self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi
-        self.mov_imm32_reg(RAX, 60); // mov $60, %rax
+        // v1.2: `exit_group` (231), not `exit` (60): `main`
+        // returning ends the whole process, including any
+        // still-running threads. Single-threaded behaviour is
+        // identical (same exit code).
+        self.mov_imm32_reg(RAX, 231); // mov $231, %rax
         self.syscall();
         for (i, f) in prog.fns.iter().enumerate() {
             self.emit_fn(prog, i, f);
@@ -768,6 +789,12 @@ impl Emitter {
             }
             IrInstr::AddrOf { dest, src } => {
                 self.mem_rbp(&[0x8D], RAX, Self::slot_disp(*src));
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::FnAddr { dest, name } => {
+                // v1.2: address of a thread function, for
+                // `ferra_thread_spawn` (a code symbol, not data).
+                self.lea_code_rip(RAX, name);
                 self.mov_reg_to_slot(RAX, *dest);
             }
             IrInstr::StrFrom { dest, src } => {
@@ -974,6 +1001,10 @@ impl Emitter {
                     DropKind::Slice => "ferra_drop_slice",
                     DropKind::Enum => "ferra_drop_box",
                     DropKind::VecStr => "ferra_drop_vec_string",
+                    // v1.2: unlocking stores 0 to the mutex box's
+                    // lock word (a null guard is a no-op — see
+                    // `ferra_mutex_unlock`).
+                    DropKind::MutexGuard => "ferra_mutex_unlock",
                 };
                 self.mov_slot_to_reg(*src, RDI);
                 self.call_sym(helper);
@@ -1042,7 +1073,10 @@ impl Emitter {
                 self.b(0xC3); // ret
             }
             IrInstr::Exit { code } => {
-                self.mov_imm32_reg(RAX, 60);
+                // v1.2: `exit_group` (231): a panic in any thread
+                // ends the whole process (exit 101) instead of
+                // hanging a joiner.
+                self.mov_imm32_reg(RAX, 231);
                 self.mov_imm32_reg(RDI, *code as i32 as u32);
                 self.syscall();
             }
@@ -1254,6 +1288,12 @@ impl Emitter {
         self.emit_set_executable();
         self.emit_args();
         self.emit_read_to_string();
+        // v1.2: threads and mutexes (see V1.2.md §3–§4).
+        self.emit_mutex_new();
+        self.emit_mutex_lock();
+        self.emit_mutex_unlock();
+        self.emit_thread_spawn();
+        self.emit_thread_join();
         self.emit_panic(
             "ferra_panic_index",
             ".Lferra_index",
@@ -1336,6 +1376,199 @@ impl Emitter {
         self.rr(&[0x89], R9, RDI); // mov %r9, %rdi
         self.call_sym("ferra_free");
         self.rr(&[0x89], R8, RAX); // mov %r8, %rax
+        self.ret();
+    }
+
+    /// v1.2: `ferra_mutex_new(value in %rdi) -> %rax`: allocate a
+    /// mutex box `[lock:8][value:8]` (lock word 0 = free) and store
+    /// the value. Clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11
+    /// (via `ferra_alloc`); preserves rbx.
+    fn emit_mutex_new(&mut self) {
+        self.sym("ferra_mutex_new");
+        self.push_reg(RBX); // save value
+        self.rr(&[0x89], RDI, RBX); // mov %rdi, %rbx
+        self.mov_imm32_reg(RDI, 16);
+        self.call_sym("ferra_alloc");
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0xC7], 0, RAX, 0); // movq $0, (%rax) (lock)
+        self.u32(0);
+        self.mem_base(&[0x89], RBX, RAX, 8); // mov %rbx, 8(%rax) (value)
+        self.pop_reg(RBX);
+        self.ret();
+    }
+
+    /// v1.2: `ferra_mutex_lock(box in %rdi)`: spin until the lock
+    /// word is 0, acquiring it with a locked `xchg` (an atomic
+    /// read-modify-write, and a full barrier, so the previous
+    /// holder's writes to the protected value are visible). The
+    /// `pause` in the spin loop avoids starving the holder on
+    /// hyperthreaded cores. A contended mutex burns CPU while
+    /// spinning — see V1.2.md §3.3.
+    fn emit_mutex_lock(&mut self) {
+        self.sym("ferra_mutex_lock");
+        self.local("ml_spin");
+        self.mov_imm32_reg(RAX, 1); // mov $1, %eax
+        self.bytes(&[0x87, 0x07]); // xchg %eax, (%rdi) (implicitly locked)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JE, "ml_done");
+        self.bytes(&[0xF3, 0x90]); // pause
+        self.jmp_local("ml_spin");
+        self.local("ml_done");
+        self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax (return the box:
+        // the guard IS the box pointer, so the caller reads the
+        // protected value at offset 8)
+        self.ret();
+    }
+
+    /// v1.2: `ferra_mutex_unlock(box in %rdi)`: release the lock
+    /// with a locked exchange of 0 (a full barrier, so the
+    /// holder's writes to the protected value are visible to the
+    /// next holder). A null pointer is a no-op (a moved-from guard
+    /// slot is zeroed by its `Drop`, so a repeated drop is
+    /// harmless).
+    fn emit_mutex_unlock(&mut self) {
+        self.sym("ferra_mutex_unlock");
+        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
+        self.jcc_local(CC_JE, "mu_done");
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
+        self.bytes(&[0x87, 0x07]); // xchg %eax, (%rdi)
+        self.local("mu_done");
+        self.ret();
+    }
+
+    /// v1.2: `ferra_thread_spawn(fn_ptr in %rdi, arg in %rsi) ->
+    /// %rax`: clone a thread in the same thread group (see the
+    /// flags below) with a fresh 8 MiB stack, returning a handle
+    /// box `[done:8][stack_ptr:8][result:8]`. The child runs the
+    /// trampoline below: it calls the thread function with the
+    /// argument, stores the return value in the handle box, sets
+    /// the `done` flag, futex-wakes any joiner, and exits just
+    /// that thread. The parent gets the handle.
+    /// Clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11 (via
+    /// `ferra_alloc` and the `clone` syscall); preserves rbx/r12–r14
+    /// for the caller — and the child reads the function, argument
+    /// and handle out of r12/r13/r14, which the `clone` syscall
+    /// preserves (it clobbers only rax, rcx and r11).
+    ///
+    /// NOTE: the handle's `done` flag is written by the CHILD, not
+    /// by the kernel — the kernel writes the CLONE_CHILD_SETTID
+    /// word asynchronously (observed: still 0 right after `clone`
+    /// returns, only set ~300 ms later while the child is alive),
+    /// so a joiner that trusts it would free the child's stack
+    /// while the child is still running. The `done` flag plus a
+    /// `FUTEX_WAKE` from the child is the reliable signal.
+    fn emit_thread_spawn(&mut self) {
+        self.sym("ferra_thread_spawn");
+        self.push_reg(RBX);
+        self.push_reg(R12);
+        self.push_reg(R13);
+        self.push_reg(R14);
+        self.rr(&[0x89], RDI, R12); // mov %rdi, %r12 (fn_ptr)
+        self.rr(&[0x89], RSI, R13); // mov %rsi, %r13 (arg)
+        self.mov_imm32_reg(RDI, 24);
+        self.call_sym("ferra_alloc"); // handle box
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.rr(&[0x89], RAX, R14); // mov %rax, %r14 (handle)
+        self.mem_base(&[0xC7], 0, RAX, 0); // movq $0, (%rax) (done = 0)
+        self.u32(0);
+        self.mem_base(&[0xC7], 0, RAX, 16); // movq $0, 16(%rax) (result = 0)
+        self.u32(0);
+        self.mov_imm32_reg(RDI, 8 * 1024 * 1024); // 8 MiB stack
+        self.call_sym("ferra_alloc");
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.rr(&[0x89], RAX, RBX); // mov %rax, %rbx (stack ptr)
+        self.mem_base(&[0x8B], RCX, RAX, -8); // mov -8(%rax), %rcx (mapped size)
+        self.mem_base(&[0x8D], RAX, RAX, -8); // lea -8(%rax), %rax (base)
+        self.rr(&[0x01], RCX, RAX); // add %rcx, %rax (stack top)
+        self.mem_base(&[0x89], RBX, R14, 8); // mov %rbx, 8(%r14) (stack ptr)
+        // clone(flags, stack, parent_tid, tls, child_tid).
+        // Flags: CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND
+        // | CLONE_THREAD | CLONE_SYSVSEM = 0x00050F00. No
+        // CLONE_CHILD_SETTID/CLEARTID: the tid word is written
+        // asynchronously (see NOTE above), so join waits on the
+        // handle's own `done` flag instead.
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (stack top)
+        self.mov_imm32_reg(RDI, 0x0005_0F00);
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx (parent_tid = NULL)
+        self.bytes(&[0x45, 0x31, 0xD2]); // xor %r10d, %r10d (tls = NULL)
+        self.bytes(&[0x45, 0x31, 0xC0]); // xor %r8d, %r8d (child_tid = NULL)
+        self.mov_imm32_reg(RAX, 56); // mov $56, %rax (clone)
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_code(CC_JS, "ferra_panic_oom"); // clone failed
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JE, "ts_child");
+        // Parent: return the handle.
+        self.rr(&[0x89], R14, RAX); // mov %r14, %rax
+        self.pop_reg(R14);
+        self.pop_reg(R13);
+        self.pop_reg(R12);
+        self.pop_reg(RBX);
+        self.ret();
+        // Child: call the thread function, store its return value,
+        // set `done`, wake any joiner, and exit just this thread
+        // (`exit`, 60, terminates only the calling thread of a
+        // CLONE_THREAD group). The result store precedes the
+        // `done` store (x86 stores are not reordered), and the
+        // futex syscalls on both sides are full barriers, so the
+        // joiner sees the result once it sees `done`.
+        self.local("ts_child");
+        self.rr(&[0x89], R13, RDI); // mov %r13, %rdi (arg)
+        self.bytes(&[0x49, 0xFF, 0xD4]); // call *%r12
+        self.mem_base(&[0x89], RAX, R14, 16); // mov %rax, 16(%r14) (result)
+        self.mem_base(&[0xC7], 0, R14, 0); // movq $1, (%r14) (done = 1)
+        self.u32(1);
+        self.rr(&[0x89], R14, RDI); // mov %r14, %rdi (uaddr = handle)
+        self.mov_imm32_reg(RAX, 202); // mov $202, %rax (futex)
+        self.mov_imm32_reg(RSI, 1); // mov $1, %rsi (FUTEX_WAKE)
+        self.mov_imm32_reg(RDX, 1); // mov $1, %rdx (wake 1 waiter)
+        self.bytes(&[0x45, 0x31, 0xD2]); // xor %r10d, %r10d (timeout = NULL)
+        self.syscall();
+        self.mov_imm32_reg(RAX, 60); // mov $60, %rax (exit)
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (code 0)
+        self.syscall();
+    }
+
+    /// v1.2: `ferra_thread_join(handle in %rdi) -> %rax`: block
+    /// until the thread sets the handle's `done` flag — `FUTEX_WAIT`
+    /// on that word with expected value 0, re-checking after every
+    /// wakeup (spurious wakeups and the lost-wakeup race are handled
+    /// by the re-check: if `done` became 1 between the load and
+    /// the syscall, `FUTEX_WAIT` returns EAGAIN at once) — then
+    /// read the result, unmap the thread stack, free the handle
+    /// box, and return the value.
+    fn emit_thread_join(&mut self) {
+        self.sym("ferra_thread_join");
+        self.push_reg(RBX);
+        // The handle lives in r13, not r12: `mem_base` cannot use
+        // r12 as a base register (its low bits are 100, which needs
+        // a SIB byte the helper does not emit).
+        self.push_reg(R13);
+        self.rr(&[0x89], RDI, R13); // mov %rdi, %r13 (handle)
+        self.local("tj_loop");
+        self.mem_base(&[0x8B], RAX, R13, 0); // mov (%r13), %rax (done)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JNE, "tj_done");
+        self.rr(&[0x89], R13, RDI); // mov %r13, %rdi (uaddr)
+        self.mov_imm32_reg(RAX, 202); // mov $202, %rax (futex)
+        self.bytes(&[0x31, 0xF6]); // xor %esi, %esi (FUTEX_WAIT = 0)
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx (val = 0)
+        self.bytes(&[0x45, 0x31, 0xD2]); // xor %r10d, %r10d (timeout = NULL)
+        self.syscall();
+        self.jmp_local("tj_loop");
+        self.local("tj_done");
+        self.mem_base(&[0x8B], RAX, R13, 16); // mov 16(%r13), %rax (result)
+        self.push_reg(RAX); // save result
+        self.mem_base(&[0x8B], RDI, R13, 8); // mov 8(%r13), %rdi (stack ptr)
+        self.call_sym("ferra_free");
+        self.rr(&[0x89], R13, RDI); // mov %r13, %rdi (handle)
+        self.call_sym("ferra_free");
+        self.pop_reg(RAX); // result
+        self.pop_reg(R13);
+        self.pop_reg(RBX);
         self.ret();
     }
 
@@ -1560,7 +1793,8 @@ impl Emitter {
         self.lea_rip(RSI, data);
         self.mov_imm32_reg(RDX, len as u32);
         self.syscall();
-        self.mov_imm32_reg(RAX, 60); // mov $60, %rax (exit)
+        // v1.2: `exit_group` (231) — see `IrInstr::Exit`.
+        self.mov_imm32_reg(RAX, 231); // mov $231, %rax (exit_group)
         self.mov_imm32_reg(RDI, 101);
         self.syscall();
     }

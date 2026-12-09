@@ -323,6 +323,7 @@ pub const TC_DEF_FN: i32 = 0;
 pub const TC_DEF_STRUCT: i32 = 1;
 pub const TC_DEF_ENUM: i32 = 2;
 pub const TC_DEF_CONST: i32 = 3;
+pub const TC_DEF_TRAIT: i32 = 4;
 
 pub fn ty_int_name(code: i32) -> String {
     if code == TY_I8 {
@@ -1038,6 +1039,106 @@ pub fn ty_mangle(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -> S
     }
     if k == TY_RANGE {
         let inner = ty_mangle(tys, tych, ss, ty_a(tys, t));
+        return format!("range_{}", inner);
+    }
+    if k == TY_NEVER {
+        return "never".to_string();
+    }
+    if k == TY_ERROR {
+        return "error".to_string();
+    }
+    return format!("ty{}", k);
+}
+
+// Mangled rendering of a resolved type for TRAIT method names
+// (`__trait_Show_i32_show`), following the syntactic
+// `expand_type_mangle` / IR `ir_ty_mangle` conventions
+// (`Vec_` / `Box_` / bare struct names) — NOT `ty_mangle`,
+// which uses lowercase `vec_` / `box_` for mono names. The
+// mangle is ERASED: every integer width is `i32` and every
+// float is `f64`, because the IR erases those distinctions
+// (all integers are one 64-bit slot, `f32`/`f64` share the
+// float slot) and all three passes must agree on the name.
+// Expand rejects same-trait impls for types sharing a machine
+// representation, so the erasure cannot mis-resolve. (The only
+// divergence from Rust is the internal name for a non-`i32`
+// integer or `f32` target; program output is unaffected.)
+pub fn ty_mangle_erased(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -> String {
+    let k = ty_kind(tys, t);
+    if k == TY_INT {
+        return "i32".to_string();
+    }
+    if k == TY_FLOAT {
+        return "f64".to_string();
+    }
+    if k == TY_BOOL {
+        return "bool".to_string();
+    }
+    if k == TY_CHAR {
+        return "char".to_string();
+    }
+    if k == TY_UNIT {
+        return "unit".to_string();
+    }
+    if k == TY_STR {
+        return "str".to_string();
+    }
+    if k == TY_STRING {
+        return "String".to_string();
+    }
+    if k == TY_ARRAY {
+        let inner = ty_mangle_erased(tys, tych, ss, ty_a(tys, t));
+        let size = ty_b(tys, t);
+        if size >= 0 {
+            return format!("array_{}_{}", inner, size);
+        }
+        return format!("array_{}", inner);
+    }
+    if k == TY_SLICE {
+        let inner = ty_mangle_erased(tys, tych, ss, ty_a(tys, t));
+        return format!("slice_{}", inner);
+    }
+    if k == TY_VEC {
+        let inner = ty_mangle_erased(tys, tych, ss, ty_a(tys, t));
+        return format!("Vec_{}", inner);
+    }
+    if k == TY_BOX {
+        let inner = ty_mangle_erased(tys, tych, ss, ty_a(tys, t));
+        return format!("Box_{}", inner);
+    }
+    if k == TY_REF {
+        let inner = ty_mangle_erased(tys, tych, ss, ty_a(tys, t));
+        if ty_b(tys, t) == 1 {
+            return format!("refmut_{}", inner);
+        }
+        return format!("ref_{}", inner);
+    }
+    if k == TY_TUPLE {
+        let n = ty_nargs(tys, t);
+        let mut s = String::from("tuple");
+        let mut i = 0;
+        while i < n {
+            s.push_str("_");
+            let el = ty_mangle_erased(tys, tych, ss, ty_arg(tys, tych, t, i));
+            s.push_str(&el);
+            i += 1;
+        }
+        return s;
+    }
+    if k == TY_NAMED {
+        let mut s = format!("{}", ss[ty_a(tys, t)]);
+        let n = ty_nargs(tys, t);
+        let mut i = 0;
+        while i < n {
+            s.push_str("_");
+            let arg = ty_mangle_erased(tys, tych, ss, ty_arg(tys, tych, t, i));
+            s.push_str(&arg);
+            i += 1;
+        }
+        return s;
+    }
+    if k == TY_RANGE {
+        let inner = ty_mangle_erased(tys, tych, ss, ty_a(tys, t));
         return format!("range_{}", inner);
     }
     if k == TY_NEVER {
