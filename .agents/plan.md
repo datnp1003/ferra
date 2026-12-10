@@ -118,8 +118,8 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 - RAM: compiling large files peaks at **213 MB RSS** (was ~2.05 GB) —
   slab/arena allocator, see `RAM-OPT.md`; test-driver `check` 3.3 s
   (Rust compiler: ~61 MB, 1.5 s)
-- GitHub: `datnp1003/ferra`, `main` at `8a65679ffa41f188a3df6f39ad8f3540a30f7b22` (v2.0 incl. LSP + formatter).
-  Local HEAD: `cd7ac61` (v2.0 LSP + formatter).
+- GitHub: `datnp1003/ferra`, `main` at `b70bbd4f3e77011b404b04653b4e8ad7078f88f2` (v2.1.0 bump, pushed 2026-12-10).
+  Local HEAD: `d66b0b4` (v2.1.0 version bump, no feature changes).
   v2.0 commits: `708c6e4` (phases 1–3), `252685d` (phase 4),
   `cb2a09f` (phase 5), `a8b1785` (phase 6), `3abeb66` (phases 7–8),
   `cd7ac61` (LSP + formatter).
@@ -130,20 +130,23 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   release manually. Binary: `release/ferra-1.2.0-linux-x86_64`
   (SHA-256 `dd499d067b65d7ed3d573f1612fda20a70475fc666782143dc76b496655db632`).
 - v2.1.0: version bump from 2.0.0 (no feature changes), local commit
-  `6c97550` — Cargo.toml, SPEC header (v2.1), both compilers' `--version`,
+  `d66b0b4` — Cargo.toml, SPEC header (v2.1), both compilers' `--version`,
   README, FAQ, VS Code extension package version, plan. Ferra-written
   compiler re-bootstrapped (port-stage2 vs port-stage3 byte-identical,
-  2,931,165 bytes). The v2.0.0 release is still to be tagged at commit
-  `37189d2` (see below); the bump commit sits on top.
-- Release v2.0.0: **re-prepared from HEAD `cd7ac61` including LSP +
-  formatter** (`RELEASE-v2.0.md`, binary
-  `release/ferra-2.0.0-linux-x86_64`, 3,493,152 bytes, SHA-256
-  `868692f82dec848566fb05e02fdd4c5adbc8476c813b286633bd64c7472d528f`),
-  **not published** — Dat must tag v2.0.0 at the new release-prep
-  commit and create the release manually. The earlier prep
-  (commit `658118f`, 274 tests, binary SHA-256 starting `b6663f7f…`)
-  did NOT include LSP and is superseded — do not use that binary
-  or tag `658118f`.
+  2,931,165 bytes). Release v2.1.0 prepared from `d66b0b4` (see below);
+  the v2.0.0 release was skipped by Dat's decision.
+- Release v2.1.0: **prepared from HEAD `d66b0b4`** (`RELEASE-v2.1.0.md`,
+  binary `release/ferra-2.1.0-linux-x86_64`, 3,633,328 bytes, SHA-256
+  `cd1b3ce4ae29fe936322c73ae8e2b0c13aa08576561f13441d063e01633883c2`,
+  `cargo test` 338/338, all gates green 2026-12-10), **not published**
+  — Dat must tag v2.1.0 and create the release manually, and upload
+  the binary + SHA256SUMS so the installer can fetch it.
+- Release v2.0.0: **skipped by Dat's decision** (2026-12-10) — no
+  separate v2.0.0 release; v2.1.0 is the first published release
+  after v1.3.0. The v2.0.0 preps (commit `37189d2`, binary SHA-256
+  starting `868692f8…`, and commit `658118f`, 274 tests, binary
+  SHA-256 starting `b6663f7f…`) are superseded — do not use those
+  binaries or tag `37189d2` / `658118f`.
 
 ## Done
 
@@ -209,8 +212,8 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 2. RAM < 1 GB (done — 213 MB, see `RAM-OPT.md`)
 3. Windows/macOS (Windows done; macOS done structurally 2026-12-09,
    execution on a real Mac still unverified — Dat's step)
-4. v2.0 — package manager (done; release v2.0.0 prepared, not published;
-  LSP/formatter done, 338/338)
+4. v2.0 — package manager (done; LSP/formatter done, 338/338)
+5. v2.1.0 — version bump only (done; release v2.1.0 prepared, not published)
 5. Libraries (separate, grouped in a monorepo): GUI, web server, network, game
 6. Long term — freestanding mode, raw pointers, inline asm, so an OS can be
    written in Ferra
