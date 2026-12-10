@@ -1,6 +1,6 @@
 <div align="center">
 
-# Ferra
+<img src="docs/assets/ferra-logo.png" alt="Ferra" width="180">
 
 **A memory-safe systems language that compiles straight to native machine code.**
 

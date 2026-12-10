@@ -12,6 +12,7 @@ media-generation-*
 /ferra-src-clean/clean-stage3
 /ferra-src-clean/test_lexer
 *.png
+!docs/assets/ferra-logo.png
 *.ico
 /ferra-src-clean/port-stage1
 /ferra-src-clean/port-stage2
