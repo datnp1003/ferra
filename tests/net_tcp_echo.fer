@@ -1,4 +1,4 @@
-// NET.md §1: TCP echo — a server thread binds 127.0.0.1:18081,
+// docs/design/NET.md §1: TCP echo — a server thread binds 127.0.0.1:18081,
 // signals readiness over a channel, accepts one connection and
 // echoes one chunk; main connects, writes "ping", reads the echo
 // back and prints it. Expected stdout: `ping`.

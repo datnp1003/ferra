@@ -203,6 +203,9 @@ pub struct Manifest {
     pub workspace_members: Option<Vec<String>>,
     /// False for a virtual workspace manifest (`[workspace]` only).
     pub has_package: bool,
+    /// v3.1.0: `freestanding = true` in `[package]` — the package
+    /// builds for `--target freestanding-x86_64` (see docs/design/V3.1.md §1).
+    pub freestanding: bool,
     /// Path of the manifest file, as passed to the parser.
     pub path: PathBuf,
     /// Directory containing the manifest.
@@ -316,6 +319,8 @@ pub fn is_valid_ident(name: &str) -> bool {
 #[derive(Debug, Clone)]
 enum Value {
     Str(String),
+    /// v3.1.0: a bare `true` / `false` value (`freestanding`).
+    Bool(bool),
     StrArray(Vec<String>),
     /// Inline table: (key, string value, line).
     Table(Vec<(String, String, usize)>),
@@ -442,6 +447,9 @@ fn parse_value(
         }
         return Ok(Value::StrArray(items));
     }
+    if s == "true" || s == "false" {
+        return Ok(Value::Bool(s == "true"));
+    }
     if s.starts_with('{') {
         if !allow_table {
             return Err(parse_error(
@@ -491,7 +499,7 @@ fn parse_value(
         path,
         line,
         &format!(
-            "unsupported value '{s}': only double-quoted strings, arrays of strings, and inline tables are supported"
+            "unsupported value '{s}': only double-quoted strings, booleans, arrays of strings, and inline tables are supported"
         ),
     ))
 }
@@ -638,6 +646,26 @@ fn get_str<'a>(
     Ok(None)
 }
 
+fn get_bool(
+    sec: &Section,
+    key: &str,
+    path: &Path,
+) -> Result<Option<(bool, usize)>, String> {
+    for (k, v, line) in &sec.entries {
+        if k == key {
+            return match v {
+                Value::Bool(b) => Ok(Some((*b, *line))),
+                _ => Err(parse_error(
+                    path,
+                    *line,
+                    &format!("key '{key}' must be 'true' or 'false'"),
+                )),
+            };
+        }
+    }
+    Ok(None)
+}
+
 fn req_str<'a>(
     sec: &'a Section,
     key: &str,
@@ -687,6 +715,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
         bins: Vec::new(),
         workspace_members: None,
         has_package: pkg_sec.is_some(),
+        freestanding: false,
         path: path.to_path_buf(),
         dir: path
             .parent()
@@ -697,9 +726,16 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
     if let Some(pkg) = pkg_sec {
         check_keys(
             pkg,
-            &["name", "version", "edition", "ferra", "authors", "description"],
+            &[
+                "name", "version", "edition", "ferra", "authors",
+                "description", "freestanding",
+            ],
             path,
         )?;
+        if let Some((fs, fs_line)) = get_bool(pkg, "freestanding", path)? {
+            let _ = fs_line;
+            manifest.freestanding = fs;
+        }
         let (name, name_line) = req_str(pkg, "name", path)?;
         validate_package_name(name, path, name_line)?;
         manifest.name = name.to_string();

@@ -1,0 +1,12 @@
+// rawptr_neg_deref.fer — v3.1.0 §2.4: dereferencing a raw pointer
+// outside `unsafe` is a compile error.
+// Expected error (ferra check):
+//   error: dereferencing a raw pointer requires an unsafe block
+
+fn main() {
+    let mut x: i32 = 42;
+    let p: *mut i32 = unsafe {
+        &raw mut x
+    };
+    println!("{}", *p);
+}

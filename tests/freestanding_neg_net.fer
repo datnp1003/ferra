@@ -1,0 +1,12 @@
+// freestanding_neg_net.fer — v3.1.0 §1.4: `std::net` is not
+// available in freestanding mode (no network stack yet, FerOS F6).
+// Expected error (ferra check --target freestanding-x86_64):
+//   an error naming std::net and freestanding mode.
+
+fn main() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0");
+    match listener {
+        Ok(_) => {} Err(_) => {},
+    }
+    loop {}
+}

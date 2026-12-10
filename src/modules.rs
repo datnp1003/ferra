@@ -833,6 +833,9 @@ fn target_mentions_user_type(target: &crate::ast::Type, recs: &[ItemRec], indexe
             is_user || args.iter().any(|a| target_mentions_user_type(a, recs, indexes))
         }
         crate::ast::Type::Ref { inner, .. } => target_mentions_user_type(inner, recs, indexes),
+        crate::ast::Type::RawPtr { inner, .. } => {
+            target_mentions_user_type(inner, recs, indexes)
+        }
         crate::ast::Type::Array { inner, .. } | crate::ast::Type::Slice(inner) => {
             target_mentions_user_type(inner, recs, indexes)
         }
@@ -1005,7 +1008,7 @@ impl ProjectLoader {
 
 // ---------- v2.0: reference rewriting ----------
 
-use crate::ast::{Expr, FnItem, Pattern, Stmt, Type};
+use crate::ast::{AsmOperand, Expr, FnItem, Pattern, Stmt, Type};
 
 /// What a qualified path resolved to.
 enum ResolvedRef {
@@ -1286,6 +1289,10 @@ impl<'a> RewriteCtx<'a> {
                     None => Type::Named(name.clone(), args),
                 })
             }
+            Type::RawPtr { mutable, inner } => Ok(Type::RawPtr {
+                mutable: *mutable,
+                inner: Box::new(self.rewrite_type(inner)?),
+            }),
             Type::Ref { mutable, inner } => Ok(Type::Ref {
                 mutable: *mutable,
                 inner: Box::new(self.rewrite_type(inner)?),
@@ -1644,6 +1651,48 @@ impl<'a> RewriteCtx<'a> {
                 },
             }),
             Expr::Block(stmts) => Ok(Expr::Block(self.rewrite_stmts(stmts)?)),
+            Expr::UnsafeBlock(stmts) => {
+                Ok(Expr::UnsafeBlock(self.rewrite_stmts(stmts)?))
+            }
+            Expr::RawAddr { mutable, place } => Ok(Expr::RawAddr {
+                mutable: *mutable,
+                place: Box::new(self.rewrite_expr(place)?),
+            }),
+            Expr::Asm {
+                template,
+                operands,
+                options,
+                line,
+                col,
+            } => {
+                let operands = operands
+                    .iter()
+                    .map(|o| -> Result<AsmOperand, String> { match o {
+                        AsmOperand::In { reg, expr } => Ok(AsmOperand::In {
+                            reg: reg.clone(),
+                            expr: Box::new(self.rewrite_expr(expr)?),
+                        }),
+                        AsmOperand::Out { reg, place } => Ok(AsmOperand::Out {
+                            reg: reg.clone(),
+                            place: Box::new(self.rewrite_expr(place)?),
+                        }),
+                        AsmOperand::InOut { reg, place } => Ok(AsmOperand::InOut {
+                            reg: reg.clone(),
+                            place: Box::new(self.rewrite_expr(place)?),
+                        }),
+                        AsmOperand::Const(e) => Ok(AsmOperand::Const(Box::new(
+                            self.rewrite_expr(e)?,
+                        ))),
+                    } })
+                    .collect::<Result<_, _>>()?;
+                Ok(Expr::Asm {
+                    template: template.clone(),
+                    operands,
+                    options: options.clone(),
+                    line: *line,
+                    col: *col,
+                })
+            }
             Expr::Loop(body) => Ok(Expr::Loop(self.rewrite_stmts(body)?)),
             Expr::While { cond, body } => Ok(Expr::While {
                 cond: Box::new(self.rewrite_expr(cond)?),
@@ -1747,6 +1796,7 @@ fn type_contains_mangled(ty: &Type) -> bool {
             name.starts_with("__ferra__") || args.iter().any(type_contains_mangled)
         }
         Type::Ref { inner, .. } => type_contains_mangled(inner),
+        Type::RawPtr { inner, .. } => type_contains_mangled(inner),
         Type::Array { inner, .. } | Type::Slice(inner) => type_contains_mangled(inner),
         Type::Tuple(tys) => tys.iter().any(type_contains_mangled),
         Type::Unit => false,
@@ -1788,7 +1838,21 @@ fn collect_bound_names_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
 
 fn collect_bound_names_expr(expr: &Expr, out: &mut HashSet<String>) {
     match expr {
-        Expr::Block(stmts) => collect_bound_names_stmts(stmts, out),
+        Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => {
+            collect_bound_names_stmts(stmts, out)
+        }
+        Expr::RawAddr { place, .. } => collect_bound_names_expr(place, out),
+        Expr::Asm { operands, .. } => {
+            for op in operands {
+                match op {
+                    AsmOperand::In { expr, .. } => collect_bound_names_expr(expr, out),
+                    AsmOperand::Out { place, .. } | AsmOperand::InOut { place, .. } => {
+                        collect_bound_names_expr(place, out)
+                    }
+                    AsmOperand::Const(e) => collect_bound_names_expr(e, out),
+                }
+            }
+        }
         Expr::If {
             then_branch,
             else_branch,

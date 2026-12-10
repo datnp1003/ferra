@@ -27,6 +27,7 @@ impl std::error::Error for ParseError {}
 /// The `fn name<...>(params) -> Ret` header, shared by free
 /// functions, `impl` methods and `trait` method signatures.
 struct FnHeader {
+    is_unsafe: bool,
     name: String,
     type_params: Vec<TypeParam>,
     params: Vec<Param>,
@@ -253,6 +254,22 @@ impl Parser {
             } else {
                 false
             };
+            // v3.1.0: `unsafe fn` at top level.
+            if self.check(&TokenKind::KwUnsafe)
+                && matches!(self.peek_at(1).kind, TokenKind::KwFn)
+            {
+                let f = self.parse_fn()?;
+                visibility.insert(
+                    f.name.clone(),
+                    ItemVis {
+                        module: String::new(),
+                        public: is_pub,
+                        package: String::new(),
+                    },
+                );
+                items.push(Item::Fn(f));
+                continue;
+            }
             match self.peek_kind() {
                 TokenKind::KwFn => {
                     let f = self.parse_fn()?;
@@ -373,6 +390,7 @@ impl Parser {
         let h = self.parse_fn_header(None, false)?;
         let body = self.parse_block()?;
         Ok(FnItem {
+            is_unsafe: h.is_unsafe,
             name: h.name,
             type_params: h.type_params,
             params: h.params,
@@ -393,6 +411,12 @@ impl Parser {
         self_ty: Option<Type>,
         in_trait: bool,
     ) -> Result<FnHeader, ParseError> {
+        let is_unsafe = if self.check(&TokenKind::KwUnsafe) {
+            self.advance();
+            true
+        } else {
+            false
+        };
         let fn_tok = self.expect(&TokenKind::KwFn, "'fn'")?;
         let (name, _, _) = self.expect_ident()?;
         // Phase 8: generic parameters `fn id<T>(x: T) -> T`.
@@ -455,6 +479,7 @@ impl Parser {
             None
         };
         Ok(FnHeader {
+            is_unsafe,
             name,
             type_params,
             params,
@@ -559,6 +584,7 @@ impl Parser {
             let h = self.parse_fn_header(Some(target.clone()), false)?;
             let body = self.parse_block()?;
             methods.push(FnItem {
+                is_unsafe: h.is_unsafe,
                 name: h.name,
                 type_params: h.type_params,
                 params: h.params,
@@ -740,10 +766,31 @@ impl Parser {
             // codegen yet, so `*const T` / `*mut T` is a parse error
             // with a clear message rather than a miscompile.
             TokenKind::Star => {
-                self.err(
-                    "raw pointers (`*const T` / `*mut T`) are not supported in v1.0, even inside `unsafe` blocks; use `&T` / `&mut T` instead"
-                        .to_string(),
-                )
+                // v3.1.0: `*const T` / `*mut T` raw pointer types.
+                self.advance(); // '*'
+                // `mut` is a keyword token; `const` lexes as an
+                // identifier (there is no `KwConst`).
+                let mutable = match self.peek_kind().clone() {
+                    TokenKind::KwMut => {
+                        self.advance();
+                        true
+                    }
+                    TokenKind::KwConst => {
+                        self.advance();
+                        false
+                    }
+                    other => {
+                        return self.err(format!(
+                            "expected `const` or `mut` after `*` in a raw pointer type, found {}",
+                            describe(&other)
+                        ))
+                    }
+                };
+                let inner = self.parse_type()?;
+                Ok(Type::RawPtr {
+                    mutable,
+                    inner: Box::new(inner),
+                })
             }
             TokenKind::Amp => {
                 self.advance();
@@ -1131,43 +1178,101 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, ParseError> {
-        match self.peek_kind().clone() {
+        self.parse_unary_cast(true)
+    }
+
+    /// v3.1.0: a cast (`as`) binds looser than any unary operator,
+    /// as in Rust: `&x as *const i32` is `(&x) as *const i32`,
+    /// `*p as u8` is `(*p) as u8`. The operand of a unary operator
+    /// is therefore parsed with `allow_cast = false`, and the
+    /// cast itself is applied here, after the unary expression,
+    /// when `allow_cast` is true.
+    fn parse_unary_cast(&mut self, allow_cast: bool) -> Result<Expr, ParseError> {
+        let mut expr = match self.peek_kind().clone() {
             TokenKind::Minus => {
                 self.advance();
-                Ok(Expr::Unary {
+                Expr::Unary {
                     op: UnOp::Neg,
-                    expr: Box::new(self.parse_unary()?),
-                })
+                    expr: Box::new(self.parse_unary_cast(false)?),
+                }
             }
             TokenKind::Not => {
                 self.advance();
-                Ok(Expr::Unary {
+                Expr::Unary {
                     op: UnOp::Not,
-                    expr: Box::new(self.parse_unary()?),
-                })
+                    expr: Box::new(self.parse_unary_cast(false)?),
+                }
             }
             TokenKind::Star => {
                 self.advance();
-                Ok(Expr::Unary {
+                Expr::Unary {
                     op: UnOp::Deref,
-                    expr: Box::new(self.parse_unary()?),
-                })
+                    expr: Box::new(self.parse_unary_cast(false)?),
+                }
             }
             TokenKind::Amp => {
                 self.advance();
+                // v3.1.0: `&raw const place` / `&raw mut place`.
+                // `raw` is contextual: `&raw` is only a raw-address
+                // operator when `const`/`mut` follows it — a
+                // variable literally named `raw` still borrows
+                // normally (`&raw` == `&(raw)`), as the Ferra-written
+                // compiler's own sources do.
+                if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "raw")
+                    && matches!(
+                        self.peek_at(1).kind,
+                        TokenKind::KwConst | TokenKind::KwMut
+                    )
+                {
+                    self.advance(); // 'raw'
+                    let mutable = match self.peek_kind().clone() {
+                        TokenKind::KwMut => {
+                            self.advance();
+                            true
+                        }
+                        TokenKind::KwConst => {
+                            self.advance();
+                            false
+                        }
+                        other => {
+                            return self.err(format!(
+                                "expected `const` or `mut` after `&raw`, found {}",
+                                describe(&other)
+                            ))
+                        }
+                    };
+                    let place = self.parse_unary_cast(false)?;
+                    return Ok(Expr::RawAddr {
+                        mutable,
+                        place: Box::new(place),
+                    });
+                }
                 let op = if self.check(&TokenKind::KwMut) {
                     self.advance();
                     UnOp::RefMut
                 } else {
                     UnOp::Ref
                 };
-                Ok(Expr::Unary {
+                Expr::Unary {
                     op,
-                    expr: Box::new(self.parse_unary()?),
-                })
+                    expr: Box::new(self.parse_unary_cast(false)?),
+                }
             }
-            _ => self.parse_postfix(),
+            _ => self.parse_postfix()?,
+        };
+        // `as` binds looser than the unary operators: apply it
+        // here, after the whole unary expression.
+        if allow_cast {
+            while self.check(&TokenKind::KwAs) {
+                self.advance();
+                let ty = self.parse_type()?;
+                expr = Expr::Cast {
+                    expr: Box::new(expr),
+                    ty,
+                };
+            }
         }
+        Ok(expr)
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
@@ -1280,16 +1385,11 @@ impl Parser {
                     self.advance();
                     expr = Expr::Try(Box::new(expr));
                 }
-                TokenKind::KwAs => {
-                    // `as` cast — kept as Expr::Cast in Phase 2 so the
-                    // type checker can validate the target type.
-                    self.advance();
-                    let ty = self.parse_type()?;
-                    expr = Expr::Cast {
-                        expr: Box::new(expr),
-                        ty,
-                    };
-                }
+                // `as` is NOT consumed here: casts bind looser
+                // than unary operators, so `parse_unary_cast`
+                // applies them after the unary expression. Break
+                // out of the postfix loop and let it see the `as`.
+                TokenKind::KwAs => break,
                 _ => break,
             }
         }
@@ -1324,6 +1424,16 @@ impl Parser {
             }
             TokenKind::Ident(_) => {
                 let path = self.parse_path()?;
+                // v3.1.0: `asm!` has its own operand grammar
+                // (`in("dx") 1021u16`, `out("al") status`,
+                // `options(nostack)`), which is not a list of
+                // expressions — parse it specially.
+                if path == "asm"
+                    && self.check(&TokenKind::Not)
+                    && matches!(self.peek_at(1).kind, TokenKind::LParen)
+                {
+                    return self.parse_asm_macro();
+                }
                 // Macro call: name!(args) — lexer gives Ident + Not + delimiter.
                 // Delimiters: `name!(...)`, `name![...]` (e.g. vec![1, 2]),
                 // and `name!{...}` (a block becomes the single argument).
@@ -1451,13 +1561,138 @@ impl Parser {
             TokenKind::KwUnsafe => {
                 self.advance();
                 let stmts = self.parse_block()?;
-                Ok(Expr::Block(stmts))
+                Ok(Expr::UnsafeBlock(stmts))
             }
             _ => {
                 let found = describe(self.peek_kind());
                 self.err(format!("expected expression, found {found}"))
             }
         }
+    }
+
+    /// v3.1.0: parse `asm!(template, operands..., options(...))`.
+    /// The `!` and `(` have not been consumed yet (the caller
+    /// checked them with `check`/`peek_at`).
+    fn parse_asm_macro(&mut self) -> Result<Expr, ParseError> {
+        let asm_tok = self.peek().clone();
+        self.advance(); // '!'
+        self.expect(&TokenKind::LParen, "'('")?;
+        // Template: a string literal.
+        let template = match self.peek_kind().clone() {
+            TokenKind::Str(s) => {
+                self.advance();
+                s
+            }
+            _ => {
+                let found = describe(self.peek_kind());
+                return self.err(format!(
+                    "first argument to `asm!` must be a string literal (the assembly template), found {found}"
+                ));
+            }
+        };
+        let mut operands = Vec::new();
+        let mut options: Vec<String> = Vec::new();
+        while self.check(&TokenKind::Comma) {
+            self.advance();
+            if self.check(&TokenKind::RParen) {
+                break;
+            }
+            // `options(...)` group.
+            if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "options") {
+                if !options.is_empty() {
+                    return self.err(
+                        "only one `options(...)` group is allowed in an `asm!`".to_string(),
+                    );
+                }
+                self.advance();
+                self.expect(&TokenKind::LParen, "'('")?;
+                loop {
+                    let (opt, _, _) = self.expect_ident()?;
+                    options.push(opt);
+                    if self.check(&TokenKind::Comma) {
+                        self.advance();
+                        continue;
+                    }
+                    break;
+                }
+                self.expect(&TokenKind::RParen, "')'")?;
+                continue;
+            }
+            // Operand: `in` / `out` / `inout` / `const`
+            // (`const` is a keyword token).
+            let kind = match self.peek_kind().clone() {
+                // `in` and `const` are keyword tokens.
+                TokenKind::KwIn => {
+                    self.advance();
+                    "in".to_string()
+                }
+                TokenKind::KwConst => {
+                    self.advance();
+                    "const".to_string()
+                }
+                _ => {
+                    let (kind, _, _) = self.expect_ident()?;
+                    kind
+                }
+            };
+            match kind.as_str() {
+                "in" | "out" | "inout" => {
+                    self.expect(&TokenKind::LParen, "'('")?;
+                    let reg = match self.peek_kind().clone() {
+                        TokenKind::Str(r) => {
+                            self.advance();
+                            Some(r)
+                        }
+                        TokenKind::Ident(r) if r == "reg" => {
+                            self.advance();
+                            None
+                        }
+                        _ => {
+                            let found = describe(self.peek_kind());
+                            return self.err(format!(
+                                "expected a register name (e.g. \"rax\") or `reg` in an `asm!` operand, found {found}"
+                            ));
+                        }
+                    };
+                    self.expect(&TokenKind::RParen, "')'")?;
+                    let val = self.parse_expr()?;
+                    let op = match kind.as_str() {
+                        "in" => AsmOperand::In {
+                            reg,
+                            expr: Box::new(val),
+                        },
+                        "out" => AsmOperand::Out {
+                            reg,
+                            place: Box::new(val),
+                        },
+                        _ => AsmOperand::InOut {
+                            reg,
+                            place: Box::new(val),
+                        },
+                    };
+                    operands.push(op);
+                }
+                "const" => {
+                    self.expect(&TokenKind::LParen, "'('")?;
+                    let val = self.parse_expr()?;
+                    self.expect(&TokenKind::RParen, "')'")?;
+                    operands.push(AsmOperand::Const(Box::new(val)));
+                }
+                other => {
+                    return self.err(format!(
+                        "expected an `asm!` operand (`in`, `out`, `inout` or `const`), found '{other}'"
+                    ));
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen, "')'")?;
+        Ok(Expr::Asm {
+            template,
+            operands,
+            options,
+            line: asm_tok.line,
+            col: asm_tok.col,
+        })
     }
 
     fn parse_if(&mut self) -> Result<Expr, ParseError> {
@@ -1892,7 +2127,8 @@ fn main() {
     #[test]
     fn parse_impl_trait_and_generics() {
         // Phase 8: `impl`, `trait`, generic fns and generic structs
-        // parse; `unsafe { ... }` parses as a block expression.
+        // parse; v3.1.0: `unsafe { ... }` parses as `UnsafeBlock`
+        // (a distinct expression, so the checkers can see it).
         let src = r#"
 trait Shout { fn shout(&self) -> i32; }
 struct Box2<T> { value: T }
@@ -1958,7 +2194,7 @@ fn main() {
                 assert_eq!(f.name, "main");
                 match &f.body[0] {
                     Stmt::Let {
-                        value: Some(Expr::Block(_)),
+                        value: Some(Expr::UnsafeBlock(_)),
                         ..
                     } => {}
                     other => panic!("expected unsafe block let, got {other:?}"),
@@ -1966,9 +2202,15 @@ fn main() {
             }
             _ => panic!("expected fn"),
         }
-        // Raw pointers are a parse error, even in `unsafe`.
-        let err = parse("fn main() { let p: *const i32 = 0 as *const i32; }").unwrap_err();
-        assert!(err.message.contains("raw pointers"), "{}", err.message);
+        // v3.1.0: raw pointer types parse now (`*const T` /
+        // `*mut T`), as do `&raw` and `unsafe fn`.
+        let prog = parse("unsafe fn f(p: *mut i32) -> *const i32 { p as *const i32 }").unwrap();
+        match &prog.items[0] {
+            Item::Fn(f) => assert!(f.is_unsafe),
+            _ => panic!("expected fn"),
+        }
+        let prog = parse("fn main() { let x: i32 = 0; let p: *mut i32 = unsafe { &raw mut x }; }").unwrap();
+        assert_eq!(prog.items.len(), 1);
         // A trait impl parses too (it is rejected later, by expansion).
         let prog = parse("impl Shout for i32 { fn shout(&self) -> i32 { 1 } }").unwrap();
         match &prog.items[0] {

@@ -1,0 +1,12 @@
+// asm_neg_dupreg.fer — v3.1.0 §5: the same register named by two
+// operands is a compile error naming the register.
+// Expected error (ferra check): names the duplicated register.
+
+fn main() {
+    let mut x: i32 = 0;
+    let mut y: i32 = 0;
+    unsafe {
+        asm!("mov {0}, {1}", out("rax") x, in ("rax") y);
+    }
+    println!("{} {}", x, y);
+}

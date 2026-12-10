@@ -1,0 +1,12 @@
+// rawptr_neg_cast.fer — v3.1.0 §2.2: casting `&T` to a raw pointer
+// is a compile error; use `&raw const x`.
+// Expected error (ferra check):
+//   error: cannot cast `&T` to a raw pointer; use `&raw const x`
+
+fn main() {
+    let x: i32 = 42;
+    let p: *const i32 = &x as *const i32;
+    unsafe {
+        println!("{}", *p);
+    }
+}

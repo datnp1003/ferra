@@ -1,0 +1,8 @@
+// freestanding_neg_println.fer — v3.1.0 §1.4: `println!` is not
+// available in freestanding mode.
+// Expected error (ferra check --target freestanding-x86_64):
+//   error: println! is not available in freestanding mode: no stdout exists; write to the serial port or VGA buffer with volatile raw pointers (docs/design/V3.1.md §1.7)
+
+fn main() {
+    println!("hello");
+}

@@ -1,0 +1,47 @@
+// freestanding_hello.fer — v3.1.0 §1.7 serial hello (GATED variant).
+//
+// Build: ferra build tests/freestanding_hello.fer --target freestanding-x86_64 --boot multiboot2
+// Boot:  qemu-system-x86_64 -kernel tests/freestanding_hello.elf -serial stdio -display none \
+//          -device isa-debug-exit,iobase=0xf4,iosize=0x04
+// Expected: stdout "hello, feros\r\n", QEMU exit code 0x21 (33).
+//
+// This is the GATED variant: after printing it writes 16 to the
+// isa-debug-exit port (244), so QEMU exits instead of hanging.
+// A real kernel uses the plain form — replace the final `asm!`
+// with `loop {}` (the generated `_start` halts if `main` returns,
+// but returning from a kernel is almost always a bug).
+// QEMU is NOT installed on this host, so the boot gate is a manual
+// step (docs/design/V3.1.md §9); on this host the structural gate (§9.2)
+// checks the ELF instead.
+
+fn serial_write_byte(b: u8) {
+    unsafe {
+        // Wait for the transmit-holding register to be empty (LSR bit 5).
+        // COM1 is port 1016 (0x3F8); the line-status register is port 1021 (0x3FD).
+        // (Ferra has no hex literals, so port numbers are decimal here.)
+        loop {
+            let mut status: u8 = 0;
+            asm!("in al, dx", in ("dx") 1021u16, out("al") status);
+            if status & 32u8 != 0u8 {
+                break;
+            }
+        }
+        asm!("out dx, al", in ("dx") 1016u16, in ("al") b);
+    }
+}
+
+fn serial_write(s: &str) {
+    let mut i = 0;
+    while i < s.len() {
+        serial_write_byte(s[i] as u8);
+        i += 1;
+    }
+}
+
+fn main() {
+    serial_write("hello, feros\r\n");
+    unsafe {
+        asm!("out dx, al", in ("dx") 244u16, in ("al") 16u8);
+    }
+    loop {}
+}

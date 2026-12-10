@@ -1,0 +1,12 @@
+// asm_neg_option.fer — v3.1.0 §5: an unknown `asm!` option is a
+// compile error naming the valid options.
+// Expected error (ferra check): names the unknown option and the
+// valid options (nostack, nomem, preserves_flags, readonly).
+
+fn main() {
+    let mut x: i32 = 0;
+    unsafe {
+        asm!("mov {0}, {1}", out(reg) x, in (reg) 42, options(fast));
+    }
+    println!("{}", x);
+}

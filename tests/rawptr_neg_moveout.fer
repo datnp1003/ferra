@@ -1,0 +1,15 @@
+// rawptr_neg_moveout.fer — v3.1.0 §2.3: moving a non-Copy value
+// out of a raw pointer is a compile error.
+// Expected error (ferra check):
+//   error: cannot move out of a raw pointer; use p.read() for Copy types or copy the value out field by field
+
+fn main() {
+    let b = Box::new(99i32);
+    let p: *mut Box<i32> = unsafe {
+        &raw mut b
+    };
+    let moved: Box<i32> = unsafe {
+        *p
+    };
+    println!("{}", *moved);
+}

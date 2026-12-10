@@ -3,7 +3,7 @@
 // printing them after `recv` proves the ownership transfer did
 // not free or double-free the buffers. The annotation pins `T =
 // String`: an un-annotated `channel(4)` defaults `T` to `i32`
-// (V1.3.md §1.2), and the first `send` of a `String` would then
+// (docs/design/V1.3.md §1.2), and the first `send` of a `String` would then
 // be the §4.4 type error.
 // Expected stdout: `hello`, `ferra`.
 fn main() {

@@ -1,4 +1,4 @@
-// NET.md §1: UDP echo — a receiver on 127.0.0.1:18082, a sender
+// docs/design/NET.md §1: UDP echo — a receiver on 127.0.0.1:18082, a sender
 // on 127.0.0.1:18083; the sender sends "hello", the receiver
 // prints the payload and the sender address. Expected stdout on
 // a normal Linux host: `hello` + `127.0.0.1:18083`.

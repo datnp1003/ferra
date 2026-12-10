@@ -1,0 +1,23 @@
+// volatile_basic.fer — v3.1.0 §4 volatile access, hosted run.
+// Expected output:
+//   22136
+//   22136
+//
+// The two `write_volatile` calls with the same value must both
+// be emitted (a volatile store is never elided, even when the
+// value is unchanged — §4.2 rule 1). The Rust tests count the
+// stores in the disassembly: exactly two 2-byte stores to the
+// same slot.
+
+fn main() {
+    let mut v: u16 = 4660u16;
+    let pv: *mut u16 = unsafe {
+        &raw mut v
+    };
+    unsafe {
+        pv.write_volatile(22136u16);
+        pv.write_volatile(22136u16);
+        println!("{}", pv.read_volatile());
+        println!("{}", pv.read_volatile());
+    }
+}

@@ -1,4 +1,4 @@
-// NET.md §1: `String::from_utf8` — full UTF-8 validation.
+// docs/design/NET.md §1: `String::from_utf8` — full UTF-8 validation.
 // Valid: ASCII, a 2-byte sequence, a 3-byte sequence (Euro
 // sign), a 4-byte sequence (grinning face). Invalid: a lone
 // 0xFF byte, a truncated 2-byte sequence, a surrogate

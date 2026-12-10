@@ -1,0 +1,64 @@
+// rawptr_basic.fer — v3.1.0 §2 raw pointers, hosted run.
+// Expected output:
+//   7
+//   7
+//   false
+//   true
+//   7
+//   99
+//   0
+//   20
+//   22136
+//
+// NOTE on the byte model (§2.3, docs/design/V3.1.md deviations): raw-pointer
+// arithmetic walks BYTES, not elements. `&raw mut buf[0]` points
+// at buf[0]'s 8-byte slot, so `pb.offset(2)` reads byte 2 of that
+// slot (0), and `pb.add(1).write(25u8)` writes byte 1 of the slot
+// — it does NOT touch buf[1]. Stack arrays lay out elements in
+// descending addresses, so `offset()` never walks to the next
+// element of a stack array; use `&raw mut arr[i]` per element,
+// or a heap Vec (ascending).
+
+fn main() {
+    let mut x: i32 = 42;
+    let p: *mut i32 = unsafe {
+        &raw mut x
+    };
+    unsafe {
+        *p = 7;
+        println!("{}", *p);
+        let q = p.offset(0);
+        println!("{}", q.read());
+        println!("{}", p.is_null());
+        let n: *mut i32 = 0 as *mut i32;
+        println!("{}", n.is_null());
+        let a: usize = p as usize;
+        let r: *mut i32 = a as *mut i32;
+        println!("{}", r.read());
+    }
+    let b = Box::new(99i32);
+    let bp = unsafe {
+        b.into_raw()
+    };
+    let b2 = unsafe {
+        Box::from_raw(bp)
+    };
+    println!("{}", *b2);
+    let mut buf: [u8; 4] = [10u8, 20u8, 30u8, 40u8];
+    let pb: *mut u8 = unsafe {
+        &raw mut buf[0]
+    };
+    unsafe {
+        println!("{}", pb.offset(2).read());
+        pb.add(1).write(25u8);
+        println!("{}", buf[1]);
+    }
+    let mut v: u16 = 4660u16;
+    let pv: *mut u16 = unsafe {
+        &raw mut v
+    };
+    unsafe {
+        pv.write_volatile(22136u16);
+        println!("{}", pv.read_volatile());
+    }
+}

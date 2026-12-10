@@ -1,0 +1,41 @@
+// freestanding_heap.fer — v3.1.0 §9.2 bump-allocator fixture.
+//
+// Allocates 10,000 Strings plus a Vec<i32> of 1,000 elements,
+// then halts. There is no stdout in freestanding mode, so the
+// result is not printed: on this host the Rust tests verify the
+// emitted allocator sequence by disassembly (the bump compare
+// against `__ferra_heap_end`) and the absence of any `syscall`
+// opcode. The same allocation logic runs hosted in
+// tests/freestanding_heap_hosted.fer (the §9.2 dual-build), which
+// prints the checksum 500500.
+
+fn main() {
+    let mut total: i32 = 0;
+    let mut i = 0;
+    while i < 10000 {
+        let s = String::from("hello, feros");
+        total += s.len() as i32;
+        i += 1;
+    }
+    let mut v: Vec<i32> = Vec::new();
+    let mut j = 0;
+    while j < 1000 {
+        v.push(j);
+        j += 1;
+    }
+    let mut sum: i32 = 0;
+    let mut k = 0;
+    while k < v.len() {
+        sum += v[k];
+        k += 1;
+    }
+    // Keep `total` and `sum` live so the allocations are not
+    // dead-code eliminated: stash the checksum where a debugger
+    // (or the QEMU gate) can read it.
+    let checksum: i32 = total + sum;
+    unsafe {
+        let slot = 753664usize as *mut u32;
+        slot.write_volatile(checksum as u32);
+    }
+    loop {}
+}

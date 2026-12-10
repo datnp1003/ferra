@@ -1,0 +1,14 @@
+// freestanding_neg_spawn.fer — v3.1.0 §1.4: `std::thread` is not
+// available in freestanding mode (no scheduler yet, FerOS F2).
+// Expected error (ferra check --target freestanding-x86_64):
+//   an error naming std::thread and freestanding mode.
+
+fn worker() -> i32 {
+    return 1;
+}
+
+fn main() {
+    let h = std::thread::spawn(worker, 0);
+    let _ = h.join();
+    loop {}
+}

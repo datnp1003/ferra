@@ -192,6 +192,9 @@ pub enum Ty {
     Vec(Box<Ty>),
     Box(Box<Ty>),
     Ref { mutable: bool, inner: Box<Ty> },
+    /// v3.1.0 raw pointer `*const T` / `*mut T`. `Copy`, never
+    /// `Send`/`Sync`, owns nothing.
+    RawPtr { mutable: bool, inner: Box<Ty> },
     Tuple(Vec<Ty>),
     Named(String, Vec<Ty>),
     /// Internal: the result of `a..b`. Only iterable, never a value type.
@@ -222,6 +225,13 @@ impl fmt::Display for Ty {
                     write!(f, "&mut {inner}")
                 } else {
                     write!(f, "&{inner}")
+                }
+            }
+            Ty::RawPtr { mutable, inner } => {
+                if *mutable {
+                    write!(f, "*mut {inner}")
+                } else {
+                    write!(f, "*const {inner}")
                 }
             }
             Ty::Tuple(elems) => {
@@ -294,7 +304,52 @@ fn vec_to_slice_coercion(actual: &Ty, expected: &Ty) -> bool {
 
 /// `types_match`, plus the `&Vec<T>` → `&[T]` coercion above.
 fn types_match_or_coerce(actual: &Ty, expected: &Ty) -> bool {
-    types_match(actual, expected) || vec_to_slice_coercion(actual, expected)
+    types_match(actual, expected)
+        || vec_to_slice_coercion(actual, expected)
+        || raw_ptr_coercion(actual, expected)
+}
+
+/// v3.1.0: `*mut T` coerces to `*const T` implicitly (same
+/// direction as `&mut T` -> `&T`). No other pointer coercion.
+fn raw_ptr_coercion(actual: &Ty, expected: &Ty) -> bool {
+    matches!(
+        (actual, expected),
+        (
+            Ty::RawPtr {
+                mutable: true,
+                inner: a
+            },
+            Ty::RawPtr {
+                mutable: false,
+                inner: e
+            }
+        ) if a == e
+    )
+}
+
+/// v3.1.0: does this type contain a raw pointer at any depth?
+/// Used for the `spawn` argument check (raw pointers are not
+/// `Send`, §2.6) and for diagnostics.
+pub fn contains_raw_ptr(ty: &Ty) -> bool {
+    match ty {
+        Ty::RawPtr { .. } => true,
+        Ty::Array(inner, _) | Ty::Slice(inner) | Ty::Vec(inner) | Ty::Box(inner) => {
+            contains_raw_ptr(inner)
+        }
+        Ty::Ref { inner, .. } => contains_raw_ptr(inner),
+        Ty::Tuple(elems) | Ty::Named(_, elems) => elems.iter().any(contains_raw_ptr),
+        Ty::Range(inner) => contains_raw_ptr(inner),
+        _ => false,
+    }
+}
+
+/// v3.1.0: is this a scalar type a volatile access may use
+/// (1/2/4/8-byte integer, `bool` or `char`)?
+fn is_volatile_scalar(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Int(_) | Ty::Bool | Ty::Char
+    )
 }
 
 /// Substitute type parameters in a type (Phase 8 generics): every
@@ -315,6 +370,10 @@ pub(crate) fn subst_ty(ty: &Ty, subst: &HashMap<String, Ty>) -> Ty {
         Ty::Vec(inner) => Ty::Vec(Box::new(subst_ty(inner, subst))),
         Ty::Box(inner) => Ty::Box(Box::new(subst_ty(inner, subst))),
         Ty::Ref { mutable, inner } => Ty::Ref {
+            mutable: *mutable,
+            inner: Box::new(subst_ty(inner, subst)),
+        },
+        Ty::RawPtr { mutable, inner } => Ty::RawPtr {
             mutable: *mutable,
             inner: Box::new(subst_ty(inner, subst)),
         },
@@ -426,6 +485,8 @@ pub(crate) fn ty_is_send(
         Ty::Never | Ty::Error => true,
         Ty::Str => false,
         Ty::Ref { .. } | Ty::Slice(_) => false,
+        // v3.1.0 (§2.6): raw pointers are neither `Send` nor `Sync`.
+        Ty::RawPtr { .. } => false,
         Ty::Array(inner, _) | Ty::Vec(inner) | Ty::Box(inner) | Ty::Range(inner) => {
             ty_is_send(inner, structs, enums, generic_structs)
         }
@@ -494,6 +555,8 @@ pub(crate) fn ty_is_sync(
         Ty::Never | Ty::Error => true,
         Ty::Str => false,
         Ty::Ref { inner, .. } => ty_is_sync(inner, structs, enums, generic_structs),
+        // v3.1.0 (§2.6): raw pointers are neither `Send` nor `Sync`.
+        Ty::RawPtr { .. } => false,
         Ty::Slice(inner) => ty_is_sync(inner, structs, enums, generic_structs),
         Ty::Array(inner, _) | Ty::Vec(inner) | Ty::Box(inner) | Ty::Range(inner) => {
             ty_is_sync(inner, structs, enums, generic_structs)
@@ -643,6 +706,7 @@ pub fn is_copy(ty: &Ty) -> bool {
         Ty::Ref { mutable, inner } => {
             !*mutable && !matches!(inner.as_ref(), Ty::Slice(_))
         }
+        Ty::RawPtr { .. } => true,
         Ty::Array(inner, _) => is_copy(inner),
         Ty::Tuple(elems) => elems.iter().all(is_copy),
         Ty::Named(name, _) if name == "Option" || name == "Result" => false,
@@ -703,6 +767,8 @@ fn contains_bare_str(ty: &Ty) -> bool {
 struct FnSig {
     params: Vec<(String, Ty)>,
     ret: Ty,
+    /// v3.1.0: `unsafe fn` — calling it requires `unsafe`.
+    is_unsafe: bool,
     /// Type parameters with their trait bounds for a generic fn
     /// (`fn id<T>(...)`, `fn show<T: Show>(...)`), empty for a
     /// plain fn (Phase 8 generics; v1.1 bounds).
@@ -781,6 +847,19 @@ pub struct Checker {
     cur_file: Option<std::path::PathBuf>,
     /// Line of the function currently being checked.
     cur_fn_line: usize,
+    /// v3.1.0: freestanding mode (§1) — hosted-only items are errors.
+    freestanding: bool,
+    /// v3.1.0: nesting depth of `unsafe` blocks in the function
+    /// currently being checked (an `unsafe fn` counts as depth 1).
+    unsafe_depth: usize,
+    /// v3.1.0: whether the function currently being checked is an
+    /// `unsafe fn`.
+    cur_fn_is_unsafe: bool,
+    /// v3.1.0 (§4.2 rule 5): local names accessed volatile in the
+    /// current function, and names accessed non-volatile (deref /
+    /// `read` / `write` / `offset`), for the mixing check.
+    volatile_names: std::collections::HashSet<String>,
+    nonvolatile_names: std::collections::HashSet<String>,
     /// LSP (§6.4): locals and method-call sites recorded so far.
     check_info: CheckInfo,
 }
@@ -796,6 +875,16 @@ pub fn check(prog: &Program) -> Result<(), TypeError> {
 /// Typecheck a whole program and return the information the borrow
 /// checker needs (`ProgramInfo`) alongside.
 pub fn check_with_info(prog: &Program) -> Result<ProgramInfo, TypeError> {
+    check_with_info_opts(prog, false)
+}
+
+/// v3.1.0: typecheck with freestanding mode on (`--target
+/// freestanding-x86_64`): hosted-only items are compile errors (§1.4)
+/// and the entry-point rules of §1.2 apply.
+pub fn check_with_info_opts(
+    prog: &Program,
+    freestanding: bool,
+) -> Result<ProgramInfo, TypeError> {
     // Phase 8: expand `impl`/`trait` items first (idempotent — the
     // CLI already expanded once in `parse_and_check`).
     let prog = crate::expand::expand_program(prog).map_err(|e| {
@@ -828,6 +917,11 @@ pub fn check_with_info(prog: &Program) -> Result<ProgramInfo, TypeError> {
         item_files: prog.item_files.clone(),
         cur_file: None,
         cur_fn_line: 1,
+        freestanding,
+        unsafe_depth: 0,
+        cur_fn_is_unsafe: false,
+        volatile_names: std::collections::HashSet::new(),
+        nonvolatile_names: std::collections::HashSet::new(),
         check_info: CheckInfo::default(),
     };
     if let Err(mut e) = ck.check_program(prog) {
@@ -1134,6 +1228,61 @@ impl Checker {
                 self.register_const(c)?;
             }
         }
+        // v3.1.0 (§1.2): freestanding entry-point rules.
+        if self.freestanding {
+            let has_main = prog
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Fn(f) if f.name == "main"));
+            let has_kernel = prog
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Fn(f) if f.name == "kernel_main"));
+            if has_main && has_kernel {
+                return self.err_at(
+                    "freestanding program defines both main and kernel_main; define exactly one entry point"
+                        .to_string(),
+                    1,
+                );
+            }
+            if !has_main && !has_kernel {
+                return self.err_at(
+                    "freestanding program has no entry point: define fn main() or fn kernel_main()"
+                        .to_string(),
+                    1,
+                );
+            }
+            if has_main {
+                if let Some(sig) = self.fns.get("main") {
+                    if sig.ret != Ty::Unit {
+                        return self.err_at(
+                            format!(
+                                "freestanding main must return (), not {}: there is no exit code to return to",
+                                sig.ret
+                            ),
+                            1,
+                        );
+                    }
+                    if !sig.params.is_empty() {
+                        return self.err_at(
+                            "freestanding main must take no parameters".to_string(),
+                            1,
+                        );
+                    }
+                }
+            }
+            if has_kernel {
+                if let Some(sig) = self.fns.get("kernel_main") {
+                    if sig.ret != Ty::Unit || !sig.params.is_empty() {
+                        return self.err_at(
+                            "kernel_main must have signature fn kernel_main() (no parameters, returns ())"
+                                .to_string(),
+                            1,
+                        );
+                    }
+                }
+            }
+        }
         // Pass 5: function bodies.
         for item in &prog.items {
             if let Item::Fn(f) = item {
@@ -1385,6 +1534,7 @@ impl Checker {
             FnSig {
                 params,
                 ret,
+                is_unsafe: f.is_unsafe,
                 type_params: f.type_params.clone(),
             },
         );
@@ -1426,6 +1576,10 @@ impl Checker {
         match t {
             Type::Unit => Ok(Ty::Unit),
             Type::Ref { mutable, inner } => Ok(Ty::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.resolve_type(inner)?),
+            }),
+            Type::RawPtr { mutable, inner } => Ok(Ty::RawPtr {
                 mutable: *mutable,
                 inner: Box::new(self.resolve_type(inner)?),
             }),
@@ -1798,12 +1952,40 @@ impl Checker {
             .cloned()
             .ok_or_else(|| TypeError::new(format!("missing signature for `{}`", f.name), f.line, f.col))?;
         self.cur_ret = sig.ret.clone();
+        self.cur_fn_is_unsafe = f.is_unsafe;
+        self.unsafe_depth = if f.is_unsafe { 1 } else { 0 };
+        self.volatile_names.clear();
+        self.nonvolatile_names.clear();
         self.loop_depth = 0;
         self.scopes = vec![HashMap::new()];
         for (pname, pty) in &sig.params {
             self.declare_var(pname.clone(), pty.clone(), false, true);
         }
         let body_ty = self.check_block(&f.body, Some(&sig.ret))?;
+        // v3.1.0 (§4.2 rule 5): a pointer must not be accessed both
+        // volatile and non-volatile in one function.
+        for name in self.volatile_names.intersection(&self.nonvolatile_names) {
+            return Err(TypeError::new(
+                format!(
+                    "pointer {name} is accessed both volatile and non-volatile in this function; use volatile access consistently for hardware registers"
+                ),
+                f.line,
+                f.col,
+            ));
+        }
+        // v3.1.0 (§2.4): a safe function must not return a borrow
+        // derived from a raw pointer; mark it `unsafe fn`.
+        if !f.is_unsafe
+            && matches!(sig.ret, Ty::Ref { .. })
+            && body_contains_raw_reborrow(&f.body)
+        {
+            return Err(TypeError::new(
+                "safe function returns a borrow derived from a raw pointer; mark the function unsafe fn"
+                    .to_string(),
+                f.line,
+                f.col,
+            ));
+        }
         if !types_match_or_coerce(&body_ty, &sig.ret) && !block_always_returns(&f.body) {
             return Err(TypeError::new(
                 format!(
@@ -1881,6 +2063,12 @@ impl Checker {
                             "type `{a}` is unsized; use `&str` instead of `str`"
                         ));
                     }
+                }
+                if matches!(value, Some(Expr::Asm { .. })) {
+                    return self.err(
+                        "`asm!` returns `()`; it cannot be used as a value — values leave through `out` / `inout` operands"
+                            .to_string(),
+                    );
                 }
                 let vt = match value {
                     Some(v) => {
@@ -2308,6 +2496,22 @@ impl Checker {
                     let t = self.infer(expr, None)?;
                     match t {
                         Ty::Ref { inner, .. } | Ty::Box(inner) => Ok(*inner),
+                        Ty::RawPtr { inner, .. } => {
+                            if self.unsafe_depth == 0 {
+                                return self.err(
+                                    "dereferencing a raw pointer requires an unsafe block"
+                                        .to_string(),
+                                );
+                            }
+                            self.record_nonvolatile(expr);
+                            if !is_copy(&inner) {
+                                return self.err(
+                                    "cannot move out of a raw pointer; use p.read() for Copy types or copy the value out field by field"
+                                        .to_string(),
+                                );
+                            }
+                            Ok(*inner)
+                        }
                         // v1.2: `*guard` is the mutex's protected
                         // value (stored at box offset 8; see `ir`).
                         Ty::Named(n, a)
@@ -2705,6 +2909,47 @@ impl Checker {
                 }
             }
             Expr::Block(stmts) => self.check_block(stmts, expected),
+            Expr::UnsafeBlock(stmts) => {
+                self.unsafe_depth += 1;
+                let r = self.check_block(stmts, expected);
+                self.unsafe_depth -= 1;
+                r
+            }
+            Expr::RawAddr { mutable, place } => {
+                if self.unsafe_depth == 0 {
+                    return self.err(
+                        "forming a raw pointer with `&raw` requires an unsafe block"
+                            .to_string(),
+                    );
+                }
+                if !matches!(
+                    place.as_ref(),
+                    Expr::Ident(_)
+                        | Expr::Field { .. }
+                        | Expr::Index { .. }
+                        | Expr::Unary {
+                            op: UnOp::Deref,
+                            ..
+                        }
+                ) {
+                    return self.err(
+                        "cannot take `&raw` of a temporary; `&raw` needs a place with a stable address"
+                            .to_string(),
+                    );
+                }
+                let t = self.infer(place, None)?;
+                Ok(Ty::RawPtr {
+                    mutable: *mutable,
+                    inner: Box::new(t),
+                })
+            }
+            Expr::Asm {
+                template,
+                operands,
+                options,
+                line,
+                ..
+            } => self.check_asm(template, operands, options, *line),
             Expr::Loop(body) => {
                 self.loop_depth += 1;
                 let _ = self.check_block(body, None)?;
@@ -2813,12 +3058,26 @@ impl Checker {
             Expr::Cast { expr, ty } => {
                 let from = self.infer(expr, None)?;
                 let to = self.resolve_type(ty)?;
+                if matches!(from, Ty::Ref { .. })
+                    && matches!(to, Ty::RawPtr { .. })
+                {
+                    return self.err(
+                        "cannot cast `&T` to a raw pointer; use `&raw const x`".to_string(),
+                    );
+                }
                 let ok = match (&from, &to) {
                     _ if from == Ty::Error || to == Ty::Error => true,
                     (a, b) if is_numeric(a) && is_numeric(b) => true,
                     (Ty::Char, b) if is_int(b) => true,
                     (a, Ty::Char) if is_int(a) => true,
                     (Ty::Bool, b) if is_int(b) => true,
+                    // v3.1.0: pointer <-> integer round trips.
+                    (Ty::RawPtr { .. }, b) if is_int(b) => true,
+                    (a, Ty::RawPtr { .. }) if is_int(a) => true,
+                    (
+                        Ty::RawPtr { inner: a, .. },
+                        Ty::RawPtr { inner: b, .. },
+                    ) if a == b => true,
                     _ => false,
                 };
                 if !ok {
@@ -3336,6 +3595,15 @@ impl Checker {
         // them from the non-receiver arguments, like a generic
         // free function.
         let mangled = trait_method_fn_name(&trait_name, &recv_ast, name);
+        // v3.1.0 (§2.4): an `unsafe fn` trait method needs `unsafe`
+        // at the call site, like any other unsafe function.
+        if let Some(sig) = self.fns.get(&mangled) {
+            if sig.is_unsafe && self.unsafe_depth == 0 {
+                return self.err(format!(
+                    "call to unsafe function '{name}' requires an unsafe block"
+                ));
+            }
+        }
         if let Some(sig) = self.fns.get(&mangled).cloned() {
             if !sig.type_params.is_empty() {
                 let mut subst: HashMap<String, Ty> = HashMap::new();
@@ -3399,6 +3667,319 @@ impl Checker {
         ))
     }
 
+    /// v3.1.0 (§4.2 rule 5): record a non-volatile access to a
+    /// raw pointer held in a local, by its name.
+    fn record_nonvolatile(&mut self, e: &Expr) {
+        if let Expr::Ident(name) = e {
+            self.nonvolatile_names.insert(name.clone());
+        }
+    }
+
+    /// v3.1.0 (§4.2 rule 5): record a volatile access to a raw
+    /// pointer held in a local, by its name.
+    fn record_volatile(&mut self, e: &Expr) {
+        if let Expr::Ident(name) = e {
+            self.volatile_names.insert(name.clone());
+        }
+    }
+
+    /// v3.1.0: require `unsafe` for an operation, with the
+    /// operation's name in the message.
+    fn require_unsafe(&self, what: &str) -> Result<(), TypeError> {
+        if self.unsafe_depth == 0 {
+            return self.err(format!("{what} requires an unsafe block"));
+        }
+        Ok(())
+    }
+
+    /// v3.1.0 (§5): check one `asm!` macro call. Returns `()`.
+    fn check_asm(
+        &mut self,
+        template: &str,
+        operands: &[AsmOperand],
+        options: &[String],
+        _line: usize,
+    ) -> Result<Ty, TypeError> {
+        self.require_unsafe("inline asm")?;
+        for opt in options {
+            if !matches!(
+                opt.as_str(),
+                "nostack" | "nomem" | "preserves_flags" | "readonly"
+            ) {
+                return self.err(format!(
+                    "unknown asm! option '{opt}' (valid options: nostack, nomem, preserves_flags, readonly)"
+                ));
+            }
+        }
+        // Placeholder validation: `{{` / `}}` are escapes, `{n}`
+        // must name an existing operand, `{}` is an error.
+        let bytes = template.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' => {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                        i += 2;
+                        continue;
+                    }
+                    let mut j = i + 1;
+                    let mut num = String::new();
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        num.push(bytes[j] as char);
+                        j += 1;
+                    }
+                    if num.is_empty() || j >= bytes.len() || bytes[j] != b'}' {
+                        return self.err(
+                            "asm! placeholders must be numbered, e.g. {0}".to_string(),
+                        );
+                    }
+                    let idx: usize = num.parse().unwrap_or(usize::MAX);
+                    if idx >= operands.len() {
+                        return self.err(format!(
+                            "asm! template refers to operand {{{idx}}} but there are only {} operand(s)",
+                            operands.len()
+                        ));
+                    }
+                    i = j + 1;
+                }
+                b'}' => {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                        i += 2;
+                        continue;
+                    }
+                    return self.err(
+                        "unmatched `}` in asm! template; write `}}` for a literal `}`"
+                            .to_string(),
+                    );
+                }
+                _ => i += 1,
+            }
+        }
+        // Named-register validation: no `rsp`/`rip`, no duplicates.
+        let mut named: Vec<&str> = Vec::new();
+        for op in operands {
+            let reg = match op {
+                AsmOperand::In { reg, .. }
+                | AsmOperand::Out { reg, .. }
+                | AsmOperand::InOut { reg, .. } => reg.as_deref(),
+                AsmOperand::Const(_) => None,
+            };
+            if let Some(r) = reg {
+                if r == "rsp" || r == "rip" {
+                    return self.err(
+                        "asm! may not use rsp or rip as an operand register".to_string(),
+                    );
+                }
+                if named.contains(&r) {
+                    return self.err(format!(
+                        "asm! uses register '{r}' for two operands in one asm! block"
+                    ));
+                }
+                named.push(r);
+            }
+        }
+        // Operand types.
+        for op in operands {
+            match op {
+                AsmOperand::In { expr, .. } => {
+                    let t = self.infer(expr, None)?;
+                    if !matches!(
+                        t,
+                        Ty::Int(_)
+                            | Ty::Bool
+                            | Ty::Char
+                            | Ty::RawPtr { .. }
+                            | Ty::Ref { .. }
+                            | Ty::Error
+                    ) {
+                        return self.err(format!(
+                            "asm! operand has unsupported type `{t}`; only integers, bool, char, raw pointers and references may be passed to asm!"
+                        ));
+                    }
+                }
+                AsmOperand::Out { place, .. } | AsmOperand::InOut { place, .. } => {
+                    let t = self.infer(place, None)?;
+                    if !matches!(
+                        t,
+                        Ty::Int(_)
+                            | Ty::Bool
+                            | Ty::Char
+                            | Ty::RawPtr { .. }
+                            | Ty::Error
+                    ) {
+                        return self.err(format!(
+                            "asm! operand has unsupported type `{t}`; only integers, bool, char and raw pointers may be passed out of asm!"
+                        ));
+                    }
+                }
+                AsmOperand::Const(e) => {
+                    if self.const_int_value(e).is_none() {
+                        return self.err(
+                            "asm! const operand must be a compile-time integer constant"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(Ty::Unit)
+    }
+
+    /// v3.1.0 (§5): evaluate an `asm!` `const(...)` operand, when it
+    /// is a compile-time integer constant (literal, `const` item,
+    /// or constant-foldable integer expression).
+    fn const_int_value(&self, e: &Expr) -> Option<i64> {
+        match e {
+            Expr::Int(s) => {
+                let (digits, _) = split_suffix(s);
+                let cleaned: String = digits.chars().filter(|c| *c != '_').collect();
+                cleaned.parse::<i64>().ok()
+            }
+            Expr::Ident(name) => {
+                if self.consts.contains_key(name) {
+                    Some(0) // value unknown here; presence is enough
+                } else {
+                    None
+                }
+            }
+            Expr::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => self.const_int_value(expr).map(|v| v.wrapping_neg()),
+            Expr::Binary { op, left, right } => {
+                let l = self.const_int_value(left)?;
+                let r = self.const_int_value(right)?;
+                match op {
+                    BinOp::Add => Some(l.wrapping_add(r)),
+                    BinOp::Sub => Some(l.wrapping_sub(r)),
+                    BinOp::Mul => Some(l.wrapping_mul(r)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// v3.1.0 (§2.3, §4): methods on a raw-pointer receiver.
+    fn infer_raw_ptr_method(
+        &mut self,
+        base: &Expr,
+        name: &str,
+        mutable: &bool,
+        inner: &Ty,
+        args: &[Expr],
+    ) -> Result<Ty, TypeError> {
+        let ptr_ty = Ty::RawPtr {
+            mutable: *mutable,
+            inner: Box::new(inner.clone()),
+        };
+        match name {
+            "is_null" => {
+                if !args.is_empty() {
+                    return self.err(format!(
+                        "`is_null` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                Ok(Ty::Bool)
+            }
+            "offset" | "add" | "sub" => {
+                self.require_unsafe("raw-pointer arithmetic")?;
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`{name}` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let at = self.infer(&args[0], None)?;
+                if !is_int(&at) && at != Ty::Error {
+                    return self.err(format!(
+                        "`{name}` expects an integer argument, found `{at}`"
+                    ));
+                }
+                self.record_nonvolatile(base);
+                Ok(ptr_ty)
+            }
+            "read" => {
+                self.require_unsafe("dereferencing a raw pointer")?;
+                if !args.is_empty() {
+                    return self.err(format!(
+                        "`read` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                self.record_nonvolatile(base);
+                Ok(inner.clone())
+            }
+            "write" => {
+                self.require_unsafe("dereferencing a raw pointer")?;
+                if !*mutable {
+                    return self.err(
+                        "cannot write through a `*const T`; use a `*mut T`".to_string(),
+                    );
+                }
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`write` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let at = self.infer(&args[0], Some(inner))?;
+                if !types_match_or_coerce(&at, inner) {
+                    return self.err(format!(
+                        "`write` expects `{inner}`, found `{at}`"
+                    ));
+                }
+                self.record_nonvolatile(base);
+                Ok(Ty::Unit)
+            }
+            "read_volatile" => {
+                self.require_unsafe("volatile access")?;
+                if !args.is_empty() {
+                    return self.err(format!(
+                        "`read_volatile` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                if !is_volatile_scalar(inner) {
+                    return self.err(format!(
+                        "volatile access requires an integer, bool or char type, not {inner}"
+                    ));
+                }
+                self.record_volatile(base);
+                Ok(inner.clone())
+            }
+            "write_volatile" => {
+                self.require_unsafe("volatile access")?;
+                if !*mutable {
+                    return self.err(
+                        "cannot write through a `*const T`; use a `*mut T`".to_string(),
+                    );
+                }
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`write_volatile` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                if !is_volatile_scalar(inner) {
+                    return self.err(format!(
+                        "volatile access requires an integer, bool or char type, not {inner}"
+                    ));
+                }
+                let at = self.infer(&args[0], Some(inner))?;
+                if !types_match_or_coerce(&at, inner) {
+                    return self.err(format!(
+                        "`write_volatile` expects `{inner}`, found `{at}`"
+                    ));
+                }
+                self.record_volatile(base);
+                Ok(Ty::Unit)
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn infer_call(
         &mut self,
         callee: &Expr,
@@ -3422,12 +4003,53 @@ impl Checker {
                 });
             }
         }
+        // v3.1.0 (§1.4): hosted-only items are compile errors in
+        // freestanding mode.
+        if self.freestanding {
+            if let Expr::Ident(name) = callee {
+                let fs_err: Option<String> = match name.as_str() {
+                    "std::env::args" => Some(
+                        "std::env::args is not available in freestanding mode: no argv exists; use ferra_boot_info() for the Multiboot2 info pointer (docs/design/V3.1.md §6.2)"
+                            .to_string(),
+                    ),
+                    "std::thread::spawn" => Some(
+                        "std::thread / Mutex is not available in freestanding mode: no scheduler exists yet (FerOS F2)"
+                            .to_string(),
+                    ),
+                    "std::sync::mpsc::channel" => Some(
+                        "std::sync::mpsc is not available in freestanding mode: channels need threads (FerOS F2)"
+                            .to_string(),
+                    ),
+                    n if n.starts_with("std::fs::") => Some(
+                        "std::fs is not available in freestanding mode: no filesystem exists yet (FerOS F4)"
+                            .to_string(),
+                    ),
+                    n if n.starts_with("std::net::") => Some(
+                        "std::net is not available in freestanding mode: no network stack exists yet (FerOS F6)"
+                            .to_string(),
+                    ),
+                    n if n.starts_with("Mutex::") => Some(
+                        "std::thread / Mutex is not available in freestanding mode: no scheduler exists yet (FerOS F2)"
+                            .to_string(),
+                    ),
+                    _ => None,
+                };
+                if let Some(msg) = fs_err {
+                    return self.err(msg);
+                }
+            }
+        }
         if let Expr::Ident(name) = callee {
             match name.as_str() {
                 // v1.1 (DOGFOOD item 5): `eprintln!` / `eprint!`
                 // print to stderr, like `println!` / `print!` do to
                 // stdout — error paths in CLI tools.
                 "println!" | "print!" | "eprintln!" | "eprint!" => {
+                    if self.freestanding {
+                        return self.err(format!(
+                            "{name} is not available in freestanding mode: no stdout exists; write to the serial port or VGA buffer with volatile raw pointers (docs/design/V3.1.md §1.7)"
+                        ));
+                    }
                     if let Some(first) = args.first() {
                         if !matches!(first, Expr::Str(_)) {
                             return self.err(format!(
@@ -3530,6 +4152,49 @@ impl Checker {
                 // Only `Box<i32>`/`Box<bool>` (and the other plain
                 // integers) lower to codegen so far; anything else is
                 // rejected there with a clear error.
+                // v3.1.0 (§6.2): `ferra_boot_info() -> usize` —
+                // freestanding only.
+                "ferra_boot_info" => {
+                    if !self.freestanding {
+                        return self.err(
+                            "ferra_boot_info is only available in freestanding mode"
+                                .to_string(),
+                        );
+                    }
+                    if !args.is_empty() {
+                        return self.err(format!(
+                            "`ferra_boot_info` takes 0 arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    return Ok(Ty::Int(IntTy::Usize));
+                }
+                // v3.1.0 (§2.5): `Box::from_raw(p: *mut T) -> Box<T>`,
+                // unsafe only.
+                "Box::from_raw" => {
+                    self.require_unsafe("Box::from_raw")?;
+                    if args.len() != 1 {
+                        return self.err(format!(
+                            "`Box::from_raw` takes 1 argument, got {}",
+                            args.len()
+                        ));
+                    }
+                    let at = self.infer(&args[0], None)?;
+                    return match at {
+                        Ty::RawPtr {
+                            mutable: true,
+                            inner,
+                        } => Ok(Ty::Box(inner)),
+                        Ty::RawPtr { .. } => self.err(
+                            "`Box::from_raw` expects a `*mut T`, not a `*const T`"
+                                .to_string(),
+                        ),
+                        Ty::Error => Ok(Ty::Error),
+                        _ => self.err(format!(
+                            "`Box::from_raw` expects a `*mut T`, found `{at}`"
+                        )),
+                    };
+                }
                 "Box::new" => {
                     if args.len() != 1 {
                         return self.err(format!(
@@ -4018,6 +4683,13 @@ impl Checker {
                 return Ok(Ty::Named("JoinHandle".to_string(), vec![ret_ty]));
             }
             if let Some(sig) = self.fns.get(name).cloned() {
+                // v3.1.0 (§2.1): calling an `unsafe fn` requires
+                // `unsafe`.
+                if sig.is_unsafe && self.unsafe_depth == 0 {
+                    return self.err(format!(
+                        "call to unsafe function '{name}' requires an unsafe block"
+                    ));
+                }
                 // Phase 7: a function from another module must be
                 // `pub` to be called here.
                 self.check_visible(name)?;
@@ -4110,6 +4782,39 @@ impl Checker {
         // Anything else with a field callee is still rejected below.
         // Phase 5b adds `.push(x)` on `Vec<T>`.
         if let Expr::Field { base, name } = callee {
+            // v3.1.0 (§2.3, §4): methods on a raw-pointer receiver.
+            if matches!(
+                name.as_str(),
+                "is_null" | "offset" | "add" | "sub" | "read" | "write" | "read_volatile"
+                    | "write_volatile"
+            ) {
+                let bt = self.infer(base, None)?;
+                if let Ty::RawPtr { mutable, inner } = bt {
+                    return self.infer_raw_ptr_method(base, name, &mutable, &inner, args);
+                }
+                if bt != Ty::Error {
+                    return self.err(format!(
+                        "type `{bt}` has no method `{name}()`"
+                    ));
+                }
+            }
+            // v3.1.0 (§2.5): `Box::into_raw(self) -> *mut T`, unsafe only.
+            if name == "into_raw" {
+                let bt = self.infer(base, None)?;
+                if let Ty::Box(inner) = bt {
+                    self.require_unsafe("Box::into_raw")?;
+                    if !args.is_empty() {
+                        return self.err(format!(
+                            "`into_raw` takes 0 arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    return Ok(Ty::RawPtr {
+                        mutable: true,
+                        inner,
+                    });
+                }
+            }
             // v1.2: `m.lock() -> MutexGuard<T>` acquires the mutex
             // (spinning until free) and `h.join() -> T` blocks until
             // the thread finishes and returns its value. Neither
@@ -5297,6 +6002,98 @@ fn check_int_range(digits: &str, ty: &IntTy, line: usize) -> Result<(), TypeErro
 /// True when the block's last statement always returns or diverges
 /// (used to accept `fn f() -> i32 { if c { return 1; } else { return 2; } }`,
 /// whose block type is `()` even though every path returns).
+/// v3.1.0 (§2.4): does a function body contain `&*p` / `&mut *p`
+/// (a borrow derived from a raw pointer)? Syntactic scan — the
+/// type checker calls it after checking the body, so a safe
+/// function returning such a borrow is rejected.
+fn body_contains_raw_reborrow(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_contains_raw_reborrow)
+}
+
+fn stmt_contains_raw_reborrow(s: &Stmt) -> bool {
+    match s {
+        Stmt::Let { value, .. } => value
+            .as_ref()
+            .map(expr_contains_raw_reborrow)
+            .unwrap_or(false),
+        Stmt::LetTuple { value, .. } => expr_contains_raw_reborrow(value),
+        Stmt::Return(e, _) => e
+            .as_ref()
+            .map(expr_contains_raw_reborrow)
+            .unwrap_or(false),
+        Stmt::Expr(e, _, _) => expr_contains_raw_reborrow(e),
+        Stmt::Assign { target, value, .. } => {
+            expr_contains_raw_reborrow(target) || expr_contains_raw_reborrow(value)
+        }
+        Stmt::Break | Stmt::Continue => false,
+    }
+}
+
+fn expr_contains_raw_reborrow(e: &Expr) -> bool {
+    match e {
+        Expr::Unary { op, expr } => {
+            if matches!(op, UnOp::Ref | UnOp::RefMut) {
+                if let Expr::Unary {
+                    op: UnOp::Deref, ..
+                } = expr.as_ref()
+                {
+                    return true;
+                }
+            }
+            expr_contains_raw_reborrow(expr)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_contains_raw_reborrow(left) || expr_contains_raw_reborrow(right)
+        }
+        Expr::Call { callee, args } => {
+            expr_contains_raw_reborrow(callee)
+                || args.iter().any(expr_contains_raw_reborrow)
+        }
+        Expr::Index { base, index } => {
+            expr_contains_raw_reborrow(base) || expr_contains_raw_reborrow(index)
+        }
+        Expr::Field { base, .. } => expr_contains_raw_reborrow(base),
+        Expr::Struct { fields, .. } => fields.iter().any(|(_, v)| expr_contains_raw_reborrow(v)),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_contains_raw_reborrow(cond)
+                || body_contains_raw_reborrow(then_branch)
+                || else_branch
+                    .as_ref()
+                    .map(|b| expr_contains_raw_reborrow(b))
+                    .unwrap_or(false)
+        }
+        Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => body_contains_raw_reborrow(stmts),
+        Expr::Loop(body) | Expr::While { body, .. } => body_contains_raw_reborrow(body),
+        Expr::For { iter, body, .. } => {
+            expr_contains_raw_reborrow(iter) || body_contains_raw_reborrow(body)
+        }
+        Expr::Match { scrutinee, arms } => {
+            expr_contains_raw_reborrow(scrutinee)
+                || arms.iter().any(|a| expr_contains_raw_reborrow(&a.body))
+        }
+        Expr::Array(elems) | Expr::Tuple(elems) => {
+            elems.iter().any(expr_contains_raw_reborrow)
+        }
+        Expr::Cast { expr, .. } | Expr::Try(expr) => expr_contains_raw_reborrow(expr),
+        Expr::RawAddr { place, .. } => expr_contains_raw_reborrow(place),
+        Expr::Asm { operands, .. } => operands.iter().any(|o| match o {
+            AsmOperand::In { expr, .. } => expr_contains_raw_reborrow(expr),
+            AsmOperand::Out { place, .. } | AsmOperand::InOut { place, .. } => {
+                expr_contains_raw_reborrow(place)
+            }
+            AsmOperand::Const(e) => expr_contains_raw_reborrow(e),
+        }),
+        Expr::Range { start, end, .. } => {
+            expr_contains_raw_reborrow(start) || expr_contains_raw_reborrow(end)
+        }
+        _ => false,
+    }
+}
+
 fn block_always_returns(stmts: &[Stmt]) -> bool {
     match stmts.last() {
         Some(s) => stmt_always_returns(s),

@@ -1,0 +1,8 @@
+// freestanding_neg_main_i32.fer — v3.1.0 §1.2: a freestanding
+// `main` must return `()`; there is no exit code to return to.
+// Expected error (ferra check --target freestanding-x86_64):
+//   error: freestanding main must return (), not i32: there is no exit code to return to
+
+fn main() -> i32 {
+    return 0;
+}

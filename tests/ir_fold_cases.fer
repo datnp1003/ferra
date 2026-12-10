@@ -1,4 +1,12 @@
 fn main() {
     println!("{}", 1 + 2 * 3);
     println!("{}", 1 / 0);
+    // Bitwise / shift constant folding (AST vs IR binop
+    // codes differ past 10; the lowering fold must
+    // translate, or `1792 | 65` folds as `1792 << 65`).
+    println!("{}", 1792 | 65);
+    println!("{}", 1792 & 65);
+    println!("{}", 1792 ^ 65);
+    println!("{}", 7 << 8);
+    println!("{}", 256 >> 4);
 }

@@ -1,0 +1,26 @@
+// freestanding_vga.fer — v3.1.0 §1.7 VGA hello (memory-mapped).
+//
+// Build: ferra build tests/freestanding_vga.fer --target freestanding-x86_64 --boot multiboot2
+// Boot:  qemu-system-x86_64 -kernel tests/freestanding_vga.elf -display none -monitor stdio
+//        (then `screendump` in the monitor: the top-left cells spell
+//        "hello, feros" in light grey on black).
+// QEMU is NOT installed on this host, so the boot gate is a manual
+// step (docs/design/V3.1.md §9); on this host the structural gate (§9.2)
+// checks the ELF instead.
+
+fn vga_write(s: &str) {
+    unsafe {
+        let vga = 753664usize as *mut u16; // VGA text buffer (0xB8000), colour text mode
+        let mut i = 0;
+        while i < s.len() {
+            // 7 << 8 = light grey on black (0x07 attribute byte); volatile: the write must happen (§4).
+            vga.offset(i as isize).write_volatile((7u16 << 8) | (s[i] as u16));
+            i += 1;
+        }
+    }
+}
+
+fn main() {
+    vga_write("hello, feros");
+    loop {}
+}

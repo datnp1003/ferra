@@ -1,0 +1,12 @@
+// asm_neg_instr.fer — v3.1.0 §5.5: a non-whitelisted instruction
+// is a compile error under the direct emitter.
+// Expected error (ferra build, direct emitter):
+//   error: instruction '<mnemonic>' is not supported by the direct emitter in asm!; use --emit-asm or a whitelisted instruction (docs/design/V3.1.md §5.5)
+
+fn main() {
+    let mut x: i32 = 0;
+    unsafe {
+        asm!("vmovdqa {0}, {1}", out(reg) x, in (reg) 42);
+    }
+    println!("{}", x);
+}

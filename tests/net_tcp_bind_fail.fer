@@ -1,4 +1,4 @@
-// NET.md §1: binding the same address twice must fail with
+// docs/design/NET.md §1: binding the same address twice must fail with
 // "cannot bind address" (SO_REUSEADDR does not allow two
 // simultaneous binds). Expected stdout:
 // `cannot bind address`.

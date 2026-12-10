@@ -1,0 +1,19 @@
+// rawptr_neg_safe_return.fer — v3.1.0 §2.4: a safe function must
+// not return a borrow derived from a raw pointer.
+// Expected error (ferra check):
+//   error: safe function returns a borrow derived from a raw pointer; mark the function unsafe fn
+
+fn get(p: *mut i32) -> &mut i32 {
+    unsafe {
+        &mut *p
+    }
+}
+
+fn main() {
+    let mut x: i32 = 42;
+    let p: *mut i32 = unsafe {
+        &raw mut x
+    };
+    let r = get(p);
+    println!("{}", *r);
+}

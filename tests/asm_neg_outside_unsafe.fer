@@ -1,0 +1,10 @@
+// asm_neg_outside_unsafe.fer — v3.1.0 §5.2: `asm!` only inside
+// `unsafe`.
+// Expected error (ferra check):
+//   error: inline asm requires an unsafe block
+
+fn main() {
+    let mut x: i32 = 0;
+    asm!("mov {0}, {1}", out(reg) x, in (reg) 42);
+    println!("{}", x);
+}

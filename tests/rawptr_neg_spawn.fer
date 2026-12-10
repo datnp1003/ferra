@@ -1,0 +1,19 @@
+// rawptr_neg_spawn.fer — v3.1.0 §2.6: raw pointers are neither
+// Send nor Sync, so they may not be a `spawn` argument.
+// Expected error (ferra check): a Send error naming the raw
+// pointer type (the spawn argument `p: *mut i32` is not Send).
+
+fn worker(p: *mut i32) -> i32 {
+    unsafe {
+        *p
+    }
+}
+
+fn main() {
+    let mut x: i32 = 42;
+    let p: *mut i32 = unsafe {
+        &raw mut x
+    };
+    let h = std::thread::spawn(worker, p);
+    println!("{}", h.join());
+}

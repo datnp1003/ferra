@@ -1,0 +1,12 @@
+// asm_neg_rsp.fer — v3.1.0 §5: `rsp`/`rip` may not be named as
+// operand registers.
+// Expected error (ferra check):
+//   error: asm! may not use rsp or rip as an operand register
+
+fn main() {
+    let mut x: i32 = 0;
+    unsafe {
+        asm!("mov {0}, {1}", out("rsp") x, in (reg) 42);
+    }
+    println!("{}", x);
+}

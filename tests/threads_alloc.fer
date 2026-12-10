@@ -1,4 +1,4 @@
-// Thread-unsafe allocator repro (NET.md §7 Q16): two threads each
+// Thread-unsafe allocator repro (docs/design/NET.md §7 Q16): two threads each
 // build a fresh `String` in a tight loop (`String::from` +
 // `push_str`), then report the summed length. Expected stdout:
 // `22000 22000` (2000 iterations x 11 bytes per thread).

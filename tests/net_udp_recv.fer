@@ -1,4 +1,4 @@
-// NET.md §1: UDP `recv_from` on its own — the receiver binds
+// docs/design/NET.md §1: UDP `recv_from` on its own — the receiver binds
 // 127.0.0.1:18086, prints `ready`, then blocks in `recv_from`
 // and prints the payload and the sender address. The Rust test
 // sends the datagram from the host (std `UdpSocket`), because

@@ -1,4 +1,4 @@
-// NET.md §5.2: pure parser tests, no sockets. `parse_request`
+// docs/design/NET.md §5.2: pure parser tests, no sockets. `parse_request`
 // is fed hand-built request strings; the parsed fields and the
 // error strings are printed. Run as a package test
 // (tests/http_e2e.rs) — a single file cannot import the `http`

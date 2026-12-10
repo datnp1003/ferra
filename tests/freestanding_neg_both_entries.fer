@@ -1,0 +1,12 @@
+// freestanding_neg_both_entries.fer — v3.1.0 §1.2: a freestanding
+// program defines exactly one entry point.
+// Expected error (ferra check --target freestanding-x86_64):
+//   error: freestanding program defines both main and kernel_main; define exactly one entry point
+
+fn main() {
+    loop {}
+}
+
+fn kernel_main() {
+    loop {}
+}

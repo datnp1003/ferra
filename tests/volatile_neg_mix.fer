@@ -1,0 +1,16 @@
+// volatile_neg_mix.fer — v3.1.0 §4.2 rule 5: the same pointer
+// must not be accessed both volatile and non-volatile in one
+// function.
+// Expected error (ferra check):
+//   error: pointer p is accessed both volatile and non-volatile in this function; use volatile access consistently for hardware registers
+
+fn main() {
+    let mut v: u16 = 4660u16;
+    let p: *mut u16 = unsafe {
+        &raw mut v
+    };
+    unsafe {
+        p.write_volatile(22136u16);
+        println!("{}", *p);
+    }
+}

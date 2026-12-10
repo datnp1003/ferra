@@ -1,0 +1,34 @@
+// asm_basic.fer — v3.1.0 §5 inline asm, hosted run.
+// Expected output:
+//   42
+//   5
+//   30
+//   done
+//
+// Port I/O (`in`/`out` on COM1) is NOT in this fixture: it needs
+// IOPL and segfaults on hosted Linux. It lives in
+// tests/freestanding_hello.fer (structural checks only).
+
+fn main() {
+    let mut x: i32 = 0;
+    unsafe {
+        asm!("mov {0}, {1}", out(reg) x, in (reg) 42);
+    }
+    println!("{}", x);
+    let mut y: i32 = 0;
+    unsafe {
+        asm!("add {0}, {1}", inout(reg) y, in (reg) 5);
+    }
+    println!("{}", y);
+    let mut a: i32 = 10;
+    let mut b: i32 = 0;
+    unsafe {
+        asm!("mov {0}, {1}", out(reg) b, in (reg) a);
+        asm!("imul {0}, {1}", inout(reg) b, const (3));
+    }
+    println!("{}", b);
+    unsafe {
+        asm!("nop", options(nostack, nomem));
+    }
+    println!("done");
+}

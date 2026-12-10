@@ -1,4 +1,4 @@
-// NET.md §5.2: JSON helper tests, no sockets. Encoding must
+// docs/design/NET.md §5.2: JSON helper tests, no sockets. Encoding must
 // produce `{"message":"hello, ferra"}` exactly (the §3.3 JSON
 // body); the getters read fields back out of a flat object,
 // including an escaped quote; a missing key and a type

@@ -1,4 +1,4 @@
-// NET.md §5.2: the automated gate for §3 — one program, no
+// docs/design/NET.md §5.2: the automated gate for §3 — one program, no
 // `curl`, no `sleep`. `main` spawns a server thread (bind
 // 127.0.0.1:18080, ready signal on a channel, then the §2.7
 // accept loop with the §3.2 routes), then acts as a client:

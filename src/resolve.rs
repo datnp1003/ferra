@@ -203,7 +203,7 @@ impl Walker {
             let dep_manifest_path = dep_dir_raw.join("ferra.toml");
             if !dep_manifest_path.exists() {
                 return Err(format!(
-                    "error: dependency '{}' at {} has no ferra.toml; a dependency must be a package (see V2.0.md §2.1)",
+                    "error: dependency '{}' at {} has no ferra.toml; a dependency must be a package (see docs/design/V2.0.md §2.1)",
                     dep.name, dep.path
                 ));
             }
@@ -291,6 +291,21 @@ pub fn resolve(
         packages: walker.packages,
     };
     check_requirements(&graph)?;
+    // v3.1.0: a freestanding package may not depend on a hosted
+    // package (see docs/design/V3.1.md §1) — a hosted dependency would pull
+    // in Linux syscalls / stdout / threads the kernel has not got.
+    if let Some(root_pkg) = graph.packages.iter().find(|p| p.normalized == graph.root) {
+        if root_pkg.manifest.freestanding {
+            for pkg in &graph.packages {
+                if pkg.normalized != graph.root && !pkg.manifest.freestanding {
+                    return Err(format!(
+                        "error: freestanding package '{}' cannot depend on hosted package '{}'; mark '{}' freestanding in its ferra.toml or drop the dependency (docs/design/V3.1.md §1)",
+                        root_pkg.name, pkg.name, pkg.name
+                    ));
+                }
+            }
+        }
+    }
     Ok(graph)
 }
 
@@ -629,7 +644,7 @@ mod tests {
         let err = resolve_root(&base.join("app2")).unwrap_err();
         assert_eq!(
             err,
-            "error: dependency 'bare' at ../bare has no ferra.toml; a dependency must be a package (see V2.0.md §2.1)"
+            "error: dependency 'bare' at ../bare has no ferra.toml; a dependency must be a package (see docs/design/V2.0.md §2.1)"
         );
         let _ = fs::remove_dir_all(&base);
     }

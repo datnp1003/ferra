@@ -1,0 +1,15 @@
+// freestanding_neg_fs.fer — v3.1.0 §1.4: `std::fs` is not
+// available in freestanding mode (no filesystem yet, FerOS F4).
+// Expected error (ferra check --target freestanding-x86_64):
+//   an error naming std::fs and freestanding mode.
+
+fn main() {
+    let content = std::fs::read_to_string("x.txt");
+    match content {
+        Ok(s) => {
+            let _ = s.len();
+        }
+        Err(_) => {},
+    }
+    loop {}
+}
