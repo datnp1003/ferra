@@ -1,4 +1,4 @@
-// Ferra dependency resolution — v2.0 package manager (V2.0.md §4).
+// Ferra dependency resolution — v2.0 package manager (docs/design/V2.0.md §4).
 //
 // Path-only dependencies, so resolution is a graph walk with
 // checks, not a search: there is exactly one candidate version per

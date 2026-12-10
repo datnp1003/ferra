@@ -79,9 +79,9 @@ pub fn emit(prog: &IrProgram) -> Result<Vec<u8>, String> {
 /// Emit a whole program as a complete PE32+ file image (Windows
 /// x86-64 console executable). Same IR, same internal System V
 /// ABI — only the object format and the OS runtime differ (see
-/// WINDOWS-MACOS.md).
+/// docs/design/WINDOWS-MACOS.md).
 pub fn emit_windows(prog: &IrProgram) -> Result<Vec<u8>, String> {
-    // `std::net` (NET.md §1) is Linux-only in v1: defence in
+    // `std::net` (docs/design/NET.md §1) is Linux-only in v1: defence in
     // depth behind the `build_program` gate in main.rs.
     if prog_uses_net(prog) {
         return Err("std::net is not supported on Windows yet".to_string());
@@ -94,12 +94,12 @@ pub fn emit_windows(prog: &IrProgram) -> Result<Vec<u8>, String> {
 /// Emit a whole program as a complete Mach-O 64-bit file image
 /// (macOS x86-64 / Intel only, libSystem runtime). Same IR, same
 /// internal System V ABI — only the object format and the OS
-/// runtime differ (see WINDOWS-MACOS.md §2.5/§4.5). `ident` is the
+/// runtime differ (see docs/design/WINDOWS-MACOS.md §2.5/§4.5). `ident` is the
 /// CodeDirectory identifier: the output file's stem (e.g. `fib`).
 /// Structural only: no macOS runner exists on the Linux build
-/// host, so execution is unverified (see WINDOWS-MACOS.md §7.5).
+/// host, so execution is unverified (see docs/design/WINDOWS-MACOS.md §7.5).
 pub fn emit_macos(prog: &IrProgram, ident: &str) -> Result<Vec<u8>, String> {
-    // `std::net` (NET.md §1) is Linux-only in v1: defence in
+    // `std::net` (docs/design/NET.md §1) is Linux-only in v1: defence in
     // depth behind the `build_program` gate in main.rs.
     if prog_uses_net(prog) {
         return Err("std::net is not supported on macOS yet".to_string());
@@ -109,7 +109,7 @@ pub fn emit_macos(prog: &IrProgram, ident: &str) -> Result<Vec<u8>, String> {
     e.finish_macos(prog, ident)
 }
 
-/// `std::net` (NET.md §1): does the lowered IR use the socket
+/// `std::net` (docs/design/NET.md §1): does the lowered IR use the socket
 /// runtime — a `ferra_net_*` / `ferra_string_from_utf8` /
 /// `ferra_utf8_validate` call, or a `NetSocket` drop?
 fn prog_uses_net(prog: &IrProgram) -> bool {
@@ -139,7 +139,7 @@ enum OsTarget {
 }
 
 /// Windows imports (fixed list, always emitted whole — see
-/// WINDOWS-MACOS.md §4.1): (dll, function). Grouped by DLL, in
+/// docs/design/WINDOWS-MACOS.md §4.1): (dll, function). Grouped by DLL, in
 /// alphabetical order within each DLL; `build_idata` lays them
 /// out in this order.
 const WIN_IMPORTS: &[(&str, &str)] = &[
@@ -166,7 +166,7 @@ const WIN_IMPORTS: &[(&str, &str)] = &[
 ];
 
 /// macOS imports (fixed list, always emitted whole — see
-/// WINDOWS-MACOS.md §4.5.1): plain libSystem names, in
+/// docs/design/WINDOWS-MACOS.md §4.5.1): plain libSystem names, in
 /// alphabetical order. The Mach-O writer adds the leading
 /// underscore (`_mmap`, …) in the lazy-bind stream and the
 /// symbol table. `dyld_stub_binder` is NOT in this list: it is
@@ -196,7 +196,7 @@ const MAC_IMPORTS: &[&str] = &[
     "write",
 ];
 
-/// macOS constants (see WINDOWS-MACOS.md §2.5/§4.5).
+/// macOS constants (see docs/design/WINDOWS-MACOS.md §2.5/§4.5).
 const MAC_TEXT_VADDR: u64 = 0x1_0000_0000;
 const MAC_PAGE: u64 = 0x1000;
 /// File offset (== offset from MAC_TEXT_VADDR) where `__text`
@@ -206,7 +206,7 @@ const MAC_TEXT_OFF: u64 = 0x1000;
 /// `__PAGEZERO` reservation: 4 GiB, no file bytes.
 const MAC_PAGEZERO_SIZE: u64 = 0x1_0000_0000;
 
-/// PE32+ constants (see WINDOWS-MACOS.md §3.3/§5.2).
+/// PE32+ constants (see docs/design/WINDOWS-MACOS.md §3.3/§5.2).
 const PE_IMAGE_BASE: u64 = 0x1400_0000_00;
 const PE_SECTION_ALIGN: u64 = 0x1000;
 const PE_FILE_ALIGN: u64 = 0x200;
@@ -286,7 +286,7 @@ impl Emitter {
     /// variables instead), and the send/recv waits resume at
     /// `cs_check` / `cr_check`, not at the loop head (which
     /// would re-lock). Linux uses futex waits and bumps the
-    /// counters instead (see WINDOWS-MACOS.md §4.5.3/§5.1).
+    /// counters instead (see docs/design/WINDOWS-MACOS.md §4.5.3/§5.1).
     fn uses_cond_wait(&self) -> bool {
         self.is_windows() || self.is_macos()
     }
@@ -532,7 +532,7 @@ impl Emitter {
         self.fixup(Target::Code(name.to_string()));
     }
 
-    /// Begin a Windows API call (see WINDOWS-MACOS.md §3.2):
+    /// Begin a Windows API call (see docs/design/WINDOWS-MACOS.md §3.2):
     /// save rbp, force 16-byte stack alignment, reserve 32 bytes
     /// of shadow space + 8 bytes per stack argument (args 5+) +
     /// 16 bytes of guard, so the shadow space never overlaps
@@ -579,7 +579,7 @@ impl Emitter {
     }
 
     /// `call <__stubs slot for _name>` (macOS, see
-    /// WINDOWS-MACOS.md §2.5.4/§5.3): a plain System V call —
+    /// docs/design/WINDOWS-MACOS.md §2.5.4/§5.3): a plain System V call —
     /// no shadow space, no alignment shim, no `rbp`-repointing
     /// prologue. The caller MUST have `%rsp % 16 == 0` before
     /// this call (the ordinary System V rule): every macOS call
@@ -766,7 +766,7 @@ impl Emitter {
             (".Lferra_divzero", b"attempt to divide by zero\n".as_slice()),
             (".Lferra_index", b"index out of bounds\n".as_slice()),
             (".Lferra_oom", b"out of memory\n".as_slice()),
-            // v1.3: channel panics (see V1.3.md §2.4).
+            // v1.3: channel panics (see docs/design/V1.3.md §2.4).
             (
                 ".Lferra_chan_closed",
                 b"send on closed channel\n".as_slice(),
@@ -817,7 +817,7 @@ impl Emitter {
                 ".Lferra_stdin_size_err",
                 b"invalid read size".as_slice(),
             ),
-            // `std::net` (NET.md §1.4): the `Err` payloads of the
+            // `std::net` (docs/design/NET.md §1.4): the `Err` payloads of the
             // socket builtins, length-prefixed like the interned
             // strings (read through `ferra_string_from`).
             (".Lferra_net_invalid_addr", b"invalid address".as_slice()),
@@ -1085,7 +1085,7 @@ fn put_u32(out: &mut [u8], off: usize, v: u32) {
 
 /// Big-endian u32 write: the Mach-O code signature (SuperBlob
 /// and CodeDirectory) is big-endian, unlike the rest of the
-/// Mach-O file (see WINDOWS-MACOS.md §2.5.6).
+/// Mach-O file (see docs/design/WINDOWS-MACOS.md §2.5.6).
 fn put_u32_be(out: &mut [u8], off: usize, v: u32) {
     out[off..off + 4].copy_from_slice(&v.to_be_bytes());
 }
@@ -1338,7 +1338,7 @@ fn write_pe(
 /// Layout of a Mach-O file produced by `write_macho`, computed
 /// once from the code + rodata sizes so `resolve_fixups_macos`
 /// and `write_macho` agree on every address (see
-/// WINDOWS-MACOS.md §2.5.3/§5.3). `__text` starts at file
+/// docs/design/WINDOWS-MACOS.md §2.5.3/§5.3). `__text` starts at file
 /// offset 0x1000 (the header + load commands occupy the first
 /// page); `__DATA` follows at the next page boundary, then
 /// `__LINKEDIT`. All segment file offsets equal their vmaddr
@@ -1539,7 +1539,7 @@ fn put_section(
 }
 
 /// Build the minimal export trie containing exactly `_main` at
-/// `main_vaddr` (see WINDOWS-MACOS.md §2.5.4): root node with
+/// `main_vaddr` (see docs/design/WINDOWS-MACOS.md §2.5.4): root node with
 /// one child, the child node with a terminal entry (flags 0 =
 /// EXPORT_SYMBOL_FLAGS_KIND_REGULAR, address = main's vmaddr).
 fn build_export_trie(main_vaddr: u64) -> Vec<u8> {
@@ -1562,7 +1562,7 @@ fn build_export_trie(main_vaddr: u64) -> Vec<u8> {
 }
 
 /// Mach-O 64-bit header + load commands + segments for the
-/// macOS target (see WINDOWS-MACOS.md §2.5). `main_off` is the
+/// macOS target (see docs/design/WINDOWS-MACOS.md §2.5). `main_off` is the
 /// offset of `main` in `code` (for the `_main` export and
 /// symtab entry); `ident` is the CodeDirectory identifier
 /// (the output file's stem). The code signature is computed
@@ -1592,7 +1592,7 @@ fn write_macho(
     // Bind: NOT empty — the single `__got` slot holds
     // `dyld_stub_binder`, bound non-lazily at load time from
     // libSystem (ordinal 1). The bind-stream name carries no
-    // leading underscore (see WINDOWS-MACOS.md §2.5.4).
+    // leading underscore (see docs/design/WINDOWS-MACOS.md §2.5.4).
     let mut bind = vec![0x70u8]; // BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB
     uleb(2, &mut bind); // __DATA
     uleb(224, &mut bind); // offset of the __got slot
@@ -2038,7 +2038,7 @@ impl Emitter {
         }
         if self.is_macos() {
             // LC_MAIN entry point (first bytes of __text; see
-            // WINDOWS-MACOS.md §4.6): dyld enters with
+            // docs/design/WINDOWS-MACOS.md §4.6): dyld enters with
             // rdi=argc, rsi=argv, rdx=envp, rcx=apple, and rsp
             // 16-byte MISALIGNED (rsp%16==8 — dyld pushes one
             // word for the return address) — verified against
@@ -2073,7 +2073,7 @@ impl Emitter {
         self.store_rip(RAX, "ferra_argc");
         self.bytes(&[0x48, 0x8D, 0x44, 0x24, 0x08]); // lea 8(%rsp), %rax (argv)
         self.store_rip(RAX, "ferra_argv");
-        // `std::net` (NET.md §1): ignore SIGPIPE, so a write to a
+        // `std::net` (docs/design/NET.md §1): ignore SIGPIPE, so a write to a
         // closed socket returns an error instead of killing the
         // process. `rt_sigaction` (13): signum 13 (SIGPIPE), a
         // 40-byte `struct sigaction` on the stack (handler =
@@ -2708,7 +2708,7 @@ impl Emitter {
         self.emit_alloc();
         self.emit_free();
         self.emit_realloc();
-        // Windows port (WINDOWS-MACOS.md §5.1): the four OS
+        // Windows port (docs/design/WINDOWS-MACOS.md §5.1): the four OS
         // primitives factored out of the inline syscall sites, one
         // implementation per target.
         self.emit_write_fd();
@@ -2763,20 +2763,20 @@ impl Emitter {
         // LSP port (P0): the two new stdin std functions.
         self.emit_read_stdin_line();
         self.emit_read_stdin_bytes();
-        // v1.2: threads and mutexes (see V1.2.md §3–§4).
+        // v1.2: threads and mutexes (see docs/design/V1.2.md §3–§4).
         self.emit_mutex_new();
         self.emit_mutex_lock();
         self.emit_mutex_unlock();
         self.emit_thread_spawn();
         self.emit_thread_join();
-        // v1.3: channels (see V1.3.md §5).
+        // v1.3: channels (see docs/design/V1.3.md §5).
         self.emit_channel_new();
         self.emit_channel_send();
         self.emit_channel_recv();
         self.emit_channel_clone_sender();
         self.emit_channel_sender_drop();
         self.emit_channel_receiver_drop();
-        // `std::net` (NET.md §1): the socket runtime — Linux raw
+        // `std::net` (docs/design/NET.md §1): the socket runtime — Linux raw
         // syscalls only (see the `emit_net_*` helpers below).
         self.emit_net_parse_addr();
         self.emit_net_sockaddr();
@@ -2814,7 +2814,7 @@ impl Emitter {
         // OS imports, so they must not be emitted on Linux, where
         // an Import fixup would fail to resolve). On macOS
         // `ferra_init_args` is a no-op: the LC_MAIN entry shim
-        // already stored argc/argv (see WINDOWS-MACOS.md §4.6).
+        // already stored argc/argv (see docs/design/WINDOWS-MACOS.md §4.6).
         if self.is_windows() || self.is_macos() {
             self.emit_init_args();
             self.emit_thread_trampoline();
@@ -2837,7 +2837,7 @@ impl Emitter {
     /// free) guarding `ferra_alloc` / `ferra_free` — the arena
     /// bump pointer, the freelist, and the `mmap`/`munmap`
     /// paths — so two threads allocating at once cannot hand
-    /// out overlapping blocks (NET.md §7 Q16). States: 0 =
+    /// out overlapping blocks (docs/design/NET.md §7 Q16). States: 0 =
     /// free, 1 = locked, 2 = locked with a waiter.
     /// Linux: a 3-state futex lock — a locked `xchg` to claim,
     /// `FUTEX_WAIT` on state 2 when contended, `FUTEX_WAKE` on
@@ -2967,7 +2967,7 @@ impl Emitter {
     /// allocator lock (`emit_alloc_lock_acquire` /
     /// `emit_alloc_lock_release`) — the arena bump pointer,
     /// the freelist, and the `mmap` refill are all shared
-    /// state (NET.md §7 Q16). The refill retry jumps to the
+    /// state (docs/design/NET.md §7 Q16). The refill retry jumps to the
     /// internal `alloc_body` label, not back to the symbol
     /// entry, so the lock is taken exactly once per call.
     /// Mirrors `runtime_alloc` in `codegen_runtime.fer`.
@@ -3127,7 +3127,7 @@ impl Emitter {
     /// before. Thread-safe: the freelist push/pop and the
     /// `munmap` run under the allocator lock (see
     /// `emit_alloc_lock_acquire`) — the freelist is shared
-    /// with `ferra_alloc` (NET.md §7 Q16). The null check
+    /// with `ferra_alloc` (docs/design/NET.md §7 Q16). The null check
     /// runs before the lock is taken, so freeing null never
     /// contends; so does the arena check below — the stored
     /// size is written once at allocation time and never
@@ -3358,7 +3358,7 @@ impl Emitter {
     /// offset`. Linux: `futex` FUTEX_WAKE. Windows:
     /// `WakeConditionVariable` when count == 1,
     /// `WakeAllConditionVariable` otherwise (the only other value
-    /// used is INT_MAX, on receiver drop — see V1.3.md §5.2).
+    /// used is INT_MAX, on receiver drop — see docs/design/V1.3.md §5.2).
     /// macOS: `_pthread_cond_signal` when count == 1,
     /// `_pthread_cond_broadcast` otherwise.
     fn emit_futex_wake(&mut self) {
@@ -3419,11 +3419,11 @@ impl Emitter {
     /// more `ferra_alloc`. The `CommandLineToArgvW` array is freed
     /// with `LocalFree`. Frame slots (from %rbp): -8 argc, -16
     /// argvW, -24 argv, -32 i, -40 argW, -48 buf, -56 size.
-    /// Allocation failure panics OOM (see WINDOWS-MACOS.md §9 Q6).
+    /// Allocation failure panics OOM (see docs/design/WINDOWS-MACOS.md §9 Q6).
     ///
     /// macOS: a no-op — the LC_MAIN entry shim (`ferra_macos_entry`)
     /// already stored argc (rdi) and argv (rsi) into `ferra_argc` /
-    /// `ferra_argv` (see WINDOWS-MACOS.md §4.6), so there is
+    /// `ferra_argv` (see docs/design/WINDOWS-MACOS.md §4.6), so there is
     /// nothing to build.
     fn emit_init_args(&mut self) {
         self.sym("ferra_init_args");
@@ -3550,7 +3550,7 @@ impl Emitter {
     /// `_pthread_exit(result)`: `pthread_join`'s return value IS
     /// the result, which is how the joiner gets it (the `done`
     /// flag is still set first, so a joiner that polls it sees a
-    /// consistent result — see WINDOWS-MACOS.md §4.5.2).
+    /// consistent result — see docs/design/WINDOWS-MACOS.md §4.5.2).
     fn emit_thread_trampoline(&mut self) {
         self.sym("ferra_thread_trampoline");
         if self.is_macos() {
@@ -3606,7 +3606,7 @@ impl Emitter {
     /// the value. Clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11
     /// (via `ferra_alloc`); preserves rbx.
     /// macOS: the lock word holds a POINTER to a heap-allocated,
-    /// initialised `pthread_mutex_t` (see WINDOWS-MACOS.md
+    /// initialised `pthread_mutex_t` (see docs/design/WINDOWS-MACOS.md
     /// §4.5.3) — an 8-byte word cannot hold the 64-byte object,
     /// so a second 128-byte arena block holds it.
     fn emit_mutex_new(&mut self) {
@@ -3772,7 +3772,7 @@ impl Emitter {
         if self.is_windows() {
             // Windows: the thread's stack is managed by the OS
             // (default 1 MiB, grows on demand — see
-            // WINDOWS-MACOS.md §4.3.4), so offset 8 of the handle
+            // docs/design/WINDOWS-MACOS.md §4.3.4), so offset 8 of the handle
             // box holds the thread HANDLE instead of a stack
             // pointer. The trampoline needs (fn_ptr, arg, handle):
             // pass them in one `ferra_alloc` param block, which
@@ -3807,7 +3807,7 @@ impl Emitter {
         }
         if self.is_macos() {
             // macOS: `_pthread_create` with an explicit 8 MiB
-            // stack (see WINDOWS-MACOS.md §4.5.2). The handle
+            // stack (see docs/design/WINDOWS-MACOS.md §4.5.2). The handle
             // box's offset 8 holds the `pthread_t` (the thread
             // ID), written by `_pthread_create` through
             // `&handle@8`; offset 16 is the result, written by
@@ -3978,7 +3978,7 @@ impl Emitter {
             // the retval slot on the stack (the trampoline exits
             // with `_pthread_exit(result)`, so the join's retval
             // IS the result; handle+16 holds the same value —
-            // see WINDOWS-MACOS.md §4.5.2). The join's own return
+            // see docs/design/WINDOWS-MACOS.md §4.5.2). The join's own return
             // value is ignored: a non-zero return would mean the
             // handle was already joined, a Ferra bug, not a
             // runtime error the program can survive. `sub $8`
@@ -4030,7 +4030,7 @@ impl Emitter {
     }
 
     /// v1.3: `ferra_channel_new(cap in %rdi) -> %rax`: allocate
-    /// one channel box (see V1.3.md §5.1) — `[lock:8][cap:8]
+    /// one channel box (see docs/design/V1.3.md §5.1) — `[lock:8][cap:8]
     /// [head:8][tail:8][len:8][senders:8][closed:8]
     /// [empty_seq:8][full_seq:8][ring: 8*cap]` — and initialise
     /// every word explicitly (`senders = 1`, everything else 0,
@@ -4038,11 +4038,11 @@ impl Emitter {
     /// CONDITION_VARIABLEs (`empty_cond`/`full_cond`, zero is the
     /// initialised state) and offset 0 is an SRWLOCK — same
     /// layout, same zeroing, different meaning (see
-    /// WINDOWS-MACOS.md §4.2). `cap <= 0` panics
+    /// docs/design/WINDOWS-MACOS.md §4.2). `cap <= 0` panics
     /// (`ferra_panic_chan_cap`).
     /// The size `72 + 8 * cap` is computed in 64 bits, so a huge
     /// cap fails in `ferra_alloc` (OOM panic) rather than
-    /// overflowing (V1.3.md §9 Q6). Clobbers rax, rcx, rdx, rsi,
+    /// overflowing (docs/design/V1.3.md §9 Q6). Clobbers rax, rcx, rdx, rsi,
     /// rdi, r8, r9, r10, r11 (via `ferra_alloc`); preserves rbx.
     fn emit_channel_new(&mut self) {
         self.sym("ferra_channel_new");
@@ -4077,7 +4077,7 @@ impl Emitter {
         if self.is_macos() {
             // macOS: the words at offsets 56/64 hold POINTERS
             // to heap-allocated, initialised `pthread_cond_t`
-            // objects (see WINDOWS-MACOS.md §4.5.3) — a
+            // objects (see docs/design/WINDOWS-MACOS.md §4.5.3) — a
             // `pthread_cond_t` is 48 bytes, far too big for the
             // 8-byte word. Allocate two 128-byte arena blocks,
             // initialise both with default attributes, and store
@@ -4117,7 +4117,7 @@ impl Emitter {
             self.mem_base(&[0x89], R9, RAX, 64); // mov %r9, 64(%rax) (full_cond)
         }
         // Zero the ring slots explicitly (the asm path's `malloc`
-        // memory is not zeroed — see V1.3.md §5.1).
+        // memory is not zeroed — see docs/design/V1.3.md §5.1).
         self.mem_base(&[0x8D], R8, RAX, 72); // lea 72(%rax), %r8
         self.rr(&[0x89], RBX, RCX); // mov %rbx, %rcx (cap)
         self.local("cn_zero");
@@ -4132,7 +4132,7 @@ impl Emitter {
 
     /// v1.3: `ferra_channel_send(box in %rdi, value in %rsi)`:
     /// enqueue `value` (blocking while the queue is full) — see
-    /// V1.3.md §5.2. Check order is load-bearing: `closed == 1`
+    /// docs/design/V1.3.md §5.2. Check order is load-bearing: `closed == 1`
     /// panics first (even when the queue has space), then `len <
     /// cap` enqueues. The box lock is `ferra_mutex_lock` /
     /// `ferra_mutex_unlock` (the lock word is at offset 0, like a
@@ -4228,7 +4228,7 @@ impl Emitter {
     /// a value (blocking while the queue is empty) and return the
     /// `Option<T>` box itself (`[tag:8][payload:8]`, tag 1 =
     /// `Some`, tag 0 = `None`), built by `ferra_enum_new` — see
-    /// V1.3.md §5.2/§5.3. Check order is load-bearing: `len > 0`
+    /// docs/design/V1.3.md §5.2/§5.3. Check order is load-bearing: `len > 0`
     /// drains BEFORE the `senders == 0` close check, so values
     /// sent before close are not lost. Preserves rbx/r13/r14.
     fn emit_channel_recv(&mut self) {
@@ -4343,7 +4343,7 @@ impl Emitter {
     /// the sender count under the box lock; when the last sender
     /// drops, bump `empty_seq` and wake a blocked receiver; free
     /// the box when it also observes `senders == 0 && closed ==
-    /// 1` (see V1.3.md §5.2 for why the free is safe — a thread
+    /// 1` (see docs/design/V1.3.md §5.2 for why the free is safe — a thread
     /// can only be inside the box while holding a live handle).
     /// A null pointer is a no-op (a moved-from sender slot is
     /// zeroed by its `Drop`).
@@ -4454,7 +4454,7 @@ impl Emitter {
         self.ret();
     }
 
-    // ---------- `std::net` runtime (NET.md §1) ----------
+    // ---------- `std::net` runtime (docs/design/NET.md §1) ----------
     //
     // Linux raw syscalls only (socket 41, connect 42, accept 43,
     // sendto 44, recvfrom 45, bind 49, listen 50, read 0, write 1,
@@ -5495,7 +5495,7 @@ impl Emitter {
     /// temp buffer, validate it as UTF-8, then build the `String`
     /// from the packed bytes (a `Vec<u8>`'s 8-byte slots cannot
     /// be reused as the `String`'s packed buffer, so this
-    /// repacks — see NET.md §1.3). The `Vec` is dropped on both
+    /// repacks — see docs/design/NET.md §1.3). The `Vec` is dropped on both
     /// paths. Frame (48 bytes): -8 vec, -16 len, -24 slots
     /// (then string), -32 packed.
     fn emit_string_from_utf8(&mut self) {
@@ -7046,7 +7046,7 @@ impl Emitter {
     /// returns `Err` (no Win32 directory API is imported; the
     /// Ferra-written compiler has no Windows target — and on
     /// macOS the `mkdir`/`stat` libSystem calls are not in the
-    /// v1 import list, see WINDOWS-MACOS.md §4.5.1).
+    /// v1 import list, see docs/design/WINDOWS-MACOS.md §4.5.1).
     fn emit_create_dir_all(&mut self) {
         self.sym("ferra_create_dir_all");
         if self.is_windows() || self.is_macos() {
@@ -7170,7 +7170,7 @@ impl Emitter {
     /// -48 entry, -56 reclen. The Vec lives in callee-saved
     /// %rbx (like `ferra_args`). Windows/macOS: returns `Err`
     /// (on macOS the `opendir`/`readdir` libSystem calls are
-    /// not in the v1 import list, see WINDOWS-MACOS.md §4.5.1).
+    /// not in the v1 import list, see docs/design/WINDOWS-MACOS.md §4.5.1).
     fn emit_read_dir(&mut self) {
         self.sym("ferra_read_dir");
         if self.is_windows() || self.is_macos() {
@@ -7303,7 +7303,7 @@ impl Emitter {
     /// 4096-byte buffer, returning a `Result<String, String>`
     /// box. Frame slots (from %rbp): -8 buf. Windows/macOS:
     /// returns `Err` (on macOS the `getcwd` libSystem call is
-    /// not in the v1 import list, see WINDOWS-MACOS.md §4.5.1).
+    /// not in the v1 import list, see docs/design/WINDOWS-MACOS.md §4.5.1).
     fn emit_current_dir(&mut self) {
         self.sym("ferra_current_dir");
         if self.is_windows() || self.is_macos() {

@@ -19,7 +19,7 @@
 // real `__TEXT`/`__stubs`/`__const`/`__DATA` layout; the provisional
 // addresses are never part of the final file.
 //
-// Conventions (see WINDOWS-MACOS.md §2.6):
+// Conventions (see docs/design/WINDOWS-MACOS.md §2.6):
 // - AAPCS64: args in x0-x7, extras on the stack (16-byte aligned), the
 //   hidden struct-return out-pointer in x8 (it does NOT consume an
 //   argument slot), result in x0. Floats travel as f64 bit patterns in
@@ -1625,7 +1625,7 @@ impl Arm64Emitter {
     /// free) guarding `ferra_alloc` / `ferra_free` — the arena
     /// bump pointer, the freelist, and the `_mmap`/`_munmap`
     /// paths — so two threads allocating at once cannot hand
-    /// out overlapping blocks (NET.md §7 Q16). A plain
+    /// out overlapping blocks (docs/design/NET.md §7 Q16). A plain
     /// spinlock, mirroring the macOS x86-64 arm in `elf.rs`:
     /// the `pthread_mutex_t` used by `Mutex` needs a heap
     /// object and one-time init, which cannot run before the
@@ -1678,7 +1678,7 @@ impl Arm64Emitter {
     /// function runs under the allocator lock
     /// (`emit_alloc_lock_acquire` / `emit_alloc_lock_release`)
     /// — the arena bump pointer, the freelist, and the `_mmap`
-    /// refill are all shared state (NET.md §7 Q16). The refill
+    /// refill are all shared state (docs/design/NET.md §7 Q16). The refill
     /// retry jumps to the internal `alloc_use` label, not back
     /// to the symbol entry, so the lock is taken exactly once
     /// per call.
@@ -1778,7 +1778,7 @@ impl Arm64Emitter {
     /// regions are `_munmap`ped. Uses only caller-saved registers.
     /// Thread-safe: the freelist push/pop and the `_munmap` run
     /// under the allocator lock (see `emit_alloc_lock_acquire`)
-    /// — the freelist is shared with `ferra_alloc` (NET.md §7
+    /// — the freelist is shared with `ferra_alloc` (docs/design/NET.md §7
     /// Q16). The null check runs before the lock is taken, so
     /// freeing null never contends; so does the arena check
     /// below — the stored size is written once at allocation
@@ -2988,7 +2988,7 @@ impl Arm64Emitter {
 
     /// Helpers that return `Err` on macOS (the needed libSystem
     /// calls are not in the v1 import list — see
-    /// WINDOWS-MACOS.md §4.5.1).
+    /// docs/design/WINDOWS-MACOS.md §4.5.1).
     fn emit_err_only(&mut self, sym: &str, label: &str) -> Result<(), String> {
         self.sym(sym);
         self.lea_data(X0, label)?;

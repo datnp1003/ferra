@@ -1,4 +1,4 @@
-// Minimal JSON value, parser and serializer — std only (LSP-FMT.md §3.2).
+// Minimal JSON value, parser and serializer — std only (docs/design/LSP-FMT.md §3.2).
 //
 // The LSP server speaks JSON-RPC over stdio and `Cargo.toml` stays
 // dependency-free, so this module provides exactly what the server

@@ -9,7 +9,7 @@
 > under each section. Where something has not been measured, this
 > page says so instead of guessing.
 >
-> See also: `README.md` (quick start), `SPEC.md` (the language
+> See also: `README.md` (quick start), `docs/SPEC.md` (the language
 > specification, current: v2.0), `.agents/plan.md` (living project
 > status), `docs/INDEX.md` (full doc map).
 
@@ -172,7 +172,7 @@ fn main() {
 | Unbounded channels, `try_send`/`try_recv`, `select` | not yet |
 | Regex | not yet (deliberate v1 scope) |
 
-Notes on the shipped multithreading model (`V1.2.md`, `V1.3.md`):
+Notes on the shipped multithreading model (`docs/design/V1.2.md`, `docs/design/V1.3.md`):
 threads are spawned from a **bare function name** plus one owned
 argument (no closures, no function pointers); `Send`/`Sync` are
 stricter than Rust's — no borrowed value crosses a thread, only
@@ -188,7 +188,7 @@ Verified outputs: `threads_spawn` = **5050**, `threads_mutex`
 
 ### 5.2 Real programs written in Ferra
 
-Ferra has been dogfooded on real CLI tools (see `DOGFOOD.md`).
+Ferra has been dogfooded on real CLI tools (see `docs/DOGFOOD.md`).
 All of these are in `examples/` and run correctly:
 
 | Tool | What it does | Verified result |
@@ -205,7 +205,7 @@ All of these are in `examples/` and run correctly:
 |---|---|
 | Linux x86-64 (ELF64, System V ABI) — primary target | shipped |
 | Windows x86-64 (`--target windows-x86_64`, PE32+) | shipped (v1.3), verified under Wine 9.0: `fib` = 55, `hello, ferra`, `wc` = 4 13 75, threads 5050/4000, channels mpsc 1000 |
-| macOS (Mach-O) | not yet — design sketched in `WINDOWS-MACOS.md` §2.5 only; no runner on the Linux build host, so verification would be structural only |
+| macOS (Mach-O) | not yet — design sketched in `docs/design/WINDOWS-MACOS.md` §2.5 only; no runner on the Linux build host, so verification would be structural only |
 | Real-Windows execution (not Wine) | not verified |
 | Windows: console subsystem only, unsigned `.exe`, no `--emit-asm`, no `ferra run` for Windows binaries on Linux | known limits |
 
@@ -274,12 +274,12 @@ is complete.
 | Release build of the compiler (v1.3 tree) | **28.58 s** |
 | Release build of the compiler (v2.0 tree, with LSP) | **68 s** |
 | `cargo test` (326 tests) | **~1 s** |
-| Test-driver `check`, Ferra-written compiler (1162 items) | **213 MB max RSS, 3.29–3.62 s** (was 2055 MB before the RAM optimisation, see `RAM-OPT.md`) |
+| Test-driver `check`, Ferra-written compiler (1162 items) | **213 MB max RSS, 3.29–3.62 s** (was 2055 MB before the RAM optimisation, see `docs/design/RAM-OPT.md`) |
 | Test-driver `check`, Rust compiler (1198 items) | **~70 MB max RSS, 1.7 s** |
 | Stage-1 builds stage-2 (Ferra compiler) | **13.22 s** (was 116.92 s) |
 | Correctness gates | `fib` = 55, `wc` = 4 13 75 (runtime not timed) |
 
-The RAM optimisation (slab/arena allocator, `RAM-OPT.md`) cut
+The RAM optimisation (slab/arena allocator, `docs/design/RAM-OPT.md`) cut
 compiling large files from ~2.05 GB RSS to 213 MB — a 5× margin
 under the 1 GB target. Further optimisation (token-text interning)
 was not needed and was not done.
@@ -365,10 +365,10 @@ it from the release page or from Luna's link.
 ## 11. Where do I ask questions or report problems?
 
 - Repository: https://github.com/datnp1003/ferra
-- Language specification: `SPEC.md`
+- Language specification: `docs/SPEC.md`
 - Living project status: `.agents/plan.md`
 - Known limitations actually hit while writing real tools:
-  `DOGFOOD.md`
+  `docs/DOGFOOD.md`
 - This FAQ is versioned with the repo: if an answer here disagrees
-  with `SPEC.md` or `.agents/plan.md`, the spec and the plan win,
+  with `docs/SPEC.md` or `.agents/plan.md`, the spec and the plan win,
   and the FAQ should be corrected.

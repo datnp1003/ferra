@@ -1,4 +1,4 @@
-// The symbol index — LSP-FMT.md §3.4.
+// The symbol index — docs/design/LSP-FMT.md §3.4.
 //
 // Built from a successfully checked program plus the type
 // checker's recorded locals and method-call sites (§6.4). It is
@@ -6,7 +6,7 @@
 // completion.
 //
 // A note on positions: the AST stores no per-expression columns
-// (LSP-FMT.md §6.2 defers spans), so a checker-recorded *use*
+// (docs/design/LSP-FMT.md §6.2 defers spans), so a checker-recorded *use*
 // would carry a line but no column — not enough to match a
 // (line, col) cursor. Uses are therefore resolved here, by
 // re-lexing each file's text: identifier tokens carry exact

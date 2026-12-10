@@ -19,7 +19,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   LSP/formatter port, macOS ARM64, plus the two
   `e2e_threads_alloc` tests from the allocator-lock fix)
 - `ferra --version`: `ferra 2.1.0`
-- HTTP library + example server (NET.md §2 + §3, 2026-12-10,
+- HTTP library + example server (docs/design/NET.md §2 + §3, 2026-12-10,
   unreleased): Ferra package `packages/http/` — `Request` /
   `Response` structs (`HashMap<String, String>` headers,
   lower-cased keys), `read_request` / `parse_request` with the
@@ -39,13 +39,13 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   `tests/net_http_smoke.fer` (`ok` ×3) pass under the direct
   emitter, `ferra fmt --check` clean on all new `.fer` files;
   end-to-end tests in `tests/http_e2e.rs` (6 tests).
-  As-built API differs from the NET.md §2 contract where the
-  language does not support the design's spelling — see NET.md
+  As-built API differs from the docs/design/NET.md §2 contract where the
+  language does not support the design's spelling — see docs/design/NET.md
   §7 Q9–Q14 (no string slicing, no associated functions, no
   `mut` params, no struct `Result` payloads, never `&` of a
   struct field, explicit `[[bin]]` name). **Fixed 2026-12-10
   (allocator-lock phases 1–2, Rust compiler + Ferra-written
-  compiler):** NET.md §5.2
+  compiler):** docs/design/NET.md §5.2
   smoke parity — the pre-existing compiler bug that corrupted
   the heap when spawned threads allocated heap values
   concurrently is fixed (direct emitter: `ferra_alloc` /
@@ -53,7 +53,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   `--emit-asm`: the asm emitter now uses the same locked
   `ferra_alloc` instead of libc `malloc`, whose per-thread
   `tcache` was shared across raw-`clone` threads — see
-  NET.md §7 Q15 + Q16). The smoke test in `tests/http_e2e.rs`
+  docs/design/NET.md §7 Q15 + Q16). The smoke test in `tests/http_e2e.rs`
   runs un-ignored in both emitters (`net_http_smoke_fixture`
   + `net_http_smoke_fixture_asm`, 10/10 `ok` ×3 each), and
   the library-free repro `tests/threads_alloc.fer` (`22000
@@ -67,7 +67,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   5× SIGSEGV, 3× exit 101). The smoke fixture itself cannot
   run under the Ferra compiler (`std::net` is
   Rust-compiler-only).
-- `std::net` (NET.md §1, Linux-only v1): `TcpListener` /
+- `std::net` (docs/design/NET.md §1, Linux-only v1): `TcpListener` /
   `TcpStream` / `UdpSocket` + `String::from_utf8`, raw syscalls in
   both emitters, SIGPIPE ignored in `_start`; loopback echo,
   bind-fail, connect-refused, UDP recv (host-side sender) and
@@ -77,9 +77,9 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   so Ferra `send_to` could not be verified end-to-end there —
   its emitted syscall arguments were verified correct via
   strace, and the echo test accepts the `udp send blocked`
-  fallback. HTTP library + example server are phase 2 (NET.md
+  fallback. HTTP library + example server are phase 2 (docs/design/NET.md
   §2) — done 2026-12-10, see the entry above (the smoke-parity
-  gate, blocked by NET.md §7 Q15 + Q16, was fixed 2026-12-10
+  gate, blocked by docs/design/NET.md §7 Q15 + Q16, was fixed 2026-12-10
   by the allocator lock — see the entry above).
 - Formatter (`ferra fmt`): idempotent, `ferra fmt --check` clean on
   `examples/` + `tests/`; 10 golden pairs in `tests/fmt/`
@@ -121,7 +121,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   mode writes `target/<name>` (bare, no `.exe`). **No binary
   has been executed on a real Mac** — no macOS runner on the
   Linux build host; execution is Dat's manual step
-  (WINDOWS-MACOS.md §7.5). Q10 resolved in WINDOWS-MACOS.md
+  (docs/design/WINDOWS-MACOS.md §7.5). Q10 resolved in docs/design/WINDOWS-MACOS.md
   §9: entry registers verified from `dyldStartup.s`,
   stub-helper shape corrected (15-byte header +
   `dyld_stub_binder` bind into `__got`), CodeDirectory
@@ -148,7 +148,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   byte-identical across runs (deterministic UUID + signature).
   **No binary has been executed on a real Mac** — no macOS
   runner on the Linux build host; execution is Dat's manual
-  step (WINDOWS-MACOS.md §7.7). Known limits: same as Intel
+  step (docs/design/WINDOWS-MACOS.md §7.7). Known limits: same as Intel
   (no `__unwind_info`, `create_dir_all` / `read_dir` /
   `current_dir` return `Err`, signature not yet validated
   with `codesign --verify`); the LC_MAIN entry emits no
@@ -164,8 +164,8 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   56/56; v1.2/v1.3 port-stage2 vs port-stage3 byte-identical,
   2,236,272 bytes, drivers 308 passed + 2 documented
   differences.)
-- v2.0 port to the Ferra-written compiler (see `PORT-V2.0.md`):
-  P0 DONE (three new std functions + SPEC.md:289 fix, verified
+- v2.0 port to the Ferra-written compiler (see `docs/self-hosting/PORT-V2.0.md`):
+  P0 DONE (three new std functions + docs/SPEC.md:289 fix, verified
   2026-12-09), P1 DONE (manifest model + TOML-subset parser,
   `ferra-src-clean/manifest_manifest.fer` + `test_manifest.fer`,
   43/43 under both the Rust compiler and stage-1), P2 DONE
@@ -206,7 +206,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   All of P0–P8 DONE and verified; single final local commit
   pending.
 - RAM: compiling large files peaks at **213 MB RSS** (was ~2.05 GB) —
-  slab/arena allocator, see `RAM-OPT.md`; test-driver `check` 3.3 s
+  slab/arena allocator, see `docs/design/RAM-OPT.md`; test-driver `check` 3.3 s
   (Rust compiler: ~61 MB, 1.5 s)
 - GitHub: `datnp1003/ferra`, `main` at `b70bbd4f3e77011b404b04653b4e8ad7078f88f2` (v2.1.0 bump, pushed 2026-12-10).
   Local HEAD: `d66b0b4` (v2.1.0 version bump, no feature changes).
@@ -225,7 +225,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   compiler re-bootstrapped (port-stage2 vs port-stage3 byte-identical,
   2,931,165 bytes). Release v2.1.0 prepared from `d66b0b4` (see below);
   the v2.0.0 release was skipped by Dat's decision.
-- Release v2.1.0: **prepared from HEAD `d66b0b4`** (`RELEASE-v2.1.0.md`,
+- Release v2.1.0: **prepared from HEAD `d66b0b4`** (`docs/releases/RELEASE-v2.1.0.md`,
   binary `release/ferra-2.1.0-linux-x86_64`, 3,633,328 bytes, SHA-256
   `cd1b3ce4ae29fe936322c73ae8e2b0c13aa08576561f13441d063e01633883c2`,
   `cargo test` 338/338, all gates green 2026-12-10), **not published**
@@ -247,13 +247,13 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   Ferra-written compiler
 - v1.3: bounded mpsc channels (`send`/`recv`, close semantics), tuple
   destructuring `let (a, b) = expr;`; v1.2 threads + v1.3 channels
-  ported to the Ferra-written compiler (see `PORT-V1.2-V1.3.md`):
+  ported to the Ferra-written compiler (see `docs/self-hosting/PORT-V1.2-V1.3.md`):
   port-stage2 vs port-stage3 byte-identical, drivers 308 + 2 diffs
 - Windows x86-64 (Step 3): PE32+ emitter (`--target windows-x86_64`),
   Win32 runtime (VirtualAlloc, CreateThread, SRWLOCK +
   CONDITION_VARIABLE channels, CreateFileA/ReadFile/WriteFile,
   UTF-16 argv via CommandLineToArgvW), verified under Wine 9.0
-  (see `WINDOWS-MACOS.md`); 8 new tests in `src/main.rs`
+  (see `docs/design/WINDOWS-MACOS.md`); 8 new tests in `src/main.rs`
 - Dogfood tools: wc, grep, wordfreq, srep, sortuniq (all in `examples/`)
 - v2.0: package manager — hand-written TOML-subset manifest parser
   (`src/manifest.rs`), path-dependency resolution + `ferra.lock`
@@ -265,8 +265,8 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   `--workspace`, `--locked`, `--bin`, `target/<name>` output
   (`src/main.rs`); qualified trait bounds in the parser
   (`T: pkg::Trait`); checked-in fixtures `tests/packages/`
-  (T1–T5) + e2e harness; SPEC v2.0, V2.0.md §11 implementation
-  notes. Design: `V2.0.md`. Not in v2.0: registry/git deps,
+  (T1–T5) + e2e harness; SPEC v2.0, docs/design/V2.0.md §11 implementation
+  notes. Design: `docs/design/V2.0.md`. Not in v2.0: registry/git deps,
   features, publish, incremental builds, project support in the
   Ferra-written compiler; cross-package inherent methods on
   builtin targets are not callable (use a free function).
@@ -277,7 +277,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   `src/json.rs` hand-rolled JSON, `src/analysis.rs` symbol index)
   with diagnostics, hover, go-to-definition, and completion
   (12 snippet templates + symbol + method completion after `.`
-  when the receiver type is known). Design: `LSP-FMT.md`. Not in
+  when the receiver type is known). Design: `docs/design/LSP-FMT.md`. Not in
   v2.0: completion `resolve`, references, rename, formatting via
   LSP, document/workspace symbols, code actions, signature help,
   semantic tokens, incremental sync.
@@ -289,7 +289,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   single-slot heap-box handles, `Send`, drop-closes; raw Linux
   syscalls in both emitters, SIGPIPE ignored in `_start`;
   `std::net` is a compile error on Windows/macOS. Design:
-  `NET.md`. HTTP library + example server (phase 2) done
+  `docs/design/NET.md`. HTTP library + example server (phase 2) done
   2026-12-10, see the entry above. Not in §1:
   DNS/IPv6, `shutdown`/`try_clone`, timeouts, non-blocking,
   `local_addr`, TLS. Judgement calls: `SO_REUSEADDR` set on
@@ -300,7 +300,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   cannot be reused as a String buffer). UDP `send_to` not
   verified end-to-end in the sandbox (EPERM on `sendto` with a
   destination; arguments verified via strace).
-- HTTP library + example server (NET.md §2 + §3, 2026-12-10,
+- HTTP library + example server (docs/design/NET.md §2 + §3, 2026-12-10,
   unreleased): `packages/http/` (`Request` / `Response`,
   `read_request` / `parse_request` out-parameter API,
   `write_response`, minimal JSON) + `packages/hello-server/`
@@ -310,13 +310,13 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   `tests/net_http_smoke.fer` + `tests/http_e2e.rs` (7 tests:
   fixtures incl. smoke in both emitters, curl-golden ×2 rounds,
   survival, fmt check).
-  As-built deviations from the NET.md §2 contract are recorded
-  in NET.md §7 Q9–Q14 and §8. Not in this phase: TLS,
+  As-built deviations from the docs/design/NET.md §2 contract are recorded
+  in docs/design/NET.md §7 Q9–Q14 and §8. Not in this phase: TLS,
   WebSocket, HTTP/2, chunked, keep-alive, DNS, IPv6, timeouts,
   static files, full JSON, router/middleware, Windows/macOS,
   Ferra-compiler port. **Fixed 2026-12-10:** smoke parity under
   both emitters (allocator-lock phase 1 — the smoke test runs
-  un-ignored in both emitters, NET.md §7 Q15 + Q16).
+  un-ignored in both emitters, docs/design/NET.md §7 Q15 + Q16).
 - VS Code extension (`editors/vscode/`): language registration for
   `.fer`, TextMate grammar, the same 12 snippets, LSP client for
   `ferra lsp`, commands for `ferra fmt` / `run` / `check`.
@@ -328,7 +328,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 ## In progress
 
 - Port LSP/formatter to the Ferra-written compiler: formatter done
-  earlier (see below); LSP port done 2026-12-10 (see `PORT-LSP-FMT.md`):
+  earlier (see below); LSP port done 2026-12-10 (see `docs/self-hosting/PORT-LSP-FMT.md`):
   P0 stdin std functions, JSON arena, analysis index, `ferra lsp`
   server in `ferra-src-clean/lsp_lsp.fer`, session harness
   `check_lsp.sh` 60/60, stage-2 vs stage-3 byte-identical
@@ -338,12 +338,12 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 - macOS ARM64: phases 2–4 done 2026-12-10 (encoder, IR emitter
   + runtime, Mach-O arm64 writer + target plumbing + structural
   tests — see the verified-state entry above). Execution on a
-  real Mac is Dat's manual step (WINDOWS-MACOS.md §7.7).
+  real Mac is Dat's manual step (docs/design/WINDOWS-MACOS.md §7.7).
 
 ## Roadmap
 
 1. v1.3 — channels (done; release v1.3.0 published by Dat 2026-12-09)
-2. RAM < 1 GB (done — 213 MB, see `RAM-OPT.md`)
+2. RAM < 1 GB (done — 213 MB, see `docs/design/RAM-OPT.md`)
 3. Windows/macOS (Windows done; macOS Intel done structurally
    2026-12-09 and macOS aarch64 done structurally 2026-12-10,
    execution on a real Mac still unverified — Dat's step)
@@ -351,13 +351,13 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 5. v2.1.0 — version bump only (done; release v2.1.0 prepared, not published)
 5. Libraries (separate, grouped in a monorepo): GUI, web server, network, game
    — network: `std::net` §1 done (2026-12-10, unreleased); HTTP
-   library + example server (NET.md §2) done 2026-12-10
+   library + example server (docs/design/NET.md §2) done 2026-12-10
    (smoke parity fixed 2026-12-10 by the allocator lock,
-   NET.md §7 Q15 + Q16; Ferra-compiler port still open)
+   docs/design/NET.md §7 Q15 + Q16; Ferra-compiler port still open)
 6. Long term — freestanding mode, raw pointers, inline asm, so an OS can be
    written in Ferra
 
-## Performance numbers (formal benchmark pack — see `BENCHMARK.md`)
+## Performance numbers (formal benchmark pack — see `docs/BENCHMARK.md`)
 
 Measured 2026-12-09 with the benchmark pack (`./bench/run.sh`),
 commit `f79a075`, release binary `ferra 2.0.0` (SHA-256
@@ -390,7 +390,7 @@ Caveat: numbers moved between runs on the shared VM (e.g. CLI
 startup p50 was 1.48 ms, then 3.71 ms, then 1.56 ms across
 three runs the same day). **Re-run `./bench/run.sh` before
 making fresh performance statements.** Full tables, variance,
-and method: `BENCHMARK.md`; raw record: `bench/results.json`.
+and method: `docs/BENCHMARK.md`; raw record: `bench/results.json`.
 
 ## Known limits
 
@@ -404,7 +404,7 @@ and method: `BENCHMARK.md`; raw record: `bench/results.json`.
   `create_dir_all` / `read_dir` / `current_dir` return `Err`;
   ad-hoc code signature not yet validated with `codesign --verify`;
   `__LINKEDIT` prot 7/1, 512 KiB pthread default, un-joined-thread
-  behaviour are assumptions (WINDOWS-MACOS.md §9 Q10)
+  behaviour are assumptions (docs/design/WINDOWS-MACOS.md §9 Q10)
 - **Open bug (recorded 2026-12-10, fix later): Intel macOS `ferra_argc`
   points at the wrong region.** Commit `952b00c` added a 7th quad to
   `build_rodata`, but the Intel Mach-O writer in `src/elf.rs` still uses a
@@ -419,7 +419,7 @@ and method: `BENCHMARK.md`; raw record: `bench/results.json`.
   lowering; needs a separate port + re-bootstrap.
 - Channels: bounded only, no `try_send`/`try_recv`, no `select`, no unbounded
 - Send on a closed channel panics (not `Result`)
-- `std::net` (NET.md §1, Linux-only v1): no DNS, no IPv6, no
+- `std::net` (docs/design/NET.md §1, Linux-only v1): no DNS, no IPv6, no
   `shutdown`/`try_clone`/timeouts/non-blocking/`local_addr`, no
   TLS; `std::net` is a compile error on Windows/macOS. UDP
   `send_to` was not verified end-to-end in the dev sandbox

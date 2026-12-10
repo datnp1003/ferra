@@ -10,7 +10,7 @@
 // this allow once phase 4 lands.
 #![allow(dead_code)]
 // 32-bit word, emitted little-endian. Encoding forms follow
-// WINDOWS-MACOS.md §2.6.3; the bit layouts there are the contract.
+// docs/design/WINDOWS-MACOS.md §2.6.3; the bit layouts there are the contract.
 // Where a table entry in §2.6.3 disagrees with its own capstone-
 // verified example word, the example word wins and the discrepancy
 // is flagged in a comment at the site (see `enc_fcmp`,
@@ -26,13 +26,13 @@
 //   wrappers over the `enc_*` functions. `patch_u32` overwrites a
 //   word in place, for the branch fixups phase 3 will need.
 // - No `SVC`: Ferra makes no raw syscalls on macOS, it calls
-//   libSystem only (WINDOWS-MACOS.md §2.6.3).
+//   libSystem only (docs/design/WINDOWS-MACOS.md §2.6.3).
 // - Register numbers follow AAPCS64 (§2.6.2): x0–x30, SP = 31,
 //   XZR = 31; v0–v31 for FP. `x18` is Apple-reserved and is never
 //   allocated by Ferra code, but the encoder itself places no
 //   restriction on it — that is the allocator's job.
 
-// ---------- registers (AAPCS64, WINDOWS-MACOS.md §2.6.2) ----------
+// ---------- registers (AAPCS64, docs/design/WINDOWS-MACOS.md §2.6.2) ----------
 
 /// General-purpose registers x0–x30.
 pub const X0: u8 = 0;
@@ -301,7 +301,7 @@ fn word_offset(offset: i64, bits: u32, what: &str) -> Result<i32, String> {
 /// Only a run of `1` bits, repeated at a power-of-two element size
 /// and possibly rotated, is representable. All-zeros and all-ones
 /// are **not** representable — returns `None`, and the caller falls
-/// back to a `MOVZ`/`MOVK` sequence (WINDOWS-MACOS.md §2.6.3).
+/// back to a `MOVZ`/`MOVK` sequence (docs/design/WINDOWS-MACOS.md §2.6.3).
 pub fn encode_logical_imm(value: u64, sf64: bool) -> Option<(u32, u32, u32)> {
     let width: u32 = if sf64 { 64 } else { 32 };
     let mask: u64 = if sf64 { u64::MAX } else { 0xFFFF_FFFF };
@@ -2257,7 +2257,7 @@ impl Arm64Emitter {
 }
 
 // ---------- tests: every word below is a capstone-verified
-// example from WINDOWS-MACOS.md §2.6.3 (or a direct consequence
+// example from docs/design/WINDOWS-MACOS.md §2.6.3 (or a direct consequence
 // of the same layout). ----------
 
 #[cfg(test)]

@@ -39,7 +39,7 @@ with the same binary before measuring.
 - The reported numbers are medians (p50). The machine is shared
   and timings are noisy; do not quote a single run.
 - **Re-run this script before making fresh performance
-  statements.** The numbers in `BENCHMARK.md` are only valid for
+  statements.** The numbers in `docs/BENCHMARK.md` are only valid for
   the commit, binary, and machine recorded there.
 - Sample counts follow Thagore's published pack where stated
   (20 startup, 8 tiny build, 12 runtime).

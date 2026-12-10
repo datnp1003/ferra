@@ -1,4 +1,4 @@
-// Ferra manifest parser — v2.0 package manager (V2.0.md §2).
+// Ferra manifest parser — v2.0 package manager (docs/design/V2.0.md §2).
 //
 // Hand-written TOML-subset parser (std only — Cargo.toml has no
 // dependencies). Parses exactly the five sections `[package]`,
@@ -12,7 +12,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// A semver version `MAJOR.MINOR.PATCH` (no prerelease / build
-/// metadata in v2.0 — see V2.0.md §4.3).
+/// metadata in v2.0 — see docs/design/V2.0.md §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {
     pub major: u64,

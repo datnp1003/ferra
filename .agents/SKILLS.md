@@ -12,7 +12,7 @@ Prepare a release (do not publish it):
 2. Re-run all gates (see `.agents/AGENTS.md` §1) and record the numbers.
 3. Build with `cargo build --release`; save the binary to `release/`
    (never `/tmp`); record size + SHA-256.
-4. Write `RELEASE-vX.Y.md`: changelog, verified-numbers table, exact manual
+4. Write `docs/releases/RELEASE-vX.Y.md`: changelog, verified-numbers table, exact manual
    publish commands, intro post (Vietnamese + English).
 5. Commit locally. Report the local commit hash, binary location + SHA-256,
    and the manual tag/release commands for Dat.
@@ -26,7 +26,7 @@ Build a new language version (v1.x):
 2. Implement in the Rust compiler (`src/`), both emitters (direct ELF and
    `--emit-asm`), no libc/pthread — raw syscalls + futex like v1.2/v1.3.
 3. Add Rust tests + Ferra e2e tests under `tests/` with verified outputs.
-4. Re-run all gates; update SPEC.md to vX.Y; bump `Cargo.toml` only after
+4. Re-run all gates; update docs/SPEC.md to vX.Y; bump `Cargo.toml` only after
    verification.
 5. Commit locally with a clear message; report verified numbers + open items.
 
@@ -47,7 +47,7 @@ Write a real CLI tool in Ferra under `examples/`:
 1. Pick a tool Ferra v1.x can actually build (file/text processing, CLI).
 2. Verify it under all three compilers (Rust, clean-stage2, port-stage2)
    with byte-identical output on a real fixture.
-3. Record missing features hit in `DOGFOOD.md` (append, do not overwrite).
+3. Record missing features hit in `docs/DOGFOOD.md` (append, do not overwrite).
 4. Commit locally when verified.
 
 ## github-push

@@ -1,7 +1,7 @@
 // Ferra compiler — Phase 8 (v1.0): lexer + parser + type checker + IR +
 // borrow checker + x86-64 codegen v0.2 (direct machine code + ELF,
 // no `as`/`ld`). The v0.1 assembly emitter is kept behind
-// `--emit-asm`. See SPEC.md and PLAN.md in the repo root.
+// `--emit-asm`. See docs/SPEC.md and docs/design/PLAN.md in the repo root.
 
 mod analysis;
 mod arm64;
@@ -210,7 +210,7 @@ fn parse_and_check(file: &str) -> Result<ast::Program, String> {
 
 /// Compile target: the object format + OS runtime the direct
 /// emitter produces. The language, type checker, borrow checker
-/// and IR are identical on every target (see WINDOWS-MACOS.md).
+/// and IR are identical on every target (see docs/design/WINDOWS-MACOS.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Target {
     #[default]
@@ -419,7 +419,7 @@ struct BuildResult {
     output: PathBuf,
 }
 
-/// `std::net` (NET.md §1): the socket runtime is Linux-only.
+/// `std::net` (docs/design/NET.md §1): the socket runtime is Linux-only.
 /// Scan the lowered IR for any socket call (`ferra_net_*`,
 /// `ferra_string_from_utf8`, `ferra_utf8_validate`) or a
 /// `NetSocket` drop. `ferra check` does not lower, so this is
@@ -456,7 +456,7 @@ fn build_program(
     flags: &Flags,
 ) -> Result<BuildResult, String> {
     let ir_prog = ir::lower(prog).map_err(|e| codegen_error(file, &e))?;
-    // `std::net` (NET.md §1) is Linux-only in v1: a program
+    // `std::net` (docs/design/NET.md §1) is Linux-only in v1: a program
     // that uses it must not cross-compile to Windows or macOS.
     if flags.target.is_windows() && ir_uses_net(&ir_prog) {
         return Err("error: std::net is not supported on Windows yet".to_string());
@@ -482,9 +482,9 @@ fn build_program(
         // Codegen v0.2: direct machine code + object file. This path
         // spawns no subprocess at all — no `as`, no `ld`, no libc
         // link. Windows cross-compiles from Linux: the same IR, a
-        // PE32+ file instead of ELF (see WINDOWS-MACOS.md).
+        // PE32+ file instead of ELF (see docs/design/WINDOWS-MACOS.md).
         // macOS cross-compiles the same way: the same IR, a Mach-O
-        // file instead of ELF (see WINDOWS-MACOS.md §2.5/§4.5 for
+        // file instead of ELF (see docs/design/WINDOWS-MACOS.md §2.5/§4.5 for
         // Intel, §2.6 for Apple Silicon).
         // The CodeDirectory identifier is the output file's stem.
         let bytes = if flags.target.is_windows() {
@@ -605,7 +605,7 @@ fn reset_sigpipe() {
 }
 
 
-// ---------- v2.0: project mode (V2.0.md §6) ----------
+// ---------- v2.0: project mode (docs/design/V2.0.md §6) ----------
 
 /// One target of a package: a library or one binary.
 struct TargetSpec {
@@ -2460,7 +2460,7 @@ mod tests {
 
     #[test]
     fn e2e_threads_alloc() {
-        // Allocator lock (NET.md §7 Q16): two threads each build
+        // Allocator lock (docs/design/NET.md §7 Q16): two threads each build
         // a fresh `String` in a tight loop (`String::from` +
         // `push_str`) and report the summed length. Without the
         // lock the direct emitter segfaults / reports `out of
@@ -2478,7 +2478,7 @@ mod tests {
         // tcache 2` / SIGSEGV) because its libc `malloc` ran
         // in raw-`clone` threads sharing the parent's TLS
         // tcache; it now uses the same `ferra_alloc` as the
-        // direct emitter (NET.md §7 Q15/Q16).
+        // direct emitter (docs/design/NET.md §7 Q15/Q16).
         let (stdout, stderr, code) = build_and_run_fixture_flags(
             "tests/threads_alloc.fer",
             Flags {
@@ -2652,7 +2652,7 @@ mod tests {
 
     #[test]
     fn e2e_net_tcp_echo() {
-        // NET.md §1: loopback echo (server thread + channel
+        // docs/design/NET.md §1: loopback echo (server thread + channel
         // ready-signal, one "ping" round trip).
         let _guard = net_test_lock();
         let (stdout, stderr, code) = build_and_run_fixture("tests/net_tcp_echo.fer");
@@ -2677,7 +2677,7 @@ mod tests {
 
     #[test]
     fn e2e_net_tcp_bind_fail() {
-        // NET.md §1: a second bind on the same address fails
+        // docs/design/NET.md §1: a second bind on the same address fails
         // with "cannot bind address".
         let _guard = net_test_lock();
         let (stdout, stderr, code) = build_and_run_fixture("tests/net_tcp_bind_fail.fer");
@@ -2687,7 +2687,7 @@ mod tests {
 
     #[test]
     fn e2e_net_tcp_connect_refused() {
-        // NET.md §1: connecting where nothing listens fails with
+        // docs/design/NET.md §1: connecting where nothing listens fails with
         // "cannot connect".
         let _guard = net_test_lock();
         let (stdout, stderr, code) =
@@ -2698,7 +2698,7 @@ mod tests {
 
     #[test]
     fn e2e_net_udp_echo() {
-        // NET.md §1: UDP echo ("hello" + sender address). On
+        // docs/design/NET.md §1: UDP echo ("hello" + sender address). On
         // sandboxed hosts the `sendto` syscall is blocked
         // (EPERM — see tests/net_udp_echo.fer), so the fixture
         // prints `udp send blocked` instead; both outcomes are
@@ -2733,7 +2733,7 @@ mod tests {
 
     #[test]
     fn e2e_net_from_utf8() {
-        // NET.md §1: `String::from_utf8` — valid ASCII / 2-, 3-
+        // docs/design/NET.md §1: `String::from_utf8` — valid ASCII / 2-, 3-
         // and 4-byte sequences, then five invalid inputs.
         let _guard = net_test_lock();
         let (stdout, stderr, code) = build_and_run_fixture("tests/net_from_utf8.fer");
@@ -2829,7 +2829,7 @@ mod tests {
 
     #[test]
     fn e2e_net_udp_recv() {
-        // NET.md §1: `recv_from` receives the datagram and
+        // docs/design/NET.md §1: `recv_from` receives the datagram and
         // formats the sender as "a.b.c.d:port" (the port is
         // ephemeral, so only the prefix is asserted).
         let out = run_net_udp_recv_fixture(Flags::default());
@@ -2850,7 +2850,7 @@ mod tests {
 
     #[test]
     fn e2e_net_rejected() {
-        // NET.md §1: a `TcpStream` is `Move` — using it after
+        // docs/design/NET.md §1: a `TcpStream` is `Move` — using it after
         // moving it into a spawned thread is a borrowck error;
         // and a struct carrying a stream cannot cross a thread
         // boundary (only single-slot values can).
@@ -2866,7 +2866,7 @@ mod tests {
 
     #[test]
     fn net_windows_rejected() {
-        // NET.md §1: `std::net` is Linux-only in v1 — a Windows
+        // docs/design/NET.md §1: `std::net` is Linux-only in v1 — a Windows
         // build of a program that uses it must fail naming
         // `std::net` and Windows, not silently miscompile.
         let prog = parse_and_check("tests/net_tcp_echo.fer").unwrap();
@@ -2881,7 +2881,7 @@ mod tests {
 
     #[test]
     fn net_macos_rejected() {
-        // NET.md §1: same gate for macOS.
+        // docs/design/NET.md §1: same gate for macOS.
         let prog = parse_and_check("tests/net_tcp_echo.fer").unwrap();
         let flags = Flags {
             target: Target::MacOSX86_64,
@@ -3227,9 +3227,13 @@ mod tests {
     /// A Phase 8 program that must fail `check` with a clear,
     /// located error (never a panic or a miscompile).
     fn check_fails_with(src: &str, needle: &str) {
+        // Unique dir per call: tests run in parallel and each one
+        // removes its dir at the end.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = env::temp_dir().join(format!(
-            "ferra-e2e-{}-phase8-neg",
-            std::process::id()
+            "ferra-e2e-{}-phase8-neg-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = fs::create_dir_all(&dir);
         let fer = dir.join("neg.fer");
@@ -3327,7 +3331,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // Windows target (WINDOWS-MACOS.md): structural PE tests
+    // Windows target (docs/design/WINDOWS-MACOS.md): structural PE tests
     // always run; execution tests run under Wine when it is
     // installed and skip with a note when it is not — never
     // faked. The Wine tests share one helper per fixture so a
@@ -3459,7 +3463,7 @@ mod tests {
     #[test]
     fn win_pe_headers_parse() {
         // Structural gate: the fib `.exe` must be a valid PE32+
-        // with the import table WINDOWS-MACOS.md §4.1 promises.
+        // with the import table docs/design/WINDOWS-MACOS.md §4.1 promises.
         let (dir, exe) = build_windows_fixture("tests/fib.fer");
         let (dlls, fns) = parse_pe_imports(&exe);
         assert_eq!(dlls, ["kernel32.dll", "shell32.dll"], "import DLLs: {dlls:?}");
@@ -3602,7 +3606,7 @@ mod tests {
         assert!(err.contains("linux-x86_64"), "{err}");
     }
 
-    // macOS target (WINDOWS-MACOS.md §2.5/§4.5): structural
+    // macOS target (docs/design/WINDOWS-MACOS.md §2.5/§4.5): structural
     // Mach-O tests in Rust (no `otool` on the Linux host, and
     // GNU objdump does not recognise Mach-O). No execution
     // tests: there is no macOS runner on this host, so the
@@ -3631,7 +3635,7 @@ mod tests {
         (dir, built.output)
     }
 
-    /// The 21 libSystem imports WINDOWS-MACOS.md §4.5.1
+    /// The 21 libSystem imports docs/design/WINDOWS-MACOS.md §4.5.1
     /// promises, in the emitter's order (underscored, as they
     /// appear in the lazy-bind stream and the symbol table).
     const MAC_IMPORTS: [&str; 21] = [
@@ -3673,7 +3677,7 @@ mod tests {
     /// A parsed Mach-O 64-bit file: header, load commands,
     /// segments/sections, dyld info, symtab and code signature.
     /// Enough of the format to check the emitter's contract
-    /// (WINDOWS-MACOS.md §2.5) without external tools.
+    /// (docs/design/WINDOWS-MACOS.md §2.5) without external tools.
     #[derive(Debug)]
     struct Macho {
         bytes: Vec<u8>,
@@ -4044,7 +4048,7 @@ mod tests {
         /// The CodeDirectory 0x20400 exec-segment fields
         /// (big-endian u64s at cd+64/72/80): (execSegBase,
         /// execSegLimit, execSegFlags). Only present in the
-        /// arm64 signature (WINDOWS-MACOS.md §2.6.8).
+        /// arm64 signature (docs/design/WINDOWS-MACOS.md §2.6.8).
         fn signature_exec_seg(&self) -> (u64, u64, u64) {
             let be64 =
                 |off: usize| u64::from_be_bytes(self.bytes[off..off + 8].try_into().unwrap());
@@ -4063,7 +4067,7 @@ mod tests {
     }
 
     /// Parse an arm64 Mach-O 64-bit file (same parser, arm64
-    /// cputype; WINDOWS-MACOS.md §7.6).
+    /// cputype; docs/design/WINDOWS-MACOS.md §7.6).
     fn parse_macho_arm64(path: &Path) -> Macho {
         parse_macho_cpu(path, 0x0100000C)
     }
@@ -4244,7 +4248,7 @@ mod tests {
     #[test]
     fn mac_macho_headers_parse() {
         // Structural gate: the fib Mach-O must be a valid
-        // MH_EXECUTE with the load commands WINDOWS-MACOS.md
+        // MH_EXECUTE with the load commands docs/design/WINDOWS-MACOS.md
         // §2.5.2 promises, in order.
         let (dir, bin) = build_macos_fixture("tests/fib.fer");
         let m = parse_macho(&bin);
@@ -4313,7 +4317,7 @@ mod tests {
             "entryoff is not inside __text"
         );
         // The entry shim starts with `push %rbp` (the rsp%16==8
-        // fix, WINDOWS-MACOS.md §4.6), then `mov %rdi, %rax`.
+        // fix, docs/design/WINDOWS-MACOS.md §4.6), then `mov %rdi, %rax`.
         assert_eq!(&m.bytes[0x1000..0x1004], &[0x55, 0x48, 0x89, 0xF8]);
         // Minimum OS + loader.
         assert_eq!(m.min_version, 0x000A0D00, "LC_VERSION_MIN_MACOSX 10.13");
@@ -4390,7 +4394,7 @@ mod tests {
 
     #[test]
     fn mac_code_signature_hashes() {
-        // The ad-hoc signature (WINDOWS-MACOS.md §2.5.6): a
+        // The ad-hoc signature (docs/design/WINDOWS-MACOS.md §2.5.6): a
         // SuperBlob with one CodeDirectory, SHA-256 page hashes
         // recomputed over [0..codeLimit), identifier = the
         // output file's stem ("prog" for the fixture).
@@ -4528,7 +4532,7 @@ mod tests {
         assert!(!Target::LinuxX86_64.is_macos());
     }
 
-    // macOS aarch64 target (WINDOWS-MACOS.md §2.6/§7.6):
+    // macOS aarch64 target (docs/design/WINDOWS-MACOS.md §2.6/§7.6):
     // structural Mach-O arm64 tests in Rust, mirroring the
     // Intel tests above. No execution on this host — there is
     // no Apple Silicon runner here — so the fixtures below are
@@ -4578,7 +4582,7 @@ mod tests {
     #[test]
     fn mac64_macho_headers_parse() {
         // Structural gate: the fib Mach-O arm64 must be a valid
-        // MH_EXECUTE with the load commands WINDOWS-MACOS.md
+        // MH_EXECUTE with the load commands docs/design/WINDOWS-MACOS.md
         // §2.6.4 promises, in order, on 16 KiB pages.
         let (dir, bin) = build_macos_arm64_fixture("tests/fib.fer");
         assert!(!bin.with_extension("exe").exists(), "unexpected .exe");
@@ -4778,7 +4782,7 @@ mod tests {
 
     #[test]
     fn mac64_code_signature_hashes() {
-        // The ad-hoc signature (WINDOWS-MACOS.md §2.6.8): a
+        // The ad-hoc signature (docs/design/WINDOWS-MACOS.md §2.6.8): a
         // SuperBlob with one CodeDirectory 0x20400, SHA-256
         // page hashes recomputed over [0..codeLimit),
         // identifier = the output file's stem ("prog" for the
@@ -4986,7 +4990,7 @@ mod tests {
         // LC_UUID is present, nonzero, and stable across two
         // builds of the same input — and the whole file is
         // byte-identical (the UUID derivation is deterministic,
-        // WINDOWS-MACOS.md §9 Q11(m)).
+        // docs/design/WINDOWS-MACOS.md §9 Q11(m)).
         let (dir1, bin1) = build_macos_arm64_fixture("tests/fib.fer");
         let (dir2, bin2) = build_macos_arm64_fixture("tests/fib.fer");
         let m1 = parse_macho_arm64(&bin1);

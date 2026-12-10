@@ -63,7 +63,7 @@ pub enum IrTy {
     /// arithmetic is f64, and only an explicit `as f32` rounds
     /// (see `IrInstr::FloatToFloat`). `f32` is therefore a distinct
     /// type for signatures/annotations but has f64 precision and
-    /// f64 printing in v1.1 — see SPEC.md.
+    /// f64 printing in v1.1 — see docs/SPEC.md.
     Float,
     Ptr(Box<IrTy>),
     /// Heap pointer to one `T` (Phase 5a: `T` is `i32`/`bool` only).
@@ -103,7 +103,7 @@ pub enum IrTy {
     /// and the stack leak).
     Handle(Box<IrTy>),
     /// v1.3: a `Sender<T>` — a single 64-bit slot holding a
-    /// pointer to the channel box (§5.1 of V1.3.md). `Move` +
+    /// pointer to the channel box (§5.1 of docs/design/V1.3.md). `Move` +
     /// explicit `.clone()`; dropping it decrements the box's
     /// sender count (`DropKind::Sender`).
     Sender(Box<IrTy>),
@@ -111,16 +111,16 @@ pub enum IrTy {
     /// pointer to the channel box. `Move`, never cloned; dropping
     /// it sets the box's `closed` flag (`DropKind::Receiver`).
     Receiver(Box<IrTy>),
-    /// `std::net` (NET.md §1.3): a `TcpListener` — a single
+    /// `std::net` (docs/design/NET.md §1.3): a `TcpListener` — a single
     /// 64-bit slot holding a pointer to a heap box `[fd:8]`.
     /// `Move`; dropping it closes the listen fd
     /// (`DropKind::NetSocket`).
     TcpListener,
-    /// `std::net` (NET.md §1.3): a `TcpStream` — a single
+    /// `std::net` (docs/design/NET.md §1.3): a `TcpStream` — a single
     /// 64-bit slot holding a pointer to a heap box `[fd:8]`.
     /// `Move`; dropping it closes the fd (`DropKind::NetSocket`).
     TcpStream,
-    /// `std::net` (NET.md §1.3): a `UdpSocket` — a single
+    /// `std::net` (docs/design/NET.md §1.3): a `UdpSocket` — a single
     /// 64-bit slot holding a pointer to a heap box `[fd:8]`.
     /// `Move`; dropping it closes the fd (`DropKind::NetSocket`).
     UdpSocket,
@@ -133,7 +133,7 @@ pub enum IrTy {
     Result(Box<IrTy>, Box<IrTy>),
     /// B0a: a struct value — `fields.len()` flattened 64-bit slots
     /// in declaration order, nested structs/tuples/arrays flattened
-    /// in place (see the B0a ABI note in BOOTSTRAP.md). `name` is
+    /// in place (see the B0a ABI note in docs/self-hosting/BOOTSTRAP.md). `name` is
     /// the struct's name and `args` its concrete type arguments
     /// (empty for a non-generic struct), so a generic instantiation
     /// such as `Pair<i32>` round-trips back to an AST type.
@@ -318,7 +318,7 @@ pub enum DropKind {
     /// also observes `senders == 0`
     /// (`ferra_channel_receiver_drop`, null-safe).
     Receiver,
-    /// `std::net` (NET.md §1.3): a socket handle (`TcpListener` /
+    /// `std::net` (docs/design/NET.md §1.3): a socket handle (`TcpListener` /
     /// `TcpStream` / `UdpSocket`): close the fd in the box
     /// (`ferra_net_close`, null-safe; the box itself is never
     /// freed, like a `Mutex` box).
@@ -377,7 +377,7 @@ pub enum IrInstr {
     /// B0a: *(base + offset) = src — a 64-bit store at a constant
     /// byte offset from a pointer temp. Used to write a struct field
     /// through a pointer, and a struct return value through the
-    /// hidden out-pointer (see the B0a ABI note in BOOTSTRAP.md).
+    /// hidden out-pointer (see the B0a ABI note in docs/self-hosting/BOOTSTRAP.md).
     StoreOff { base: Temp, offset: i64, src: Temp },
     /// dest = address of src's stack slot.
     AddrOf { dest: Temp, src: Temp },
@@ -733,7 +733,7 @@ pub struct IrFn {
     /// For a struct/tuple parameter this is the base temp of its
     /// multi-slot local; the incoming argument is a pointer to the
     /// caller's slots, copied in by the function's first
-    /// instructions (see the B0a ABI note in BOOTSTRAP.md).
+    /// instructions (see the B0a ABI note in docs/self-hosting/BOOTSTRAP.md).
     pub param_temps: Vec<Temp>,
     /// B0a: when the function returns a struct/tuple, the temp
     /// holding the hidden out-pointer — passed by the caller as an
@@ -1066,7 +1066,7 @@ impl TypeTables {
 /// and (B0a) a user enum — which is itself one heap-pointer slot.
 /// Rejected: floats, arrays, and multi-slot structs/tuples (they
 /// do not fit in the box's single payload slot — use an enum
-/// wrapper or a `Result<T, String>` instead; see BOOTSTRAP.md).
+/// wrapper or a `Result<T, String>` instead; see docs/self-hosting/BOOTSTRAP.md).
 fn check_enum_payload(ty: &IrTy, enum_name: &str) -> Result<(), String> {
     match ty {
         IrTy::Int
@@ -1081,7 +1081,7 @@ fn check_enum_payload(ty: &IrTy, enum_name: &str) -> Result<(), String> {
         | IrTy::Ptr(_)
         | IrTy::Enum { .. }
         | IrTy::Unit => Ok(()),
-        // `std::net` (NET.md §1.6): `recv_from` returns
+        // `std::net` (docs/design/NET.md §1.6): `recv_from` returns
         // `Result<(Vec<u8>, String), String>`, so a tuple may
         // be an `Option`/`Result` payload — but only when every
         // element is itself a valid single-slot payload. The
@@ -1265,7 +1265,7 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                     }
                 }
             }
-            // `std::net` (NET.md §1.3): the socket handles — a
+            // `std::net` (docs/design/NET.md §1.3): the socket handles — a
             // heap box `[fd:8]`; no type arguments. The
             // `std::net::` path normalises to the bare name (the
             // type checker already does this; this arm is a
@@ -1493,7 +1493,7 @@ fn resolve_field_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
 /// that (transitively) contains itself by value is infinitely
 /// sized and is rejected: recursive types need an indirection
 /// (`Box<T>` / an index), which B0a does not yet provide for
-/// structs/enums — see BOOTSTRAP.md.
+/// structs/enums — see docs/self-hosting/BOOTSTRAP.md.
 fn resolve_struct_fields(
     name: &str,
     args: &[Type],
@@ -1588,7 +1588,7 @@ fn resolve_user_enum(name: &str, tables: &mut TypeTables) -> Result<IrTy, String
 /// go through `resolve_ty`, which rejects arrays: passing an array by
 /// value would need multi-slot arguments, which the ABI lowering does
 /// not support yet. (Struct/tuple parameters and returns DO go
-/// through the B0a by-pointer ABI instead — see BOOTSTRAP.md.)
+/// through the B0a by-pointer ABI instead — see docs/self-hosting/BOOTSTRAP.md.)
 fn resolve_local_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
     match t {
         Type::Array { inner, size: Some(n) } => {
@@ -2029,7 +2029,7 @@ struct FnLower {
     /// value).
     cur_ret: IrTy,
     /// B0a: the temp holding the hidden out-pointer for a
-    /// struct/tuple return (see the B0a ABI note in BOOTSTRAP.md),
+    /// struct/tuple return (see the B0a ABI note in docs/self-hosting/BOOTSTRAP.md),
     /// or `None` when the current function returns any other type.
     /// Set by `lower_fn`; `emit_return` stores through it.
     cur_ret_ptr: Option<Temp>,
@@ -2769,7 +2769,7 @@ impl FnLower {
         for (pname, pty) in &sig.params {
             // B0a: a struct/tuple parameter occupies one temp per
             // slot; the incoming argument is a pointer to the
-            // caller's slots (see the B0a ABI note in BOOTSTRAP.md).
+            // caller's slots (see the B0a ABI note in docs/self-hosting/BOOTSTRAP.md).
             let t = if matches!(pty, IrTy::Struct { .. } | IrTy::Tuple(_)) {
                 self.fresh_temps(slot_count(pty))
             } else {
@@ -6535,7 +6535,7 @@ impl FnLower {
     /// B0a: the temp to pass as a call argument for a value in `t`
     /// of type `ty`: struct/tuple values are passed by pointer
     /// (the address of the value's base slot), everything else by
-    /// its single temp (see the B0a ABI note in BOOTSTRAP.md).
+    /// its single temp (see the B0a ABI note in docs/self-hosting/BOOTSTRAP.md).
     fn call_arg_temp(&mut self, t: Temp, ty: &IrTy) -> Temp {
         if matches!(ty, IrTy::Struct { .. } | IrTy::Tuple(_)) {
             let addr = self.fresh_temp();
@@ -8098,7 +8098,7 @@ impl FnLower {
     /// slice box at all. The box `&v` would build is
     /// `[data, len]` — exactly the pair read back out of it — so
     /// allocating it just to unpack it is pure waste, and the box
-    /// was never freed (NET.md §7 Q15). Only a plain `&v` borrow
+    /// was never freed (docs/design/NET.md §7 Q15). Only a plain `&v` borrow
     /// of a `Vec<i32>` variable qualifies: `&mut v` is rejected
     /// by `lower_ref`, ranged borrows (`&v[a..b]`) need the box's
     /// bounds check, and anything else falls through to
@@ -8157,7 +8157,7 @@ impl FnLower {
     /// fresh slice box (`&v[a..b]`, `&a`, a slice-returning call)
     /// the box is returned for the caller to drop after the
     /// helper call — the helper itself only receives (data, len)
-    /// and can never free it, which is the NET.md §7 Q15 leak
+    /// and can never free it, which is the docs/design/NET.md §7 Q15 leak
     /// (16 bytes per call). The drop runs on both the `Ok` and
     /// the `Err` path: the helper returns a `Result` box, it
     /// never aborts, so straight-line code after the `Call`
@@ -8283,7 +8283,7 @@ impl FnLower {
                     )),
                 };
             }
-            // `std::net` (NET.md §1.1): the socket methods. Each
+            // `std::net` (docs/design/NET.md §1.1): the socket methods. Each
             // is one runtime-helper call returning the `Result`
             // box directly (the `ferra_channel_recv` precedent),
             // so no branching in the IR. The receiver is only
@@ -9179,7 +9179,7 @@ impl FnLower {
                     )),
                 }
             }
-            // `std::net` (NET.md §1.7): `String::from_utf8`
+            // `std::net` (docs/design/NET.md §1.7): `String::from_utf8`
             // moves a `Vec<u8>` in; `ferra_string_from_utf8`
             // validates it and repacks it into a `String`
             // (or `Err("invalid utf-8")`).
@@ -9532,7 +9532,7 @@ impl FnLower {
                 // through `lower_net_data_arg`, like `write_all` /
                 // `send_to`: a whole-`&Vec<u8>` borrow allocates no
                 // slice box, and any other fresh box is dropped
-                // after the call (NET.md §7 Q15). This also accepts
+                // after the call (docs/design/NET.md §7 Q15). This also accepts
                 // a `&Vec<u8>` variable, which the old inline
                 // extraction rejected at codegen after passing the
                 // type checker.
@@ -9732,7 +9732,7 @@ impl FnLower {
                     ),
                 ))
             }
-            // `std::net` (NET.md §1.1): the socket associated
+            // `std::net` (docs/design/NET.md §1.1): the socket associated
             // functions — one runtime-helper call each, returning
             // the `Result` box directly. The address is only
             // borrowed.
@@ -9864,7 +9864,7 @@ impl FnLower {
                 // (`Shape::Circle(5)`, `Color::Red()`): the tag is
                 // the variant's index, the payload is the variant's
                 // fields flattened into the box (see the B0a ABI
-                // note in BOOTSTRAP.md).
+                // note in docs/self-hosting/BOOTSTRAP.md).
                 if name.contains("::") {
                     let (enum_name, variant) = name
                         .split_once("::")
@@ -10213,7 +10213,7 @@ impl FnLower {
                         Box::new(IrTy::String),
                         Box::new(IrTy::String),
                     )),
-                    // `std::net` (NET.md §1.1/§1.7).
+                    // `std::net` (docs/design/NET.md §1.1/§1.7).
                     "std::net::TcpListener::bind" => Some(IrTy::Result(
                         Box::new(IrTy::TcpListener),
                         Box::new(IrTy::String),
@@ -10327,7 +10327,7 @@ impl FnLower {
                         }
                         _ => None,
                     },
-                    // `std::net` (NET.md §1.1): the socket methods.
+                    // `std::net` (docs/design/NET.md §1.1): the socket methods.
                     "accept" => Some(IrTy::Result(
                         Box::new(IrTy::TcpStream),
                         Box::new(IrTy::String),
@@ -11658,7 +11658,7 @@ fn main() {
 
     #[test]
     fn net_write_all_slice_box_is_freed_or_never_built() {
-        // NET.md §7 Q15: the `&Vec<u8>` -> `&[u8]` slice box was
+        // docs/design/NET.md §7 Q15: the `&Vec<u8>` -> `&[u8]` slice box was
         // never freed — 16 bytes leaked per `write_all` call.
         // A whole-`&v` borrow now reads (data, len) straight from
         // the Vec, so no box is allocated at all; a ranged borrow
@@ -11754,7 +11754,7 @@ fn main() {
 
     #[test]
     fn net_send_to_and_write_bytes_share_the_slice_box_fix() {
-        // Same leak class as `write_all` (NET.md §7 Q15):
+        // Same leak class as `write_all` (docs/design/NET.md §7 Q15):
         // `send_to` and `std::fs::write_bytes` consumed a fresh
         // slice box and never freed it either.
         let slice_news = |f: &crate::ir::IrFn| {

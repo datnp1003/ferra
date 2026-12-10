@@ -32,7 +32,7 @@ pub struct Program {
     /// v2.0: normalized package name -> normalized names of its
     /// direct dependencies. Empty in single-file mode.
     pub pkg_deps: HashMap<String, Vec<String>>,
-    /// LSP (§6.3 of LSP-FMT.md): internal (mangled) name ->
+    /// LSP (§6.3 of docs/design/LSP-FMT.md): internal (mangled) name ->
     /// defining file. In single-file mode the key is the bare
     /// item name; in project mode it is the mangled internal
     /// name (and, for `impl` methods, the generated free-function
@@ -221,7 +221,7 @@ pub enum Stmt {
         value: Option<Expr>,
         line: usize,
     },
-    /// v1.3 (channels, V1.3.md §9 Q1): tuple destructuring
+    /// v1.3 (channels, docs/design/V1.3.md §9 Q1): tuple destructuring
     /// `let (a, b) = expr;` — the documented fallback for moving
     /// two `Move` fields out of one tuple. Moving `t.0` marks the
     /// whole tuple moved in the borrow checker (and the IR drops

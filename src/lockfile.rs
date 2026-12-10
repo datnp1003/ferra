@@ -1,4 +1,4 @@
-// Ferra lockfile — v2.0 package manager (V2.0.md §4.4).
+// Ferra lockfile — v2.0 package manager (docs/design/V2.0.md §4.4).
 //
 // `ferra.lock` records the exact resolved graph (name, version,
 // source path) in the same TOML subset as the manifest. Format

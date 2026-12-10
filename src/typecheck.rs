@@ -1,6 +1,6 @@
 // Ferra type checker — Phase 2.
 // Symbol tables with scopes, function signatures, struct/enum definitions.
-// Rules follow SPEC.md §4 (types) and §5.5 (no struct holding `&`).
+// Rules follow docs/SPEC.md §4 (types) and §5.5 (no struct holding `&`).
 //
 // Deliberately NOT done here (later phases):
 // - Move / use-after-move and borrow conflicts (§5.1–§5.3) — Phase 4 borrow checker.
@@ -395,7 +395,7 @@ pub(crate) fn contains_ref(ty: &Ty) -> bool {
     }
 }
 
-/// v1.2 (`Send` / `Sync`, see V1.2.md §2): whether a value of this
+/// v1.2 (`Send` / `Sync`, see docs/design/V1.2.md §2): whether a value of this
 /// type may be moved to another thread (`Send`), and whether a `&T`
 /// may be shared between threads (`Sync`).
 ///
@@ -438,7 +438,7 @@ pub(crate) fn ty_is_send(
             "Mutex" | "JoinHandle" | "Sender" | "Receiver" => args
                 .iter()
                 .all(|a| ty_is_send(a, structs, enums, generic_structs)),
-            // `std::net` (NET.md §1.3): the socket handles are
+            // `std::net` (docs/design/NET.md §1.3): the socket handles are
             // `Send` — a single-slot owned fd box, no reference —
             // so a `TcpStream` can cross into a handler thread.
             "TcpListener" | "TcpStream" | "UdpSocket" => true,
@@ -508,7 +508,7 @@ pub(crate) fn ty_is_sync(
             // v1.3: `Sender<T>` / `Receiver<T>` are never `Sync`
             // (like `JoinHandle<T>`).
             "MutexGuard" | "JoinHandle" | "Sender" | "Receiver" => false,
-            // `std::net` (NET.md §1.3): socket handles are never
+            // `std::net` (docs/design/NET.md §1.3): socket handles are never
             // `Sync` — a `&TcpStream` cannot be shared between
             // threads (references never cross, §2.3).
             "TcpListener" | "TcpStream" | "UdpSocket" => false,
@@ -561,7 +561,7 @@ pub(crate) fn ty_is_single_slot(ty: &Ty) -> bool {
             name.as_str(),
             // v1.3: `Sender<T>` / `Receiver<T>` are one 64-bit
             // slot (the box pointer).
-            // `std::net` (NET.md §1.3): the socket handles are
+            // `std::net` (docs/design/NET.md §1.3): the socket handles are
             // one 64-bit slot (the fd box pointer) too.
             "Option" | "Result" | "HashMap" | "Mutex" | "MutexGuard" | "JoinHandle" | "Sender" | "Receiver"
                 | "TcpListener" | "TcpStream" | "UdpSocket"
@@ -571,7 +571,7 @@ pub(crate) fn ty_is_single_slot(ty: &Ty) -> bool {
     }
 }
 
-/// v1.3 (V1.3.md §4.4): the error message for a channel payload
+/// v1.3 (docs/design/V1.3.md §4.4): the error message for a channel payload
 /// type that fails the (1) reference → (2) `Send` → (3)
 /// single-slot checks, in that order — or `None` when `T` may
 /// cross a channel. The order decides which error a value gets.
@@ -635,7 +635,7 @@ pub(crate) fn ty_mutex_inner_ok(ty: &Ty) -> bool {
 /// v1.2: `Mutex<T>` IS `Copy` — it is a handle (a pointer to a heap
 /// box), and copying the handle shares the box, so many threads can
 /// hold the same mutex. Dropping a `Mutex` never frees the box (see
-/// V1.2.md §3.1). `MutexGuard<T>` and `JoinHandle<T>` are Move.
+/// docs/design/V1.2.md §3.1). `MutexGuard<T>` and `JoinHandle<T>` are Move.
 pub fn is_copy(ty: &Ty) -> bool {
     match ty {
         Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit => true,
@@ -1571,7 +1571,7 @@ impl Checker {
                         }
                     }
                     // v1.2: `Mutex<T>` / `MutexGuard<T>` /
-                    // `JoinHandle<T>` (see V1.2.md). The protected
+                    // `JoinHandle<T>` (see docs/design/V1.2.md). The protected
                     // value / guard payload must be an integer,
                     // `bool`, `char`, `f32`/`f64` or `String`; a
                     // handle's `T` must be a single-slot type.
@@ -1618,7 +1618,7 @@ impl Checker {
                         Ok(Ty::Named(name.clone(), vec![inner]))
                     }
                     // v1.3: `Sender<T>` / `Receiver<T>` (see
-                    // V1.3.md §4.4 site 1). `T` must contain no
+                    // docs/design/V1.3.md §4.4 site 1). `T` must contain no
                     // reference, be `Send`, and fit in one slot —
                     // checked in that order.
                     "Sender" | "Receiver" => {
@@ -1642,7 +1642,7 @@ impl Checker {
                         }
                         Ok(Ty::Named(name.clone(), vec![inner]))
                     }
-                    // `std::net` (NET.md §1.1–§1.3): the socket
+                    // `std::net` (docs/design/NET.md §1.1–§1.3): the socket
                     // handles. Bare names (`TcpListener`), like
                     // `Mutex` / `Sender`; the `std::net::` path
                     // is accepted in type position too, and
@@ -3365,7 +3365,7 @@ impl Checker {
         Ok(Some(ret_ty))
     }
 
-    /// `std::net` (NET.md §1.1): `TcpListener::bind(addr)` /
+    /// `std::net` (docs/design/NET.md §1.1): `TcpListener::bind(addr)` /
     /// `TcpStream::connect(addr)` / `UdpSocket::bind(addr)` — one
     /// `&str` address argument, returning
     /// `Result<Handle, String>`. `name` is the bare handle name
@@ -3485,7 +3485,7 @@ impl Checker {
                     }
                     return Ok(Ty::String);
                 }
-                // `std::net` (NET.md §1.7): `String::from_utf8`
+                // `std::net` (docs/design/NET.md §1.7): `String::from_utf8`
                 // moves a `Vec<u8>` in (any `Vec` of integers, like
                 // `std::fs::write_bytes` — each element's low byte
                 // is the UTF-8 byte) and returns the `String`
@@ -3513,7 +3513,7 @@ impl Checker {
                         vec![Ty::String, Ty::String],
                     ));
                 }
-                // `std::net` (NET.md §1.1): the socket associated
+                // `std::net` (docs/design/NET.md §1.1): the socket associated
                 // functions. Each takes one `&str` address
                 // (`"a.b.c.d:port"`, or `"localhost:port"`) and
                 // returns a `Result` with the fixed §1.4 messages.
@@ -3879,7 +3879,7 @@ impl Checker {
             }
             // v1.3: `std::sync::mpsc::channel(cap)` creates a
             // bounded channel, returning the `(Sender<T>,
-            // Receiver<T>)` tuple (see V1.3.md §1–§2). `T` comes
+            // Receiver<T>)` tuple (see docs/design/V1.3.md §1–§2). `T` comes
             // from the expected type (a `let` annotation, a
             // parameter or a return type) and defaults to `i32`
             // when unconstrained, like `Vec::new` / `Mutex::new`;
@@ -3934,7 +3934,7 @@ impl Checker {
             // `JoinHandle<T>` where `T` is `f`'s return type. The
             // argument must be `Send` and contain no reference at
             // any depth; both the argument and the return type must
-            // fit in one 64-bit slot (see V1.2.md §1–§2).
+            // fit in one 64-bit slot (see docs/design/V1.2.md §1–§2).
             if name == "std::thread::spawn" {
                 if args.len() != 2 {
                     return self.err(format!(
@@ -4193,7 +4193,7 @@ impl Checker {
                     )),
                 };
             }
-            // `std::net` (NET.md §1.1): the socket methods. The
+            // `std::net` (docs/design/NET.md §1.1): the socket methods. The
             // arms fire on the method name first, so calling the
             // wrong method on a handle is the `has no method`
             // error, not the generic one (the `send` / `recv`

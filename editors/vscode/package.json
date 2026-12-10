@@ -91,7 +91,7 @@
     "watch": "tsc -watch -p ./",
     "typecheck": "tsc --noEmit -p ./"
   },
-  "version": "2.1.0",
+  "version": "3.0.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/datnp1003/ferra"

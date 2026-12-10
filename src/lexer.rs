@@ -8,7 +8,7 @@ pub enum TokenKind {
     Str(String),
     Char(char),
     /// `// ...` — only produced by `lex_with_comments` (§6.1 of
-    /// LSP-FMT.md). The text after `//`, without the `//` and
+    /// docs/design/LSP-FMT.md). The text after `//`, without the `//` and
     /// without the newline. `lex()` keeps discarding comments.
     LineComment(String),
     /// `/* ... */` — only produced by `lex_with_comments`. The
@@ -115,7 +115,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
 }
 
 /// Lex, keeping `//` and `/* ... */` comments as tokens (§6.1 of
-/// LSP-FMT.md). Only the formatter uses this; every other pass
+/// docs/design/LSP-FMT.md). Only the formatter uses this; every other pass
 /// calls `lex()` and never sees a comment token.
 pub fn lex_with_comments(src: &str) -> Result<Vec<Token>, LexError> {
     lex_inner(src, true)

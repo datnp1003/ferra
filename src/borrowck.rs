@@ -788,7 +788,7 @@ impl<'a> BChecker<'a> {
                                 vec![Ty::String, Ty::String],
                             );
                         }
-                        // `std::net` (NET.md §1.1): the socket
+                        // `std::net` (docs/design/NET.md §1.1): the socket
                         // associated functions return `Result`s
                         // over the handle types (all `Move`, so
                         // the exact inner type matters for
@@ -821,7 +821,7 @@ impl<'a> BChecker<'a> {
                                 ],
                             );
                         }
-                        // `std::net` (NET.md §1.7):
+                        // `std::net` (docs/design/NET.md §1.7):
                         // `String::from_utf8` moves the bytes in
                         // and returns `Result<String, String>`.
                         "String::from_utf8" => {
@@ -1004,7 +1004,7 @@ impl<'a> BChecker<'a> {
                             _ => Ty::Error,
                         };
                     }
-                    // `std::net` (NET.md §1.1): the socket
+                    // `std::net` (docs/design/NET.md §1.1): the socket
                     // methods. `accept` / `read_up_to` return
                     // `Result`s (unwrapped by `?` via the
                     // `Expr::Try` arm above); `write_all` /
@@ -3318,7 +3318,7 @@ impl<'a> BChecker<'a> {
                     }
                     return Ok(());
                 }
-                // `std::net` (NET.md §1.7): `String::from_utf8`
+                // `std::net` (docs/design/NET.md §1.7): `String::from_utf8`
                 // moves its `Vec<u8>` argument in (the bytes are
                 // consumed whether validation succeeds or not).
                 "String::from_utf8" => {
@@ -3352,7 +3352,7 @@ impl<'a> BChecker<'a> {
                     }
                     return Ok(());
                 }
-                // `std::net` (NET.md §1.1): the socket bind /
+                // `std::net` (docs/design/NET.md §1.1): the socket bind /
                 // connect associated functions only read their
                 // `&str` address argument.
                 "std::net::TcpListener::bind"
@@ -3528,7 +3528,7 @@ impl<'a> BChecker<'a> {
             // self`, like `push`), and the arguments move (like a
             // free function). (Inherent method calls fall through
             // to the read treatment below — a pre-existing v1.0
-            // gap; see V1.1.md.)
+            // gap; see docs/design/V1.1.md.)
             if let Some((_method, kind, _recv)) =
                 self.resolve_trait_call(base, name)
             {

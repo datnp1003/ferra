@@ -1,4 +1,4 @@
-// Ferra formatter — LSP-FMT.md §1, §3.1, §3.5.
+// Ferra formatter — docs/design/LSP-FMT.md §1, §3.1, §3.5.
 //
 // A token-stream formatter, not an AST pretty-printer: it normalizes
 // whitespace, indentation and blank lines between tokens and re-emits
@@ -6,7 +6,7 @@
 // tree and never re-prints one, so formatting cannot change what a
 // program means — token order and token text are untouched.
 //
-// Rules implemented (LSP-FMT.md §1): 4-space indent, K&R braces,
+// Rules implemented (docs/design/LSP-FMT.md §1): 4-space indent, K&R braces,
 // the §1.4 spacing table, max 100 columns with all-or-nothing
 // breaking of parameter/argument lists (§1.5), trailing commas
 // (§1.6), blank-line rules (§1.7), byte-identical comments (§1.8).
@@ -2273,7 +2273,7 @@ mod tests {
 
     #[test]
     fn worked_example_from_spec() {
-        // LSP-FMT.md §1.11.
+        // docs/design/LSP-FMT.md §1.11.
         let input = "fn fib(n:i32)->i32{\n    if n<=1{return n;}\n    return fib(n-1)+fib(n-2);\n}\n\n\nfn main(){\n    println!(\"{}\",fib(10));\n    let xs = vec![1,2,3,];\n    let p = Point{x:1,y:2};\n    match fib(3){ 2=>println!(\"two\"), _=>println!(\"other\"), }\n}\n";
         let expected = "fn fib(n: i32) -> i32 {\n    if n <= 1 {\n        return n;\n    }\n    return fib(n - 1) + fib(n - 2);\n}\n\nfn main() {\n    println!(\"{}\", fib(10));\n    let xs = vec![1, 2, 3];\n    let p = Point { x: 1, y: 2 };\n    match fib(3) {\n        2 => println!(\"two\"),\n        _ => println!(\"other\"),\n    }\n}\n";
         assert_eq!(fmt(input).unwrap(), expected);
@@ -2478,7 +2478,7 @@ mod tests {
     fn idempotent_ferra_written_compiler() {
         // §5.1 fuzz-ish check: the Ferra-written compiler sources
         // (~33,500 lines) must format to a fixed point. They are NOT
-        // required to be in canonical form (LSP-FMT.md §8 Q7), so
+        // required to be in canonical form (docs/design/LSP-FMT.md §8 Q7), so
         // only idempotency is asserted here — and the sources are
         // never rewritten by this test.
         let root =

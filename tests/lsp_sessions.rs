@@ -1,5 +1,5 @@
 // Scripted JSON-RPC sessions driving the real `ferra lsp`
-// binary over stdio (LSP-FMT.md §5.2). No test double, no
+// binary over stdio (docs/design/LSP-FMT.md §5.2). No test double, no
 // in-process harness: each test spawns `target/debug/ferra lsp`,
 // writes framed messages to its stdin, reads framed responses
 // from its stdout, and asserts on the parsed JSON.

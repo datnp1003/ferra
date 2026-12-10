@@ -193,7 +193,7 @@ def main():
         samples = []
         for _ in range(N_STARTUP):
             dt, rc, out, _ = timed([str(ferra), "--version"])
-            if rc != 0 or "ferra 2.1.0" not in out:
+            if rc != 0 or "ferra 3.0.0" not in out:
                 failures.append(f"--version failed (rc={rc}, out={out!r})")
                 break
             samples.append(dt)

@@ -1,4 +1,4 @@
-// Ferra module loader — Phase 7, extended in v2.0 (V2.0.md §5).
+// Ferra module loader — Phase 7, extended in v2.0 (docs/design/V2.0.md §5).
 //
 // `mod foo;` in a file loads `foo.fer` from the same directory as
 // that file (relative to the source file, never to the working
@@ -16,7 +16,7 @@
 // - A circular `mod` chain is an error naming the files involved.
 // - A missing module file is an error naming the path looked for.
 //
-// v2.0 adds `load_project` (V2.0.md §5.5): several packages are
+// v2.0 adds `load_project` (docs/design/V2.0.md §5.5): several packages are
 // loaded into one merged program, each item renamed ("mangled") to
 // a globally unique internal name `__ferra__{pkg}__{module}__{item}`
 // so two packages may define the same item name. Source references

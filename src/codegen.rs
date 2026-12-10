@@ -63,7 +63,7 @@ pub fn emit(prog: &IrProgram) -> String {
     writeln!(out, "    mov %rax, ferra_argc(%rip)").unwrap();
     writeln!(out, "    lea 8(%rsp), %rax").unwrap();
     writeln!(out, "    mov %rax, ferra_argv(%rip)").unwrap();
-    // `std::net` (NET.md §1): ignore SIGPIPE, so a write to a
+    // `std::net` (docs/design/NET.md §1): ignore SIGPIPE, so a write to a
     // closed socket returns an error instead of killing the
     // process. `rt_sigaction` (13): signum 13 (SIGPIPE), a
     // 40-byte `struct sigaction` on the stack (handler =
@@ -119,7 +119,7 @@ pub fn emit(prog: &IrProgram) -> String {
     writeln!(out, ".Lferra_oom:").unwrap();
     let oom = b"out of memory\n";
     writeln!(out, "    {}", byte_list(oom)).unwrap();
-    // v1.3: channel panics (see V1.3.md §2.4).
+    // v1.3: channel panics (see docs/design/V1.3.md §2.4).
     writeln!(out, ".Lferra_chan_closed:").unwrap();
     writeln!(out, "    {}", byte_list(b"send on closed channel\n")).unwrap();
     writeln!(out, ".Lferra_chan_cap:").unwrap();
@@ -172,7 +172,7 @@ pub fn emit(prog: &IrProgram) -> String {
     writeln!(out, "    .quad 17").unwrap();
     writeln!(out, ".Lferra_stdin_size_err:").unwrap();
     writeln!(out, "    {}", byte_list(b"invalid read size")).unwrap();
-    // `std::net` (NET.md §1.4): the `Err` payloads of the socket
+    // `std::net` (docs/design/NET.md §1.4): the `Err` payloads of the socket
     // builtins, length-prefixed like every other string literal.
     writeln!(out, "    .balign 8").unwrap();
     writeln!(out, "    .quad 15").unwrap();
@@ -912,7 +912,7 @@ fn emit_runtime(out: &mut String) {
     // allocator runs under the `ferra_alloc_lock` futex lock
     // (0 = free, 1 = locked, 2 = locked with a waiter), so
     // two threads allocating at once cannot hand out
-    // overlapping blocks (NET.md §7 Q16).
+    // overlapping blocks (docs/design/NET.md §7 Q16).
     //
     // This used to be libc `malloc` / `free` / `realloc` —
     // but a spawned thread is created with a raw `clone`
@@ -920,7 +920,7 @@ fn emit_runtime(out: &mut String) {
     // parent's glibc TLS block, including the per-thread
     // `tcache`: two threads then free into the same tcache
     // and glibc aborts with `double free detected in tcache
-    // 2` (NET.md §7 Q15/Q16). Using the compiler's own
+    // 2` (docs/design/NET.md §7 Q15/Q16). Using the compiler's own
     // `mmap`-based allocator keeps spawned threads off libc
     // entirely — the asm emitter now calls no libc function
     // at all (the `-lc` link is kept; it is unused).
@@ -2749,7 +2749,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    pop %rbx").unwrap();
     writeln!(out, "    ret").unwrap();
 
-    // v1.3: channels (see V1.3.md §5). Mirrors the direct-ELF
+    // v1.3: channels (see docs/design/V1.3.md §5). Mirrors the direct-ELF
     // helpers in elf.rs exactly — including the explicit
     // header initialisation (`ferra_alloc` memory is not
     // zeroed: freelist blocks are reused).
@@ -3038,7 +3038,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, ".Lcrd_done:").unwrap();
     writeln!(out, "    ret").unwrap();
 
-    // ---------- `std::net` runtime (NET.md §1) ----------
+    // ---------- `std::net` runtime (docs/design/NET.md §1) ----------
     //
     // Linux raw syscalls only (socket 41, connect 42, accept 43,
     // sendto 44, recvfrom 45, bind 49, listen 50, read 0, write 1,

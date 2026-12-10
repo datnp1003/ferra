@@ -1,7 +1,7 @@
 // Mach-O writer for macOS aarch64 (Apple Silicon).
 //
 // Builds a complete Mach-O 64-bit arm64 executable from the
-// `Arm64Output` of `src/arm64_emit.rs` (see WINDOWS-MACOS.md
+// `Arm64Output` of `src/arm64_emit.rs` (see docs/design/WINDOWS-MACOS.md
 // §2.6): 32-byte `mach_header_64`, the §2.6.4 load commands in
 // order, 16 KiB pages (`__text` at file offset 0x4000,
 // `__TEXT` vmaddr 0x100000000), 12-byte `adrp`/`ldr`/`br`
@@ -29,16 +29,16 @@ use crate::arm64_emit::{
 };
 use crate::ir::IrProgram;
 
-/// Mach-O `__TEXT` base (WINDOWS-MACOS.md §2.6.5).
+/// Mach-O `__TEXT` base (docs/design/WINDOWS-MACOS.md §2.6.5).
 const MAC64_TEXT_VADDR: u64 = 0x1_0000_0000;
-/// arm64 page size: 16 KiB (WINDOWS-MACOS.md §2.6.4).
+/// arm64 page size: 16 KiB (docs/design/WINDOWS-MACOS.md §2.6.4).
 const MAC64_PAGE: u64 = 0x4000;
 /// File offset of `__text` (the header + load commands occupy
 /// the first 16 KiB page).
 const MAC64_TEXT_OFF: u64 = 0x4000;
 /// `__PAGEZERO` size: 4 GiB guard reservation.
 const MAC64_PAGEZERO_SIZE: u64 = 0x1_0000_0000;
-/// `CPU_TYPE_ARM64` (WINDOWS-MACOS.md §2.6.4).
+/// `CPU_TYPE_ARM64` (docs/design/WINDOWS-MACOS.md §2.6.4).
 const MAC64_CPU_TYPE: u32 = 0x0100000C;
 /// `CPU_SUBTYPE_ARM64_ALL`.
 const MAC64_CPU_SUBTYPE: u32 = 0;
@@ -80,7 +80,7 @@ const ARM64_MAC_IMPORTS: &[&str] = &[
 /// Layout of a Mach-O arm64 file produced by
 /// `write_macho_arm64`, computed once from the code + rodata
 /// sizes so `resolve_fixups_arm64` and `write_macho_arm64`
-/// agree on every address (see WINDOWS-MACOS.md §2.6.5).
+/// agree on every address (see docs/design/WINDOWS-MACOS.md §2.6.5).
 /// Unlike x86-64 (§2.5.3), a file offset inside `__TEXT`
 /// does NOT map 1:1 onto `vmaddr - 0x100000000`: `__text`
 /// starts at file offset 0x4000, so
@@ -155,10 +155,10 @@ fn macho_arm64_layout(code_len: usize, rodata_len: usize) -> MachoArm64Layout {
 }
 
 /// Emit a Ferra program as a Mach-O 64-bit arm64 executable
-/// (see WINDOWS-MACOS.md §2.6). `ident` is the CodeDirectory
+/// (see docs/design/WINDOWS-MACOS.md §2.6). `ident` is the CodeDirectory
 /// identifier: the output file's stem (e.g. `fib`).
 /// Structural only: no macOS runner exists on the Linux build
-/// host, so execution is unverified (see WINDOWS-MACOS.md §7.7).
+/// host, so execution is unverified (see docs/design/WINDOWS-MACOS.md §7.7).
 pub fn emit_macos_arm64(prog: &IrProgram, ident: &str) -> Result<Vec<u8>, String> {
     let mut out = emit_arm64_program(prog)?;
     let layout = macho_arm64_layout(out.code.len(), out.rodata.len());
@@ -391,10 +391,10 @@ fn build_export_trie(main_vaddr: u64) -> Vec<u8> {
     trie
 }
 
-// ---------- Mach-O arm64 writer (WINDOWS-MACOS.md §2.6) ----------
+// ---------- Mach-O arm64 writer (docs/design/WINDOWS-MACOS.md §2.6) ----------
 
 /// Mach-O 64-bit header + load commands + segments for the
-/// macOS aarch64 target (see WINDOWS-MACOS.md §2.6).
+/// macOS aarch64 target (see docs/design/WINDOWS-MACOS.md §2.6).
 /// `main_off` is the offset of `main` in `code` (for the
 /// `_main` export and the symtab); `entry_off` is the offset
 /// of `ferra_macos_entry_arm64` in `code` (for `LC_MAIN`).
@@ -513,7 +513,7 @@ fn write_macho_arm64(
     let code_limit = sig_off;
     let n_code_slots = code_limit.div_ceil(4096) as u32;
     let ident = if ident.is_empty() { "ferra" } else { ident };
-    // CodeDirectory 0x20400 (WINDOWS-MACOS.md §2.6.8): 88-byte
+    // CodeDirectory 0x20400 (docs/design/WINDOWS-MACOS.md §2.6.8): 88-byte
     // header, identifier first, then the page hashes.
     let cd_len = 88 + ident.len() + 1 + 32 * n_code_slots as usize;
     let sig_len = align_up(20 + cd_len as u64, 16);
@@ -754,7 +754,7 @@ fn write_macho_arm64(
     out[text_base..text_base + code.len()].copy_from_slice(code);
     // __stubs: one 12-byte `adrp x16, slot@page` /
     // `ldr x16, [x16, slot@pageoff]` / `br x16` per import
-    // (WINDOWS-MACOS.md §2.6.6).
+    // (docs/design/WINDOWS-MACOS.md §2.6.6).
     for i in 0..n_imports {
         let at = text_base + layout.stubs_off + i * 12;
         let stub_vaddr = layout.stubs_vaddr + (i * 12) as u64;
@@ -773,7 +773,7 @@ fn write_macho_arm64(
     // / `adrp x16, __got@page` / `ldr x16, [x16, #pageoff]` /
     // `br x16`. Each entry: `ldr w16, <lazy-bind offset>` (the
     // literal is 8 bytes ahead) / `b <header>` /
-    // `.long <lazy-bind offset>` (WINDOWS-MACOS.md §2.6.6).
+    // `.long <lazy-bind offset>` (docs/design/WINDOWS-MACOS.md §2.6.6).
     let hbase = text_base + layout.helper_off;
     let adrp = enc_adrp_from_pc(17, layout.helper_vaddr, layout.data_vaddr)
         .expect("arm64 stub-helper ADRP in range");
@@ -827,7 +827,7 @@ fn write_macho_arm64(
     out[stroff as usize..stroff as usize + strtab.len()].copy_from_slice(&strtab);
     out[indirect_off as usize..indirect_off as usize + indirect.len()]
         .copy_from_slice(&indirect);
-    // --- LC_UUID (deterministic, WINDOWS-MACOS.md §9 Q11(m)) ---
+    // --- LC_UUID (deterministic, docs/design/WINDOWS-MACOS.md §9 Q11(m)) ---
     // The UUID is the first 16 bytes of the SHA-256 of
     // [0..codeLimit) with the UUID field zeroed (it is zero
     // here: nothing has written it yet, and the signature
@@ -845,7 +845,7 @@ fn write_macho_arm64(
     // file's stem). Version 0x20400: 88-byte header, the
     // identifier first, then the page hashes; execSegBase /
     // execSegLimit / execSegFlags describe the main executable
-    // segment (WINDOWS-MACOS.md §2.6.8).
+    // segment (docs/design/WINDOWS-MACOS.md §2.6.8).
     let hash_off = 88 + ident.len() + 1;
     let ident_off = 88usize;
     let mut cd = vec![0u8; cd_len];

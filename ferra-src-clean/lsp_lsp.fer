@@ -1437,9 +1437,9 @@ fn lsp_handle_completion(doc: &JsonDoc, params: i32, a: &Analysis, has_analysis:
 }
 
 // The `initialize` result: capabilities exactly per LSP-FMT.md §2.4,
-// `serverInfo` version 2.1.0.
+// `serverInfo` version 3.0.0.
 fn lsp_initialize_result() -> String {
-    return String::from("{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"],\"resolveProvider\":false}},\"serverInfo\":{\"name\":\"ferra-lsp\",\"version\":\"2.1.0\"}}");
+    return String::from("{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"],\"resolveProvider\":false}},\"serverInfo\":{\"name\":\"ferra-lsp\",\"version\":\"3.0.0\"}}");
 }
 
 // ---------------------------------------------------------------------

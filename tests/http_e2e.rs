@@ -1,14 +1,14 @@
-// HTTP library (NET.md §2) + hello-server (NET.md §3) end-to-end
+// HTTP library (docs/design/NET.md §2) + hello-server (docs/design/NET.md §3) end-to-end
 // tests, driving the real `ferra` binary — no in-process harness.
 // Fixture packages are built in a fresh temp dir per test; the
 // hello-server tests spawn the real server and talk to it with
 // `curl` (raw `TcpStream` writes for the survival cases).
 //
-// NOTE: the NET.md §5.2 `--emit-asm` parity gate for
+// NOTE: the docs/design/NET.md §5.2 `--emit-asm` parity gate for
 // `net_http_smoke` is covered by `net_http_smoke_fixture_asm`
 // below, and the direct-emitter `net_http_smoke_fixture` runs
 // un-ignored — both were blocked by pre-existing compiler bugs
-// (NET.md §7 Q15 + Q16: concurrent heap allocation in spawned
+// (docs/design/NET.md §7 Q15 + Q16: concurrent heap allocation in spawned
 // threads corrupted memory), fixed in the Rust compiler by the
 // allocator lock (direct emitter) and the `ferra_alloc`
 // runtime (asm emitter). The hello-server tests below are NOT
@@ -176,7 +176,7 @@ fn net_http_smoke_fixture() {
 
 #[test]
 fn net_http_smoke_fixture_asm() {
-    // NET.md §5.2 asm parity: the same smoke fixture through
+    // docs/design/NET.md §5.2 asm parity: the same smoke fixture through
     // `--emit-asm`. Un-blocked by the allocator fix (see the
     // header note); previously it aborted ~10-40% of runs
     // with glibc heap corruption / SIGSEGV.

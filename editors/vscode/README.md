@@ -10,7 +10,7 @@ compiled programming language. Version 2.1.0, matching Ferra 2.1.0.
   floats), comments, operators and punctuation.
 - **Language server** (`ferra lsp`, stdio JSON-RPC) via
   `vscode-languageclient`: diagnostics, hover, go-to-definition and completion
-  (symbol completions plus 12 snippet templates). See `LSP-FMT.md` in the
+  (symbol completions plus 12 snippet templates). See `docs/design/LSP-FMT.md` in the
   Ferra repo for the server's exact capabilities and limits.
 - **Snippets** for the 12 templates the language server offers: `fn`,
   `struct`, `enum`, `impl`, `trait`, `match`, `println!`, `eprintln!`,

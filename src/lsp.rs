@@ -1,4 +1,4 @@
-// The Ferra language server — LSP-FMT.md §2, §3.2, §3.3, §4.2.
+// The Ferra language server — docs/design/LSP-FMT.md §2, §3.2, §3.3, §4.2.
 //
 // A single-threaded stdio JSON-RPC server (LSP 3.17 subset):
 // `initialize`, `initialized`, `shutdown`, `exit`, document
