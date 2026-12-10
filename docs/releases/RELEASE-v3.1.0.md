@@ -1,26 +1,10 @@
 # Ferra v3.1.0 — Release Notes
 
-> **Status: ready to publish.** Everything in this file was verified on
-> Luna's server on 2026-12-10 (Rust 1.100.1, `PATH` includes
-> `$HOME/.cargo/bin`). Nothing in this file has been published yet —
-> publishing is Dat's step (see §4). Do not edit `ferra-logo-final.png`;
-> it is the official logo.
->
-> **Why v3.1.0:** this release is cut from the latest code and numbered
-> **3.1.0**. It is the FerOS prerequisite release: freestanding mode,
-> raw pointers, inline asm and `volatile` (docs/design/V3.1.md), implemented in the
-> Rust compiler and ported to the Ferra-written compiler (docs/self-hosting/PORT-V3.1.md).
-> `docs/SPEC.md` is v3.1 final and `README.md` shows `ferra 3.1.0`. The
-> v3.0.0 release was published by Dat on 2026-12-10
-> (https://github.com/datnp1003/ferra/releases/tag/v3.0.0); this 3.1.0
-> release adds the FerOS prerequisites on top of v3.0.0.
->
-> **QEMU boot is NOT verified.** QEMU is not installed on the build
-> host, so no freestanding binary has ever booted — the structural
-> gates in §3 are the substitute, and the QEMU gate is Dat's manual
-> step (see §3). The F0 32-bit Multiboot stub / long-mode switch is
-> still open (docs/design/V3.1.md §10 Q1): v3.1.0 gives you a compiler that emits a
-> bootable ELF, the stub itself is F0 work written in Ferra + `asm!`.
+> **Published 2026-12-10:** https://github.com/datnp1003/ferra/releases/tag/v3.1.0.
+> The published asset was rebuilt and re-verified in Docker (`rust:latest`,
+> Rust 1.100.1) on a fresh clone: `cargo test` 454/454, fib/wc/threads/channels/package/hello-server
+> and PE32+/Mach-O outputs match §3 (freestanding rows not re-run),
+> bootstrap stage2 == stage3 (3,991,701 bytes). **QEMU boot is NOT verified.**
 
 ## 1. What Ferra is
 
@@ -219,8 +203,8 @@ rows):
 | Check | Command | Result |
 |---|---|---|
 | Test suite | `cargo test` | **454 passed, 0 failed** (438 unit + 7 http_e2e + 9 lsp_sessions) |
-| Release build | `cargo build --release` | `target/release/ferra`, 4,548,616 bytes, 1m 45s |
-| Release binary SHA-256 | `sha256sum release/ferra-3.1.0-linux-x86_64` | `8468905a61ae7ee5372c30025f4bb8dc997cf599f778eacfb8805756d6ea7fd8` |
+| Release build | `cargo build --release` (Docker `rust:latest`, Rust 1.100.1, fresh clone of `bf958a5`) | `target/release/ferra`, 4,548,600 bytes |
+| Release binary SHA-256 | `sha256sum release/ferra-3.1.0-linux-x86_64` | `b22195dd640036e909a3b3b9bdc2d41b9c0aff36f49522f064a1409eb9652080` |
 | Version | `./release/ferra-3.1.0-linux-x86_64 --version` | `ferra 3.1.0` |
 | fib | `ferra run tests/fib.fer` | `55` |
 | hello | `ferra run examples/hello.fer` | `hello, ferra` |
@@ -278,7 +262,7 @@ Notes:
   compiler's `write_all` slice-box leak (Rust fix `b47d5f7` not
   ported).
 - The release binary itself is a `cargo build --release` product
-  (dynamically linked Rust binary, 4,548,616 bytes); Ferra programs
+  (dynamically linked Rust binary, 4,548,600 bytes); Ferra programs
   it builds are static ELF executables, as the ELF row above shows.
 
 Known limits (all fail with a clear `error:` instead of
@@ -341,7 +325,7 @@ Notes:
 - The release binary is **not** committed to the repo
   (`release/` is git-ignored); it is a release asset only. It lives
   at `workspace/work/ferra-lang/release/ferra-3.1.0-linux-x86_64`
-  (4,548,616 bytes, SHA-256 in §3 above). **As with v2.1.0, a clone
+  (4,548,600 bytes, SHA-256 in §3 above). **As with v2.1.0, a clone
   of the repo will not contain this binary** — download it from
   Luna's link (ask Luna for a fresh upload link) and place it in
   `release/` before running `gh release create`, or upload it
