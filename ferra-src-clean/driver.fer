@@ -122,11 +122,11 @@ mod lockfile_lockfile;
 // ---------- help / version ----------
 
 pub fn driver_version() -> String {
-    return String::from("ferra 2.0.0");
+    return String::from("ferra 2.1.0");
 }
 
 pub fn driver_help() -> String {
-    let mut s = String::from("Ferra 2.0.0 — a memory-safe language that compiles straight to machine code\n");
+    let mut s = String::from("Ferra 2.1.0 — a memory-safe language that compiles straight to machine code\n");
     s.push_str("\n");
     s.push_str("USAGE:\n");
     s.push_str("    ferra build <file.fer> [--dump-ir] [--dump-ast] [--output <path>]\n");
@@ -314,7 +314,7 @@ pub fn driver_dump_tokens(file: String, content: String) -> i32 {
 // requirements against (V2.0.md §7): the driver version
 // without the `ferra ` prefix.
 fn driver_compiler_version() -> String {
-    return String::from("2.0.0");
+    return String::from("2.1.0");
 }
 
 // The process working directory, or "" when it cannot be

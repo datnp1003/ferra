@@ -48,7 +48,7 @@ from this repo is the install.)
 Check it works:
 
 ```sh
-./target/release/ferra --version   # ferra 2.0.0
+./target/release/ferra --version   # ferra 2.1.0
 ./target/release/ferra --help
 ```
 

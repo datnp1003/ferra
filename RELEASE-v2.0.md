@@ -1,5 +1,9 @@
 # Ferra v2.0.0 — Release Notes
 
+> Note (2026-12-10): the tree has since moved to 2.1.0 development.
+> This file still describes the v2.0.0 release, to be tagged at commit
+> `37189d2`; do not re-cut it from a later HEAD.
+
 > **Status: ready to publish.** Everything in this file was verified on
 > Luna's server on 2026-12-09 (Rust 1.100.1, `PATH` includes
 > `$HOME/.cargo/bin`). Nothing in this file has been published yet —

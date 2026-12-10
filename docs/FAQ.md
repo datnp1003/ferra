@@ -1,6 +1,6 @@
 # Ferra — Frequently Asked Questions
 
-> Status: 2026-12-09, Ferra **2.0.0**, `cargo test` **326/326**.
+> Status: 2026-12-10, Ferra **2.1.0**, `cargo test` **338/338**.
 > This page answers questions from the verified state of the project
 > only. Every section has a **Shipped / Not yet** table: "shipped"
 > means it is implemented and measured in this repository; "not yet"
@@ -74,7 +74,7 @@ other toolchain: it is a static ELF, so download it and run it.
 3. Check it works:
 
 ```sh
-ferra --version   # ferra 2.0.0
+ferra --version   # ferra 2.1.0
 ferra --help
 ```
 
@@ -297,11 +297,11 @@ was not needed and was not done.
   (2,081,489 bytes). The port lineage (v1.2 threads + v1.3
   channels) is also byte-identical (2,236,272 bytes), with test
   drivers at 308 passed + 2 documented differences, 0 failed.
-- But the two compilers are **not at the same version**: the
-  Ferra-written compiler reports `ferra 1.3.0` (threads, channels),
-  while the Rust compiler is at `ferra 2.0.0` (package manager,
-  LSP/formatter). New features are implemented in the Rust
-  compiler first, then ported to the Ferra compiler.
+- The two compilers are now at the same version: both report
+  `ferra 2.1.0` (the v2.0 package manager was ported to the
+  Ferra-written compiler, P0–P8, and re-bootstrapped byte-identical).
+  New features are still implemented in the Rust compiler first,
+  then ported to the Ferra compiler.
 - **Rust is still needed in two places:** (1) as the seed to build
   stage-1 on a clean machine, and (2) to implement new language
   features before they are ported. Ordinary users do **not** need

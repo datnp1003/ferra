@@ -1,7 +1,7 @@
 # Ferra — Project Plan
 
 Living plan for the Ferra programming language. All docs in English.
-Updated: 2026-12-09. Current version: **2.0.0** (SPEC v2.0).
+Updated: 2026-12-10. Current version: **2.1.0** (SPEC v2.1).
 
 ## What Ferra is
 
@@ -15,7 +15,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 - `cargo test`: **338/338 pass** (326 baseline + 12 new: 1 SHA-256
   unit test + 8 macOS structural tests in `src/main.rs` + 3 from
   the parallel port coordinator's uncommitted work)
-- `ferra --version`: `ferra 2.0.0`
+- `ferra --version`: `ferra 2.1.0`
 - Formatter (`ferra fmt`): idempotent, `ferra fmt --check` clean on
   `examples/` + `tests/`; 10 golden pairs in `tests/fmt/`
 - LSP (`ferra lsp`, stdio): diagnostics, hover, go-to-definition,
@@ -129,6 +129,12 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   `create_release`/`create_tag`/upload tool, so Dat must tag + create the
   release manually. Binary: `release/ferra-1.2.0-linux-x86_64`
   (SHA-256 `dd499d067b65d7ed3d573f1612fda20a70475fc666782143dc76b496655db632`).
+- v2.1.0: version bump from 2.0.0 (no feature changes), local commit
+  `6c97550` — Cargo.toml, SPEC header (v2.1), both compilers' `--version`,
+  README, FAQ, VS Code extension package version, plan. Ferra-written
+  compiler re-bootstrapped (port-stage2 vs port-stage3 byte-identical,
+  2,931,165 bytes). The v2.0.0 release is still to be tagged at commit
+  `37189d2` (see below); the bump commit sits on top.
 - Release v2.0.0: **re-prepared from HEAD `cd7ac61` including LSP +
   formatter** (`RELEASE-v2.0.md`, binary
   `release/ferra-2.0.0-linux-x86_64`, 3,493,152 bytes, SHA-256
@@ -262,7 +268,7 @@ and method: `BENCHMARK.md`; raw record: `bench/results.json`.
 - Ferra-written compiler supports v2.0 projects (port P0–P8
   done and verified 2026-12-09: port-stage2 vs port-stage3
   byte-identical, driver suite 94/94, e2e harness 59/59);
-  it reports `ferra 2.0.0`, same as the Rust compiler
+  it reports `ferra 2.1.0`, same as the Rust compiler
 - Package manager (v2.0): path dependencies only (no registry/git),
   no features, no `ferra publish`, no incremental builds, no caching;
   cross-package inherent methods on builtin targets are not callable

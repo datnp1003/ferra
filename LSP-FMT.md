@@ -502,12 +502,12 @@ not a dead server.
       "resolveProvider": false
     }
   },
-  "serverInfo": { "name": "ferra-lsp", "version": "2.0.0" }
+  "serverInfo": { "name": "ferra-lsp", "version": "2.1.0" }
 }
 ```
 
 `version` is the compiler version (`CARGO_PKG_VERSION`,
-`ferra 2.0.0`). No other capabilities are advertised — the
+`ferra 2.1.0`). No other capabilities are advertised — the
 client must not assume formatting, references, rename, or
 anything else exists, because it does not.
 

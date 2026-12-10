@@ -5,7 +5,7 @@ All Ferra documentation is in English. Files live at the repo root
 
 ## Core
 
-- `SPEC.md` — language specification (current: v2.0)
+- `SPEC.md` — language specification (current: v2.1)
 - `PLAN.md` — original build plan (9 phases, Phase 0–8)
 - `README.md` — project README, quick start
 - `docs/FAQ.md` — frequently asked questions, Thagore style: every
