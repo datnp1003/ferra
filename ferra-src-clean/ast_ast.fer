@@ -14,7 +14,7 @@
 // `method_fn_name` helpers.
 //
 // REPRESENTATION — FLAT ARENA, NOT ENUMS (B2 design decision,
-// forced by verified v1.1 codegen limits; see BOOTSTRAP.md
+// forced by verified v1.1 codegen limits; see docs/self-hosting/BOOTSTRAP.md
 // B0a/B0b/B0c and the B1 report):
 //   * Recursive enums are rejected by codegen: `enum Expr {
 //     Bin(Expr, Expr) }` fails with "recursive enums are not
@@ -153,10 +153,13 @@
 //   Pattern Tuple: lst/llen = pattern node indices.
 //   Pattern EnumVariant: text = name, lst/llen = arg pattern
 //     node indices.
-//   Item Fn: text = name, ch = public 0/1, a = return type
-//     node (-1 = none), lst/llen = param PAIRS (name `strs`
-//     idx, type node idx), b = body-list start, c = body-list
-//     len, d = type-params start, i0 = type-params len.
+//   Item Fn: text = name, ch = public 0/1 in bit 0 and
+//     `unsafe fn` 0/1 in bit 1 (v3.1.0: ch = pub_flag +
+//     is_unsafe * 2; consumers that need the public flag
+//     must mask with `& 1`), a = return type node (-1 = none),
+//     lst/llen = param PAIRS (name `strs` idx, type node idx),
+//     b = body-list start, c = body-list len, d = type-params
+//     start, i0 = type-params len.
 //   Item Struct: text = name, ch = public, lst/llen = field
 //     PAIRS (name `strs` idx, type node idx), d = type-params
 //     start, i0 = type-params len.
@@ -216,6 +219,25 @@ pub const AST_EXPR_TUPLE: i32 = 19;
 pub const AST_EXPR_CAST: i32 = 20;
 pub const AST_EXPR_TRY: i32 = 21;
 pub const AST_EXPR_RANGE: i32 = 22;
+// v3.1.0 (raw pointers / inline asm): `unsafe { ... }` is a
+// distinct expression (lst/llen = stmts, like Block) so the
+// checkers and IR can see the unsafe region; `&raw const/mut
+// place` (ch = mutable 0/1, a = place); `asm!(...)`
+// (text = template `strs` idx, lst/llen = operand node
+// indices, c = options list start in `children`, d = options
+// list length — options are `strs` indices).
+pub const AST_EXPR_UNSAFE_BLOCK: i32 = 23;
+pub const AST_EXPR_RAW_ADDR: i32 = 24;
+pub const AST_EXPR_ASM: i32 = 25;
+// v3.1.0: one `asm!` operand node (i0 = operand kind:
+// 0 = in, 1 = out, 2 = inout, 3 = const; text = register
+// name `strs` idx, or -1 for `reg` / `const`; a = value or
+// place expression node).
+pub const AST_ASM_OPERAND: i32 = 500;
+pub const AST_ASM_IN: i32 = 0;
+pub const AST_ASM_OUT: i32 = 1;
+pub const AST_ASM_INOUT: i32 = 2;
+pub const AST_ASM_CONST: i32 = 3;
 
 // Stmt kind codes.
 pub const AST_STMT_LET: i32 = 100;
@@ -237,6 +259,9 @@ pub const AST_TYPE_REF: i32 = 202;
 pub const AST_TYPE_ARRAY: i32 = 203;
 pub const AST_TYPE_SLICE: i32 = 204;
 pub const AST_TYPE_TUPLE: i32 = 205;
+// v3.1.0: raw pointer type `*const T` / `*mut T` (ch = mutable
+// 0/1, a = inner type node).
+pub const AST_TYPE_RAWPTR: i32 = 206;
 
 // Pattern kind codes.
 pub const AST_PAT_WILDCARD: i32 = 300;
@@ -513,6 +538,10 @@ pub fn ast_kind_name(kind: i32) -> String {
         20 => { return "Cast".to_string(); },
         21 => { return "Try".to_string(); },
         22 => { return "Range".to_string(); },
+        23 => { return "UnsafeBlock".to_string(); },
+        24 => { return "RawAddr".to_string(); },
+        25 => { return "Asm".to_string(); },
+        500 => { return "AsmOperand".to_string(); },
         100 => { return "Let".to_string(); },
         101 => { return "Return".to_string(); },
         102 => { return "Break".to_string(); },
@@ -525,6 +554,7 @@ pub fn ast_kind_name(kind: i32) -> String {
         203 => { return "Array".to_string(); },
         204 => { return "Slice".to_string(); },
         205 => { return "TupleType".to_string(); },
+        206 => { return "RawPtr".to_string(); },
         300 => { return "Wildcard".to_string(); },
         301 => { return "PatIdent".to_string(); },
         302 => { return "PatInt".to_string(); },
@@ -587,6 +617,14 @@ pub fn ast_type_to_string(r: &ParseResult, ty: i32) -> String {
             return format!("&mut {}", inner_s);
         }
         return format!("&{}", inner_s);
+    }
+    if kind == AST_TYPE_RAWPTR {
+        let inner = ast_a(&r.nodes, ty);
+        let inner_s = ast_type_to_string(r, inner);
+        if ast_ch(&r.nodes, ty) == 1 {
+            return format!("*mut {}", inner_s);
+        }
+        return format!("*const {}", inner_s);
     }
     if kind == AST_TYPE_ARRAY {
         let inner = ast_a(&r.nodes, ty);
@@ -651,6 +689,14 @@ pub fn ast_type_mangle(r: &ParseResult, ty: i32) -> String {
             return format!("refmut_{}", inner_s);
         }
         return format!("ref_{}", inner_s);
+    }
+    if kind == AST_TYPE_RAWPTR {
+        let inner = ast_a(&r.nodes, ty);
+        let inner_s = ast_type_mangle(r, inner);
+        if ast_ch(&r.nodes, ty) == 1 {
+            return format!("rawmut_{}", inner_s);
+        }
+        return format!("rawconst_{}", inner_s);
     }
     if kind == AST_TYPE_ARRAY {
         let inner = ast_a(&r.nodes, ty);

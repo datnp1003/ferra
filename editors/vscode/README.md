@@ -1,7 +1,7 @@
 # Ferra for VS Code
 
 Language support for [Ferra](https://github.com/datnp1003/ferra) — a memory-safe,
-compiled programming language. Version 2.1.0, matching Ferra 2.1.0.
+compiled programming language. Version 3.1.0, matching Ferra 3.1.0.
 
 ## What it provides
 
@@ -27,7 +27,7 @@ compiled programming language. Version 2.1.0, matching Ferra 2.1.0.
 
 ## Prerequisites
 
-A Ferra compiler binary, version 2.1.0 or later, providing the `lsp`, `fmt`,
+A Ferra compiler binary, version 3.1.0 or later, providing the `lsp`, `fmt`,
 `run` and `check` subcommands. Either:
 
 - put `ferra` on your `PATH`, or

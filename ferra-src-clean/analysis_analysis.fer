@@ -1,7 +1,7 @@
 // analysis/analysis.fer
 //
-// The symbol index for `ferra lsp` (LSP-FMT.md §2.5–§2.6,
-// §3.3, PORT-LSP-FMT.md G15–G16).
+// The symbol index for `ferra lsp` (docs/design/LSP-FMT.md §2.5–§2.6,
+// §3.3, docs/self-hosting/PORT-LSP-FMT.md G15–G16).
 //
 // DESIGN — AST WALK, NOT CHECKER RECORDING: the Rust server
 // builds its index from `ProgramInfo.locals` / `method_calls`
@@ -2404,7 +2404,7 @@ pub fn analysis_resolve_at(a: &Analysis, file: &str, text: &str, line: i32, col:
         return analysis_resolution_none();
     }
     // Copy the word out of the struct first: taking `&` of a
-    // struct field miscompiles (PORT-V2.0 P1).
+    // struct field miscompiles (docs/self-hosting/PORT-V2.0.md P1).
     let word = format!("{}", w.word);
     let lt = analysis_line_text(text, line);
     let n = lt.len();

@@ -52,6 +52,7 @@
 // `tests/hashmap.fer` by construction.
 
 mod codegen_x86;
+mod codegen_asm;
 mod codegen_elf;
 mod codegen_runtime;
 mod ir_ir;
@@ -283,7 +284,7 @@ pub fn codegen_build_rodata(strs: &Vec<String>, rodata: &mut Vec<i32>, data_name
     data_names.push("ferra_arena_end".to_string());
     data_off.push(argc_off + 40);
     // One more writable quad for the allocator lock
-    // (NET.md §7 Q16): `ferra_alloc_lock` (0 = free),
+    // (docs/design/NET.md §7 Q16): `ferra_alloc_lock` (0 = free),
     // written by `ferra_alloc` / `ferra_free`. It lives in
     // the same writable tail and starts zeroed.
     data_names.push("ferra_alloc_lock".to_string());
@@ -293,6 +294,55 @@ pub fn codegen_build_rodata(strs: &Vec<String>, rodata: &mut Vec<i32>, data_name
         rodata.push(0);
         z += 1;
     }
+}
+
+// Build `.rodata` for a freestanding program: length-prefixed
+// interned strings (8-aligned, labels `.LstrN`), then the
+// nine fixed runtime messages as bare bytes, then the
+// `.data` entries (48 bytes: `ferra_heap_cur` @ 0,
+// `__ferra_boot_info` @ 8, `__ferra_panic_info` @ 16).
+// Mirrors `build_rodata_freestanding` in `src/elf.rs`.
+// `data_names`/`data_off` are the `.rodata` symbols;
+// `data2_names`/`data2_off` are the `.data` symbols (their
+// offsets are relative to `.data`, not `.rodata`).
+pub fn codegen_build_rodata_freestanding(strs: &Vec<String>, rodata: &mut Vec<i32>, data_names: &mut Vec<String>, data_off: &mut Vec<i32>, data2_names: &mut Vec<String>, data2_off: &mut Vec<i32>) {
+    let mut i = 0;
+    while i < strs.len() {
+        let s = format!("{}", strs[i]);
+        codegen_rodata_lenpref(&mut *rodata, &s);
+        let label = format!(".Lstr{}", i);
+        codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &label);
+        let idx = data_off.len() - 1;
+        data_off[idx] = data_off[idx] - s.len();
+        i += 1;
+    }
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_true");
+    codegen_rodata_str(&mut *rodata, "true");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_false");
+    codegen_rodata_str(&mut *rodata, "false");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_nl");
+    codegen_rodata_str(&mut *rodata, "\n");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_divzero");
+    codegen_rodata_str(&mut *rodata, "attempt to divide by zero\n");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_index");
+    codegen_rodata_str(&mut *rodata, "index out of bounds\n");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_oom");
+    codegen_rodata_str(&mut *rodata, "out of memory\n");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_chan_closed");
+    codegen_rodata_str(&mut *rodata, "send on closed channel\n");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_chan_cap");
+    codegen_rodata_str(&mut *rodata, "channel capacity must be positive\n");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_net_utf8_err");
+    codegen_rodata_str(&mut *rodata, "invalid utf-8");
+    // `.data` (mutable runtime state): `ferra_heap_cur` (8,
+    // initialised to `__ferra_heap_start` after layout),
+    // `__ferra_boot_info` (8), `__ferra_panic_info` (32).
+    data2_names.push("ferra_heap_cur".to_string());
+    data2_off.push(0);
+    data2_names.push("__ferra_boot_info".to_string());
+    data2_off.push(8);
+    data2_names.push("__ferra_panic_info".to_string());
+    data2_off.push(16);
 }
 
 // ---------- calls ----------
@@ -504,7 +554,7 @@ pub fn codegen_emit_bin(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32
 // Emit one IR instruction row. `f` is the function index
 // (labels are per-function). `strs` is the program's
 // string table (for `PrintLit` lengths).
-pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, f: i32, row: i32) {
+pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, asm_strs: &Vec<String>, f: i32, row: i32, cerr: &mut Vec<String>) {
     let kind = ir_ins_kind(ins, row);
     let dest = ir_ins_dest(ins, row);
     let a = ir_ins_a(ins, row);
@@ -599,6 +649,43 @@ pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i
         x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
         x86_mov_slot_to_reg(&mut *code, b, X86_RCX);
         x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RAX, 0);
+        return;
+    }
+    // v3.1.0: sized load/store through a raw pointer
+    // (`*p` / `p.read()` on a narrow scalar).
+    if kind == IR_LOADSIZED {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_load_sized_reg(&mut *code, X86_RAX, b, c);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_STORESIZED {
+        x86_mov_slot_to_reg(&mut *code, b, X86_RCX);
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_store_sized_reg(&mut *code, X86_RAX, X86_RCX, c);
+        return;
+    }
+    // v3.1.0: volatile load/store — exactly one `mov` of the
+    // right width at this program point, never folded, no
+    // `lock` prefix, no fence (docs/design/V3.1.md §4.2/§4.4).
+    if kind == IR_VOLATILELOAD {
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_load_sized_reg(&mut *code, X86_RAX, b, c);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if kind == IR_VOLATILESTORE {
+        x86_mov_slot_to_reg(&mut *code, b, X86_RCX);
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_store_sized_reg(&mut *code, X86_RAX, X86_RCX, c);
+        return;
+    }
+    // v3.1.0: inline asm — the whitelist encoder in
+    // `codegen_asm.fer`.
+    if kind == IR_ASM {
+        let lst = ir_ins_lst(ins, row);
+        let llen = ir_ins_llen(ins, row);
+        codegen_emit_asm(&mut *code, &*asm_strs, &*ich, lst, llen, a, b, c, &mut *cerr);
         return;
     }
     if kind == IR_LOADOFF {
@@ -909,7 +996,7 @@ pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i
 // 16(%rbp), 24(%rbp), ...), the hidden out-pointer for a
 // struct/tuple return (extra last argument, after all
 // declared parameters — B0a ABI), then every instruction.
-pub fn codegen_emit_fn(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, fn_names: &Vec<String>, fn_meta: &Vec<i32>, fnch: &Vec<i32>, f: i32) {
+pub fn codegen_emit_fn(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, asm_strs: &Vec<String>, fn_names: &Vec<String>, fn_meta: &Vec<i32>, fnch: &Vec<i32>, f: i32, cerr: &mut Vec<String>) {
     let name = format!("{}", fn_names[f]);
     let base = f * IR_FN_STRIDE;
     let ret_ptr = fn_meta[base + 1];
@@ -956,7 +1043,7 @@ pub fn codegen_emit_fn(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>
     let mut j = 0;
     while j < ins_len {
         let row = ins_start + j;
-        codegen_emit_instr(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *labf, &mut *labi, &mut *labo, &*ins, &*ich, &*call_names, &*strs, f, row);
+        codegen_emit_instr(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *labf, &mut *labi, &mut *labo, &*ins, &*ich, &*call_names, &*strs, &*asm_strs, f, row, &mut *cerr);
         j += 1;
     }
 }
@@ -991,6 +1078,7 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
     let irch: Vec<i32> = ir_opt_copy_i32(&prog.irch);
     let iss: Vec<String> = ir_opt_copy_str(&prog.iss);
     let strs: Vec<String> = ir_opt_copy_str(&prog.strs);
+    let asm_strs: Vec<String> = ir_opt_copy_str(&prog.asm_strs);
     // `irt`/`irch`/`iss`/`fn_strs` are part of the IR but
     // codegen needs no type information (STRUCTURE.md
     // §2.8); they are copied here only so the program is
@@ -1014,7 +1102,7 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
     let mut ri = 0;
     while ri < ir_ins_count(&ins) {
         let k = ir_ins_kind(&ins, ri);
-        if k < 0 || k > IR_FNADDR {
+        if k < 0 || k > IR_ASM {
             let msg = format!("unsupported IR instruction kind {}", k);
             return codegen_result_err(msg, "".to_string(), 0, 1);
         }
@@ -1050,10 +1138,14 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
     x86_rr(&mut code, 137, -1, X86_RAX, X86_RDI);
     x86_mov_imm32_reg(&mut code, X86_RAX, 231);
     x86_syscall(&mut code);
+    let mut cerr: Vec<String> = Vec::new();
     let mut f = 0;
     while f < fn_names.len() {
-        codegen_emit_fn(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &fn_names, &fn_meta, &fnch, f);
+        codegen_emit_fn(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &asm_strs, &fn_names, &fn_meta, &fnch, f, &mut cerr);
         f += 1;
+    }
+    if cerr.len() > 0 {
+        return codegen_result_err(cerr[0].clone(), "".to_string(), 0, 1);
     }
     runtime_emit(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut ln, &mut lo);
     codegen_build_rodata(&strs, &mut rodata, &mut data_names, &mut data_off);
@@ -1077,6 +1169,256 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
         return codegen_result_err(msg, "".to_string(), 0, 1);
     }
     let image = elf_write(&code, &rodata);
+    // Keep the copied-but-unused arenas referenced so a
+    // reader can see the whole program was materialised.
+    let _check = irt.len() + irch.len() + iss.len() + fn_strs.len();
+    if _check < 0 {
+        return codegen_result_err("internal error: negative arena size".to_string(), "".to_string(), 0, 1);
+    }
+    return codegen_result_ok(image);
+}
+
+// ---------- v3.1.0 freestanding emitter ----------
+//
+// Emit a freestanding ELF: one PT_LOAD segment (RWE),
+// `.bss` for the stack reservation, a generated `_start`
+// that sets `%rsp = __ferra_stack_top` and calls main,
+// a bump allocator, panic-to-halt. Mirrors
+// `emit_program_freestanding` / `finish_freestanding` in
+// `src/elf.rs` (docs/design/V3.1.md §6).
+//
+// `text_base`: load address of `.text` (default 0x100000).
+// `multiboot`: 1 to emit a Multiboot2 header at the start
+// of `.text`. `heap_size` / `stack_size`: heap/stack
+// reservation sizes. `entry_opt`: "" for the default
+// (`_start` when `fn main` exists, else `kernel_main`),
+// or an explicit ENTRY name. `heap_start_opt`: -1 for the
+// default (just above the stack) or an explicit address.
+pub fn codegen_emit_freestanding(prog: &IrProgram, text_base: i32, multiboot: i32, heap_size: i32, stack_size: i32, entry_opt: &str, heap_start_opt: i32) -> CodegenResult {
+    let fn_names: Vec<String> = ir_opt_copy_str(&prog.fn_names);
+    let fn_meta: Vec<i32> = ir_opt_copy_i32(&prog.fn_meta);
+    let fnch: Vec<i32> = ir_opt_copy_i32(&prog.fnch);
+    let fn_strs: Vec<String> = ir_opt_copy_str(&prog.fn_strs);
+    let ins: Vec<i32> = ir_opt_copy_i32(&prog.ins);
+    let ich: Vec<i32> = ir_opt_copy_i32(&prog.ich);
+    let call_names: Vec<String> = ir_opt_copy_str(&prog.call_names);
+    let irt: Vec<i32> = ir_opt_copy_i32(&prog.irt);
+    let irch: Vec<i32> = ir_opt_copy_i32(&prog.irch);
+    let iss: Vec<String> = ir_opt_copy_str(&prog.iss);
+    let strs: Vec<String> = ir_opt_copy_str(&prog.strs);
+    let asm_strs: Vec<String> = ir_opt_copy_str(&prog.asm_strs);
+    // Entry selection (mirrors `emit_program_freestanding`).
+    let mut has_main = 0;
+    let mut has_kernel_main = 0;
+    let mut fi = 0;
+    while fi < fn_names.len() {
+        if fn_names[fi] == "main" {
+            has_main = 1;
+        }
+        if fn_names[fi] == "kernel_main" {
+            has_kernel_main = 1;
+        }
+        fi += 1;
+    }
+    let mut entry = String::from("");
+    if entry_opt == "" {
+        if has_main == 1 {
+            entry = String::from("_start");
+        } else if has_kernel_main == 1 {
+            entry = String::from("kernel_main");
+        } else {
+            return codegen_result_err("freestanding program has no entry point: define fn main() or fn kernel_main()".to_string(), "".to_string(), 0, 1);
+        }
+    } else if entry_opt == "_start" {
+        if has_main == 0 {
+            return codegen_result_err("linker script sets ENTRY(_start) but the program defines no fn main()".to_string(), "".to_string(), 0, 1);
+        }
+        entry = String::from("_start");
+    } else if entry_opt == "kernel_main" {
+        if has_kernel_main == 0 {
+            return codegen_result_err("linker script sets ENTRY(kernel_main) but the program defines no fn kernel_main()".to_string(), "".to_string(), 0, 1);
+        }
+        entry = String::from("kernel_main");
+    } else {
+        let msg = format!("linker script: ENTRY must be _start or kernel_main, not '{}'", entry_opt);
+        return codegen_result_err(msg, "".to_string(), 0, 1);
+    }
+    // Validate instruction kinds up front, as in the hosted
+    // emitter.
+    let mut ri = 0;
+    while ri < ir_ins_count(&ins) {
+        let k = ir_ins_kind(&ins, ri);
+        if k < 0 || k > IR_ASM {
+            let msg = format!("unsupported IR instruction kind {}", k);
+            return codegen_result_err(msg, "".to_string(), 0, 1);
+        }
+        ri += 1;
+    }
+    let mut code: Vec<i32> = Vec::new();
+    let mut fp: Vec<i32> = Vec::new();
+    let mut fk: Vec<i32> = Vec::new();
+    let mut fnm: Vec<String> = Vec::new();
+    let mut ff: Vec<i32> = Vec::new();
+    let mut fl: Vec<i32> = Vec::new();
+    let mut sn: Vec<String> = Vec::new();
+    let mut so: Vec<i32> = Vec::new();
+    let mut labf: Vec<i32> = Vec::new();
+    let mut labi: Vec<i32> = Vec::new();
+    let mut labo: Vec<i32> = Vec::new();
+    let mut ln: Vec<String> = Vec::new();
+    let mut lo: Vec<i32> = Vec::new();
+    let mut abs_pos: Vec<i32> = Vec::new();
+    let mut abs_name: Vec<String> = Vec::new();
+    let mut rodata: Vec<i32> = Vec::new();
+    let mut data_names: Vec<String> = Vec::new();
+    let mut data_off: Vec<i32> = Vec::new();
+    let mut data2_names: Vec<String> = Vec::new();
+    let mut data2_off: Vec<i32> = Vec::new();
+    // Multiboot2 header: 60 zero bytes at the start of
+    // `.text`, patched after layout (see below).
+    if multiboot == 1 {
+        let mut z = 0;
+        while z < 60 {
+            code.push(0);
+            z += 1;
+        }
+    }
+    // `_start`: save the Multiboot2 info pointer (`%rbx`)
+    // into `__ferra_boot_info` (or zero it without a boot
+    // method), set `%rsp = __ferra_stack_top`, `cld`,
+    // call main, halt.
+    if entry == "_start" {
+        x86_sym_add(&mut sn, &mut so, &code, "_start");
+        if multiboot == 1 {
+            x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RBX, "__ferra_boot_info");
+        } else {
+            x86_mov_imm64_reg(&mut code, X86_RAX, 0);
+            x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "__ferra_boot_info");
+        }
+        x86_movabs_sym(&mut code, &mut abs_pos, &mut abs_name, X86_RSP, "__ferra_stack_top");
+        x86_b(&mut code, 252);
+        x86_call_sym(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, "main");
+        runtime_halt(&mut code);
+    }
+    let mut cerr: Vec<String> = Vec::new();
+    let mut f = 0;
+    while f < fn_names.len() {
+        codegen_emit_fn(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &asm_strs, &fn_names, &fn_meta, &fnch, f, &mut cerr);
+        f += 1;
+    }
+    if cerr.len() > 0 {
+        return codegen_result_err(cerr[0].clone(), "".to_string(), 0, 1);
+    }
+    runtime_emit_freestanding(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut ln, &mut lo, &mut abs_pos, &mut abs_name);
+    codegen_build_rodata_freestanding(&strs, &mut rodata, &mut data_names, &mut data_off, &mut data2_names, &mut data2_off);
+    // Layout: `.text` at `text_base` (file offset 0x80, as
+    // in the hosted writer), then `.rodata`, then `.data`,
+    // then `.bss` (the stack reservation, NOBITS), then
+    // the heap.
+    let text_vaddr = text_base;
+    while rodata.len() % 8 != 0 {
+        rodata.push(0);
+    }
+    let rodata_vaddr = text_vaddr + code.len();
+    let data_vaddr = rodata_vaddr + rodata.len();
+    let bss_vaddr = data_vaddr + 48;
+    let stack_top = bss_vaddr + stack_size;
+    let mut heap_start = heap_start_opt;
+    if heap_start < 0 {
+        heap_start = stack_top;
+    }
+    let heap_end = heap_start + heap_size;
+    // `.data`: `ferra_heap_cur` = `__ferra_heap_start`.
+    let mut data_buf: Vec<i32> = Vec::new();
+    let mut z = 0;
+    while z < 48 {
+        data_buf.push(0);
+        z += 1;
+    }
+    x86_put_u64_at(&mut data_buf, 0, heap_start);
+    // One merged data table for the fixup resolver: the
+    // `.rodata` symbols at their rodata offsets, the
+    // `.data` symbols at rodata.len() + their `.data`
+    // offset — so the existing `x86_patch_fixups` resolves
+    // them unchanged with `data_vaddr = rodata_vaddr`.
+    let mut m_names: Vec<String> = Vec::new();
+    let mut m_off: Vec<i32> = Vec::new();
+    let mut mi = 0;
+    while mi < data_names.len() {
+        m_names.push(data_names[mi].clone());
+        m_off.push(data_off[mi]);
+        mi += 1;
+    }
+    let mut mj = 0;
+    while mj < data2_names.len() {
+        m_names.push(data2_names[mj].clone());
+        m_off.push(rodata.len() + data2_off[mj]);
+        mj += 1;
+    }
+    let bad = x86_patch_fixups(&mut code, &fp, &fk, &fnm, &ff, &fl, &sn, &so, &labf, &labi, &labo, &ln, &lo, &m_names, &m_off, text_vaddr, rodata_vaddr);
+    if bad > 0 {
+        let idx = bad - 1;
+        let k = fk[idx];
+        let nm = format!("{}", fnm[idx]);
+        let mut msg = format!("internal error: unresolved code symbol `{}`", nm);
+        if k == X86_FX_DATA {
+            msg = format!("internal error: unresolved data symbol `{}`", nm);
+        }
+        if k == X86_FX_LABEL {
+            msg = format!("internal error: unresolved label L{} in function {}", fl[idx], ff[idx]);
+        }
+        if k == X86_FX_LOCAL {
+            msg = format!("internal error: unresolved local label `{}`", nm);
+        }
+        return codegen_result_err(msg, "".to_string(), 0, 1);
+    }
+    // Absolute-symbol fixups (`__ferra_heap_start` /
+    // `__ferra_heap_end` / `__ferra_stack_top`).
+    let mut ai = 0;
+    while ai < abs_pos.len() {
+        let nm = format!("{}", abs_name[ai]);
+        let mut v = 0;
+        if nm == "__ferra_heap_start" {
+            v = heap_start;
+        } else if nm == "__ferra_heap_end" {
+            v = heap_end;
+        } else if nm == "__ferra_stack_top" {
+            v = stack_top;
+        } else {
+            let msg = format!("internal error: unresolved absolute symbol `{}`", nm);
+            return codegen_result_err(msg, "".to_string(), 0, 1);
+        }
+        x86_put_u64_at(&mut code, abs_pos[ai], v);
+        ai += 1;
+    }
+    // The entry point's address.
+    let entry_off = x86_sym_find(&sn, &so, &entry);
+    if entry_off < 0 {
+        let msg = format!("internal error: unresolved entry symbol `{}`", entry);
+        return codegen_result_err(msg, "".to_string(), 0, 1);
+    }
+    let entry_vaddr = text_vaddr + entry_off;
+    // Multiboot2 header patch (docs/design/V3.1.md §1.6): magic, arch,
+    // length, checksum, address tag, entry-address tag,
+    // end tag. Magic 0xE85250D6 is -397258538 as `i32`;
+    // checksum = 0 - (magic + 0 + 60) = 397258478.
+    if multiboot == 1 {
+        elf_put_u32(&mut code, 0, -397258538);
+        elf_put_u32(&mut code, 4, 0);
+        elf_put_u32(&mut code, 8, 60);
+        elf_put_u32(&mut code, 12, 397258478);
+        elf_put_u32(&mut code, 16, 2);
+        elf_put_u32(&mut code, 20, 24);
+        elf_put_u32(&mut code, 24, text_vaddr);
+        elf_put_u32(&mut code, 28, text_vaddr - 128);
+        elf_put_u32(&mut code, 32, data_vaddr + 48);
+        elf_put_u32(&mut code, 36, bss_vaddr + stack_size);
+        elf_put_u32(&mut code, 40, 3);
+        elf_put_u32(&mut code, 44, 12);
+        elf_put_u32(&mut code, 48, entry_vaddr);
+        elf_put_u32(&mut code, 56, 8);
+    }
+    let image = elf_write_freestanding(&code, &rodata, &data_buf, text_base, stack_size, heap_size, heap_start, text_vaddr, rodata_vaddr, data_vaddr, bss_vaddr, entry_vaddr, &entry, &sn, &so);
     // Keep the copied-but-unused arenas referenced so a
     // reader can see the whole program was materialised.
     let _check = irt.len() + irch.len() + iss.len() + fn_strs.len();

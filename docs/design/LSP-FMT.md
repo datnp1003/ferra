@@ -320,7 +320,7 @@ the file still parses.
 | Numeric literal spellings | byte-identical (`1_000`, `0x` forms if any, suffixes `5u64`, `2.0f32`) | A literal's spelling is the author's; normalizing it adds no readability and risks changing the value's type. |
 | Identifier names | untouched | Renaming is not formatting. |
 | Item order, statement order | untouched | Re-ordering is a refactoring, not formatting. |
-| `ferra.toml` / `ferra.lock` | never touched by `ferra fmt` | They are TOML, not Ferra source; `ferra add` already owns the manifest's formatting (§2.4 of V2.0.md). |
+| `ferra.toml` / `ferra.lock` | never touched by `ferra fmt` | They are TOML, not Ferra source; `ferra add` already owns the manifest's formatting (§2.4 of docs/design/V2.0.md). |
 
 ### 1.10 Idempotency — the formatter's core invariant
 
@@ -807,7 +807,7 @@ Sources of symbols, in order:
    `Const`, and every method inside an `Impl` (recorded after
    `expand`, so trait methods resolve to their `impl Trait for
    Type` site). Display names come from
-   `Program::display_names` in project mode (§5.2 of V2.0.md).
+   `Program::display_names` in project mode (§5.2 of docs/design/V2.0.md).
 2. **Local bindings**, recorded by the type checker while it
    walks each function body (§6.4): every `let` / `let mut` /
    `let (a, b)` binding and every parameter, with its type
@@ -1264,7 +1264,7 @@ a file when `None`), so CLI output is unchanged.
 7. **LSP server (§2, §3.2, §3.3, §4.2).** `src/lsp.rs`: stdio
    loop, document store, the nine messages in §2.2, the check
    pipeline. Scripted session tests (§5.2).
-8. **Docs + gates.** Update SPEC.md (§1 non-goals: LSP and
+8. **Docs + gates.** Update docs/SPEC.md (§1 non-goals: LSP and
    formatter are no longer future work), README.md (add `ferra
    fmt` / `ferra lsp` to the command list), `.agents/plan.md`
    (verified state, new test count), `docs/INDEX.md` (this

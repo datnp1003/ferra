@@ -1,7 +1,11 @@
 # Ferra — Project Plan
 
 Living plan for the Ferra programming language. All docs in English.
-Updated: 2026-12-10. Current version: **3.0.0** (SPEC v3.0).
+Updated: 2026-12-10. Current version: **3.1.0** (SPEC v3.1).
+v3.0.0 was released 2026-12-10 (std::net, HTTP library, macOS ARM64,
+fmt/lsp port, allocator lock fix); v3.1.0 adds freestanding mode, raw
+pointers, inline asm and `volatile` (implemented 2026-12-10, not yet
+released — see below).
 
 ## What Ferra is
 
@@ -17,15 +21,41 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   green, port-stage2 == port-stage3 (3,518,839 bytes, `ferra 3.0.0`), binary
   `ferra-3.0.0-linux-x86_64` SHA-256 `155ec334…b538b9c8`.
 
-- `cargo test`: **411/411 pass** in the unit binary + 7/7 in
-  `tests/http_e2e.rs` + 9/9 in `tests/lsp_sessions.rs` (427
-  total, measured 2026-12-10; the unit-binary count includes
-  tests added by parallel coordinators since the 383 baseline:
-  LSP/formatter port, macOS ARM64, plus the two
-  `e2e_threads_alloc` tests from the allocator-lock fix)
-- `ferra --version`: `ferra 3.0.0`
+- `cargo test`: **438/438 pass** in the unit binary + 7/7 in
+  `tests/http_e2e.rs` + 9/9 in `tests/lsp_sessions.rs` (454
+  total, measured 2026-12-10 after the v3.1.0 Rust-compiler
+  implementation; baseline before v3.1.0 was 431)
+- v3.1.0 (Rust compiler + Ferra-written compiler port, 2026-12-10;
+- v3.0 (Rust compiler + Ferra-written compiler port, 2026-12-10;
+  not yet released (see below):
+  freestanding mode (`--target freestanding-x86_64`,
+  `freestanding = true`, `--boot multiboot2`,
+  `--linker-script` subset, hosted-only items as compile
+  errors), raw pointers (`*const T` / `*mut T`, `&raw`,
+  `Box::into_raw` / `from_raw`, `unsafe fn`), inline asm
+  (`asm!`, placeholders, in/out/inout, options,
+  direct-emitter whitelist), `volatile`
+  (`read_volatile` / `write_volatile`), OS-free runtime
+  (single `PT_LOAD` RWE ELF, `.bss` 64 KiB stack, 16 MiB bump
+  heap, generated `_start`, `ferra_boot_info()`,
+  panic-to-halt, no `syscall`/`int 0x80` in `.text`).
+  Gates measured 2026-12-10: fib 55, wc 4 13 75,
+  threads_alloc `22000 22000` (both emitters), threads spawn
+  5050, mutex 4000, channels mpsc 1000, pipeline 110,
+  package wc 4 13 75, `ferra fmt --check` clean on all 25 new
+  v3.0 fixtures, freestanding hello/VGA/heap build in both
+  emitters with structural ELF checks (entry, sections,
+  symbols, Multiboot2 header, no-syscall scan) passing in
+  Rust tests. **QEMU boot is unverified** — QEMU is not
+  installed on this host; that gate is Dat's manual step.
+  Deviations from docs/design/V3.1.md as designed are recorded in
+  docs/design/V3.1.md §14 (IR `RawPtr` spelling, 60-byte Multiboot2
+  header, asm-path `load_addr`, stack-array layout, `as`
+  precedence, contextual `&raw`, asm whitelist subset).
+  docs/SPEC.md is v3.1.
+- `ferra --version`: `ferra 3.1.0`
 - HTTP library + example server (docs/design/NET.md §2 + §3, 2026-12-10,
-  unreleased): Ferra package `packages/http/` — `Request` /
+  released in v3.0.0): Ferra package `packages/http/` — `Request` /
   `Response` structs (`HashMap<String, String>` headers,
   lower-cased keys), `read_request` / `parse_request` with the
   8 KiB header cap and 1 MiB body cap (→ 413), hand-rolled
@@ -169,6 +199,25 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   56/56; v1.2/v1.3 port-stage2 vs port-stage3 byte-identical,
   2,236,272 bytes, drivers 308 passed + 2 documented
   differences.)
+- v3.1.0 port to the Ferra-written compiler (see `docs/self-hosting/PORT-V3.1.md`,
+  done and verified 2026-12-10, local commits `85d7890` +
+  `92ca5c1` + `78688b3` + `54b07e6` + `60d4a90`): re-bootstrap
+  port-stage1 (3,994,356 bytes) → port-stage2 (29.9 s) →
+  port-stage3 (28.4 s); port-stage2 vs port-stage3
+  byte-identical (3,991,597 bytes), both `ferra 3.0.0` (version
+  strings were 3.0.0 at port time; re-versioned to 3.1.0 after
+  the v3.0.0 release collision — see below).
+  Freestanding hello/VGA/heap ELFs byte-identical under the
+  Rust compiler and port-stage3 (13,267 / 13,043 / 13,579
+  bytes); hosted gates under port-stage3: fib 55, wc 4 13 75,
+  spawn 5050, mutex 4000, mpsc 1000, pipeline 110, threads_alloc
+  `22000 22000`, package wc 4 13 75, driver 94/94, e2e 59/59,
+  LSP 60/60. Two bugs fixed in the port (both with regression
+  tests): `IR_PRINTLIT` not remapped by `ir_split_asm_strs`
+  (a `println!` after `asm!` printed the wrong string), and a
+  pre-existing AST/IR binop-code confusion in the lowering
+  const fold (`1792 | 65` folded as `1792 << 65` = 3584).
+  QEMU boot remains unverified (no QEMU on this host).
 - v2.0 port to the Ferra-written compiler (see `docs/self-hosting/PORT-V2.0.md`):
   P0 DONE (three new std functions + docs/SPEC.md:289 fix, verified
   2026-12-09), P1 DONE (manifest model + TOML-subset parser,
@@ -213,8 +262,9 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 - RAM: compiling large files peaks at **213 MB RSS** (was ~2.05 GB) —
   slab/arena allocator, see `docs/design/RAM-OPT.md`; test-driver `check` 3.3 s
   (Rust compiler: ~61 MB, 1.5 s)
-- GitHub: `datnp1003/ferra`, `main` at `b70bbd4f3e77011b404b04653b4e8ad7078f88f2` (v2.1.0 bump, pushed 2026-12-10).
-  Local HEAD: `d66b0b4` (v2.1.0 version bump, no feature changes).
+- GitHub: `datnp1003/ferra`, `main` at `cd46c8f` (v2.1.0 release, pushed 2026-12-10).
+  Local HEAD: `32107f2` (v3.0.0 version bump + release prep, 2026-12-10 —
+  superseded by the v3.0.0 release collision; see below).
   v2.0 commits: `708c6e4` (phases 1–3), `252685d` (phase 4),
   `cb2a09f` (phase 5), `a8b1785` (phase 6), `3abeb66` (phases 7–8),
   `cd7ac61` (LSP + formatter).
@@ -233,15 +283,38 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 - Release v2.1.0: **prepared from HEAD `d66b0b4`** (`docs/releases/RELEASE-v2.1.0.md`,
   binary `release/ferra-2.1.0-linux-x86_64`, 3,633,328 bytes, SHA-256
   `cd1b3ce4ae29fe936322c73ae8e2b0c13aa08576561f13441d063e01633883c2`,
-  `cargo test` 338/338, all gates green 2026-12-10), **not published**
-  — Dat must tag v2.1.0 and create the release manually, and upload
-  the binary + SHA256SUMS so the installer can fetch it.
+  `cargo test` 338/338, all gates green 2026-12-10), **published by
+  Dat on 2026-12-10** (tag v2.1.0 + binary + SHA256SUMS on GitHub).
 - Release v2.0.0: **skipped by Dat's decision** (2026-12-10) — no
   separate v2.0.0 release; v2.1.0 is the first published release
   after v1.3.0. The v2.0.0 preps (commit `37189d2`, binary SHA-256
   starting `868692f8…`, and commit `658118f`, 274 tests, binary
   SHA-256 starting `b6663f7f…`) are superseded — do not use those
   binaries or tag `37189d2` / `658118f`.
+- v3.0.0: **published by Dat on 2026-12-10** (tag v3.0.0 + binary +
+  SHA256SUMS on GitHub, built from his tree `fec41d8d0` +
+  `7ca6dee03`): std::net, HTTP library, macOS ARM64, fmt/lsp port,
+  allocator lock fix. Binary `release/ferra-3.0.0-linux-x86_64`,
+  4,304,928 bytes, SHA-256
+  `155ec3348b288f50eb05a8cb0220de69d3f00852344a78b9fd84ebb8b538b9c8`,
+  `cargo test` 431/431. **Version collision, resolved 2026-12-10:**
+  Luna had prepared the same number for different content
+  (freestanding mode, raw pointers, inline asm, `volatile` —
+  local commit `32107f2`, binary SHA-256 `f1e97988…`, `cargo test`
+  454/454). The published release stands; Luna's work was
+  re-versioned to v3.1.0 instead of replacing it (see below).
+- Release v3.1.0: **prepared, not yet published** — freestanding
+  mode, raw pointers, inline asm, `volatile`
+  (`docs/releases/RELEASE-v3.1.0.md`, binary
+  `release/ferra-3.1.0-linux-x86_64`, 4,548,616 bytes, SHA-256
+  `8468905a61ae7ee5372c30025f4bb8dc997cf599f778eacfb8805756d6ea7fd8`,
+  `cargo test` 454/454, re-bootstrap stage2==stage3 byte-identical
+  3,991,701 bytes, all gates green 2026-12-10). Re-versioned from
+  the superseded v3.0.0 prep (`32107f2`); re-bootstrap re-run after
+  the re-versioning (stage1 3,994,460 bytes, stage2/3 3,991,701
+  bytes). **QEMU boot is NOT verified** (no QEMU on the build
+  host); the F0 32-bit Multiboot stub / long-mode switch is still
+  open (docs/design/V3.1.md §10 Q1).
 
 ## Done
 
@@ -286,7 +359,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   v2.0: completion `resolve`, references, rename, formatting via
   LSP, document/workspace symbols, code actions, signature help,
   semantic tokens, incremental sync.
-- `std::net` §1 (2026-12-10, unreleased): socket layer in the Rust
+- `std::net` §1 (2026-12-10, released in v3.0.0): socket layer in the Rust
   compiler only — `TcpListener::bind` / `accept`,
   `TcpStream::connect` / `read_up_to` / `write_all` /
   `write_all_str`, `UdpSocket::bind` / `send_to` / `recv_from`,
@@ -306,7 +379,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   verified end-to-end in the sandbox (EPERM on `sendto` with a
   destination; arguments verified via strace).
 - HTTP library + example server (docs/design/NET.md §2 + §3, 2026-12-10,
-  unreleased): `packages/http/` (`Request` / `Response`,
+  released in v3.0.0): `packages/http/` (`Request` / `Response`,
   `read_request` / `parse_request` out-parameter API,
   `write_response`, minimal JSON) + `packages/hello-server/`
   (127.0.0.1:18080, golden files in `golden/`, byte-exact
@@ -322,6 +395,22 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   Ferra-compiler port. **Fixed 2026-12-10:** smoke parity under
   both emitters (allocator-lock phase 1 — the smoke test runs
   un-ignored in both emitters, docs/design/NET.md §7 Q15 + Q16).
+- v3.1.0 — freestanding mode, raw pointers, inline asm, `volatile`
+  (2026-12-10, `docs/design/V3.1.md` + `docs/self-hosting/PORT-V3.1.md`,
+  not yet released): `--target freestanding-x86_64`, `freestanding = true`,
+  `--boot multiboot2`, `--linker-script` subset, `*const T` /
+  `*mut T`, `&raw`, `Box::into_raw` / `Box::from_raw`,
+  `unsafe fn`, `asm!` (whitelist direct emitter, `--emit-asm`
+  passthrough), `read_volatile` / `write_volatile`, OS-free
+  runtime (single `PT_LOAD` RWE ELF, `.bss` 64 KiB stack, 16 MiB
+  bump heap, generated `_start`, `ferra_boot_info()`,
+  panic-to-halt, no-syscall audit). Ported to the Ferra-written
+  compiler (re-bootstrap stage-2 vs stage-3 byte-identical,
+  3,991,597 bytes at 3.0.0 strings; re-versioned to 3.1.0 after
+  the v3.0.0 release collision — re-bootstrap re-run below).
+  QEMU boot unverified (no QEMU on the host);
+  F0 32-bit Multiboot stub / long-mode switch still open
+  (docs/design/V3.1.md §10 Q1).
 - VS Code extension (`editors/vscode/`): language registration for
   `.fer`, TextMate grammar, the same 12 snippets, LSP client for
   `ferra lsp`, commands for `ferra fmt` / `run` / `check`.
@@ -353,15 +442,16 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
    2026-12-09 and macOS aarch64 done structurally 2026-12-10,
    execution on a real Mac still unverified — Dat's step)
 4. v2.0 — package manager (done; LSP/formatter done, 338/338)
-5. v2.1.0 — version bump only (done; superseded by v3.0.0)
-6. v3.0.0 — std::net, HTTP library, macOS ARM64, fmt/lsp port (done; released 2026-12-10, `docs/releases/RELEASE-v3.0.0.md`)
-5. Libraries (separate, grouped in a monorepo): GUI, web server, network, game
-   — network: `std::net` §1 done (2026-12-10, unreleased); HTTP
+5. v2.1.0 — version bump only (done; release v2.1.0 published by Dat 2026-12-10; superseded by v3.0.0)
+6. v3.0.0 — std::net, HTTP library, macOS ARM64, fmt/lsp port, allocator lock fix (done; released 2026-12-10, `docs/releases/RELEASE-v3.0.0.md`)
+7. v3.1.0 — freestanding mode, raw pointers, inline asm, `volatile` (done in tree, not yet released; QEMU boot unverified)
+8. Libraries (separate, grouped in a monorepo): GUI, web server, network, game
+   — network: `std::net` §1 done (2026-12-10, released in v3.0.0); HTTP
    library + example server (docs/design/NET.md §2) done 2026-12-10
-   (smoke parity fixed 2026-12-10 by the allocator lock,
-   docs/design/NET.md §7 Q15 + Q16; Ferra-compiler port still open)
-6. Long term — freestanding mode, raw pointers, inline asm, so an OS can be
-   written in Ferra
+   (released in v3.0.0; Ferra-compiler port still open)
+9. Long term — FerOS F0–F8 (v3.1.0 freestanding mode done, so an OS can be
+   written in Ferra; F0 next: 32-bit Multiboot stub + long-mode switch,
+   QEMU boot still unverified — Dat's step)
 
 ## Performance numbers (formal benchmark pack — see `docs/BENCHMARK.md`)
 
@@ -434,7 +524,7 @@ and method: `docs/BENCHMARK.md`; raw record: `bench/results.json`.
 - Ferra-written compiler supports v2.0 projects (port P0–P8
   done and verified 2026-12-09: port-stage2 vs port-stage3
   byte-identical, driver suite 94/94, e2e harness 59/59);
-  it reports `ferra 2.1.0`, same as the Rust compiler
+  it reports `ferra 3.0.0`, same as the Rust compiler
 - Package manager (v2.0): path dependencies only (no registry/git),
   no features, no `ferra publish`, no incremental builds, no caching;
   cross-package inherent methods on builtin targets are not callable

@@ -6,7 +6,7 @@
 > `src/resolve.rs`, `src/lockfile.rs`, project loader in
 > `src/modules.rs`, project CLI in `src/main.rs`; SPEC v2.0 §8.1).
 > All docs in English. Nothing committed, nothing pushed to GitHub.
-> `RELEASE-v2.0.md`, `release/` binaries, `FEROS.md` (untracked),
+> `docs/releases/RELEASE-v2.0.md`, `release/` binaries, `docs/design/FEROS.md` (untracked),
 > and `ferra-logo-final.png` were not touched.
 
 ## 0. Baseline (measured in this run)
@@ -18,7 +18,7 @@
 | `ferra-src-clean/port-stage2 --version` | `ferra 1.3.0` |
 | `ferra-src-clean/clean-stage2 --version` | `ferra 1.2.0` |
 | `port-stage2 build tests/fib.fer` | `55` |
-| `git status` | `M WINDOWS-MACOS.md`, untracked `FEROS.md`, `editors/` — no `src/` or `ferra-src-clean/` modifications. The v2.0 Rust tree is committed; the Ferra tree is at the v1.3 port. |
+| `git status` | `M docs/design/WINDOWS-MACOS.md`, untracked `docs/design/FEROS.md`, `editors/` — no `src/` or `ferra-src-clean/` modifications. The v2.0 Rust tree is committed; the Ferra tree is at the v1.3 port. |
 
 ### 0.1 Method
 
@@ -56,7 +56,7 @@ Rust compiler first — plus the driver version string.
   (`driver.fer`, `--emit-asm` arm), so the Rust `--emit-asm` path has no
   Ferra counterpart. Only the direct-ELF path is ported.
 - No `--target` flag: the Ferra driver has no `--target` at all, so the
-  Windows project-mode target (`target/<name>.exe`, V2.0.md §6.2) stays
+  Windows project-mode target (`target/<name>.exe`, docs/design/V2.0.md §6.2) stays
   Rust-compiler-only. Do not add it opportunistically in this port.
 - No `ferra fmt` / `ferra lsp` in the Ferra driver (G51): both are
   Rust-compiler-only commands with no Ferra counterpart; they are out
@@ -70,22 +70,22 @@ Rust compiler first — plus the driver version string.
   any v2.0 feature; it just does not need to (it uses no packages
   itself — the compiler's own sources stay single-file `mod` trees).
 
-### 0.3 Discrepancy found in SPEC.md (not a gap, flag for the coordinator)
+### 0.3 Discrepancy found in docs/SPEC.md (not a gap, flag for the coordinator)
 
-SPEC.md:289 says a version requirement is "`^x.y.z` (caret), `=x.y.z`
-(exact), or absent (means caret)". That contradicts V2.0.md §4.3 ("(absent)
+docs/SPEC.md:289 says a version requirement is "`^x.y.z` (caret), `=x.y.z`
+(exact), or absent (means caret)". That contradicts docs/design/V2.0.md §4.3 ("(absent)
 | Any version") and the implementation (`Dependency.version` is
 `Option<VersionReq>`; `None` is skipped by `check_requirements` in
 `src/resolve.rs`, and the `VersionReq::parse` bare form is caret while
-an absent `version` key means "any version"). SPEC.md:289 should say
-"absent (any version)". The Ferra port must implement the V2.0.md /
+an absent `version` key means "any version"). docs/SPEC.md:289 should say
+"absent (any version)". The Ferra port must implement the docs/design/V2.0.md /
 Rust behaviour (absent = any), not the SPEC sentence.
 
 ### 0.4 Probes run in this assessment (all with `port-stage2`)
 
 | Probe | Result | Conclusion |
 |---|---|---|
-| `text_utils::Config` in type position | `error: unknown type 'text_utils::Config'` — a typecheck error, not a parse error | `parse_type` already accepts `::` paths (Ferra `parser_parser.fer:1115` uses `parse_path`). V2.0.md §10 Q1 answered YES for the Ferra parser too. |
+| `text_utils::Config` in type position | `error: unknown type 'text_utils::Config'` — a typecheck error, not a parse error | `parse_type` already accepts `::` paths (Ferra `parser_parser.fer:1115` uses `parse_path`). docs/design/V2.0.md §10 Q1 answered YES for the Ferra parser too. |
 | `fn show_it<T: text_utils::Printable>` | `error: expected '>', found '::' at probe_bound.fer:2:25` | Trait bounds do NOT accept `::` — G37. Same error the Rust compiler gave before its Phase 5 fix. |
 | `impl text_utils::Printable for i32` | `error: unknown trait 'text_utils::Printable' in 'impl ...'` — a typecheck error | Qualified trait in `impl` position parses — G38, no parser change. |
 | `s.lines()`, `s.split(",")` | `check` passes | Both exist; usable for the TOML parser. |
@@ -191,8 +191,8 @@ Decisions (recorded here so P1–P8 code can rely on them):
 - Windows/macOS: all three helpers return `Err` with the same
   message (no Win32 directory API is imported; the Ferra-written
   compiler has no Windows target). Documented limitation.
-- SPEC.md:289 fixed as flagged in §0.3: absent version requirement
-  is "any version", not "means caret" (matches V2.0.md §4.3 and the
+- docs/SPEC.md:289 fixed as flagged in §0.3: absent version requirement
+  is "any version", not "means caret" (matches docs/design/V2.0.md §4.3 and the
   Rust implementation, where `Dependency.version` is
   `Option<VersionReq>` and `None` = any version).
 
@@ -374,7 +374,7 @@ tree (HEAD `dad4773` + P0 only) was 329/329 green.
   by `probe_charcast`; version components are `i32`/`i64` (Rust uses
   `u64` — no realistic version overflows `i32`, but record the type
   choice). Also `parse_partial` for the `ferra` field (`"1"`, `"1.3"`).
-  Note the SPEC.md:289 discrepancy (§0.3): absent `version` key =
+  Note the docs/SPEC.md:289 discrepancy (§0.3): absent `version` key =
   any version, not caret.
 - **G08** — `manifest_manifest.fer`: `check_compiler_compat(manifest,
   compiler_version)` — edition check first, then the `ferra` minimum
@@ -530,7 +530,7 @@ remain uncommitted in the working tree.
   `error: cannot find dependency 'text-utils' (looked for ../text-utils) declared in ferra.toml at app/ferra.toml:8`
   (path as written, manifest path + dep line); must contain a
   `ferra.toml`, else
-  `error: dependency 'text-utils' at ../text-utils has no ferra.toml; a dependency must be a package (see V2.0.md §2.1)`;
+  `error: dependency 'text-utils' at ../text-utils has no ferra.toml; a dependency must be a package (see docs/design/V2.0.md §2.1)`;
   canonical dir == own dir →
   `error: package 'app' depends on itself`.
   After the walk, `check_requirements`: conflict first — any two
@@ -620,7 +620,7 @@ remain uncommitted in the working tree.
   and the path-as-written in the mismatch error (looked up from the
   requirer's manifest dependency entry, as `check_requirements` does).
   Getting the order wrong changes which error a conflicting graph
-  reports (V2.0.md §11, "Requirement checking order").
+  reports (docs/design/V2.0.md §11, "Requirement checking order").
 - **G14** — Determinism trap, `resolve_resolve.fer` +
   `lockfile_lockfile.fer`: the Rust walk is deterministic because
   dependencies are visited in manifest order and the lockfile is
@@ -645,7 +645,7 @@ remain uncommitted in the working tree.
   `std::fs::write`, return whether it wrote — the caller prints
   `ferra.lock updated` on stdout, `src/main.rs:697`), and the
   `source` for transitive dependencies (relative to the lockfile dir,
-  not as written in the manifest — V2.0.md §11, "Lockfile `source` is
+  not as written in the manifest — docs/design/V2.0.md §11, "Lockfile `source` is
   relative to the lockfile directory").
 - **G16** — `lockfile_lockfile.fer`: `read_lockfile` (line parser for
   `version = N` + `[[package]]` blocks with `name`/`version`/`source`,
@@ -674,7 +674,7 @@ remain uncommitted in the working tree.
   `std::fs::write`, return whether it wrote — the caller prints
   `ferra.lock updated` on stdout, `src/main.rs:697`), and the
   `source` for transitive dependencies (relative to the lockfile dir,
-  not as written in the manifest — V2.0.md §11, "Lockfile `source` is
+  not as written in the manifest — docs/design/V2.0.md §11, "Lockfile `source` is
   relative to the lockfile directory").
 - **G16** — `lockfile_lockfile.fer`: `read_lockfile` (line parser for
   `version = N` + `[[package]]` blocks with `name`/`version`/`source`,
@@ -857,7 +857,7 @@ accepted.
   `dir.join("{name}.fer")`, canonicalized; if the canonical path does
   not start with the package dir →
   `error: module 'other' in package 'app' resolves outside the package directory (../other.fer); use a [dependencies] entry instead`
-  (V2.0.md §11: the parser already rejects `..` in `mod` names, so in
+  (docs/design/V2.0.md §11: the parser already rejects `..` in `mod` names, so in
   practice this fires via a symlinked module file).
   Library `fn main` check (per lib root's file set) →
   `error: library package 'text-utils' defines fn main in src/lib.fer:3:1; only binary targets may define fn main`.
@@ -895,7 +895,7 @@ accepted.
   `load_program`); `ItemVis` gains `package` (`ast.rs:46–54`).
   Generic monomorphization suffix (`src/ir.rs:7193`):
   `"__mono_{}_{}"` — appended **after** the base name, so it composes
-  with mangling (V2.0.md §11 Q2).
+  with mangling (docs/design/V2.0.md §11 Q2).
 - `src/modules.rs` `load_program` (single-file) is **not modified**
   except to share helpers; single-file mode produces byte-identical
   output to v1.3 (§5.2 hard boundary).
@@ -1072,7 +1072,7 @@ accepted.
   test, because `expand`'s trait-implementation check
   (`expand_expand.fer:1284`, "impl of trait … does not implement
   method …") compares method names, and an early Rust version that
-  renamed trait methods too broke it (V2.0.md §11). The v2.0
+  renamed trait methods too broke it (docs/design/V2.0.md §11). The v2.0
   limitation also carries over: a cross-package call to an inherent
   method on a builtin target does not work (the caller's package
   cannot know the defining package's rename) — use a free function.
@@ -1102,7 +1102,7 @@ accepted.
   may touch.
 - **G29** — Verified non-gap, `parser_parser.fer`: `mod ../x;` is
   rejected by the parser (`parse_expect_ident`, `parser_parser.fer:540`),
-  matching the Rust parser behaviour (V2.0.md §11). No parser change
+  matching the Rust parser behaviour (docs/design/V2.0.md §11). No parser change
   for `mod`. The §3.4 error is therefore only reachable via symlinks
   (G22). Do not "fix" this by teaching the parser `..` paths.
 
@@ -1450,7 +1450,7 @@ whether it typechecks is P5's gate.
   (2–3 candidates, "at most 3 candidates, in dependency order",
   §5.3 rule 1). No candidate → the plain `unknown function 'double'`.
 - Type-position paths: `parse_type` uses `parse_path`, so
-  `text_utils::Config` parses (V2.0.md §11 Q1); the loader has
+  `text_utils::Config` parses (docs/design/V2.0.md §11 Q1); the loader has
   already rewritten it to the internal name by the time the checker
   sees it. Trait bounds on generic functions needed a parser fix in
   Rust Phase 5 (`src/parser.rs`: the bound loop now reads each bound
@@ -1521,7 +1521,7 @@ whether it typechecks is P5's gate.
   method errors. This is an audit, not a single arm: grep every
   `format!` in `types_typecheck.fer` that interpolates a name and
   decide. A missed site leaks `__ferra__text_utils__double` to the
-  user, which V2.0.md §5.5 forbids ("a user must never see
+  user, which docs/design/V2.0.md §5.5 forbids ("a user must never see
   `__ferra__text_utils__double` in an error unless it is the
   collision error"). The borrow checker needs no such routing (G39).
   The `--dump-ast` / `--dump-ir` printers are exempt by design
@@ -1576,7 +1576,7 @@ whether it typechecks is P5's gate.
 - **G36** — Verified non-gap, `ir_lower.fer:6018`: generic
   monomorphization builds `__mono_{name}_{mangled-type-args}` from
   the (already mangled) base name — the suffix composes with
-  mangling exactly as V2.0.md §11 Q2 requires. No change. (The
+  mangling exactly as docs/design/V2.0.md §11 Q2 requires. No change. (The
   Ferra `ir_ty_mangle` must produce the same erased mangle for
   mangled type names as for plain ones — it operates on IR types,
   whose named types carry the mangled string, so this holds; verify
@@ -1584,7 +1584,7 @@ whether it typechecks is P5's gate.
 - **G37** — `parser_parser.fer`, type-param bounds (`:629–650`): read
   each bound with `parse_path` instead of `parse_expect_ident`, so
   `fn f<T: text_utils::Printable>` parses (the Rust Phase 5 fix,
-  V2.0.md §11 Q1). The bounds are stored as `strs` indices in `ch`;
+  docs/design/V2.0.md §11 Q1). The bounds are stored as `strs` indices in `ch`;
   `parse_path` returns a `strs` index the same way, so the layout
   is unchanged. The error for a malformed bound changes from
   `expected identifier` to the `parse_path` error — match the Rust
@@ -1615,7 +1615,7 @@ whether it typechecks is P5's gate.
   the root binary's `main` literally `main`, so binary targets lower
   unchanged. But a **library** target has no `main` by design — the
   driver must never call `ir_lower` for a lib target (see G47: the
-  Rust CLI skips `--dump-ir` for libs and never lowers them, V2.0.md
+  Rust CLI skips `--dump-ir` for libs and never lowers them, docs/design/V2.0.md
   §11 Q3). No `ir_lower` change; the carve-out is driver-side.
 
 ### P5 implementation notes (verified 2026-12-09)
@@ -1632,10 +1632,10 @@ routed — see the divergence below. The not-a-dependency hook
 (`tc_package_first_seg_error`) runs for qualified calls, type
 positions, and patterns (Rust hooks it there, but NOT for
 `impl`-trait or bound lookups — Ferra matches); the unknown-function
-hint (G34) follows the Rust code, not the V2.0.md §5.3 paraphrase:
+hint (G34) follows the Rust code, not the docs/design/V2.0.md §5.3 paraphrase:
 candidates are display values whose last segment equals the bare
 name, excluding `{cur_package}::` prefixes, sorted alphabetically,
-deduped, truncated to 3 (V2.0.md says "dependency order" — the Rust
+deduped, truncated to 3 (docs/design/V2.0.md says "dependency order" — the Rust
 code sorts, and the Ferra port follows the code). `parser_parser.fer`
 (G37): bounds now parse via `parse_path`; the stale `impl` message
 (G38) updated. `expand_expand.fer`: `expand_disp` /
@@ -1864,13 +1864,13 @@ with "not found" — pass an absolute path). `packages/wc`
 proof: `examples/wc.fer` moved into a package depending on
 `text-utils` (with a `text_utils::double(21) == 42`
 assertion) builds under port-stage2 and prints 4 13 75
-(V2.0.md §8 layout-as-proof).
+(docs/design/V2.0.md §8 layout-as-proof).
 
 Docs updated in P8: `.agents/plan.md` (the "Ferra-written
 compiler does not yet support v2.0 projects" limitation
 removed; version-sync line updated — both compilers now
-report `ferra 2.0.0`), `docs/INDEX.md` (PORT-V2.0.md entry:
-P0–P8 done), SPEC.md §8.1 (Ferra-written compiler now
+report `ferra 2.0.0`), `docs/INDEX.md` (docs/self-hosting/PORT-V2.0.md entry:
+P0–P8 done), docs/SPEC.md §8.1 (Ferra-written compiler now
 supports v2.0 projects).
 
 ## 6. CLI / driver: project mode
@@ -2064,7 +2064,7 @@ supports v2.0 projects).
   without `[package]`. All with the exact Rust messages. Member
   manifests are parsed with G05/G06; member dirs come from G17.
   The selected package's manifest + the lockfile dir (workspace root
-  vs package dir — V2.0.md §11: the lockfile lives next to the
+  vs package dir — docs/design/V2.0.md §11: the lockfile lives next to the
   **discovered** manifest) must be threaded through to resolution
   and output.
 - **G46** — `driver.fer`: project build/run/check execution.
@@ -2103,7 +2103,7 @@ supports v2.0 projects).
 - **G49** — `driver.fer:98,102` + `test_driver.fer:414,419`: version
   sync to `2.0.0` (`ferra 2.0.0` / `Ferra 2.0.0`), plus the new
   `--help` text (project commands, same format as the existing help;
-  review it against V2.0.md §6, not invented at the keyboard).
+  review it against docs/design/V2.0.md §6, not invented at the keyboard).
   The `s1-version` harness check
   (`check_clean_driver_outputs.sh:108`) compares stage-1 vs Rust
   `--version` — it passes once both report `2.0.0`. Also check
@@ -2131,7 +2131,7 @@ supports v2.0 projects).
   `test_ir.fer` (21 + 1 documented difference), `test_codegen_smoke.fer`
   (4), `test_codegen.fer` (19 + 1), `test_driver.fer` (56),
   `test_lexer.fer` (13), `test_parser.fer` (32) — total 308 passed +
-  2 documented differences under `port-stage2` (PORT-V1.2-V1.3.md
+  2 documented differences under `port-stage2` (docs/self-hosting/PORT-V1.2-V1.3.md
   §0.5). No test mentions manifests, packages, TOML, or lockfiles
   (verified by grep for `ferra.toml` / `package` in
   `ferra-src-clean/test_*.fer` — no hits outside this doc).
@@ -2196,13 +2196,13 @@ supports v2.0 projects).
   loader now holds per-package tables and the resolver holds the
   graph — the driver `check` on the compiler's own sources is the
   large-file case; re-measure RSS against the 213 MB v1.3 figure and
-  the 1 GB gate (V2.0.md §8.3), do not assume.
+  the 1 GB gate (docs/design/V2.0.md §8.3), do not assume.
 - **G55** — Docs (implementer step, not this assessment): update
   `.agents/plan.md` (remove "Ferra-written compiler does not yet
   support v2.0 projects" and the version-sync line), `docs/INDEX.md`
-  if a doc is added, and SPEC.md §8.1 with one line noting the
+  if a doc is added, and docs/SPEC.md §8.1 with one line noting the
   Ferra-written compiler now supports v2.0 projects (plus fix the
-  SPEC.md:289 "absent (means caret)" sentence, §0.3). No SPEC
+  docs/SPEC.md:289 "absent (means caret)" sentence, §0.3). No SPEC
   semantics change: the port implements the existing spec.
 
 ## 8. Phased implementation order
@@ -2406,7 +2406,7 @@ Notes on the order:
 | G52 | Driver test coverage | `ferra-src-clean/test_*.fer` | Manifest/resolve/lockfile/loader/typecheck/driver cases |
 | G53 | E2E fixtures T1–T7 | `tests/packages/` | Build + run under port-stage2/3, byte-identical |
 | G54 | Re-bootstrap | (verification only) | Stage-1→2→3 byte-identity + drivers |
-| G55 | Docs | `.agents/plan.md`, `docs/INDEX.md`, SPEC.md | Mark port done; fix SPEC.md:289 |
+| G55 | Docs | `.agents/plan.md`, `docs/INDEX.md`, docs/SPEC.md | Mark port done; fix docs/SPEC.md:289 |
 
 ## Appendix B — Exact error messages to replicate (Rust wording, byte-identical)
 
@@ -2437,7 +2437,7 @@ failures, incl. `unknown section '[registry]'`, `unknown key 'versoin' in [packa
 Resolution (`src/resolve.rs`):
 `error: could not find ferra.toml in this directory or any parent directory; run 'ferra new' to create a project, or pass a .fer file to build it directly`;
 `error: cannot find dependency 'text-utils' (looked for ../text-utils) declared in ferra.toml at app/ferra.toml:8`;
-`error: dependency 'text-utils' at ../text-utils has no ferra.toml; a dependency must be a package (see V2.0.md §2.1)`;
+`error: dependency 'text-utils' at ../text-utils has no ferra.toml; a dependency must be a package (see docs/design/V2.0.md §2.1)`;
 `error: package 'app' requires 'text-utils' ^0.2.0, but ../text-utils is version 0.1.0`;
 `error: version conflict for package 'd': 'b' requires d ^0.1.0, but 'c' requires d ^0.2.0` +
 `  (no single version of 'd' can satisfy both requirements; v2.0 allows only one version of a package per build)`;

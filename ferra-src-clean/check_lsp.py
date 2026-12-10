@@ -277,7 +277,7 @@ def test_lifecycle(cmd, fx):
     check("lifecycle.resolve", comp.get("resolveProvider") is False)
     info = resp.get("result", {}).get("serverInfo", {})
     check("lifecycle.serverInfo", info.get("name") == "ferra-lsp"
-          and info.get("version") == "2.1.0", str(info))
+          and info.get("version") == "3.1.0", str(info))
     check("lifecycle.exit0", s.shutdown_and_exit() == 0)
 
 

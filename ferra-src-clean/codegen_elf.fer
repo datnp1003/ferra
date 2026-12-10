@@ -116,3 +116,294 @@ pub fn elf_write(text: &Vec<i32>, rodata: &Vec<i32>) -> Vec<i32> {
     }
     return out;
 }
+
+// ---------- v3.1.0 freestanding ELF ----------
+//
+// Write a freestanding ELF64 with section headers and a
+// symbol table (docs/design/V3.1.md §6). One PT_LOAD segment (RWE)
+// covers the headers + `.text` + `.rodata` + `.data`;
+// `.bss` is NOBITS. Mirrors `write_elf_freestanding` in
+// `src/elf.rs`.
+//
+// `code` / `rodata` / `data` are byte vectors (Vec<i32>,
+// 0–255). `data` is the 48-byte `.data` image
+// (`ferra_heap_cur`, `__ferra_boot_info`,
+// `__ferra_panic_info`). `sym_names` / `sym_offs` are the
+// code-symbol table (for the `main` symbol when the entry
+// point is `kernel_main`). All addresses fit in `i32`
+// (text base 0x100000, heap 16 MiB).
+
+// Offset of a section name inside the `.shstrtab` table
+// (built below); 0 when absent.
+pub fn elf_shstr_name(shstr: &Vec<i32>, name: &str) -> i32 {
+    let nb = name.len();
+    let mut i = 0;
+    while i + nb <= shstr.len() {
+        let mut ok = 1;
+        let mut j = 0;
+        while j < nb {
+            if shstr[i + j] != name[j] as i32 {
+                ok = 0;
+            }
+            j += 1;
+        }
+        if ok == 1 {
+            return i;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+// Write one section header (64 bytes) at `shoff + idx*64`.
+pub fn elf_write_sh(out: &mut Vec<i32>, shoff: i32, idx: i32, name: i32, ty: i32, flags: i32, addr: i32, off: i32, size: i32, link: i32, info: i32, align: i32, entsize: i32) {
+    let o = shoff + idx * 64;
+    elf_put_u32(&mut *out, o, name);
+    elf_put_u32(&mut *out, o + 4, ty);
+    elf_put_u64(&mut *out, o + 8, flags);
+    elf_put_u64(&mut *out, o + 16, addr);
+    elf_put_u64(&mut *out, o + 24, off);
+    elf_put_u64(&mut *out, o + 32, size);
+    elf_put_u32(&mut *out, o + 40, link);
+    elf_put_u32(&mut *out, o + 44, info);
+    elf_put_u64(&mut *out, o + 48, align);
+    elf_put_u64(&mut *out, o + 56, entsize);
+}
+
+// Write one symbol table entry (24 bytes) at `off`.
+// `*off` advances by 24.
+pub fn elf_write_sym(out: &mut Vec<i32>, off: &mut Vec<i32>, name: i32, info: i32, shndx: i32, value: i32, size: i32) {
+    let o = off[0];
+    elf_put_u32(&mut *out, o, name);
+    out[o + 4] = info;
+    out[o + 5] = 0;
+    elf_put_u16(&mut *out, o + 6, shndx);
+    elf_put_u64(&mut *out, o + 8, value);
+    elf_put_u64(&mut *out, o + 16, size);
+    off[0] = o + 24;
+}
+
+pub fn elf_write_freestanding(code: &Vec<i32>, rodata: &Vec<i32>, data: &Vec<i32>, text_base: i32, stack_size: i32, heap_size: i32, heap_start: i32, text_vaddr: i32, rodata_vaddr: i32, data_vaddr: i32, bss_vaddr: i32, entry_vaddr: i32, entry: &str, sym_names: &Vec<String>, sym_offs: &Vec<i32>) -> Vec<i32> {
+    let text_off = elf_text_off();
+    let rodata_off = text_off + code.len();
+    let data_off = rodata_off + rodata.len();
+    let bss_size = stack_size;
+    // Section header table (8 sections), then symtab/strtab/shstrtab.
+    let mut shoff = data_off + data.len();
+    while shoff % 8 != 0 {
+        shoff += 1;
+    }
+    // `.shstrtab`: 0, ".text\0", ".rodata\0", ".data\0",
+    // ".bss\0", ".symtab\0", ".strtab\0", ".shstrtab\0".
+    let mut shstr: Vec<i32> = Vec::new();
+    shstr.push(0);
+    let s1 = ".text";
+    let mut i = 0;
+    while i < s1.len() {
+        shstr.push(s1[i] as i32);
+        i += 1;
+    }
+    shstr.push(0);
+    let s2 = ".rodata";
+    let mut j = 0;
+    while j < s2.len() {
+        shstr.push(s2[j] as i32);
+        j += 1;
+    }
+    shstr.push(0);
+    let s3 = ".data";
+    let mut k = 0;
+    while k < s3.len() {
+        shstr.push(s3[k] as i32);
+        k += 1;
+    }
+    shstr.push(0);
+    let s4 = ".bss";
+    let mut l = 0;
+    while l < s4.len() {
+        shstr.push(s4[l] as i32);
+        l += 1;
+    }
+    shstr.push(0);
+    let s5 = ".symtab";
+    let mut m = 0;
+    while m < s5.len() {
+        shstr.push(s5[m] as i32);
+        m += 1;
+    }
+    shstr.push(0);
+    let s6 = ".strtab";
+    let mut n = 0;
+    while n < s6.len() {
+        shstr.push(s6[n] as i32);
+        n += 1;
+    }
+    shstr.push(0);
+    let s7 = ".shstrtab";
+    let mut p = 0;
+    while p < s7.len() {
+        shstr.push(s7[p] as i32);
+        p += 1;
+    }
+    shstr.push(0);
+    // Symbol table: null, ferra_heap_cur (local), then globals.
+    // (name, info, shndx, value, size)
+    let stack_top = bss_vaddr + bss_size;
+    let heap_end = heap_start + heap_size;
+    let mut sym_names2: Vec<String> = Vec::new();
+    let mut sym_info: Vec<i32> = Vec::new();
+    let mut sym_shndx: Vec<i32> = Vec::new();
+    let mut sym_value: Vec<i32> = Vec::new();
+    let mut sym_size: Vec<i32> = Vec::new();
+    sym_names2.push(String::from("ferra_heap_cur"));
+    sym_info.push(16);
+    sym_shndx.push(3);
+    sym_value.push(data_vaddr);
+    sym_size.push(8);
+    sym_names2.push(format!("{}", entry));
+    sym_info.push(18);
+    sym_shndx.push(1);
+    sym_value.push(entry_vaddr);
+    sym_size.push(0);
+    if entry != "main" {
+        let moff = x86_sym_find(sym_names, sym_offs, "main");
+        if moff >= 0 {
+            sym_names2.push(String::from("main"));
+            sym_info.push(18);
+            sym_shndx.push(1);
+            sym_value.push(text_vaddr + moff);
+            sym_size.push(0);
+        }
+    }
+    sym_names2.push(String::from("__ferra_heap_start"));
+    sym_info.push(16);
+    sym_shndx.push(65521);
+    sym_value.push(heap_start);
+    sym_size.push(0);
+    sym_names2.push(String::from("__ferra_heap_end"));
+    sym_info.push(16);
+    sym_shndx.push(65521);
+    sym_value.push(heap_end);
+    sym_size.push(0);
+    sym_names2.push(String::from("__ferra_stack_top"));
+    sym_info.push(16);
+    sym_shndx.push(65521);
+    sym_value.push(stack_top);
+    sym_size.push(0);
+    sym_names2.push(String::from("__ferra_boot_info"));
+    sym_info.push(17);
+    sym_shndx.push(3);
+    sym_value.push(data_vaddr + 8);
+    sym_size.push(8);
+    sym_names2.push(String::from("__ferra_panic_info"));
+    sym_info.push(17);
+    sym_shndx.push(3);
+    sym_value.push(data_vaddr + 16);
+    sym_size.push(32);
+    let nsyms = sym_names2.len() + 1;
+    let symtab_off = shoff + 8 * 64;
+    let strtab_off = symtab_off + nsyms * 24;
+    let mut strtab_len = 1;
+    let mut si = 0;
+    while si < sym_names2.len() {
+        strtab_len += sym_names2[si].len() + 1;
+        si += 1;
+    }
+    let shstrtab_off = strtab_off + strtab_len;
+    let total = shstrtab_off + shstr.len();
+    let mut out: Vec<i32> = Vec::new();
+    let mut z = 0;
+    while z < total {
+        out.push(0);
+        z += 1;
+    }
+    // ELF header.
+    out[0] = 127;
+    out[1] = 69;
+    out[2] = 76;
+    out[3] = 70;
+    out[4] = 2;
+    out[5] = 1;
+    out[6] = 1;
+    elf_put_u16(&mut out, 16, 2);
+    elf_put_u16(&mut out, 18, 62);
+    elf_put_u32(&mut out, 20, 1);
+    elf_put_u64(&mut out, 24, entry_vaddr);
+    elf_put_u64(&mut out, 32, 64);
+    elf_put_u64(&mut out, 40, shoff);
+    elf_put_u32(&mut out, 48, 0);
+    elf_put_u16(&mut out, 52, 64);
+    elf_put_u16(&mut out, 54, 56);
+    elf_put_u16(&mut out, 56, 1);
+    elf_put_u16(&mut out, 58, 64);
+    elf_put_u16(&mut out, 60, 8);
+    elf_put_u16(&mut out, 62, 7);
+    // Program header: one PT_LOAD (RWE), file offset 0.
+    let ph = 64;
+    elf_put_u32(&mut out, ph, 1);
+    elf_put_u32(&mut out, ph + 4, 7);
+    elf_put_u64(&mut out, ph + 8, 0);
+    elf_put_u64(&mut out, ph + 16, text_vaddr - text_off);
+    elf_put_u64(&mut out, ph + 24, text_vaddr - text_off);
+    elf_put_u64(&mut out, ph + 32, data_off + data.len());
+    elf_put_u64(&mut out, ph + 40, data_off + data.len() + bss_size);
+    elf_put_u64(&mut out, ph + 48, 4096);
+    // File contents.
+    let mut a = 0;
+    while a < code.len() {
+        out[text_off + a] = code[a];
+        a += 1;
+    }
+    let mut b = 0;
+    while b < rodata.len() {
+        out[rodata_off + b] = rodata[b];
+        b += 1;
+    }
+    let mut c = 0;
+    while c < data.len() {
+        out[data_off + c] = data[c];
+        c += 1;
+    }
+    // Section headers.
+    elf_write_sh(&mut out, shoff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    elf_write_sh(&mut out, shoff, 1, elf_shstr_name(&shstr, ".text"), 1, 6, text_vaddr, text_off, code.len(), 0, 0, 16, 0);
+    elf_write_sh(&mut out, shoff, 2, elf_shstr_name(&shstr, ".rodata"), 1, 2, rodata_vaddr, rodata_off, rodata.len(), 0, 0, 8, 0);
+    elf_write_sh(&mut out, shoff, 3, elf_shstr_name(&shstr, ".data"), 1, 3, data_vaddr, data_off, data.len(), 0, 0, 8, 0);
+    elf_write_sh(&mut out, shoff, 4, elf_shstr_name(&shstr, ".bss"), 8, 3, bss_vaddr, data_off + data.len(), bss_size, 0, 0, 16, 0);
+    elf_write_sh(&mut out, shoff, 5, elf_shstr_name(&shstr, ".symtab"), 2, 0, 0, symtab_off, nsyms * 24, 6, 2, 8, 24);
+    elf_write_sh(&mut out, shoff, 6, elf_shstr_name(&shstr, ".strtab"), 3, 0, 0, strtab_off, 0, 0, 0, 1, 0);
+    elf_write_sh(&mut out, shoff, 7, elf_shstr_name(&shstr, ".shstrtab"), 3, 0, 0, shstrtab_off, shstr.len(), 0, 0, 1, 0);
+    // Symbol table.
+    let mut strtab: Vec<i32> = Vec::new();
+    strtab.push(0);
+    let mut sym_off: Vec<i32> = Vec::new();
+    sym_off.push(symtab_off);
+    elf_write_sym(&mut out, &mut sym_off, 0, 0, 0, 0, 0);
+    let mut q = 0;
+    while q < sym_names2.len() {
+        let name_off = strtab.len();
+        let nm = sym_names2[q].clone();
+        let mut qi = 0;
+        while qi < nm.len() {
+            strtab.push(nm[qi] as i32);
+            qi += 1;
+        }
+        strtab.push(0);
+        elf_write_sym(&mut out, &mut sym_off, name_off, sym_info[q], sym_shndx[q], sym_value[q], sym_size[q]);
+        q += 1;
+    }
+    // .strtab contents + its section size.
+    let mut r = 0;
+    while r < strtab.len() {
+        out[strtab_off + r] = strtab[r];
+        r += 1;
+    }
+    elf_put_u64(&mut out, shoff + 6 * 64 + 32, strtab.len());
+    let mut s = 0;
+    while s < shstr.len() {
+        out[shstrtab_off + s] = shstr[s];
+        s += 1;
+    }
+    let _ = text_base;
+    return out;
+}

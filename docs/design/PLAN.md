@@ -6,7 +6,7 @@
 
 1. **Compiler first, in Rust.** Rust is the host language. Writing the compiler in Rust teaches the exact ownership/borrow model Ferra needs, and Rust's own safety catches compiler bugs early.
 2. **One feature at a time, always runnable.** After every phase the compiler must still build a real program and run it. Never go dark for weeks.
-3. **Spec is the contract.** If a feature is not in `SPEC.md`, it is not implemented. If implementation shows the spec is wrong, update the spec first, then the code.
+3. **Spec is the contract.** If a feature is not in `docs/SPEC.md`, it is not implemented. If implementation shows the spec is wrong, update the spec first, then the code.
 4. **No LLVM in the final compiler.** v0.1 may emit assembly to move fast; v0.2 emits machine code + ELF directly.
 
 ## 1. Repository Layout
@@ -31,8 +31,8 @@ ferra/
   examples/
     hello.fer
   docs/
-    SPEC.md
-    PLAN.md
+    docs/SPEC.md
+    docs/design/PLAN.md
   assets/
     ferra-logo-final.png
 ```
@@ -63,14 +63,14 @@ ferra check main.fer   # lex + parse + typecheck only, no codegen
 - Parser: recursive descent. `fn`, `let`, `let mut`, `const`, `if/else`, `loop`, `while`, `for`, `match`, `return`, `break`, `continue`, expressions, calls, struct/enum declarations.
 - AST + pretty-printer (for debugging: `ferra --dump-ast`).
 - Error messages: `error: expected ';' at main.fer:3:12`, never a panic with no location.
-- **Done when:** the parser accepts all examples in `SPEC.md` section 3 and 6, and rejects broken programs with a location.
+- **Done when:** the parser accepts all examples in `docs/SPEC.md` section 3 and 6, and rejects broken programs with a location.
 
 ### Phase 2 — Type Checker (Weeks 4–5)
 **Goal:** wrong types are caught before codegen.
 **Status (2026-12-08): done.** `src/typecheck.rs` implemented (symbol tables/scopes, fn signatures, struct/enum defs, `let` inference defaulting to `i32`, no implicit conversions, `as` casts, `Option`/`Result` constructors, `println!`/`vec!`/string macros); `Stmt::Assign` added to the AST/parser (plain + `+= -= *= /= %=`; targets: variable, `*deref`, index, field) plus struct literals and tuple `.0` field access, which Phase 1 could not parse. `cargo test` 40 passed; `ferra check` prints `ok: parsed N items, typechecked ok`. Known Phase 2 limits: no move/borrow checking (Phase 4), no `match` exhaustiveness (Phase 7), type-error column is always 1 (AST has per-statement lines only).
 
 - Symbol tables, scopes, function signatures.
-- Types from `SPEC.md` section 4: integers, floats, `bool`, `char`, `String`, `&str`, arrays, tuples, structs, enums, `Option<T>`, `Result<T, E>`.
+- Types from `docs/SPEC.md` section 4: integers, floats, `bool`, `char`, `String`, `&str`, arrays, tuples, structs, enums, `Option<T>`, `Result<T, E>`.
 - Type inference for `let` (default `i32`), no implicit int/float conversion, explicit `as`.
 - **Done when:** `fib.fer` and `fizzbuzz.fer` typecheck; programs with a type error fail with a clear message.
 
@@ -87,7 +87,7 @@ ferra check main.fer   # lex + parse + typecheck only, no codegen
 ### Phase 4 — Borrow Checker v1 (Weeks 8–10)
 **Goal:** Ferra becomes safe. This is the hardest phase — budget time for it.
 
-- Implement `SPEC.md` section 5: single owner, move by default, `Copy` for numbers/`bool`/`char`/`&T`.
+- Implement `docs/SPEC.md` section 5: single owner, move by default, `Copy` for numbers/`bool`/`char`/`&T`.
 - `&T` (many) vs `&mut T` (one, exclusive), borrow must not outlive its owner.
 - Simplified lifetimes (no `'a` annotations), structs holding `&` are rejected in v1.
 - Catch: use-after-move, dangling reference, double mutable borrow.
@@ -126,7 +126,7 @@ ferra check main.fer   # lex + parse + typecheck only, no codegen
 - Basic optimisation: simple register allocation, dead-code elimination.
 - Docs, error-message polish, `ferra --help`, README, examples.
 - **Done when:** someone who has never seen Ferra can install it, write `hello.fer`, and run it from the README alone.
-- **Status (2026-12-08): done, as v1.0.** `unsafe { ... }` parses/typechecks/runs as an ordinary block; raw pointers (`*const T` / `*mut T`) are a parse error even in `unsafe` (no raw-pointer codegen). `impl` methods work on `i32`/`bool`/`String`/`Vec<i32|bool|String>`/`Box<i32|bool>` (`self`, `&self`, `&mut self`, autoref at the call site; method names unique across `impl` blocks); `impl` on structs/enums and generic methods are clear errors. Generic free functions (`fn id<T>(x: T) -> T`) monomorphize per call site for concrete types (`i32`, `bool`, `String`, `Vec<i32>`, …); generic bodies may only use operations valid for every `T`, and every type parameter must be inferable from a parameter (no turbofish). `trait` declarations parse but have no effect; `impl Trait for Type` is a clear error. Generic structs parse but cannot be used as a type. Optimisation: constant folding of integer literals in the IR (division/modulo by zero is never folded, so the runtime panic still fires); no dead-code elimination or register allocation in v1.0. README.md added and verified from a clean shell (see below); `ferra --help` updated; errors print `error: <message> at <file>:<line>:<col>` with a non-zero exit (codegen-stage rejections print `error: codegen: <message>` without a line number — a known limitation). `cargo test` 153 passed (146 pre-existing + 7 new); fib 55, fizzbuzz 1..100, `examples/wc.fer` prints `4 13 75` matching system `wc`. Version bumped to 1.0.0 (`Cargo.toml`, `SPEC.md` v1.0).
+- **Status (2026-12-08): done, as v1.0.** `unsafe { ... }` parses/typechecks/runs as an ordinary block; raw pointers (`*const T` / `*mut T`) are a parse error even in `unsafe` (no raw-pointer codegen). `impl` methods work on `i32`/`bool`/`String`/`Vec<i32|bool|String>`/`Box<i32|bool>` (`self`, `&self`, `&mut self`, autoref at the call site; method names unique across `impl` blocks); `impl` on structs/enums and generic methods are clear errors. Generic free functions (`fn id<T>(x: T) -> T`) monomorphize per call site for concrete types (`i32`, `bool`, `String`, `Vec<i32>`, …); generic bodies may only use operations valid for every `T`, and every type parameter must be inferable from a parameter (no turbofish). `trait` declarations parse but have no effect; `impl Trait for Type` is a clear error. Generic structs parse but cannot be used as a type. Optimisation: constant folding of integer literals in the IR (division/modulo by zero is never folded, so the runtime panic still fires); no dead-code elimination or register allocation in v1.0. README.md added and verified from a clean shell (see below); `ferra --help` updated; errors print `error: <message> at <file>:<line>:<col>` with a non-zero exit (codegen-stage rejections print `error: codegen: <message>` without a line number — a known limitation). `cargo test` 153 passed (146 pre-existing + 7 new); fib 55, fizzbuzz 1..100, `examples/wc.fer` prints `4 13 75` matching system `wc`. Version bumped to 1.0.0 (`Cargo.toml`, `docs/SPEC.md` v1.0).
 
 ## 3. Timeline Summary
 

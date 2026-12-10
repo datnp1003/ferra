@@ -50,7 +50,7 @@ page-rounded `mmap` allocator, in both emitters
   gains the freelist too (STAGE1.md B0 follow-up A), so
   stage-1 binaries get the same allocator as stage-2 binaries.
 - The arena is guarded by the allocator lock (`ferra_alloc_lock`,
-  2026-12-10 — see NET.md §7 Q16), like the freelist it shares
+  2026-12-10 — see docs/design/NET.md §7 Q16), like the freelist it shares
   the lock with. The lock is a 3-state futex lock on Linux in
   both compilers (Rust: `src/elf.rs`; Ferra:
   `ferra-src-clean/codegen_runtime.fer`, ported 2026-12-10);
@@ -86,7 +86,7 @@ base+4096  end (ferra_arena_end)
   `ferra-src-clean/codegen_codegen.fer` — `codegen_build_rodata`
   (arena quads, tail 32 → 48 bytes). Identical section in both.
 
-Allocator lock (2026-12-10, NET.md §7 Q16): `src/elf.rs`
+Allocator lock (2026-12-10, docs/design/NET.md §7 Q16): `src/elf.rs`
 (`emit_alloc_lock_acquire` / `emit_alloc_lock_release`,
 `ferra_alloc_lock` quad, tail 48 → 56 bytes) and the Ferra
 port in `ferra-src-clean/` only (`codegen_runtime.fer`:
@@ -172,7 +172,7 @@ binaries backed up before the rebuild (`/tmp/stale-stages/`):
    builds float literals via runtime int→float conversion
    chains, the Rust lowerer constant-folds them to
    `f64(0x...)`. Documented v1.1-port difference
-   (`PORT-V1.1.md`); the stale stage-1 differs even more (no
+   (`docs/self-hosting/PORT-V1.1.md`); the stale stage-1 differs even more (no
    `__ferra_f64_to_string` prelude at all).
 3. `s1-check-ok` ×3, `s1-dump-ast` ×2, `s1-test-driver`
    (incremental harness only): the old `ferra-src/` lineage's

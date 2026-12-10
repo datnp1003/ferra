@@ -9,7 +9,7 @@
 > This file records **only** missing features and limitations that
 > were actually hit while writing those two tools, with the exact
 > program and line context for each. Nothing here is invented or
-> carried over from `BOOTSTRAP.md` without being re-hit. Items are
+> carried over from `docs/self-hosting/BOOTSTRAP.md` without being re-hit. Items are
 > in priority order: what cost the most restructuring or the most
 > hand-written code comes first.
 >
@@ -202,7 +202,7 @@ output. `grep: cannot open file` lands in the same pipe as matched
 lines, so `grep ... | wc -l` counts the error as a match. The only
 thing that writes to stderr today is `panic!`, which exits 101
 with a panic prefix — wrong for a usage error. This is gap G-21
-from `BOOTSTRAP.md`, re-hit: an `eprintln!` (or a stderr `print!`)
+from `docs/self-hosting/BOOTSTRAP.md`, re-hit: an `eprintln!` (or a stderr `print!`)
 is needed before any Ferra CLI can behave like a Unix tool.
 
 ## 6. (Medium) `ferra run` prints `built <path>` to stdout

@@ -19,12 +19,12 @@
 > Target: the release after 2.1.0. No version number is assigned
 > here — per `.agents/AGENTS.md` §6 the version (`Cargo.toml`,
 > SPEC header) is bumped only after the implementation is verified,
-> not before. SPEC.md §10 will gain a `std::net` / HTTP entry when
+> not before. docs/SPEC.md §10 will gain a `std::net` / HTTP entry when
 > this lands.
 
 ## 0. Principles
 
-1. **Layered, bottom-up** (FEROS.md §11): the OS socket layer is a
+1. **Layered, bottom-up** (docs/design/FEROS.md §11): the OS socket layer is a
    compiler builtin (`std::net`, runtime helpers, no libc); the HTTP
    layer is ordinary Ferra code on top of it; nothing in the HTTP
    layer needs compiler changes. A bug in the HTTP layer is a
@@ -102,7 +102,7 @@ Notes on the signatures:
   retried inside the helper; the caller never sees a partial
   write). `data` is a `&[u8]` slice: callers pass `&buf` or
   `&buf[a..b]`, the same forms `std::fs::write_bytes` already
-  accepts (SPEC.md §8). `write_all_str(s: &str)` is the same loop
+  accepts (docs/SPEC.md §8). `write_all_str(s: &str)` is the same loop
   over a string's bytes; it exists because Ferra has no
   `String::as_bytes()` (§7 Q3), so a `String` cannot otherwise be
   passed to `write_all`.
@@ -146,7 +146,7 @@ An address is one string, `"a.b.c.d:port"`:
 | `UdpSocket` | no | yes | no | 1 (box pointer) |
 
 - All three are **`Move`, single-slot handle values**, exactly like
-  `Sender<T>` / `Receiver<T>` (V1.3.md §4.1): one 64-bit slot
+  `Sender<T>` / `Receiver<T>` (docs/design/V1.3.md §4.1): one 64-bit slot
   holding a pointer to a heap box `[fd:8]`. A moved-from slot is
   zeroed by the existing move machinery, so a repeated drop is a
   no-op.
@@ -155,20 +155,20 @@ An address is one string, `"a.b.c.d:port"`:
   `UdpSocket` closes its fd. The drop helper is null-safe and
   closes only when the box is non-null and the fd is `>= 0`
   (the `ferra_mutex_unlock` / channel-drop null-check precedent,
-  V1.3.md §4.3). There is no explicit `close()` method: like
+  docs/design/V1.3.md §4.3). There is no explicit `close()` method: like
   channels, closing is by dropping (§2.7 relies on this — a
   handler thread dropping its stream at the end of one request
   is what closes the connection).
 - **`Send` is what makes thread-per-connection work.** A
   `TcpStream` is `Send` (owned, single-slot, contains no
-  reference — the same three checks as V1.2.md §2, in the same
+  reference — the same three checks as docs/design/V1.2.md §2, in the same
   order: reference → `Send` → single-slot), so the accept loop
   can `spawn(handle_connection, stream)` and the stream's
   ownership transfers to the handler thread. `TcpListener` is
   `Send` for the same reason (the accept loop itself could be
   moved to a thread). Neither is `Sync`: a `&TcpStream` shared
   between threads is impossible anyway, because references never
-  cross a thread boundary (V1.2.md §2.3).
+  cross a thread boundary (docs/design/V1.2.md §2.3).
 - **No cloning.** There is no `.clone()` on any socket type.
   Two threads cannot share one stream in v1; if a program needs
   the stream in two places it must restructure (one owner thread,
@@ -179,8 +179,8 @@ An address is one string, `"a.b.c.d:port"`:
   v1.2 `Mutex` box leaks instead of being refcounted).
 - **No borrowed values cross with a stream.** A spawn argument
   of `(TcpStream, &Config)` is impossible twice over: tuples are
-  multi-slot spawn arguments (V1.2.md §1.3) and references never
-  cross (V1.2.md §2.3). Consequence, stated plainly: **v1
+  multi-slot spawn arguments (docs/design/V1.2.md §1.3) and references never
+  cross (docs/design/V1.2.md §2.3). Consequence, stated plainly: **v1
   connection handlers are stateless** — a handler function
   receives exactly the `TcpStream` and nothing else, so routes
   are compile-time `if`/`else` arms (§2.4) and there is no shared
@@ -230,7 +230,7 @@ numbers, no address interpolation):
   fail. There is no timeout, no deadline, and no way to interrupt
   a blocked call from another thread in v1. A thread blocked in
   `accept()` or `read_up_to()` dies only with the process
-  (`exit_group`, V1.2.md §4) or when the peer acts.
+  (`exit_group`, docs/design/V1.2.md §4) or when the peer acts.
 - **Short reads are normal.** One `read_up_to(4096)` may return
   fewer bytes than were sent, even when more are on the way (TCP
   is a byte stream, not a message stream). Callers must loop
@@ -299,7 +299,7 @@ String::from_utf8(bytes: Vec<u8>) -> Result<String, String>
 
 The runtime has no libc link (direct ELF, `v0.2` mode) and the
 socket helpers follow the same rule as threads and channels
-(V1.2.md §4, V1.3.md §5): **raw Linux syscalls, in both
+(docs/design/V1.2.md §4, docs/design/V1.3.md §5): **raw Linux syscalls, in both
 emitters** (the direct-ELF emitter in `elf.rs` and the
 `--emit-asm` emitter in `codegen.rs` emit the same `syscall`
 instruction; the asm path must not call libc `socket()` —
@@ -394,11 +394,11 @@ the v1 Linux helpers do not bake in Linux-only assumptions):
 | `sockaddr_in` layout identical | `sockaddr_in` layout is identical (family, port, addr, padding) — the parse/build code (§1.8) is shared |
 | SIGPIPE kills the process unless ignored (§1.8) | No SIGPIPE on Windows — nothing to ignore |
 | `accept` returns a new fd | `accept` returns a new `SOCKET` |
-| Thread stack 8 MiB (Linux) | Thread stack is the Windows default 1 MiB (WINDOWS-MACOS.md known limits) — handler threads get 1 MiB; deep recursion in a handler is a Windows-only limit, documented here |
+| Thread stack 8 MiB (Linux) | Thread stack is the Windows default 1 MiB (docs/design/WINDOWS-MACOS.md known limits) — handler threads get 1 MiB; deep recursion in a handler is a Windows-only limit, documented here |
 
 The Windows step also needs: a Wine test run of the §3 example
 server (Wine 9.0 is the established Windows verification route,
-WINDOWS-MACOS.md §7), and the `--target windows-x86_64`
+docs/design/WINDOWS-MACOS.md §7), and the `--target windows-x86_64`
 compile error above removed. No Ferra-level API change is
 expected in that step; if one turns out to be needed, it is a
 design change to this file, not a silent drift.
@@ -411,11 +411,11 @@ Windows: it is a **smaller** step (BSD sockets through libSystem
 `close`, reached via dyld lazy-bind stubs like the existing
 `_read`/`_write`/`_open`/`_close` — same function names as
 Linux, no WSAStartup, no `SOCKET` type), but no macOS binary
-has ever been executed (WINDOWS-MACOS.md §2.5: structural
+has ever been executed (docs/design/WINDOWS-MACOS.md §2.5: structural
 verification only), so a macOS network step cannot be verified
 until Dat runs a binary on a real Mac. The macOS step is:
 add the socket calls to the Mach-O import list
-(WINDOWS-MACOS.md §4.5.1), reuse the §1.8 helpers with
+(docs/design/WINDOWS-MACOS.md §4.5.1), reuse the §1.8 helpers with
 `mac_call` instead of raw syscalls, and verify on a real Mac.
 No Ferra-level API change is expected.
 
@@ -427,7 +427,7 @@ The HTTP library is **ordinary Ferra source** in a library
 package `packages/http/` (package name `http`, `[lib]`
 `src/lib.fer`), used from other packages by path dependency
 (`ferra add http --path ../http`) and addressed as `http::…`
-qualified paths (V2.0.md §8.1 rules: only `pub` items visible
+qualified paths (docs/design/V2.0.md §8.1 rules: only `pub` items visible
 across packages, bare names resolve only inside the current
 package). It depends on nothing but `std::net` (compiler
 builtins) and the existing `String`/`Vec`/`HashMap` methods.
@@ -469,12 +469,12 @@ pub struct Response {
   (`tests/struct_values.fer` passes in `cargo test`: struct
   literals, nested structs, `&struct` parameters, field
   mutation). `HashMap<String, String>` values are verified
-  (SPEC.md §8: `HashMap<String, V>` with `V = String`).
+  (docs/SPEC.md §8: `HashMap<String, V>` with `V = String`).
   A struct holding a `HashMap` is fine — structs holding
-  references are the banned case (SPEC.md §5), and nothing
+  references are the banned case (docs/SPEC.md §5), and nothing
   here holds a reference.
 - Header keys are stored **lower-cased** (ASCII `to_lowercase`,
-  verified SPEC.md §8), so lookup is `headers.get("content-length")`
+  verified docs/SPEC.md §8), so lookup is `headers.get("content-length")`
   regardless of how the client capitalised the name. Header
   values are stored as sent, with leading/trailing ASCII
   whitespace trimmed (`.trim()`, verified). A repeated header
@@ -547,7 +547,7 @@ parameters are ordinary Ferra). Steps, in order:
    digit parse (no integer-parse builtin exists in Ferra —
    verified by inspection of `src/`: there is no `String` →
    integer parse): loop over the value's bytes, `c - '0'`
-   (char arithmetic is verified, SPEC.md §4.1), accumulating
+   (char arithmetic is verified, docs/SPEC.md §4.1), accumulating
    `n = n * 10 + digit`; a non-digit byte is
    `Err("bad content-length")`; overflow past `i32::MAX` is
    `Err("bad content-length")`. If the length exceeds
@@ -580,7 +580,7 @@ nothing about status codes):
 
 There is **no router table and no route registration API** in
 v1. Ferra has no function pointers and no closures
-(BOOTSTRAP.md G-05/G-06, restated in V1.2.md §1.1), so a table
+(docs/self-hosting/BOOTSTRAP.md G-05/G-06, restated in docs/design/V1.2.md §1.1), so a table
 of `(method, path, handler-fn)` cannot exist: there is no value
 that denotes a function. Dispatch is a hand-written `if`/`else`
 chain (or a `match` on the path inside a method check) in the
@@ -606,7 +606,7 @@ fn handle_connection(mut stream: TcpStream) -> i32 {
 }
 ```
 
-(`format!` with `{}` placeholders is verified, SPEC.md §8;
+(`format!` with `{}` placeholders is verified, docs/SPEC.md §8;
 `eprintln!` with three `{}` arguments follows the same rule.
 `let _ = …` discards the `write_response` `Result` — a failed
 write to a gone client is not worth a second error path.
@@ -653,19 +653,19 @@ Connection: close\r\n
   Request`, 404 `Not Found`, 405 `Method Not Allowed`, 413
   `Content Too Large`, 500 `Internal Server Error`; any other
   status code gets `Unknown`. (An `if`/`else` chain — a `match`
-  on `i32` needs a `_` arm, SPEC.md §3, and the `_` arm is the
+  on `i32` needs a `_` arm, docs/SPEC.md §3, and the `_` arm is the
   `Unknown` case.)
 - `Content-Type` defaults to `text/plain; charset=utf-8` when
   the response carries no `content-type` header (the
   constructors of §2.2 always set one; `Response::status`
   sets `text/plain`).
 - User headers are emitted in `HashMap` insertion order
-  (SPEC.md §8: iteration order is insertion order of live
+  (docs/SPEC.md §8: iteration order is insertion order of live
   entries) — so response bytes are deterministic for a given
   construction order, which is what makes the §3 byte-exact
   contract testable.
 - The whole response is built as **one `String`** (concatenation
-  with `+` / `push_str`, verified SPEC.md §8) and sent with one
+  with `+` / `push_str`, verified docs/SPEC.md §8) and sent with one
   `write_all_str` call. One call, not one per header: a client
   that disconnects mid-response then fails the whole write
   cleanly instead of half-sending headers. (Response sizes in
@@ -704,7 +704,7 @@ http::json_array(items: Vec<String>) -> String    // "[" + items joined with ","
   digits — built with char arithmetic and `to_string`, no
   format-string extensions). Non-ASCII bytes pass through
   unchanged (UTF-8 preserved, like `.to_lowercase()` passing
-  non-ASCII bytes through, SPEC.md §8). The result includes
+  non-ASCII bytes through, docs/SPEC.md §8). The result includes
   the surrounding quotes.
 - Example: `json_object(vec![json_field("message",
   json_escape("hello, ferra"))])` produces
@@ -768,7 +768,7 @@ fn main() {
 ```
 
 (The `let _h =` binding: the `JoinHandle` is dropped without
-joining, which **detaches** the thread by design — V1.2.md
+joining, which **detaches** the thread by design — docs/design/V1.2.md
 §1.2. Whether `let _h` compiles for a `Move` value is §7 Q4;
 if it does not, the handle is bound to a named variable in the
 loop body and drops at the end of the iteration.)
@@ -780,22 +780,22 @@ Justification, in order:
    work must block in `accept()` or `read_up_to()`; one thread
    per connection is the direct expression of that. The spawn
    argument is exactly the `TcpStream` (one argument, one
-   owned single-slot `Send` value — V1.2.md §1.1–§1.3), so no
+   owned single-slot `Send` value — docs/design/V1.2.md §1.1–§1.3), so no
    plumbing is needed.
 2. **No shared state, so no locking.** Each handler owns its
    stream and nothing else (§1.3: handlers are stateless).
    There is no mutex, no shared counter, no connection table —
    and therefore no lock contention and no data race to audit
-   (V1.2.md §6, by construction).
+   (docs/design/V1.2.md §6, by construction).
 3. **Failure isolation is the process-wide panic policy.**
-   A handler that panics ends the whole process (V1.2.md
+   A handler that panics ends the whole process (docs/design/V1.2.md
    §1.4). That is why the handler's fallible paths are all
    `Result`s (§2.3–§2.5): a malformed request returns 400, it
    never panics. The §5.4 gate proves the server survives
    malformed input.
 4. **Thread creation is cheap enough for v1.** One `clone`
    syscall + an 8 MiB virtual (not committed) stack per
-   connection (V1.2.md §4). No v1 measurement justifies a pool;
+   connection (docs/design/V1.2.md §4). No v1 measurement justifies a pool;
    if connection churn ever dominates, the pool design is
    already feasible — `TcpStream` is `Send` and single-slot,
    so a `std::sync::mpsc::channel` of `TcpStream` could feed
@@ -821,7 +821,7 @@ Known holes of this model (documented, not hidden):
   work.
 - **Detached handlers, no join.** `main` returning ends the
   process and kills in-flight handlers mid-response
-  (`exit_group`, V1.2.md §1.4). A clean shutdown (drain, then
+  (`exit_group`, docs/design/V1.2.md §1.4). A clean shutdown (drain, then
   exit) is future work.
 - **One request per connection.** The handler reads one request,
   writes one response, and drops the stream. A client must
@@ -1060,7 +1060,7 @@ pass. Numbers below are the measured baseline at HEAD
 `5355d70` (2026-12-10, verified by the design author in this
 run: `cargo test` 338/338 = 329 + 9, `ferra 2.1.0`, fib 55,
 wc `4 13 75`); the implementer re-measures them after the
-change and records the new counts in NET.md §8.
+change and records the new counts in docs/design/NET.md §8.
 
 ### 5.1 Regression gates (must all still pass)
 
@@ -1070,7 +1070,7 @@ change and records the new counts in NET.md §8.
   is a `cargo test` test.
 - fib = 55, wc = `4 13 75` (the standard gates, `.agents/AGENTS.md` §1).
 - Threads: spawn = 5050, mutex = 4000; channels: mpsc 1000,
-  pipeline 110 (V1.2.md §7 / V1.3.md §7 programs, re-run, not
+  pipeline 110 (docs/design/V1.2.md §7 / docs/design/V1.3.md §7 programs, re-run, not
   assumed).
 - `ferra fmt --check` clean on all new `.fer` files; the
   formatter is idempotent on them.
@@ -1131,9 +1131,9 @@ in `src/main.rs`, output compared exactly:
   `/nope` (116 bytes). Expected stdout: `ok\nok\nok\n`
   (one line per route, printed only after the byte-exact
   comparison succeeds). The server thread is never joined —
-  `main` returning ends the process and kills it (V1.2.md
+  `main` returning ends the process and kills it (docs/design/V1.2.md
   §1.4). The ready-channel is what makes this deterministic
-  without `sleep` (Ferra has no `sleep`, V1.2.md §5).
+  without `sleep` (Ferra has no `sleep`, docs/design/V1.2.md §5).
 - `--emit-asm` parity: `tests/net_tcp_echo.fer` and
   `tests/net_http_smoke.fer` run through `--emit-asm` with the
   same expected outputs (the V1.2/V1.3 asm-parity pattern,
@@ -1147,7 +1147,7 @@ and §1.3):
   in `main`) → the existing use-after-move error.
 - A struct as a spawn argument carrying a stream (multi-slot)
   → `type 'Conn' cannot be sent to another thread: only
-  single-slot values can cross a thread boundary` (the V1.2.md
+  single-slot values can cross a thread boundary` (the docs/design/V1.2.md
   §2.4 message shape, with the struct's name).
 - `std::net` on Windows: `ferra build --target windows-x86_64`
   on a file using `TcpListener` → a compile error naming
@@ -1173,7 +1173,7 @@ records the gate as not run (never as passed).
   request, and a request that disconnects mid-body. After each
   one, `curl http://127.0.0.1:18080/api/hello` must still
   return the 116-byte JSON response. (Any handler panic kills
-  the whole process under V1.2.md §1.4, so a surviving server
+  the whole process under docs/design/V1.2.md §1.4, so a surviving server
   proves no handler panicked.)
 - **SIGPIPE gate.** A client connects, sends `GET /`, and
   closes the socket before reading the response; the server
@@ -1183,12 +1183,12 @@ records the gate as not run (never as passed).
 
 ### 5.5 Docs and version gates
 
-- SPEC.md gains a `std::net` + HTTP entry (same shape as the
+- docs/SPEC.md gains a `std::net` + HTTP entry (same shape as the
   v1.2/v1.3 entries in §8 and §10), and the version is bumped
   only after verification (`.agents/AGENTS.md` §6).
-- `docs/INDEX.md` gains the `NET.md` entry (already done by
+- `docs/INDEX.md` gains the `docs/design/NET.md` entry (already done by
   the design — the implementer keeps it).
-- NET.md §8 ("Implementation notes") is filled in by the
+- docs/design/NET.md §8 ("Implementation notes") is filled in by the
   implementer with the measured numbers: new `cargo test`
   count, the §5.2 outputs, the `curl` diff results, the
   Windows compile-error message, and any deviation from this
@@ -1196,7 +1196,7 @@ records the gate as not run (never as passed).
 - No performance numbers are promised by this design. If the
   implementer measures any (e.g. sequential-`curl` throughput),
   they go in §8 with the machine, commit, and method
-  (BENCHMARK.md rules: re-run `./bench/run.sh` before making
+  (docs/BENCHMARK.md rules: re-run `./bench/run.sh` before making
   fresh performance statements) — not in this section.
 
 ### 5.6 What is deliberately NOT gated
@@ -1229,8 +1229,8 @@ records the gate as not run (never as passed).
    before any socket test exists.
 6. Tests (§5.2) + `--emit-asm` parity + the `curl` procedure
    (§5.3) + survival gates (§5.4).
-7. SPEC.md update + version bump (only after steps 1–6 are
-   green) + NET.md §8 implementation notes + local commit.
+7. docs/SPEC.md update + version bump (only after steps 1–6 are
+   green) + docs/design/NET.md §8 implementation notes + local commit.
    Porting to the Ferra-written compiler is a separate step
    afterwards, not part of this one.
 
@@ -1261,7 +1261,7 @@ records the gate as not run (never as passed).
   verify the cast first.
 - **Q4 — `&Vec<u8>` → `&[u8]` coercion at a method call site.**
   `write_all(&buf)` relies on the same coercion
-  `std::fs::write_bytes` accepts for its parameter (SPEC.md §8:
+  `std::fs::write_bytes` accepts for its parameter (docs/SPEC.md §8:
   `&v`, `&v[a..b]`). Verify it works when the receiver is a
   method argument, not just a free-function argument; if it
   does not, change `write_all` to take `Vec<u8>` by value…
@@ -1282,7 +1282,7 @@ records the gate as not run (never as passed).
   parameter or a `local_addr()` accessor is a design change.
 - **Q7 — A channel of `TcpStream` (future worker pool).**
   §2.7 claims this is feasible because `TcpStream` is `Send`
-  and single-slot (V1.3.md §1.3 rules). Verify it when the pool
+  and single-slot (docs/design/V1.3.md §1.3 rules). Verify it when the pool
   is designed — in particular that the channel's
   `ty_is_single_slot` / `ty_is_send` arms accept the new
   handle types — but do not build the pool in v1.
@@ -1356,7 +1356,7 @@ records the gate as not run (never as passed).
   `packages/hello-server/ferra.toml` (T5 multibin precedent).
   The design's §3.1/§3.4 must name the `[[bin]]` explicitly.
 - **Q15 — `--emit-asm` heap corruption in multi-threaded
-  socket programs (BLOCKED gate).** NET.md §5.2 requires
+  socket programs (BLOCKED gate).** docs/design/NET.md §5.2 requires
   `--emit-asm` parity for `net_tcp_echo` and `net_http_smoke`.
   `net_http_smoke` under `--emit-asm` aborts flakily with
   glibc heap errors (`malloc(): unaligned tcache chunk
@@ -1426,7 +1426,7 @@ records the gate as not run (never as passed).
   A slice the caller already owns (a variable, a parameter,
   a reborrow) is dropped exactly once, by its owner. One
   measurement caveat: `ferra_free` is a no-op for arena
-  blocks (RAM-OPT.md), so the drop alone would not move RSS
+  blocks (docs/design/RAM-OPT.md), so the drop alone would not move RSS
   — the measurable win comes from never allocating the box
   for whole-Vec borrows. Repro (loopback TCP, 500,000
   `write_all(&buf)` calls, peak RSS): direct emitter 33.4 MB
@@ -1561,7 +1561,7 @@ records the gate as not run (never as passed).
 
 ## 8. Implementation notes
 
-Implemented 2026-12-10 (phase 2, NET.md §2 + §3), local HEAD
+Implemented 2026-12-10 (phase 2, docs/design/NET.md §2 + §3), local HEAD
 `0e854c4` + this commit (see `git log`; the phase-2 files are
 `packages/http/`, `packages/hello-server/`,
 `tests/http_parse.fer`, `tests/http_json.fer`,

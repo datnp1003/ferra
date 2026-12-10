@@ -1,12 +1,13 @@
-# Ferra Language Specification — v3.0
+# Ferra Language Specification — v3.1
 > Name confirmed on 2026-12-08: **Ferra** (from *ferrum* = iron, evoking Rust without colliding). Rejected alternative: ByteLang (BL).
 > Goal: a compiler that compiles **straight to x86-64 machine code, as a Linux ELF executable**, and is **memory-safe like Rust** — no GC, no null, no use-after-free, no data race in safe code.
-> v3.0 (2026-12-10): `std::net` (TcpListener/TcpStream/UdpSocket, blocking, `Result<T, String>` errors) and an HTTP library package (`packages/http/`, example server `packages/hello-server/`) — see docs/design/NET.md; macOS ARM64 target (`--target macos-aarch64`, structural verification only); `ferra fmt` + `ferra lsp` ported to the Ferra-written compiler; allocator lock fix for multithreaded allocation. No breaking language changes.
 > v2.1 (2026-12-10): version bump only — no language changes; the tree moved to 2.1.0 development after the v2.0.0 release prep (to be tagged at 37189d2).
-> v2.0 (2026-12-09): package manager — `ferra.toml` manifests, path dependencies, `ferra.lock` lockfile, workspaces, per-package name mangling (`__ferra__{pkg}__{module}__{item}`), qualified paths `pkg::item`, `ferra new` / `init` / `add`, project-mode `build` / `run` / `check` (§8.1 and V2.0.md). Single-file mode is unchanged and unmangled. Formatter (`ferra fmt`, idempotent, 4-space indent, K&R braces) and language server (`ferra lsp`: diagnostics, hover, go-to-definition, completion with snippets — see LSP-FMT.md).
-> v1.3 (2026-12-09): bounded multi-producer / single-consumer channels — `std::sync::mpsc::channel(cap) -> (Sender<T>, Receiver<T>)`, blocking `send` / `recv() -> Option<T>`, `Sender::clone`, close-on-drop (drain then `None`; `send` on a closed channel panics); tuple destructuring `let (a, b) = expr;` (§8 and V1.3.md). Futex-based blocking, no libc, no pthread, in both emitters.
+> v3.0.0 (2026-12-10): `std::net` (TcpListener/TcpStream/UdpSocket, blocking, `Result<T, String>` errors) and an HTTP library package (`packages/http/`, example server `packages/hello-server/`) — see docs/design/NET.md; macOS ARM64 target (`--target macos-aarch64`, structural verification only); `ferra fmt` + `ferra lsp` ported to the Ferra-written compiler; allocator lock fix for multithreaded allocation. Released 2026-12-10 (docs/releases/RELEASE-v3.0.0.md). No breaking language changes.
+> v3.1.0 (2026-12-10, not yet released): freestanding mode, raw pointers, inline asm, `volatile` — see docs/design/V3.1.md.
+> v2.0 (2026-12-09): package manager — `ferra.toml` manifests, path dependencies, `ferra.lock` lockfile, workspaces, per-package name mangling (`__ferra__{pkg}__{module}__{item}`), qualified paths `pkg::item`, `ferra new` / `init` / `add`, project-mode `build` / `run` / `check` (§8.1 and docs/design/V2.0.md). Single-file mode is unchanged and unmangled. Formatter (`ferra fmt`, idempotent, 4-space indent, K&R braces) and language server (`ferra lsp`: diagnostics, hover, go-to-definition, completion with snippets — see docs/design/LSP-FMT.md).
+> v1.3 (2026-12-09): bounded multi-producer / single-consumer channels — `std::sync::mpsc::channel(cap) -> (Sender<T>, Receiver<T>)`, blocking `send` / `recv() -> Option<T>`, `Sender::clone`, close-on-drop (drain then `None`; `send` on a closed channel panics); tuple destructuring `let (a, b) = expr;` (§8 and docs/design/V1.3.md). Futex-based blocking, no libc, no pthread, in both emitters.
 > v1.1 (2026-12-09): floats (`f32`/`f64`), `String` ordering, char arithmetic and case conversion, `HashMap::keys()`, `.lines()`, `.clone()`, `eprintln!`/`eprint!`, flow-sensitive moves across branches, `return` as a match-arm body, generic methods, `impl` on structs/enums/`f64`/`Vec<f64>`, float compound assignment, real traits (`trait` definitions, `impl Trait for Type`, trait bounds on generic functions, static dispatch — §6).
-> v1.2 (2026-12-09): multithreading — `std::thread::spawn` / `JoinHandle::join`, `Mutex<T>` / `MutexGuard<T>`, compiler-known `Send`/`Sync` predicates enforced by the type checker and borrow checker (no borrowed values cross threads, no data races in safe code — §8 and V1.2.md). Threads run in parallel via raw `clone`/`futex` syscalls; no libc, no pthread. No channels, no async/await, no atomics, no scoped threads.
+> v1.2 (2026-12-09): multithreading — `std::thread::spawn` / `JoinHandle::join`, `Mutex<T>` / `MutexGuard<T>`, compiler-known `Send`/`Sync` predicates enforced by the type checker and borrow checker (no borrowed values cross threads, no data races in safe code — §8 and docs/design/V1.2.md). Threads run in parallel via raw `clone`/`futex` syscalls; no libc, no pthread. No channels, no async/await, no atomics, no scoped threads.
 
 ## 1. Philosophy & Goals
 
@@ -18,9 +19,9 @@
 
 **Non-goals (v1):**
 - No VM, JIT, or interpreter as the main runtime.
-- No Windows/macOS support in v1 — Linux x86-64 only. Windows x86-64 arrived in v1.3, macOS x86-64 (structurally, execution unverified) in v2.0 — see §9 and WINDOWS-MACOS.md.
-- No package manager, LSP, or formatter in v1 — the package manager, LSP, and formatter arrived in v2.0 (§8.1, LSP-FMT.md).
-- No multithreading in v1 — added in v1.2 (threads, `Mutex<T>`, `Send`/`Sync` — see §8 and V1.2.md).
+- No Windows/macOS support in v1 — Linux x86-64 only. Windows x86-64 arrived in v1.3, macOS x86-64 (structurally, execution unverified) in v2.0 — see §9 and docs/design/WINDOWS-MACOS.md.
+- No package manager, LSP, or formatter in v1 — the package manager, LSP, and formatter arrived in v2.0 (§8.1, docs/design/LSP-FMT.md).
+- No multithreading in v1 — added in v1.2 (threads, `Mutex<T>`, `Send`/`Sync` — see §8 and docs/design/V1.2.md).
 
 ## 2. Compiler Pipeline Overview
 
@@ -92,6 +93,7 @@ enum Shape {
 | Collections | `[T; N]` (array, stack), `[T]` (slice, `&[T]`), `Vec<T>` (heap, std) |
 | Owning pointer | `Box<T>` (heap, single owner) |
 | References | `&T`, `&mut T` |
+| Raw pointers | `*const T`, `*mut T` (v3.1.0, §4.2) |
 | Tuple | `(T1, T2)` |
 | User-defined | `struct`, `enum` |
 | Special | `Option<T>`, `Result<T, E>` (builtin enums) |
@@ -99,8 +101,54 @@ enum Shape {
 - Type inference: `let x = 5;` => `i32` by default, `let y = 5u64;` when needed.
 - No `null` / `nil`. A value that may be absent is `Option<T>`.
 - No implicit conversion between integers and floats. Explicit conversion with `as`.
-- `Copy` types: integers, floats, `bool`, `char`, `&T`. Assignment copies, it does not move.
+- `Copy` types: integers, floats, `bool`, `char`, `&T`, `*const T` / `*mut T` (v3.1.0). Assignment copies, it does not move.
 - Every other type is `Move` by default.
+
+### 4.2. Raw pointers (`*const T`, `*mut T`) — v3.1.0
+
+- `*const T` / `*mut T` are `Copy`, `Sized` raw pointers: a plain
+  64-bit address with no borrow, no bounds check and no lifetime.
+  They may appear in structs, enums, tuples, arrays and generics.
+  `*mut T` coerces to `*const T` implicitly; there is no other
+  pointer coercion. `p as usize` / `addr as *mut T` are no-ops;
+  `0 as *mut T` is the null pointer.
+- Forming one: `&raw const place` / `&raw mut place` (a place with
+  a stable address; `&raw` of a temporary is a compile error).
+  Casting `&T` to a raw pointer is a compile error — use `&raw`.
+  `raw` is a contextual keyword: `&raw` followed by anything other
+  than `const`/`mut` is an ordinary borrow of a variable named
+  `raw`.
+- Using one requires `unsafe`: dereferencing (`*p`), `p.read()` /
+  `p.write(v)`, `p.offset(n: isize)` / `p.add(n: usize)` /
+  `p.sub(n: usize)` (byte-scaled by the pointee size, unchecked;
+  no `+`/`-` operators, no pointer subtraction), `p.is_null()`,
+  `Box::into_raw` / `Box::from_raw` (both `unsafe fn`). Outside
+  `unsafe` these are compile errors naming the operation. Naming a
+  raw-pointer type, storing one and copying one are safe.
+- `*p` loads/stores `size_of::<T>()` bytes (1/2/4/8 directly,
+  larger `T` by a per-slot copy). Moving a non-`Copy` value out of
+  `*p` is a compile error. A null or misaligned dereference is
+  undefined behaviour — the compiler never emits a check.
+- `&*p` / `&mut *p` (reborrow) is allowed only inside `unsafe`,
+  unchecked. A safe function may not return a borrow derived from
+  a raw pointer (compile error). Raw pointers are neither `Send`
+  nor `Sync` and may not cross a `spawn` boundary at any depth;
+  pass the address as `usize` and re-form the pointer instead.
+- Element size follows the pointee type (true byte width for
+  scalar types, 8 bytes per slot for composites). Stack arrays lay
+  their elements out in **descending** addresses from the base
+  slot, so `p.offset(n)` on a pointer derived from a stack array
+  does not walk to the next element — use `&raw mut arr[i]` per
+  element, or a heap `Vec` (ascending). Integer-cast pointers
+  (e.g. `0xB8000 as *mut u16`) are byte-accurate.
+- `volatile`: `p.read_volatile()` / `q.write_volatile(v)` on raw
+  pointers, inside `unsafe` only, for integer/`bool`/`char`
+  pointees. A volatile access is emitted exactly once, never
+  folded, never reordered w.r.t. other volatile accesses. The
+  same address must be accessed either volatile or non-volatile
+  within one function, not both — mixing is a compile error.
+  Volatile is not a memory barrier; use `asm!` (`mfence`) for a
+  fence. See docs/design/V3.1.md §4.
 
 ### 4.1. Floats (`f32`, `f64`) — v1.1
 
@@ -156,13 +204,19 @@ let m = &mut x;   // ERROR while r1/r2 are still in use
 Flow-sensitivity (v1.1): a move in one `if`/`else` branch or `match` arm does not poison a use in the other branch — only one branch ever executes. A use *after* the branch still errors when the value may have been moved in either branch (maybe-moved counts as moved, like Rust).
 
 ### 5.4. What Does NOT Exist in Safe Code
-- No raw pointers `*const T` / `*mut T`
-- No pointer arithmetic
-- No hidden `unsafe` — in v1.0 raw pointers are not supported at all,
-  even inside an `unsafe { ... }` block (there is no raw-pointer
-  codegen yet, so `*const T` / `*mut T` is a compile error); an
-  `unsafe` block parses, typechecks and runs as an ordinary block,
-  and the programmer takes responsibility for whatever it contains
+- No pointer arithmetic with `+`/`-` operators, no pointer
+  subtraction, no pointer ordering (`<`) — use `p.offset(n)` /
+  `p.add(n)` / `p.sub(n)` (v3.1.0, §4.2), which are unchecked and
+  require `unsafe`.
+- No hidden `unsafe`: raw-pointer operations (deref, `read` /
+  `write`, arithmetic, `read_volatile` / `write_volatile`,
+  `Box::into_raw` / `Box::from_raw`, forming a pointer with
+  `&raw`) outside an `unsafe { ... }` block or an `unsafe fn`
+  are compile errors (v3.1.0). Inside `unsafe`, the programmer
+  takes responsibility for whatever it contains: a null or
+  misaligned dereference, an out-of-allocation offset, or a
+  `&mut *p` aliasing a live safe `&mut` is undefined behaviour
+  the compiler does not catch.
 - No mutable globals
 
 ### 5.5. Lifetimes in v1 — Simplification Decision
@@ -228,10 +282,30 @@ Flow-sensitivity (v1.1): a move in one `if`/`else` branch or `match` arm does no
   `impl Trait` argument/return types, associated types or constants,
   default method bodies, generic trait methods, trait methods
   without a `self` parameter, and a generic `impl Trait for
-  Pair<T>` (see V1.1.md). Example: `tests/traits.fer`.
+  Pair<T>` (see docs/design/V1.1.md). Example: `tests/traits.fer`.
 - `unsafe` blocks (v1.0): `unsafe { ... }` parses, typechecks and
-  runs as an ordinary block; raw pointers remain unsupported (see
-  §5.4).
+  runs as an ordinary block; since v3.1.0 it is the boundary for
+  raw-pointer operations, `volatile` access and `asm!` (see
+  §4.2, §6).
+- `unsafe fn` (v3.1.0): `unsafe fn name(...) { ... }` — the whole
+  body runs as if inside `unsafe`, and calling it requires an
+  `unsafe` block at the call site (or an enclosing `unsafe fn`).
+  `Box::into_raw` / `Box::from_raw` are `unsafe fn`s.
+- `asm!` (v3.1.0): inline assembly, `unsafe` only, statement- or
+  expression-level, returns `()`. Syntax:
+  `asm!("mov {0}, {1}", out(reg) x, in(reg) 42)` — `{n}` are
+  0-based positional placeholders (`{{`/`}}` escape literal
+  braces); operands are `in(reg) expr` | `in("rdi") expr` |
+  `out(reg) place` | `inout(reg) place` | `const(expr)` (a
+  compile-time integer constant); options are
+  `options(nostack, nomem, preserves_flags, readonly)`. Operand
+  values are integers, `bool`, `char`, raw pointers or references
+  only. `rsp`/`rip` may not be named as operand registers; a
+  register named twice is a compile error. The direct emitter
+  accepts only the whitelisted instruction set in docs/design/V3.1.md §5.5
+  (anything else is a compile error); `--emit-asm` passes the
+  template through to GNU `as` verbatim. Before `asm!` every live
+  local is spilled to its stack slot. See docs/design/V3.1.md §5.
 - Basic optimisation (v1.0): constant folding of integer literals in
   the IR (`1 + 2 * 3` folds to `7`); division/modulo by zero is never
   folded, so it still panics at runtime.
@@ -286,7 +360,7 @@ fn main() {
 
 ### 8.1 Packages and the package manager (v2.0)
 
-Full design: `V2.0.md`. A **package** is a directory with a `ferra.toml` manifest and `src/` sources: a binary package has `src/main.fer` (or `src/bin/<name>.fer` for `[[bin]]` targets), a library package has a `[lib]` section and `src/lib.fer`. A **workspace** is a root manifest with `[workspace] members = [...]` (globs with single-segment `*`), optionally also a root package.
+Full design: `docs/design/V2.0.md`. A **package** is a directory with a `ferra.toml` manifest and `src/` sources: a binary package has `src/main.fer` (or `src/bin/<name>.fer` for `[[bin]]` targets), a library package has a `[lib]` section and `src/lib.fer`. A **workspace** is a root manifest with `[workspace] members = [...]` (globs with single-segment `*`), optionally also a root package.
 
 **Manifest (`ferra.toml`).** Hand-written TOML subset; sections `[package]` (`name`, `version` semver `MAJOR.MINOR.PATCH`, `edition`), `[dependencies]` (path dependencies: `name = { path = "../text-utils", version = "^0.1.0" }`), `[lib]`, `[[bin]]`, `[workspace]`. Package names are lowercase `a-z0-9` with `-`/`_` separators (`text-utils` and `text_utils` normalize to the same package); `std` is reserved. A version requirement is `^x.y.z` (caret), `=x.y.z` (exact), or absent (any version). Only path dependencies exist in v2.0 — no registry, no git dependencies. `ferra` (compiler version) and `edition` compatibility are checked at resolution time.
 
@@ -296,7 +370,7 @@ Full design: `V2.0.md`. A **package** is a directory with a `ferra.toml` manifes
 
 **CLI.** `ferra new <name> [--lib]` / `ferra init [--lib]` scaffold a package (`ferra.toml`, `src/main.fer` or `src/lib.fer`, `.gitignore` with `/target`); `ferra add <name> --path <dir> [--version <req>]` adds a path dependency (textual insertion, rest of the file byte-preserved). Project mode: `ferra build` / `run` / `check` with no `.fer` argument walk up from the current directory looking for `ferra.toml`; `--manifest-path` points at a manifest file, `-p <package>` selects a workspace member, `--workspace` builds/checks every member, `--locked` verifies the lockfile, `--bin <name>` selects one binary, `--target windows-x86_64` cross-compiles. Binaries go to `target/<name>` (`.exe` on Windows) next to the discovered manifest. Every build recompiles from source — no caching in v2.0. `ferra build foo.fer` remains single-file mode: unchanged v1.3 behaviour, no manifest lookup, no mangling.
 
-**Not in v2.0:** registry or git dependencies, version ranges beyond caret/exact, `[dev-dependencies]` / `[build-dependencies]`, features, `ferra publish`, `ferra clean`, incremental compilation, or loading projects in the Ferra-written compiler — that port is done (P0–P8, verified 2026-12-09: the Ferra-written compiler loads v2.0 projects, port-stage2 vs port-stage3 byte-identical; see PORT-V2.0.md).
+**Not in v2.0:** registry or git dependencies, version ranges beyond caret/exact, `[dev-dependencies]` / `[build-dependencies]`, features, `ferra publish`, `ferra clean`, incremental compilation, or loading projects in the Ferra-written compiler — that port is done (P0–P8, verified 2026-12-09: the Ferra-written compiler loads v2.0 projects, port-stage2 vs port-stage3 byte-identical; see docs/self-hosting/PORT-V2.0.md).
 - v1 stdlib (implemented as compiler builtins / runtime helpers, not Ferra source):
   - `println!`, `print!`, `eprintln!`, `eprint!` (v1.1: the `e` variants print to stderr), `panic!`
   - `format!` (B0b, see below)
@@ -307,28 +381,28 @@ Full design: `V2.0.md`. A **package** is a directory with a `ferra.toml` manifes
   - `std::fs::write(path: &str, content: &str) -> Result<(), String>` (B0b) — creates or truncates the file and writes the whole content; on failure returns `Err("cannot open file")` or `Err("cannot write file")`. The content is only borrowed.
   - `std::fs::write_bytes(path: &str, bytes) -> Result<(), String>` (B0b) — writes raw bytes, where `bytes` is a `Vec<u8>` (any `Vec` of integers works — each element's low byte is written) or a `&[u8]` slice (`&v`, `&v[a..b]`). This is the form a compiler uses to write ELF output. Same `Err` messages as `write`.
   - `std::fs::set_executable(path: &str) -> Result<(), String>` (B0b) — marks a file executable (mode `0o755`); on failure returns `Err("cannot set executable")`. A compiler writes its output with `write_bytes` and then calls this.
-  - Multithreading (v1.2, see V1.2.md for the full design):
+  - Multithreading (v1.2, see docs/design/V1.2.md for the full design):
     - `std::thread::spawn(f, arg) -> JoinHandle<T>` — spawns a thread running the named free function `f` (one owned argument, no closures, no generic thread functions); `h.join() -> T` consumes the handle and returns the thread's value. Dropping a handle without joining detaches the thread. A panic in any thread, or `main` returning, ends the whole process (exit 101 on panic).
     - `Mutex<T>` (`Mutex::new(v)`, `Copy` handle to a heap box) and `MutexGuard<T>` (`m.lock() -> MutexGuard<T>`; `*g` is the protected value, unlocked when the guard drops). `Mutex` can only protect an integer, `bool`, `char`, `f32`/`f64` or `String` in v1.2. Only one guard per mutex may be live per function (borrow checker).
-    - `Send`/`Sync` are compiler-known predicates, not traits: only owned, single-slot values cross a thread boundary — no `&T`, `&mut T` or `&[T]` at any depth, no `MutexGuard`, no struct/tuple/array/user-enum argument or return value. Violations are compile errors (exact messages in V1.2.md §2.4).
+    - `Send`/`Sync` are compiler-known predicates, not traits: only owned, single-slot values cross a thread boundary — no `&T`, `&mut T` or `&[T]` at any depth, no `MutexGuard`, no struct/tuple/array/user-enum argument or return value. Violations are compile errors (exact messages in docs/design/V1.2.md §2.4).
     - Not in v1.2: channels, `async`/`await`, user-facing atomics, thread-local storage, scoped threads, `try_lock`, poisoning, `sleep`/`yield`.
-  - Channels (v1.3, see V1.3.md for the full design):
+  - Channels (v1.3, see docs/design/V1.3.md for the full design):
     - `std::sync::mpsc::channel(cap: i32) -> (Sender<T>, Receiver<T>)` — a bounded multi-producer, single-consumer channel (one heap box, futex-based blocking, no libc, no pthread). `T` must be an owned, single-slot, `Send` value (no `&T`, no `MutexGuard`, no struct/tuple/array/user-enum); `T` is inferred from the context or from the first `send`, and defaults to `i32` when unknowable. `cap` must be positive — `channel(0)` or a negative capacity panics (`channel capacity must be positive`, exit 101).
     - `tx.send(v)` blocks when the channel is full and moves `v` into the channel; `rx.recv() -> Option<T>` blocks when the channel is empty and returns `Some(v)`, or `None` once all senders have dropped and the channel is drained. `tx.clone()` returns another `Sender<T>`; `Receiver` cannot be cloned. `Sender` and `Receiver` are `Move` (not `Copy`); `Sender` is `Send` when `T` is `Send`, neither is `Sync`.
     - Close semantics: dropping the `Receiver` closes the channel — a later `send` panics (`send on closed channel`, exit 101). Dropping all `Sender`s makes a drained `recv` return `None`. Sender/receiver handles may be held in structs and drop with them, but they may not cross a thread boundary (multi-slot).
     - Not in v1.3: unbounded channels, `try_send`/`try_recv`, `select`, channels of borrowed/multi-slot values, destructuring-free field moves out of tuples (use `let (tx, rx) = ...`).
-  - Networking (NET.md §1, Linux-only v1; see NET.md for the full design):
+  - Networking (docs/design/NET.md §1, Linux-only v1; see docs/design/NET.md for the full design):
     - `std::net::TcpListener::bind(addr: &str) -> Result<TcpListener, String>` — binds and listens (backlog 128); `listener.accept() -> Result<TcpStream, String>` blocks until a connection arrives.
     - `std::net::TcpStream::connect(addr: &str) -> Result<TcpStream, String>`; `stream.read_up_to(max: i32) -> Result<Vec<u8>, String>` reads once (empty `Vec` = EOF; `max <= 0` is `Err("invalid read size")`); `stream.write_all(bytes) -> Result<(), String>` and `stream.write_all_str(s: &str) -> Result<(), String>` loop internally until all bytes are written.
     - `std::net::UdpSocket::bind(addr: &str) -> Result<UdpSocket, String>`; `sock.send_to(bytes, addr: &str) -> Result<i32, String>`; `sock.recv_from(max: i32) -> Result<(Vec<u8>, String), String>` returns the datagram and the sender as `"a.b.c.d:port"` (a datagram longer than `max` is truncated).
     - `String::from_utf8(bytes: Vec<u8>) -> Result<String, String>` — full UTF-8 validation (`Err("invalid utf-8")` on overlong forms, surrogates, or code points above U+10FFFF).
     - Addresses are literal IPv4 `"a.b.c.d:port"` only, plus `"localhost"` for 127.0.0.1 — no DNS, no IPv6. All three socket types are `Move`, single-slot heap-box handles (the fd closes on drop), `Send` (usable as a `spawn` argument), not `Sync`/`Copy`. Errors are fixed `Result<String>` messages (`"invalid address"`, `"cannot bind address"`, `"cannot connect"`, `"accept failed"`, `"read failed"`, `"write failed"`, `"send failed"`, `"recv failed"`). Runtime: raw `socket`/`connect`/`accept`/`sendto`/`recvfrom`/`bind`/`listen`/`read`/`write`/`close` syscalls, no libc, in both emitters; SIGPIPE is ignored in `_start` so a write to a closed socket returns `Err("write failed")` instead of killing the process. `std::net` is a compile error on Windows and macOS in v1.
     - Not in v1: `shutdown`, `try_clone`, timeouts, non-blocking mode, `local_addr`, DNS, IPv6, TLS.
-  - HTTP library (NET.md §2 + §3, 2026-12-10, unreleased) — a Ferra package, not a compiler builtin (`packages/http/`, with the example server in `packages/hello-server/`):
+  - HTTP library (docs/design/NET.md §2 + §3, 2026-12-10, unreleased) — a Ferra package, not a compiler builtin (`packages/http/`, with the example server in `packages/hello-server/`):
     - `Request` / `Response` structs (`HashMap<String, String>` headers, lower-cased keys); `http::empty_request() -> Request`; `http::read_request(stream: &mut TcpStream, req: &mut Request) -> Result<(), String>` (8 KiB header cap, 1 MiB body cap → 413, chunked → 400) and the string-level `http::parse_request(raw: &str, req: &mut Request) -> Result<(), String>` (same caps and error strings); `http::write_response(stream: &mut TcpStream, resp: &Response)` emits one `String` with fixed header order, always `Content-Length` + `Connection: close`. Response constructors are free functions (`http::response_text` / `response_html` / `response_json` / `response_status`) — associated functions do not exist in v1.0. Minimal JSON: fragment-composing encode helpers (`json_escape`, `json_int`, `json_bool`, `json_field`, `json_object`, `json_array`) + flat-object-only `json_get_string` / `json_get_int` (i32 only). Routing is a hand-written `if`/`else` chain; threading is one thread per connection; handlers are stateless in v1.
-    - The out-parameter shape (`read_request` / `parse_request` taking `&mut Request`) is as-built: user structs cannot be `Result` payloads in codegen v0.1 (see NET.md §7 Q12). String range slicing (`&s[a..b]`) does not compile (NET.md §7 Q9); `mut` parameters do not parse (Q11); never take `&` of a struct field (Q13).
+    - The out-parameter shape (`read_request` / `parse_request` taking `&mut Request`) is as-built: user structs cannot be `Result` payloads in codegen v0.1 (see docs/design/NET.md §7 Q12). String range slicing (`&s[a..b]`) does not compile (docs/design/NET.md §7 Q9); `mut` parameters do not parse (Q11); never take `&` of a struct field (Q13).
     - Example server: binds `127.0.0.1:18080`; `GET /` → 200 HTML (166 bytes total), `GET /api/hello` → 200 JSON `{"message":"hello, ferra"}` (116 bytes), unknown path → 404 (116 bytes), wrong method on a known path → 405 (134 bytes); golden files in `packages/hello-server/golden/`.
-    - Not in v1: TLS, WebSocket, HTTP/2, chunked transfer encoding, keep-alive, DNS, IPv6, timeouts, static files, full JSON, router/middleware, Windows/macOS. The §5.2 smoke gate (NET.md §7 Q15 + Q16) was blocked under both emitters by pre-existing compiler bugs — concurrent heap allocation in spawned threads corrupted memory — and was fixed on 2026-12-10 (allocator lock: `ferra_alloc`/`ferra_free` under a futex lock in the direct emitter; the asm emitter now uses the same `ferra_alloc` instead of libc `malloc`; the Ferra-written compiler ported the same lock the same day, `ferra-src-clean/codegen_runtime.fer`, re-bootstrapped with port-stage2 vs port-stage3 byte-identical); the smoke test runs un-ignored in both emitters, while the hello-server `curl` tests (sequential requests, external client) pass reliably.
+    - Not in v1: TLS, WebSocket, HTTP/2, chunked transfer encoding, keep-alive, DNS, IPv6, timeouts, static files, full JSON, router/middleware, Windows/macOS. The §5.2 smoke gate (docs/design/NET.md §7 Q15 + Q16) was blocked under both emitters by pre-existing compiler bugs — concurrent heap allocation in spawned threads corrupted memory — and was fixed on 2026-12-10 (allocator lock: `ferra_alloc`/`ferra_free` under a futex lock in the direct emitter; the asm emitter now uses the same `ferra_alloc` instead of libc `malloc`; the Ferra-written compiler ported the same lock the same day, `ferra-src-clean/codegen_runtime.fer`, re-bootstrapped with port-stage2 vs port-stage3 byte-identical); the smoke test runs un-ignored in both emitters, while the hello-server `curl` tests (sequential requests, external client) pass reliably.
   - String indexing: `s[i]` returns the `i`-th byte as a `char` (bounds-checked; multi-byte UTF-8 characters yield individual bytes, not a `char`). `&String` coerces to `&str`. Assigning to a byte of a `String`/`&str` is a compile error.
   - String building and methods (B0b, see below).
 
@@ -435,6 +509,51 @@ Full design: `V2.0.md`. A **package** is a directory with a `ferra.toml` manifes
   values); no iteration over a map (use `.keys()` (v1.1), `.get()` /
   `.contains()` with known keys); no `HashSet`.
 
+### 8.2. Freestanding mode (v3.1.0)
+
+- Target `--target freestanding-x86_64` (`freestanding = true` in
+  the `[package]` section of `ferra.toml` implies the target
+  unless an explicit `--target` is given; a mismatch is an
+  error). `ferra new <name> --freestanding` scaffolds a kernel
+  project. `ferra run` refuses a freestanding binary.
+- Entry: exactly one of `fn main()` (the compiler generates
+  `_start`, which sets up the stack and calls `main`; `main`
+  must return `()`) or `fn kernel_main()` (no generated `_start`;
+  the ELF entry is `kernel_main` itself). A `kernel_main`
+  program warns that the bootloader's stack must be set up with
+  `asm!` before using locals.
+- Runtime: a single `PT_LOAD` (RWE) ELF, no `INTERP`, no dynamic
+  section, sections `.text` (at `0x100000` by default),
+  `.rodata`, `.data`, `.bss` (a 64 KiB stack reservation).
+  `--boot multiboot2` puts a Multiboot2 header at the start of
+  `.text` (60 bytes: magic `0xE85250D6`, address tag, entry-address
+  tag, end tag). `--linker-script <file>` accepts the subset in
+  docs/design/V3.1.md §1.6 (`ENTRY`, `.text` address, `__ferra_heap_start` /
+  `__ferra_heap_end` / `__ferra_stack_top`). `ferra_boot_info()
+  -> usize` returns the saved Multiboot2 info pointer, or `0`
+  with no boot method; it is a compile error in hosted mode.
+- Allocator: a bump allocator over a 16 MiB heap after the image
+  (`ferra_alloc` aligns to 8, `ferra_free` is a no-op,
+  `ferra_realloc` allocates fresh and leaks the old block).
+  Out of memory halts. No `mmap`/`brk`, no lock.
+- Panic: a panic records the message pointer and length into the
+  `__ferra_panic_info` slot and halts (`hlt` loop) — nothing is
+  printed, there is no exit code. **No Linux syscall is ever
+  emitted in freestanding mode.**
+- Availability (compile errors in freestanding mode):
+
+  | Item | Error |
+  |---|---|
+  | `println!` / `print!` / `eprintln!` / `eprint!` | no stdout exists; write to the serial port or VGA buffer with volatile raw pointers |
+  | `std::fs` | no filesystem yet (FerOS F4) |
+  | `std::env::args()` | no argv; use `ferra_boot_info()` |
+  | `std::thread` / `Mutex` | no scheduler yet (FerOS F2) |
+  | `std::sync::mpsc` | channels need threads (FerOS F2) |
+  | `std::net` | no network stack yet (FerOS F6) |
+
+  `format!`, `String` / `Vec` / `Box`, traits and generics stay
+  available. Full design: docs/design/V3.1.md §1, §6.
+
 ### Diagnostics — codegen error locations (B0c)
 
 - Errors from the codegen stage (IR lowering) now carry the source
@@ -452,7 +571,7 @@ Full design: `V2.0.md`. A **package** is a directory with a `ferra.toml` manifes
   only calls out to the OS use the Windows x64 convention
   (arguments in `rcx, rdx, r8, r9`, 32-byte shadow space). Linux
   stays the primary target: the `--emit-asm` emitter and the
-  Ferra-written compiler are Linux-only. See WINDOWS-MACOS.md.
+  Ferra-written compiler are Linux-only. See docs/design/WINDOWS-MACOS.md.
 - Third target (2026-12-09): **macOS x86-64, Mach-O**
   (`--target macos-x86_64`; default output bare `<stem>`, Intel
   only). The internal ABI stays System V; OS calls go through
@@ -462,11 +581,11 @@ Full design: `V2.0.md`. A **package** is a directory with a `ferra.toml` manifes
   mutexes/channels) and Rust structural tests pass on the Linux
   host (`cargo test` 338/338), but no binary has been executed
   on a real Mac — execution is unverified and is Dat's manual
-  step (WINDOWS-MACOS.md §7.5). Known v1 limits: no
+  step (docs/design/WINDOWS-MACOS.md §7.5). Known v1 limits: no
   `__unwind_info`, `create_dir_all` /
   `read_dir` / `current_dir` return `Err` on macOS, ad-hoc
   code signature not yet validated with `codesign --verify`.
-  See WINDOWS-MACOS.md §2.5.
+  See docs/design/WINDOWS-MACOS.md §2.5.
 - Fourth target (2026-12-10): **macOS aarch64, Mach-O**
   (`--target macos-aarch64`; default output bare `<stem>`,
   Apple Silicon only). The internal ABI is AAPCS64 (args in
@@ -480,15 +599,26 @@ Full design: `V2.0.md`. A **package** is a directory with a `ferra.toml` manifes
   ad-hoc signature) and Rust structural tests pass on the
   Linux host, but no binary has been executed on a real Mac —
   execution is unverified and is Dat's manual step
-  (WINDOWS-MACOS.md §7.7). Linux stays the primary target.
+  (docs/design/WINDOWS-MACOS.md §7.7). Linux stays the primary target.
   Known v1 limits: no `__unwind_info`, `create_dir_all` /
   `read_dir` / `current_dir` return `Err` on macOS, ad-hoc
   code signature not yet validated with `codesign --verify`.
-  See WINDOWS-MACOS.md §2.6.
+  See docs/design/WINDOWS-MACOS.md §2.6.
 - Calling convention: arguments in `rdi, rsi, rdx, rcx, r8, r9`, the rest on the stack; return value in `rax`.
 - Small structs (<= 16 bytes) may be passed in registers under System V; larger structs are passed by pointer.
 - `main` is the entry point; the compiler generates `_start` itself, calls `main`, then exits via syscall.
-- Runtime errors: panic prints the file + line + message, then exits with code 101 (like Rust).
+- Runtime errors: panic prints the file + line + message, then exits with code 101 (like Rust). In freestanding mode a panic records the message into `__ferra_panic_info` and halts instead (§8.2).
+- Fifth target (v3.1.0): **freestanding x86-64, ELF** (`--target
+  freestanding-x86_64`; `--boot multiboot2`, `--linker-script
+  <file>`; `--emit-asm` supported). One `PT_LOAD` (RWE) ELF, no
+  `INTERP`, no dynamic section, generated `_start` (or
+  `kernel_main` as the entry), `.bss` with a 64 KiB stack, a
+  16 MiB bump-allocated heap, panic-to-halt, and no Linux
+  syscall anywhere in the output. QEMU boot is the acceptance
+  gate (docs/design/V3.1.md §9) and is unverified on the Linux host (QEMU
+  is not installed there) — structural ELF checks, the hosted
+  dual-build and the disassembly audit are the gates run on
+  this host. See §8.2 and docs/design/V3.1.md.
 
 ## 10. MVP Roadmap
 
@@ -515,7 +645,7 @@ case conversion, `HashMap::keys()`, `String::lines()` / `.clone()`,
 `return` as a match-arm body, generic methods, `impl` on structs /
 enums / `f64` / `Vec<f64>`, float compound assignment (`+=` etc. on
 `f64`), real traits (§6). What is still missing is listed in
-V1.1.md.
+docs/design/V1.1.md.
 
 **v1.2:**
 Multithreading: `std::thread::spawn` / `JoinHandle::join`,
@@ -523,7 +653,7 @@ Multithreading: `std::thread::spawn` / `JoinHandle::join`,
 checker and borrow checker (no borrowed values cross threads, no
 data races in safe code). Runtime: raw `clone`/`futex` syscalls,
 8 MiB stack per thread, no libc, no pthread. What is still
-missing is listed in V1.2.md (channels first in v1.3).
+missing is listed in docs/design/V1.2.md (channels first in v1.3).
 
 **v1.3:**
 Bounded channels: `std::sync::mpsc::channel(cap) ->
@@ -535,7 +665,7 @@ is `Send`, neither is `Sync`; `T` is limited to owned,
 single-slot, `Send` values. Runtime: one heap box per channel,
 futex-based blocking, no libc, no pthread, in both emitters.
 Tuple destructuring `let (a, b) = expr;` is also supported.
-What is still missing is listed in V1.3.md (unbounded
+What is still missing is listed in docs/design/V1.3.md (unbounded
 channels, `try_send`/`try_recv`, `select` first).
 
 **v2.0:**
@@ -543,22 +673,44 @@ Package manager: `ferra.toml` manifests, path dependencies,
 `ferra.lock`, workspaces, per-package name mangling, qualified
 paths `pkg::item`, `ferra new` / `init` / `add`, project-mode
 `build` / `run` / `check` (§8.1). Design and test plan in
-V2.0.md; example packages in `packages/` (Phase 8 dogfood),
+docs/design/V2.0.md; example packages in `packages/` (Phase 8 dogfood),
 fixtures in `tests/packages/`. What is still missing is listed
-in V2.0.md §11 (registry/git dependencies, features, publish,
+in docs/design/V2.0.md §11 (registry/git dependencies, features, publish,
 incremental compilation, project support in the Ferra-written
 compiler).
 
-**Next (unreleased):**
-Networking (`std::net`, NET.md §1): `TcpListener` / `TcpStream` /
-`UdpSocket` as `Move`, single-slot, `Send` heap-box handles over raw
-Linux syscalls, plus `String::from_utf8` with full UTF-8 validation.
-Linux-only in v1 — a program using `std::net` fails to build for
-Windows or macOS. The HTTP library and example server (NET.md §2 +
-§3) are also done: `packages/http/` + `packages/hello-server/`
-(127.0.0.1:18080, byte-exact `curl -i` responses). What is still
-missing is listed in NET.md §7 — including the blocked
-smoke-parity gates under both emitters (Q15 + Q16).
+**v3.0.0 (2026-12-10, released):**
+Networking (`std::net`, docs/design/NET.md §1): `TcpListener` /
+`TcpStream` / `UdpSocket` as `Move`, single-slot, `Send` heap-box
+handles over raw Linux syscalls, plus `String::from_utf8` with full
+UTF-8 validation. Linux-only in v1 — a program using `std::net`
+fails to build for Windows or macOS. The HTTP library and example
+server (docs/design/NET.md §2 + §3) are also done:
+`packages/http/` + `packages/hello-server/` (127.0.0.1:18080,
+byte-exact `curl -i` responses). macOS ARM64 target
+(`--target macos-aarch64`, structural verification only).
+`ferra fmt` + `ferra lsp` ported to the Ferra-written compiler.
+Allocator lock fix for multithreaded allocation (smoke-parity
+gates under both emitters fixed, docs/design/NET.md §7 Q15 +
+Q16). What is still missing is listed in docs/design/NET.md
+§7 (TLS, WebSocket, HTTP/2, chunked, keep-alive, DNS, IPv6,
+timeouts, static files, full JSON, router/middleware,
+Windows/macOS, Ferra-compiler port).
+
+**v3.1.0 (2026-12-10, not yet released):**
+Freestanding mode (`--target freestanding-x86_64`,
+`freestanding = true`, `--boot multiboot2`, `--linker-script`
+subset), raw pointers (`*const T` / `*mut T`, `&raw`,
+`Box::into_raw` / `Box::from_raw`, `unsafe fn`), inline asm
+(`asm!`, placeholders, in/out/inout operands, options,
+direct-emitter whitelist), `volatile` (`read_volatile` /
+`write_volatile`), OS-free runtime (single `PT_LOAD` ELF,
+`.bss`, generated `_start`, `ferra_boot_info()`, bump
+allocator, panic-to-halt, no-syscall audit). Full design in
+docs/design/V3.1.md (as-built deviations in docs/design/V3.1.md
+§14); Ferra-written compiler port done and verified 2026-12-10
+(docs/self-hosting/PORT-V3.1.md). QEMU boot unverified
+(no QEMU on the host).
 
 ## 11. Branding
 

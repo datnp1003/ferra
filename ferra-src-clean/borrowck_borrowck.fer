@@ -1265,10 +1265,34 @@ fn bc_expr_borrow_of(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &
         }
         return out;
     }
-    if kind == AST_EXPR_BLOCK {
+    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK {
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
         return bc_block_tail_origins(p,  info,  vars,  scopes,  bc,  origins, &mut *paths,  lst,  llen);
+    }
+    // v3.1.0: a raw pointer has no borrow origins.
+    if kind == AST_EXPR_RAW_ADDR {
+        let out: Vec<i32> = Vec::new();
+        return out;
+    }
+    // v3.1.0: an `asm!` borrows from its `in` / `inout`
+    // operands (`out` and `const` contribute nothing).
+    if kind == AST_EXPR_ASM {
+        let mut out: Vec<i32> = Vec::new();
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut i = 0;
+        while i < llen {
+            let op_node = p.children[lst + i];
+            let okind = ast_i0(&p.nodes, op_node);
+            if okind == AST_ASM_IN || okind == AST_ASM_INOUT {
+                let oe = ast_a(&p.nodes, op_node);
+                let sub = bc_expr_borrow_of(p,  info,  vars,  scopes,  bc,  origins, &mut *paths,  oe);
+                bc_union_origins_into(&mut out, &*paths,  &sub);
+            }
+            i += 1;
+        }
+        return out;
     }
     if kind == AST_EXPR_LOOP || kind == AST_EXPR_WHILE || kind == AST_EXPR_FOR {
         let out: Vec<i32> = Vec::new();
@@ -1560,7 +1584,7 @@ fn bc_check_escaped_value(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em
         }
         return;
     }
-    if kind == AST_EXPR_BLOCK {
+    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK {
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
         if llen > 0 {
@@ -1569,6 +1593,11 @@ fn bc_check_escaped_value(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em
                 bc_check_escaped_value(p,  info, &mut *bc, &mut *em,  vars,  scopes,  origins, &mut *paths,  ast_a(&p.nodes, last),  max_depth,  ctx);
             }
         }
+        return;
+    }
+    // v3.1.0: a raw pointer / `asm!` value carries no borrow
+    // origins, so nothing can escape through it.
+    if kind == AST_EXPR_RAW_ADDR || kind == AST_EXPR_ASM {
         return;
     }
     if kind == AST_EXPR_MATCH {
@@ -1814,13 +1843,32 @@ fn bc_expr_ty(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32
         }
         return tc_info_find_ty(info, "()");
     }
-    if kind == AST_EXPR_BLOCK {
+    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK {
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
         let t = bc_block_tail_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  lst,  llen);
         if t >= 0 {
             return t;
         }
+        return tc_info_find_ty(info, "()");
+    }
+    // v3.1.0: `&raw const/mut place` has type `*const T` /
+    // `*mut T` for the place's type `T`.
+    if kind == AST_EXPR_RAW_ADDR {
+        let place = ast_a(&p.nodes, e);
+        let pt = bc_expr_ty_string(p,  info,  vars,  scopes,  bc,  origins,  paths,  place);
+        let m = ast_ch(&p.nodes, e);
+        let mut s = String::from("");
+        if m == 1 {
+            s.push_str("*mut ");
+        } else {
+            s.push_str("*const ");
+        }
+        s.push_str(&pt);
+        return tc_info_find_ty(info, &s);
+    }
+    // v3.1.0: `asm!` has type `()`.
+    if kind == AST_EXPR_ASM {
         return tc_info_find_ty(info, "()");
     }
     if kind == AST_EXPR_LOOP || kind == AST_EXPR_WHILE || kind == AST_EXPR_FOR {
@@ -3246,13 +3294,37 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         bc_restore_moved(&mut *vars, &acc);
         return;
     }
-    if kind == AST_EXPR_BLOCK {
+    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK {
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
         if ctx == BC_CTX_DROP {
             bc_check_block(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  lst,  llen,  BC_DEST_TRANSIENT,  -1,  BC_ESC_BLOCK_TAIL);
         } else {
             bc_check_block(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  lst,  llen,  dest,  ctx,  BC_ESC_BLOCK_TAIL);
+        }
+        return;
+    }
+    // v3.1.0: `&raw` creates no borrow: just check the place reads.
+    if kind == AST_EXPR_RAW_ADDR {
+        let place = ast_a(&p.nodes, e);
+        bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  place,  BC_CTX_READ,  BC_DEST_TRANSIENT);
+        return;
+    }
+    // v3.1.0: `asm!` operands are checked as reads (`in` reads
+    // the value; `out` / `inout` read the place; `const`
+    // reads its expression).
+    if kind == AST_EXPR_ASM {
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut i = 0;
+        while i < llen {
+            let op_node = p.children[lst + i];
+            let oe = ast_a(&p.nodes, op_node);
+            bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  oe,  BC_CTX_READ,  BC_DEST_TRANSIENT);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+            i += 1;
         }
         return;
     }
@@ -3488,6 +3560,21 @@ fn bc_check_deref(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut V
         return;
     }
     if tc_info_ty_kind(info, op_ty) == TY_REF {
+        bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  operand,  BC_CTX_READ,  BC_DEST_TRANSIENT);
+        if bc[BC_OK] == 0 {
+            return;
+        }
+        let inner = tc_info_ty_a(info, op_ty);
+        if !tc_info_ty_is_copy(info, inner) {
+            let msg = "cannot move out of borrowed content".to_string();
+            bc_fail_cur(p, &mut *bc, &mut *em,  msg);
+        }
+        return;
+    }
+    // v3.1.0: dereferencing a raw pointer is like dereferencing
+    // a reference for move purposes (the type checker already
+    // requires `unsafe` and a `Copy` inner type for the move).
+    if tc_info_ty_kind(info, op_ty) == TY_RAWPTR {
         bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  operand,  BC_CTX_READ,  BC_DEST_TRANSIENT);
         if bc[BC_OK] == 0 {
             return;

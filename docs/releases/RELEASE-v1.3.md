@@ -7,11 +7,11 @@
 > it is the official logo.
 >
 > **Why v1.3.0 and not v1.2.0:** the v1.2.0 release was prepared
-> (`RELEASE-v1.2.md`) but never published, and `main` has since moved
+> (`docs/releases/RELEASE-v1.2.md`) but never published, and `main` has since moved
 > past it — v1.3 channels, the RAM optimisation, the Windows target,
 > and two more real tools. This release is cut from the latest code
 > and numbered **1.3.0**. The crate version is already `1.3.0`
-> (bumped during the v1.3 implementation, verified here); `SPEC.md`
+> (bumped during the v1.3 implementation, verified here); `docs/SPEC.md`
 > is v1.3 and `README.md` shows `ferra 1.3.0`. Dat may publish
 > v1.2.0 first and then v1.3.0, or skip straight to v1.3.0.
 
@@ -40,7 +40,7 @@ Repository: https://github.com/datnp1003/ferra
 
 ## 2. Changelog — v1.2 → v1.3
 
-### v1.3 — channels (2026-12-09, `V1.3.md`, `SPEC.md` §8)
+### v1.3 — channels (2026-12-09, `docs/design/V1.3.md`, `docs/SPEC.md` §8)
 
 - **Bounded mpsc channels:** `std::sync::mpsc::channel(cap: i32) ->
   (Sender<T>, Receiver<T>)`. Capacity is fixed at creation and must
@@ -66,7 +66,7 @@ Repository: https://github.com/datnp1003/ferra
 - **Not in v1.3:** unbounded channels, `try_send` / `try_recv`,
   `select`, async/await, channels of borrowed or multi-slot values.
 
-### RAM optimisation (2026-12-09, `RAM-OPT.md`)
+### RAM optimisation (2026-12-09, `docs/design/RAM-OPT.md`)
 
 - **Slab/arena allocator** in both emitters: several small strings
   packed per 4 KiB page instead of one `mmap` per string, `ferra_free`
@@ -77,7 +77,7 @@ Repository: https://github.com/datnp1003/ferra
   (was 2055 MB), **3.6 s** — the 1 GB aim is met with ~5× margin.
 - Bootstrap still holds: clean-stage2 vs clean-stage3 byte-identical.
 
-### Windows x86-64 target (2026-12-09, `WINDOWS-MACOS.md`)
+### Windows x86-64 target (2026-12-09, `docs/design/WINDOWS-MACOS.md`)
 
 - **`--target windows-x86_64`:** Ferra now cross-compiles to a
   Windows **PE32+** console `.exe` (default output `<stem>.exe`)
@@ -94,12 +94,12 @@ Repository: https://github.com/datnp1003/ferra
   hello, wc = 4 13 75, threads spawn = 5050, mutex = 4000,
   channels mpsc = 1000, pipeline = 110. Real-Windows execution
   was **not** verified (Wine only). macOS is **not** implemented
-  (design sketched in `WINDOWS-MACOS.md` §2.5 only).
+  (design sketched in `docs/design/WINDOWS-MACOS.md` §2.5 only).
 - **Not in this target:** `--emit-asm` is not supported for
   Windows, `ferra run` cannot execute a Windows binary on a
   Linux host, console subsystem only, unsigned `.exe`.
 
-### More real tools (dogfood, `DOGFOOD.md` items 11–13)
+### More real tools (dogfood, `docs/DOGFOOD.md` items 11–13)
 
 - **`examples/srep.fer`** — fixed-string search & replace, stdout
   mode or `-i` in place with a replacement count, exit 0/2.
@@ -156,7 +156,7 @@ Notes:
   was verified structurally only (PE32+ headers, 3 sections).
   Execution under Wine 9.0 (fib = 55 and the full gate list) was
   verified during the Windows step on 2026-12-09; see
-  `WINDOWS-MACOS.md`. Real-Windows execution is still unverified.
+  `docs/design/WINDOWS-MACOS.md`. Real-Windows execution is still unverified.
 - The Ferra-written compiler's driver still reports `ferra 1.2.0`
   while the Rust compiler reports `ferra 1.3.0` (version strings
   not yet synced; the `s1-version` harness check fails). This does
@@ -169,7 +169,7 @@ miscompiling): no raw pointers even in `unsafe`, no `dyn`, no
 associated types/consts, no default trait bodies, no unbounded
 channels / `try_send` / `try_recv` / `select`, no async, no
 macOS, no package manager / LSP / formatter, no GUI / web /
-networking. See `README.md` and `SPEC.md` for the full lists.
+networking. See `README.md` and `docs/SPEC.md` for the full lists.
 
 ## 4. How to publish this release (for Dat)
 
@@ -185,7 +185,7 @@ is filled in by Luna in the report that accompanies this file; the
 tag must point at that commit. The release commit is already pushed
 to GitHub `main` in the v1.3 + RAM + Windows push
 (`f8cbc430c043ff2340fd1faf00e8d310ade16c9b`); this release-prep
-commit only adds `RELEASE-v1.3.md`, so push it first (step 2).
+commit only adds `docs/releases/RELEASE-v1.3.md`, so push it first (step 2).
 
 ```sh
 # 1. Make sure the working tree is clean and on the release commit
@@ -206,7 +206,7 @@ git push origin v1.3.0
 #    (or with gh:)
 gh release create v1.3.0 release/ferra-1.3.0-linux-x86_64 \
   --title "Ferra v1.3.0" \
-  --notes-file RELEASE-v1.3.md
+  --notes-file docs/releases/RELEASE-v1.3.md
 ```
 
 Or web UI: Releases → Draft a new release → tag `v1.3.0`, title
@@ -221,7 +221,7 @@ Notes:
   at `workspace/work/ferra-lang/release/ferra-1.3.0-linux-x86_64`
   (2,534,216 bytes, SHA-256 in §3 above).
 - The v1.2.0 release was prepared but never published. Dat can
-  publish v1.2.0 first (see `RELEASE-v1.2.md`) and then v1.3.0, or
+  publish v1.2.0 first (see `docs/releases/RELEASE-v1.2.md`) and then v1.3.0, or
   skip straight to v1.3.0.
 - Stage binaries (`ferra-src-clean/clean-stage1/2/3`,
   `ferra-src-clean/port-stage1/2/3`, `ferra-src/stage1-ferra`,

@@ -10,7 +10,7 @@
 > §15 lists the open questions. Do not redesign these silently.
 >
 > Goal (Dat, 2026-12-09): write an operating system in Ferra.
-> Estimated at **v3.0**, after v2.0 (package manager + LSP/formatter)
+> Estimated at **v3.1.0**, after v2.0 (package manager + LSP/formatter)
 > and then freestanding mode, real raw pointers, inline asm,
 > volatile, and manual memory management. That version estimate is
 > Luna's, not a verified capability. Grants/funding for Ferra are
@@ -231,7 +231,7 @@ and a broken kernel can be restarted in a second.
   LSP + formatter (326/326 tests total). The Ferra-written
   compiler is at 1.3.0 — the v2.0 port is separate later work.
 
-### 3.5 What Ferra still needs first (v3.0, not started; was §13.1)
+### 3.5 What Ferra still needs first (v3.1.0, done 2026-12-10; was §13.1)
 
 FerOS cannot be written until the language grows these features.
 None of them exist yet; each needs a design doc of its own
@@ -291,7 +291,7 @@ written and tested on Linux.
 
 - The kernel heap uses a **slab/arena allocator**, reusing the
   design and the lessons from the Ferra RAM optimisation
-  (`RAM-OPT.md`): fixed-size blocks packed several per page, less
+  (`docs/design/RAM-OPT.md`): fixed-size blocks packed several per page, less
   fragmentation than plain `malloc`, with an explicit reclamation
   mechanism for drivers. The Ferra compiler's own allocator went
   from 2,055 MB to 213 MB peak RSS on a large compile with this
@@ -444,7 +444,7 @@ written and tested on Linux.
   instead of Linux syscalls. User code does not change: `println!`,
   `std::fs`, `std::thread::spawn` keep the same surface; only the
   runtime underneath changes. That is the same trick the Windows
-  port already uses (`WINDOWS-MACOS.md` §4): one Ferra surface,
+  port already uses (`docs/design/WINDOWS-MACOS.md` §4): one Ferra surface,
   a different OS interface underneath.
 - **Impact note:** this ABI is the most depended-on interface in
   FerOS (§2). It is frozen after F5: adding a syscall is cheap,
@@ -848,7 +848,7 @@ until its gate passes on QEMU.
 
 | Phase | Work | Acceptance gate |
 |---|---|---|
-| F0 | Ferra v3.0 prerequisites (§3.5): freestanding mode, raw pointers, inline asm, `volatile` | A freestanding "hello" kernel prints to serial on QEMU and halts |
+| F0 | Ferra v3.1.0 prerequisites (§3.5): freestanding mode, raw pointers, inline asm, `volatile` | A freestanding "hello" kernel prints to serial on QEMU and halts |
 | F1 | Boot + serial + page allocator + heap | Kernel boots to a shell prompt; `alloc`/`free` test passes; no heap growth after 1,000 alloc/free cycles |
 | F2 | IDT + timer + scheduler | Two threads print interleaved output; timer interrupt fires at the configured rate |
 | F3 | PS/2 keyboard + shell | Shell reads a line, runs a builtin, echoes output |

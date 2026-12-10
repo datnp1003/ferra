@@ -774,10 +774,29 @@ fn bc_live_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname:
         }
         return;
     }
-    if kind == AST_EXPR_BLOCK {
+    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK {
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
         bc_live_check_block(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  lst,  llen);
+        return;
+    }
+    // v3.1.0: `&raw` uses its place; `asm!` uses its operand
+    // expressions.
+    if kind == AST_EXPR_RAW_ADDR {
+        let place = ast_a(&p.nodes, e);
+        bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  place);
+        return;
+    }
+    if kind == AST_EXPR_ASM {
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut i = 0;
+        while i < llen {
+            let op_node = p.children[lst + i];
+            let oe = ast_a(&p.nodes, op_node);
+            bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  oe);
+            i += 1;
+        }
         return;
     }
     if kind == AST_EXPR_LOOP {

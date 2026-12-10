@@ -40,7 +40,7 @@ Cause: the parallel v2.0 coordinator's uncommitted changes to `src/ast.rs`
 added fields to `Program` (`display_names`, `package_names`, `pkg_deps`) and
 to `ItemVis` (`package`) without updating the struct literals in
 `src/modules.rs`. (`git status` also shows uncommitted `src/expand.rs`,
-`src/main.rs`, `src/parser.rs` and untracked `V2.0.md`, `src/lockfile.rs`,
+`src/main.rs`, `src/parser.rs` and untracked `docs/design/V2.0.md`, `src/lockfile.rs`,
 `src/manifest.rs`, `src/resolve.rs`.) The brief's "cargo test 237/237" figure
 is therefore **stale relative to the tree as found**; the last committed state
 was 220/220 (`.agents/plan.md`). The port implementer must re-establish the
@@ -89,7 +89,7 @@ plus runtime helpers and the driver version string.
 
 ### 0.4 Implementation status — phases P1–P7 done, 2026-12-09
 
-Worked in `ferra-src-clean/*.fer` only (plus `PORT-V1.2-V1.3.md` itself).
+Worked in `ferra-src-clean/*.fer` only (plus `docs/self-hosting/PORT-V1.2-V1.3.md` itself).
 Stage-1: `/tmp/port12-stage1`, **2,234,731 bytes**, `--version` reports
 `ferra 1.3.0`. `cargo test` **274/274** pass. (The §0.1 note about the
 parallel v2.0 tree not compiling is stale — the v2.0 coordinator has since
@@ -217,7 +217,7 @@ taken from the implementer's report.
   from the repo root): lexer 13, parser 32, loader/expand 47, typecheck 63,
   borrowck 53, IR 21 + 1 documented difference, codegen-smoke 4, codegen 19
   + 1 documented difference, driver 56. Total **308 passed + 2 documented
-  differences, 0 failed** — exactly the v1.1 port baseline (PORT-V1.1.md).
+  differences, 0 failed** — exactly the v1.1 port baseline (docs/self-hosting/PORT-V1.1.md).
   The 2 diffs are the same HashMap djb2 vs FNV-1a `--dump-ir` difference.
 - Stage-2 build is 14.3 s (was 2m14 s in the v1.1 port) thanks to the RAM
   optimisation (slab/arena + freelist); stage-3 is 14.4 s.
@@ -260,7 +260,7 @@ taken from the implementer's report.
   `JoinHandle<T>`, 0 args, returns `T`; anything else is
   `` type `{bt}` has no method `join()` ``. (A defensive
   `cannot join a value of type 'i32': only JoinHandle<T> can be joined` is
-  specified in V1.2.md §2.4 but the type checker normally reports the
+  specified in docs/design/V1.2.md §2.4 but the type checker normally reports the
   "no method" form first.)
 - **Borrow checker** — `src/borrowck.rs`: `check_call` `spawn` arm
   (~3171): arg 0 is **not checked as a value at all** (it is a name); arg 1
@@ -357,7 +357,7 @@ taken from the implementer's report.
   `guard_vars`; in `Check` mode it creates a **mutable loan of the mutex**
   via `create_borrow`, so a second `lock()` while the guard is live is a
   borrow error (`cannot lock mutex 'm' because it is already locked by 'g'`
-  family — V1.2.md §3.2; the exact wording is fixed by the Rust tests) and
+  family — docs/design/V1.2.md §3.2; the exact wording is fixed by the Rust tests) and
   the mutex cannot be moved while locked. `pop_scope` (~614): a guard
   variable's loan is extended to the end of its scope (the IR unlocks at
   scope end, not at last use) by bumping its `last_use` in `Analyze` mode.
@@ -578,7 +578,7 @@ taken from the implementer's report.
   Scope-end drop of locals (incl. the pipeline case — a stage's local `tx`
   must drop *before* the thread returns, else `main`'s drain blocks
   forever) falls out of `emit_drop_value` + `drop_scopes_above`.
-  Channel box layout (§5.1 of V1.3.md): `[lock:8][cap:8][head:8][tail:8]
+  Channel box layout (§5.1 of docs/design/V1.3.md): `[lock:8][cap:8][head:8][tail:8]
   [len:8][senders:8][closed:8][empty_seq:8][full_seq:8][ring: cap × 8]`,
   `72 + 8 * cap` bytes; queued values are **not** dropped when the box is
   freed (documented leak — drain before you drop).
@@ -660,7 +660,7 @@ taken from the implementer's report.
   (G40). This is what makes close-on-drop work, including struct/tuple
   field drops (which recurse through `ir_emit_drop_value`) and the
   pipeline drop-before-return order (verify `ir_drop_scopes_above` runs
-  before the return value leaves the function — V1.3.md §7.1 pipeline
+  before the return value leaves the function — docs/design/V1.3.md §7.1 pipeline
   note; if the Ferra epilogue drops locals after moving the return value,
   the drain hangs).
 - **G32** — new `IR_TY_*` kind numbering (shared by G05/G14/G29): the
@@ -676,7 +676,7 @@ taken from the implementer's report.
 
 ### Why this is required, not optional
 
-V1.3.md §9 Q1 (spike result): moving two `Move` fields out of a tuple
+docs/design/V1.3.md §9 Q1 (spike result): moving two `Move` fields out of a tuple
 (`let tx = ends.0; let rx = ends.1;`) is a **compile error** in the Rust
 compiler — the borrow checker marks the whole tuple moved on the first
 field move. All v1.3 §7.1 test programs therefore use `let (tx, rx) =
@@ -707,7 +707,7 @@ parser change in the whole port.
   `base + slot` temps with the element types (each element's drop follows
   its own type); ~1756/2787: statement-type/line handling.
 - The `ends.0`/`ends.1` field-move pattern stays a compile error in both
-  compilers (V1.3.md §6, "destructuring-free field moves out of tuples" is
+  compilers (docs/design/V1.3.md §6, "destructuring-free field moves out of tuples" is
   explicitly not in v1.3) — do **not** "fix" field moves as part of this
   port.
 
@@ -863,7 +863,7 @@ Windows variants exist only in the Rust compiler (`CreateThread`,
   (`runtime_channel_new` / `runtime_channel_send` /
   `runtime_channel_recv` / `runtime_channel_clone_sender` /
   `runtime_channel_sender_drop` / `runtime_channel_receiver_drop`) per
-  V1.3.md §5.1–§5.2, **with explicit initialisation of every header word
+  docs/design/V1.3.md §5.1–§5.2, **with explicit initialisation of every header word
   and every ring slot** (Trap 2 — the arena/freelist reuses memory), 64-bit
   `72 + 8 * cap` size computation, `cap <= 0` → `ferra_panic_chan_cap`,
   check orders load-bearing (`recv`: `len > 0` before `senders == 0`;
@@ -929,8 +929,8 @@ Windows variants exist only in the Rust compiler (`CreateThread`,
   - `test_parser.fer`: `let (a, b) = (1, 2);`, annotated
     `let (x, y): (i32, String) = …;`, empty-pattern and missing-`=` errors.
   - `test_typecheck.fer`: valid `spawn`/`Mutex`/`channel` programs +
-    the negative needles — V1.2.md §7 (borrowed arg, `MutexGuard` arg,
-    struct arg, unknown fn, double join is borrowck) and V1.3.md §7.3
+    the negative needles — docs/design/V1.2.md §7 (borrowed arg, `MutexGuard` arg,
+    struct arg, unknown fn, double join is borrowck) and docs/design/V1.3.md §7.3
     (10 channel negatives, exact §4.4 messages).
   - `test_borrowck.fer`: double `lock()`, double `join()`, use of moved
     spawn arg, use-after-send, moved `Sender` after `spawn`, move-out of
@@ -954,7 +954,7 @@ Windows variants exist only in the Rust compiler (`CreateThread`,
   `tests/channels_pipeline.fer` (110), `tests/channels_nested.fer` (42),
   `tests/channels_vec.fer` (`3, 6`) — plus `--emit-asm` parity is
   **not** applicable (no asm backend, §0.3). Flake loop: `channels_mpsc`
-  and `channels_pipeline` 20× each (V1.3.md §7.4). Panic probes: exit 101
+  and `channels_pipeline` 20× each (docs/design/V1.3.md §7.4). Panic probes: exit 101
   + stderr needles `channel capacity must be positive` and
   `send on closed channel`.
 - **G52** — `ir_opt.fer`: verify the optimiser does not need a new arm —
@@ -1022,7 +1022,7 @@ Notes on the order:
   then threads, then channels (channels reuse the mutex spinlock + futex
   helpers).
 - **P7's flake loop is a gate, not a nicety**: a flaky `channels_mpsc`
-  is a real bug in the futex/wake logic (V1.3.md §7.4). Do not "fix" it
+  is a real bug in the futex/wake logic (docs/design/V1.3.md §7.4). Do not "fix" it
   by re-running once.
 
 ## 10. Risks (ranked)
@@ -1180,7 +1180,7 @@ Destructuring: `tuple pattern 'let () = ...' is empty; bind at least one name`;
 `mismatched types in 'let ({names})': expected a tuple of {n} element(s), found '{t}'`;
 `mismatched types in 'let ({names})': expected '{a}', found '{v}'`.
 Borrowck: `use of moved value '{v}' (moved at line {n})` (double join,
-use-after-spawn, use-after-send); double-lock family per V1.2.md §3.2;
+use-after-spawn, use-after-send); double-lock family per docs/design/V1.2.md §3.2;
 `cannot move out of a mutex guard; the protected value stays in the mutex`.
 Runtime panics (exit 101, stderr): `send on closed channel`;
 `channel capacity must be positive`.

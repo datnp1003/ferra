@@ -48,7 +48,7 @@ Notes on the two single-sample rows:
 - The test-driver `check` figure is the **Rust** compiler
   (release binary). The Ferra-written compiler is slower and
   heavier on the same file: clean-stage2 `check` measured
-  213 MB RSS / 3.29 s (see `RAM-OPT.md`). Do not mix the two.
+  213 MB RSS / 3.29 s (see `docs/design/RAM-OPT.md`). Do not mix the two.
 
 ## Run-to-run variance
 

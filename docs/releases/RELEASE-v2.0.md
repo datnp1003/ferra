@@ -13,7 +13,7 @@
 > **Why v2.0.0:** this release is cut from the latest code (local HEAD
 > `cd7ac61`) and numbered **2.0.0**. The crate version is already
 > `2.0.0` (bumped during the v2.0 implementation, verified here);
-> `SPEC.md` is v2.0 and `README.md` shows `ferra 2.0.0`. The v1.3.0
+> `docs/SPEC.md` is v2.0 and `README.md` shows `ferra 2.0.0`. The v1.3.0
 > release was published by Dat on 2026-12-09
 > (https://github.com/datnp1003/ferra/releases/tag/v1.3.0); the
 > never-published v1.2.0 release is superseded and can be skipped.
@@ -55,7 +55,7 @@ Repository: https://github.com/datnp1003/ferra
 
 ## 2. Changelog — v1.3 → v2.0
 
-### v2.0 — package manager (2026-12-09, `V2.0.md`, `SPEC.md` §8.1)
+### v2.0 — package manager (2026-12-09, `docs/design/V2.0.md`, `docs/SPEC.md` §8.1)
 
 - **Manifests:** every package has a `ferra.toml` with `[package]`
   (name, semver version, optional `edition` default `"1"`, minimum
@@ -98,7 +98,7 @@ Repository: https://github.com/datnp1003/ferra
   compiler, cross-package inherent methods on builtin targets
   (use a free function instead).
 
-### v2.0 — LSP + formatter (2026-12-09, `LSP-FMT.md`, commit `cd7ac61`)
+### v2.0 — LSP + formatter (2026-12-09, `docs/design/LSP-FMT.md`, commit `cd7ac61`)
 
 - **Formatter:** `ferra fmt [path...] [--check] [--diff]` —
   token-stream based (so comments and literal spellings survive),
@@ -126,7 +126,7 @@ Repository: https://github.com/datnp1003/ferra
 
 - Bounded mpsc channels, tuple destructuring, RAM optimisation
   (213 MB), Windows PE32+ target, `srep` / `sortuniq` tools,
-  `.agents/` docs — see `RELEASE-v1.3.md`.
+  `.agents/` docs — see `docs/releases/RELEASE-v1.3.md`.
 
 ## 3. Verified numbers (2026-12-09, release build)
 
@@ -165,9 +165,9 @@ Notes:
   was verified structurally only (PE32+ headers, 3 sections).
   Execution under Wine 9.0 (fib = 55 and the full gate list) was
   verified during the Windows step on 2026-12-09; see
-  `WINDOWS-MACOS.md`. Real-Windows execution is still unverified.
+  `docs/design/WINDOWS-MACOS.md`. Real-Windows execution is still unverified.
 - The v1.2/v1.3 port to the Ferra-written compiler is complete and
-  committed (see `PORT-V1.2-V1.3.md`); the Ferra-written compiler
+  committed (see `docs/self-hosting/PORT-V1.2-V1.3.md`); the Ferra-written compiler
   now reports `ferra 1.3.0` and supports threads and channels.
   It does not yet support v2.0 projects — that port is deferred.
 - The release binary itself is a `cargo build --release` product
@@ -180,7 +180,7 @@ associated types/consts, no default trait bodies, no unbounded
 channels / `try_send` / `try_recv` / `select`, no async, no
 macOS, no registry/git dependencies, no GUI / web / networking.
 LSP has no references / rename / signature help (see §2).
-See `README.md` and `SPEC.md` for the full lists.
+See `README.md` and `docs/SPEC.md` for the full lists.
 
 ## 4. How to publish this release (for Dat)
 
@@ -196,13 +196,13 @@ is filled in by Luna in the report that accompanies this file; the
 tag must point at that commit. The v2.0 code **including LSP +
 formatter** is already pushed to GitHub `main`
 (`8a65679ffa41f188a3df6f39ad8f3540a30f7b22`); this release-prep
-commit only updates `RELEASE-v2.0.md` (and `.agents/plan.md`), so
+commit only updates `docs/releases/RELEASE-v2.0.md` (and `.agents/plan.md`), so
 push it first (step 2). **Do not tag the old release-prep commit
 `658118f`** — its binary and notes do not include LSP.
 
 ```sh
 # 1. Make sure the working tree is clean and on the release commit
-git status --short          # expect empty output (FEROS.md is untracked, ignore it)
+git status --short          # expect empty output (docs/design/FEROS.md is untracked, ignore it)
 git log --oneline -1        # expect the v2.0.0 release-prep commit
 
 # 2. Push the release-prep commit to GitHub
@@ -219,7 +219,7 @@ git push origin v2.0.0
 #    (or with gh:)
 gh release create v2.0.0 release/ferra-2.0.0-linux-x86_64 \
   --title "Ferra v2.0.0" \
-  --notes-file RELEASE-v2.0.md
+  --notes-file docs/releases/RELEASE-v2.0.md
 ```
 
 Or web UI: Releases → Draft a new release → tag `v2.0.0`, title

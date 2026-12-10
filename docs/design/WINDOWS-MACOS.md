@@ -156,7 +156,7 @@ all runtime-level, none language-level).
 
 This step does **not** bump the Ferra version: it is a backend
 addition to v1.3, not a language version. `Cargo.toml` stays at
-1.3.0; SPEC.md gains a §9 note (see §8 step 6). A version bump
+1.3.0; docs/SPEC.md gains a §9 note (see §8 step 6). A version bump
 happens with the next language change, per `.agents/AGENTS.md` §6.
 
 ### 2.4 Host compiler requirements
@@ -1208,7 +1208,7 @@ them:
   imported).
 - `__unwind_info` is omitted in v1 (§2.6.5), as on Intel.
 
-**Allocator lock (added 2026-12-10, NET.md §7 Q16).**
+**Allocator lock (added 2026-12-10, docs/design/NET.md §7 Q16).**
 `ferra_alloc` / `ferra_free` run under a `ferra_alloc_lock`
 spinlock word (0 = free, the seventh writable quad in
 `__data`, §2.6.5) — the same lock the x86-64 macOS arm uses,
@@ -1370,7 +1370,7 @@ imported.
   `HANDLE` (closed by `join`) instead of the Linux stack pointer.
 - **Channel model:** one heap box, same check orders (close
   before enqueue, drain before close-check), same wake counts,
-  same documented leak of queued values on abandon (V1.3.md
+  same documented leak of queued values on abandon (docs/design/V1.3.md
   §5.4). The wait primitive differs: Linux waits on the two
   generation counters with `futex`; Windows waits on the two
   CONDITION_VARIABLEs that live at the same offsets (56/64) —
@@ -1468,7 +1468,7 @@ return" and that check is wrong for most of these.
 | environ | — (not used) | Ferra has no environment-variable API. The entry point receives `envp` and ignores it, as the Linux `_start` does (it reads only argc/argv off the stack). No import, no storage. |
 | thread stack size | `_pthread_attr_init` + `_pthread_attr_setstacksize(attr, 8 MiB)` + `_pthread_attr_destroy` | See §4.5.2. These three are imported only for spawn; the attr object lives on the spawning thread's stack (64 bytes: `long __sig` + 56 opaque bytes) and is destroyed after `pthread_create`. |
 | thread join | `_pthread_join(thread, &retval)` | Waits for the thread, stores its `void*` return in `*retval` (the trampoline returns the Ferra result as a pointer-sized value, as on Linux where the result is read from the handle box). Returns `0` / errno. The handle box is freed by `join`, as on Linux/Windows. |
-| mutex / cond creation | `_pthread_mutex_init(mutex, NULL)` / `_pthread_cond_init(cond, NULL)` | Called once, at box creation, with `NULL` attributes. Return `0` / errno; failure panics OOM (an init failure at box creation is an allocation failure in Ferra terms). No `_pthread_mutex_destroy` / `_pthread_cond_destroy` calls in v1: boxes are never destroyed today (mutex/channel boxes leak on abandon by design, V1.3.md §5.4), so destroying the primitives would be new bookkeeping for no benefit. |
+| mutex / cond creation | `_pthread_mutex_init(mutex, NULL)` / `_pthread_cond_init(cond, NULL)` | Called once, at box creation, with `NULL` attributes. Return `0` / errno; failure panics OOM (an init failure at box creation is an allocation failure in Ferra terms). No `_pthread_mutex_destroy` / `_pthread_cond_destroy` calls in v1: boxes are never destroyed today (mutex/channel boxes leak on abandon by design, docs/design/V1.3.md §5.4), so destroying the primitives would be new bookkeeping for no benefit. |
 
 The full fixed import list (alphabetical, mirroring
 `WIN_IMPORTS`): `_close`, `_exit`, `_mmap`, `_munmap`,
@@ -1705,7 +1705,7 @@ ferra_macos_entry:
   pointer or the Windows `HANDLE`.
 - **Channel model:** one heap box, same check orders (close
   before enqueue, drain before close-check), same wake counts,
-  same documented leak of queued values on abandon (V1.3.md
+  same documented leak of queued values on abandon (docs/design/V1.3.md
   §5.4). The wait primitive differs: Linux waits on the two
   generation counters with `futex`; Windows waits on two
   CONDITION_VARIABLEs; macOS waits on two `pthread_cond_t`s
@@ -2389,7 +2389,7 @@ would have caught it.
    helpers need no change beyond the factored futex helpers.
    Milestone: threads_spawn = 5050, mutex = 4000, mpsc = 1000,
    pipeline = 110 under Wine.
-6. **Docs + commit**: SPEC.md §9 (new target, Linux stays
+6. **Docs + commit**: docs/SPEC.md §9 (new target, Linux stays
    primary), `.agents/plan.md`, `docs/INDEX.md` (this file).
    Commit locally with a clear message; report the measured
    numbers. Do NOT push.
@@ -2478,7 +2478,7 @@ step (§7.5).
    channels_mpsc, channels_pipeline; execution unverified.
    Deviation from the first draft: mutex/cond objects use
    128-byte arena blocks, not full pages (§4.5.3).
-7. **Docs + commit**: SPEC.md §9 (third target, Linux stays
+7. **Docs + commit**: docs/SPEC.md §9 (third target, Linux stays
    primary), `.agents/plan.md`, `docs/INDEX.md` (this file).
    Commit locally with a clear message; report the measured
    numbers — the structural test results and the explicit
@@ -2572,7 +2572,7 @@ their sites: the entry point lives in `src/arm64_macho.rs`
    thread/channel fixtures. **Done 2026-12-10** (phase 3) —
    structural tests pass for threads_spawn, threads_mutex,
    channels_mpsc, channels_pipeline; execution unverified.
-8. **Docs + commit**: SPEC.md §9 (fourth target, Linux stays
+8. **Docs + commit**: docs/SPEC.md §9 (fourth target, Linux stays
    primary), `.agents/plan.md`, `docs/INDEX.md` (this file).
    Commit locally with a clear message; report the measured
    numbers — the structural test results and the explicit

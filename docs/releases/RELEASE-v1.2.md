@@ -11,7 +11,7 @@
 > and floats, v1.2 multithreading), so tagging the current code as
 > v1.0.0 would mislabel it. This release is cut from the latest code
 > and numbered **1.2.0**. The crate version was bumped `1.0.0` →
-> `1.2.0` in `Cargo.toml` / `Cargo.lock` for this release; `SPEC.md`
+> `1.2.0` in `Cargo.toml` / `Cargo.lock` for this release; `docs/SPEC.md`
 > is v1.2 and `README.md` now shows `ferra 1.2.0`.
 
 ## 1. What Ferra is
@@ -96,15 +96,15 @@ stage-3 byte-identical.
 - **Dogfooding:** two real CLI tools written in Ferra —
   `examples/grep.fer` (fixed-string search, `-i`/`-c`/`-n`) and
   `examples/wordfreq.fer` (word frequencies, top 3: `5 is, 4 and,
-  3 ferra`). See `DOGFOOD.md` for the 10 limitations actually hit.
-- **Ported to the Ferra-written compiler** (`PORT-V1.1.md`): the
+  3 ferra`). See `docs/DOGFOOD.md` for the 10 limitations actually hit.
+- **Ported to the Ferra-written compiler** (`docs/self-hosting/PORT-V1.1.md`): the
   Ferra compiler now compiles traits and floats itself; port-stage2
   vs port-stage3 byte-identical (2,076,145 bytes each); test drivers
   308 passed + 2 documented differences, 0 failed.
 
 ### v1.2 (2026-12-09) — this release
 
-- **Multithreading** (`V1.2.md`, `SPEC.md` §8): `std::thread::spawn(f,
+- **Multithreading** (`docs/design/V1.2.md`, `docs/SPEC.md` §8): `std::thread::spawn(f,
   arg) -> JoinHandle<T>` (bare function name, one owned argument) and
   `h.join() -> T`; `Mutex<T>` / `MutexGuard<T>`.
 - **Send/Sync, stricter than Rust:** no borrowed value crosses a
@@ -155,7 +155,7 @@ associated types/consts, no default trait bodies, no channels/async,
 no Windows/macOS, no package manager / LSP / formatter, no GUI / web /
 networking. Compiling very large files uses ~2 GB RAM (the 1 GB aim
 is not met — correct, RAM-heavy only; see `ferra-src/STAGE1.md`).
-See `README.md` and `SPEC.md` for the full lists.
+See `README.md` and `docs/SPEC.md` for the full lists.
 
 ## 4. How to publish this release (for Dat)
 
@@ -189,7 +189,7 @@ git push origin v1.2.0
 #    (or with gh:)
 gh release create v1.2.0 release/ferra-1.2.0-linux-x86_64 \
   --title "Ferra v1.2.0" \
-  --notes-file RELEASE-v1.2.md
+  --notes-file docs/releases/RELEASE-v1.2.md
 ```
 
 Or web UI: Releases → Draft a new release → tag `v1.2.0`, title
@@ -211,7 +211,7 @@ Notes:
   **not** pushed to GitHub — upload `ferra-logo-final.png` manually
   if the release page should show it.
 - After publishing, the next step is v1.3 (channels first, per
-  `V1.2.md`), then Windows/macOS, package manager + LSP/formatter
+  `docs/design/V1.2.md`), then Windows/macOS, package manager + LSP/formatter
   (v2.0), GUI/web/network via libraries (after v2.0).
 
 ## 5. Intro post — draft

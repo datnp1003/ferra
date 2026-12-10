@@ -4,10 +4,10 @@
 > Base lineage: `ferra-src-clean/` (v2.0 port, commit `034e036`).
 > Rust compiler: v2.1.0, LSP + formatter feature-complete
 > (`src/fmt.rs`, `src/lsp.rs`, `src/json.rs`, `src/analysis.rs`,
-> `lex_with_comments` in `src/lexer.rs`; SPEC v2.1, LSP-FMT.md).
+> `lex_with_comments` in `src/lexer.rs`; SPEC v2.1, docs/design/LSP-FMT.md).
 > All docs in English. Nothing committed except this file, nothing
 > pushed to GitHub. `src/` (Rust compiler — a macOS ARM64
-> coordinator works there), `RELEASE-v2.1.0.md`, `release/`
+> coordinator works there), `docs/releases/RELEASE-v2.1.0.md`, `release/`
 > binaries, and `ferra-logo-final.png` were not touched, and no
 > `ferra-src-clean/*.fer` file was modified.
 >
@@ -18,7 +18,7 @@
 > new `std` functions (G01–G02) are Rust-side work on this port's
 > critical path — they must land in `src/` (by the coordinator)
 > and a stage-1 must be rebuilt from them before any Ferra LSP
-> code can even be compiled, exactly like PORT-V2.0.md P0.
+> code can even be compiled, exactly like docs/self-hosting/PORT-V2.0.md P0.
 
 ## 0. Baseline (measured in this run)
 
@@ -34,7 +34,7 @@
 | Rust reference, `src/analysis.rs` | **1498 lines**, 4 unit tests (`mod tests`, `:1425`) |
 | Golden pairs, `tests/fmt/` | **10 pairs** (`<name>.fer` → `<name>.expected.fer`) |
 | Session tests, `tests/lsp_sessions.rs` | **9 tests** (names in Appendix B) |
-| Snippet templates, `src/lsp.rs:25-38` | **12**, byte-identical to LSP-FMT.md §2.6 |
+| Snippet templates, `src/lsp.rs:25-38` | **12**, byte-identical to docs/design/LSP-FMT.md §2.6 |
 | Ferra driver | `driver_version()` = `"ferra 2.1.0"` (`driver.fer:124`); help has no `fmt`/`lsp` sections; both are `error: unknown command: <cmd>`, exit 2 (`driver.fer:1811`) |
 | `git status` | clean except this new file (no `src/` or `ferra-src-clean/` modifications) |
 
@@ -67,12 +67,12 @@ written in Ferra; they must live in a shell harness).
 ### 0.2 What is NOT needed (verified non-gaps)
 
 - **N01 — No parser change for `fmt`'s validation gate.**
-  `format_source` requires the file to parse (LSP-FMT.md
+  `format_source` requires the file to parse (docs/design/LSP-FMT.md
   §1.1). The Ferra parser already validates (`parse_source` /
   `parser_parser.fer`); the formatter calls it and leaves the
   file untouched on `Err`. No parser work.
 - **N02 — Item line/col already exist in the Ferra arena.**
-  LSP-FMT.md §6.2 required adding `line` fields to Rust
+  docs/design/LSP-FMT.md §6.2 required adding `line` fields to Rust
   `StructItem`/`EnumItem`/`ConstItem` before go-to-definition
   could point at them. The Ferra parser already records
   line/col on every item node (`parser_parser.fer:992`
@@ -80,7 +80,7 @@ written in Ferra; they must live in a shell harness).
   line, col)`); `FnItem` likewise. The Ferra port skips §6.2
   entirely.
 - **N03 — Item→file data already exists in the loader.**
-  LSP-FMT.md §6.3 required a new `Program::item_files` map
+  docs/design/LSP-FMT.md §6.3 required a new `Program::item_files` map
   in Rust. The Ferra `Program` already carries the equivalent:
   `node_files` (parallel to `nodes`, `modules_loader.fer:105`),
   `vis_packages`, `display_keys`/`display_names`,
@@ -120,7 +120,7 @@ written in Ferra; they must live in a shell harness).
   report `ferra 2.1.0` (`driver.fer:124`, `Cargo.toml`);
   `serverInfo.version` is `crate::VERSION`, so the Ferra
   server reports the same version with no sync step (contrast
-  PORT-V2.0.md G49).
+  docs/self-hosting/PORT-V2.0.md G49).
 - **N09 — The check pipeline exists as callable functions.**
   `loader_load_program` / `loader_load_project`,
   `expand_program`, `typecheck_check_with_info`,
@@ -134,14 +134,14 @@ written in Ferra; they must live in a shell harness).
   (`driver_resolve_and_lock`), so the LSP can resolve without
   writing `ferra.lock`. No resolver change.
 
-### 0.3 Discrepancy found in LSP-FMT.md (not a gap, flag for the coordinator)
+### 0.3 Discrepancy found in docs/design/LSP-FMT.md (not a gap, flag for the coordinator)
 
-LSP-FMT.md §2.6 says snippet items have `kind: Snippet (15)`
+docs/design/LSP-FMT.md §2.6 says snippet items have `kind: Snippet (15)`
 and §5.2 script 6 asserts `kind: 15`, but the §2.4
 capabilities block and the `completionProvider` in
 `src/lsp.rs:200-218` advertise no `completionItem` kinds —
 that is fine, kinds are per-item. The real discrepancy is
-smaller: LSP-FMT.md §2.6's `while`/`if` snippets show
+smaller: docs/design/LSP-FMT.md §2.6's `while`/`if` snippets show
 `while (${1:cond})` / `if (${1:cond})` with parens, while
 Ferra `if`/`while` take bare conditions (§1.4 table: "`if`
 takes a bare condition"). The Rust implementation
@@ -172,7 +172,7 @@ each mirrored in the ELF runtime helpers): `std::fs::read_to_string`
 The LSP reads every message from stdin, so this is the one
 hard blocker: no Ferra LSP code can compile, let alone run,
 until these two functions exist and a stage-1 is rebuilt from
-a Rust compiler that knows them. Follow the PORT-V2.0.md P0
+a Rust compiler that knows them. Follow the docs/self-hosting/PORT-V2.0.md P0
 pattern exactly (typecheck arm + ELF runtime helper + the
 three hardcoded borrowck lists in **both** compilers +
 `--emit-asm` mirror, since the `runtime_helpers_are_emitted`
@@ -183,7 +183,7 @@ test asserts every label).
 - **G01** — New `std::io::read_stdin_line() -> (bool, String)`
   (or `Result<Option<String>, String>` — decide at
   implementation time and record it; the Ferra-idiomatic
-  shape is the `(ok, ...)` tuple, PORT-V2.0.md §2 P1 notes,
+  shape is the `(ok, ...)` tuple, docs/self-hosting/PORT-V2.0.md §2 P1 notes,
   because a struct cannot be a `Result` payload and a
   `Result<Option<String>, String>` payload needs a codegen
   probe first). Semantics: block on fd 0 until a `\n` is
@@ -207,7 +207,7 @@ test asserts every label).
   Semantics: loop `read(0, ...)` until exactly `n` bytes
   have arrived or EOF; `(true, s)` with `s.len() == n` on
   success, `(false, "")` on EOF (including EOF mid-frame —
-  the server then exits 1, LSP-FMT.md §4.2). `Content-Length`
+  the server then exits 1, docs/design/LSP-FMT.md §4.2). `Content-Length`
   counts **bytes**: verify at implementation time that
   Ferra `String::len()` is a byte length (the runtime stores
   ptr+len and the lexer counts bytes — `lexer_lexer.fer`
@@ -265,7 +265,7 @@ test asserts every label).
   fails to lex or parse is left untouched, error to stderr
   as `error: <message> at <file>:<line>:<col>`, other files
   still formatted, exit 2. Help text gains the two `fmt`
-  sections (LSP-FMT.md §4.4).
+  sections (docs/design/LSP-FMT.md §4.4).
 
 ### Ferra compiler today — everything except the comment mode
 
@@ -357,7 +357,7 @@ test asserts every label).
   (name starts with `.`) and any directory named `target`,
   visiting in deterministic order (argument order; sorted
   within a directory — needs the hand-written insertion
-  sort, PORT-V2.0.md G14: there is no `Vec::sort`);
+  sort, docs/self-hosting/PORT-V2.0.md G14: there is no `Vec::sort`);
   in-place rewrite only when the formatted text differs
   (mtime untouched otherwise — compare strings before
   `std::fs::write`); `--check` prints one changed path per
@@ -367,7 +367,7 @@ test asserts every label).
   `@@ -l,c +l,c @@` hunks) and implies `--check`; a file
   that fails to lex or parse is left untouched, error
   printed, other files still formatted, exit 2. Help text
-  gains the two `fmt` sections (LSP-FMT.md §4.4 wording).
+  gains the two `fmt` sections (docs/design/LSP-FMT.md §4.4 wording).
   Note the Ferra driver's existing stream convention:
   errors print with `println!` (stdout), while the Rust CLI
   prints errors to stderr and the `built` notice to stderr
@@ -378,11 +378,11 @@ test asserts every label).
 - **G06** — New test driver `ferra-src-clean/test_fmt.fer`:
   port the 10 golden pairs in `tests/fmt/` (exact byte
   equality with the `.expected.fer` file — the pairs are the
-  oracle, written by hand from LSP-FMT.md §1), the
+  oracle, written by hand from docs/design/LSP-FMT.md §1), the
   idempotency gate (`fmt(fmt(f)) == fmt(f)` over every
   `.fer` file in `examples/` + `tests/`, plus the fuzz-ish
   check over `ferra-src-clean/` — idempotency only, not
-  canonical-form assertion, LSP-FMT.md §8 Q7), the error
+  canonical-form assertion, docs/design/LSP-FMT.md §8 Q7), the error
   tests (unterminated string / unbalanced brace → `Err`,
   file on disk byte-identical), and the CLI tests (in-place
   rewrite, `--check` exit 0/1 with exact path list,
@@ -455,7 +455,7 @@ test asserts every label).
   `json_as_i64`, `json_as_arr` (child range). Object field
   order is the `children` order — insertion order is
   preserved by construction, never by a `HashMap`
-  (PORT-V2.0.md G14: `HashMap.keys()` is hash order, not
+  (docs/self-hosting/PORT-V2.0.md G14: `HashMap.keys()` is hash order, not
   insertion order — a response built through a `HashMap`
   would scramble field order run to run). A node is
   identified by its index; appending is safe (indices never
@@ -468,7 +468,7 @@ test asserts every label).
   including surrogate pairs (high + low → code point;
   needs the `as char` idiom, N06, and a hand-written hex
   parser — there is no `str::parse`, no `is_ascii_digit`,
-  PORT-V2.0.md §0.4). Numbers: **decision required** —
+  docs/self-hosting/PORT-V2.0.md §0.4). Numbers: **decision required** —
   Rust stores `f64`; the Ferra server only ever needs
   integers (positions, versions, `textDocumentSync: 1`).
   Recommend storing numbers as `i64` and rejecting
@@ -603,12 +603,12 @@ test asserts every label).
   (`modules_loader.fer:129`, `types_typecheck.fer:127-132`);
   `CompileError` carries file/line/col
   (`common_diag.fer:19`). The Ferra convention is real
-  columns (PORT-V2.0.md P5 notes), while Rust reports the
+  columns (docs/self-hosting/PORT-V2.0.md P5 notes), while Rust reports the
   current item's start — the LSP diagnostic range will
   inherit Ferra's real columns, a documented deviation from
   the Rust server's ranges.
 - **URIs: nothing exists.** No `file://` parsing, no
-  percent-decoding, no canonicalize (PORT-V2.0.md G04 —
+  percent-decoding, no canonicalize (docs/self-hosting/PORT-V2.0.md G04 —
   lexical normalization only, `resolve_normalize_path` in
   `resolve_resolve.fer`, reusable here).
 
@@ -660,9 +660,9 @@ test asserts every label).
   The table is consulted at exactly the read sites the
   Rust loader consults (`src/modules.rs:178`). Single-file
   mode keeps passing an empty table (no behaviour change —
-  the byte-identity boundary, PORT-V2.0.md §5.2). The
+  the byte-identity boundary, docs/self-hosting/PORT-V2.0.md §5.2). The
   overrides keys must be **normalized** paths
-  (`resolve_normalize_path`, G04 of PORT-V2.0.md) because
+  (`resolve_normalize_path`, G04 of docs/self-hosting/PORT-V2.0.md) because
   the loader constructs paths by string joining and two
   spellings of one file would otherwise miss the table.
   Dependency files are always read from disk (never
@@ -705,7 +705,7 @@ test asserts every label).
   file publishes for that file's URI (the project
   attribution test, session script 3).
 - **G15** — `types_typecheck.fer`: checker symbol/use
-  recording (the LSP-FMT.md §6.4 equivalent — the largest
+  recording (the docs/design/LSP-FMT.md §6.4 equivalent — the largest
   checker change in this port). Extend `ProgramInfo` with
   new parallel `Vec`s (or widen the `vartypes` stride —
   decide; widening changes every `vartypes` reader
@@ -755,7 +755,7 @@ test asserts every label).
   `builtin_method_detail` (the method tables for known
   receiver types — `src/analysis.rs:1331,1411` — hand-port
   the table; it must be updated when a builtin changes,
-  the same drift risk LSP-FMT.md §8 Q3 notes for hover).
+  the same drift risk docs/design/LSP-FMT.md §8 Q3 notes for hover).
   References map: `(file, line, col)` → symbol index, as
   parallel `Vec`s (file idx / line / col / symbol idx),
   linear scan — hover/definition are single lookups, not
@@ -764,7 +764,7 @@ test asserts every label).
   definition, completion. Hover: the symbol under the
   cursor from `word_at` on the **current** document text;
   `null` when not on a known symbol (builtins / `std::`
-  items → `null`, LSP-FMT.md §2.5). Definition: the same
+  items → `null`, docs/design/LSP-FMT.md §2.5). Definition: the same
   lookup, returning file URI + line/col range; locals
   resolve to their `let`/parameter site, methods to the
   `impl` method, qualified paths to the dependency file.
@@ -787,7 +787,7 @@ test asserts every label).
   N06 idiom; `+` is **not** a space in a `file:` URI).
   Path canonicalization: the Rust server canonicalizes
   document paths (`src/lsp.rs:960`); Ferra has no
-  canonicalize (PORT-V2.0.md G04), so use the lexical
+  canonicalize (docs/self-hosting/PORT-V2.0.md G04), so use the lexical
   normalizer (`resolve_normalize_path`) and record the
   symlink blind spot (two spellings of one file via a
   symlink will register as two documents — the same
@@ -796,14 +796,14 @@ test asserts every label).
   the lsp agent). Dispatch `lsp` before the unknown-command
   arm; any argument → `error: 'ferra lsp' takes no
   arguments`, exit 2; no flags in v2.0 (a future `--log
-  <file>` is LSP-FMT.md §8 Q5, not this port). Help text
-  gains the `ferra lsp` section (LSP-FMT.md §4.4 wording).
+  <file>` is docs/design/LSP-FMT.md §8 Q5, not this port). Help text
+  gains the `ferra lsp` section (docs/design/LSP-FMT.md §4.4 wording).
   The driver must not print anything else to stdout in
   `lsp` mode — stdout is exclusively protocol traffic.
 
 ## 5. Ferra-compiler pitfalls — how they constrain this port
 
-The §P1 findings from PORT-V2.0.md (silent miscompiles, all
+The §P1 findings from docs/self-hosting/PORT-V2.0.md (silent miscompiles, all
 load-bearing) apply directly to the new fmt/json/lsp code,
 which is the most string- and table-heavy Ferra code yet
 written. Each rule below names where it will bite:
@@ -885,7 +885,7 @@ written. Each rule below names where it will bite:
 
 ## 6. What is explicitly NOT in scope
 
-Same as LSP-FMT.md §2.3, plus the Ferra-specific items:
+Same as docs/design/LSP-FMT.md §2.3, plus the Ferra-specific items:
 
 | Capability | Why not in this port |
 |---|---|
@@ -894,13 +894,13 @@ Same as LSP-FMT.md §2.3, plus the Ferra-specific items:
 | Workspace / document symbols, code actions, signature help, semantic tokens, inlay hints | Deferred in Rust v2.0 (§2.3); semantic tokens also need AST spans (§6.2), which do not exist. |
 | Incremental sync (`textDocumentSync: 2`) | Full sync only, in both compilers (§2.2). |
 | Multiple workspaces / `didChangeWatchedFiles` | First root only; the loader re-reads from disk per check (§2.3). |
-| `ferra fmt --stdin` | Not in Rust v2.0 either (LSP-FMT.md §8 Q4); editors write to a temp file and call `ferra fmt` on it. |
+| `ferra fmt --stdin` | Not in Rust v2.0 either (docs/design/LSP-FMT.md §8 Q4); editors write to a temp file and call `ferra fmt` on it. |
 | `ferra lsp --log <file>` | Not in Rust v2.0 (§8 Q5); stderr logging only. |
 | Reformatting `ferra-src-clean/` to canonical form | Idempotency only (§8 Q7, G06); reformatting ~33,500 lines of bootstrap source churns the bootstrap. |
 | Formatting `ferra.toml` | Never (§1.9, §8 Q8); `ferra add` owns manifest formatting. |
 | Windows / macOS targets for the new `std` functions | G01–G02 return `Err` there (P0 precedent); the Ferra-written compiler has no Windows target and its macOS target is Intel-structural only. |
 | AST spans (§6.2) | Not in this port; diagnostic ranges stay single-character (§2.2). |
-| `--target` / `--emit-asm` in the Ferra driver | Out of scope (PORT-V2.0.md §0.2, G51); the `--emit-asm` mirror for G01–G02 follows the P0 pattern only because the `runtime_helpers_are_emitted` test asserts every label. |
+| `--target` / `--emit-asm` in the Ferra driver | Out of scope (docs/self-hosting/PORT-V2.0.md §0.2, G51); the `--emit-asm` mirror for G01–G02 follows the P0 pattern only because the `runtime_helpers_are_emitted` test asserts every label. |
 
 ## 7. Test coverage
 
@@ -925,7 +925,7 @@ Same as LSP-FMT.md §2.3, plus the Ferra-specific items:
   per case, exits 0/1, runnable under both the Rust compiler
   and a fresh stage-1). The fmt CLI cases need temp
   directories — the Ferra test drivers create fixtures with
-  `std::fs::write` + `create_dir_all` (PORT-V2.0.md G52
+  `std::fs::write` + `create_dir_all` (docs/self-hosting/PORT-V2.0.md G52
   pattern) under a fixed `./tmp-…` dir, cleaned up
   afterwards (no `std::env::temp_dir()` equivalent exists).
 - **G21** — LSP session tests **cannot** be written in
@@ -982,7 +982,7 @@ and be verified before any Ferra LSP code is written.
 | **P2** | JSON layer. Flat-arena value, parser, serializer, `test_json.fer`. | G07–G09 | — (independent of P0/P1) | Round-trip + escape + malformed cases green under Rust compiler AND stage-1 |
 | **P3** | Checker recording + loader overrides. `ProgramInfo` extensions (G15), overrides threading (G12). No LSP server yet. | G12, G15 | P0 (only for compiling LSP callers — the recording itself needs no std fn) | Existing checker tests green (`test_typecheck.fer` 63/63); a probe program shows locals/uses/method-calls recorded with line/col |
 | **P4** | Analysis + LSP server + driver dispatch. `analysis_analysis.fer`, `lsp_lsp.fer` (framing, lifecycle, check pipeline, diagnostics, hover/definition/completion, URIs), `ferra lsp` dispatch + help. | G10–G11, G13–G14, G16–G19 | P0, P2, P3 | Shell harness (G21) green against a stage-1-built server; 9 session scripts match the Rust server's responses |
-| **P5** | Tests + e2e + re-bootstrap + docs. Shell harness under port-stage2, full gates, docs. | G20–G22 | P1–P4 | Stage-2 vs stage-3 byte-identical; drivers green; harness green under port-stage2; `.agents/plan.md`, `docs/INDEX.md`, SPEC.md updated |
+| **P5** | Tests + e2e + re-bootstrap + docs. Shell harness under port-stage2, full gates, docs. | G20–G22 | P1–P4 | Stage-2 vs stage-3 byte-identical; drivers green; harness green under port-stage2; `.agents/plan.md`, `docs/INDEX.md`, docs/SPEC.md updated |
 
 Notes on the order:
 
@@ -1147,7 +1147,7 @@ Note the `while`/`if` parens (§0.3): reproduce them, do not fix them.
 }
 ```
 
-### B.3 Hover detail strings (LSP-FMT.md §2.5, exact formats)
+### B.3 Hover detail strings (docs/design/LSP-FMT.md §2.5, exact formats)
 
 | Symbol kind | Hover contents |
 |---|---|
@@ -1159,7 +1159,7 @@ Note the `while`/`if` parens (§0.3): reproduce them, do not fix them.
 | Module (`mod foo;`) | `mod foo` — plus the resolved file path on a second line, e.g. `src/cli.fer`. |
 | Builtin / `std::` item | No hover (`null`). |
 
-### B.4 Golden pairs (`tests/fmt/`, LSP-FMT.md §5.1)
+### B.4 Golden pairs (`tests/fmt/`, docs/design/LSP-FMT.md §5.1)
 
 | File | Covers |
 |---|---|
@@ -1189,7 +1189,7 @@ Note the `while`/`if` parens (§0.3): reproduce them, do not fix them.
 method not found, `-32602` invalid params, `-32603` internal
 error, `-32002` server not initialized.
 
-### B.7 Exit codes (LSP-FMT.md §4.3)
+### B.7 Exit codes (docs/design/LSP-FMT.md §4.3)
 
 `ferra fmt`: 0 formatted / already formatted; `--check` /
 `--diff`: 0 no change, 1 would change; 2 usage / lex-parse /

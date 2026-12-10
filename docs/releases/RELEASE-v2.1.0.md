@@ -9,7 +9,7 @@
 > **Why v2.1.0:** this release is cut from the latest code (local HEAD
 > `d66b0b4`) and numbered **2.1.0**. The crate version is already
 > `2.1.0` (version bump only — no language changes since v2.0.0, see
-> §2). `SPEC.md` is v2.1 and `README.md` shows `ferra 2.1.0`. The
+> §2). `docs/SPEC.md` is v2.1 and `README.md` shows `ferra 2.1.0`. The
 > v1.3.0 release was published by Dat on 2026-12-09
 > (https://github.com/datnp1003/ferra/releases/tag/v1.3.0). **The
 > v2.0.0 release was never published** — Dat chose to skip a separate
@@ -59,7 +59,7 @@ Repository: https://github.com/datnp1003/ferra
 
 ### v2.1 — version bump only (2026-12-10, local commit `d66b0b4`)
 
-- **No language changes.** `Cargo.toml` / `Cargo.lock`, `SPEC.md`
+- **No language changes.** `Cargo.toml` / `Cargo.lock`, `docs/SPEC.md`
   header (v2.1), both compilers' `--version` output, `README.md`,
   FAQ, VS Code extension package version and `.agents/plan.md`
   moved from 2.0.0 to 2.1.0. The Ferra-written compiler was
@@ -68,7 +68,7 @@ Repository: https://github.com/datnp1003/ferra
 - The v2.0.0 release was skipped by Dat's decision — v2.1.0 is the
   first published release after v1.3.0.
 
-### v2.0 — package manager (2026-12-09, `V2.0.md`, `SPEC.md` §8.1)
+### v2.0 — package manager (2026-12-09, `docs/design/V2.0.md`, `docs/SPEC.md` §8.1)
 
 - **Manifests:** every package has a `ferra.toml` with `[package]`
   (name, semver version, optional `edition` default `"1"`, minimum
@@ -110,7 +110,7 @@ Repository: https://github.com/datnp1003/ferra
   incremental builds, cross-package inherent methods on builtin
   targets (use a free function instead).
 
-### v2.0 — LSP + formatter (2026-12-09, `LSP-FMT.md`, commit `cd7ac61`)
+### v2.0 — LSP + formatter (2026-12-09, `docs/design/LSP-FMT.md`, commit `cd7ac61`)
 
 - **Formatter:** `ferra fmt [path...] [--check] [--diff]` —
   token-stream based (so comments and literal spellings survive),
@@ -145,7 +145,7 @@ Repository: https://github.com/datnp1003/ferra
   `.vsix` and confirm on a machine with VS Code + the Ferra
   binary. No debugging support.
 
-### v2.0 — macOS target, structurally (2026-12-09, `WINDOWS-MACOS.md`, local commit `0f21c25`)
+### v2.0 — macOS target, structurally (2026-12-09, `docs/design/WINDOWS-MACOS.md`, local commit `0f21c25`)
 
 - `--target macos-x86_64` (Intel only): Mach-O writer, libSystem
   runtime (`_mmap` allocator, file IO, `_pthread_create` /
@@ -156,7 +156,7 @@ Repository: https://github.com/datnp1003/ferra
   no macOS runner on the Linux build host; execution is Dat's
   manual step. No `macos-aarch64`, no `__unwind_info`.
 
-### v2.0 — package manager ported to the Ferra-written compiler (2026-12-09, `PORT-V2.0.md`, local commit `034e036`)
+### v2.0 — package manager ported to the Ferra-written compiler (2026-12-09, `docs/self-hosting/PORT-V2.0.md`, local commit `034e036`)
 
 - The Ferra-written compiler (`ferra-src-clean/`) now loads
   projects: manifest model + TOML-subset parser, resolution +
@@ -172,14 +172,14 @@ Repository: https://github.com/datnp1003/ferra
 ### Also new since v1.3.0
 
 - **FAQ** (`docs/FAQ.md`, Thagore style, verified state only).
-- **FerOS design** (`FEROS.md`, official design — server-first OS
+- **FerOS design** (`docs/design/FEROS.md`, official design — server-first OS
   in Ferra, monolithic kernel, QEMU virtio, ELF64; design only,
   nothing implemented).
 - **Installer** (`tooling/install.sh` + `install.ps1`): downloads
   the release binary from GitHub releases, verifies SHA-256,
   installs to `~/.local/bin`. It needs a release asset to work —
   upload the binary + SHA256SUMS file when publishing (§4).
-- **Benchmark pack** (`BENCHMARK.md`, `bench/`): p50 numbers
+- **Benchmark pack** (`docs/BENCHMARK.md`, `bench/`): p50 numbers
   (CLI startup 1.56 ms, tiny build 4.08 ms, fib(30) 12.37 ms,
   wc 11.13 ms, test-driver check 0.37 s / 69.2 MB).
 
@@ -187,7 +187,7 @@ Repository: https://github.com/datnp1003/ferra
 
 - Bounded mpsc channels, tuple destructuring, RAM optimisation
   (213 MB), Windows PE32+ target, `srep` / `sortuniq` tools,
-  `.agents/` docs — see `RELEASE-v1.3.md`.
+  `.agents/` docs — see `docs/releases/RELEASE-v1.3.md`.
 
 ## 3. Verified numbers (2026-12-10, release build)
 
@@ -227,10 +227,10 @@ Notes:
   was verified structurally only (PE32+ headers, 3 sections).
   Execution under Wine 9.0 (fib = 55 and the full gate list) was
   verified during the Windows step on 2026-12-09; see
-  `WINDOWS-MACOS.md`. Real-Windows execution is still unverified.
+  `docs/design/WINDOWS-MACOS.md`. Real-Windows execution is still unverified.
 - **macOS execution is unverified** — no macOS runner on the
   Linux build host. Run the Mach-O binary on an Intel Mac and
-  `codesign --verify` it (WINDOWS-MACOS.md §7.5).
+  `codesign --verify` it (docs/design/WINDOWS-MACOS.md §7.5).
 - The release binary itself is a `cargo build --release` product
   (dynamically linked Rust binary, 3,633,328 bytes); Ferra programs
   it builds are static ELF executables, as the ELF row above shows.
@@ -245,7 +245,7 @@ associated types/consts, no default trait bodies, no unbounded
 channels / `try_send` / `try_recv` / `select`, no async, no
 macOS ARM64, no registry/git dependencies, no GUI / web /
 networking. LSP has no references / rename / signature help
-(see §2). See `README.md` and `SPEC.md` for the full lists.
+(see §2). See `README.md` and `docs/SPEC.md` for the full lists.
 
 ## 4. How to publish this release (for Dat)
 
@@ -258,7 +258,7 @@ repo root (`workspace/work/ferra-lang`), with the GitHub account
 release prep is filled in by Luna in the report that accompanies
 this file. The v2.1.0 code is already pushed to GitHub `main`
 (`b70bbd4f3e77011b404b04653b4e8ad7078f88f2`); this release-prep
-commit only adds `RELEASE-v2.1.0.md` (and updates
+commit only adds `docs/releases/RELEASE-v2.1.0.md` (and updates
 `.agents/plan.md`), so push it first (step 2) — or create the tag
 from the already-pushed `b70bbd4f` head if the release-prep commit
 is not pushed yet.
@@ -283,7 +283,7 @@ git push origin v2.1.0
 sha256sum release/ferra-2.1.0-linux-x86_64 > release/ferra-2.1.0-SHA256SUMS
 gh release create v2.1.0 release/ferra-2.1.0-linux-x86_64 release/ferra-2.1.0-SHA256SUMS \
   --title "Ferra v2.1.0" \
-  --notes-file RELEASE-v2.1.0.md
+  --notes-file docs/releases/RELEASE-v2.1.0.md
 ```
 
 Or web UI: Releases → Draft a new release → tag `v2.1.0`, title

@@ -1,0 +1,2493 @@
+// codegen_asm.fer — v3.1.0 inline-`asm!` whitelist encoder.
+//
+// Port of `AsmEncoder`, `parse_asm_*`, `substitute_asm_placeholders`
+// and `Emitter::emit_asm_block` in `src/elf.rs` (docs/design/V3.1.md §5).
+
+mod codegen_x86;
+mod types_ty;
+
+// The encoder turns one `asm!` template into raw x86-64 bytes;
+// anything outside the whitelist is an error, never a silent skip.
+//
+// Representation (flat arenas — no enums with payloads):
+//
+//   AsmOp: 6 `i32` slots per operand in a `Vec<i32>`:
+//     [0] kind: 0=Reg, 1=Cr, 2=Imm, 3=Mem, 4=Label
+//     [1] code (Reg/Cr) / num (Label) / value (Imm)
+//     [2] width (Reg) / forward 0/1 (Label) / scale (Mem)
+//     [3] base (Mem, -1 = none)
+//     [4] index (Mem, -1 = none)
+//     [5] disp (Mem)
+//
+//   AsmLine: a mnemonic `String` plus the flat operand `Vec<i32>`
+//     plus `meta: Vec<i32>` with meta[0] = label_def (-1 = none),
+//     meta[1] = lock (0/1).
+//
+//   Encoder state (threaded `&mut Vec`s, as elsewhere in this
+//     compiler): `out` (bytes), `lnum`/`loff` (label definitions,
+//     parallel, in order), `fpos`/`flab`/`ffwd` (fixups, parallel).
+//
+//   Errors: functions return 1 (ok) / 0 (error) and push the
+//     message onto `err: &mut Vec<String>`; the top-level
+//     `codegen_emit_asm` returns 1/0 the same way, and the
+//     codegen error list carries the message to the driver.
+//
+//   Divergence: immediates and displacements are `i32` here
+//     (Rust uses `i64`). The Ferra compiler's immediates are
+//     `i32`-wide everywhere else too (`ir_parse_int_lit`,
+//     `IR_CONST`), so no representable program is lost; a
+//     template immediate outside the `i32` range is rejected
+//     with "cannot parse asm! operand" instead of being encoded.
+
+pub const ASMOP_REG: i32 = 0;
+pub const ASMOP_CR: i32 = 1;
+pub const ASMOP_IMM: i32 = 2;
+pub const ASMOP_MEM: i32 = 3;
+pub const ASMOP_LABEL: i32 = 4;
+pub const ASMOP_STRIDE: i32 = 6;
+
+// ---------- operand accessors ----------
+
+pub fn asm_op_push(ops: &mut Vec<i32>, kind: i32, v0: i32, v1: i32, v2: i32, v3: i32, v4: i32) {
+    ops.push(kind);
+    ops.push(v0);
+    ops.push(v1);
+    ops.push(v2);
+    ops.push(v3);
+    ops.push(v4);
+}
+
+pub fn asm_op_count(ops: &Vec<i32>) -> i32 {
+    return ops.len() / ASMOP_STRIDE;
+}
+
+pub fn asm_op_kind(ops: &Vec<i32>, i: i32) -> i32 {
+    return ops[i * ASMOP_STRIDE + 0];
+}
+
+pub fn asm_op_a(ops: &Vec<i32>, i: i32) -> i32 {
+    return ops[i * ASMOP_STRIDE + 1];
+}
+
+pub fn asm_op_b(ops: &Vec<i32>, i: i32) -> i32 {
+    return ops[i * ASMOP_STRIDE + 2];
+}
+
+pub fn asm_op_base(ops: &Vec<i32>, i: i32) -> i32 {
+    return ops[i * ASMOP_STRIDE + 3];
+}
+
+pub fn asm_op_index(ops: &Vec<i32>, i: i32) -> i32 {
+    return ops[i * ASMOP_STRIDE + 4];
+}
+
+pub fn asm_op_disp(ops: &Vec<i32>, i: i32) -> i32 {
+    return ops[i * ASMOP_STRIDE + 5];
+}
+
+// ---------- register names ----------
+
+// Parse a register name to `code * 1000 + width`, or -1.
+// Mirrors `asm_reg_name` in `src/elf.rs`.
+pub fn asm_reg_lookup(name: &str) -> i32 {
+    let r64: Vec<String> = vec![String::from("rax"), String::from("rcx"), String::from("rdx"), String::from("rbx"), String::from("rsp"), String::from("rbp"), String::from("rsi"), String::from("rdi")];
+    let r32: Vec<String> = vec![String::from("eax"), String::from("ecx"), String::from("edx"), String::from("ebx"), String::from("esp"), String::from("ebp"), String::from("esi"), String::from("edi")];
+    let r16: Vec<String> = vec![String::from("ax"), String::from("cx"), String::from("dx"), String::from("bx"), String::from("sp"), String::from("bp"), String::from("si"), String::from("di")];
+    let r8: Vec<String> = vec![String::from("al"), String::from("cl"), String::from("dl"), String::from("bl"), String::from("spl"), String::from("bpl"), String::from("sil"), String::from("dil")];
+    let mut i = 0;
+    while i < 8 {
+        if r64[i] == name {
+            return i * 1000 + 64;
+        }
+        if r32[i] == name {
+            return i * 1000 + 32;
+        }
+        if r16[i] == name {
+            return i * 1000 + 16;
+        }
+        if r8[i] == name {
+            return i * 1000 + 8;
+        }
+        i += 1;
+    }
+    // r8..r15 with width suffixes.
+    if name.len() >= 2 && name[0] == 'r' {
+        let rest = ty_substr(name, 1, name.len());
+        let mut width = 64;
+        let mut num_s = rest.clone();
+        if rest.ends_with("b") {
+            width = 8;
+            num_s = ty_substr(&rest, 0, rest.len() - 1);
+        } else if rest.ends_with("w") {
+            width = 16;
+            num_s = ty_substr(&rest, 0, rest.len() - 1);
+        } else if rest.ends_with("d") {
+            width = 32;
+            num_s = ty_substr(&rest, 0, rest.len() - 1);
+        }
+        let mut ok = 1;
+        let mut n = 0;
+        let mut j = 0;
+        if num_s.len() == 0 {
+            ok = 0;
+        }
+        while j < num_s.len() {
+            let c = num_s[j];
+            if c >= '0' && c <= '9' {
+                n = n * 10 + (c as i32 - '0' as i32);
+            } else {
+                ok = 0;
+            }
+            j += 1;
+        }
+        if ok == 1 && n >= 8 && n <= 15 {
+            return n * 1000 + width;
+        }
+    }
+    return -1;
+}
+
+pub fn asm_reg_code(v: i32) -> i32 {
+    return v / 1000;
+}
+
+pub fn asm_reg_width(v: i32) -> i32 {
+    return v % 1000;
+}
+
+// The 64-bit name of a register code (for placeholder
+// substitution). Mirrors `asm_reg64_name` in `src/elf.rs`.
+pub fn asm_reg64_name(code: i32) -> String {
+    if code == 0 {
+        return String::from("rax");
+    }
+    if code == 1 {
+        return String::from("rcx");
+    }
+    if code == 2 {
+        return String::from("rdx");
+    }
+    if code == 3 {
+        return String::from("rbx");
+    }
+    if code == 4 {
+        return String::from("rsp");
+    }
+    if code == 5 {
+        return String::from("rbp");
+    }
+    if code == 6 {
+        return String::from("rsi");
+    }
+    if code == 7 {
+        return String::from("rdi");
+    }
+    if code == 8 {
+        return String::from("r8");
+    }
+    if code == 9 {
+        return String::from("r9");
+    }
+    if code == 10 {
+        return String::from("r10");
+    }
+    if code == 11 {
+        return String::from("r11");
+    }
+    if code == 12 {
+        return String::from("r12");
+    }
+    if code == 13 {
+        return String::from("r13");
+    }
+    if code == 14 {
+        return String::from("r14");
+    }
+    return String::from("r15");
+}
+
+// ---------- immediates ----------
+
+// Parse a decimal integer (`-12`, `42`) into `out[0]`.
+// Returns 1 on success, 0 otherwise.
+pub fn asm_parse_dec(s: &str, out: &mut Vec<i32>) -> i32 {
+    let n = s.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut i = 0;
+    let mut neg = 0;
+    if s[0] == '-' {
+        neg = 1;
+        i = 1;
+    } else if s[0] == '+' {
+        i = 1;
+    }
+    if i >= n {
+        return 0;
+    }
+    let mut v = 0;
+    while i < n {
+        let c = s[i];
+        if c >= '0' && c <= '9' {
+            v = v * 10 + (c as i32 - '0' as i32);
+        } else {
+            return 0;
+        }
+        i += 1;
+    }
+    if neg == 1 {
+        v = 0 - v;
+    }
+    out.push(v);
+    return 1;
+}
+
+// Parse a hex integer (`0x1f`, `0XFF`) into `out[0]`.
+// Returns 1 on success, 0 otherwise. No sign is accepted,
+// matching Rust's `i64::from_str_radix` after stripping `0x`.
+pub fn asm_parse_hex(s: &str, out: &mut Vec<i32>) -> i32 {
+    let n = s.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut v = 0;
+    let mut i = 0;
+    while i < n {
+        let c = s[i];
+        if c >= '0' && c <= '9' {
+            v = v * 16 + (c as i32 - '0' as i32);
+        } else if c >= 'a' && c <= 'f' {
+            v = v * 16 + (c as i32 - 'a' as i32 + 10);
+        } else if c >= 'A' && c <= 'F' {
+            v = v * 16 + (c as i32 - 'A' as i32 + 10);
+        } else {
+            return 0;
+        }
+        i += 1;
+    }
+    out.push(v);
+    return 1;
+}
+
+// Parse an immediate: optional `$` prefix (AT&T), then hex
+// (`0x…`) or decimal. Mirrors `parse_asm_imm` in `src/elf.rs`.
+pub fn asm_parse_imm(s: &str, out: &mut Vec<i32>) -> i32 {
+    let mut t = s.to_string();
+    if t.len() > 0 && t[0] == '$' {
+        t = ty_substr(&t, 1, t.len());
+    }
+    if t.len() >= 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X') {
+        let hex = ty_substr(&t, 2, t.len());
+        return asm_parse_hex(&hex, &mut *out);
+    }
+    return asm_parse_dec(&t, &mut *out);
+}
+
+// ---------- byte output ----------
+
+pub fn asm_b(out: &mut Vec<i32>, byte: i32) {
+    out.push(byte & 255);
+}
+
+pub fn asm_bytes(out: &mut Vec<i32>, b0: i32, b1: i32) {
+    asm_b(&mut *out, b0);
+    asm_b(&mut *out, b1);
+}
+
+pub fn asm_u32(out: &mut Vec<i32>, v: i32) {
+    asm_b(&mut *out, v);
+    asm_b(&mut *out, v >> 8);
+    asm_b(&mut *out, v >> 16);
+    asm_b(&mut *out, v >> 24);
+}
+
+pub fn asm_u64(out: &mut Vec<i32>, v: i32) {
+    asm_u32(&mut *out, v);
+    if v < 0 {
+        asm_u32(&mut *out, -1);
+    } else {
+        asm_u32(&mut *out, 0);
+    }
+}
+
+// REX byte: W + R (reg field) + X (SIB index) + B (rm/base).
+pub fn asm_rex(out: &mut Vec<i32>, w: i32, r: i32, x: i32, b: i32) {
+    let mut v = 64;
+    if w == 1 {
+        v += 8;
+    }
+    if r == 1 {
+        v += 4;
+    }
+    if x == 1 {
+        v += 2;
+    }
+    if b == 1 {
+        v += 1;
+    }
+    asm_b(&mut *out, v);
+}
+
+pub fn asm_scale_code(scale: i32) -> i32 {
+    if scale == 2 {
+        return 1;
+    }
+    if scale == 4 {
+        return 2;
+    }
+    if scale == 8 {
+        return 3;
+    }
+    return 0;
+}
+
+// Emit the modrm (+SIB, +disp) bytes for a memory operand,
+// with `regfield` in the reg field. The caller emits any
+// prefix, REX and opcode first. Mirrors the modrm part of
+// `rm_op` / `group_mem` in `src/elf.rs`.
+pub fn asm_mem_modrm(out: &mut Vec<i32>, regfield: i32, ops: &Vec<i32>, i: i32) {
+    let base = asm_op_base(ops, i);
+    let index = asm_op_index(ops, i);
+    let scale = asm_op_b(ops, i);
+    let disp = asm_op_disp(ops, i);
+    let mut need_sib = 0;
+    if index >= 0 {
+        need_sib = 1;
+    }
+    if base == 4 || base == 12 {
+        need_sib = 1;
+    }
+    if base < 0 {
+        if need_sib == 1 {
+            asm_b(&mut *out, x86_modrm(0, regfield, 4));
+            let mut idx = 4;
+            if index >= 0 {
+                idx = index & 7;
+            }
+            asm_b(&mut *out, (asm_scale_code(scale) << 6) | (idx << 3) | 5);
+        } else {
+            asm_b(&mut *out, x86_modrm(0, regfield, 5));
+        }
+        asm_u32(&mut *out, disp);
+        return;
+    }
+    let base7 = base & 7;
+    if disp == 0 && base7 != 5 {
+        if need_sib == 1 {
+            asm_b(&mut *out, x86_modrm(0, regfield, 4));
+        } else {
+            asm_b(&mut *out, x86_modrm(0, regfield, base7));
+        }
+    } else if disp >= -128 && disp < 128 {
+        if need_sib == 1 {
+            asm_b(&mut *out, x86_modrm(1, regfield, 4));
+        } else {
+            asm_b(&mut *out, x86_modrm(1, regfield, base7));
+        }
+        asm_b(&mut *out, disp);
+    } else {
+        if need_sib == 1 {
+            asm_b(&mut *out, x86_modrm(2, regfield, 4));
+        } else {
+            asm_b(&mut *out, x86_modrm(2, regfield, base7));
+        }
+        asm_u32(&mut *out, disp);
+    }
+    if need_sib == 1 {
+        let mut idx = 4;
+        if index >= 0 {
+            idx = index & 7;
+        }
+        asm_b(&mut *out, (asm_scale_code(scale) << 6) | (idx << 3) | base7);
+    }
+}
+
+// `opcode /r` with two registers (reg field, rm field).
+// `op2` is -1 for a one-byte opcode. Mirrors `rr`.
+pub fn asm_rr(out: &mut Vec<i32>, op1: i32, op2: i32, w: i32, p66: i32, reg: i32, rm: i32) {
+    if p66 == 1 {
+        asm_b(&mut *out, 102);
+    }
+    let mut r = 0;
+    if reg >= 8 {
+        r = 1;
+    }
+    let mut b = 0;
+    if rm >= 8 {
+        b = 1;
+    }
+    asm_rex(&mut *out, w, r, 0, b);
+    asm_b(&mut *out, op1);
+    if op2 >= 0 {
+        asm_b(&mut *out, op2);
+    }
+    asm_b(&mut *out, x86_modrm(3, reg, rm));
+}
+
+// Register/memory form: `prefix? REX opcode modrm`.
+// Mirrors `rm_op`.
+pub fn asm_rm_op(out: &mut Vec<i32>, op1: i32, op2: i32, w: i32, p66: i32, reg: i32, ops: &Vec<i32>, i: i32) {
+    if p66 == 1 {
+        asm_b(&mut *out, 102);
+    }
+    let mut r = 0;
+    if reg >= 8 {
+        r = 1;
+    }
+    let base = asm_op_base(ops, i);
+    let index = asm_op_index(ops, i);
+    let mut x = 0;
+    if index >= 0 && index >= 8 {
+        x = 1;
+    }
+    let mut b = 0;
+    if base >= 0 && base >= 8 {
+        b = 1;
+    }
+    asm_rex(&mut *out, w, r, x, b);
+    asm_b(&mut *out, op1);
+    if op2 >= 0 {
+        asm_b(&mut *out, op2);
+    }
+    asm_mem_modrm(&mut *out, reg, ops, i);
+}
+
+// `opcode /ext` with a register operand (group: F7/FF/F6/FE).
+// Mirrors `group_reg`.
+pub fn asm_group_reg(out: &mut Vec<i32>, op1: i32, op2: i32, w: i32, p66: i32, ext: i32, reg: i32) {
+    if p66 == 1 {
+        asm_b(&mut *out, 102);
+    }
+    let mut b = 0;
+    if reg >= 8 {
+        b = 1;
+    }
+    asm_rex(&mut *out, w, 0, 0, b);
+    asm_b(&mut *out, op1);
+    if op2 >= 0 {
+        asm_b(&mut *out, op2);
+    }
+    asm_b(&mut *out, x86_modrm(3, ext, reg));
+}
+
+// `opcode /ext` with a memory operand. Mirrors `group_mem`.
+pub fn asm_group_mem(out: &mut Vec<i32>, op1: i32, op2: i32, w: i32, p66: i32, ext: i32, ops: &Vec<i32>, i: i32) {
+    if p66 == 1 {
+        asm_b(&mut *out, 102);
+    }
+    let base = asm_op_base(ops, i);
+    let index = asm_op_index(ops, i);
+    let mut x = 0;
+    if index >= 0 && index >= 8 {
+        x = 1;
+    }
+    let mut b = 0;
+    if base >= 0 && base >= 8 {
+        b = 1;
+    }
+    asm_rex(&mut *out, w, 0, x, b);
+    asm_b(&mut *out, op1);
+    if op2 >= 0 {
+        asm_b(&mut *out, op2);
+    }
+    asm_mem_modrm(&mut *out, ext, ops, i);
+}
+
+// ---------- operand parsing ----------
+
+// Is every char of `s` an ASCII digit? (Empty is false.)
+pub fn asm_all_digits(s: &str) -> i32 {
+    if s.len() == 0 {
+        return 0;
+    }
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c < '0' || c > '9' {
+            return 0;
+        }
+        i += 1;
+    }
+    return 1;
+}
+
+// Index of the last `)` in `s`, or -1.
+pub fn asm_rfind_paren(s: &str) -> i32 {
+    let mut i = s.len() - 1;
+    while i >= 0 {
+        if s[i] == ')' {
+            return i;
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+// Strip leading `%` characters (AT&T register prefix).
+pub fn asm_strip_percent(s: &str) -> String {
+    let mut i = 0;
+    while i < s.len() && s[i] == '%' {
+        i += 1;
+    }
+    return ty_substr(s, i, s.len());
+}
+
+// Parse one operand string (after placeholder substitution)
+// and append one 6-slot AsmOp to `ops`. Returns 1 on
+// success, 0 on error (message in `err`). Mirrors
+// `parse_asm_op` in `src/elf.rs`.
+pub fn asm_parse_op(s: &str, ops: &mut Vec<i32>, err: &mut Vec<String>) -> i32 {
+    let t = s.trim();
+    let lower = t.to_lowercase();
+    // Local label reference: `1f` / `1b`.
+    if lower.len() >= 2 {
+        let last = lower[lower.len() - 1];
+        if last == 'f' || last == 'b' {
+            let num = ty_substr(&lower, 0, lower.len() - 1);
+            if asm_all_digits(&num) == 1 {
+                let mut out: Vec<i32> = Vec::new();
+                if asm_parse_dec(&num, &mut out) == 1 {
+                    let mut fwd = 0;
+                    if last == 'f' {
+                        fwd = 1;
+                    }
+                    asm_op_push(&mut *ops, ASMOP_LABEL, out[0], fwd, -1, -1, -1);
+                    return 1;
+                }
+            }
+        }
+    }
+    // Control registers.
+    if lower.starts_with("cr") {
+        let n = ty_substr(&lower, 2, lower.len());
+        let mut out: Vec<i32> = Vec::new();
+        if asm_parse_dec(&n, &mut out) == 1 {
+            let v = out[0];
+            if v == 0 || v == 2 || v == 3 || v == 4 {
+                asm_op_push(&mut *ops, ASMOP_CR, v, -1, -1, -1, -1);
+                return 1;
+            }
+        }
+        err.push(format!("unsupported control register '{}'", t));
+        return 0;
+    }
+    let reg = asm_reg_lookup(&lower);
+    if reg >= 0 {
+        asm_op_push(&mut *ops, ASMOP_REG, asm_reg_code(reg), asm_reg_width(reg), -1, -1, -1);
+        return 1;
+    }
+    // AT&T memory operand: `(%rax)`, `8(%rbp)`,
+    // `(%rax,%rcx,8)`.
+    if t.contains("(") {
+        return asm_parse_mem_att(&t, &mut *ops, &mut *err);
+    }
+    // Intel memory operand: `[base]`, `[base+disp]`,
+    // `[base+index*scale+disp]`, `[disp]`.
+    if t.starts_with("[") && t.ends_with("]") {
+        let inner = ty_substr(&t, 1, t.len() - 1);
+        return asm_parse_mem_intel(&inner, &mut *ops, &mut *err);
+    }
+    let mut out: Vec<i32> = Vec::new();
+    if asm_parse_imm(&t, &mut out) == 1 {
+        asm_op_push(&mut *ops, ASMOP_IMM, out[0], -1, -1, -1, -1);
+        return 1;
+    }
+    err.push(format!("cannot parse asm! operand '{}'", t));
+    return 0;
+}
+
+// Intel memory operand: `[base]`, `[base+disp]`,
+// `[base+index*scale+disp]`, `[disp]`. Mirrors
+// `parse_asm_mem_intel` in `src/elf.rs`.
+pub fn asm_parse_mem_intel(inner: &str, ops: &mut Vec<i32>, err: &mut Vec<String>) -> i32 {
+    // Remove spaces.
+    let mut nospace = String::from("");
+    let mut i = 0;
+    while i < inner.len() {
+        let c = inner[i];
+        if c != ' ' {
+            nospace.push(c);
+        }
+        i += 1;
+    }
+    // Split into signed terms.
+    let mut terms: Vec<String> = Vec::new();
+    let mut signs: Vec<i32> = Vec::new();
+    let mut cur = String::from("");
+    let mut sign = 1;
+    let mut j = 0;
+    while j < nospace.len() {
+        let ch = nospace[j];
+        if ch == '+' {
+            if cur.len() > 0 {
+                terms.push(cur.clone());
+                signs.push(sign);
+                cur = String::from("");
+            }
+            sign = 1;
+        } else if ch == '-' {
+            if cur.len() > 0 {
+                terms.push(cur.clone());
+                signs.push(sign);
+                cur = String::from("");
+            }
+            sign = -1;
+        } else {
+            cur.push(ch);
+        }
+        j += 1;
+    }
+    if cur.len() > 0 {
+        terms.push(cur);
+        signs.push(sign);
+    }
+    let mut base = -1;
+    let mut index = -1;
+    let mut scale = 1;
+    let mut disp = 0;
+    let mut ti = 0;
+    while ti < terms.len() {
+        let term = terms[ti].clone();
+        let sg = signs[ti];
+        let star = term.find("*");
+        if star >= 0 {
+            let idx_s = ty_substr(&term, 0, star);
+            let sc_s = ty_substr(&term, star + 1, term.len());
+            let idx_lower = idx_s.to_lowercase();
+            let idx = asm_reg_lookup(&idx_lower);
+            if idx < 0 {
+                err.push(format!("bad index register '{}' in asm! memory operand", idx_s));
+                return 0;
+            }
+            if index >= 0 {
+                err.push(String::from("asm! memory operand has two index registers"));
+                return 0;
+            }
+            index = asm_reg_code(idx);
+            let mut sc_out: Vec<i32> = Vec::new();
+            if asm_parse_dec(&sc_s, &mut sc_out) == 0 {
+                err.push(format!("bad scale '{}' in asm! memory operand", sc_s));
+                return 0;
+            }
+            scale = sc_out[0];
+            if scale != 1 && scale != 2 && scale != 4 && scale != 8 {
+                err.push(format!("asm! scale must be 1, 2, 4 or 8, not {}", scale));
+                return 0;
+            }
+        } else {
+            let term_lower = term.to_lowercase();
+            let reg = asm_reg_lookup(&term_lower);
+            if reg >= 0 {
+                if base < 0 {
+                    base = asm_reg_code(reg);
+                } else if index < 0 {
+                    index = asm_reg_code(reg);
+                    scale = 1;
+                } else {
+                    err.push(String::from("asm! memory operand has too many registers"));
+                    return 0;
+                }
+            } else {
+                let mut v_out: Vec<i32> = Vec::new();
+                if asm_parse_imm(&term, &mut v_out) == 1 {
+                    disp += sg * v_out[0];
+                } else {
+                    err.push(format!("cannot parse asm! memory term '{}'", term));
+                    return 0;
+                }
+            }
+        }
+        ti += 1;
+    }
+    asm_op_push(&mut *ops, ASMOP_MEM, -1, scale, base, index, disp);
+    return 1;
+}
+
+// AT&T memory operand: `disp(base)`,
+// `disp(base,index,scale)`, `(base)`. Mirrors
+// `parse_asm_mem_att` in `src/elf.rs`.
+pub fn asm_parse_mem_att(s: &str, ops: &mut Vec<i32>, err: &mut Vec<String>) -> i32 {
+    let open = s.find("(");
+    let close = asm_rfind_paren(s);
+    if close < 0 {
+        err.push(format!("unbalanced '(' in asm! operand '{}'", s));
+        return 0;
+    }
+    let disp_s = ty_substr(s, 0, open).trim();
+    let mut disp = 0;
+    if disp_s.len() > 0 {
+        let mut d_out: Vec<i32> = Vec::new();
+        if asm_parse_imm(&disp_s, &mut d_out) == 0 {
+            err.push(format!("bad displacement '{}'", disp_s));
+            return 0;
+        }
+        disp = d_out[0];
+    }
+    let inner = ty_substr(s, open + 1, close);
+    let parts = inner.split(",");
+    let mut base = -1;
+    let mut index = -1;
+    let mut scale = 1;
+    if parts.len() > 0 {
+        let p0t = parts[0].trim();
+        let p0 = asm_strip_percent(&p0t).to_lowercase();
+        if p0.len() > 0 {
+            let reg = asm_reg_lookup(&p0);
+            if reg < 0 {
+                err.push(format!("bad register '{}'", p0));
+                return 0;
+            }
+            base = asm_reg_code(reg);
+        }
+    }
+    if parts.len() > 1 {
+        let p1t = parts[1].trim();
+        let p1 = asm_strip_percent(&p1t).to_lowercase();
+        if p1.len() > 0 {
+            let reg = asm_reg_lookup(&p1);
+            if reg < 0 {
+                err.push(format!("bad register '{}'", p1));
+                return 0;
+            }
+            index = asm_reg_code(reg);
+        }
+    }
+    if parts.len() > 2 {
+        let p2 = parts[2].trim();
+        if p2.len() > 0 {
+            let mut sc_out: Vec<i32> = Vec::new();
+            if asm_parse_dec(&p2, &mut sc_out) == 0 {
+                err.push(format!("bad scale '{}'", p2));
+                return 0;
+            }
+            scale = sc_out[0];
+            if scale != 1 && scale != 2 && scale != 4 && scale != 8 {
+                err.push(format!("asm! scale must be 1, 2, 4 or 8, not {}", scale));
+                return 0;
+            }
+        }
+    }
+    asm_op_push(&mut *ops, ASMOP_MEM, -1, scale, base, index, disp);
+    return 1;
+}
+
+// Split a template line's operand list on top-level commas
+// (commas inside `[...]` / `(...)` do not split). Mirrors
+// `split_asm_operands` in `src/elf.rs`.
+pub fn asm_split_operands(s: &str, out: &mut Vec<String>) {
+    let mut depth = 0;
+    let mut cur = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        let ch = s[i];
+        if ch == '[' || ch == '(' {
+            depth += 1;
+            cur.push(ch);
+        } else if ch == ']' || ch == ')' {
+            depth -= 1;
+            cur.push(ch);
+        } else if ch == ',' && depth == 0 {
+            out.push(cur.clone());
+            cur = String::from("");
+        } else {
+            cur.push(ch);
+        }
+        i += 1;
+    }
+    if cur.trim().len() > 0 {
+        out.push(cur);
+    }
+}
+
+// Parse one template line (after placeholder substitution).
+// Returns 1 and fills `ops`, `meta` ([label_def, lock])
+// and `mnem` ([mnemonic]); returns -1 for an empty/comment
+// line (skip); returns 0 on error (message in `err`).
+// Mirrors `parse_asm_line` in `src/elf.rs`.
+pub fn asm_parse_line(line: &str, ops: &mut Vec<i32>, meta: &mut Vec<i32>, mnem: &mut Vec<String>, err: &mut Vec<String>) -> i32 {
+    // Callers pass fresh `ops`/`meta`/`mnem` vecs (there is no
+    // `Vec::clear` in this compiler).
+    let mut text = line.trim();
+    if text.len() == 0 || text.starts_with("#") {
+        return -1;
+    }
+    // A `//` comment ends the line.
+    let comment = text.find("//");
+    if comment >= 0 {
+        text = ty_substr(&text, 0, comment).trim();
+        if text.len() == 0 {
+            return -1;
+        }
+    }
+    let mut label_def = -1;
+    // Local label definition: `1:`.
+    let colon = text.find(":");
+    if colon >= 0 {
+        let head = ty_substr(&text, 0, colon).trim();
+        if head.len() > 0 && asm_all_digits(&head) == 1 {
+            let mut after_ok = 0;
+            if colon + 1 == text.len() {
+                after_ok = 1;
+            } else {
+                let nc = text[colon + 1];
+                if nc == ' ' || nc == '\t' {
+                    after_ok = 1;
+                }
+            }
+            if after_ok == 1 {
+                let mut out: Vec<i32> = Vec::new();
+                if asm_parse_dec(&head, &mut out) == 0 {
+                    err.push(format!("bad label '{}' in asm! template", head));
+                    return 0;
+                }
+                label_def = out[0];
+                text = ty_substr(&text, colon + 1, text.len()).trim();
+                if text.len() == 0 {
+                    meta.push(label_def);
+                    meta.push(0);
+                    mnem.push(String::from(""));
+                    return 1;
+                }
+            }
+        }
+    }
+    let mut lock = 0;
+    let lower = text.to_lowercase();
+    if lower.starts_with("lock ") || lower.starts_with("lock\t") {
+        lock = 1;
+        text = ty_substr(&text, 4, text.len()).trim();
+    }
+    // Split off the mnemonic at the first whitespace.
+    let mut mi = 0;
+    let mut rest = String::from("");
+    let mut mnemonic = String::from("");
+    while mi < text.len() {
+        let c = text[mi];
+        if c == ' ' || c == '\t' {
+            mnemonic = ty_substr(&text, 0, mi);
+            rest = ty_substr(&text, mi, text.len()).trim();
+            break;
+        }
+        mi += 1;
+    }
+    if mnemonic.len() == 0 {
+        mnemonic = text.clone();
+    }
+    let mnemonic = mnemonic.to_lowercase();
+    if rest.len() > 0 {
+        let mut parts: Vec<String> = Vec::new();
+        asm_split_operands(&rest, &mut parts);
+        let mut pi = 0;
+        while pi < parts.len() {
+            if asm_parse_op(&parts[pi], &mut *ops, &mut *err) == 0 {
+                return 0;
+            }
+            pi += 1;
+        }
+    }
+    meta.push(label_def);
+    meta.push(lock);
+    mnem.push(mnemonic);
+    return 1;
+}
+
+// Substitute `{n}` placeholders (already validated by the
+// type checker) with the operand register names / constant
+// values; `{{` / `}}` are literal braces. `out[0]` gets the
+// result. Mirrors `substitute_asm_placeholders`.
+pub fn asm_substitute(template: &str, subst: &Vec<String>, out: &mut Vec<String>, err: &mut Vec<String>) -> i32 {
+    let mut result = String::from("");
+    let mut i = 0;
+    let n = template.len();
+    while i < n {
+        let c = template[i];
+        if c == '{' {
+            if i + 1 < n && template[i + 1] == '{' {
+                result.push('{');
+                i += 2;
+            } else {
+                let mut j = i + 1;
+                let mut num = String::from("");
+                while j < n && template[j] >= '0' && template[j] <= '9' {
+                    num.push(template[j]);
+                    j += 1;
+                }
+                if num.len() == 0 || j >= n || template[j] != '}' {
+                    err.push(String::from("asm! placeholders must be numbered, e.g. {0}"));
+                    return 0;
+                }
+                let mut idx_out: Vec<i32> = Vec::new();
+                if asm_parse_dec(&num, &mut idx_out) == 0 {
+                    err.push(String::from("asm! placeholders must be numbered, e.g. {0}"));
+                    return 0;
+                }
+                let idx = idx_out[0];
+                if idx < 0 || idx >= subst.len() {
+                    err.push(format!("asm! template refers to operand {{{}}} but there are only {} operand(s)", idx, subst.len()));
+                    return 0;
+                }
+                result.push_str(&subst[idx]);
+                i = j + 1;
+            }
+        } else if c == '}' {
+            if i + 1 < n && template[i + 1] == '}' {
+                result.push('}');
+                i += 2;
+            } else {
+                err.push(String::from("unmatched `}` in asm! template; write `}}` for a literal `}`"));
+                return 0;
+            }
+        } else {
+            result.push(c);
+            i += 1;
+        }
+    }
+    out.push(result);
+    return 1;
+}
+
+// ---------- small checks ----------
+
+pub fn asm_check_nops(ops: &Vec<i32>, n: i32, err: &mut Vec<String>) -> i32 {
+    let got = asm_op_count(ops);
+    if got != n {
+        err.push(format!("this asm! instruction takes {} operand(s), got {}", n, got));
+        return 0;
+    }
+    return 1;
+}
+
+// `out[0]` = code, `out[1]` = width.
+pub fn asm_require_reg(ops: &Vec<i32>, i: i32, m: &str, out: &mut Vec<i32>, err: &mut Vec<String>) -> i32 {
+    if asm_op_kind(ops, i) != ASMOP_REG {
+        err.push(format!("instruction '{}' needs a register operand", m));
+        return 0;
+    }
+    out.push(asm_op_a(ops, i));
+    out.push(asm_op_b(ops, i));
+    return 1;
+}
+
+pub fn asm_require_mem(ops: &Vec<i32>, i: i32, m: &str, err: &mut Vec<String>) -> i32 {
+    if asm_op_kind(ops, i) != ASMOP_MEM {
+        err.push(format!("instruction '{}' needs a memory operand", m));
+        return 0;
+    }
+    return 1;
+}
+
+pub fn asm_whitelist_err(m: &str) -> String {
+    return format!("instruction '{}' is not supported by the direct emitter in asm!; use --emit-asm or a whitelisted instruction (docs/design/V3.1.md §5.5)", m);
+}
+
+// ---------- instruction encoding ----------
+
+// Encode one parsed line. `label_def` is -1 when the line
+// defines no local label. Mirrors `encode_line`.
+pub fn asm_encode_line(out: &mut Vec<i32>, lnum: &mut Vec<i32>, loff: &mut Vec<i32>, fpos: &mut Vec<i32>, flab: &mut Vec<i32>, ffwd: &mut Vec<i32>, label_def: i32, m: &str, ops: &Vec<i32>, lock: i32, err: &mut Vec<String>) -> i32 {
+    if label_def >= 0 {
+        lnum.push(label_def);
+        loff.push(out.len());
+    }
+    if m.len() == 0 {
+        return 1;
+    }
+    if lock == 1 {
+        if m == "add" || m == "sub" || m == "adc" || m == "sbb" || m == "and" || m == "or" || m == "xor" || m == "inc" || m == "dec" || m == "xchg" {
+            asm_b(&mut *out, 240);
+        } else {
+            err.push(format!("instruction '{}' does not accept a `lock` prefix in asm!", m));
+            return 0;
+        }
+    }
+    if m == "nop" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_b(&mut *out, 144);
+        return 1;
+    }
+    if m == "ret" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_b(&mut *out, 195);
+        return 1;
+    }
+    if m == "int3" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_b(&mut *out, 204);
+        return 1;
+    }
+    if m == "hlt" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_b(&mut *out, 244);
+        return 1;
+    }
+    if m == "cli" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_b(&mut *out, 250);
+        return 1;
+    }
+    if m == "sti" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_b(&mut *out, 251);
+        return 1;
+    }
+    if m == "cld" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_b(&mut *out, 252);
+        return 1;
+    }
+    if m == "std" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_b(&mut *out, 253);
+        return 1;
+    }
+    if m == "pause" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_bytes(&mut *out, 243, 144);
+        return 1;
+    }
+    if m == "ud2" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_bytes(&mut *out, 15, 11);
+        return 1;
+    }
+    if m == "mfence" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_b(&mut *out, 15);
+        asm_b(&mut *out, 174);
+        asm_b(&mut *out, 240);
+        return 1;
+    }
+    if m == "lfence" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_b(&mut *out, 15);
+        asm_b(&mut *out, 174);
+        asm_b(&mut *out, 232);
+        return 1;
+    }
+    if m == "sfence" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_b(&mut *out, 15);
+        asm_b(&mut *out, 174);
+        asm_b(&mut *out, 248);
+        return 1;
+    }
+    if m == "rdtsc" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_bytes(&mut *out, 15, 49);
+        return 1;
+    }
+    if m == "rdmsr" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_bytes(&mut *out, 15, 50);
+        return 1;
+    }
+    if m == "wrmsr" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_bytes(&mut *out, 15, 48);
+        return 1;
+    }
+    if m == "syscall" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_bytes(&mut *out, 15, 5);
+        return 1;
+    }
+    if m == "sysret" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_bytes(&mut *out, 15, 7);
+        return 1;
+    }
+    if m == "iretq" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_bytes(&mut *out, 72, 207);
+        return 1;
+    }
+    if m == "mov" || m == "movzbq" || m == "movsbq" || m == "movzwq" || m == "movswq" || m == "lea" || m == "xchg" {
+        return asm_encode_mov_family(&mut *out, m, ops, &mut *err);
+    }
+    if m == "add" || m == "sub" || m == "adc" || m == "sbb" || m == "and" || m == "or" || m == "xor" || m == "cmp" || m == "test" {
+        return asm_encode_alu(&mut *out, m, ops, &mut *err);
+    }
+    if m == "inc" || m == "dec" || m == "neg" || m == "not" {
+        return asm_encode_unary(&mut *out, m, ops, &mut *err);
+    }
+    if m == "imul" || m == "mul" || m == "div" || m == "idiv" {
+        return asm_encode_muldiv(&mut *out, m, ops, &mut *err);
+    }
+    if m == "shl" || m == "shr" || m == "sar" || m == "rol" || m == "ror" {
+        return asm_encode_shift(&mut *out, m, ops, &mut *err);
+    }
+    if m == "jmp" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, -1, &mut *err);
+    }
+    if m == "je" || m == "jz" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, 132, &mut *err);
+    }
+    if m == "jne" || m == "jnz" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, 133, &mut *err);
+    }
+    if m == "ja" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, 135, &mut *err);
+    }
+    if m == "jae" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, 131, &mut *err);
+    }
+    if m == "jb" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, 130, &mut *err);
+    }
+    if m == "jbe" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, 134, &mut *err);
+    }
+    if m == "jg" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, 143, &mut *err);
+    }
+    if m == "jge" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, 141, &mut *err);
+    }
+    if m == "jl" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, 140, &mut *err);
+    }
+    if m == "jle" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, 142, &mut *err);
+    }
+    if m == "jo" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, 128, &mut *err);
+    }
+    if m == "jno" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, 129, &mut *err);
+    }
+    if m == "js" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, 136, &mut *err);
+    }
+    if m == "jns" {
+        return asm_encode_jmp(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, 137, &mut *err);
+    }
+    if m == "call" {
+        return asm_encode_call(&mut *out, &mut *fpos, &mut *flab, &mut *ffwd, ops, &mut *err);
+    }
+    if m == "push" || m == "pop" {
+        return asm_encode_push_pop(&mut *out, m, ops, &mut *err);
+    }
+    if m == "in" || m == "out" {
+        return asm_encode_in_out(&mut *out, m, ops, &mut *err);
+    }
+    if m == "invlpg" {
+        if asm_check_nops(ops, 1, &mut *err) == 0 {
+            return 0;
+        }
+        if asm_require_mem(ops, 0, m, &mut *err) == 0 {
+            return 0;
+        }
+        asm_group_mem(&mut *out, 15, 1, 0, 0, 7, ops, 0);
+        return 1;
+    }
+    if m == "lgdt" {
+        if asm_check_nops(ops, 1, &mut *err) == 0 {
+            return 0;
+        }
+        if asm_require_mem(ops, 0, m, &mut *err) == 0 {
+            return 0;
+        }
+        asm_group_mem(&mut *out, 15, 1, 0, 0, 2, ops, 0);
+        return 1;
+    }
+    if m == "lidt" {
+        if asm_check_nops(ops, 1, &mut *err) == 0 {
+            return 0;
+        }
+        if asm_require_mem(ops, 0, m, &mut *err) == 0 {
+            return 0;
+        }
+        asm_group_mem(&mut *out, 15, 1, 0, 0, 3, ops, 0);
+        return 1;
+    }
+    if m == "ltr" {
+        if asm_check_nops(ops, 1, &mut *err) == 0 {
+            return 0;
+        }
+        if asm_op_kind(ops, 0) == ASMOP_REG {
+            let w = asm_op_b(ops, 0) == 64;
+            let mut wv = 0;
+            if w {
+                wv = 1;
+            }
+            asm_group_reg(&mut *out, 15, 0, wv, 0, 3, asm_op_a(ops, 0));
+            return 1;
+        }
+        if asm_op_kind(ops, 0) == ASMOP_MEM {
+            asm_group_mem(&mut *out, 15, 0, 0, 0, 3, ops, 0);
+            return 1;
+        }
+        err.push(format!("instruction '{}' needs a register or memory operand", m));
+        return 0;
+    }
+    err.push(asm_whitelist_err(m));
+    return 0;
+}
+
+pub fn asm_encode_mov_family(out: &mut Vec<i32>, m: &str, ops: &Vec<i32>, err: &mut Vec<String>) -> i32 {
+    if asm_check_nops(ops, 2, &mut *err) == 0 {
+        return 0;
+    }
+    if m == "movzbq" || m == "movsbq" || m == "movzwq" || m == "movswq" {
+        let mut d_out: Vec<i32> = Vec::new();
+        if asm_require_reg(ops, 0, m, &mut d_out, &mut *err) == 0 {
+            return 0;
+        }
+        let dcode = d_out[0];
+        let dwidth = d_out[1];
+        if dwidth != 64 {
+            err.push(format!("instruction '{}' needs a 64-bit destination register", m));
+            return 0;
+        }
+        let mut op1 = 15;
+        let mut op2 = 182;
+        if m == "movsbq" {
+            op2 = 190;
+        } else if m == "movzwq" {
+            op2 = 183;
+        } else if m == "movswq" {
+            op2 = 191;
+        }
+        if asm_op_kind(ops, 1) == ASMOP_REG {
+            let mut want = 16;
+            if m.ends_with("bq") {
+                want = 8;
+            }
+            if asm_op_b(ops, 1) != want {
+                err.push(format!("instruction '{}' needs a {}-bit source register", m, want));
+                return 0;
+            }
+            asm_rr(&mut *out, op1, op2, 1, 0, dcode, asm_op_a(ops, 1));
+            return 1;
+        }
+        if asm_op_kind(ops, 1) == ASMOP_MEM {
+            asm_rm_op(&mut *out, op1, op2, 1, 0, dcode, ops, 1);
+            return 1;
+        }
+        err.push(format!("instruction '{}' needs a register or memory source", m));
+        return 0;
+    }
+    if m == "lea" {
+        let mut d_out: Vec<i32> = Vec::new();
+        if asm_require_reg(ops, 0, m, &mut d_out, &mut *err) == 0 {
+            return 0;
+        }
+        if asm_require_mem(ops, 1, m, &mut *err) == 0 {
+            return 0;
+        }
+        let dcode = d_out[0];
+        let dwidth = d_out[1];
+        let mut w = 0;
+        if dwidth == 64 {
+            w = 1;
+        }
+        let mut p66 = 0;
+        if dwidth == 16 {
+            p66 = 1;
+        }
+        asm_rm_op(&mut *out, 141, -1, w, p66, dcode, ops, 1);
+        return 1;
+    }
+    if m == "xchg" {
+        let dk = asm_op_kind(ops, 0);
+        let sk = asm_op_kind(ops, 1);
+        if dk == ASMOP_REG && sk == ASMOP_REG {
+            let d = asm_op_a(ops, 0);
+            let dw = asm_op_b(ops, 0);
+            let s = asm_op_a(ops, 1);
+            if dw == 8 {
+                asm_rr(&mut *out, 134, -1, 0, 0, d, s);
+            } else {
+                let mut w = 0;
+                if dw == 64 {
+                    w = 1;
+                }
+                let mut p66 = 0;
+                if dw == 16 {
+                    p66 = 1;
+                }
+                asm_rr(&mut *out, 135, -1, w, p66, d, s);
+            }
+            return 1;
+        }
+        if dk == ASMOP_REG && sk == ASMOP_MEM {
+            let d = asm_op_a(ops, 0);
+            let dw = asm_op_b(ops, 0);
+            if dw == 8 {
+                asm_rm_op(&mut *out, 134, -1, 0, 0, d, ops, 1);
+            } else {
+                let mut w = 0;
+                if dw == 64 {
+                    w = 1;
+                }
+                let mut p66 = 0;
+                if dw == 16 {
+                    p66 = 1;
+                }
+                asm_rm_op(&mut *out, 135, -1, w, p66, d, ops, 1);
+            }
+            return 1;
+        }
+        if dk == ASMOP_MEM && sk == ASMOP_REG {
+            let s = asm_op_a(ops, 1);
+            let sw = asm_op_b(ops, 1);
+            if sw == 8 {
+                asm_rm_op(&mut *out, 134, -1, 0, 0, s, ops, 0);
+            } else {
+                let mut w = 0;
+                if sw == 64 {
+                    w = 1;
+                }
+                let mut p66 = 0;
+                if sw == 16 {
+                    p66 = 1;
+                }
+                asm_rm_op(&mut *out, 135, -1, w, p66, s, ops, 0);
+            }
+            return 1;
+        }
+        err.push(String::from("instruction 'xchg' needs register or memory operands"));
+        return 0;
+    }
+    // Plain `mov`.
+    let dk = asm_op_kind(ops, 0);
+    let sk = asm_op_kind(ops, 1);
+    if dk == ASMOP_REG && sk == ASMOP_REG {
+        let d = asm_op_a(ops, 0);
+        let dw = asm_op_b(ops, 0);
+        let s = asm_op_a(ops, 1);
+        if dw == 8 {
+            asm_rr(&mut *out, 136, -1, 0, 0, s, d);
+        } else {
+            let mut w = 0;
+            if dw == 64 {
+                w = 1;
+            }
+            let mut p66 = 0;
+            if dw == 16 {
+                p66 = 1;
+            }
+            asm_rr(&mut *out, 137, -1, w, p66, s, d);
+        }
+        return 1;
+    }
+    if dk == ASMOP_REG && sk == ASMOP_IMM {
+        let d = asm_op_a(ops, 0);
+        let dw = asm_op_b(ops, 0);
+        let v = asm_op_a(ops, 1);
+        if dw == 8 {
+            let mut b = 0;
+            if d >= 8 {
+                b = 1;
+            }
+            asm_rex(&mut *out, 0, 0, 0, b);
+            asm_b(&mut *out, 176 + (d & 7));
+            asm_b(&mut *out, v);
+        } else if dw == 16 {
+            asm_b(&mut *out, 102);
+            let mut b = 0;
+            if d >= 8 {
+                b = 1;
+            }
+            asm_rex(&mut *out, 0, 0, 0, b);
+            asm_b(&mut *out, 184 + (d & 7));
+            asm_b(&mut *out, v);
+            asm_b(&mut *out, v >> 8);
+        } else if dw == 32 {
+            let mut b = 0;
+            if d >= 8 {
+                b = 1;
+            }
+            asm_rex(&mut *out, 0, 0, 0, b);
+            asm_b(&mut *out, 184 + (d & 7));
+            asm_u32(&mut *out, v);
+        } else {
+            // C7 /0 imm32 (sign-extended); `v` is `i32`
+            // here, so it always fits.
+            let mut b = 0;
+            if d >= 8 {
+                b = 1;
+            }
+            asm_rex(&mut *out, 1, 0, 0, b);
+            asm_b(&mut *out, 199);
+            asm_b(&mut *out, x86_modrm(3, 0, d));
+            asm_u32(&mut *out, v);
+        }
+        return 1;
+    }
+    if dk == ASMOP_REG && sk == ASMOP_MEM {
+        let d = asm_op_a(ops, 0);
+        let dw = asm_op_b(ops, 0);
+        if dw == 8 {
+            asm_rm_op(&mut *out, 138, -1, 0, 0, d, ops, 1);
+        } else {
+            let mut w = 0;
+            if dw == 64 {
+                w = 1;
+            }
+            let mut p66 = 0;
+            if dw == 16 {
+                p66 = 1;
+            }
+            asm_rm_op(&mut *out, 139, -1, w, p66, d, ops, 1);
+        }
+        return 1;
+    }
+    if dk == ASMOP_MEM && sk == ASMOP_REG {
+        let s = asm_op_a(ops, 1);
+        let sw = asm_op_b(ops, 1);
+        if sw == 8 {
+            asm_rm_op(&mut *out, 136, -1, 0, 0, s, ops, 0);
+        } else {
+            let mut w = 0;
+            if sw == 64 {
+                w = 1;
+            }
+            let mut p66 = 0;
+            if sw == 16 {
+                p66 = 1;
+            }
+            asm_rm_op(&mut *out, 137, -1, w, p66, s, ops, 0);
+        }
+        return 1;
+    }
+    if dk == ASMOP_REG && sk == ASMOP_CR {
+        let d = asm_op_a(ops, 0);
+        let dw = asm_op_b(ops, 0);
+        let c = asm_op_a(ops, 1);
+        if dw != 64 {
+            err.push(String::from("mov to/from a control register needs a 64-bit register"));
+            return 0;
+        }
+        let mut b = 0;
+        if d >= 8 {
+            b = 1;
+        }
+        asm_rex(&mut *out, 1, 0, 0, b);
+        asm_bytes(&mut *out, 15, 32);
+        asm_b(&mut *out, x86_modrm(3, c, d));
+        return 1;
+    }
+    if dk == ASMOP_CR && sk == ASMOP_REG {
+        let c = asm_op_a(ops, 0);
+        let s = asm_op_a(ops, 1);
+        let sw = asm_op_b(ops, 1);
+        if sw != 64 {
+            err.push(String::from("mov to/from a control register needs a 64-bit register"));
+            return 0;
+        }
+        let mut b = 0;
+        if s >= 8 {
+            b = 1;
+        }
+        asm_rex(&mut *out, 1, 0, 0, b);
+        asm_bytes(&mut *out, 15, 34);
+        asm_b(&mut *out, x86_modrm(3, c, s));
+        return 1;
+    }
+    err.push(String::from("unsupported operand form for instruction 'mov'"));
+    return 0;
+}
+
+// ALU opcodes for `add`/`sub`/`adc`/`sbb`/`and`/`or`/`xor`/
+// `cmp`/`test`: (op32 reg/reg, op8, /ext, is_test).
+// `out` gets [op32, op8, ext, is_test].
+pub fn asm_alu_table(m: &str, out: &mut Vec<i32>) {
+    if m == "add" {
+        out.push(1);
+        out.push(0);
+        out.push(0);
+        out.push(0);
+    } else if m == "sub" {
+        out.push(41);
+        out.push(40);
+        out.push(5);
+        out.push(0);
+    } else if m == "adc" {
+        out.push(17);
+        out.push(16);
+        out.push(2);
+        out.push(0);
+    } else if m == "sbb" {
+        out.push(25);
+        out.push(24);
+        out.push(3);
+        out.push(0);
+    } else if m == "and" {
+        out.push(33);
+        out.push(32);
+        out.push(4);
+        out.push(0);
+    } else if m == "or" {
+        out.push(9);
+        out.push(8);
+        out.push(1);
+        out.push(0);
+    } else if m == "xor" {
+        out.push(49);
+        out.push(48);
+        out.push(6);
+        out.push(0);
+    } else if m == "cmp" {
+        out.push(57);
+        out.push(56);
+        out.push(7);
+        out.push(0);
+    } else {
+        out.push(133);
+        out.push(132);
+        out.push(0);
+        out.push(1);
+    }
+}
+
+// Load-form opcode (reg, mem) for an ALU mnemonic.
+pub fn asm_alu_load_op(m: &str) -> i32 {
+    if m == "add" {
+        return 3;
+    }
+    if m == "sub" {
+        return 43;
+    }
+    if m == "adc" {
+        return 19;
+    }
+    if m == "sbb" {
+        return 27;
+    }
+    if m == "and" {
+        return 35;
+    }
+    if m == "or" {
+        return 11;
+    }
+    if m == "xor" {
+        return 51;
+    }
+    if m == "cmp" {
+        return 59;
+    }
+    return 133;
+}
+
+// Load-form 8-bit opcode (reg, mem) for an ALU mnemonic.
+pub fn asm_alu_load_op8(m: &str) -> i32 {
+    if m == "add" {
+        return 2;
+    }
+    if m == "sub" {
+        return 42;
+    }
+    if m == "adc" {
+        return 18;
+    }
+    if m == "sbb" {
+        return 26;
+    }
+    if m == "and" {
+        return 34;
+    }
+    if m == "or" {
+        return 10;
+    }
+    if m == "xor" {
+        return 50;
+    }
+    if m == "cmp" {
+        return 58;
+    }
+    return 132;
+}
+
+pub fn asm_encode_alu(out: &mut Vec<i32>, m: &str, ops: &Vec<i32>, err: &mut Vec<String>) -> i32 {
+    if asm_check_nops(ops, 2, &mut *err) == 0 {
+        return 0;
+    }
+    let mut tab: Vec<i32> = Vec::new();
+    asm_alu_table(m, &mut tab);
+    let op32 = tab[0];
+    let op8 = tab[1];
+    let ext = tab[2];
+    let is_test = tab[3];
+    let dk = asm_op_kind(ops, 0);
+    let sk = asm_op_kind(ops, 1);
+    if dk == ASMOP_REG && sk == ASMOP_REG {
+        let d = asm_op_a(ops, 0);
+        let dw = asm_op_b(ops, 0);
+        let s = asm_op_a(ops, 1);
+        if dw == 8 {
+            asm_rr(&mut *out, op8, -1, 0, 0, s, d);
+        } else {
+            let mut w = 0;
+            if dw == 64 {
+                w = 1;
+            }
+            let mut p66 = 0;
+            if dw == 16 {
+                p66 = 1;
+            }
+            asm_rr(&mut *out, op32, -1, w, p66, s, d);
+        }
+        return 1;
+    }
+    if dk == ASMOP_REG && sk == ASMOP_MEM {
+        let d = asm_op_a(ops, 0);
+        let dw = asm_op_b(ops, 0);
+        if dw == 8 {
+            asm_rm_op(&mut *out, asm_alu_load_op8(m), -1, 0, 0, d, ops, 1);
+        } else {
+            let mut w = 0;
+            if dw == 64 {
+                w = 1;
+            }
+            let mut p66 = 0;
+            if dw == 16 {
+                p66 = 1;
+            }
+            asm_rm_op(&mut *out, asm_alu_load_op(m), -1, w, p66, d, ops, 1);
+        }
+        return 1;
+    }
+    if dk == ASMOP_MEM && sk == ASMOP_REG {
+        let s = asm_op_a(ops, 1);
+        let sw = asm_op_b(ops, 1);
+        if sw == 8 {
+            asm_rm_op(&mut *out, op8, -1, 0, 0, s, ops, 0);
+        } else {
+            let mut w = 0;
+            if sw == 64 {
+                w = 1;
+            }
+            let mut p66 = 0;
+            if sw == 16 {
+                p66 = 1;
+            }
+            asm_rm_op(&mut *out, op32, -1, w, p66, s, ops, 0);
+        }
+        return 1;
+    }
+    if dk == ASMOP_REG && sk == ASMOP_IMM {
+        let d = asm_op_a(ops, 0);
+        let dw = asm_op_b(ops, 0);
+        let v = asm_op_a(ops, 1);
+        if is_test == 1 {
+            if dw == 8 {
+                asm_group_reg(&mut *out, 246, -1, 0, 0, 0, d);
+                asm_b(&mut *out, v);
+            } else if dw == 64 {
+                asm_group_reg(&mut *out, 247, -1, 1, 0, 0, d);
+                asm_u32(&mut *out, v);
+            } else if dw == 32 {
+                asm_group_reg(&mut *out, 247, -1, 0, 0, 0, d);
+                asm_u32(&mut *out, v);
+            } else {
+                asm_group_reg(&mut *out, 247, -1, 0, 1, 0, d);
+                asm_b(&mut *out, v);
+                asm_b(&mut *out, v >> 8);
+            }
+            return 1;
+        }
+        if dw == 8 {
+            asm_group_reg(&mut *out, 128, -1, 0, 0, ext, d);
+            asm_b(&mut *out, v);
+        } else if v >= -128 && v < 128 {
+            let mut w = 0;
+            if dw == 64 {
+                w = 1;
+            }
+            let mut p66 = 0;
+            if dw == 16 {
+                p66 = 1;
+            }
+            asm_group_reg(&mut *out, 131, -1, w, p66, ext, d);
+            asm_b(&mut *out, v);
+        } else {
+            let mut w = 0;
+            if dw == 64 {
+                w = 1;
+            }
+            let mut p66 = 0;
+            if dw == 16 {
+                p66 = 1;
+            }
+            asm_group_reg(&mut *out, 129, -1, w, p66, ext, d);
+            if dw == 16 {
+                asm_b(&mut *out, v);
+                asm_b(&mut *out, v >> 8);
+            } else {
+                asm_u32(&mut *out, v);
+            }
+        }
+        return 1;
+    }
+    if dk == ASMOP_MEM && sk == ASMOP_IMM {
+        // The width is ambiguous for a bare memory
+        // destination; default to 32-bit.
+        let v = asm_op_a(ops, 1);
+        if is_test == 1 {
+            asm_group_mem(&mut *out, 247, -1, 0, 0, 0, ops, 0);
+            asm_u32(&mut *out, v);
+            return 1;
+        }
+        if v >= -128 && v < 128 {
+            asm_group_mem(&mut *out, 131, -1, 0, 0, ext, ops, 0);
+            asm_b(&mut *out, v);
+        } else {
+            asm_group_mem(&mut *out, 129, -1, 0, 0, ext, ops, 0);
+            asm_u32(&mut *out, v);
+        }
+        return 1;
+    }
+    err.push(format!("unsupported operand form for instruction '{}'", m));
+    return 0;
+}
+
+pub fn asm_encode_unary(out: &mut Vec<i32>, m: &str, ops: &Vec<i32>, err: &mut Vec<String>) -> i32 {
+    if asm_check_nops(ops, 1, &mut *err) == 0 {
+        return 0;
+    }
+    let mut ext = 0;
+    if m == "dec" {
+        ext = 1;
+    } else if m == "neg" {
+        ext = 3;
+    } else if m == "not" {
+        ext = 2;
+    }
+    let mut opcode = 247;
+    let mut opcode8 = 246;
+    if m == "inc" || m == "dec" {
+        opcode = 255;
+        opcode8 = 254;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_REG {
+        let code = asm_op_a(ops, 0);
+        let width = asm_op_b(ops, 0);
+        if width == 8 {
+            asm_group_reg(&mut *out, opcode8, -1, 0, 0, ext, code);
+        } else {
+            let mut w = 0;
+            if width == 64 {
+                w = 1;
+            }
+            let mut p66 = 0;
+            if width == 16 {
+                p66 = 1;
+            }
+            asm_group_reg(&mut *out, opcode, -1, w, p66, ext, code);
+        }
+        return 1;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_MEM {
+        // Default to 64-bit for a bare memory operand.
+        asm_group_mem(&mut *out, opcode, -1, 1, 0, ext, ops, 0);
+        return 1;
+    }
+    err.push(format!("instruction '{}' needs a register or memory operand", m));
+    return 0;
+}
+
+pub fn asm_encode_muldiv(out: &mut Vec<i32>, m: &str, ops: &Vec<i32>, err: &mut Vec<String>) -> i32 {
+    if m == "imul" {
+        let n = asm_op_count(ops);
+        if n == 2 {
+            // `imul reg, imm` is the 3-operand form with the
+            // destination as its own source.
+            if asm_op_kind(ops, 0) == ASMOP_REG && asm_op_kind(ops, 1) == ASMOP_IMM {
+                let d = asm_op_a(ops, 0);
+                let dw = asm_op_b(ops, 0);
+                let v = asm_op_a(ops, 1);
+                let mut w = 0;
+                if dw == 64 {
+                    w = 1;
+                }
+                let mut p66 = 0;
+                if dw == 16 {
+                    p66 = 1;
+                }
+                if v >= -128 && v < 128 {
+                    asm_rr(&mut *out, 107, -1, w, p66, d, d);
+                    asm_b(&mut *out, v);
+                } else {
+                    asm_rr(&mut *out, 105, -1, w, p66, d, d);
+                    asm_u32(&mut *out, v);
+                }
+                return 1;
+            }
+            if asm_op_kind(ops, 0) == ASMOP_REG && asm_op_kind(ops, 1) == ASMOP_REG {
+                let d = asm_op_a(ops, 0);
+                let dw = asm_op_b(ops, 0);
+                let s = asm_op_a(ops, 1);
+                let mut w = 0;
+                if dw == 64 {
+                    w = 1;
+                }
+                let mut p66 = 0;
+                if dw == 16 {
+                    p66 = 1;
+                }
+                asm_rr(&mut *out, 15, 175, w, p66, d, s);
+                return 1;
+            }
+            if asm_op_kind(ops, 0) == ASMOP_REG && asm_op_kind(ops, 1) == ASMOP_MEM {
+                let d = asm_op_a(ops, 0);
+                let dw = asm_op_b(ops, 0);
+                let mut w = 0;
+                if dw == 64 {
+                    w = 1;
+                }
+                let mut p66 = 0;
+                if dw == 16 {
+                    p66 = 1;
+                }
+                asm_rm_op(&mut *out, 15, 175, w, p66, d, ops, 1);
+                return 1;
+            }
+            err.push(String::from("instruction 'imul' needs two registers or a register and memory"));
+            return 0;
+        }
+        if n == 3 {
+            let mut d_out: Vec<i32> = Vec::new();
+            if asm_require_reg(ops, 0, m, &mut d_out, &mut *err) == 0 {
+                return 0;
+            }
+            if asm_op_kind(ops, 2) != ASMOP_IMM {
+                err.push(String::from("the third operand of 'imul' must be an immediate"));
+                return 0;
+            }
+            let dcode = d_out[0];
+            let dwidth = d_out[1];
+            let v = asm_op_a(ops, 2);
+            let mut w = 0;
+            if dwidth == 64 {
+                w = 1;
+            }
+            let mut p66 = 0;
+            if dwidth == 16 {
+                p66 = 1;
+            }
+            if asm_op_kind(ops, 1) == ASMOP_REG {
+                let s = asm_op_a(ops, 1);
+                if v >= -128 && v < 128 {
+                    asm_rr(&mut *out, 107, -1, w, p66, dcode, s);
+                    asm_b(&mut *out, v);
+                } else {
+                    asm_rr(&mut *out, 105, -1, w, p66, dcode, s);
+                    asm_u32(&mut *out, v);
+                }
+                return 1;
+            }
+            if asm_op_kind(ops, 1) == ASMOP_MEM {
+                if v >= -128 && v < 128 {
+                    asm_rm_op(&mut *out, 107, -1, w, p66, dcode, ops, 1);
+                    asm_b(&mut *out, v);
+                } else {
+                    asm_rm_op(&mut *out, 105, -1, w, p66, dcode, ops, 1);
+                    asm_u32(&mut *out, v);
+                }
+                return 1;
+            }
+            err.push(String::from("instruction 'imul' needs a register or memory second operand"));
+            return 0;
+        }
+        err.push(String::from("instruction 'imul' takes 2 or 3 operands"));
+        return 0;
+    }
+    // `mul` / `div` / `idiv`: one operand.
+    if asm_check_nops(ops, 1, &mut *err) == 0 {
+        return 0;
+    }
+    let mut ext = 4;
+    if m == "div" {
+        ext = 6;
+    } else if m == "idiv" {
+        ext = 7;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_REG {
+        let code = asm_op_a(ops, 0);
+        let width = asm_op_b(ops, 0);
+        if width == 8 {
+            asm_group_reg(&mut *out, 246, -1, 0, 0, ext, code);
+        } else {
+            let mut w = 0;
+            if width == 64 {
+                w = 1;
+            }
+            let mut p66 = 0;
+            if width == 16 {
+                p66 = 1;
+            }
+            asm_group_reg(&mut *out, 247, -1, w, p66, ext, code);
+        }
+        return 1;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_MEM {
+        asm_group_mem(&mut *out, 247, -1, 1, 0, ext, ops, 0);
+        return 1;
+    }
+    err.push(format!("instruction '{}' needs a register or memory operand", m));
+    return 0;
+}
+
+pub fn asm_encode_shift(out: &mut Vec<i32>, m: &str, ops: &Vec<i32>, err: &mut Vec<String>) -> i32 {
+    if asm_check_nops(ops, 2, &mut *err) == 0 {
+        return 0;
+    }
+    let mut ext = 4;
+    if m == "rol" {
+        ext = 0;
+    } else if m == "ror" {
+        ext = 1;
+    } else if m == "shr" {
+        ext = 5;
+    } else if m == "sar" {
+        ext = 7;
+    }
+    let mut by_cl = 0;
+    if asm_op_kind(ops, 1) == ASMOP_REG && asm_op_a(ops, 1) == 1 && asm_op_b(ops, 1) == 8 {
+        by_cl = 1;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_REG {
+        let code = asm_op_a(ops, 0);
+        let width = asm_op_b(ops, 0);
+        if width == 8 {
+            if by_cl == 1 {
+                asm_group_reg(&mut *out, 210, -1, 0, 0, ext, code);
+            } else if asm_op_kind(ops, 1) == ASMOP_IMM {
+                asm_group_reg(&mut *out, 192, -1, 0, 0, ext, code);
+                asm_b(&mut *out, asm_op_a(ops, 1));
+            } else {
+                err.push(format!("instruction '{}' takes an immediate or `cl` as its second operand", m));
+                return 0;
+            }
+        } else {
+            let mut w = 0;
+            if width == 64 {
+                w = 1;
+            }
+            let mut p66 = 0;
+            if width == 16 {
+                p66 = 1;
+            }
+            if by_cl == 1 {
+                asm_group_reg(&mut *out, 211, -1, w, p66, ext, code);
+            } else if asm_op_kind(ops, 1) == ASMOP_IMM {
+                asm_group_reg(&mut *out, 193, -1, w, p66, ext, code);
+                asm_b(&mut *out, asm_op_a(ops, 1));
+            } else {
+                err.push(format!("instruction '{}' takes an immediate or `cl` as its second operand", m));
+                return 0;
+            }
+        }
+        return 1;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_MEM {
+        if by_cl == 1 {
+            asm_group_mem(&mut *out, 211, -1, 1, 0, ext, ops, 0);
+        } else if asm_op_kind(ops, 1) == ASMOP_IMM {
+            asm_group_mem(&mut *out, 193, -1, 1, 0, ext, ops, 0);
+            asm_b(&mut *out, asm_op_a(ops, 1));
+        } else {
+            err.push(format!("instruction '{}' takes an immediate or `cl` as its second operand", m));
+            return 0;
+        }
+        return 1;
+    }
+    err.push(format!("instruction '{}' needs a register or memory destination", m));
+    return 0;
+}
+
+// `cc` is -1 for an unconditional `jmp`, else the second
+// byte of the `0F cc` conditional jump.
+pub fn asm_encode_jmp(out: &mut Vec<i32>, fpos: &mut Vec<i32>, flab: &mut Vec<i32>, ffwd: &mut Vec<i32>, ops: &Vec<i32>, cc: i32, err: &mut Vec<String>) -> i32 {
+    if asm_check_nops(ops, 1, &mut *err) == 0 {
+        return 0;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_LABEL {
+        if cc < 0 {
+            asm_b(&mut *out, 233);
+        } else {
+            asm_bytes(&mut *out, 15, cc);
+        }
+        fpos.push(out.len());
+        flab.push(asm_op_a(ops, 0));
+        ffwd.push(asm_op_b(ops, 0));
+        asm_u32(&mut *out, 0);
+        return 1;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_REG {
+        if cc >= 0 {
+            err.push(String::from("a conditional jump needs a label, not a register"));
+            return 0;
+        }
+        asm_group_reg(&mut *out, 255, -1, 0, 0, 4, asm_op_a(ops, 0));
+        return 1;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_MEM {
+        if cc >= 0 {
+            err.push(String::from("a conditional jump needs a label, not a memory operand"));
+            return 0;
+        }
+        asm_group_mem(&mut *out, 255, -1, 0, 0, 4, ops, 0);
+        return 1;
+    }
+    err.push(String::from("a jump needs a local label (`1f`/`1b`), a register or a memory operand"));
+    return 0;
+}
+
+pub fn asm_encode_call(out: &mut Vec<i32>, fpos: &mut Vec<i32>, flab: &mut Vec<i32>, ffwd: &mut Vec<i32>, ops: &Vec<i32>, err: &mut Vec<String>) -> i32 {
+    if asm_check_nops(ops, 1, &mut *err) == 0 {
+        return 0;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_LABEL {
+        asm_b(&mut *out, 232);
+        fpos.push(out.len());
+        flab.push(asm_op_a(ops, 0));
+        ffwd.push(asm_op_b(ops, 0));
+        asm_u32(&mut *out, 0);
+        return 1;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_REG {
+        asm_group_reg(&mut *out, 255, -1, 0, 0, 2, asm_op_a(ops, 0));
+        return 1;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_MEM {
+        asm_group_mem(&mut *out, 255, -1, 0, 0, 2, ops, 0);
+        return 1;
+    }
+    err.push(String::from("a call needs a local label (`1f`/`1b`), a register or a memory operand"));
+    return 0;
+}
+
+pub fn asm_encode_push_pop(out: &mut Vec<i32>, m: &str, ops: &Vec<i32>, err: &mut Vec<String>) -> i32 {
+    if asm_check_nops(ops, 1, &mut *err) == 0 {
+        return 0;
+    }
+    let is_push = m == "push";
+    if asm_op_kind(ops, 0) == ASMOP_REG {
+        let code = asm_op_a(ops, 0);
+        let width = asm_op_b(ops, 0);
+        if width != 64 {
+            err.push(format!("instruction '{}' needs a 64-bit register", m));
+            return 0;
+        }
+        if code >= 8 {
+            asm_b(&mut *out, 65);
+        }
+        if is_push {
+            asm_b(&mut *out, 80 + (code & 7));
+        } else {
+            asm_b(&mut *out, 88 + (code & 7));
+        }
+        return 1;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_MEM {
+        // push/pop mem: FF /6 /0 (64-bit operand).
+        let mut ext = 0;
+        if is_push {
+            ext = 6;
+        }
+        asm_group_mem(&mut *out, 255, -1, 1, 0, ext, ops, 0);
+        return 1;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_IMM {
+        if !is_push {
+            err.push(String::from("instruction 'pop' does not take an immediate"));
+            return 0;
+        }
+        let v = asm_op_a(ops, 0);
+        if v >= -128 && v < 128 {
+            asm_b(&mut *out, 106);
+            asm_b(&mut *out, v);
+        } else {
+            asm_b(&mut *out, 104);
+            asm_u32(&mut *out, v);
+        }
+        return 1;
+    }
+    err.push(format!("instruction '{}' needs a register, memory or (push) immediate operand", m));
+    return 0;
+}
+
+pub fn asm_encode_in_out(out: &mut Vec<i32>, m: &str, ops: &Vec<i32>, err: &mut Vec<String>) -> i32 {
+    if asm_check_nops(ops, 2, &mut *err) == 0 {
+        return 0;
+    }
+    // `in al, dx` / `in ax, dx` / `in eax, dx` and immediates;
+    // `out dx, al` / `out dx, ax` / `out dx, eax` and immediates.
+    if m == "in" {
+        if asm_op_kind(ops, 0) != ASMOP_REG || asm_op_a(ops, 0) != 0 {
+            err.push(String::from("instruction 'in' needs `al`, `ax` or `eax` as its first operand"));
+            return 0;
+        }
+        let width = asm_op_b(ops, 0);
+        if asm_op_kind(ops, 1) == ASMOP_REG && asm_op_a(ops, 1) == 2 && asm_op_b(ops, 1) == 16 {
+            if width == 8 {
+                asm_b(&mut *out, 236);
+            } else if width == 16 {
+                asm_bytes(&mut *out, 102, 237);
+            } else {
+                asm_b(&mut *out, 237);
+            }
+            return 1;
+        }
+        if asm_op_kind(ops, 1) == ASMOP_IMM {
+            let v = asm_op_a(ops, 1);
+            if v < 0 || v > 255 {
+                err.push(String::from("the port of 'in' must fit in 8 bits"));
+                return 0;
+            }
+            if width == 8 {
+                asm_b(&mut *out, 228);
+                asm_b(&mut *out, v);
+            } else if width == 16 {
+                asm_bytes(&mut *out, 102, 229);
+                asm_b(&mut *out, v);
+            } else {
+                asm_b(&mut *out, 229);
+                asm_b(&mut *out, v);
+            }
+            return 1;
+        }
+        err.push(String::from("instruction 'in' needs `dx` or an 8-bit port as its second operand"));
+        return 0;
+    }
+    if asm_op_kind(ops, 1) != ASMOP_REG || asm_op_a(ops, 1) != 0 {
+        err.push(String::from("instruction 'out' needs `al`, `ax` or `eax` as its second operand"));
+        return 0;
+    }
+    let width = asm_op_b(ops, 1);
+    if asm_op_kind(ops, 0) == ASMOP_REG && asm_op_a(ops, 0) == 2 && asm_op_b(ops, 0) == 16 {
+        if width == 8 {
+            asm_b(&mut *out, 238);
+        } else if width == 16 {
+            asm_bytes(&mut *out, 102, 239);
+        } else {
+            asm_b(&mut *out, 239);
+        }
+        return 1;
+    }
+    if asm_op_kind(ops, 0) == ASMOP_IMM {
+        let v = asm_op_a(ops, 0);
+        if v < 0 || v > 255 {
+            err.push(String::from("the port of 'out' must fit in 8 bits"));
+            return 0;
+        }
+        if width == 8 {
+            asm_b(&mut *out, 230);
+            asm_b(&mut *out, v);
+        } else if width == 16 {
+            asm_bytes(&mut *out, 102, 231);
+            asm_b(&mut *out, v);
+        } else {
+            asm_b(&mut *out, 231);
+            asm_b(&mut *out, v);
+        }
+        return 1;
+    }
+    err.push(String::from("instruction 'out' needs `dx` or an 8-bit port as its first operand"));
+    return 0;
+}
+
+// Encode a whole template (lines separated by `;` or
+// newlines) and resolve its local labels. The encoded bytes
+// are appended to `out`. Mirrors `encode_template`.
+pub fn asm_encode_template(out: &mut Vec<i32>, template: &str, err: &mut Vec<String>) -> i32 {
+    let mut text = String::from("");
+    let mut i = 0;
+    while i < template.len() {
+        let c = template[i];
+        if c == '\n' {
+            text.push(';');
+        } else {
+            text.push(c);
+        }
+        i += 1;
+    }
+    let mut lnum: Vec<i32> = Vec::new();
+    let mut loff: Vec<i32> = Vec::new();
+    let mut fpos: Vec<i32> = Vec::new();
+    let mut flab: Vec<i32> = Vec::new();
+    let mut ffwd: Vec<i32> = Vec::new();
+    let chunks = text.split(";");
+    let mut ci = 0;
+    while ci < chunks.len() {
+        let mut ops: Vec<i32> = Vec::new();
+        let mut meta: Vec<i32> = Vec::new();
+        let mut mnem: Vec<String> = Vec::new();
+        let r = asm_parse_line(&chunks[ci], &mut ops, &mut meta, &mut mnem, &mut *err);
+        if r == 0 {
+            return 0;
+        }
+        if r == 1 {
+            if asm_encode_line(&mut *out, &mut lnum, &mut loff, &mut fpos, &mut flab, &mut ffwd, meta[0], &mnem[0], &ops, meta[1], &mut *err) == 0 {
+                return 0;
+            }
+        }
+        ci += 1;
+    }
+    // Resolve local-label fixups.
+    let mut fi = 0;
+    while fi < fpos.len() {
+        let pos = fpos[fi];
+        let label = flab[fi];
+        let fwd = ffwd[fi];
+        let mut any = 0;
+        let mut di = 0;
+        while di < lnum.len() {
+            if lnum[di] == label {
+                any = 1;
+            }
+            di += 1;
+        }
+        if any == 0 {
+            err.push(format!("asm! jumps to label {} which is never defined", label));
+            return 0;
+        }
+        let mut target = -1;
+        if fwd == 1 {
+            // The next definition after the fixup.
+            let mut dj = 0;
+            while dj < lnum.len() {
+                if lnum[dj] == label && loff[dj] > pos {
+                    target = loff[dj];
+                    break;
+                }
+                dj += 1;
+            }
+            if target < 0 {
+                err.push(format!("asm! jumps to label {}f which is never defined after the jump", label));
+                return 0;
+            }
+        } else {
+            let mut dj = lnum.len() - 1;
+            while dj >= 0 {
+                if lnum[dj] == label && loff[dj] < pos {
+                    target = loff[dj];
+                    break;
+                }
+                dj -= 1;
+            }
+            if target < 0 {
+                err.push(format!("asm! jumps to label {}b which is never defined before the jump", label));
+                return 0;
+            }
+        }
+        let rel = target - (pos + 4);
+        out[pos] = rel & 255;
+        out[pos + 1] = (rel >> 8) & 255;
+        out[pos + 2] = (rel >> 16) & 255;
+        out[pos + 3] = (rel >> 24) & 255;
+        fi += 1;
+    }
+    return 1;
+}
+
+// ---------- top level: one `asm!` block ----------
+
+// Emit one `asm!` block (docs/design/V3.1.md §5). Operand values are
+// moved into their registers first, the template is encoded
+// with the whitelist encoder, then `out`/`inout` values are
+// stored back through their place addresses.
+//
+// `ich[lst .. lst + llen]` holds one quad per operand —
+// (kind, reg asm_strs idx or -1, temp, const_val) — followed
+// by the option asm_strs indices. Operand kinds: 0=in, 1=out,
+// 2=inout, 3=const. `tmpl` is the template's asm_strs index,
+// `nops` the operand count, `nopts` the option count
+// (options are validated by the type checker and ignored
+// here, as in Rust's `emit_asm_block`).
+//
+// Spill rule (§5.4): locals always live in stack slots in
+// this emitter, so no spill is needed around the block.
+//
+// Returns 1 on success, 0 on error (message in `cerr`).
+// Mirrors `Emitter::emit_asm_block` in `src/elf.rs`.
+pub fn codegen_emit_asm(code: &mut Vec<i32>, strs: &Vec<String>, ich: &Vec<i32>, lst: i32, llen: i32, tmpl: i32, nops: i32, nopts: i32, cerr: &mut Vec<String>) -> i32 {
+    let _ = llen;
+    let _ = nopts;
+    // Resolve each operand to a register (code, width, subst).
+    let pool: Vec<i32> = vec![0, 1, 2, 3, 6, 7, 8, 9];
+    let mut used: Vec<i32> = Vec::new();
+    let mut codes: Vec<i32> = Vec::new();
+    let mut widths: Vec<i32> = Vec::new();
+    let mut substs: Vec<String> = Vec::new();
+    let mut oi = 0;
+    while oi < nops {
+        let q = lst + oi * 4;
+        let kind = ich[q];
+        let reg_idx = ich[q + 1];
+        let temp = ich[q + 2];
+        let const_val = ich[q + 3];
+        let _ = temp;
+        let _ = const_val;
+        if kind == 3 {
+            codes.push(-1);
+            widths.push(0);
+            substs.push(format!("{}", const_val));
+            oi += 1;
+            continue;
+        }
+        if reg_idx >= 0 {
+            let name = strs[reg_idx].clone();
+            let lower = name.to_lowercase();
+            let reg = asm_reg_lookup(&lower);
+            if reg < 0 {
+                cerr.push(format!("asm! uses unknown register '{}'", name));
+                return 0;
+            }
+            let code = asm_reg_code(reg);
+            if code == 4 {
+                // `rsp`/`rip` are rejected by the type checker;
+                // this is defence in depth.
+                cerr.push(String::from("asm! may not use rsp or rip as an operand register"));
+                return 0;
+            }
+            used.push(code);
+            codes.push(code);
+            widths.push(asm_reg_width(reg));
+            substs.push(name);
+        } else {
+            let mut found = -1;
+            let mut pi = 0;
+            while pi < pool.len() {
+                let c = pool[pi];
+                let mut taken = 0;
+                let mut ui = 0;
+                while ui < used.len() {
+                    if used[ui] == c {
+                        taken = 1;
+                    }
+                    ui += 1;
+                }
+                if taken == 0 {
+                    found = c;
+                    break;
+                }
+                pi += 1;
+            }
+            if found < 0 {
+                cerr.push(String::from("asm! needs more registers than are available"));
+                return 0;
+            }
+            used.push(found);
+            codes.push(found);
+            widths.push(64);
+            substs.push(asm_reg64_name(found));
+        }
+        oi += 1;
+    }
+    // Scratch registers for the out-stores: two registers no
+    // operand uses (never rsp/rbp).
+    let scratch_pool: Vec<i32> = vec![10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 6, 7, 8, 9];
+    let mut scratch: Vec<i32> = Vec::new();
+    let mut si = 0;
+    while si < scratch_pool.len() && scratch.len() < 2 {
+        let c = scratch_pool[si];
+        let mut taken = 0;
+        let mut ui = 0;
+        while ui < used.len() {
+            if used[ui] == c {
+                taken = 1;
+            }
+            ui += 1;
+        }
+        if taken == 0 {
+            scratch.push(c);
+        }
+        si += 1;
+    }
+    if scratch.len() < 2 {
+        cerr.push(String::from("asm! needs more registers than are available"));
+        return 0;
+    }
+    let scratch_addr = scratch[0];
+    let scratch_val = scratch[1];
+    // Move `in` / `inout` values into their registers.
+    let mut mi = 0;
+    while mi < nops {
+        let q = lst + mi * 4;
+        let kind = ich[q];
+        let temp = ich[q + 2];
+        if kind == 0 {
+            x86_mov_slot_to_reg(&mut *code, temp, codes[mi]);
+        } else if kind == 2 {
+            x86_mov_slot_to_reg(&mut *code, temp, scratch_addr);
+            x86_load_mem_to_reg(&mut *code, scratch_addr, codes[mi], widths[mi]);
+        }
+        mi += 1;
+    }
+    // Substitute placeholders and encode the template.
+    let mut sub_out: Vec<String> = Vec::new();
+    let mut sub_err: Vec<String> = Vec::new();
+    if asm_substitute(&strs[tmpl], &substs, &mut sub_out, &mut sub_err) == 0 {
+        cerr.push(sub_err[0].clone());
+        return 0;
+    }
+    let mut enc_err: Vec<String> = Vec::new();
+    let mut bytes: Vec<i32> = Vec::new();
+    if asm_encode_template(&mut bytes, &sub_out[0], &mut enc_err) == 0 {
+        cerr.push(enc_err[0].clone());
+        return 0;
+    }
+    let mut bi = 0;
+    while bi < bytes.len() {
+        code.push(bytes[bi]);
+        bi += 1;
+    }
+    // Store `out` / `inout` values back through their places.
+    let mut wi = 0;
+    while wi < nops {
+        let q = lst + wi * 4;
+        let kind = ich[q];
+        let temp = ich[q + 2];
+        if kind == 1 || kind == 2 {
+            // Copy the register value aside first (the address
+            // load must not clobber it).
+            x86_mov_reg_to_reg(&mut *code, scratch_val, codes[wi], widths[wi]);
+            x86_mov_slot_to_reg(&mut *code, temp, scratch_addr);
+            x86_store_reg_to_mem(&mut *code, scratch_addr, scratch_val, widths[wi]);
+        }
+        wi += 1;
+    }
+    return 1;
+}

@@ -72,13 +72,13 @@ Phases 2–8, all in one day:
   constant folding of integer literals in the IR (division/modulo by
   zero is never folded, so the runtime panic still fires).
 
-Version bumped to **1.0.0** (`Cargo.toml`, `SPEC.md` v1.0). README
+Version bumped to **1.0.0** (`Cargo.toml`, `docs/SPEC.md` v1.0). README
 verified from a clean shell.
 
 ### v1.0 + bootstrap gap-fill (B0a–B0c, 2026-12-08)
 
 The Rust compiler gained the features the Ferra rewrite needs
-(`BOOTSTRAP.md` appendices B0a–B0c; `cargo test` grew 153 → 175):
+(`docs/self-hosting/BOOTSTRAP.md` appendices B0a–B0c; `cargo test` grew 153 → 175):
 
 - **B0a — struct / enum / tuple codegen:** multi-slot stack layout
   (fields in declaration order, no padding), struct args by pointer,
@@ -122,7 +122,7 @@ miscompiling): no floats in codegen, no raw pointers even in
 `unsafe`, no traits, no generic methods, no `impl` on structs/enums,
 no `Vec<Vec<T>>` / `Vec<Box<T>>` / `Box<String>`, no `&mut` slices,
 no closures / function pointers / iterators, Linux x86-64 only.
-See `README.md` ("What v1.0 does NOT support") and `SPEC.md` for the
+See `README.md` ("What v1.0 does NOT support") and `docs/SPEC.md` for the
 full list.
 
 ## 3. Verified numbers (2026-12-09, release build)
@@ -175,7 +175,7 @@ git push origin v1.0.0
 cp target/release/ferra ferra-1.0.0-linux-x86_64
 #    then upload ferra-1.0.0-linux-x86_64 as a release asset in the
 #    GitHub release UI (or: gh release create v1.0.0 ferra-1.0.0-linux-x86_64
-#    --title "Ferra v1.0.0" --notes-file RELEASE-v1.0.md)
+#    --title "Ferra v1.0.0" --notes-file docs/releases/RELEASE-v1.0.md)
 ```
 
 Notes:
@@ -190,7 +190,7 @@ Notes:
   **not** pushed to GitHub — upload `ferra-logo-final.png` manually
   if the release page should show it.
 - After publishing, the next step is v1.1 (the B0 gap-fill work in
-  `BOOTSTRAP.md` §3 is the roadmap: struct/enum codegen is done in
+  `docs/self-hosting/BOOTSTRAP.md` §3 is the roadmap: struct/enum codegen is done in
   B0a–B0c; remaining B0 items are the Ferra-side compiler polish).
 
 ## 5. Intro post — draft

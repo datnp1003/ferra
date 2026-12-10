@@ -1,4 +1,4 @@
-# Ferra Step 2 — Port v1.1 into the Ferra-written compiler (PORT-V1.1.md)
+# Ferra Step 2 — Port v1.1 into the Ferra-written compiler (docs/self-hosting/PORT-V1.1.md)
 
 > Base lineage: `ferra-src-clean/` (clean rebuild). `ferra-src/`
 > compiler code untouched; only test fixtures added under
@@ -21,7 +21,7 @@
 - `cargo test`: 190 passed, 0 failed.
 - Rust compiler gates: `tests/fib.fer` = 55, `examples/wc.fer` = `4 13 75`,
   `tests/traits.fer` = `21, (3, 4), 42, (6, 8), 42, (2, 4), HELLO, 2, 10`,
-  `tests/floats.fer` runs correctly (see V1.1-WORKLOG.md).
+  `tests/floats.fer` runs correctly (see docs/design/V1.1-WORKLOG.md).
 - `ferra-src-clean/clean-stage2` (v1.0 code) rejects all four v1.1 tests:
   - `tests/traits.fer`: `error: expected '>', found ':' at tests/traits.fer:67:13`
   - `tests/floats.fer`: `error: type 'f64' has no method 'to_string()'`
