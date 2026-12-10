@@ -1,7 +1,7 @@
 # Ferra — Project Plan
 
 Living plan for the Ferra programming language. All docs in English.
-Updated: 2026-12-10. Current version: **2.1.0** (SPEC v2.1).
+Updated: 2026-12-10. Current version: **3.0.0** (SPEC v3.0).
 
 ## What Ferra is
 
@@ -12,13 +12,18 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
 ## Verified state (2026-12-10)
 
+- **v3.0.0 released 2026-12-10** (`docs/releases/RELEASE-v3.0.0.md`): Docker
+  rust:latest on a fresh clone, `cargo test` 431/431 (415 + 7 + 9), all gates
+  green, port-stage2 == port-stage3 (3,518,839 bytes, `ferra 3.0.0`), binary
+  `ferra-3.0.0-linux-x86_64` SHA-256 `155ec334…b538b9c8`.
+
 - `cargo test`: **411/411 pass** in the unit binary + 7/7 in
   `tests/http_e2e.rs` + 9/9 in `tests/lsp_sessions.rs` (427
   total, measured 2026-12-10; the unit-binary count includes
   tests added by parallel coordinators since the 383 baseline:
   LSP/formatter port, macOS ARM64, plus the two
   `e2e_threads_alloc` tests from the allocator-lock fix)
-- `ferra --version`: `ferra 2.1.0`
+- `ferra --version`: `ferra 3.0.0`
 - HTTP library + example server (docs/design/NET.md §2 + §3, 2026-12-10,
   unreleased): Ferra package `packages/http/` — `Request` /
   `Response` structs (`HashMap<String, String>` headers,
@@ -348,7 +353,8 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
    2026-12-09 and macOS aarch64 done structurally 2026-12-10,
    execution on a real Mac still unverified — Dat's step)
 4. v2.0 — package manager (done; LSP/formatter done, 338/338)
-5. v2.1.0 — version bump only (done; release v2.1.0 prepared, not published)
+5. v2.1.0 — version bump only (done; superseded by v3.0.0)
+6. v3.0.0 — std::net, HTTP library, macOS ARM64, fmt/lsp port (done; released 2026-12-10, `docs/releases/RELEASE-v3.0.0.md`)
 5. Libraries (separate, grouped in a monorepo): GUI, web server, network, game
    — network: `std::net` §1 done (2026-12-10, unreleased); HTTP
    library + example server (docs/design/NET.md §2) done 2026-12-10

@@ -1,6 +1,6 @@
 # Ferra — Frequently Asked Questions
 
-> Status: 2026-12-10, Ferra **2.1.0**, `cargo test` **338/338**.
+> Status: 2026-12-10, Ferra **3.0.0**, `cargo test` **431/431**.
 > This page answers questions from the verified state of the project
 > only. Every section has a **Shipped / Not yet** table: "shipped"
 > means it is implemented and measured in this repository; "not yet"
@@ -74,7 +74,7 @@ other toolchain: it is a static ELF, so download it and run it.
 3. Check it works:
 
 ```sh
-ferra --version   # ferra 2.1.0
+ferra --version   # ferra 3.0.0
 ferra --help
 ```
 
