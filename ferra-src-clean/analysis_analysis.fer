@@ -1,0 +1,2715 @@
+// analysis/analysis.fer
+//
+// The symbol index for `ferra lsp` (LSP-FMT.md §2.5–§2.6,
+// §3.3, PORT-LSP-FMT.md G15–G16).
+//
+// DESIGN — AST WALK, NOT CHECKER RECORDING: the Rust server
+// builds its index from `ProgramInfo.locals` / `method_calls`
+// recorded by the checker (G15). The Ferra port does NOT
+// change the checker. Instead it walks the merged
+// (unexpanded) program's AST arena — every node already
+// carries its span — and pairs each local declaration with
+// its checker-resolved type through
+// `tc_info_var_ty_by_ordinal`, visiting declarations in
+// exactly the checker's order (parameters first, then body
+// statements in AST order; `let` values before their
+// binding, `for` variables after the iterator, match
+// bindings before the arm body; one scope deeper per block).
+// Method-call receiver types come from the same walk: the
+// receiver is an identifier, `self`, or a field path, and
+// its type is read off the locals collected so far (or the
+// enclosing `impl` target / a struct field type). Uses
+// themselves need no table: resolution starts from the word
+// under the cursor in the document text, exactly like the
+// Rust server's `word_at`.
+//
+// What this loses against the Rust server (documented, not
+// silent): a method call on a non-identifier receiver
+// (`f().len()`, `v[0].push(...)`) has no recorded receiver
+// type, so hover/definition/completion on it return
+// nothing — the server never guesses a method list. Local
+// types come from the checker's per-function declaration
+// order, so a local whose declaration the walk pairs with
+// the wrong ordinal (a walk/checker order drift) would show
+// the wrong type; the walk order is verified against
+// `types_typecheck.fer` and covered by the e2e harness.
+//
+// Positions are byte columns, like the Ferra lexer (the
+// lexer indexes source text by byte, not by Unicode scalar
+// — see `lexer_lexer.fer`). For ASCII source, byte columns
+// and editor columns coincide.
+
+mod ast_ast;
+mod modules_loader;
+mod types_typecheck;
+
+// ---------- symbol kinds ----------
+
+pub const ANALYSIS_SYM_FN: i32 = 0;
+pub const ANALYSIS_SYM_STRUCT: i32 = 1;
+pub const ANALYSIS_SYM_ENUM: i32 = 2;
+pub const ANALYSIS_SYM_TRAIT: i32 = 3;
+pub const ANALYSIS_SYM_CONST: i32 = 4;
+pub const ANALYSIS_SYM_METHOD: i32 = 5;
+pub const ANALYSIS_SYM_MODULE: i32 = 6;
+
+// ---------- the index ----------
+
+// Flat parallel vecs (the same layout decision as the AST
+// arena and the JSON arena). The index is built once per
+// successful check and is read-only afterwards.
+pub struct Analysis {
+    sym_names: Vec<String>,
+    sym_qualified: Vec<String>,
+    sym_kinds: Vec<i32>,
+    sym_files: Vec<String>,
+    sym_lines: Vec<i32>,
+    sym_cols: Vec<i32>,
+    sym_details: Vec<String>,
+    sym_packages: Vec<String>,
+    sym_is_pub: Vec<i32>,
+    sym_modules: Vec<String>,
+    sym_receivers: Vec<String>,
+    sym_traits: Vec<String>,
+    sym_target_files: Vec<String>,
+    fld_syms: Vec<i32>,
+    fld_names: Vec<String>,
+    fld_tys: Vec<String>,
+    var_syms: Vec<i32>,
+    var_names: Vec<String>,
+    var_nfields: Vec<i32>,
+    loc_names: Vec<String>,
+    loc_files: Vec<String>,
+    loc_lines: Vec<i32>,
+    loc_cols: Vec<i32>,
+    loc_tys: Vec<String>,
+    loc_fn_lines: Vec<i32>,
+    loc_depths: Vec<i32>,
+    loc_mutables: Vec<i32>,
+    loc_is_params: Vec<i32>,
+    mc_methods: Vec<String>,
+    mc_files: Vec<String>,
+    mc_lines: Vec<i32>,
+    mc_recv_paths: Vec<String>,
+    fn_files: Vec<String>,
+    fn_lines: Vec<i32>,
+    impl_files: Vec<String>,
+    impl_lines: Vec<i32>,
+    impl_end_lines: Vec<i32>,
+    impl_targets: Vec<String>,
+    pkg_norms: Vec<String>,
+    pkg_origs: Vec<String>,
+    disp_keys: Vec<String>,
+    disp_names: Vec<String>,
+}
+
+// The word under a cursor: the maximal `[A-Za-z0-9_]` run
+// containing it, with 1-based start/end columns (end
+// exclusive) on `line`. (`analysis_param_pos` reuses it for
+// a word found while scanning forward across lines.)
+pub struct AnalysisWord {
+    found: bool,
+    word: String,
+    line: i32,
+    start: i32,
+    end: i32,
+}
+
+// A resolution: what hover/definition show for a cursor.
+// `sym` is a symbol index or -1; `has_def` says whether a
+// jump target exists.
+pub struct AnalysisResolution {
+    found: bool,
+    sym: i32,
+    has_def: bool,
+    def_file: String,
+    def_line: i32,
+    def_col: i32,
+    detail: String,
+    has_detail: bool,
+}
+
+pub fn analysis_resolution_none() -> AnalysisResolution {
+    return AnalysisResolution { found: false, sym: -1, has_def: false, def_file: String::from(""), def_line: 0, def_col: 0, detail: String::from(""), has_detail: false };
+}
+
+fn analysis_resolution_new(sym: i32, has_def: bool, def_file: String, def_line: i32, def_col: i32, detail: String, has_detail: bool) -> AnalysisResolution {
+    return AnalysisResolution { found: true, sym: sym, has_def: has_def, def_file: def_file, def_line: def_line, def_col: def_col, detail: detail, has_detail: has_detail };
+}
+
+// ---------- small text helpers ----------
+
+pub fn analysis_is_word_char(c: char) -> bool {
+    if c >= 'a' && c <= 'z' {
+        return true;
+    }
+    if c >= 'A' && c <= 'Z' {
+        return true;
+    }
+    if c >= '0' && c <= '9' {
+        return true;
+    }
+    return c == '_';
+}
+
+// The text of line `line` (1-based) in `text`, without the
+// trailing newline; "" when the line does not exist.
+pub fn analysis_line_text(text: &str, line: i32) -> String {
+    // Single exit: the borrow checker is flow-insensitive,
+    // so `out` may only be moved once.
+    let mut out = String::from("");
+    let mut cur = 1;
+    let mut i = 0;
+    let mut done = false;
+    while i < text.len() && !done {
+        let c = text[i];
+        if cur == line {
+            if c == '\n' || c == '\r' {
+                done = true;
+            } else {
+                out.push(c);
+            }
+        } else if c == '\n' {
+            cur += 1;
+            if cur > line {
+                done = true;
+            }
+        }
+        i += 1;
+    }
+    let mut result = String::from("");
+    if done || cur == line {
+        result = out;
+    }
+    return result;
+}
+
+// The column (1-based) of the first whole-word occurrence of
+// `name` on `line` at or after byte column `from_col`, or
+// `from_col` when there is none. Name positions (item names,
+// `let` bindings, `for` variables) are found this way: the
+// AST node sits on the keyword, and the name is the next
+// whole word after it on the same line.
+pub fn analysis_word_col_on_line(text: &str, line: i32, from_col: i32, name: &str) -> i32 {
+    let lt = analysis_line_text(text, line);
+    if lt == "" {
+        return from_col;
+    }
+    let mut i = from_col - 1;
+    if i < 0 {
+        i = 0;
+    }
+    while i < lt.len() {
+        if analysis_word_starts_at(&lt, i, name) {
+            return i + 1;
+        }
+        i += 1;
+    }
+    return from_col;
+}
+
+// True when the word `name` starts at byte `i` of `line`
+// (whole-word on both sides).
+fn analysis_word_starts_at(line: &str, i: i32, name: &str) -> bool {
+    if i + name.len() > line.len() {
+        return false;
+    }
+    let mut j = 0;
+    while j < name.len() {
+        if line[i + j] != name[j] {
+            return false;
+        }
+        j += 1;
+    }
+    if i > 0 && analysis_is_word_char(line[i - 1]) {
+        return false;
+    }
+    let after = i + name.len();
+    if after < line.len() && analysis_is_word_char(line[after]) {
+        return false;
+    }
+    return true;
+}
+
+// The (line, col) of a parameter name: scan forward from
+// (`from_line`, `from_col`) for the whole word `name`,
+// stopping at the body's `{` or at the closing `)` of the
+// parameter list. Returns (from_line, 1) when not found.
+// Parameter lists may span lines, so this scans across them.
+fn analysis_param_pos(text: &str, from_line: i32, from_col: i32, name: &str) -> AnalysisWord {
+    let mut line = from_line;
+    let mut col = from_col;
+    let mut depth = 0;
+    let mut seen_paren = false;
+    let mut i = 0;
+    let n = text.len();
+    // Byte offset of (from_line, from_col): rescan from the
+    // start (files are small; clarity beats cleverness).
+    let mut off = 0;
+    let mut l = 1;
+    let mut c = 1;
+    while off < n && (l < from_line || (l == from_line && c < from_col)) {
+        if text[off] == '\n' {
+            l += 1;
+            c = 1;
+        } else {
+            c += 1;
+        }
+        off += 1;
+    }
+    i = off;
+    line = l;
+    col = c;
+    while i < n {
+        let ch = text[i];
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+            i += 1;
+            continue;
+        }
+        if ch == '(' {
+            depth += 1;
+            seen_paren = true;
+        } else if ch == ')' {
+            depth -= 1;
+            if seen_paren && depth == 0 {
+                return AnalysisWord { found: false, word: String::from(""), line: from_line, start: 1, end: 1 };
+            }
+        } else if ch == '{' {
+            return AnalysisWord { found: false, word: String::from(""), line: from_line, start: 1, end: 1 };
+        } else if analysis_is_word_char(ch) {
+            // Read the whole word starting here.
+            let mut w = String::from("");
+            let mut j = i;
+            while j < n && analysis_is_word_char(text[j]) && text[j] != '\n' {
+                w.push(text[j]);
+                j += 1;
+            }
+            if w == name {
+                let wlen = w.len();
+                return AnalysisWord { found: true, word: w, line: line, start: col, end: col + wlen };
+            }
+            // Skip past the word (the loop below advances by
+            // one byte per iteration; jump instead).
+            col += j - i;
+            i = j;
+            continue;
+        }
+        col += 1;
+        i += 1;
+    }
+    return AnalysisWord { found: false, word: String::from(""), line: from_line, start: 1, end: 1 };
+}
+
+// ---------- type spellings ----------
+
+// Demangle one type string against display names: every
+// word that is a mangled internal name
+// (`__ferra__app__Point`) becomes its last display segment
+// (`Point`). Builtin types pass through unchanged. The
+// free form works on the raw tables (used while building,
+// before any `Analysis` exists); `analysis_source_ty` is
+// the same operation on a built index.
+pub fn analysis_demangle_ty(keys: &Vec<String>, names: &Vec<String>, ty: &str) -> String {
+    let mut out = String::from("");
+    let mut word = String::from("");
+    let mut i = 0;
+    while i < ty.len() {
+        let c = ty[i];
+        if analysis_is_word_char(c) {
+            word.push(c);
+        } else {
+            if word != "" {
+                out.push_str(&analysis_demangle_word(keys, names, &word));
+                word = String::from("");
+            }
+            out.push(c);
+        }
+        i += 1;
+    }
+    if word != "" {
+        out.push_str(&analysis_demangle_word(keys, names, &word));
+    }
+    return out;
+}
+
+pub fn analysis_source_ty(a: &Analysis, ty: &str) -> String {
+    return analysis_demangle_ty(&a.disp_keys, &a.disp_names, ty);
+}
+
+fn analysis_demangle_word(keys: &Vec<String>, names: &Vec<String>, word: &str) -> String {
+    let mut i = 0;
+    while i < keys.len() {
+        if keys[i] == word {
+            let disp = format!("{}", names[i]);
+            // Last segment after `::`.
+            let mut last = 0;
+            let mut j = 0;
+            while j < disp.len() {
+                if disp[j] == ':' && j + 1 < disp.len() && disp[j + 1] == ':' {
+                    last = j + 2;
+                }
+                j += 1;
+            }
+            let mut out = String::from("");
+            let mut k = last;
+            while k < disp.len() {
+                out.push(disp[k]);
+                k += 1;
+            }
+            return out;
+        }
+        i += 1;
+    }
+    return format!("{}", word);
+}
+
+// The base type of a (possibly referenced / generic) type
+// string: `&mut Vec<i32>` -> `Vec`, `[i32]` -> `[i32]`.
+pub fn analysis_base_type(ty: &str) -> String {
+    let mut t = format!("{}", ty);
+    // Trim ASCII spaces.
+    t = analysis_trim(&t);
+    if t.starts_with("&mut ") {
+        let mut out = String::from("");
+        let mut i = 5;
+        while i < t.len() {
+            out.push(t[i]);
+            i += 1;
+        }
+        t = out;
+        t = analysis_trim(&t);
+    } else if t.starts_with("&") {
+        let mut out = String::from("");
+        let mut i = 1;
+        while i < t.len() {
+            out.push(t[i]);
+            i += 1;
+        }
+        t = out;
+        t = analysis_trim(&t);
+    }
+    // Single exit: `t` may only be moved once.
+    let mut result = String::from("");
+    if t.len() > 0 && t[0] == '[' {
+        result = t;
+    } else {
+        let mut out = String::from("");
+        let mut i = 0;
+        while i < t.len() && t[i] != '<' {
+            out.push(t[i]);
+            i += 1;
+        }
+        result = analysis_trim(&out);
+    }
+    return result;
+}
+
+fn analysis_trim(s: &str) -> String {
+    let mut a = 0;
+    let mut b = s.len();
+    while a < b && (s[a] == ' ' || s[a] == '\t') {
+        a += 1;
+    }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t') {
+        b -= 1;
+    }
+    let mut out = String::from("");
+    let mut i = a;
+    while i < b {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// The `n`-th generic argument of a type string
+// (`Vec<i32>` -> `i32`); "" when absent.
+pub fn analysis_generic_arg(ty: &str, n: i32) -> String {
+    let mut i = 0;
+    let mut depth = 0;
+    let mut arg = 0;
+    let mut cur = String::from("");
+    while i < ty.len() {
+        let c = ty[i];
+        if c == '<' {
+            if depth == 0 {
+                // Start of the argument list; reset.
+                cur = String::from("");
+                arg = 0;
+            } else {
+                cur.push(c);
+            }
+            depth += 1;
+        } else if c == '>' {
+            depth -= 1;
+            if depth == 0 {
+                if arg == n {
+                    return analysis_trim(&cur);
+                }
+                return String::from("");
+            }
+            cur.push(c);
+        } else if c == ',' && depth == 1 {
+            if arg == n {
+                return analysis_trim(&cur);
+            }
+            arg += 1;
+            cur = String::from("");
+        } else if depth >= 1 {
+            cur.push(c);
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+// The LSP completion kind for a symbol kind.
+pub fn analysis_completion_kind(kind: i32) -> i32 {
+    if kind == ANALYSIS_SYM_FN {
+        return 3;
+    }
+    if kind == ANALYSIS_SYM_STRUCT {
+        return 22;
+    }
+    if kind == ANALYSIS_SYM_ENUM {
+        return 13;
+    }
+    if kind == ANALYSIS_SYM_TRAIT {
+        return 8;
+    }
+    if kind == ANALYSIS_SYM_CONST {
+        return 21;
+    }
+    if kind == ANALYSIS_SYM_METHOD {
+        return 2;
+    }
+    return 9;
+}
+
+// ---------- builtin methods ----------
+//
+// The methods the type checker accepts on builtin types
+// (`src/typecheck.rs`, `infer_call`). Only methods the
+// checker actually accepts are listed — a wrong method list
+// is worse than none.
+
+fn analysis_builtin_add(names: &mut Vec<String>, details: &mut Vec<String>, base: &str, name: &str, params: &str, ret: &str) {
+    names.push(format!("{}", name));
+    let mut d = String::from("fn ");
+    d.push_str(base);
+    d.push_str("::");
+    d.push_str(name);
+    d.push('(');
+    d.push_str(params);
+    d.push(')');
+    if ret != "" {
+        d.push_str(" -> ");
+        d.push_str(ret);
+    }
+    details.push(d);
+}
+
+// The builtin methods of `recv_ty`, as (name, detail) pairs.
+// `recv_ty` is the full (demangled) type string.
+pub fn analysis_builtin_methods(recv_ty: &str, names: &mut Vec<String>, details: &mut Vec<String>) {
+    let base = analysis_base_type(recv_ty);
+    if base == "String" || base == "str" {
+        analysis_builtin_add(&mut *names, &mut *details, &base, "len", "&self", "i32");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "is_empty", "&self", "bool");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "contains", "&self, needle: &str", "bool");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "starts_with", "&self, prefix: &str", "bool");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "ends_with", "&self, suffix: &str", "bool");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "find", "&self, needle: &str", "i32");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "trim", "&self", "String");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "trim_start", "&self", "String");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "trim_end", "&self", "String");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "split", "&self, sep: &str", "Vec<String>");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "to_string", "&self", "String");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "to_lowercase", "&self", "String");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "to_uppercase", "&self", "String");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "clone", "&self", "String");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "lines", "&self", "Vec<String>");
+        if base == "String" {
+            analysis_builtin_add(&mut *names, &mut *details, &base, "push", "&mut self, c: char", "");
+            analysis_builtin_add(&mut *names, &mut *details, &base, "push_str", "&mut self, s: &str", "");
+        }
+        return;
+    }
+    if base == "Vec" {
+        let elem = analysis_generic_arg(recv_ty, 0);
+        let el = if elem == "" { String::from("T") } else { elem };
+        analysis_builtin_add(&mut *names, &mut *details, &base, "len", "&self", "i32");
+        let p = format!("&mut self, x: {}", el);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "push", &p, "");
+        return;
+    }
+    if base == "HashMap" {
+        let v = analysis_generic_arg(recv_ty, 1);
+        let vv = if v == "" { String::from("V") } else { v };
+        analysis_builtin_add(&mut *names, &mut *details, &base, "len", "&self", "i32");
+        let p = format!("&mut self, key: &str, value: {}", vv);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "insert", &p, "");
+        let r = format!("Option<{}>", vv);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "get", "key: &str", &r);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "contains", "key: &str", "bool");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "remove", "&mut self, key: &str", "bool");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "keys", "&self", "Vec<String>");
+        return;
+    }
+    if base == "Sender" {
+        let t = analysis_generic_arg(recv_ty, 0);
+        let tt = if t == "" { String::from("T") } else { t };
+        let p = format!("&self, value: {}", tt);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "send", &p, "");
+        let r = format!("Sender<{}>", tt);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "clone", "&self", &r);
+        return;
+    }
+    if base == "Receiver" {
+        let t = analysis_generic_arg(recv_ty, 0);
+        let tt = if t == "" { String::from("T") } else { t };
+        let r = format!("Option<{}>", tt);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "recv", "&self", &r);
+        return;
+    }
+    if base == "Mutex" {
+        let t = analysis_generic_arg(recv_ty, 0);
+        let tt = if t == "" { String::from("T") } else { t };
+        let r = format!("MutexGuard<{}>", tt);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "lock", "&self", &r);
+        return;
+    }
+    if base == "JoinHandle" {
+        let t = analysis_generic_arg(recv_ty, 0);
+        let tt = if t == "" { String::from("T") } else { t };
+        analysis_builtin_add(&mut *names, &mut *details, &base, "join", "self", &tt);
+        return;
+    }
+    if base == "i8" || base == "i16" || base == "i32" || base == "i64" || base == "u8" || base == "u16" || base == "u32" || base == "u64" || base == "isize" || base == "usize" || base == "f32" || base == "f64" || base == "bool" {
+        analysis_builtin_add(&mut *names, &mut *details, &base, "to_string", "&self", "String");
+        return;
+    }
+    if base == "char" {
+        analysis_builtin_add(&mut *names, &mut *details, &base, "to_string", "&self", "String");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "to_ascii_lowercase", "&self", "char");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "to_ascii_uppercase", "&self", "char");
+        return;
+    }
+    // Arrays and slices (`[i32; 3]`, `[i32]`): only `len`.
+    if base.len() > 0 && base[0] == '[' {
+        analysis_builtin_add(&mut *names, &mut *details, &base, "len", "&self", "i32");
+        return;
+    }
+}
+
+// The hover detail of one builtin method call, or "" when
+// the checker does not accept that method on this type.
+pub fn analysis_builtin_method_detail(recv_ty: &str, method: &str) -> String {
+    let mut names: Vec<String> = Vec::new();
+    let mut details: Vec<String> = Vec::new();
+    analysis_builtin_methods(recv_ty, &mut names, &mut details);
+    let mut i = 0;
+    while i < names.len() {
+        if names[i] == method {
+            return format!("{}", details[i]);
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+// ---------- visibility / naming ----------
+
+// One visibility record: the module, public flag and
+// ORIGINAL package name of an internal item name.
+pub struct AnalysisVis {
+    found: bool,
+    module: String,
+    is_pub: i32,
+    package: String,
+}
+
+fn analysis_vis_lookup(prog: &Program, pkg_norms: &Vec<String>, pkg_origs: &Vec<String>, internal: &str) -> AnalysisVis {
+    let mut i = 0;
+    while i < prog.vis_names.len() {
+        if prog.vis_names[i] == internal {
+            let module = format!("{}", prog.vis_modules[i]);
+            let is_pub = prog.vis_public[i];
+            let norm = format!("{}", prog.vis_packages[i]);
+            let package = analysis_pkg_orig_of(pkg_norms, pkg_origs, &norm);
+            return AnalysisVis { found: true, module: module, is_pub: is_pub, package: package };
+        }
+        i += 1;
+    }
+    return AnalysisVis { found: false, module: String::from(""), is_pub: 0, package: String::from("") };
+}
+
+// An empty index (the server's state before the first
+// successful check).
+pub fn analysis_empty() -> Analysis {
+    let sym_names: Vec<String> = Vec::new();
+    let sym_qualified: Vec<String> = Vec::new();
+    let sym_kinds: Vec<i32> = Vec::new();
+    let sym_files: Vec<String> = Vec::new();
+    let sym_lines: Vec<i32> = Vec::new();
+    let sym_cols: Vec<i32> = Vec::new();
+    let sym_details: Vec<String> = Vec::new();
+    let sym_packages: Vec<String> = Vec::new();
+    let sym_is_pub: Vec<i32> = Vec::new();
+    let sym_modules: Vec<String> = Vec::new();
+    let sym_receivers: Vec<String> = Vec::new();
+    let sym_traits: Vec<String> = Vec::new();
+    let sym_target_files: Vec<String> = Vec::new();
+    let fld_syms: Vec<i32> = Vec::new();
+    let fld_names: Vec<String> = Vec::new();
+    let fld_tys: Vec<String> = Vec::new();
+    let var_syms: Vec<i32> = Vec::new();
+    let var_names: Vec<String> = Vec::new();
+    let var_nfields: Vec<i32> = Vec::new();
+    let loc_names: Vec<String> = Vec::new();
+    let loc_files: Vec<String> = Vec::new();
+    let loc_lines: Vec<i32> = Vec::new();
+    let loc_cols: Vec<i32> = Vec::new();
+    let loc_tys: Vec<String> = Vec::new();
+    let loc_fn_lines: Vec<i32> = Vec::new();
+    let loc_depths: Vec<i32> = Vec::new();
+    let loc_mutables: Vec<i32> = Vec::new();
+    let loc_is_params: Vec<i32> = Vec::new();
+    let mc_methods: Vec<String> = Vec::new();
+    let mc_files: Vec<String> = Vec::new();
+    let mc_lines: Vec<i32> = Vec::new();
+    let mc_recv_paths: Vec<String> = Vec::new();
+    let fn_files: Vec<String> = Vec::new();
+    let fn_lines: Vec<i32> = Vec::new();
+    let impl_files: Vec<String> = Vec::new();
+    let impl_lines: Vec<i32> = Vec::new();
+    let impl_end_lines: Vec<i32> = Vec::new();
+    let impl_targets: Vec<String> = Vec::new();
+    let pkg_norms: Vec<String> = Vec::new();
+    let pkg_origs: Vec<String> = Vec::new();
+    let disp_keys: Vec<String> = Vec::new();
+    let disp_names: Vec<String> = Vec::new();
+    return Analysis { sym_names: sym_names, sym_qualified: sym_qualified, sym_kinds: sym_kinds, sym_files: sym_files, sym_lines: sym_lines, sym_cols: sym_cols, sym_details: sym_details, sym_packages: sym_packages, sym_is_pub: sym_is_pub, sym_modules: sym_modules, sym_receivers: sym_receivers, sym_traits: sym_traits, sym_target_files: sym_target_files, fld_syms: fld_syms, fld_names: fld_names, fld_tys: fld_tys, var_syms: var_syms, var_names: var_names, var_nfields: var_nfields, loc_names: loc_names, loc_files: loc_files, loc_lines: loc_lines, loc_cols: loc_cols, loc_tys: loc_tys, loc_fn_lines: loc_fn_lines, loc_depths: loc_depths, loc_mutables: loc_mutables, loc_is_params: loc_is_params, mc_methods: mc_methods, mc_files: mc_files, mc_lines: mc_lines, mc_recv_paths: mc_recv_paths, fn_files: fn_files, fn_lines: fn_lines, impl_files: impl_files, impl_lines: impl_lines, impl_end_lines: impl_end_lines, impl_targets: impl_targets, pkg_norms: pkg_norms, pkg_origs: pkg_origs, disp_keys: disp_keys, disp_names: disp_names };
+}
+
+// Whether `norm` names a package in this index (for
+// `pkg::...` completion: a first segment that is not a
+// known package is a module path instead).
+pub fn analysis_pkg_known(a: &Analysis, norm: &str) -> bool {
+    let mut i = 0;
+    while i < a.pkg_norms.len() {
+        if a.pkg_norms[i] == norm {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// The original package name for a normalized one
+// (`text_utils` -> `text-utils`); the input unchanged when
+// unknown (single-file mode, where the package is "").
+fn analysis_pkg_orig_of(norms: &Vec<String>, origs: &Vec<String>, normalized: &str) -> String {
+    let mut i = 0;
+    while i < norms.len() {
+        if norms[i] == normalized {
+            return format!("{}", origs[i]);
+        }
+        i += 1;
+    }
+    return format!("{}", normalized);
+}
+
+// The source name of an item: the last segment of its
+// display name (`app::double` -> `double`). In single-file
+// mode there is no display name and the internal name
+// already is the source name.
+fn analysis_source_name(prog: &Program, internal: &str) -> String {
+    let mut i = 0;
+    while i < prog.display_keys.len() {
+        if prog.display_keys[i] == internal {
+            let disp = format!("{}", prog.display_names[i]);
+            let mut last = 0;
+            let mut j = 0;
+            while j < disp.len() {
+                if disp[j] == ':' && j + 1 < disp.len() && disp[j + 1] == ':' {
+                    last = j + 2;
+                }
+                j += 1;
+            }
+            let mut out = String::from("");
+            let mut k = last;
+            while k < disp.len() {
+                out.push(disp[k]);
+                k += 1;
+            }
+            return out;
+        }
+        i += 1;
+    }
+    return format!("{}", internal);
+}
+
+// The qualified display name of an item, or the internal
+// name when there is none.
+fn analysis_qualified(prog: &Program, internal: &str) -> String {
+    let mut i = 0;
+    while i < prog.display_keys.len() {
+        if prog.display_keys[i] == internal {
+            return format!("{}", prog.display_names[i]);
+        }
+        i += 1;
+    }
+    return format!("{}", internal);
+}
+
+// The last segment of a `::` path (`foo::bar` -> `bar`).
+pub fn analysis_last_segment(path: &str) -> String {
+    let mut last = 0;
+    let mut j = 0;
+    while j < path.len() {
+        if path[j] == ':' && j + 1 < path.len() && path[j + 1] == ':' {
+            last = j + 2;
+        }
+        j += 1;
+    }
+    let mut out = String::from("");
+    let mut k = last;
+    while k < path.len() {
+        out.push(path[k]);
+        k += 1;
+    }
+    return out;
+}
+
+// The parent module path (`foo::bar` -> `foo`, `foo` -> "").
+fn analysis_parent_module(module: &str) -> String {
+    let mut last = -1;
+    let mut j = 0;
+    while j + 1 < module.len() {
+        if module[j] == ':' && module[j + 1] == ':' {
+            last = j;
+        }
+        j += 1;
+    }
+    if last < 0 {
+        return String::from("");
+    }
+    let mut out = String::from("");
+    let mut k = 0;
+    while k < last {
+        out.push(module[k]);
+        k += 1;
+    }
+    return out;
+}
+
+// ---------- signature rendering ----------
+
+// `<T, U: Bound + B2>` for an item's type parameters, or "".
+fn analysis_type_params(pr: &ParseResult, item: i32) -> String {
+    let tp_len = ast_i0(&pr.nodes, item);
+    if tp_len <= 0 {
+        return String::from("");
+    }
+    let mut out = String::from("<");
+    let mut pos = ast_d(&pr.nodes, item);
+    let mut t = 0;
+    while t < tp_len {
+        if t > 0 {
+            out.push_str(", ");
+        }
+        let name_idx = pr.children[pos];
+        let nm = format!("{}", pr.strs[name_idx]);
+        out.push_str(&nm);
+        let nb = pr.children[pos + 1];
+        if nb > 0 {
+            out.push_str(": ");
+            let mut b = 0;
+            while b < nb {
+                if b > 0 {
+                    out.push_str(" + ");
+                }
+                let bound_idx = pr.children[pos + 2 + b];
+                let bn = format!("{}", pr.strs[bound_idx]);
+                out.push_str(&bn);
+                b += 1;
+            }
+        }
+        pos += 2 + nb;
+        t += 1;
+    }
+    out.push('>');
+    return out;
+}
+
+// `name: Type, ...` for an item's parameters. A `self`
+// parameter renders as `self` / `&self` / `&mut self`.
+fn analysis_render_params(pr: &ParseResult, item: i32) -> String {
+    let lst = ast_lst(&pr.nodes, item);
+    let llen = ast_llen(&pr.nodes, item);
+    let mut out = String::from("");
+    let mut i = 0;
+    while i * 2 < llen {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let name_idx = pr.children[lst + i * 2];
+        let nm = format!("{}", pr.strs[name_idx]);
+        let ty_node = pr.children[lst + i * 2 + 1];
+        if nm == "self" {
+            if ast_kind(&pr.nodes, ty_node) == AST_TYPE_REF {
+                if ast_ch(&pr.nodes, ty_node) == 1 {
+                    out.push_str("&mut self");
+                } else {
+                    out.push_str("&self");
+                }
+            } else {
+                out.push_str("self");
+            }
+        } else {
+            out.push_str(&nm);
+            out.push_str(": ");
+            let ts = ast_type_to_string(pr, ty_node);
+            out.push_str(&ts);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// `fn DisplayName<T>(params) -> Ret` for a Fn/TraitMethod
+// node, with `display_name` already in its final form
+// (a bare name for functions, `Target::method` for
+// methods).
+fn analysis_fn_sig(pr: &ParseResult, item: i32, display_name: &str) -> String {
+    let mut out = String::from("fn ");
+    out.push_str(display_name);
+    let tps = analysis_type_params(pr, item);
+    out.push_str(&tps);
+    out.push('(');
+    let params = analysis_render_params(pr, item);
+    out.push_str(&params);
+    out.push(')');
+    let ret = ast_a(&pr.nodes, item);
+    if ret >= 0 {
+        out.push_str(" -> ");
+        let rs = ast_type_to_string(pr, ret);
+        out.push_str(&rs);
+    }
+    return out;
+}
+
+// The source text of a `const` value: the text after `=` on
+// the declaration line, up to `;`.
+fn analysis_const_value(text: &str, line: i32) -> String {
+    let lt = analysis_line_text(text, line);
+    let mut i = 0;
+    while i < lt.len() {
+        if lt[i] == '=' {
+            let mut out = String::from("");
+            let mut j = i + 1;
+            while j < lt.len() && lt[j] != ';' {
+                out.push(lt[j]);
+                j += 1;
+            }
+            return analysis_trim(&out);
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+// The line (1-based) of a `mod <name>;` declaration in
+// `text`, or -1.
+fn analysis_mod_decl_line(text: &str, name: &str) -> i32 {
+    let mut cur = 1;
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == '\n' {
+            cur += 1;
+        }
+        i += 1;
+    }
+    let mut l = 1;
+    while l <= cur {
+        let lt = analysis_line_text(text, l);
+        // Find the word `mod` on this line, then `name`
+        // after it.
+        let mut i = 0;
+        while i < lt.len() {
+            if analysis_word_starts_at(&lt, i, "mod") {
+                let mut j = i + 3;
+                while j < lt.len() {
+                    if analysis_word_starts_at(&lt, j, name) {
+                        return l;
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        l += 1;
+    }
+    return -1;
+}
+
+// ---------- building ----------
+
+// The file text for `fidx` ("" when the texts table is
+// short — defensive; the caller keeps it parallel to
+// `prog.files`).
+fn analysis_file_text(texts: &Vec<String>, fidx: i32) -> String {
+    if fidx >= 0 && fidx < texts.len() {
+        return format!("{}", texts[fidx]);
+    }
+    return String::from("");
+}
+
+// True when a symbol with this (name, file, kind, line)
+// is already recorded.
+fn analysis_sym_exists(names: &Vec<String>, files: &Vec<String>, kinds: &Vec<i32>, lines: &Vec<i32>, name: &str, file: &str, kind: i32, line: i32) -> bool {
+    let mut i = 0;
+    while i < names.len() {
+        if names[i] == name && files[i] == file && kinds[i] == kind && lines[i] == line {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Build the index from a checked program: `prog` is the
+// merged program *before* expansion (so `impl` items are
+// still items); `info` is the `ProgramInfo` from checking
+// it; `texts` maps every file in the program to its current
+// text (open buffers win over disk), parallel to
+// `prog.files`.
+pub fn analysis_build(prog: &Program, info: &ProgramInfo, texts: &Vec<String>) -> Analysis {
+    let pr = program_to_parse_result(prog);
+    let mut sym_names: Vec<String> = Vec::new();
+    let mut sym_qualified: Vec<String> = Vec::new();
+    let mut sym_kinds: Vec<i32> = Vec::new();
+    let mut sym_files: Vec<String> = Vec::new();
+    let mut sym_lines: Vec<i32> = Vec::new();
+    let mut sym_cols: Vec<i32> = Vec::new();
+    let mut sym_details: Vec<String> = Vec::new();
+    let mut sym_packages: Vec<String> = Vec::new();
+    let mut sym_is_pub: Vec<i32> = Vec::new();
+    let mut sym_modules: Vec<String> = Vec::new();
+    let mut sym_receivers: Vec<String> = Vec::new();
+    let mut sym_traits: Vec<String> = Vec::new();
+    let mut sym_target_files: Vec<String> = Vec::new();
+    let mut fld_syms: Vec<i32> = Vec::new();
+    let mut fld_names: Vec<String> = Vec::new();
+    let mut fld_tys: Vec<String> = Vec::new();
+    let mut var_syms: Vec<i32> = Vec::new();
+    let mut var_names: Vec<String> = Vec::new();
+    let mut var_nfields: Vec<i32> = Vec::new();
+    let mut loc_names: Vec<String> = Vec::new();
+    let mut loc_files: Vec<String> = Vec::new();
+    let mut loc_lines: Vec<i32> = Vec::new();
+    let mut loc_cols: Vec<i32> = Vec::new();
+    let mut loc_tys: Vec<String> = Vec::new();
+    let mut loc_fn_lines: Vec<i32> = Vec::new();
+    let mut loc_depths: Vec<i32> = Vec::new();
+    let mut loc_mutables: Vec<i32> = Vec::new();
+    let mut loc_is_params: Vec<i32> = Vec::new();
+    let mut mc_methods: Vec<String> = Vec::new();
+    let mut mc_files: Vec<String> = Vec::new();
+    let mut mc_lines: Vec<i32> = Vec::new();
+    let mut mc_recv_paths: Vec<String> = Vec::new();
+    let mut fn_files: Vec<String> = Vec::new();
+    let mut fn_lines: Vec<i32> = Vec::new();
+    // Top-level items in order, for impl end lines.
+    let mut root_files: Vec<String> = Vec::new();
+    let mut root_lines: Vec<i32> = Vec::new();
+    let mut impl_files: Vec<String> = Vec::new();
+    let mut impl_lines: Vec<i32> = Vec::new();
+    let mut impl_targets: Vec<String> = Vec::new();
+    let mut pkg_norms: Vec<String> = Vec::new();
+    let mut pkg_origs: Vec<String> = Vec::new();
+    let mut disp_keys: Vec<String> = Vec::new();
+    let mut disp_names: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < prog.display_keys.len() {
+        disp_keys.push(format!("{}", prog.display_keys[i]));
+        disp_names.push(format!("{}", prog.display_names[i]));
+        i += 1;
+    }
+    let mut j = 0;
+    while j < prog.package_names.len() {
+        pkg_norms.push(format!("{}", prog.package_names[j]));
+        pkg_origs.push(format!("{}", prog.package_origs[j]));
+        j += 1;
+    }
+
+    // ---------- pass 1: item symbols ----------
+    let mut ri = 0;
+    while ri < prog.roots.len() {
+        let item = prog.roots[ri];
+        let kind = ast_kind(&prog.nodes, item);
+        let fidx = prog.node_files[item];
+        let file = format!("{}", prog.files[fidx]);
+        root_files.push(format!("{}", file));
+        let text = analysis_file_text(texts, fidx);
+        let nline = ast_line(&prog.nodes, item);
+        root_lines.push(nline);
+        let ncol = ast_col(&prog.nodes, item);
+        if kind == AST_ITEM_FN {
+            let internal = ast_text_str(&pr, item);
+            let src = analysis_source_name(prog, &internal);
+            let qual = analysis_qualified(prog, &internal);
+            let vis = analysis_vis_lookup(prog, &pkg_norms, &pkg_origs, &internal);
+            let detail = analysis_fn_sig(&pr, item, &src);
+            let col = analysis_word_col_on_line(&text, nline, ncol, &src);
+            if !analysis_sym_exists(&sym_names, &sym_files, &sym_kinds, &sym_lines, &src, &file, ANALYSIS_SYM_FN, nline) {
+                sym_names.push(src);
+                sym_qualified.push(qual);
+                sym_kinds.push(ANALYSIS_SYM_FN);
+                sym_files.push(format!("{}", file));
+                sym_lines.push(nline);
+                sym_cols.push(col);
+                sym_details.push(detail);
+                sym_packages.push(format!("{}", vis.package));
+                sym_is_pub.push(vis.is_pub);
+                sym_modules.push(format!("{}", vis.module));
+                sym_receivers.push(String::from(""));
+                sym_traits.push(String::from(""));
+                sym_target_files.push(String::from(""));
+            }
+            fn_files.push(format!("{}", file));
+            fn_lines.push(nline);
+        } else if kind == AST_ITEM_STRUCT {
+            let internal = ast_text_str(&pr, item);
+            let src = analysis_source_name(prog, &internal);
+            let qual = analysis_qualified(prog, &internal);
+            let vis = analysis_vis_lookup(prog, &pkg_norms, &pkg_origs, &internal);
+            let lst = ast_lst(&prog.nodes, item);
+            let llen = ast_llen(&prog.nodes, item);
+            let mut detail = String::from("struct ");
+            detail.push_str(&src);
+            detail.push_str(" { ");
+            let mut f = 0;
+            while f * 2 < llen {
+                if f > 0 {
+                    detail.push_str(", ");
+                }
+                let fnm_idx = prog.children[lst + f * 2];
+                let fnm = format!("{}", prog.strs[fnm_idx]);
+                let fty_node = prog.children[lst + f * 2 + 1];
+                let fty = ast_type_to_string(&pr, fty_node);
+                detail.push_str(&fnm);
+                detail.push_str(": ");
+                detail.push_str(&fty);
+                f += 1;
+            }
+            detail.push_str(" }");
+            let col = analysis_word_col_on_line(&text, nline, ncol, &src);
+            let mut sym_idx = -1;
+            if !analysis_sym_exists(&sym_names, &sym_files, &sym_kinds, &sym_lines, &src, &file, ANALYSIS_SYM_STRUCT, nline) {
+                sym_idx = sym_names.len();
+                sym_names.push(src);
+                sym_qualified.push(qual);
+                sym_kinds.push(ANALYSIS_SYM_STRUCT);
+                sym_files.push(format!("{}", file));
+                sym_lines.push(nline);
+                sym_cols.push(col);
+                sym_details.push(detail);
+                sym_packages.push(format!("{}", vis.package));
+                sym_is_pub.push(vis.is_pub);
+                sym_modules.push(format!("{}", vis.module));
+                sym_receivers.push(String::from(""));
+                sym_traits.push(String::from(""));
+                sym_target_files.push(String::from(""));
+            }
+            if sym_idx >= 0 {
+                let mut f2 = 0;
+                while f2 * 2 < llen {
+                    let fnm_idx = prog.children[lst + f2 * 2];
+                    let fnm = format!("{}", prog.strs[fnm_idx]);
+                    let fty_node = prog.children[lst + f2 * 2 + 1];
+                    let fty = ast_type_to_string(&pr, fty_node);
+                    fld_syms.push(sym_idx);
+                    fld_names.push(fnm);
+                    fld_tys.push(fty);
+                    f2 += 1;
+                }
+            }
+        } else if kind == AST_ITEM_ENUM {
+            let internal = ast_text_str(&pr, item);
+            let src = analysis_source_name(prog, &internal);
+            let qual = analysis_qualified(prog, &internal);
+            let vis = analysis_vis_lookup(prog, &pkg_norms, &pkg_origs, &internal);
+            let lst = ast_lst(&prog.nodes, item);
+            let llen = ast_llen(&prog.nodes, item);
+            let mut detail = String::from("enum ");
+            detail.push_str(&src);
+            detail.push_str(" { ");
+            let mut v = 0;
+            while v * 3 < llen {
+                if v > 0 {
+                    detail.push_str(", ");
+                }
+                let vnm_idx = prog.children[lst + v * 3];
+                let vnm = format!("{}", prog.strs[vnm_idx]);
+                let fstart = prog.children[lst + v * 3 + 1];
+                let flen = prog.children[lst + v * 3 + 2];
+                detail.push_str(&vnm);
+                if flen > 0 {
+                    detail.push('(');
+                    let mut a = 0;
+                    while a < flen {
+                        if a > 0 {
+                            detail.push_str(", ");
+                        }
+                        let aty = ast_type_to_string(&pr, prog.children[fstart + a]);
+                        detail.push_str(&aty);
+                        a += 1;
+                    }
+                    detail.push(')');
+                }
+                v += 1;
+            }
+            detail.push_str(" }");
+            let col = analysis_word_col_on_line(&text, nline, ncol, &src);
+            let mut sym_idx = -1;
+            if !analysis_sym_exists(&sym_names, &sym_files, &sym_kinds, &sym_lines, &src, &file, ANALYSIS_SYM_ENUM, nline) {
+                sym_idx = sym_names.len();
+                sym_names.push(src);
+                sym_qualified.push(qual);
+                sym_kinds.push(ANALYSIS_SYM_ENUM);
+                sym_files.push(format!("{}", file));
+                sym_lines.push(nline);
+                sym_cols.push(col);
+                sym_details.push(detail);
+                sym_packages.push(format!("{}", vis.package));
+                sym_is_pub.push(vis.is_pub);
+                sym_modules.push(format!("{}", vis.module));
+                sym_receivers.push(String::from(""));
+                sym_traits.push(String::from(""));
+                sym_target_files.push(String::from(""));
+            }
+            if sym_idx >= 0 {
+                let mut v2 = 0;
+                while v2 * 3 < llen {
+                    let vnm_idx = prog.children[lst + v2 * 3];
+                    let vnm = format!("{}", prog.strs[vnm_idx]);
+                    let flen = prog.children[lst + v2 * 3 + 2];
+                    var_syms.push(sym_idx);
+                    var_names.push(vnm);
+                    var_nfields.push(flen);
+                    v2 += 1;
+                }
+            }
+        } else if kind == AST_ITEM_CONST {
+            let internal = ast_text_str(&pr, item);
+            let src = analysis_source_name(prog, &internal);
+            let qual = analysis_qualified(prog, &internal);
+            let vis = analysis_vis_lookup(prog, &pkg_norms, &pkg_origs, &internal);
+            let ty_node = ast_b(&prog.nodes, item);
+            let mut ty = String::from("");
+            if ty_node >= 0 {
+                ty = ast_type_to_string(&pr, ty_node);
+            } else {
+                let cty = tc_info_const_ty(info, &internal);
+                if cty >= 0 {
+                    let raw = tc_info_ty_string(info, cty);
+                    ty = analysis_demangle_ty(&disp_keys, &disp_names, &raw);
+                }
+            }
+            let value = analysis_const_value(&text, nline);
+            let mut detail = String::from("const ");
+            detail.push_str(&src);
+            detail.push_str(": ");
+            detail.push_str(&ty);
+            detail.push_str(" = ");
+            if value == "" {
+                detail.push_str(&src);
+            } else {
+                detail.push_str(&value);
+            }
+            let col = analysis_word_col_on_line(&text, nline, ncol, &src);
+            if !analysis_sym_exists(&sym_names, &sym_files, &sym_kinds, &sym_lines, &src, &file, ANALYSIS_SYM_CONST, nline) {
+                sym_names.push(src);
+                sym_qualified.push(qual);
+                sym_kinds.push(ANALYSIS_SYM_CONST);
+                sym_files.push(format!("{}", file));
+                sym_lines.push(nline);
+                sym_cols.push(col);
+                sym_details.push(detail);
+                sym_packages.push(format!("{}", vis.package));
+                sym_is_pub.push(vis.is_pub);
+                sym_modules.push(format!("{}", vis.module));
+                sym_receivers.push(String::from(""));
+                sym_traits.push(String::from(""));
+                sym_target_files.push(String::from(""));
+            }
+        } else if kind == AST_ITEM_IMPL {
+            let target_node = ast_a(&prog.nodes, item);
+            let target_raw = ast_type_to_string(&pr, target_node);
+            let target_s = analysis_demangle_ty(&disp_keys, &disp_names, &target_raw);
+            let trait_idx = ast_text(&prog.nodes, item);
+            let mut trait_s = String::from("");
+            if trait_idx >= 0 {
+                trait_s = format!("{}", prog.strs[trait_idx]);
+            }
+            let mstart = ast_lst(&prog.nodes, item);
+            let mlen = ast_llen(&prog.nodes, item);
+            let mut m = 0;
+            while m < mlen {
+                let meth = prog.children[mstart + m];
+                let mname = ast_text_str(&pr, meth);
+                let mangled = ast_method_fn_name(&pr, target_node, &mname);
+                let vis = analysis_vis_lookup(prog, &pkg_norms, &pkg_origs, &mangled);
+                let mut qual = format!("{}", target_s);
+                qual.push_str("::");
+                qual.push_str(&mname);
+                let detail = analysis_fn_sig(&pr, meth, &qual);
+                let mfidx = prog.node_files[meth];
+                let mfile = format!("{}", prog.files[mfidx]);
+                let mtext = analysis_file_text(texts, mfidx);
+                let mline = ast_line(&prog.nodes, meth);
+                let mcol = ast_col(&prog.nodes, meth);
+                let col = analysis_word_col_on_line(&mtext, mline, mcol, &mname);
+                if !analysis_sym_exists(&sym_names, &sym_files, &sym_kinds, &sym_lines, &mname, &mfile, ANALYSIS_SYM_METHOD, mline) {
+                    sym_names.push(mname);
+                    sym_qualified.push(qual);
+                    sym_kinds.push(ANALYSIS_SYM_METHOD);
+                    sym_files.push(format!("{}", mfile));
+                    sym_lines.push(mline);
+                    sym_cols.push(col);
+                    sym_details.push(detail);
+                    sym_packages.push(format!("{}", vis.package));
+                    sym_is_pub.push(vis.is_pub);
+                    sym_modules.push(format!("{}", vis.module));
+                    sym_receivers.push(format!("{}", target_s));
+                    sym_traits.push(format!("{}", trait_s));
+                    sym_target_files.push(String::from(""));
+                }
+                fn_files.push(format!("{}", mfile));
+                fn_lines.push(mline);
+                m += 1;
+            }
+            impl_files.push(format!("{}", file));
+            impl_lines.push(nline);
+            impl_targets.push(format!("{}", target_s));
+        } else if kind == AST_ITEM_TRAIT {
+            let internal = ast_text_str(&pr, item);
+            let src = analysis_source_name(prog, &internal);
+            let qual = analysis_qualified(prog, &internal);
+            let vis = analysis_vis_lookup(prog, &pkg_norms, &pkg_origs, &internal);
+            let mstart = ast_lst(&prog.nodes, item);
+            let mlen = ast_llen(&prog.nodes, item);
+            let mut detail = String::from("trait ");
+            detail.push_str(&src);
+            detail.push_str(" { ");
+            let mut m = 0;
+            while m < mlen {
+                let meth = prog.children[mstart + m];
+                if m > 0 {
+                    detail.push_str("; ");
+                }
+                let mname = ast_text_str(&pr, meth);
+                detail.push_str("fn ");
+                detail.push_str(&mname);
+                detail.push('(');
+                let params = analysis_render_params(&pr, meth);
+                detail.push_str(&params);
+                detail.push(')');
+                let ret = ast_a(&prog.nodes, meth);
+                if ret >= 0 {
+                    detail.push_str(" -> ");
+                    let rs = ast_type_to_string(&pr, ret);
+                    detail.push_str(&rs);
+                }
+                m += 1;
+            }
+            detail.push_str(" }");
+            let col = analysis_word_col_on_line(&text, nline, ncol, &src);
+            // Copy before the move below: the method loop
+            // still needs the trait's source name.
+            let src_for_methods = format!("{}", src);
+            if !analysis_sym_exists(&sym_names, &sym_files, &sym_kinds, &sym_lines, &src, &file, ANALYSIS_SYM_TRAIT, nline) {
+                sym_names.push(src);
+                sym_qualified.push(qual);
+                sym_kinds.push(ANALYSIS_SYM_TRAIT);
+                sym_files.push(format!("{}", file));
+                sym_lines.push(nline);
+                sym_cols.push(col);
+                sym_details.push(detail);
+                sym_packages.push(format!("{}", vis.package));
+                sym_is_pub.push(vis.is_pub);
+                sym_modules.push(format!("{}", vis.module));
+                sym_receivers.push(String::from(""));
+                sym_traits.push(String::from(""));
+                sym_target_files.push(String::from(""));
+            }
+            // Trait methods (for hovering the declaration).
+            let mut m2 = 0;
+            while m2 < mlen {
+                let meth = prog.children[mstart + m2];
+                let mname = ast_text_str(&pr, meth);
+                let mut qual2 = format!("{}", src_for_methods);
+                qual2.push_str("::");
+                qual2.push_str(&mname);
+                let detail2 = analysis_fn_sig(&pr, meth, &qual2);
+                let mfidx = prog.node_files[meth];
+                let mfile = format!("{}", prog.files[mfidx]);
+                let mtext = analysis_file_text(texts, mfidx);
+                let mline = ast_line(&prog.nodes, meth);
+                let mcol = ast_col(&prog.nodes, meth);
+                let col2 = analysis_word_col_on_line(&mtext, mline, mcol, &mname);
+                if !analysis_sym_exists(&sym_names, &sym_files, &sym_kinds, &sym_lines, &mname, &mfile, ANALYSIS_SYM_METHOD, mline) {
+                    sym_names.push(mname);
+                    sym_qualified.push(qual2);
+                    sym_kinds.push(ANALYSIS_SYM_METHOD);
+                    sym_files.push(format!("{}", mfile));
+                    sym_lines.push(mline);
+                    sym_cols.push(col2);
+                    sym_details.push(detail2);
+                    sym_packages.push(format!("{}", vis.package));
+                    sym_is_pub.push(vis.is_pub);
+                    sym_modules.push(format!("{}", vis.module));
+                    sym_receivers.push(format!("{}", src_for_methods));
+                    sym_traits.push(format!("{}", src_for_methods));
+                    sym_target_files.push(String::from(""));
+                }
+                fn_files.push(format!("{}", mfile));
+                fn_lines.push(mline);
+                m2 += 1;
+            }
+        }
+        ri += 1;
+    }
+
+    // ---------- module symbols ----------
+    // A file with a non-empty module path is the target of a
+    // `mod <name>;` declaration in its parent file.
+    let mut fi = 0;
+    while fi < prog.files.len() {
+        let module = format!("{}", prog.file_modules[fi]);
+        if module != "" {
+            let name = analysis_last_segment(&module);
+            let target_file = format!("{}", prog.files[fi]);
+            let parent = analysis_parent_module(&module);
+            // The declaring file: same module path as the
+            // parent, in the same directory.
+            let mut decl_file = format!("{}", target_file);
+            let mut decl_line = 1;
+            let mut decl_col = 1;
+            let mut decl_found = false;
+            let dir = loader_dir_of(&target_file);
+            let mut fj = 0;
+            while fj < prog.files.len() && !decl_found {
+                let mj = format!("{}", prog.file_modules[fj]);
+                if mj == parent {
+                    let fj_path = format!("{}", prog.files[fj]);
+                    if loader_dir_of(&fj_path) == dir {
+                        let ptext = analysis_file_text(texts, fj);
+                        let dl = analysis_mod_decl_line(&ptext, &name);
+                        if dl > 0 {
+                            decl_file = fj_path;
+                            decl_line = dl;
+                            decl_col = analysis_word_col_on_line(&ptext, dl, 1, &name);
+                            decl_found = true;
+                        }
+                    }
+                }
+                fj += 1;
+            }
+            // Package: from any symbol defined in the target
+            // file, else "".
+            let mut pkg = String::from("");
+            let mut si = 0;
+            while si < sym_files.len() {
+                if sym_files[si] == target_file {
+                    pkg = format!("{}", sym_packages[si]);
+                    si = sym_files.len();
+                } else {
+                    si += 1;
+                }
+            }
+            let mut detail = String::from("mod ");
+            detail.push_str(&name);
+            if !analysis_sym_exists(&sym_names, &sym_files, &sym_kinds, &sym_lines, &name, &decl_file, ANALYSIS_SYM_MODULE, decl_line) {
+                sym_names.push(name);
+                sym_qualified.push(format!("{}", module));
+                sym_kinds.push(ANALYSIS_SYM_MODULE);
+                sym_files.push(decl_file);
+                sym_lines.push(decl_line);
+                sym_cols.push(decl_col);
+                sym_details.push(detail);
+                sym_packages.push(pkg);
+                sym_is_pub.push(1);
+                sym_modules.push(String::from(""));
+                sym_receivers.push(String::from(""));
+                sym_traits.push(String::from(""));
+                sym_target_files.push(target_file);
+            }
+        }
+        fi += 1;
+    }
+
+    // Impl end lines: an impl block ends just before the
+    // next top-level item in the same file, or at the file's
+    // last line.
+    let mut impl_end_lines: Vec<i32> = Vec::new();
+    let mut ei2 = 0;
+    while ei2 < impl_files.len() {
+        let ifile = format!("{}", impl_files[ei2]);
+        let iline = impl_lines[ei2];
+        let mut last = 1;
+        let mut fx = 0;
+        while fx < prog.files.len() {
+            if prog.files[fx] == ifile {
+                let ft = analysis_file_text(texts, fx);
+                last = analysis_count_lines(&ft);
+                fx = prog.files.len();
+            } else {
+                fx += 1;
+            }
+        }
+        let mut end = last;
+        let mut rj = 0;
+        while rj < root_files.len() {
+            if root_files[rj] == ifile && root_lines[rj] > iline && root_lines[rj] - 1 < end {
+                end = root_lines[rj] - 1;
+            }
+            rj += 1;
+        }
+        impl_end_lines.push(end);
+        ei2 += 1;
+    }
+
+    // Bare unit-variant names, for the pattern walk (a bare
+    // unit variant in a match pattern is a variant, not a
+    // binding).
+    let mut unit_variants: Vec<String> = Vec::new();
+    let mut uv = 0;
+    while uv < var_names.len() {
+        if var_nfields[uv] == 0 {
+            unit_variants.push(format!("{}", var_names[uv]));
+        }
+        uv += 1;
+    }
+
+    // ---------- pass 2: locals + method calls ----------
+    let mut ord: Vec<i32> = Vec::new();
+    ord.push(0);
+    let mut wi = 0;
+    while wi < prog.roots.len() {
+        let item = prog.roots[wi];
+        let kind = ast_kind(&prog.nodes, item);
+        if kind == AST_ITEM_FN {
+            ord[0] = 0;
+            let internal = ast_text_str(&pr, item);
+            let fidx = prog.node_files[item];
+            let file = format!("{}", prog.files[fidx]);
+            analysis_walk_fn(prog, &pr, info, texts, item, &internal, &file, fidx, &mut ord, &unit_variants, &mut loc_names, &mut loc_files, &mut loc_lines, &mut loc_cols, &mut loc_tys, &mut loc_fn_lines, &mut loc_depths, &mut loc_mutables, &mut loc_is_params, &mut mc_methods, &mut mc_files, &mut mc_lines, &mut mc_recv_paths);
+        } else if kind == AST_ITEM_IMPL {
+            let target_node = ast_a(&prog.nodes, item);
+            let mstart = ast_lst(&prog.nodes, item);
+            let mlen = ast_llen(&prog.nodes, item);
+            let mut m = 0;
+            while m < mlen {
+                let meth = prog.children[mstart + m];
+                let mname = ast_text_str(&pr, meth);
+                let mangled = ast_method_fn_name(&pr, target_node, &mname);
+                let fidx = prog.node_files[meth];
+                let file = format!("{}", prog.files[fidx]);
+                ord[0] = 0;
+                analysis_walk_fn(prog, &pr, info, texts, meth, &mangled, &file, fidx, &mut ord, &unit_variants, &mut loc_names, &mut loc_files, &mut loc_lines, &mut loc_cols, &mut loc_tys, &mut loc_fn_lines, &mut loc_depths, &mut loc_mutables, &mut loc_is_params, &mut mc_methods, &mut mc_files, &mut mc_lines, &mut mc_recv_paths);
+                m += 1;
+            }
+        }
+        wi += 1;
+    }
+
+    return Analysis { sym_names: sym_names, sym_qualified: sym_qualified, sym_kinds: sym_kinds, sym_files: sym_files, sym_lines: sym_lines, sym_cols: sym_cols, sym_details: sym_details, sym_packages: sym_packages, sym_is_pub: sym_is_pub, sym_modules: sym_modules, sym_receivers: sym_receivers, sym_traits: sym_traits, sym_target_files: sym_target_files, fld_syms: fld_syms, fld_names: fld_names, fld_tys: fld_tys, var_syms: var_syms, var_names: var_names, var_nfields: var_nfields, loc_names: loc_names, loc_files: loc_files, loc_lines: loc_lines, loc_cols: loc_cols, loc_tys: loc_tys, loc_fn_lines: loc_fn_lines, loc_depths: loc_depths, loc_mutables: loc_mutables, loc_is_params: loc_is_params, mc_methods: mc_methods, mc_files: mc_files, mc_lines: mc_lines, mc_recv_paths: mc_recv_paths, fn_files: fn_files, fn_lines: fn_lines, impl_files: impl_files, impl_lines: impl_lines, impl_end_lines: impl_end_lines, impl_targets: impl_targets, pkg_norms: pkg_norms, pkg_origs: pkg_origs, disp_keys: disp_keys, disp_names: disp_names };
+}
+
+// ---------- pass 2: locals + method calls ----------
+//
+// The walk mirrors the checker's declaration order exactly
+// (`types_typecheck.fer`: `tc_check_fn` / `tc_check_stmt` /
+// `tc_infer` / `tc_infer_match` / `tc_bind_pattern`), so the
+// per-function ordinal into `vartypes` pairs each
+// declaration with its checker-resolved type:
+// parameters first (depth 1), then body statements in AST
+// order at depth 2, one scope deeper per block; `let`
+// values before their binding, `for` variables after the
+// iterator (at depth+1, body at depth+2), match bindings
+// before the arm body (at depth+1).
+//
+// Locals are recorded with their RAW checker type string;
+// the detail line (`let v: T`) is rendered on demand at
+// request time, when the display maps exist to demangle it.
+
+// Declare one local: resolve its type by ordinal (falling
+// back to the (name, depth) lookup, then the annotation),
+// and record it.
+fn analysis_declare(info: &ProgramInfo, name: &str, mutable: i32, is_param: i32, depth: i32, line: i32, col: i32, ann_ty: &str, fn_name: &str, file: &str, fn_line: i32, ord: &mut Vec<i32>, loc_names: &mut Vec<String>, loc_files: &mut Vec<String>, loc_lines: &mut Vec<i32>, loc_cols: &mut Vec<i32>, loc_tys: &mut Vec<String>, loc_fn_lines: &mut Vec<i32>, loc_depths: &mut Vec<i32>, loc_mutables: &mut Vec<i32>, loc_is_params: &mut Vec<i32>) {
+    let mut ty_idx = tc_info_var_ty_by_ordinal(info, fn_name, ord[0]);
+    ord[0] = ord[0] + 1;
+    if ty_idx < 0 {
+        ty_idx = tc_info_var_ty(info, fn_name, name, depth);
+    }
+    let mut ty = String::from("");
+    if ty_idx >= 0 {
+        ty = tc_info_ty_string(info, ty_idx);
+    } else if ann_ty != "" {
+        ty = format!("{}", ann_ty);
+    } else {
+        ty = String::from("?");
+    }
+    loc_names.push(format!("{}", name));
+    loc_files.push(format!("{}", file));
+    loc_lines.push(line);
+    loc_cols.push(col);
+    loc_tys.push(ty);
+    loc_fn_lines.push(fn_line);
+    loc_depths.push(depth);
+    loc_mutables.push(mutable);
+    loc_is_params.push(is_param);
+}
+
+// The receiver path of an expression, for method-call
+// recording: an identifier (`p`), a field path (`p.x`),
+// or "" when the receiver is not a plain path (a call, an
+// index, a literal, ...). The TYPE is resolved at request
+// time from this path.
+fn analysis_recv_path(prog: &Program, pr: &ParseResult, expr: i32) -> String {
+    let kind = ast_kind(&prog.nodes, expr);
+    if kind == AST_EXPR_IDENT {
+        return ast_text_str(pr, expr);
+    }
+    if kind == AST_EXPR_FIELD {
+        let base = ast_a(&prog.nodes, expr);
+        let bp = analysis_recv_path(prog, pr, base);
+        if bp == "" {
+            return String::from("");
+        }
+        let fname = ast_text_str(pr, expr);
+        let mut out = bp;
+        out.push('.');
+        out.push_str(&fname);
+        return out;
+    }
+    return String::from("");
+}
+
+// Walk one function (or method) body: declare its
+// parameters in order at depth 1, then walk the body block
+// at depth 2. `fn_name` is the checker's name for the
+// function (the mangled method name for methods).
+fn analysis_walk_fn(prog: &Program, pr: &ParseResult, info: &ProgramInfo, texts: &Vec<String>, item: i32, fn_name: &str, file: &str, file_idx: i32, ord: &mut Vec<i32>, unit_variants: &Vec<String>, loc_names: &mut Vec<String>, loc_files: &mut Vec<String>, loc_lines: &mut Vec<i32>, loc_cols: &mut Vec<i32>, loc_tys: &mut Vec<String>, loc_fn_lines: &mut Vec<i32>, loc_depths: &mut Vec<i32>, loc_mutables: &mut Vec<i32>, loc_is_params: &mut Vec<i32>, mc_methods: &mut Vec<String>, mc_files: &mut Vec<String>, mc_lines: &mut Vec<i32>, mc_recv_paths: &mut Vec<String>) {
+    let fn_line = ast_line(&prog.nodes, item);
+    let fn_col = ast_col(&prog.nodes, item);
+    let text = analysis_file_text(texts, file_idx);
+    let lst = ast_lst(&prog.nodes, item);
+    let llen = ast_llen(&prog.nodes, item);
+    let mut scan_line = fn_line;
+    let mut scan_col = fn_col;
+    let mut i = 0;
+    while i * 2 < llen {
+        let name_idx = prog.children[lst + i * 2];
+        let nm = format!("{}", prog.strs[name_idx]);
+        let ty_node = prog.children[lst + i * 2 + 1];
+        let ann = ast_type_to_string(pr, ty_node);
+        let pos = analysis_param_pos(&text, scan_line, scan_col, &nm);
+        let mut pline = fn_line;
+        let mut pcol = 1;
+        if pos.found {
+            pline = pos.line;
+            pcol = pos.start;
+            scan_line = pos.line;
+            scan_col = pos.end;
+        }
+        analysis_declare(info, &nm, 0, 1, 1, pline, pcol, &ann, fn_name, file, fn_line, &mut *ord, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params);
+        i += 1;
+    }
+    let bstart = ast_b(&prog.nodes, item);
+    let blen = ast_c(&prog.nodes, item);
+    analysis_walk_block(prog, pr, info, texts, bstart, blen, 1, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+}
+
+// Walk the statements in `children[start..start+len]` at
+// depth `depth + 1` (one fresh scope).
+fn analysis_walk_block(prog: &Program, pr: &ParseResult, info: &ProgramInfo, texts: &Vec<String>, start: i32, len: i32, depth: i32, file: &str, file_idx: i32, fn_name: &str, fn_line: i32, ord: &mut Vec<i32>, unit_variants: &Vec<String>, loc_names: &mut Vec<String>, loc_files: &mut Vec<String>, loc_lines: &mut Vec<i32>, loc_cols: &mut Vec<i32>, loc_tys: &mut Vec<String>, loc_fn_lines: &mut Vec<i32>, loc_depths: &mut Vec<i32>, loc_mutables: &mut Vec<i32>, loc_is_params: &mut Vec<i32>, mc_methods: &mut Vec<String>, mc_files: &mut Vec<String>, mc_lines: &mut Vec<i32>, mc_recv_paths: &mut Vec<String>) {
+    let d = depth + 1;
+    let mut i = 0;
+    while i < len {
+        let stmt = prog.children[start + i];
+        analysis_walk_stmt(prog, pr, info, texts, stmt, d, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        i += 1;
+    }
+}
+
+fn analysis_walk_stmt(prog: &Program, pr: &ParseResult, info: &ProgramInfo, texts: &Vec<String>, stmt: i32, depth: i32, file: &str, file_idx: i32, fn_name: &str, fn_line: i32, ord: &mut Vec<i32>, unit_variants: &Vec<String>, loc_names: &mut Vec<String>, loc_files: &mut Vec<String>, loc_lines: &mut Vec<i32>, loc_cols: &mut Vec<i32>, loc_tys: &mut Vec<String>, loc_fn_lines: &mut Vec<i32>, loc_depths: &mut Vec<i32>, loc_mutables: &mut Vec<i32>, loc_is_params: &mut Vec<i32>, mc_methods: &mut Vec<String>, mc_files: &mut Vec<String>, mc_lines: &mut Vec<i32>, mc_recv_paths: &mut Vec<String>) {
+    let kind = ast_kind(&prog.nodes, stmt);
+    let text = analysis_file_text(texts, file_idx);
+    if kind == AST_STMT_LET {
+        let value = ast_a(&prog.nodes, stmt);
+        if value >= 0 {
+            analysis_walk_expr(prog, pr, info, texts, value, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        }
+        let name_idx = ast_text(&prog.nodes, stmt);
+        let nm = format!("{}", prog.strs[name_idx]);
+        let mutable = ast_ch(&prog.nodes, stmt);
+        let ty_node = ast_b(&prog.nodes, stmt);
+        let mut ann = String::from("");
+        if ty_node >= 0 {
+            ann = ast_type_to_string(pr, ty_node);
+        }
+        let sline = ast_line(&prog.nodes, stmt);
+        let scol = ast_col(&prog.nodes, stmt);
+        let col = analysis_word_col_on_line(&text, sline, scol, &nm);
+        analysis_declare(info, &nm, mutable, 0, depth, sline, col, &ann, fn_name, file, fn_line, &mut *ord, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params);
+        return;
+    }
+    if kind == AST_STMT_LET_TUPLE {
+        let value = ast_a(&prog.nodes, stmt);
+        analysis_walk_expr(prog, pr, info, texts, value, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        let mutable = ast_ch(&prog.nodes, stmt);
+        let names_start = ast_lst(&prog.nodes, stmt);
+        let names_len = ast_llen(&prog.nodes, stmt);
+        let sline = ast_line(&prog.nodes, stmt);
+        let scol = ast_col(&prog.nodes, stmt);
+        let mut j = 0;
+        while j < names_len {
+            let nm_idx = prog.children[names_start + j];
+            let nm = format!("{}", prog.strs[nm_idx]);
+            let col = analysis_word_col_on_line(&text, sline, scol, &nm);
+            analysis_declare(info, &nm, mutable, 0, depth, sline, col, "", fn_name, file, fn_line, &mut *ord, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params);
+            j += 1;
+        }
+        return;
+    }
+    if kind == AST_STMT_RETURN {
+        let e = ast_a(&prog.nodes, stmt);
+        if e >= 0 {
+            analysis_walk_expr(prog, pr, info, texts, e, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        }
+        return;
+    }
+    if kind == AST_STMT_EXPR {
+        let e = ast_a(&prog.nodes, stmt);
+        analysis_walk_expr(prog, pr, info, texts, e, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        return;
+    }
+    if kind == AST_STMT_ASSIGN {
+        let target = ast_a(&prog.nodes, stmt);
+        let value = ast_b(&prog.nodes, stmt);
+        analysis_walk_expr(prog, pr, info, texts, target, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        analysis_walk_expr(prog, pr, info, texts, value, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        return;
+    }
+}
+
+fn analysis_walk_expr(prog: &Program, pr: &ParseResult, info: &ProgramInfo, texts: &Vec<String>, expr: i32, depth: i32, file: &str, file_idx: i32, fn_name: &str, fn_line: i32, ord: &mut Vec<i32>, unit_variants: &Vec<String>, loc_names: &mut Vec<String>, loc_files: &mut Vec<String>, loc_lines: &mut Vec<i32>, loc_cols: &mut Vec<i32>, loc_tys: &mut Vec<String>, loc_fn_lines: &mut Vec<i32>, loc_depths: &mut Vec<i32>, loc_mutables: &mut Vec<i32>, loc_is_params: &mut Vec<i32>, mc_methods: &mut Vec<String>, mc_files: &mut Vec<String>, mc_lines: &mut Vec<i32>, mc_recv_paths: &mut Vec<String>) {
+    let kind = ast_kind(&prog.nodes, expr);
+    if kind == AST_EXPR_BINARY {
+        let l = ast_a(&prog.nodes, expr);
+        let r = ast_b(&prog.nodes, expr);
+        analysis_walk_expr(prog, pr, info, texts, l, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        analysis_walk_expr(prog, pr, info, texts, r, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        return;
+    }
+    if kind == AST_EXPR_UNARY {
+        let e = ast_a(&prog.nodes, expr);
+        analysis_walk_expr(prog, pr, info, texts, e, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        return;
+    }
+    if kind == AST_EXPR_CALL {
+        let callee = ast_a(&prog.nodes, expr);
+        analysis_walk_expr(prog, pr, info, texts, callee, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        let lst = ast_lst(&prog.nodes, expr);
+        let llen = ast_llen(&prog.nodes, expr);
+        let mut i = 0;
+        while i < llen {
+            let arg = prog.children[lst + i];
+            analysis_walk_expr(prog, pr, info, texts, arg, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+            i += 1;
+        }
+        // A method call: record (method, file, line,
+        // receiver path) for hover/definition/completion.
+        if ast_kind(&prog.nodes, callee) == AST_EXPR_FIELD {
+            let mname = ast_text_str(pr, callee);
+            let mut digits_only = true;
+            let mut di = 0;
+            if mname.len() == 0 {
+                digits_only = false;
+            }
+            while di < mname.len() {
+                if mname[di] < '0' || mname[di] > '9' {
+                    digits_only = false;
+                }
+                di += 1;
+            }
+            if !digits_only {
+                let base = ast_a(&prog.nodes, callee);
+                let path = analysis_recv_path(prog, pr, base);
+                if path != "" {
+                    mc_methods.push(format!("{}", mname));
+                    mc_files.push(format!("{}", file));
+                    mc_lines.push(ast_line(&prog.nodes, expr));
+                    mc_recv_paths.push(path);
+                }
+            }
+        }
+        return;
+    }
+    if kind == AST_EXPR_INDEX {
+        let b = ast_a(&prog.nodes, expr);
+        let ix = ast_b(&prog.nodes, expr);
+        analysis_walk_expr(prog, pr, info, texts, b, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        analysis_walk_expr(prog, pr, info, texts, ix, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        return;
+    }
+    if kind == AST_EXPR_STRUCT {
+        let lst = ast_lst(&prog.nodes, expr);
+        let llen = ast_llen(&prog.nodes, expr);
+        let mut i = 0;
+        while i * 2 < llen {
+            let v = prog.children[lst + i * 2 + 1];
+            analysis_walk_expr(prog, pr, info, texts, v, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+            i += 1;
+        }
+        return;
+    }
+    if kind == AST_EXPR_FIELD {
+        let b = ast_a(&prog.nodes, expr);
+        analysis_walk_expr(prog, pr, info, texts, b, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        return;
+    }
+    if kind == AST_EXPR_IF {
+        let cond = ast_a(&prog.nodes, expr);
+        analysis_walk_expr(prog, pr, info, texts, cond, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        let lst = ast_lst(&prog.nodes, expr);
+        let llen = ast_llen(&prog.nodes, expr);
+        analysis_walk_block(prog, pr, info, texts, lst, llen, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        let els = ast_b(&prog.nodes, expr);
+        if els >= 0 {
+            analysis_walk_expr(prog, pr, info, texts, els, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        }
+        return;
+    }
+    if kind == AST_EXPR_BLOCK {
+        let lst = ast_lst(&prog.nodes, expr);
+        let llen = ast_llen(&prog.nodes, expr);
+        analysis_walk_block(prog, pr, info, texts, lst, llen, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        return;
+    }
+    if kind == AST_EXPR_LOOP {
+        let lst = ast_lst(&prog.nodes, expr);
+        let llen = ast_llen(&prog.nodes, expr);
+        analysis_walk_block(prog, pr, info, texts, lst, llen, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        return;
+    }
+    if kind == AST_EXPR_WHILE {
+        let cond = ast_a(&prog.nodes, expr);
+        analysis_walk_expr(prog, pr, info, texts, cond, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        let lst = ast_lst(&prog.nodes, expr);
+        let llen = ast_llen(&prog.nodes, expr);
+        analysis_walk_block(prog, pr, info, texts, lst, llen, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        return;
+    }
+    if kind == AST_EXPR_FOR {
+        let iter = ast_a(&prog.nodes, expr);
+        analysis_walk_expr(prog, pr, info, texts, iter, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        let v_idx = ast_text(&prog.nodes, expr);
+        let vnm = format!("{}", prog.strs[v_idx]);
+        let text = analysis_file_text(texts, file_idx);
+        let fline = ast_line(&prog.nodes, expr);
+        let fcol = ast_col(&prog.nodes, expr);
+        let col = analysis_word_col_on_line(&text, fline, fcol, &vnm);
+        analysis_declare(info, &vnm, 0, 0, depth + 1, fline, col, "", fn_name, file, fn_line, &mut *ord, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params);
+        let lst = ast_lst(&prog.nodes, expr);
+        let llen = ast_llen(&prog.nodes, expr);
+        analysis_walk_block(prog, pr, info, texts, lst, llen, depth + 1, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        return;
+    }
+    if kind == AST_EXPR_MATCH {
+        let scrut = ast_a(&prog.nodes, expr);
+        analysis_walk_expr(prog, pr, info, texts, scrut, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        let lst = ast_lst(&prog.nodes, expr);
+        let llen = ast_llen(&prog.nodes, expr);
+        let mut k = 0;
+        while k * 2 < llen {
+            let pat = prog.children[lst + k * 2];
+            let body = prog.children[lst + k * 2 + 1];
+            analysis_walk_pattern(prog, pr, info, texts, pat, depth + 1, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params);
+            analysis_walk_expr(prog, pr, info, texts, body, depth + 1, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+            k += 1;
+        }
+        return;
+    }
+    if kind == AST_EXPR_ARRAY || kind == AST_EXPR_TUPLE {
+        let lst = ast_lst(&prog.nodes, expr);
+        let llen = ast_llen(&prog.nodes, expr);
+        let mut i = 0;
+        while i < llen {
+            let el = prog.children[lst + i];
+            analysis_walk_expr(prog, pr, info, texts, el, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+            i += 1;
+        }
+        return;
+    }
+    if kind == AST_EXPR_CAST || kind == AST_EXPR_TRY {
+        let e = ast_a(&prog.nodes, expr);
+        analysis_walk_expr(prog, pr, info, texts, e, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        return;
+    }
+    if kind == AST_EXPR_RANGE {
+        let s = ast_a(&prog.nodes, expr);
+        let e = ast_b(&prog.nodes, expr);
+        analysis_walk_expr(prog, pr, info, texts, s, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        analysis_walk_expr(prog, pr, info, texts, e, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params, &mut *mc_methods, &mut *mc_files, &mut *mc_lines, &mut *mc_recv_paths);
+        return;
+    }
+    // Literals, identifiers and anything else declare
+    // nothing.
+}
+
+fn analysis_walk_pattern(prog: &Program, pr: &ParseResult, info: &ProgramInfo, texts: &Vec<String>, pat: i32, depth: i32, file: &str, file_idx: i32, fn_name: &str, fn_line: i32, ord: &mut Vec<i32>, unit_variants: &Vec<String>, loc_names: &mut Vec<String>, loc_files: &mut Vec<String>, loc_lines: &mut Vec<i32>, loc_cols: &mut Vec<i32>, loc_tys: &mut Vec<String>, loc_fn_lines: &mut Vec<i32>, loc_depths: &mut Vec<i32>, loc_mutables: &mut Vec<i32>, loc_is_params: &mut Vec<i32>) {
+    let kind = ast_kind(&prog.nodes, pat);
+    if kind == AST_PAT_IDENT {
+        let nm = ast_text_str(pr, pat);
+        if nm == "None" {
+            return;
+        }
+        // A bare unit-variant name is a variant, not a
+        // binding.
+        let mut u = 0;
+        while u < unit_variants.len() {
+            if unit_variants[u] == nm {
+                return;
+            }
+            u += 1;
+        }
+        let pline = ast_line(&prog.nodes, pat);
+        let pcol = ast_col(&prog.nodes, pat);
+        analysis_declare(info, &nm, 0, 0, depth, pline, pcol, "", fn_name, file, fn_line, &mut *ord, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params);
+        return;
+    }
+    if kind == AST_PAT_TUPLE {
+        let lst = ast_lst(&prog.nodes, pat);
+        let llen = ast_llen(&prog.nodes, pat);
+        let mut i = 0;
+        while i < llen {
+            let sub = prog.children[lst + i];
+            analysis_walk_pattern(prog, pr, info, texts, sub, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params);
+            i += 1;
+        }
+        return;
+    }
+    if kind == AST_PAT_VARIANT {
+        let lst = ast_lst(&prog.nodes, pat);
+        let llen = ast_llen(&prog.nodes, pat);
+        let mut i = 0;
+        while i < llen {
+            let sub = prog.children[lst + i];
+            analysis_walk_pattern(prog, pr, info, texts, sub, depth, file, file_idx, fn_name, fn_line, &mut *ord, unit_variants, &mut *loc_names, &mut *loc_files, &mut *loc_lines, &mut *loc_cols, &mut *loc_tys, &mut *loc_fn_lines, &mut *loc_depths, &mut *loc_mutables, &mut *loc_is_params);
+            i += 1;
+        }
+        return;
+    }
+}
+
+// ---------- request time: word, context, resolution ----------
+//
+// All positions are 1-based (line, byte column), matching
+// the lexer. LSP positions are 0-based and are converted by
+// the server before calling these functions.
+
+// The number of lines in `text` (a trailing newline does
+// not add a line).
+fn analysis_count_lines(text: &str) -> i32 {
+    if text.len() == 0 {
+        return 0;
+    }
+    let mut n = 1;
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == '\n' {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+// The maximal word run at (or just before) `col` on `line`.
+pub fn analysis_word_at(text: &str, line: i32, col: i32) -> AnalysisWord {
+    // Single exit: the borrow checker is flow-insensitive,
+    // so `w` may only be moved once.
+    let mut w = AnalysisWord { found: false, word: String::from(""), line: line, start: col, end: col };
+    let lt = analysis_line_text(text, line);
+    let n = lt.len();
+    let mut ok = col >= 1 && col <= n + 1 && n > 0;
+    let mut idx = 0;
+    if ok {
+        idx = col - 1;
+        if idx >= n {
+            idx = n - 1;
+        }
+        if !analysis_is_word_char(lt[idx]) {
+            if idx == 0 {
+                ok = false;
+            } else if !analysis_is_word_char(lt[idx - 1]) {
+                ok = false;
+            } else {
+                idx = idx - 1;
+            }
+        }
+    }
+    if ok {
+        let mut start = idx;
+        while start > 0 && analysis_is_word_char(lt[start - 1]) {
+            start -= 1;
+        }
+        let mut end = idx;
+        while end < n && analysis_is_word_char(lt[end]) {
+            end += 1;
+        }
+        let mut word = String::from("");
+        let mut k = start;
+        while k < end {
+            word.push(lt[k]);
+            k += 1;
+        }
+        w.found = true;
+        w.word = word;
+        w.start = start + 1;
+        w.end = end + 1;
+    }
+    return w;
+}
+
+// Whether the cursor at (line, col) sits inside a string
+// literal, a block comment, or a line comment. Line-based:
+// a block comment opened on an earlier line is not tracked.
+pub fn analysis_in_string_or_comment(text: &str, line: i32, col: i32) -> i32 {
+    let lt = analysis_line_text(text, line);
+    let n = lt.len();
+    let limit = col - 1;
+    let mut in_str = false;
+    let mut in_block = false;
+    let mut i = 0;
+    while i < n && i < limit {
+        let c = lt[i];
+        if in_str {
+            if c == '\\' {
+                i += 1;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if in_block {
+            if c == '*' && i + 1 < n && lt[i + 1] == '/' {
+                in_block = false;
+                i += 1;
+            }
+        } else {
+            if c == '/' && i + 1 < n && lt[i + 1] == '/' {
+                return 1;
+            } else if c == '/' && i + 1 < n && lt[i + 1] == '*' {
+                in_block = true;
+                i += 1;
+            } else if c == '"' {
+                in_str = true;
+            }
+        }
+        i += 1;
+    }
+    if in_str || in_block {
+        return 1;
+    }
+    return 0;
+}
+
+// The line of the enclosing function (or impl method) at
+// (file, line), or -1 when outside any function.
+pub fn analysis_enclosing_fn(a: &Analysis, file: &str, line: i32) -> i32 {
+    let mut best = -1;
+    let mut i = 0;
+    while i < a.fn_files.len() {
+        if a.fn_files[i] == file && a.fn_lines[i] <= line && a.fn_lines[i] > best {
+            best = a.fn_lines[i];
+        }
+        i += 1;
+    }
+    return best;
+}
+
+// The index of the enclosing impl block at (file, line),
+// or -1 when outside any impl.
+pub fn analysis_enclosing_impl(a: &Analysis, file: &str, line: i32) -> i32 {
+    let mut best = -1;
+    let mut best_line = -1;
+    let mut i = 0;
+    while i < a.impl_files.len() {
+        if a.impl_files[i] == file && a.impl_lines[i] <= line && line <= a.impl_end_lines[i] && a.impl_lines[i] > best_line {
+            best = i;
+            best_line = a.impl_lines[i];
+        }
+        i += 1;
+    }
+    return best;
+}
+
+// The local named `name` visible at (file, fn_line, line):
+// same file and function, declared on or before `line`,
+// latest declaration wins (line, then column, then depth).
+pub fn analysis_local_at(a: &Analysis, file: &str, fn_line: i32, name: &str, line: i32) -> i32 {
+    let mut best = -1;
+    let mut bl = -1;
+    let mut bc = -1;
+    let mut bd = -1;
+    let mut i = 0;
+    while i < a.loc_names.len() {
+        if a.loc_files[i] == file && a.loc_fn_lines[i] == fn_line && a.loc_names[i] == name && a.loc_lines[i] <= line {
+            let l = a.loc_lines[i];
+            let c = a.loc_cols[i];
+            let d = a.loc_depths[i];
+            if l > bl || (l == bl && c > bc) || (l == bl && c == bc && d > bd) {
+                best = i;
+                bl = l;
+                bc = c;
+                bd = d;
+            }
+        }
+        i += 1;
+    }
+    return best;
+}
+
+// All locals of (file, fn_line) declared on or before
+// `line`, in declaration order.
+pub fn analysis_locals_at(a: &Analysis, file: &str, fn_line: i32, line: i32, out: &mut Vec<i32>) {
+    let mut i = 0;
+    while i < a.loc_names.len() {
+        if a.loc_files[i] == file && a.loc_fn_lines[i] == fn_line && a.loc_lines[i] <= line {
+            out.push(i);
+        }
+        i += 1;
+    }
+}
+
+// The package (original name) of `file`, from any symbol
+// defined there; "" when the file defines nothing.
+pub fn analysis_file_package(a: &Analysis, file: &str) -> String {
+    let mut i = 0;
+    while i < a.sym_files.len() {
+        if a.sym_files[i] == file {
+            return format!("{}", a.sym_packages[i]);
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+// The original package name for a normalized name
+// ("text_utils" -> "text-utils"); the input unchanged when
+// unknown.
+pub fn analysis_pkg_original(a: &Analysis, norm: &str) -> String {
+    return analysis_pkg_orig_of(&a.pkg_norms, &a.pkg_origs, norm);
+}
+
+// The best-matching top-level symbol named `name` (by bare
+// name or qualified name): same file scores 2, same
+// package 1, anything else 0; -1 when nothing matches.
+pub fn analysis_find_item(a: &Analysis, file: &str, name: &str, pkg: &str) -> i32 {
+    let mut best = -1;
+    let mut best_score = -1;
+    let mut i = 0;
+    while i < a.sym_names.len() {
+        let nm = format!("{}", a.sym_names[i]);
+        let q = format!("{}", a.sym_qualified[i]);
+        if nm == name || q == name {
+            let mut score = 0;
+            let sf = format!("{}", a.sym_files[i]);
+            let sp = format!("{}", a.sym_packages[i]);
+            if sf == file {
+                score = 2;
+            } else if pkg != "" && sp == pkg {
+                score = 1;
+            }
+            if score > best_score {
+                best = i;
+                best_score = score;
+            }
+        }
+        i += 1;
+    }
+    return best;
+}
+
+// The hover detail for a symbol, as seen from
+// `viewer_pkg`: the stored detail, plus a cross-package
+// note and, for modules, the resolved file path.
+pub fn analysis_detail_for(a: &Analysis, sym: i32, viewer_pkg: &str) -> String {
+    let mut d = format!("{}", a.sym_details[sym]);
+    let sp = format!("{}", a.sym_packages[sym]);
+    if sp != "" && sp != viewer_pkg {
+        d.push_str("\n — package '");
+        d.push_str(&sp);
+        d.push('\'');
+    }
+    if a.sym_kinds[sym] == ANALYSIS_SYM_MODULE {
+        let tf = format!("{}", a.sym_target_files[sym]);
+        d.push('\n');
+        d.push_str(&tf);
+    }
+    return d;
+}
+
+// The hover detail for a local: `let x: T`, `let mut x:
+// T`, or `param x: T`.
+pub fn analysis_local_detail(a: &Analysis, idx: i32) -> String {
+    let mut d = String::from("");
+    if a.loc_is_params[idx] == 1 {
+        d.push_str("param ");
+    } else if a.loc_mutables[idx] == 1 {
+        d.push_str("let mut ");
+    } else {
+        d.push_str("let ");
+    }
+    let nm = format!("{}", a.loc_names[idx]);
+    d.push_str(&nm);
+    d.push_str(": ");
+    let raw = format!("{}", a.loc_tys[idx]);
+    let ty = analysis_demangle_ty(&a.disp_keys, &a.disp_names, &raw);
+    d.push_str(&ty);
+    return d;
+}
+
+// The type of a receiver path (`p`, `p.x`, `self`) at
+// (file, line); "" when it cannot be resolved. The first
+// segment resolves through a local (or `self` through the
+// enclosing impl target); later segments resolve through
+// struct fields. Type comparisons use the last segment of
+// the base type, so package prefixes on either side do not
+// matter.
+pub fn analysis_recv_ty(a: &Analysis, file: &str, line: i32, path: &str) -> String {
+    let mut dot = -1;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == '.' {
+            dot = i;
+            i = path.len();
+        } else {
+            i += 1;
+        }
+    }
+    let mut first = format!("{}", path);
+    let mut rest = String::from("");
+    if dot >= 0 {
+        first = String::from("");
+        let mut k = 0;
+        while k < dot {
+            first.push(path[k]);
+            k += 1;
+        }
+        rest = String::from("");
+        let mut k2 = dot + 1;
+        while k2 < path.len() {
+            rest.push(path[k2]);
+            k2 += 1;
+        }
+    }
+    let mut ty = String::from("");
+    if first == "self" {
+        let impl_idx = analysis_enclosing_impl(a, file, line);
+        if impl_idx < 0 {
+            return String::from("");
+        }
+        ty = format!("{}", a.impl_targets[impl_idx]);
+    } else {
+        let fn_line = analysis_enclosing_fn(a, file, line);
+        if fn_line < 0 {
+            return String::from("");
+        }
+        let li = analysis_local_at(a, file, fn_line, &first, line);
+        if li < 0 {
+            return String::from("");
+        }
+        let raw = format!("{}", a.loc_tys[li]);
+        ty = analysis_demangle_ty(&a.disp_keys, &a.disp_names, &raw);
+    }
+    let mut rem = rest;
+    while rem != "" {
+        let mut d2 = -1;
+        let mut j = 0;
+        while j < rem.len() {
+            if rem[j] == '.' {
+                d2 = j;
+                j = rem.len();
+            } else {
+                j += 1;
+            }
+        }
+        let mut seg = format!("{}", rem);
+        if d2 >= 0 {
+            seg = String::from("");
+            let mut k = 0;
+            while k < d2 {
+                seg.push(rem[k]);
+                k += 1;
+            }
+            let mut nr = String::from("");
+            let mut k2 = d2 + 1;
+            while k2 < rem.len() {
+                nr.push(rem[k2]);
+                k2 += 1;
+            }
+            rem = nr;
+        } else {
+            rem = String::from("");
+        }
+        let base = analysis_base_type(&ty);
+        let lookup = analysis_last_segment(&base);
+        let pkg = analysis_file_package(a, file);
+        let si = analysis_find_item(a, file, &lookup, &pkg);
+        if si < 0 || a.sym_kinds[si] != ANALYSIS_SYM_STRUCT {
+            return String::from("");
+        }
+        let mut found = false;
+        let mut f = 0;
+        while f < a.fld_syms.len() {
+            if a.fld_syms[f] == si {
+                let fnm = format!("{}", a.fld_names[f]);
+                if fnm == seg {
+                    ty = format!("{}", a.fld_tys[f]);
+                    found = true;
+                    f = a.fld_syms.len();
+                } else {
+                    f += 1;
+                }
+            } else {
+                f += 1;
+            }
+        }
+        if !found {
+            return String::from("");
+        }
+    }
+    return ty;
+}
+
+// The methods of a receiver type: user methods (except
+// `new`) first, then builtins not already present, sorted
+// by name.
+pub fn analysis_methods_of(a: &Analysis, recv_ty: &str, names: &mut Vec<String>, details: &mut Vec<String>) {
+    let base = analysis_base_type(recv_ty);
+    let want = analysis_last_segment(&base);
+    let mut i = 0;
+    while i < a.sym_names.len() {
+        if a.sym_kinds[i] == ANALYSIS_SYM_METHOD {
+            let recv = format!("{}", a.sym_receivers[i]);
+            let rbase = analysis_base_type(&recv);
+            let rlast = analysis_last_segment(&rbase);
+            let nm = format!("{}", a.sym_names[i]);
+            if rlast == want && nm != "new" {
+                let mut dup = false;
+                let mut j = 0;
+                while j < names.len() {
+                    if names[j] == nm {
+                        dup = true;
+                    }
+                    j += 1;
+                }
+                if !dup {
+                    names.push(format!("{}", nm));
+                    details.push(analysis_detail_for(a, i, ""));
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut bnames: Vec<String> = Vec::new();
+    let mut bdetails: Vec<String> = Vec::new();
+    analysis_builtin_methods(recv_ty, &mut bnames, &mut bdetails);
+    let mut b = 0;
+    while b < bnames.len() {
+        let mut dup = false;
+        let mut j = 0;
+        while j < names.len() {
+            if names[j] == bnames[b] {
+                dup = true;
+            }
+            j += 1;
+        }
+        if !dup {
+            names.push(format!("{}", bnames[b]));
+            details.push(format!("{}", bdetails[b]));
+        }
+        b += 1;
+    }
+    // Insertion sort by name (parallel vecs).
+    let mut s = 1;
+    while s < names.len() {
+        let kn = format!("{}", names[s]);
+        let kd = format!("{}", details[s]);
+        let mut t = s;
+        while t > 0 && names[t - 1] > kn {
+            names[t] = format!("{}", names[t - 1]);
+            details[t] = format!("{}", details[t - 1]);
+            t -= 1;
+        }
+        names[t] = kn;
+        details[t] = kd;
+        s += 1;
+    }
+}
+
+// All symbols visible from (file, pkg): same file, same
+// package, or public elsewhere.
+pub fn analysis_visible_symbols(a: &Analysis, file: &str, pkg: &str, out: &mut Vec<i32>) {
+    let mut i = 0;
+    while i < a.sym_names.len() {
+        let sf = format!("{}", a.sym_files[i]);
+        let sp = format!("{}", a.sym_packages[i]);
+        if sf == file || sp == pkg || a.sym_is_pub[i] == 1 {
+            out.push(i);
+        }
+        i += 1;
+    }
+}
+
+// The public items of a package (original name), except
+// modules and methods.
+pub fn analysis_pub_items_of_package(a: &Analysis, pkg: &str, out: &mut Vec<i32>) {
+    let mut i = 0;
+    while i < a.sym_names.len() {
+        let sp = format!("{}", a.sym_packages[i]);
+        if sp == pkg && a.sym_is_pub[i] == 1 {
+            let k = a.sym_kinds[i];
+            if k != ANALYSIS_SYM_MODULE && k != ANALYSIS_SYM_METHOD {
+                out.push(i);
+            }
+        }
+        i += 1;
+    }
+}
+
+// Resolve the symbol at (file, line, col) in `text`:
+// dot context, `::` context, path prefix, `self`, local,
+// top-level item, bare enum variant — in that order.
+pub fn analysis_resolve_at(a: &Analysis, file: &str, text: &str, line: i32, col: i32) -> AnalysisResolution {
+    let w = analysis_word_at(text, line, col);
+    if !w.found {
+        return analysis_resolution_none();
+    }
+    // Copy the word out of the struct first: taking `&` of a
+    // struct field miscompiles (PORT-V2.0 P1).
+    let word = format!("{}", w.word);
+    let lt = analysis_line_text(text, line);
+    let n = lt.len();
+    let start = w.start;
+    // Dot context: the character before the word is a lone
+    // `.` (not part of `..`).
+    if start >= 2 && lt[start - 2] == '.' && (start < 3 || lt[start - 3] != '.') {
+        return analysis_resolve_dot(a, file, text, line, &w);
+    }
+    // `::` context: the two characters before the word.
+    if start >= 3 && lt[start - 3] == ':' && lt[start - 2] == ':' {
+        return analysis_resolve_qualified(a, file, text, line, &w);
+    }
+    // Path prefix: `::` follows the word.
+    if w.end + 1 <= n && lt[w.end - 1] == ':' && lt[w.end] == ':' {
+        let mut i = 0;
+        let mut best = -1;
+        while i < a.sym_names.len() {
+            if a.sym_kinds[i] == ANALYSIS_SYM_MODULE && a.sym_names[i] == w.word {
+                let sf = format!("{}", a.sym_files[i]);
+                if sf == file {
+                    best = i;
+                    i = a.sym_names.len();
+                } else if best < 0 {
+                    best = i;
+                }
+            }
+            i += 1;
+        }
+        if best >= 0 {
+            let pkg = analysis_file_package(a, file);
+            let detail = analysis_detail_for(a, best, &pkg);
+            let tf = format!("{}", a.sym_target_files[best]);
+            return analysis_resolution_new(best, true, tf, 1, 1, detail, true);
+        }
+    }
+    // `self`: the enclosing impl target.
+    if word == "self" {
+        let impl_idx = analysis_enclosing_impl(a, file, line);
+        if impl_idx >= 0 {
+            let target = format!("{}", a.impl_targets[impl_idx]);
+            let pkg = analysis_file_package(a, file);
+            let si = analysis_find_item(a, file, &target, &pkg);
+            let mut detail = format!("struct {}", target);
+            if si >= 0 && a.sym_kinds[si] == ANALYSIS_SYM_STRUCT {
+                detail = analysis_detail_for(a, si, &pkg);
+            }
+            let iline = a.impl_lines[impl_idx];
+            return analysis_resolution_new(si, true, format!("{}", file), iline, 1, detail, true);
+        }
+    }
+    // Local.
+    let fn_line = analysis_enclosing_fn(a, file, line);
+    if fn_line >= 0 {
+        let li = analysis_local_at(a, file, fn_line, &word, line);
+        if li >= 0 {
+            let detail = analysis_local_detail(a, li);
+            let lf = format!("{}", a.loc_files[li]);
+            return analysis_resolution_new(-1, true, lf, a.loc_lines[li], a.loc_cols[li], detail, true);
+        }
+    }
+    // Top-level item.
+    let pkg = analysis_file_package(a, file);
+    let si = analysis_find_item(a, file, &word, &pkg);
+    if si >= 0 {
+        let detail = analysis_detail_for(a, si, &pkg);
+        let sf = format!("{}", a.sym_files[si]);
+        return analysis_resolution_new(si, true, sf, a.sym_lines[si], a.sym_cols[si], detail, true);
+    }
+    // Bare enum variant: the definition is the enum.
+    let mut v = 0;
+    while v < a.var_names.len() {
+        if a.var_names[v] == word {
+            let esym = a.var_syms[v];
+            let detail = analysis_detail_for(a, esym, &pkg);
+            let sf = format!("{}", a.sym_files[esym]);
+            return analysis_resolution_new(esym, true, sf, a.sym_lines[esym], a.sym_cols[esym], detail, true);
+        }
+        v += 1;
+    }
+    return analysis_resolution_none();
+}
+
+// Resolve a method call or field access: the word follows
+// a `.` on its line.
+fn analysis_resolve_dot(a: &Analysis, file: &str, text: &str, line: i32, w: &AnalysisWord) -> AnalysisResolution {
+    // Copy the word out of the struct first (see resolve_at).
+    let word = format!("{}", w.word);
+    let lt = analysis_line_text(text, line);
+    // Receiver path: the dotted path run before the `.`.
+    let mut pos = w.start - 3;
+    while pos >= 0 && lt[pos] == ' ' {
+        pos -= 1;
+    }
+    let mut rend = pos;
+    while pos >= 0 && (analysis_is_word_char(lt[pos]) || lt[pos] == '.') {
+        pos -= 1;
+    }
+    let mut path = String::from("");
+    let mut k = pos + 1;
+    while k <= rend {
+        path.push(lt[k]);
+        k += 1;
+    }
+    // A method call when `(` follows the word.
+    let n = lt.len();
+    let mut is_call = false;
+    let mut q = w.end - 1;
+    while q < n && lt[q] == ' ' {
+        q += 1;
+    }
+    if q < n && lt[q] == '(' {
+        is_call = true;
+    }
+    let recv_ty = analysis_recv_ty(a, file, line, &path);
+    if recv_ty == "" {
+        return analysis_resolution_none();
+    }
+    if is_call {
+        // The receiver type comes from the path written in
+        // the source (locals, `self`, struct fields). A
+        // path the walk could not type (a call, an index,
+        // a literal) already failed above, so there is
+        // nothing left to guess about here.
+        // User method on this receiver type.
+        let base = analysis_base_type(&recv_ty);
+        let want = analysis_last_segment(&base);
+        let pkg = analysis_file_package(a, file);
+        let mut i = 0;
+        while i < a.sym_names.len() {
+            if a.sym_kinds[i] == ANALYSIS_SYM_METHOD && a.sym_names[i] == word {
+                let recv = format!("{}", a.sym_receivers[i]);
+                let rbase = analysis_base_type(&recv);
+                let rlast = analysis_last_segment(&rbase);
+                if rlast == want {
+                    let detail = analysis_detail_for(a, i, &pkg);
+                    let sf = format!("{}", a.sym_files[i]);
+                    return analysis_resolution_new(i, true, sf, a.sym_lines[i], a.sym_cols[i], detail, true);
+                }
+            }
+            i += 1;
+        }
+        // Builtin method: detail only, no definition.
+        let bdetail = analysis_builtin_method_detail(&recv_ty, &word);
+        if bdetail != "" {
+            return analysis_resolution_new(-1, false, String::from(""), 0, 0, bdetail, true);
+        }
+        return analysis_resolution_none();
+    }
+    // Field access on a struct.
+    let base = analysis_base_type(&recv_ty);
+    let lookup = analysis_last_segment(&base);
+    let pkg = analysis_file_package(a, file);
+    let si = analysis_find_item(a, file, &lookup, &pkg);
+    if si < 0 || a.sym_kinds[si] != ANALYSIS_SYM_STRUCT {
+        return analysis_resolution_none();
+    }
+    let mut f = 0;
+    while f < a.fld_syms.len() {
+        if a.fld_syms[f] == si {
+            let fnm = format!("{}", a.fld_names[f]);
+            if fnm == word {
+                let fty = format!("{}", a.fld_tys[f]);
+                let ftyd = analysis_demangle_ty(&a.disp_keys, &a.disp_names, &fty);
+                let sname = format!("{}", a.sym_names[si]);
+                let detail = format!("{}.{}: {}", sname, fnm, ftyd);
+                let sf = format!("{}", a.sym_files[si]);
+                return analysis_resolution_new(si, true, sf, a.sym_lines[si], a.sym_cols[si], detail, true);
+            }
+        }
+        f += 1;
+    }
+    return analysis_resolution_none();
+}
+
+// Resolve a `a::b::c` path: the word is preceded by `::`.
+// The segments to the left are collected from the line;
+// the joined path is matched against symbol qualified
+// names (with the leftmost segment dropped as a second
+// try, for a package prefix), and `Enum::Variant` resolves
+// to the enum itself.
+fn analysis_resolve_qualified(a: &Analysis, file: &str, text: &str, line: i32, w: &AnalysisWord) -> AnalysisResolution {
+    // Copy the word out of the struct first (see resolve_at).
+    let word = format!("{}", w.word);
+    let lt = analysis_line_text(text, line);
+    let mut segs: Vec<String> = Vec::new();
+    let mut end = w.start - 4;
+    loop {
+        let mut s = end;
+        while s >= 0 && analysis_is_word_char(lt[s]) {
+            s -= 1;
+        }
+        let mut seg = String::from("");
+        let mut k = s + 1;
+        while k <= end {
+            seg.push(lt[k]);
+            k += 1;
+        }
+        if seg == "" {
+            break;
+        }
+        segs.push(seg);
+        if s >= 1 && lt[s] == ':' && lt[s - 1] == ':' {
+            end = s - 2;
+        } else {
+            break;
+        }
+    }
+    let mut joined = String::from("");
+    let mut ri = segs.len();
+    while ri > 0 {
+        ri -= 1;
+        if joined != "" {
+            joined.push_str("::");
+        }
+        joined.push_str(&segs[ri]);
+    }
+    if joined != "" {
+        joined.push_str("::");
+    }
+    joined.push_str(&word);
+    let mut joined2 = String::from("");
+    if segs.len() >= 2 {
+        let mut rj = segs.len() - 1;
+        while rj > 0 {
+            rj -= 1;
+            if joined2 != "" {
+                joined2.push_str("::");
+            }
+            joined2.push_str(&segs[rj]);
+        }
+        if joined2 != "" {
+            joined2.push_str("::");
+        }
+        joined2.push_str(&word);
+    }
+    let pkg = analysis_file_package(a, file);
+    let mut cands: Vec<String> = Vec::new();
+    cands.push(format!("{}", joined));
+    if joined2 != "" {
+        cands.push(format!("{}", joined2));
+    }
+    let mut ci = 0;
+    while ci < cands.len() {
+        let cand = format!("{}", cands[ci]);
+        let mut i = 0;
+        while i < a.sym_names.len() {
+            let q = format!("{}", a.sym_qualified[i]);
+            if q == cand {
+                let detail = analysis_detail_for(a, i, &pkg);
+                let sf = format!("{}", a.sym_files[i]);
+                return analysis_resolution_new(i, true, sf, a.sym_lines[i], a.sym_cols[i], detail, true);
+            }
+            i += 1;
+        }
+        let mut v = 0;
+        while v < a.var_names.len() {
+            if a.var_names[v] == word {
+                let esym = a.var_syms[v];
+                let eq = format!("{}", a.sym_qualified[esym]);
+                let mut want = eq;
+                want.push_str("::");
+                want.push_str(&word);
+                if want == cand {
+                    let detail = analysis_detail_for(a, esym, &pkg);
+                    let sf = format!("{}", a.sym_files[esym]);
+                    return analysis_resolution_new(esym, true, sf, a.sym_lines[esym], a.sym_cols[esym], detail, true);
+                }
+            }
+            v += 1;
+        }
+        ci += 1;
+    }
+    // `mod::item` — a module path inside the current package
+    // (Rust's resolve_qualified second branch): the symbol's
+    // module matches the path to the left of the last `::`.
+    // This is the branch that resolves `cli::helper` — the
+    // qualified display name is package-prefixed
+    // (`app::cli::helper`) while the source writes the bare
+    // module path, so the equality candidates above miss it.
+    let mut module = String::from("");
+    let mut ri2 = segs.len();
+    while ri2 > 0 {
+        ri2 -= 1;
+        if module != "" {
+            module.push_str("::");
+        }
+        module.push_str(&segs[ri2]);
+    }
+    if module != "" {
+        let mut pref = format!("{}", module);
+        pref.push_str("::");
+        let mut i = 0;
+        while i < a.sym_names.len() {
+            let nm = format!("{}", a.sym_names[i]);
+            if nm == word {
+                let m = format!("{}", a.sym_modules[i]);
+                if m == module || m.starts_with(&pref) {
+                    let detail = analysis_detail_for(a, i, &pkg);
+                    let sf = format!("{}", a.sym_files[i]);
+                    return analysis_resolution_new(i, true, sf, a.sym_lines[i], a.sym_cols[i], detail, true);
+                }
+            }
+            i += 1;
+        }
+    }
+    return analysis_resolution_none();
+}

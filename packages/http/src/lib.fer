@@ -1,0 +1,644 @@
+// http — a minimal HTTP/1.1 library in Ferra (NET.md §2).
+//
+// Ordinary Ferra code on top of `std::net`: request parsing,
+// response building, and minimal flat-object JSON helpers. It is
+// a library package, not a compiler builtin — a bug here is a
+// Ferra bug, debuggable with `ferra check` and `println!`.
+//
+// Limits (NET.md §2.8, fixed constants, not configuration):
+// header block 8192 bytes, request body 1 MiB, one request per
+// connection, no timeouts, no keep-alive.
+
+// ---------- limits ----------
+
+const MAX_HEADERS: i32 = 8192;
+
+const MAX_BODY: i32 = 1048576;
+
+// ---------- types (NET.md §2.2) ----------
+
+pub struct Request {
+    method: String,
+    path: String,
+    query: String,
+    version: String,
+    headers: HashMap<String,
+    String>,
+    body: String,
+}
+
+pub struct Response {
+    status: i32,
+    headers: HashMap<String,
+    String>,
+    body: String,
+}
+
+// ---------- helpers ----------
+
+// Byte-exact substring: `s[start..end]` as a fresh `String`.
+// (String range slicing `&s[a..b]` does not compile — NET.md
+// §7 Q9 — so this loop over `s[i]` + `push` stands in for it.
+// `push` appends the low byte, so multi-byte UTF-8 survives
+// byte for byte.)
+fn substr(s: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// Skip ASCII whitespace (` `, tab, newline, carriage return)
+// starting at `start`; returns the first non-space index.
+fn skip_ws(s: &str, start: i32) -> i32 {
+    let mut i = start;
+    while i < s.len() {
+        let c = s[i];
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+// One hex digit's value, or -1 for a non-hex character.
+fn hex_value(c: char) -> i32 {
+    if c >= '0' && c <= '9' {
+        return (c as i32) - 48;
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c as i32) - 87;
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c as i32) - 55;
+    }
+    return -1;
+}
+
+// One hex digit character (lowercase) for a value 0..16.
+fn hex_digit(d: i32) -> char {
+    if d < 10 {
+        return (48 + d) as char;
+    }
+    return (97 + (d - 10)) as char;
+}
+
+// Index of the `\r\n\r\n` terminator in `buf`, or -1.
+fn find_crlfcrlf(buf: &Vec<u8>) -> i32 {
+    let mut i = 0;
+    while i + 3 < buf.len() {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Hand-rolled `Content-Length` digit parse (no integer-parse
+// builtin exists in Ferra). Rejects non-digits, an empty value,
+// and overflow past `i32::MAX` with "bad content-length".
+fn parse_content_length(value: &str) -> Result<i32, String> {
+    if value.is_empty() {
+        return Err(String::from("bad content-length"));
+    }
+    let mut n: i32 = 0;
+    let mut i = 0;
+    while i < value.len() {
+        let c = value[i];
+        if c < '0' || c > '9' {
+            return Err(String::from("bad content-length"));
+        }
+        let d = (c as i32) - 48;
+        if n > (2147483647 - d) / 10 {
+            return Err(String::from("bad content-length"));
+        }
+        n = n * 10 + d;
+        i += 1;
+    }
+    return Ok(n);
+}
+
+// ---------- request parsing (NET.md §2.3) ----------
+
+// An empty request: the value a caller passes to
+// `read_request` / `parse_request` to be filled in. (A struct
+// cannot be a `Result` payload in codegen v0.1 — NET.md §7 Q9 —
+// so the request travels as an out-parameter, not as
+// `Result<Request, String>`.)
+pub fn empty_request() -> Request {
+    return Request {
+        method: String::from(""),
+        path: String::from(""),
+        query: String::from(""),
+        version: String::from(""),
+        headers: HashMap::new(),
+        body: String::from(""),
+    };
+}
+
+// Parse the request line + headers out of `text` (the header
+// block without its trailing `\r\n\r\n`) into `req`. Returns
+// the parsed `Content-Length` (0 when absent). The body itself
+// is read by the caller — from a stream in `read_request`, from
+// a string in `parse_request`. Fields are assigned only after
+// every fallible step, so on error `req` is left untouched.
+fn parse_head(text: &str, req: &mut Request) -> Result<i32, String> {
+    let lines = text.lines();
+    if lines.len() == 0 {
+        return Err(String::from("bad request line"));
+    }
+    let first = lines[0].clone();
+    let parts = first.split(" ");
+    if parts.len() != 3 {
+        return Err(String::from("bad request line"));
+    }
+    let method = parts[0].clone();
+    let target = parts[1].clone();
+    let version = parts[2].clone();
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(String::from("unsupported http version"));
+    }
+    if !target.starts_with("/") {
+        return Err(String::from("bad request line"));
+    }
+    let q = target.find("?");
+    let path = if q < 0 {
+        target.clone()
+    } else {
+        substr(&target, 0, q)
+    };
+    let query = if q < 0 {
+        String::from("")
+    } else {
+        substr(&target, q + 1, target.len())
+    };
+    let mut headers: HashMap<String, String> = HashMap::new();
+    let mut idx = 1;
+    while idx < lines.len() {
+        let line = lines[idx].clone();
+        let colon = line.find(":");
+        if colon < 0 {
+            return Err(String::from("bad header"));
+        }
+        let name = substr(&line, 0, colon).trim().to_lowercase();
+        if name.is_empty() {
+            return Err(String::from("bad header"));
+        }
+        let value = substr(&line, colon + 1, line.len()).trim();
+        headers.insert(name, value);
+        idx += 1;
+    }
+    // Chunked transfer encoding is out of scope (NET.md §4):
+    // any `transfer-encoding` header is rejected, not misread.
+    match headers.get("transfer-encoding") {
+        Some(_) => {
+            return Err(String::from("chunked transfer encoding is not supported"));
+        },
+        None => {},
+    }
+    let mut content_length = 0;
+    match headers.get("content-length") {
+        Some(v) => {
+            let n = parse_content_length(&v)?;
+            if n > MAX_BODY {
+                return Err(String::from("body too large"));
+            }
+            content_length = n;
+        },
+        None => {},
+    }
+    req.method = method;
+    req.path = path;
+    req.query = query;
+    req.version = version;
+    req.headers = headers;
+    req.body = String::from("");
+    return Ok(content_length);
+}
+
+// Read one request from `stream` (NET.md §2.3) into `req`.
+// Reads the header block (8 KiB cap), converts it with
+// `from_utf8`, parses the head, then reads exactly
+// `Content-Length` bytes of body (1 MiB cap) — consuming bytes
+// already read past the header terminator first, never
+// discarding them.
+//
+// Error strings map to statuses in the handler (§2.4):
+// "headers too large" / "body too large" -> 413, anything
+// else -> 400.
+pub fn read_request(stream: &mut TcpStream, req: &mut Request) -> Result<(), String> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut head_end: i32 = -1;
+    while head_end < 0 {
+        let chunk = (*stream).read_up_to(4096)?;
+        if chunk.len() == 0 {
+            return Err(String::from("incomplete request"));
+        }
+        for b in chunk {
+            buf.push(b);
+        }
+        if buf.len() > MAX_HEADERS {
+            return Err(String::from("headers too large"));
+        }
+        head_end = find_crlfcrlf(&buf);
+    }
+    let mut head_bytes: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < head_end {
+        head_bytes.push(buf[i]);
+        i += 1;
+    }
+    let head_text = String::from_utf8(head_bytes)?;
+    let content_length = parse_head(&head_text, &mut *req)?;
+    if content_length > 0 {
+        let mut body_bytes: Vec<u8> = Vec::new();
+        let mut j = head_end + 4;
+        while j < buf.len() && body_bytes.len() < content_length {
+            body_bytes.push(buf[j]);
+            j += 1;
+        }
+        while body_bytes.len() < content_length {
+            let chunk = (*stream).read_up_to(4096)?;
+            if chunk.len() == 0 {
+                return Err(String::from("incomplete body"));
+            }
+            for b in chunk {
+                if body_bytes.len() < content_length {
+                    body_bytes.push(b);
+                }
+            }
+        }
+        req.body = String::from_utf8(body_bytes)?;
+    }
+    return Ok(());
+}
+
+// Parse a complete raw request from a string (headers + body)
+// into `req`. Same head parser and caps as `read_request`,
+// for tests and for callers that already hold the bytes. No
+// sockets involved.
+pub fn parse_request(raw: &str, req: &mut Request) -> Result<(), String> {
+    let term = raw.find("\r\n\r\n");
+    if term < 0 {
+        return Err(String::from("incomplete request"));
+    }
+    if term > MAX_HEADERS {
+        return Err(String::from("headers too large"));
+    }
+    let head_text = substr(raw, 0, term);
+    let content_length = parse_head(&head_text, &mut *req)?;
+    if content_length > 0 {
+        let body_start = term + 4;
+        if raw.len() - body_start < content_length {
+            return Err(String::from("incomplete body"));
+        }
+        req.body = substr(raw, body_start, body_start + content_length);
+    }
+    return Ok(());
+}
+
+// Read exactly `n` bytes from `stream`, looping `read_up_to`
+// until `n` bytes are accumulated or EOF. A short read is
+// normal (TCP is a byte stream); EOF early is
+// "incomplete body". Used by the smoke-test client to read a
+// full response of a known length.
+pub fn read_exact(stream: &mut TcpStream, n: i32) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    while out.len() < n {
+        let chunk = (*stream).read_up_to(4096)?;
+        if chunk.len() == 0 {
+            return Err(String::from("incomplete body"));
+        }
+        for b in chunk {
+            if out.len() < n {
+                out.push(b);
+            }
+        }
+    }
+    return Ok(out);
+}
+
+// ---------- responses (NET.md §2.2, §2.5) ----------
+
+// Response constructors. (NET.md §2.2 spells these as
+// associated functions `Response::text` etc., but Ferra has no
+// no-`self` methods — §7 Q10 — so they are free functions.)
+fn new_response(status: i32, content_type: &str, body: String) -> Response {
+    let mut headers: HashMap<String, String> = HashMap::new();
+    headers.insert(String::from("content-type"), String::from(content_type));
+    return Response {
+        status: status,
+        headers: headers,
+        body: body,
+    };
+}
+
+pub fn response_text(body: String) -> Response {
+    return new_response(200, "text/plain; charset=utf-8", body);
+}
+
+pub fn response_html(body: String) -> Response {
+    return new_response(200, "text/html; charset=utf-8", body);
+}
+
+pub fn response_json(body: String) -> Response {
+    return new_response(200, "application/json", body);
+}
+
+pub fn response_status(status: i32, body: String) -> Response {
+    return new_response(status, "text/plain; charset=utf-8", body);
+}
+
+pub impl Response {
+    // Set one header; the name is lower-cased on store.
+    fn set_header(&mut self, name: &str, value: &str) {
+        let key = String::from(name).to_lowercase();
+        self.headers.insert(key, String::from(value));
+    }
+}
+
+fn reason_phrase(status: i32) -> String {
+    if status == 200 {
+        return String::from("OK");
+    } else if status == 400 {
+        return String::from("Bad Request");
+    } else if status == 404 {
+        return String::from("Not Found");
+    } else if status == 405 {
+        return String::from("Method Not Allowed");
+    } else if status == 413 {
+        return String::from("Content Too Large");
+    } else if status == 500 {
+        return String::from("Internal Server Error");
+    } else {
+        return String::from("Unknown");
+    }
+}
+
+// Serialise one response, in the fixed §2.5 order — status
+// line, Content-Type, user headers in insertion order,
+// Content-Length, `Connection: close`, blank line, body — as
+// one `String`, sent with one `write_all_str` call. User-set
+// `content-length` / `connection` / `content-type` values are
+// ignored: the first two are always computed here, and the
+// content type is emitted once, above.
+pub fn write_response(stream: &mut TcpStream, resp: &Response) -> Result<(), String> {
+    let reason = reason_phrase(resp.status);
+    // Copy the body to a local first: taking `&` of a struct
+    // field (`&resp.body`) miscompiles — the borrow points at
+    // garbage (the "never take & of a struct field" rule,
+    // NET.md §7 Q9). A local `String` borrows fine.
+    let body = resp.body.clone();
+    let mut out = String::from("");
+    let status_line = format!("HTTP/1.1 {} {}\r\n", resp.status, reason);
+    out.push_str(&status_line);
+    match resp.headers.get("content-type") {
+        Some(ct) => {
+            out.push_str("Content-Type: ");
+            out.push_str(&ct);
+            out.push_str("\r\n");
+        },
+        None => {
+            out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+        },
+    }
+    let keys = resp.headers.keys();
+    for k in keys {
+        if k == "content-length" || k == "connection" || k == "content-type" {
+            continue;
+        }
+        match resp.headers.get(&k) {
+            Some(v) => {
+                out.push_str(&k);
+                out.push_str(": ");
+                out.push_str(&v);
+                out.push_str("\r\n");
+            },
+            None => {},
+        }
+    }
+    out.push_str("Content-Length: ");
+    let body_len = body.len().to_string();
+    out.push_str(&body_len);
+    out.push_str("\r\n");
+    out.push_str("Connection: close\r\n");
+    out.push_str("\r\n");
+    out.push_str(&body);
+    return (*stream).write_all_str(&out);
+}
+
+// ---------- JSON helpers (NET.md §2.6) ----------
+
+// Escape `s` as a JSON string, quotes included: `"` -> `\"`,
+// `\` -> `\\`, newline -> `\n`, carriage return -> `\r`, tab
+// -> `\t`, any other control byte below 0x20 as `\u00XX`
+// (lowercase hex). Non-ASCII bytes pass through unchanged.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::from("\"");
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == '"' {
+            out.push_str("\\\"");
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else if c == '\n' {
+            out.push_str("\\n");
+        } else if c == '\r' {
+            out.push_str("\\r");
+        } else if c == '\t' {
+            out.push_str("\\t");
+        } else if (c as i32) < 32 {
+            out.push_str("\\u00");
+            let v = c as i32;
+            out.push(hex_digit(v / 16));
+            out.push(hex_digit(v % 16));
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out.push('"');
+    return out;
+}
+
+pub fn json_int(n: i32) -> String {
+    return n.to_string();
+}
+
+pub fn json_bool(b: bool) -> String {
+    if b {
+        return String::from("true");
+    }
+    return String::from("false");
+}
+
+// `"key":value` — `value` is an already-encoded JSON fragment.
+pub fn json_field(key: &str, value: &str) -> String {
+    let mut out = json_escape(key);
+    out.push_str(":");
+    out.push_str(value);
+    return out;
+}
+
+// "{" + fields joined with "," + "}".
+pub fn json_object(fields: Vec<String>) -> String {
+    let mut out = String::from("{");
+    let mut i = 0;
+    while i < fields.len() {
+        if i > 0 {
+            out.push_str(",");
+        }
+        out.push_str(&fields[i]);
+        i += 1;
+    }
+    out.push_str("}");
+    return out;
+}
+
+// "[" + items joined with "," + "]".
+pub fn json_array(items: Vec<String>) -> String {
+    let mut out = String::from("[");
+    let mut i = 0;
+    while i < items.len() {
+        if i > 0 {
+            out.push_str(",");
+        }
+        out.push_str(&items[i]);
+        i += 1;
+    }
+    out.push_str("]");
+    return out;
+}
+
+// Flat objects only: find `"key"`, skip whitespace, expect
+// `:`, skip whitespace, read a string value (with `\"` `\\`
+// `\n` `\r` `\t` `\b` `\f` `\/` and `\uXXXX` escapes decoded;
+// `\uXXXX` only when the code point is below 128) or `None`
+// for a missing key, a malformed value, or a non-string value.
+pub fn json_get_string(body: &str, key: &str) -> Option<String> {
+    let needle = json_escape(key);
+    let at = body.find(&needle);
+    if at < 0 {
+        return None;
+    }
+    let mut i = skip_ws(body, at + needle.len());
+    if i >= body.len() || body[i] != ':' {
+        return None;
+    }
+    i = skip_ws(body, i + 1);
+    if i >= body.len() || body[i] != '"' {
+        return None;
+    }
+    i += 1;
+    let mut out = String::from("");
+    while i < body.len() {
+        let c = body[i];
+        if c == '"' {
+            return Some(out);
+        } else if c == '\\' {
+            i += 1;
+            if i >= body.len() {
+                return None;
+            }
+            let e = body[i];
+            if e == '"' {
+                out.push('"');
+            } else if e == '\\' {
+                out.push('\\');
+            } else if e == '/' {
+                out.push('/');
+            } else if e == 'n' {
+                out.push('\n');
+            } else if e == 'r' {
+                out.push('\r');
+            } else if e == 't' {
+                out.push('\t');
+            } else if e == 'b' {
+                out.push((8 as char));
+            } else if e == 'f' {
+                out.push((12 as char));
+            } else if e == 'u' {
+                if i + 4 >= body.len() {
+                    return None;
+                }
+                let mut v: i32 = 0;
+                let mut k = 0;
+                while k < 4 {
+                    let d = hex_value(body[i + 1 + k]);
+                    if d < 0 {
+                        return None;
+                    }
+                    v = v * 16 + d;
+                    k += 1;
+                }
+                if v >= 128 {
+                    return None;
+                }
+                out.push((v as char));
+                i += 4;
+            } else {
+                return None;
+            }
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    return None;
+}
+
+// Flat objects only, `i32` numbers: find `"key"`, skip
+// whitespace, expect `:`, skip whitespace, read an optional
+// `-` plus digits (hand-rolled, overflow -> `None`).
+pub fn json_get_int(body: &str, key: &str) -> Option<i32> {
+    let needle = json_escape(key);
+    let at = body.find(&needle);
+    if at < 0 {
+        return None;
+    }
+    let mut i = skip_ws(body, at + needle.len());
+    if i >= body.len() || body[i] != ':' {
+        return None;
+    }
+    i = skip_ws(body, i + 1);
+    if i >= body.len() {
+        return None;
+    }
+    let mut neg = false;
+    if body[i] == '-' {
+        neg = true;
+        i += 1;
+    }
+    if i >= body.len() {
+        return None;
+    }
+    let mut n: i32 = 0;
+    let mut any = false;
+    while i < body.len() {
+        let c = body[i];
+        if c < '0' || c > '9' {
+            break;
+        }
+        any = true;
+        let d = (c as i32) - 48;
+        if n > (2147483647 - d) / 10 {
+            return None;
+        }
+        n = n * 10 + d;
+        i += 1;
+    }
+    if !any {
+        return None;
+    }
+    if neg {
+        return Some(0 - n);
+    }
+    return Some(n);
+}

@@ -81,6 +81,11 @@ pub fn emit(prog: &IrProgram) -> Result<Vec<u8>, String> {
 /// ABI — only the object format and the OS runtime differ (see
 /// WINDOWS-MACOS.md).
 pub fn emit_windows(prog: &IrProgram) -> Result<Vec<u8>, String> {
+    // `std::net` (NET.md §1) is Linux-only in v1: defence in
+    // depth behind the `build_program` gate in main.rs.
+    if prog_uses_net(prog) {
+        return Err("std::net is not supported on Windows yet".to_string());
+    }
     let mut e = Emitter::new_for(OsTarget::Windows);
     e.emit_program(prog);
     e.finish(prog)
@@ -94,9 +99,33 @@ pub fn emit_windows(prog: &IrProgram) -> Result<Vec<u8>, String> {
 /// Structural only: no macOS runner exists on the Linux build
 /// host, so execution is unverified (see WINDOWS-MACOS.md §7.5).
 pub fn emit_macos(prog: &IrProgram, ident: &str) -> Result<Vec<u8>, String> {
+    // `std::net` (NET.md §1) is Linux-only in v1: defence in
+    // depth behind the `build_program` gate in main.rs.
+    if prog_uses_net(prog) {
+        return Err("std::net is not supported on macOS yet".to_string());
+    }
     let mut e = Emitter::new_for(OsTarget::MacOS);
     e.emit_program(prog);
     e.finish_macos(prog, ident)
+}
+
+/// `std::net` (NET.md §1): does the lowered IR use the socket
+/// runtime — a `ferra_net_*` / `ferra_string_from_utf8` /
+/// `ferra_utf8_validate` call, or a `NetSocket` drop?
+fn prog_uses_net(prog: &IrProgram) -> bool {
+    prog.fns.iter().any(|f| {
+        f.instrs.iter().any(|ins| match ins {
+            IrInstr::Call { name, .. } => {
+                name.starts_with("ferra_net_")
+                    || name == "ferra_string_from_utf8"
+                    || name == "ferra_utf8_validate"
+            }
+            IrInstr::Drop { kind, .. } => {
+                matches!(kind, DropKind::NetSocket)
+            }
+            _ => false,
+        })
+    })
 }
 
 /// Compile target: the object format + OS runtime the direct
@@ -777,6 +806,39 @@ impl Emitter {
                 ".Lferra_getcwd_err",
                 b"cannot get current directory".as_slice(),
             ),
+            // LSP port (P0): the `Err` payloads of the two new
+            // stdin std functions.
+            (".Lferra_stdin_eof", b"eof".as_slice()),
+            (
+                ".Lferra_stdin_read_err",
+                b"cannot read stdin".as_slice(),
+            ),
+            (
+                ".Lferra_stdin_size_err",
+                b"invalid read size".as_slice(),
+            ),
+            // `std::net` (NET.md §1.4): the `Err` payloads of the
+            // socket builtins, length-prefixed like the interned
+            // strings (read through `ferra_string_from`).
+            (".Lferra_net_invalid_addr", b"invalid address".as_slice()),
+            (
+                ".Lferra_net_bind_err",
+                b"cannot bind address".as_slice(),
+            ),
+            (
+                ".Lferra_net_connect_err",
+                b"cannot connect".as_slice(),
+            ),
+            (".Lferra_net_accept_err", b"accept failed".as_slice()),
+            (".Lferra_net_read_err", b"read failed".as_slice()),
+            (
+                ".Lferra_net_readsize_err",
+                b"invalid read size".as_slice(),
+            ),
+            (".Lferra_net_write_err", b"write failed".as_slice()),
+            (".Lferra_net_send_err", b"send failed".as_slice()),
+            (".Lferra_net_recv_err", b"recv failed".as_slice()),
+            (".Lferra_net_utf8_err", b"invalid utf-8".as_slice()),
         ] {
             while self.rodata.len() % 8 != 0 {
                 self.rodata.push(0);
@@ -797,17 +859,20 @@ impl Emitter {
         self.data.insert("ferra_argc".to_string(), argc_off);
         self.data.insert("ferra_argv".to_string(), argc_off + 8);
         // B0 follow-up A (freelist, B9) + RAM optimisation
-        // (slab/arena): four more writable quads in the same
+        // (slab/arena): five more writable quads in the same
         // tail — `ferra_freelist` (head of the cached 4 KiB
         // blocks) and `ferra_freecount` (number of cached
         // blocks), plus `ferra_arena_cur` (bump pointer into
         // the current arena page) and `ferra_arena_end` (end
-        // of the current arena page). All start zeroed.
+        // of the current arena page), plus `ferra_alloc_lock`
+        // (the allocator lock word, 0 = free — see
+        // `emit_alloc_lock_acquire`). All start zeroed.
         self.data.insert("ferra_freelist".to_string(), argc_off + 16);
         self.data.insert("ferra_freecount".to_string(), argc_off + 24);
         self.data.insert("ferra_arena_cur".to_string(), argc_off + 32);
         self.data.insert("ferra_arena_end".to_string(), argc_off + 40);
-        self.rodata.extend_from_slice(&[0u8; 48]);
+        self.data.insert("ferra_alloc_lock".to_string(), argc_off + 48);
+        self.rodata.extend_from_slice(&[0u8; 56]);
     }
 
     /// Resolve all fixups against the final layout and write the
@@ -2008,6 +2073,26 @@ impl Emitter {
         self.store_rip(RAX, "ferra_argc");
         self.bytes(&[0x48, 0x8D, 0x44, 0x24, 0x08]); // lea 8(%rsp), %rax (argv)
         self.store_rip(RAX, "ferra_argv");
+        // `std::net` (NET.md §1): ignore SIGPIPE, so a write to a
+        // closed socket returns an error instead of killing the
+        // process. `rt_sigaction` (13): signum 13 (SIGPIPE), a
+        // 40-byte `struct sigaction` on the stack (handler =
+        // SIG_IGN (1), flags/restorer/mask = 0), no old action,
+        // sigsetsize 8.
+        self.bytes(&[0x48, 0x83, 0xEC, 0x28]); // sub $40, %rsp
+        self.mov_imm32_reg(RDI, 1); // mov $1, %rdi (SIG_IGN)
+        self.bytes(&[0x48, 0x89, 0x3C, 0x24]); // mov %rdi, (%rsp)
+        self.bytes(&[0x48, 0xC7, 0x44, 0x24, 0x08, 0, 0, 0, 0]); // movq $0, 8(%rsp)
+        self.bytes(&[0x48, 0xC7, 0x44, 0x24, 0x10, 0, 0, 0, 0]); // movq $0, 16(%rsp)
+        self.bytes(&[0x48, 0xC7, 0x44, 0x24, 0x18, 0, 0, 0, 0]); // movq $0, 24(%rsp)
+        self.bytes(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // movq $0, 32(%rsp)
+        self.bytes(&[0x48, 0x89, 0xE6]); // mov %rsp, %rsi (act)
+        self.mov_imm32_reg(RDI, 13); // mov $13, %rdi (SIGPIPE)
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx (no oldact)
+        self.mov_imm32_reg(R10, 8); // mov $8, %r10 (sigsetsize)
+        self.mov_imm32_reg(RAX, 13); // mov $13, %rax (rt_sigaction)
+        self.syscall();
+        self.bytes(&[0x48, 0x83, 0xC4, 0x28]); // add $40, %rsp
         self.call_sym("main");
         self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi
         // v1.2: `exit_group` (231), not `exit` (60): `main`
@@ -2379,6 +2464,8 @@ impl Emitter {
                     // v1.3: channel handle drops (both null-safe).
                     DropKind::Sender => "ferra_channel_sender_drop",
                     DropKind::Receiver => "ferra_channel_receiver_drop",
+                    // `std::net`: closing the fd (null-safe).
+                    DropKind::NetSocket => "ferra_net_close",
                 };
                 self.mov_slot_to_reg(*src, RDI);
                 self.call_sym(helper);
@@ -2673,6 +2760,9 @@ impl Emitter {
         self.emit_create_dir_all();
         self.emit_read_dir();
         self.emit_current_dir();
+        // LSP port (P0): the two new stdin std functions.
+        self.emit_read_stdin_line();
+        self.emit_read_stdin_bytes();
         // v1.2: threads and mutexes (see V1.2.md §3–§4).
         self.emit_mutex_new();
         self.emit_mutex_lock();
@@ -2686,6 +2776,23 @@ impl Emitter {
         self.emit_channel_clone_sender();
         self.emit_channel_sender_drop();
         self.emit_channel_receiver_drop();
+        // `std::net` (NET.md §1): the socket runtime — Linux raw
+        // syscalls only (see the `emit_net_*` helpers below).
+        self.emit_net_parse_addr();
+        self.emit_net_sockaddr();
+        self.emit_net_put_u32();
+        self.emit_net_tcp_bind();
+        self.emit_net_udp_bind();
+        self.emit_net_tcp_accept();
+        self.emit_net_tcp_connect();
+        self.emit_net_tcp_read();
+        self.emit_net_tcp_write_all();
+        self.emit_net_tcp_write_str();
+        self.emit_net_udp_send_to();
+        self.emit_net_udp_recv_from();
+        self.emit_net_close();
+        self.emit_net_utf8_validate();
+        self.emit_string_from_utf8();
         self.emit_panic(
             "ferra_panic_chan_closed",
             ".Lferra_chan_closed",
@@ -2714,6 +2821,125 @@ impl Emitter {
         }
     }
 
+    /// `xchg %eax, <data symbol>(%rip)` — a locked atomic
+    /// exchange against a `.rodata` quad (the `xchg` is
+    /// implicitly locked when the operand is memory, so no
+    /// separate `lock` prefix and no address register are
+    /// needed — this is what the allocator lock uses, so its
+    /// fast path is one instruction plus the `xchg`).
+    fn xchg_rip(&mut self, symbol: &str) {
+        self.b(0x87);
+        self.b(modrm(0, 0, 5));
+        self.fixup(Target::Data(symbol.to_string()));
+    }
+
+    /// The allocator lock: one word (`ferra_alloc_lock`, 0 =
+    /// free) guarding `ferra_alloc` / `ferra_free` — the arena
+    /// bump pointer, the freelist, and the `mmap`/`munmap`
+    /// paths — so two threads allocating at once cannot hand
+    /// out overlapping blocks (NET.md §7 Q16). States: 0 =
+    /// free, 1 = locked, 2 = locked with a waiter.
+    /// Linux: a 3-state futex lock — a locked `xchg` to claim,
+    /// `FUTEX_WAIT` on state 2 when contended, `FUTEX_WAKE` on
+    /// release when a waiter was seen. The `futex` syscall
+    /// clobbers `%rcx`, so the wait loop re-loads the lock
+    /// address after every wait. Windows: the word IS an
+    /// SRWLOCK (8 bytes, zero-initialised — the same layout as
+    /// the `Mutex` boxes), acquired/released with the Win32
+    /// calls. macOS: a plain spinlock (`xchg` + `pause`) —
+    /// the `pthread_mutex_t` used by `Mutex` needs a heap
+    /// object and one-time init, which cannot run before the
+    /// first allocation; hold times are a few instructions
+    /// (one `mmap` at most), so spinning is acceptable there.
+    /// Both sequences preserve `%rdi` (the caller's size /
+    /// pointer); the release preserves `%rax` as well, so it
+    /// can run on the return path of `ferra_alloc`. `spin` /
+    /// `done` are this site's local labels — `alloc` and
+    /// `free` each emit their own copy, so the labels must
+    /// differ per site.
+    fn emit_alloc_lock_acquire(&mut self, spin: &'static str, done: &'static str) {
+        if self.is_windows() {
+            self.lea_rip(RCX, "ferra_alloc_lock");
+            self.win_prologue(0);
+            self.win_call("AcquireSRWLockExclusive");
+            return;
+        }
+        if self.is_macos() {
+            self.local(spin);
+            self.mov_imm32_reg(RAX, 1); // mov $1, %eax
+            self.xchg_rip("ferra_alloc_lock"); // xchg %eax, lock
+            self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+            self.jcc_local(CC_JE, done);
+            self.bytes(&[0xF3, 0x90]); // pause
+            self.jmp_local(spin);
+            self.local(done);
+            return;
+        }
+        // Claim: xchg 1, old value in %eax; 0 means we got it.
+        self.mov_imm32_reg(RAX, 1); // mov $1, %eax
+        self.xchg_rip("ferra_alloc_lock"); // xchg %eax, lock
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JE, done);
+        self.local(spin);
+        // Contended: mark "locked with waiter" (2) and wait
+        // while the word stays 2. `%rdi` (the caller's size /
+        // pointer) is saved across the wait. A wake that lands
+        // before the wait is harmless: `FUTEX_WAIT` re-checks
+        // the word first and returns at once when it is no
+        // longer 2.
+        self.mov_imm32_reg(RAX, 2); // mov $2, %eax
+        self.xchg_rip("ferra_alloc_lock"); // xchg %eax, lock
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JE, done);
+        self.push_reg(RDI); // save size/pointer
+        self.lea_rip(RDI, "ferra_alloc_lock");
+        self.mov_imm32_reg(RSI, 0); // FUTEX_WAIT
+        self.mov_imm32_reg(RDX, 2); // expected value
+        self.bytes(&[0x45, 0x31, 0xD2]); // xor %r10d, %r10d (no timeout)
+        self.mov_imm32_reg(RAX, 202); // futex
+        self.syscall();
+        self.pop_reg(RDI);
+        self.jmp_local(spin);
+        self.local(done);
+    }
+
+    /// Release the allocator lock (see
+    /// `emit_alloc_lock_acquire`). Preserves `%rax` (the
+    /// return value) via push/pop; `%rdi` is dead on the
+    /// release path. `done` is this site's local label.
+    fn emit_alloc_lock_release(&mut self, done: &'static str) {
+        if self.is_windows() {
+            self.push_reg(RAX); // save return value
+            self.lea_rip(RCX, "ferra_alloc_lock");
+            self.win_prologue(0);
+            self.win_call("ReleaseSRWLockExclusive");
+            self.pop_reg(RAX);
+            return;
+        }
+        if self.is_macos() {
+            self.push_reg(RAX); // save return value
+            self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
+            self.xchg_rip("ferra_alloc_lock"); // xchg %eax, lock
+            self.pop_reg(RAX);
+            return;
+        }
+        // Store 0; if the old value was 2, a waiter is
+        // asleep (or about to sleep) — wake one.
+        self.push_reg(RAX); // save return value
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
+        self.xchg_rip("ferra_alloc_lock"); // xchg %eax, lock
+        self.imm8_reg(7, RAX, 2); // cmp $2, %rax
+        self.jcc_local(CC_JNE, done);
+        self.lea_rip(RDI, "ferra_alloc_lock");
+        self.mov_imm32_reg(RSI, 1); // FUTEX_WAKE
+        self.mov_imm32_reg(RDX, 1); // wake 1 waiter
+        self.bytes(&[0x45, 0x31, 0xD2]); // xor %r10d, %r10d
+        self.mov_imm32_reg(RAX, 202); // futex
+        self.syscall();
+        self.local(done);
+        self.pop_reg(RAX);
+    }
+
     /// `ferra_alloc(size in %rdi) -> %rax`: mmap one fresh
     /// page-rounded region and return a pointer 8 bytes past its
     /// base; the mapped size is stored at `[ptr - 8]` so
@@ -2735,12 +2961,20 @@ impl Emitter {
     /// is always `< 4096`, which is how `ferra_free` tells
     /// an arena block from a mapped region). `ferra_free` is
     /// a no-op for arena blocks — the compiler is
-    /// short-lived, so arena pages leak until exit. The
-    /// arena is single-threaded, like the freelist below.
+    /// short-lived, so arena pages leak until exit.
     /// Larger requests use the B9 freelist / mmap path.
+    /// Thread-safe: the whole function runs under the
+    /// allocator lock (`emit_alloc_lock_acquire` /
+    /// `emit_alloc_lock_release`) — the arena bump pointer,
+    /// the freelist, and the `mmap` refill are all shared
+    /// state (NET.md §7 Q16). The refill retry jumps to the
+    /// internal `alloc_body` label, not back to the symbol
+    /// entry, so the lock is taken exactly once per call.
     /// Mirrors `runtime_alloc` in `codegen_runtime.fer`.
     fn emit_alloc(&mut self) {
         self.sym("ferra_alloc");
+        self.emit_alloc_lock_acquire("al_spin", "al_done");
+        self.local("alloc_body");
         // Arena fast path: size + 8 <= 4088.
         self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax
         self.imm8_reg(0, RAX, 8); // add $8, %rax (stored value)
@@ -2760,7 +2994,7 @@ impl Emitter {
         self.mem_base(&[0x89], RAX, RSI, 0); // mov %rax, (%rsi)
         self.store_rip(RCX, "ferra_arena_cur");
         self.mem_base(&[0x8D], RAX, RSI, 8); // lea 8(%rsi), %rax
-        self.ret();
+        self.jmp_local("alloc_unlock");
         // Refill: map one fresh 4096-byte arena page, then retry.
         // Blocks start 8 bytes past the page base. Linux: `mmap`;
         // Windows: `VirtualAlloc` (NULL on failure, not a negative
@@ -2808,7 +3042,7 @@ impl Emitter {
         self.mem_base(&[0x8D], RCX, RAX, 4096); // lea 4096(%rax), %rcx (end)
         self.store_rip(RCX, "ferra_arena_end");
         self.pop_reg(RDI); // requested size
-        self.jmp_code("ferra_alloc"); // retry with a fresh page
+        self.jmp_local("alloc_body"); // retry with a fresh page (lock still held)
         // Freelist fast path (B0 follow-up A): %rax still
         // holds size + 8 from the arena attempt.
         self.local("alloc_big");
@@ -2827,7 +3061,7 @@ impl Emitter {
         self.mem_base(&[0x89], RDX, RCX, 0); // mov %rdx, (%rcx) (size)
         self.rr(&[0x89], RCX, RAX); // mov %rcx, %rax
         self.imm8_reg(0, RAX, 8); // add $8, %rax
-        self.ret();
+        self.jmp_local("alloc_unlock");
         // Slow path: map one fresh page-rounded region. Linux:
         // `mmap`; Windows: `VirtualAlloc` (same rounding, same
         // size stored at `[ptr - 8]`).
@@ -2879,6 +3113,8 @@ impl Emitter {
         }
         self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax)
         self.imm8_reg(0, RAX, 8); // add $8, %rax
+        self.local("alloc_unlock");
+        self.emit_alloc_lock_release("al_rel_done");
         self.ret();
     }
 
@@ -2888,15 +3124,32 @@ impl Emitter {
     /// compiler is short-lived. Exactly-4096-byte regions are
     /// pushed onto the `ferra_freelist` (B0 follow-up A, capped
     /// at 4096 blocks); larger regions are munmapped as
-    /// before. Mirrors `runtime_free` in `codegen_runtime.fer`.
+    /// before. Thread-safe: the freelist push/pop and the
+    /// `munmap` run under the allocator lock (see
+    /// `emit_alloc_lock_acquire`) — the freelist is shared
+    /// with `ferra_alloc` (NET.md §7 Q16). The null check
+    /// runs before the lock is taken, so freeing null never
+    /// contends; so does the arena check below — the stored
+    /// size is written once at allocation time and never
+    /// changes, so a block whose size reads `< 4096` is an
+    /// arena block that touches no shared state, and freeing
+    /// it takes no lock at all. (A non-arena block re-reads
+    /// its size under the lock; the in-lock check below is
+    /// belt-and-braces.) Mirrors `runtime_free` in
+    /// `codegen_runtime.fer`.
     fn emit_free(&mut self) {
         self.sym("ferra_free");
         self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
-        self.jcc_local(CC_JE, "free_done");
+        self.jcc_local(CC_JE, "free_null");
         self.mem_base(&[0x8B], RSI, RDI, -8); // mov -8(%rdi), %rsi (size)
         self.mov_imm32_reg(RCX, 4096);
         self.rr(&[0x39], RCX, RSI); // cmp %rcx, %rsi
-        self.jcc_local(CC_JB, "free_done"); // size < 4096 -> arena block
+        self.jcc_local(CC_JB, "free_null"); // size < 4096 -> arena block
+        self.emit_alloc_lock_acquire("fl_spin", "fl_done");
+        self.mem_base(&[0x8B], RSI, RDI, -8); // mov -8(%rdi), %rsi (size)
+        self.mov_imm32_reg(RCX, 4096);
+        self.rr(&[0x39], RCX, RSI); // cmp %rcx, %rsi
+        self.jcc_local(CC_JB, "free_unlock"); // size < 4096 -> arena block
         self.jcc_local(CC_JNE, "free_munmap"); // size != 4096 -> munmap
         self.load_rip(RCX, "ferra_freecount");
         self.mov_imm32_reg(RDX, 4096);
@@ -2912,7 +3165,7 @@ impl Emitter {
         self.load_rip(RCX, "ferra_freecount");
         self.imm8_reg(0, RCX, 1); // add $1, %rcx
         self.store_rip(RCX, "ferra_freecount");
-        self.ret();
+        self.jmp_local("free_unlock");
         self.local("free_munmap");
         if self.is_windows() {
             // VirtualFree(base, 0, MEM_RELEASE): frees the whole
@@ -2938,7 +3191,10 @@ impl Emitter {
             self.bytes(&[0xB8, 0x0B, 0x00, 0x00, 0x00]); // mov $11, %eax (munmap)
             self.syscall();
         }
-        self.local("free_done");
+        self.local("free_unlock");
+        self.emit_alloc_lock_release("fl_rel_done");
+        self.ret();
+        self.local("free_null");
         self.ret();
     }
 
@@ -4196,6 +4452,1113 @@ impl Emitter {
         self.ret();
         self.local("crd_done");
         self.ret();
+    }
+
+    // ---------- `std::net` runtime (NET.md §1) ----------
+    //
+    // Linux raw syscalls only (socket 41, connect 42, accept 43,
+    // sendto 44, recvfrom 45, bind 49, listen 50, read 0, write 1,
+    // close 3). Every helper returns a `Result` box (Ok tag 0,
+    // Err tag 1) except `ferra_net_parse_addr`,
+    // `ferra_net_sockaddr`, `ferra_net_put_u32` and
+    // `ferra_utf8_validate`, which are plain leaf helpers, and
+    // `ferra_net_close`, which is the `DropKind::NetSocket`
+    // finaliser. `ferra_alloc` panics on OOM, so none of these
+    // check for a null allocation.
+
+    /// `std::net`: `push %rbp; mov %rsp, %rbp; sub $frame, %rsp`
+    /// — the frame prologue of the socket helpers.
+    fn emit_net_frame(&mut self, frame: u32) {
+        self.b(0x55); // push %rbp
+        self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+        self.b(0x48);
+        self.b(0x81);
+        self.b(0xEC); // sub $frame, %rsp
+        self.u32(frame);
+    }
+
+    /// `std::net`: build an `Err` `Result` box from the rodata
+    /// string `label` and return from the current frame-based
+    /// helper (`leave; ret`). The caller must have done any
+    /// cleanup (close/free) first.
+    fn emit_net_err(&mut self, label: &str) {
+        self.lea_rip(RDI, label);
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (Err payload)
+        self.mov_imm32_reg(RDI, 1); // mov $1, %rdi (tag 1 = Err)
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+    }
+
+    /// `std::net`: build an `Ok` `Result` box from the payload in
+    /// `%rsi` and return from the current frame-based helper.
+    fn emit_net_ok_ret(&mut self) {
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (tag 0 = Ok)
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+    }
+
+    /// `std::net`: build an `Ok(())` box (payload 0) and return
+    /// from the current frame-based helper.
+    fn emit_net_ok_unit_ret(&mut self) {
+        self.bytes(&[0x31, 0xF6]); // xor %esi, %esi (unit payload)
+        self.emit_net_ok_ret();
+    }
+
+    /// `std::net`: `ferra_net_parse_addr(str in %rdi) ->
+    /// %rax = IPv4 address (memory order: o1 | o2<<8 | o3<<16 |
+    /// o4<<24, so a plain u32 store yields network-order bytes),
+    /// %rdx = port (host order), %rcx = 1 on success, 0 on
+    /// failure`. Accepts `"a.b.c.d:port"` and `"localhost:port"`
+    /// (by string comparison, = 127.0.0.1); no DNS, no IPv6.
+    /// Pure register code: no calls, no stack use, caller-saved
+    /// registers only. On failure `%rax`/`%rdx` are garbage —
+    /// callers must check `%rcx` first.
+    fn emit_net_parse_addr(&mut self) {
+        self.sym("ferra_net_parse_addr");
+        // %rsi = string pointer, %r10 = length, %rax = index,
+        // %rdi = ip accumulator, %r8 = current value, %r9 =
+        // digit count, %rdx = octet index (then port).
+        self.rr(&[0x89], RDI, RSI); // mov %rdi, %rsi
+        self.mem_base(&[0x8B], R10, RSI, -8); // mov -8(%rsi), %r10 (len)
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (i = 0)
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (ip = 0)
+        // "localhost" fast path: len >= 10, first 8 bytes
+        // "localho", byte 8 == 't', byte 9 == ':'.
+        self.mov_imm32_reg(RCX, 10);
+        self.rr(&[0x39], RCX, R10); // cmp %rcx, %r10 (len vs 10)
+        self.jcc_local(CC_JB, "pa_ipv4");
+        self.mem_base(&[0x8B], R8, RSI, 0); // mov (%rsi), %r8
+        self.mov_imm64_reg(RCX, 0x736F_686C_6163_6F6C); // "localho"
+        self.rr(&[0x39], RCX, R8); // cmp %rcx, %r8
+        self.jcc_local(CC_JNE, "pa_ipv4");
+        self.mem_base(&[0x0F, 0xB6], RCX, RSI, 8); // movzbq 8(%rsi), %rcx
+        self.mov_imm32_reg(RDX, 0x74); // 't'
+        self.rr(&[0x39], RDX, RCX); // cmp %rdx, %rcx
+        self.jcc_local(CC_JNE, "pa_ipv4");
+        self.mem_base(&[0x0F, 0xB6], RCX, RSI, 9); // movzbq 9(%rsi), %rcx
+        self.mov_imm32_reg(RDX, 0x3A); // ':'
+        self.rr(&[0x39], RDX, RCX); // cmp %rdx, %rcx
+        self.jcc_local(CC_JNE, "pa_ipv4");
+        // Matched: ip = 127.0.0.1 (memory order), i = 10.
+        self.mov_imm32_reg(RDI, 0x0100_007F);
+        self.mov_imm32_reg(RAX, 10); // mov $10, %rax (i)
+        self.jmp_local("pa_port");
+        // IPv4: four dot-separated octets, then ':'.
+        self.local("pa_ipv4");
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx (octet index = 0)
+        self.local("pa_octet");
+        self.mov_imm32_reg(R8, 0); // val = 0
+        self.mov_imm32_reg(R9, 0); // digits = 0
+        self.local("pa_digit");
+        self.rr(&[0x39], R10, RAX); // cmp %r10, %rax (i vs len)
+        self.jcc_local(CC_JAE, "pa_octet_end");
+        self.bytes(&[0x48, 0x0F, 0xB6, 0x0C, 0x06]); // movzbq (%rsi,%rax), %rcx
+        // Immediate compares: the constants fit in a sign-extended
+        // imm8, and %rdx (the octet index) must survive the loop.
+        self.imm8_reg(7, RCX, 0x30); // cmp $'0', %rcx
+        self.jcc_local(CC_JB, "pa_octet_end");
+        self.imm8_reg(7, RCX, 0x39); // cmp $'9', %rcx
+        self.jcc_local(CC_JA, "pa_octet_end");
+        // val = val * 10 + (c - '0'). No scratch register is
+        // free here (%rdx is the octet index), so `lea` does
+        // the multiply: val * 5, then double, then add the digit.
+        self.imm8_reg(5, RCX, 0x30); // sub $'0', %rcx
+        self.bytes(&[0x4F, 0x8D, 0x04, 0x80]); // lea (%r8,%r8,4), %r8 (val * 5)
+        self.rr(&[0x01], R8, R8); // add %r8, %r8 (val * 10)
+        self.rr(&[0x01], RCX, R8); // add %rcx, %r8 (+ digit)
+        self.reg_op(&[0xFF], 0, R9); // inc %r9 (digits)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax (i)
+        self.mov_imm32_reg(RCX, 3);
+        self.rr(&[0x39], RCX, R9); // cmp %rcx, %r9 (digits vs 3)
+        self.jcc_local(CC_JA, "pa_fail");
+        self.jmp_local("pa_digit");
+        self.local("pa_octet_end");
+        // Empty octet, or an octet over 255: fail.
+        self.rr(&[0x85], R9, R9); // test %r9, %r9 (digits)
+        self.jcc_local(CC_JE, "pa_fail");
+        self.mov_imm32_reg(RCX, 255);
+        self.rr(&[0x39], RCX, R8); // cmp %rcx, %r8 (val vs 255)
+        self.jcc_local(CC_JA, "pa_fail");
+        // ip |= val << (8 * octet_index).
+        self.rr(&[0x89], RDX, RCX); // mov %rdx, %rcx (octet index)
+        self.shift_imm8(4, RCX, 3); // shl $3, %rcx (bits)
+        self.shift_cl(4, R8); // shl %cl, %r8
+        self.rr(&[0x09], R8, RDI); // or %r8, %rdi (ip)
+        // Last octet? Then expect ':'; otherwise expect '.'.
+        self.mov_imm32_reg(RCX, 3);
+        self.rr(&[0x39], RCX, RDX); // cmp %rcx, %rdx (index vs 3)
+        self.jcc_local(CC_JE, "pa_colon");
+        self.rr(&[0x39], R10, RAX); // cmp %r10, %rax (i vs len)
+        self.jcc_local(CC_JAE, "pa_fail");
+        self.bytes(&[0x48, 0x0F, 0xB6, 0x0C, 0x06]); // movzbq (%rsi,%rax), %rcx
+        self.mov_imm32_reg(R8, 0x2E); // '.'
+        self.rr(&[0x39], R8, RCX); // cmp %r8, %rcx
+        self.jcc_local(CC_JNE, "pa_fail");
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax (skip '.')
+        self.reg_op(&[0xFF], 0, RDX); // inc %rdx (octet index)
+        self.jmp_local("pa_octet");
+        self.local("pa_colon");
+        self.rr(&[0x39], R10, RAX); // cmp %r10, %rax (i vs len)
+        self.jcc_local(CC_JAE, "pa_fail");
+        self.bytes(&[0x48, 0x0F, 0xB6, 0x0C, 0x06]); // movzbq (%rsi,%rax), %rcx
+        self.mov_imm32_reg(R8, 0x3A); // ':'
+        self.rr(&[0x39], R8, RCX); // cmp %r8, %rcx
+        self.jcc_local(CC_JNE, "pa_fail");
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax (skip ':')
+        // Port: 1-5 digits, must reach the end, <= 65535.
+        self.local("pa_port");
+        self.mov_imm32_reg(R8, 0); // port value = 0
+        self.mov_imm32_reg(R9, 0); // digits = 0
+        self.local("pa_pdigit");
+        self.rr(&[0x39], R10, RAX); // cmp %r10, %rax (i vs len)
+        self.jcc_local(CC_JAE, "pa_port_end");
+        self.bytes(&[0x48, 0x0F, 0xB6, 0x0C, 0x06]); // movzbq (%rsi,%rax), %rcx
+        self.mov_imm32_reg(RDX, 0x30); // '0'
+        self.rr(&[0x39], RDX, RCX); // cmp %rdx, %rcx
+        self.jcc_local(CC_JB, "pa_fail");
+        self.mov_imm32_reg(RDX, 0x39); // '9'
+        self.rr(&[0x39], RDX, RCX); // cmp %rdx, %rcx
+        self.jcc_local(CC_JA, "pa_fail");
+        self.imm8_reg(5, RCX, 0x30); // sub $'0', %rcx
+        self.rr(&[0x89], R8, RDX); // mov %r8, %rdx (val)
+        self.shift_imm8(4, RDX, 3); // shl $3, %rdx (val * 8)
+        self.shift_imm8(4, R8, 1); // shl $1, %r8 (val * 2)
+        self.rr(&[0x01], RDX, R8); // add %rdx, %r8 (val * 10)
+        self.rr(&[0x01], RCX, R8); // add %rcx, %r8 (+ digit)
+        self.reg_op(&[0xFF], 0, R9); // inc %r9 (digits)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax (i)
+        self.mov_imm32_reg(RCX, 5);
+        self.rr(&[0x39], RCX, R9); // cmp %rcx, %r9 (digits vs 5)
+        self.jcc_local(CC_JA, "pa_fail");
+        self.jmp_local("pa_pdigit");
+        self.local("pa_port_end");
+        self.rr(&[0x85], R9, R9); // test %r9, %r9 (digits)
+        self.jcc_local(CC_JE, "pa_fail");
+        self.rr(&[0x39], R10, RAX); // cmp %r10, %rax (i vs len)
+        self.jcc_local(CC_JNE, "pa_fail"); // trailing garbage
+        self.mov_imm32_reg(RCX, 65535);
+        self.rr(&[0x39], RCX, R8); // cmp %rcx, %r8 (port vs 65535)
+        self.jcc_local(CC_JA, "pa_fail");
+        // Success: %rax = ip, %rdx = port, %rcx = 1.
+        self.rr(&[0x89], R8, RDX); // mov %r8, %rdx (port)
+        self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax (ip)
+        self.mov_imm32_reg(RCX, 1); // ok = 1
+        self.ret();
+        self.local("pa_fail");
+        self.bytes(&[0x31, 0xC9]); // xor %ecx, %ecx (ok = 0)
+        self.ret();
+    }
+
+    /// `std::net`: `ferra_net_sockaddr(ip in %rdi, port in %rsi,
+    /// dst in %rdx)` — fill a 16-byte `sockaddr_in` at `dst`
+    /// (family AF_INET, port in network order, address bytes,
+    /// `sin_zero` cleared). Leaf, no calls.
+    fn emit_net_sockaddr(&mut self) {
+        self.sym("ferra_net_sockaddr");
+        self.bytes(&[0x66, 0xC7, 0x02, 0x02, 0x00]); // movw $2, (%rdx) (AF_INET)
+        self.rr(&[0x89], RSI, RAX); // mov %rsi, %rax (port)
+        self.bytes(&[0x66, 0xC1, 0xC0, 0x08]); // rol $8, %ax (host -> network order)
+        self.bytes(&[0x66, 0x89, 0x42, 0x02]); // movw %ax, 2(%rdx) (sin_port)
+        self.rr(&[0x89], RDI, RCX); // mov %rdi, %rcx (ip)
+        self.bytes(&[0x89, 0x4A, 0x04]); // mov %ecx, 4(%rdx) (sin_addr)
+        self.mem_base(&[0xC7], 0, RDX, 8); // movq $0, 8(%rdx) (sin_zero)
+        self.u32(0);
+        self.ret();
+    }
+
+    /// `std::net`: `ferra_net_put_u32(dst in %rdi, value in %rsi)
+    /// -> %rax` — write `value` as decimal ASCII at `dst`,
+    /// return the end pointer (one past the last digit). Leaf, no
+    /// calls; digits are pushed on the stack and popped in
+    /// order. Used to format the sender address in `recv_from`.
+    fn emit_net_put_u32(&mut self) {
+        self.sym("ferra_net_put_u32");
+        self.rr(&[0x85], RSI, RSI); // test %rsi, %rsi
+        self.jcc_local(CC_JNE, "pu_loop");
+        self.bytes(&[0xC6, 0x07, 0x30]); // movb $'0', (%rdi)
+        self.mem_base(&[0x8D], RAX, RDI, 1); // lea 1(%rdi), %rax
+        self.ret();
+        self.local("pu_loop");
+        self.bytes(&[0x31, 0xC9]); // xor %ecx, %ecx (digit count)
+        self.local("pu_div");
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
+        self.rr(&[0x89], RSI, RAX); // mov %rsi, %rax (value)
+        self.mov_imm32_reg(R8, 10); // mov $10, %r8
+        self.reg_op(&[0xF7], 6, R8); // div %r8 (rax = quot, rdx = rem)
+        self.push_reg(RDX); // push %rdx (digit)
+        self.reg_op(&[0xFF], 0, RCX); // inc %rcx (count)
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (quotient)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JNE, "pu_div");
+        self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax (out cursor)
+        self.local("pu_out");
+        self.rr(&[0x85], RCX, RCX); // test %rcx, %rcx
+        self.jcc_local(CC_JE, "pu_done");
+        self.pop_reg(RDX); // pop %rdx (digit)
+        self.bytes(&[0x80, 0xC2, 0x30]); // add $'0', %dl
+        self.bytes(&[0x88, 0x10]); // mov %dl, (%rax)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax
+        self.reg_op(&[0xFF], 1, RCX); // dec %rcx
+        self.jmp_local("pu_out");
+        self.local("pu_done");
+        self.ret();
+    }
+
+    /// `std::net`: `ferra_net_tcp_bind(addr in %rdi) ->
+    /// Result<TcpListener, String>` — `socket` + `bind` +
+    /// `listen(fd, 128)`, with `SO_REUSEADDR` set so repeated
+    /// test runs rebind promptly (it does not allow two
+    /// simultaneous binds, so the bind-failure test still
+    /// passes). Frame (80 bytes): -8 addr, -16 fd, -24 ip,
+    /// -32 port, -40 optval, -64 sockaddr (16 bytes).
+    fn emit_net_tcp_bind(&mut self) {
+        self.sym("ferra_net_tcp_bind");
+        self.emit_net_frame(80);
+        self.mem_rbp(&[0x89], RDI, -8); // mov %rdi, -8(%rbp) (addr)
+        self.call_sym("ferra_net_parse_addr");
+        self.mem_rbp(&[0x89], RAX, -24); // mov %rax, -24(%rbp) (ip)
+        self.mem_rbp(&[0x89], RDX, -32); // mov %rdx, -32(%rbp) (port)
+        self.rr(&[0x85], RCX, RCX); // test %rcx, %rcx (ok)
+        self.jcc_local(CC_JE, "tb_bad_addr");
+        // socket(AF_INET=2, SOCK_STREAM=1, 0).
+        self.mov_imm32_reg(RAX, 41);
+        self.mov_imm32_reg(RDI, 2);
+        self.mov_imm32_reg(RSI, 1);
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JS, "tb_bind_err");
+        self.mem_rbp(&[0x89], RAX, -16); // mov %rax, -16(%rbp) (fd)
+        // setsockopt(fd, SOL_SOCKET=1, SO_REUSEADDR=2, &optval, 4);
+        // the result is ignored — binding proceeds regardless.
+        self.mem_rbp(&[0xC7], 0, -40); // movq $1, -40(%rbp) (optval)
+        self.u32(1);
+        self.mem_rbp(&[0x8B], RAX, -16); // mov -16(%rbp), %rax (fd)
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi
+        self.mov_imm32_reg(RSI, 1); // SOL_SOCKET
+        self.mov_imm32_reg(RDX, 2); // SO_REUSEADDR
+        self.mem_rbp(&[0x8D], R10, -40); // lea -40(%rbp), %r10
+        self.mov_imm32_reg(R8, 4); // optlen
+        self.mov_imm32_reg(RAX, 54); // setsockopt
+        self.syscall();
+        // bind(fd, sockaddr, 16).
+        self.mem_rbp(&[0x8B], RAX, -24); // mov -24(%rbp), %rax (ip)
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi
+        self.mem_rbp(&[0x8B], RAX, -32); // mov -32(%rbp), %rax (port)
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi
+        self.mem_rbp(&[0x8D], RDX, -64); // lea -64(%rbp), %rdx (sockaddr)
+        self.call_sym("ferra_net_sockaddr");
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.mem_rbp(&[0x8D], RSI, -64); // lea -64(%rbp), %rsi
+        self.mov_imm32_reg(RDX, 16);
+        self.mov_imm32_reg(RAX, 49); // bind
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JS, "tb_close_err");
+        // listen(fd, 128).
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.mov_imm32_reg(RSI, 128);
+        self.mov_imm32_reg(RAX, 50); // listen
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JS, "tb_close_err");
+        // Box the fd and return Ok.
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.call_sym("ferra_box_new");
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (payload)
+        self.emit_net_ok_ret();
+        // Error paths: close the fd, then Err("cannot bind
+        // address"); a socket failure has no fd to close.
+        self.local("tb_close_err");
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.mov_imm32_reg(RAX, 3); // close
+        self.syscall();
+        self.local("tb_bind_err");
+        self.emit_net_err(".Lferra_net_bind_err");
+        self.local("tb_bad_addr");
+        self.emit_net_err(".Lferra_net_invalid_addr");
+    }
+
+    /// `std::net`: `ferra_net_udp_bind(addr in %rdi) ->
+    /// Result<UdpSocket, String>` — like `ferra_net_tcp_bind`
+    /// but `SOCK_DGRAM` and no `listen`. Same frame layout.
+    fn emit_net_udp_bind(&mut self) {
+        self.sym("ferra_net_udp_bind");
+        self.emit_net_frame(80);
+        self.mem_rbp(&[0x89], RDI, -8); // mov %rdi, -8(%rbp) (addr)
+        self.call_sym("ferra_net_parse_addr");
+        self.mem_rbp(&[0x89], RAX, -24); // mov %rax, -24(%rbp) (ip)
+        self.mem_rbp(&[0x89], RDX, -32); // mov %rdx, -32(%rbp) (port)
+        self.rr(&[0x85], RCX, RCX); // test %rcx, %rcx (ok)
+        self.jcc_local(CC_JE, "ub_bad_addr");
+        // socket(AF_INET=2, SOCK_DGRAM=2, 0).
+        self.mov_imm32_reg(RAX, 41);
+        self.mov_imm32_reg(RDI, 2);
+        self.mov_imm32_reg(RSI, 2);
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JS, "ub_bind_err");
+        self.mem_rbp(&[0x89], RAX, -16); // mov %rax, -16(%rbp) (fd)
+        // setsockopt(fd, SOL_SOCKET=1, SO_REUSEADDR=2, &optval, 4).
+        self.mem_rbp(&[0xC7], 0, -40); // movq $1, -40(%rbp) (optval)
+        self.u32(1);
+        self.mem_rbp(&[0x8B], RAX, -16); // mov -16(%rbp), %rax (fd)
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi
+        self.mov_imm32_reg(RSI, 1); // SOL_SOCKET
+        self.mov_imm32_reg(RDX, 2); // SO_REUSEADDR
+        self.mem_rbp(&[0x8D], R10, -40); // lea -40(%rbp), %r10
+        self.mov_imm32_reg(R8, 4); // optlen
+        self.mov_imm32_reg(RAX, 54); // setsockopt
+        self.syscall();
+        // bind(fd, sockaddr, 16).
+        self.mem_rbp(&[0x8B], RAX, -24); // mov -24(%rbp), %rax (ip)
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi
+        self.mem_rbp(&[0x8B], RAX, -32); // mov -32(%rbp), %rax (port)
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi
+        self.mem_rbp(&[0x8D], RDX, -64); // lea -64(%rbp), %rdx (sockaddr)
+        self.call_sym("ferra_net_sockaddr");
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.mem_rbp(&[0x8D], RSI, -64); // lea -64(%rbp), %rsi
+        self.mov_imm32_reg(RDX, 16);
+        self.mov_imm32_reg(RAX, 49); // bind
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JS, "ub_close_err");
+        // Box the fd and return Ok.
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.call_sym("ferra_box_new");
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (payload)
+        self.emit_net_ok_ret();
+        self.local("ub_close_err");
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.mov_imm32_reg(RAX, 3); // close
+        self.syscall();
+        self.local("ub_bind_err");
+        self.emit_net_err(".Lferra_net_bind_err");
+        self.local("ub_bad_addr");
+        self.emit_net_err(".Lferra_net_invalid_addr");
+    }
+
+    /// `std::net`: `ferra_net_tcp_accept(listener box in %rdi)
+    /// -> Result<TcpStream, String>` — one blocking `accept`
+    /// (no peer address requested). Leaf, no frame.
+    fn emit_net_tcp_accept(&mut self) {
+        self.sym("ferra_net_tcp_accept");
+        self.mem_base(&[0x8B], RDI, RDI, 0); // mov (%rdi), %rdi (fd)
+        self.mov_imm32_reg(RAX, 43); // accept
+        self.bytes(&[0x31, 0xF6]); // xor %esi, %esi (no addr)
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx (no addrlen)
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JS, "ta_err");
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi (fd)
+        self.call_sym("ferra_box_new");
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (payload)
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (tag 0 = Ok)
+        self.call_sym("ferra_enum_new");
+        self.ret();
+        self.local("ta_err");
+        self.lea_rip(RDI, ".Lferra_net_accept_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (Err payload)
+        self.mov_imm32_reg(RDI, 1); // mov $1, %rdi (tag 1 = Err)
+        self.call_sym("ferra_enum_new");
+        self.ret();
+    }
+
+    /// `std::net`: `ferra_net_tcp_connect(addr in %rdi) ->
+    /// Result<TcpStream, String>` — `socket` + `connect`. Same
+    /// frame layout as the bind helpers.
+    fn emit_net_tcp_connect(&mut self) {
+        self.sym("ferra_net_tcp_connect");
+        self.emit_net_frame(80);
+        self.mem_rbp(&[0x89], RDI, -8); // mov %rdi, -8(%rbp) (addr)
+        self.call_sym("ferra_net_parse_addr");
+        self.mem_rbp(&[0x89], RAX, -24); // mov %rax, -24(%rbp) (ip)
+        self.mem_rbp(&[0x89], RDX, -32); // mov %rdx, -32(%rbp) (port)
+        self.rr(&[0x85], RCX, RCX); // test %rcx, %rcx (ok)
+        self.jcc_local(CC_JE, "tc_bad_addr");
+        // socket(AF_INET=2, SOCK_STREAM=1, 0).
+        self.mov_imm32_reg(RAX, 41);
+        self.mov_imm32_reg(RDI, 2);
+        self.mov_imm32_reg(RSI, 1);
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JS, "tc_conn_err");
+        self.mem_rbp(&[0x89], RAX, -16); // mov %rax, -16(%rbp) (fd)
+        // connect(fd, sockaddr, 16).
+        self.mem_rbp(&[0x8B], RAX, -24); // mov -24(%rbp), %rax (ip)
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi
+        self.mem_rbp(&[0x8B], RAX, -32); // mov -32(%rbp), %rax (port)
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi
+        self.mem_rbp(&[0x8D], RDX, -64); // lea -64(%rbp), %rdx (sockaddr)
+        self.call_sym("ferra_net_sockaddr");
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.mem_rbp(&[0x8D], RSI, -64); // lea -64(%rbp), %rsi
+        self.mov_imm32_reg(RDX, 16);
+        self.mov_imm32_reg(RAX, 42); // connect
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JS, "tc_close_err");
+        // Box the fd and return Ok.
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.call_sym("ferra_box_new");
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (payload)
+        self.emit_net_ok_ret();
+        self.local("tc_close_err");
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.mov_imm32_reg(RAX, 3); // close
+        self.syscall();
+        self.local("tc_conn_err");
+        self.emit_net_err(".Lferra_net_connect_err");
+        self.local("tc_bad_addr");
+        self.emit_net_err(".Lferra_net_invalid_addr");
+    }
+
+    /// `std::net`: `ferra_net_tcp_read(stream box in %rdi, max
+    /// in %rsi) -> Result<Vec<u8>, String>` — ONE `read`
+    /// syscall into a `Vec` of capacity `max`; the packed bytes
+    /// are then expanded backwards into the Vec's 8-byte slots
+    /// (slot `i` = byte `i`, safe since `8i >= i`). An empty
+    /// `Vec` means EOF. Frame (64 bytes): -8 box, -16 fd,
+    /// -24 max, -32 vec, -40 n, -48 data.
+    fn emit_net_tcp_read(&mut self) {
+        self.sym("ferra_net_tcp_read");
+        self.emit_net_frame(64);
+        self.mem_rbp(&[0x89], RDI, -8); // mov %rdi, -8(%rbp) (box)
+        self.mem_rbp(&[0x89], RSI, -24); // mov %rsi, -24(%rbp) (max)
+        self.rr(&[0x85], RSI, RSI); // test %rsi, %rsi
+        self.jcc_local(CC_JLE, "tr_size_err");
+        // fd = *box.
+        self.mem_rbp(&[0x8B], RAX, -8); // mov -8(%rbp), %rax (box)
+        self.mem_base(&[0x8B], RAX, RAX, 0); // mov (%rax), %rax (fd)
+        self.mem_rbp(&[0x89], RAX, -16); // mov %rax, -16(%rbp) (fd)
+        // vec = ferra_alloc(16 + max * 8); len = 0, cap = max.
+        self.mem_rbp(&[0x8B], RAX, -24); // mov -24(%rbp), %rax (max)
+        self.shift_imm8(4, RAX, 3); // shl $3, %rax
+        self.imm8_reg(0, RAX, 16); // add $16, %rax
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi
+        self.call_sym("ferra_alloc");
+        self.mem_rbp(&[0x89], RAX, -32); // mov %rax, -32(%rbp) (vec)
+        self.mem_base(&[0xC7], 0, RAX, 0); // movq $0, (%rax) (len)
+        self.u32(0);
+        self.mem_rbp(&[0x8B], RCX, -24); // mov -24(%rbp), %rcx (max)
+        self.mem_base(&[0x89], RCX, RAX, 8); // mov %rcx, 8(%rax) (cap)
+        // n = read(fd, vec + 16, max).
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.mem_rbp(&[0x8B], RSI, -32); // mov -32(%rbp), %rsi (vec)
+        self.imm8_reg(0, RSI, 16); // add $16, %rsi (data)
+        self.mem_rbp(&[0x8B], RDX, -24); // mov -24(%rbp), %rdx (max)
+        self.mov_imm32_reg(RAX, 0); // read
+        self.syscall();
+        self.mem_rbp(&[0x89], RAX, -40); // mov %rax, -40(%rbp) (n)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JS, "tr_read_err");
+        self.jcc_local(CC_JE, "tr_done"); // n == 0: EOF, empty Vec
+        // Expand the packed bytes backwards into slots.
+        self.mem_rbp(&[0x8B], RSI, -32); // mov -32(%rbp), %rsi (vec)
+        self.imm8_reg(0, RSI, 16); // add $16, %rsi (data)
+        self.mem_rbp(&[0x89], RSI, -48); // mov %rsi, -48(%rbp) (data)
+        self.mem_rbp(&[0x8B], RAX, -40); // mov -40(%rbp), %rax (n)
+        self.reg_op(&[0xFF], 1, RAX); // dec %rax (i = n - 1)
+        self.local("tr_expand");
+        self.mem_rbp(&[0x8B], RSI, -48); // mov -48(%rbp), %rsi (data)
+        self.movzbq_indexed(R8, RSI); // movzbq (%rsi,%rax), %r8 (byte i)
+        self.rr(&[0x89], RAX, RCX); // mov %rax, %rcx (i)
+        self.shift_imm8(4, RCX, 3); // shl $3, %rcx (i * 8)
+        self.rr(&[0x01], RSI, RCX); // add %rsi, %rcx (slot addr)
+        self.mem_base(&[0x89], R8, RCX, 0); // mov %r8, (%rcx) (slot i)
+        self.reg_op(&[0xFF], 1, RAX); // dec %rax (i--)
+        self.jcc_local(CC_JNS, "tr_expand");
+        // len = n.
+        self.mem_rbp(&[0x8B], RCX, -40); // mov -40(%rbp), %rcx (n)
+        self.mem_rbp(&[0x8B], RAX, -32); // mov -32(%rbp), %rax (vec)
+        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax) (len)
+        self.local("tr_done");
+        self.mem_rbp(&[0x8B], RSI, -32); // mov -32(%rbp), %rsi (vec)
+        self.emit_net_ok_ret();
+        self.local("tr_read_err");
+        self.mem_rbp(&[0x8B], RDI, -32); // mov -32(%rbp), %rdi (vec)
+        self.call_sym("ferra_free");
+        self.emit_net_err(".Lferra_net_read_err");
+        self.local("tr_size_err");
+        self.emit_net_err(".Lferra_net_readsize_err");
+    }
+
+    /// `std::net`: `ferra_net_tcp_write_all(stream box in %rdi,
+    /// slots in %rsi, len in %rdx) -> Result<(), String>` —
+    /// pack the `Vec<u8>` slots into a temp buffer, then loop
+    /// `write` until everything is out (a `write` returning 0
+    /// is treated as an error, so no partial write is ever
+    /// visible). Frame (64 bytes): -8 box, -16 fd, -24 slots,
+    /// -32 len, -40 packed, -48 done.
+    fn emit_net_tcp_write_all(&mut self) {
+        self.sym("ferra_net_tcp_write_all");
+        self.emit_net_frame(64);
+        self.mem_rbp(&[0x89], RDI, -8); // mov %rdi, -8(%rbp) (box)
+        self.mem_rbp(&[0x89], RSI, -24); // mov %rsi, -24(%rbp) (slots)
+        self.mem_rbp(&[0x89], RDX, -32); // mov %rdx, -32(%rbp) (len)
+        // fd = *box.
+        self.mem_rbp(&[0x8B], RAX, -8); // mov -8(%rbp), %rax (box)
+        self.mem_base(&[0x8B], RAX, RAX, 0); // mov (%rax), %rax (fd)
+        self.mem_rbp(&[0x89], RAX, -16); // mov %rax, -16(%rbp) (fd)
+        // Empty write: nothing to do.
+        self.mem_rbp(&[0x8B], RAX, -32); // mov -32(%rbp), %rax (len)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JE, "tw_ok");
+        // packed = ferra_alloc(len).
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi (len)
+        self.call_sym("ferra_alloc");
+        self.mem_rbp(&[0x89], RAX, -40); // mov %rax, -40(%rbp) (packed)
+        // Pack: packed[i] = slots[i] & 0xFF.
+        self.bytes(&[0x31, 0xC9]); // xor %ecx, %ecx (i = 0)
+        self.local("tw_pack");
+        self.mem_rbp(&[0x3B], RCX, -32); // cmp -32(%rbp), %rcx (len vs i)
+        self.jcc_local(CC_JAE, "tw_pack_done");
+        self.mem_rbp(&[0x8B], RSI, -24); // mov -24(%rbp), %rsi (slots)
+        self.rr(&[0x89], RCX, RAX); // mov %rcx, %rax (i)
+        self.shift_imm8(4, RAX, 3); // shl $3, %rax (i * 8)
+        self.rr(&[0x01], RSI, RAX); // add %rsi, %rax (slot addr)
+        self.mem_base(&[0x8B], RAX, RAX, 0); // mov (%rax), %rax (slot)
+        self.mem_rbp(&[0x8B], RSI, -40); // mov -40(%rbp), %rsi (packed)
+        self.bytes(&[0x88, 0x04, 0x0E]); // mov %al, (%rsi,%rcx)
+        self.reg_op(&[0xFF], 0, RCX); // inc %rcx (i++)
+        self.jmp_local("tw_pack");
+        self.local("tw_pack_done");
+        // done = 0; loop write(fd, packed + done, len - done).
+        self.mem_rbp(&[0xC7], 0, -48); // movq $0, -48(%rbp) (done)
+        self.u32(0);
+        self.local("tw_loop");
+        self.mem_rbp(&[0x8B], RAX, -48); // mov -48(%rbp), %rax (done)
+        self.mem_rbp(&[0x3B], RAX, -32); // cmp -32(%rbp), %rax (len vs done)
+        self.jcc_local(CC_JAE, "tw_free_ok");
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.mem_rbp(&[0x8B], RSI, -40); // mov -40(%rbp), %rsi (packed)
+        self.mem_rbp(&[0x03], RSI, -48); // add -48(%rbp), %rsi (+ done)
+        self.mem_rbp(&[0x8B], RDX, -32); // mov -32(%rbp), %rdx (len)
+        self.mem_rbp(&[0x2B], RDX, -48); // sub -48(%rbp), %rdx (- done)
+        self.mov_imm32_reg(RAX, 1); // write
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JLE, "tw_err");
+        self.mem_rbp(&[0x01], RAX, -48); // add %rax, -48(%rbp) (done += n)
+        self.jmp_local("tw_loop");
+        self.local("tw_free_ok");
+        self.mem_rbp(&[0x8B], RDI, -40); // mov -40(%rbp), %rdi (packed)
+        self.call_sym("ferra_free");
+        self.local("tw_ok");
+        self.emit_net_ok_unit_ret();
+        self.local("tw_err");
+        self.mem_rbp(&[0x8B], RDI, -40); // mov -40(%rbp), %rdi (packed)
+        self.call_sym("ferra_free");
+        self.emit_net_err(".Lferra_net_write_err");
+    }
+
+    /// `std::net`: `ferra_net_tcp_write_str(stream box in %rdi,
+    /// str in %rsi) -> Result<(), String>` — like
+    /// `ferra_net_tcp_write_all`, but the string's bytes are
+    /// already packed, so no temp buffer. Frame (48 bytes):
+    /// -8 box, -16 fd, -24 str, -32 len, -40 done.
+    fn emit_net_tcp_write_str(&mut self) {
+        self.sym("ferra_net_tcp_write_str");
+        self.emit_net_frame(48);
+        self.mem_rbp(&[0x89], RDI, -8); // mov %rdi, -8(%rbp) (box)
+        self.mem_rbp(&[0x89], RSI, -24); // mov %rsi, -24(%rbp) (str)
+        self.mem_base(&[0x8B], RAX, RSI, -8); // mov -8(%rsi), %rax (len)
+        self.mem_rbp(&[0x89], RAX, -32); // mov %rax, -32(%rbp) (len)
+        // fd = *box.
+        self.mem_rbp(&[0x8B], RAX, -8); // mov -8(%rbp), %rax (box)
+        self.mem_base(&[0x8B], RAX, RAX, 0); // mov (%rax), %rax (fd)
+        self.mem_rbp(&[0x89], RAX, -16); // mov %rax, -16(%rbp) (fd)
+        // Empty write: nothing to do.
+        self.mem_rbp(&[0x8B], RAX, -32); // mov -32(%rbp), %rax (len)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JE, "ts_ok");
+        // done = 0; loop write(fd, str + done, len - done).
+        self.mem_rbp(&[0xC7], 0, -40); // movq $0, -40(%rbp) (done)
+        self.u32(0);
+        self.local("ts_loop");
+        self.mem_rbp(&[0x8B], RAX, -40); // mov -40(%rbp), %rax (done)
+        self.mem_rbp(&[0x3B], RAX, -32); // cmp -32(%rbp), %rax (len vs done)
+        self.jcc_local(CC_JAE, "ts_ok");
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.mem_rbp(&[0x8B], RSI, -24); // mov -24(%rbp), %rsi (str)
+        self.mem_rbp(&[0x03], RSI, -40); // add -40(%rbp), %rsi (+ done)
+        self.mem_rbp(&[0x8B], RDX, -32); // mov -32(%rbp), %rdx (len)
+        self.mem_rbp(&[0x2B], RDX, -40); // sub -40(%rbp), %rdx (- done)
+        self.mov_imm32_reg(RAX, 1); // write
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JLE, "ts_err");
+        self.mem_rbp(&[0x01], RAX, -40); // add %rax, -40(%rbp) (done += n)
+        self.jmp_local("ts_loop");
+        self.local("ts_ok");
+        self.emit_net_ok_unit_ret();
+        self.local("ts_err");
+        self.emit_net_err(".Lferra_net_write_err");
+    }
+
+    /// `std::net`: `ferra_net_udp_send_to(socket box in %rdi,
+    /// slots in %rsi, len in %rdx, addr in %rcx) -> Result<i32,
+    /// String>` — pack the `Vec<u8>` slots, then loop `sendto`
+    /// until everything is out (a `sendto` returning 0 is an
+    /// error). An empty payload sends one empty datagram and
+    /// returns 0. Frame (96 bytes): -8 box, -16 fd, -24 slots,
+    /// -32 len, -40 addr, -48 ip, -56 port, -64 packed,
+    /// -72 done, -96 sockaddr (16 bytes).
+    fn emit_net_udp_send_to(&mut self) {
+        self.sym("ferra_net_udp_send_to");
+        self.emit_net_frame(96);
+        self.mem_rbp(&[0x89], RDI, -8); // mov %rdi, -8(%rbp) (box)
+        self.mem_rbp(&[0x89], RSI, -24); // mov %rsi, -24(%rbp) (slots)
+        self.mem_rbp(&[0x89], RDX, -32); // mov %rdx, -32(%rbp) (len)
+        self.mem_rbp(&[0x89], RCX, -40); // mov %rcx, -40(%rbp) (addr)
+        self.mem_rbp(&[0x8B], RDI, -40); // mov -40(%rbp), %rdi (addr)
+        self.call_sym("ferra_net_parse_addr");
+        self.mem_rbp(&[0x89], RAX, -48); // mov %rax, -48(%rbp) (ip)
+        self.mem_rbp(&[0x89], RDX, -56); // mov %rdx, -56(%rbp) (port)
+        self.rr(&[0x85], RCX, RCX); // test %rcx, %rcx (ok)
+        self.jcc_local(CC_JE, "us_bad_addr");
+        // fd = *box.
+        self.mem_rbp(&[0x8B], RAX, -8); // mov -8(%rbp), %rax (box)
+        self.mem_base(&[0x8B], RAX, RAX, 0); // mov (%rax), %rax (fd)
+        self.mem_rbp(&[0x89], RAX, -16); // mov %rax, -16(%rbp) (fd)
+        // Build the destination sockaddr.
+        self.mem_rbp(&[0x8B], RAX, -48); // mov -48(%rbp), %rax (ip)
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi
+        self.mem_rbp(&[0x8B], RAX, -56); // mov -56(%rbp), %rax (port)
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi
+        self.mem_rbp(&[0x8D], RDX, -96); // lea -96(%rbp), %rdx (sockaddr)
+        self.call_sym("ferra_net_sockaddr");
+        // Empty payload: one zero-length datagram, return 0.
+        self.mem_rbp(&[0x8B], RAX, -32); // mov -32(%rbp), %rax (len)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JE, "us_empty");
+        // packed = ferra_alloc(len); pack the slots.
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi (len)
+        self.call_sym("ferra_alloc");
+        self.mem_rbp(&[0x89], RAX, -64); // mov %rax, -64(%rbp) (packed)
+        self.bytes(&[0x31, 0xC9]); // xor %ecx, %ecx (i = 0)
+        self.local("us_pack");
+        self.mem_rbp(&[0x3B], RCX, -32); // cmp -32(%rbp), %rcx (len vs i)
+        self.jcc_local(CC_JAE, "us_pack_done");
+        self.mem_rbp(&[0x8B], RSI, -24); // mov -24(%rbp), %rsi (slots)
+        self.rr(&[0x89], RCX, RAX); // mov %rcx, %rax (i)
+        self.shift_imm8(4, RAX, 3); // shl $3, %rax (i * 8)
+        self.rr(&[0x01], RSI, RAX); // add %rsi, %rax (slot addr)
+        self.mem_base(&[0x8B], RAX, RAX, 0); // mov (%rax), %rax (slot)
+        self.mem_rbp(&[0x8B], RSI, -64); // mov -64(%rbp), %rsi (packed)
+        self.bytes(&[0x88, 0x04, 0x0E]); // mov %al, (%rsi,%rcx)
+        self.reg_op(&[0xFF], 0, RCX); // inc %rcx (i++)
+        self.jmp_local("us_pack");
+        self.local("us_pack_done");
+        // done = 0; loop sendto(fd, packed + done, len - done,
+        // 0, sockaddr, 16).
+        self.mem_rbp(&[0xC7], 0, -72); // movq $0, -72(%rbp) (done)
+        self.u32(0);
+        self.local("us_loop");
+        self.mem_rbp(&[0x8B], RAX, -72); // mov -72(%rbp), %rax (done)
+        self.mem_rbp(&[0x3B], RAX, -32); // cmp -32(%rbp), %rax (len vs done)
+        self.jcc_local(CC_JAE, "us_free_ok");
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.mem_rbp(&[0x8B], RSI, -64); // mov -64(%rbp), %rsi (packed)
+        self.mem_rbp(&[0x03], RSI, -72); // add -72(%rbp), %rsi (+ done)
+        self.mem_rbp(&[0x8B], RDX, -32); // mov -32(%rbp), %rdx (len)
+        self.mem_rbp(&[0x2B], RDX, -72); // sub -72(%rbp), %rdx (- done)
+        self.bytes(&[0x45, 0x31, 0xD2]); // xor %r10d, %r10d (flags = 0)
+        self.mem_rbp(&[0x8D], R8, -96); // lea -96(%rbp), %r8 (sockaddr)
+        self.mov_imm32_reg(R9, 16); // addrlen
+        self.mov_imm32_reg(RAX, 44); // sendto
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JLE, "us_err");
+        self.mem_rbp(&[0x01], RAX, -72); // add %rax, -72(%rbp) (done += n)
+        self.jmp_local("us_loop");
+        self.local("us_free_ok");
+        self.mem_rbp(&[0x8B], RDI, -64); // mov -64(%rbp), %rdi (packed)
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RSI, -72); // mov -72(%rbp), %rsi (sent, payload)
+        self.emit_net_ok_ret();
+        self.local("us_empty");
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.mem_rbp(&[0x8B], RSI, -24); // mov -24(%rbp), %rsi (slots)
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx (len = 0)
+        self.bytes(&[0x45, 0x31, 0xD2]); // xor %r10d, %r10d (flags = 0)
+        self.mem_rbp(&[0x8D], R8, -96); // lea -96(%rbp), %r8 (sockaddr)
+        self.mov_imm32_reg(R9, 16); // addrlen
+        self.mov_imm32_reg(RAX, 44); // sendto
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JS, "us_err_no_free");
+        self.bytes(&[0x31, 0xF6]); // xor %esi, %esi (sent = 0)
+        self.emit_net_ok_ret();
+        self.local("us_err");
+        self.mem_rbp(&[0x8B], RDI, -64); // mov -64(%rbp), %rdi (packed)
+        self.call_sym("ferra_free");
+        self.local("us_err_no_free");
+        self.emit_net_err(".Lferra_net_send_err");
+        self.local("us_bad_addr");
+        self.emit_net_err(".Lferra_net_invalid_addr");
+    }
+
+    /// `std::net`: `ferra_net_udp_recv_from(socket box in %rdi,
+    /// max in %rsi) -> Result<(Vec<u8>, String), String>` — one
+    /// `recvfrom`; the payload `Vec` is built like
+    /// `ferra_net_tcp_read` (datagrams longer than `max` are
+    /// truncated by the kernel), and the sender is formatted as
+    /// `"a.b.c.d:port"` from the returned `sockaddr_in`. The
+    /// pair goes in the 24-byte multi-slot `Result` box
+    /// (`[tag][vec][sender]`). Frame (128 bytes): -8 box,
+    /// -16 fd, -24 max, -32 vec, -40 n, -48 addrlen, -56 cursor
+    /// (then sender), -64 data, -80 sockaddr (16 bytes),
+    /// -120 sender buffer (32 bytes).
+    fn emit_net_udp_recv_from(&mut self) {
+        self.sym("ferra_net_udp_recv_from");
+        self.emit_net_frame(128);
+        self.mem_rbp(&[0x89], RDI, -8); // mov %rdi, -8(%rbp) (box)
+        self.mem_rbp(&[0x89], RSI, -24); // mov %rsi, -24(%rbp) (max)
+        self.rr(&[0x85], RSI, RSI); // test %rsi, %rsi
+        self.jcc_local(CC_JLE, "ur_size_err");
+        // fd = *box.
+        self.mem_rbp(&[0x8B], RAX, -8); // mov -8(%rbp), %rax (box)
+        self.mem_base(&[0x8B], RAX, RAX, 0); // mov (%rax), %rax (fd)
+        self.mem_rbp(&[0x89], RAX, -16); // mov %rax, -16(%rbp) (fd)
+        // vec = ferra_alloc(16 + max * 8); len = 0, cap = max.
+        self.mem_rbp(&[0x8B], RAX, -24); // mov -24(%rbp), %rax (max)
+        self.shift_imm8(4, RAX, 3); // shl $3, %rax
+        self.imm8_reg(0, RAX, 16); // add $16, %rax
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi
+        self.call_sym("ferra_alloc");
+        self.mem_rbp(&[0x89], RAX, -32); // mov %rax, -32(%rbp) (vec)
+        self.mem_base(&[0xC7], 0, RAX, 0); // movq $0, (%rax) (len)
+        self.u32(0);
+        self.mem_rbp(&[0x8B], RCX, -24); // mov -24(%rbp), %rcx (max)
+        self.mem_base(&[0x89], RCX, RAX, 8); // mov %rcx, 8(%rax) (cap)
+        // n = recvfrom(fd, vec + 16, max, 0, sockaddr, &addrlen).
+        self.mem_rbp(&[0xC7], 0, -48); // movq $16, -48(%rbp) (addrlen)
+        self.u32(16);
+        self.mem_rbp(&[0x8B], RDI, -16); // mov -16(%rbp), %rdi (fd)
+        self.mem_rbp(&[0x8B], RSI, -32); // mov -32(%rbp), %rsi (vec)
+        self.imm8_reg(0, RSI, 16); // add $16, %rsi (data)
+        self.mem_rbp(&[0x8B], RDX, -24); // mov -24(%rbp), %rdx (max)
+        self.bytes(&[0x45, 0x31, 0xD2]); // xor %r10d, %r10d (flags = 0)
+        self.mem_rbp(&[0x8D], R8, -80); // lea -80(%rbp), %r8 (sockaddr)
+        self.mem_rbp(&[0x8D], R9, -48); // lea -48(%rbp), %r9 (&addrlen)
+        self.mov_imm32_reg(RAX, 45); // recvfrom
+        self.syscall();
+        self.mem_rbp(&[0x89], RAX, -40); // mov %rax, -40(%rbp) (n)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JS, "ur_recv_err");
+        // Expand the packed bytes backwards into slots.
+        self.mem_rbp(&[0x8B], RSI, -32); // mov -32(%rbp), %rsi (vec)
+        self.imm8_reg(0, RSI, 16); // add $16, %rsi (data)
+        self.mem_rbp(&[0x89], RSI, -64); // mov %rsi, -64(%rbp) (data)
+        self.mem_rbp(&[0x8B], RAX, -40); // mov -40(%rbp), %rax (n)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JE, "ur_sender");
+        self.reg_op(&[0xFF], 1, RAX); // dec %rax (i = n - 1)
+        self.local("ur_expand");
+        self.mem_rbp(&[0x8B], RSI, -64); // mov -64(%rbp), %rsi (data)
+        self.movzbq_indexed(R8, RSI); // movzbq (%rsi,%rax), %r8 (byte i)
+        self.rr(&[0x89], RAX, RCX); // mov %rax, %rcx (i)
+        self.shift_imm8(4, RCX, 3); // shl $3, %rcx (i * 8)
+        self.rr(&[0x01], RSI, RCX); // add %rsi, %rcx (slot addr)
+        self.mem_base(&[0x89], R8, RCX, 0); // mov %r8, (%rcx) (slot i)
+        self.reg_op(&[0xFF], 1, RAX); // dec %rax (i--)
+        self.jcc_local(CC_JNS, "ur_expand");
+        // len = n.
+        self.mem_rbp(&[0x8B], RCX, -40); // mov -40(%rbp), %rcx (n)
+        self.mem_rbp(&[0x8B], RAX, -32); // mov -32(%rbp), %rax (vec)
+        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax) (len)
+        self.local("ur_sender");
+        // Format "a.b.c.d:port" into the stack buffer with
+        // `ferra_net_put_u32`; the cursor lives in -56(%rbp).
+        self.mem_rbp(&[0x8D], RAX, -120); // lea -120(%rbp), %rax (buf)
+        self.mem_rbp(&[0x89], RAX, -56); // mov %rax, -56(%rbp) (cursor)
+        // Octet 1 (sockaddr+4), then '.'.
+        self.mem_rbp(&[0x8B], RDI, -56); // mov -56(%rbp), %rdi (cursor)
+        self.mem_rbp(&[0x0F, 0xB6], RSI, -76); // movzbq -76(%rbp), %rsi
+        self.call_sym("ferra_net_put_u32");
+        self.mem_rbp(&[0x89], RAX, -56); // mov %rax, -56(%rbp) (cursor)
+        self.mem_rbp(&[0x8B], RAX, -56); // mov -56(%rbp), %rax
+        self.bytes(&[0xC6, 0x00, 0x2E]); // movb $'.', (%rax)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax
+        self.mem_rbp(&[0x89], RAX, -56); // mov %rax, -56(%rbp)
+        // Octet 2, then '.'.
+        self.mem_rbp(&[0x8B], RDI, -56); // mov -56(%rbp), %rdi (cursor)
+        self.mem_rbp(&[0x0F, 0xB6], RSI, -75); // movzbq -75(%rbp), %rsi
+        self.call_sym("ferra_net_put_u32");
+        self.mem_rbp(&[0x89], RAX, -56); // mov %rax, -56(%rbp) (cursor)
+        self.mem_rbp(&[0x8B], RAX, -56); // mov -56(%rbp), %rax
+        self.bytes(&[0xC6, 0x00, 0x2E]); // movb $'.', (%rax)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax
+        self.mem_rbp(&[0x89], RAX, -56); // mov %rax, -56(%rbp)
+        // Octet 3, then '.'.
+        self.mem_rbp(&[0x8B], RDI, -56); // mov -56(%rbp), %rdi (cursor)
+        self.mem_rbp(&[0x0F, 0xB6], RSI, -74); // movzbq -74(%rbp), %rsi
+        self.call_sym("ferra_net_put_u32");
+        self.mem_rbp(&[0x89], RAX, -56); // mov %rax, -56(%rbp) (cursor)
+        self.mem_rbp(&[0x8B], RAX, -56); // mov -56(%rbp), %rax
+        self.bytes(&[0xC6, 0x00, 0x2E]); // movb $'.', (%rax)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax
+        self.mem_rbp(&[0x89], RAX, -56); // mov %rax, -56(%rbp)
+        // Octet 4, then ':'.
+        self.mem_rbp(&[0x8B], RDI, -56); // mov -56(%rbp), %rdi (cursor)
+        self.mem_rbp(&[0x0F, 0xB6], RSI, -73); // movzbq -73(%rbp), %rsi
+        self.call_sym("ferra_net_put_u32");
+        self.mem_rbp(&[0x89], RAX, -56); // mov %rax, -56(%rbp) (cursor)
+        self.mem_rbp(&[0x8B], RAX, -56); // mov -56(%rbp), %rax
+        self.bytes(&[0xC6, 0x00, 0x3A]); // movb $':', (%rax)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax
+        self.mem_rbp(&[0x89], RAX, -56); // mov %rax, -56(%rbp)
+        // Port: sin_port is network order — swap the bytes.
+        self.mem_rbp(&[0x8B], RDI, -56); // mov -56(%rbp), %rdi (cursor)
+        self.mem_rbp(&[0x0F, 0xB7], RAX, -78); // movzwq -78(%rbp), %rax
+        self.bytes(&[0x66, 0xC1, 0xC0, 0x08]); // rol $8, %ax
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (port)
+        self.call_sym("ferra_net_put_u32");
+        self.mem_rbp(&[0x89], RAX, -56); // mov %rax, -56(%rbp) (cursor)
+        // sender = String::from the buffer (len = cursor - buf).
+        self.mem_rbp(&[0x8B], RAX, -56); // mov -56(%rbp), %rax (end)
+        self.mem_rbp(&[0x8D], RCX, -120); // lea -120(%rbp), %rcx (buf)
+        self.rr(&[0x2B], RAX, RCX); // sub %rcx, %rax (len = end - buf)
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (len)
+        self.mem_rbp(&[0x8D], RDI, -120); // lea -120(%rbp), %rdi (buf)
+        self.call_sym("ferra_string_from_bytes");
+        self.mem_rbp(&[0x89], RAX, -56); // mov %rax, -56(%rbp) (sender)
+        // Ok((vec, sender)): a 24-byte box [tag][vec][sender].
+        self.mov_imm32_reg(RDI, 24);
+        self.call_sym("ferra_alloc");
+        self.mem_base(&[0xC7], 0, RAX, 0); // movq $0, (%rax) (tag 0)
+        self.u32(0);
+        self.mem_rbp(&[0x8B], RCX, -32); // mov -32(%rbp), %rcx (vec)
+        self.mem_base(&[0x89], RCX, RAX, 8); // mov %rcx, 8(%rax)
+        self.mem_rbp(&[0x8B], RCX, -56); // mov -56(%rbp), %rcx (sender)
+        self.mem_base(&[0x89], RCX, RAX, 16); // mov %rcx, 16(%rax)
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("ur_recv_err");
+        self.mem_rbp(&[0x8B], RDI, -32); // mov -32(%rbp), %rdi (vec)
+        self.call_sym("ferra_free");
+        self.emit_net_err(".Lferra_net_recv_err");
+        self.local("ur_size_err");
+        self.emit_net_err(".Lferra_net_readsize_err");
+    }
+
+    /// `std::net`: `ferra_net_close(box in %rdi)` — the
+    /// `DropKind::NetSocket` finaliser: close the fd inside the
+    /// box (never free the box itself — the slot drop does that
+    /// like `Mutex` boxes). A null box or a negative fd is a
+    /// no-op. Leaf, no frame.
+    fn emit_net_close(&mut self) {
+        self.sym("ferra_net_close");
+        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
+        self.jcc_local(CC_JE, "nc_done");
+        self.mem_base(&[0x8B], RAX, RDI, 0); // mov (%rdi), %rax (fd)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JS, "nc_done");
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi (fd)
+        self.mov_imm32_reg(RAX, 3); // close
+        self.syscall();
+        self.local("nc_done");
+        self.ret();
+    }
+
+    /// `std::net`: `ferra_utf8_validate(ptr in %rdi, len in
+    /// %rsi) -> %rax` (1 = valid UTF-8, 0 = invalid). Full
+    /// validation: overlong forms (C0/C1, E0 below A0, F0 below
+    /// 90), surrogates (ED above 9F), and code points above
+    /// U+10FFFF (F4 above 8F, F5+) are rejected; lone
+    /// continuations and truncated sequences are rejected. Leaf,
+    /// no calls; `%rdi` is reused as a constant scratch after
+    /// the cursor is set up.
+    fn emit_net_utf8_validate(&mut self) {
+        self.sym("ferra_utf8_validate");
+        // %rax = cursor, %rcx = end, %r8 = byte, %r9 =
+        // remaining continuations, %r10 = second-byte low,
+        // %rdx = second-byte high (then constant scratch).
+        self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax (cursor)
+        self.rr(&[0x89], RDI, RCX); // mov %rdi, %rcx (end)
+        self.rr(&[0x01], RSI, RCX); // add %rsi, %rcx (end = ptr + len)
+        self.local("uv_loop");
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax (cursor vs end)
+        self.jcc_local(CC_JAE, "uv_valid");
+        self.movzbq_base(R8, RAX); // movzbq (%rax), %r8 (byte)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax (cursor++)
+        // ASCII fast path.
+        self.mov_imm32_reg(RDX, 0x80);
+        self.rr(&[0x39], RDX, R8); // cmp %rdx, %r8 (byte vs 0x80)
+        self.jcc_local(CC_JB, "uv_loop");
+        // 0x80..0xC1 (continuation / overlong): invalid.
+        self.mov_imm32_reg(RDX, 0xC2);
+        self.rr(&[0x39], RDX, R8); // cmp %rdx, %r8 (byte vs 0xC2)
+        self.jcc_local(CC_JB, "uv_invalid");
+        // 0xC2..0xDF: 2-byte; 0xE0..0xEF: 3-byte; 0xF0..0xF4:
+        // 4-byte; 0xF5+: invalid.
+        self.mov_imm32_reg(RDX, 0xE0);
+        self.rr(&[0x39], RDX, R8); // cmp %rdx, %r8 (byte vs 0xE0)
+        self.jcc_local(CC_JB, "uv_two");
+        self.mov_imm32_reg(RDX, 0xF0);
+        self.rr(&[0x39], RDX, R8); // cmp %rdx, %r8 (byte vs 0xF0)
+        self.jcc_local(CC_JB, "uv_three");
+        self.mov_imm32_reg(RDX, 0xF4);
+        self.rr(&[0x39], RDX, R8); // cmp %rdx, %r8 (byte vs 0xF4)
+        self.jcc_local(CC_JBE, "uv_four");
+        self.jmp_local("uv_invalid");
+        // 2-byte: one continuation in [0x80, 0xBF].
+        self.local("uv_two");
+        self.mov_imm32_reg(R9, 1); // remaining = 1
+        self.mov_imm32_reg(R10, 0x80); // lo
+        self.mov_imm32_reg(RDX, 0xBF); // hi
+        self.jmp_local("uv_second");
+        // 3-byte: two continuations; the second byte's range
+        // depends on the lead: E0 -> [A0, BF] (no overlong),
+        // ED -> [80, 9F] (no surrogates), else [80, BF].
+        self.local("uv_three");
+        self.mov_imm32_reg(R9, 2); // remaining = 2
+        self.mov_imm32_reg(R10, 0x80); // lo
+        self.mov_imm32_reg(RDX, 0xBF); // hi
+        self.mov_imm32_reg(RDI, 0xE0);
+        self.rr(&[0x39], RDI, R8); // cmp %rdi, %r8 (byte vs 0xE0)
+        self.jcc_local(CC_JE, "uv_three_e0");
+        self.mov_imm32_reg(RDI, 0xED);
+        self.rr(&[0x39], RDI, R8); // cmp %rdi, %r8 (byte vs 0xED)
+        self.jcc_local(CC_JE, "uv_three_ed");
+        self.jmp_local("uv_second");
+        self.local("uv_three_e0");
+        self.mov_imm32_reg(R10, 0xA0); // lo = 0xA0
+        self.jmp_local("uv_second");
+        self.local("uv_three_ed");
+        self.mov_imm32_reg(RDX, 0x9F); // hi = 0x9F
+        self.jmp_local("uv_second");
+        // 4-byte: three continuations; F0 -> [90, BF] (no
+        // overlong), F4 -> [80, 8F] (<= U+10FFFF), else [80, BF].
+        self.local("uv_four");
+        self.mov_imm32_reg(R9, 3); // remaining = 3
+        self.mov_imm32_reg(R10, 0x80); // lo
+        self.mov_imm32_reg(RDX, 0xBF); // hi
+        self.mov_imm32_reg(RDI, 0xF0);
+        self.rr(&[0x39], RDI, R8); // cmp %rdi, %r8 (byte vs 0xF0)
+        self.jcc_local(CC_JE, "uv_four_f0");
+        self.mov_imm32_reg(RDI, 0xF4);
+        self.rr(&[0x39], RDI, R8); // cmp %rdi, %r8 (byte vs 0xF4)
+        self.jcc_local(CC_JE, "uv_four_f4");
+        self.jmp_local("uv_second");
+        self.local("uv_four_f0");
+        self.mov_imm32_reg(R10, 0x90); // lo = 0x90
+        self.jmp_local("uv_second");
+        self.local("uv_four_f4");
+        self.mov_imm32_reg(RDX, 0x8F); // hi = 0x8F
+        self.jmp_local("uv_second");
+        // The second byte must be in [lo, hi].
+        self.local("uv_second");
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax (cursor vs end)
+        self.jcc_local(CC_JAE, "uv_invalid");
+        self.movzbq_base(R8, RAX); // movzbq (%rax), %r8 (byte)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax (cursor++)
+        self.rr(&[0x39], R10, R8); // cmp %r10, %r8 (byte vs lo)
+        self.jcc_local(CC_JB, "uv_invalid");
+        self.rr(&[0x39], RDX, R8); // cmp %rdx, %r8 (byte vs hi)
+        self.jcc_local(CC_JA, "uv_invalid");
+        self.reg_op(&[0xFF], 1, R9); // dec %r9 (remaining--)
+        self.jcc_local(CC_JE, "uv_loop");
+        // The remaining bytes are plain continuations [0x80, 0xBF].
+        self.local("uv_rest");
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax (cursor vs end)
+        self.jcc_local(CC_JAE, "uv_invalid");
+        self.movzbq_base(R8, RAX); // movzbq (%rax), %r8 (byte)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax (cursor++)
+        self.mov_imm32_reg(RDX, 0x80);
+        self.rr(&[0x39], RDX, R8); // cmp %rdx, %r8 (byte vs 0x80)
+        self.jcc_local(CC_JB, "uv_invalid");
+        self.mov_imm32_reg(RDX, 0xBF);
+        self.rr(&[0x39], RDX, R8); // cmp %rdx, %r8 (byte vs 0xBF)
+        self.jcc_local(CC_JA, "uv_invalid");
+        self.reg_op(&[0xFF], 1, R9); // dec %r9 (remaining--)
+        self.jcc_local(CC_JNE, "uv_rest");
+        self.jmp_local("uv_loop");
+        self.local("uv_valid");
+        self.mov_imm32_reg(RAX, 1); // valid
+        self.ret();
+        self.local("uv_invalid");
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (invalid)
+        self.ret();
+    }
+
+    /// `std::net`: `ferra_string_from_utf8(vec in %rdi) ->
+    /// Result<String, String>` — pack the `Vec`'s slots into a
+    /// temp buffer, validate it as UTF-8, then build the `String`
+    /// from the packed bytes (a `Vec<u8>`'s 8-byte slots cannot
+    /// be reused as the `String`'s packed buffer, so this
+    /// repacks — see NET.md §1.3). The `Vec` is dropped on both
+    /// paths. Frame (48 bytes): -8 vec, -16 len, -24 slots
+    /// (then string), -32 packed.
+    fn emit_string_from_utf8(&mut self) {
+        self.sym("ferra_string_from_utf8");
+        self.emit_net_frame(48);
+        self.mem_rbp(&[0x89], RDI, -8); // mov %rdi, -8(%rbp) (vec)
+        self.mem_base(&[0x8B], RAX, RDI, 0); // mov (%rdi), %rax (len)
+        self.mem_rbp(&[0x89], RAX, -16); // mov %rax, -16(%rbp) (len)
+        self.mem_base(&[0x8D], RAX, RDI, 16); // lea 16(%rdi), %rax (slots)
+        self.mem_rbp(&[0x89], RAX, -24); // mov %rax, -24(%rbp) (slots)
+        // Empty input: an empty String, no validation needed.
+        self.mem_rbp(&[0x8B], RAX, -16); // mov -16(%rbp), %rax (len)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JE, "fu_empty");
+        // packed = ferra_alloc(len); pack the slots.
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi (len)
+        self.call_sym("ferra_alloc");
+        self.mem_rbp(&[0x89], RAX, -32); // mov %rax, -32(%rbp) (packed)
+        self.bytes(&[0x31, 0xC9]); // xor %ecx, %ecx (i = 0)
+        self.local("fu_pack");
+        self.mem_rbp(&[0x3B], RCX, -16); // cmp -16(%rbp), %rcx (len vs i)
+        self.jcc_local(CC_JAE, "fu_pack_done");
+        self.mem_rbp(&[0x8B], RSI, -24); // mov -24(%rbp), %rsi (slots)
+        self.rr(&[0x89], RCX, RAX); // mov %rcx, %rax (i)
+        self.shift_imm8(4, RAX, 3); // shl $3, %rax (i * 8)
+        self.rr(&[0x01], RSI, RAX); // add %rsi, %rax (slot addr)
+        self.mem_base(&[0x8B], RAX, RAX, 0); // mov (%rax), %rax (slot)
+        self.mem_rbp(&[0x8B], RSI, -32); // mov -32(%rbp), %rsi (packed)
+        self.bytes(&[0x88, 0x04, 0x0E]); // mov %al, (%rsi,%rcx)
+        self.reg_op(&[0xFF], 0, RCX); // inc %rcx (i++)
+        self.jmp_local("fu_pack");
+        self.local("fu_pack_done");
+        // Validate the packed bytes.
+        self.mem_rbp(&[0x8B], RDI, -32); // mov -32(%rbp), %rdi (packed)
+        self.mem_rbp(&[0x8B], RSI, -16); // mov -16(%rbp), %rsi (len)
+        self.call_sym("ferra_utf8_validate");
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JE, "fu_invalid");
+        // Build the String from the packed bytes.
+        self.mem_rbp(&[0x8B], RDI, -32); // mov -32(%rbp), %rdi (packed)
+        self.mem_rbp(&[0x8B], RSI, -16); // mov -16(%rbp), %rsi (len)
+        self.call_sym("ferra_string_from_bytes");
+        self.mem_rbp(&[0x89], RAX, -24); // mov %rax, -24(%rbp) (string)
+        self.mem_rbp(&[0x8B], RDI, -32); // mov -32(%rbp), %rdi (packed)
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RDI, -8); // mov -8(%rbp), %rdi (vec)
+        self.call_sym("ferra_drop_vec");
+        self.mem_rbp(&[0x8B], RSI, -24); // mov -24(%rbp), %rsi (string)
+        self.emit_net_ok_ret();
+        self.local("fu_empty");
+        self.mem_rbp(&[0x8B], RDI, -8); // mov -8(%rbp), %rdi (vec)
+        self.call_sym("ferra_drop_vec");
+        self.mem_rbp(&[0x8B], RDI, -24); // mov -24(%rbp), %rdi (slots)
+        self.bytes(&[0x31, 0xF6]); // xor %esi, %esi (len = 0)
+        self.call_sym("ferra_string_from_bytes");
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (string)
+        self.emit_net_ok_ret();
+        self.local("fu_invalid");
+        self.mem_rbp(&[0x8B], RDI, -32); // mov -32(%rbp), %rdi (packed)
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RDI, -8); // mov -8(%rbp), %rdi (vec)
+        self.call_sym("ferra_drop_vec");
+        self.emit_net_err(".Lferra_net_utf8_err");
     }
 
     /// `ferra_write_i64(value in %rdi, fd in %rsi)`: print as
@@ -5987,6 +7350,212 @@ impl Emitter {
         self.b(0xC9); // leave
         self.ret();
     }
+
+    /// LSP port (P0): `ferra_read_stdin_line() -> %rax`: read
+    /// one line from stdin (fd 0), one byte per `read` syscall
+    /// (headers are short; correctness over throughput),
+    /// returning a `Result<String, String>` box. The line is
+    /// returned without its trailing `\n` (and without a
+    /// trailing `\r`, since LSP headers end `\r\n`); a final
+    /// line with no trailing newline is also `Ok`. EOF before
+    /// any byte is `Err("eof")`; a read failure is
+    /// `Err("cannot read stdin")`. Frame slots (from %rbp):
+    /// -16 buf, -24 cap, -32 len. Windows/macOS: returns
+    /// `Err` (P0 precedent).
+    fn emit_read_stdin_line(&mut self) {
+        self.sym("ferra_read_stdin_line");
+        if self.is_windows() || self.is_macos() {
+            self.lea_rip(RDI, ".Lferra_stdin_read_err");
+            self.call_sym("ferra_string_from");
+            self.rr(&[0x89], RAX, RSI); // Err payload
+            self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+            self.call_sym("ferra_enum_new");
+            self.ret();
+            return;
+        }
+        self.b(0x55); // push %rbp
+        self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+        self.imm8_reg(5, RSP, 64); // sub $64, %rsp
+        self.mov_imm32_reg(RDI, 4104); // alloc(4096 + 8)
+        self.call_sym("ferra_alloc");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_rbp(&[0x89], RAX, -16); // buf
+        self.mem_rbp(&[0xC7], 0, -24);
+        self.u32(4096); // movq $4096, -24(%rbp) (cap)
+        self.mem_rbp(&[0xC7], 0, -32);
+        self.u32(0); // movq $0, -32(%rbp) (len)
+        self.local("frsl_loop");
+        self.mem_rbp(&[0x8B], RAX, -32); // len
+        self.mem_rbp(&[0x3B], RAX, -24); // cmp -24(%rbp), %rax
+        self.jcc_local(CC_JNE, "frsl_read");
+        // Grow: cap *= 2, realloc(buf, cap+8).
+        self.mem_rbp(&[0x8B], RDI, -16); // buf
+        self.mem_rbp(&[0x8B], RAX, -24); // cap
+        self.rr(&[0x01], RAX, RAX); // add %rax, %rax (cap *= 2)
+        self.mem_rbp(&[0x89], RAX, -24); // cap = cap*2
+        self.mem_base(&[0x8D], RSI, RAX, 8); // lea 8(%rax), %rsi (size)
+        self.call_sym("ferra_realloc");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_rbp(&[0x89], RAX, -16); // buf
+        self.local("frsl_read");
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (fd 0)
+        self.mem_rbp(&[0x8B], RSI, -16); // buf
+        self.imm8_reg(0, RSI, 8); // add $8, %rsi
+        self.mem_rbp(&[0x03], RSI, -32); // add -32(%rbp), %rsi (buf+8+len)
+        self.mov_imm32_reg(RDX, 1); // one byte
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (SYS_read = 0)
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JE, "frsl_eof");
+        self.jcc_local(CC_JS, "frsl_read_err");
+        self.mem_rbp(&[0x01], RAX, -32); // add %rax, -32(%rbp) (len += 1)
+        self.bytes(&[0x48, 0x0F, 0xB6, 0x06]); // movzbq (%rsi), %rax (byte just read)
+        self.bytes(&[0x3C, 0x0A]); // cmp $10, %al ('\n')
+        self.jcc_local(CC_JE, "frsl_done");
+        self.jmp_local("frsl_loop");
+        self.local("frsl_eof");
+        self.mem_rbp(&[0x8B], RAX, -32); // len
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JNE, "frsl_ok"); // partial line is Ok, unstripped
+        // EOF with no bytes: Err("eof").
+        self.mem_rbp(&[0x8B], RDI, -16); // free(buf)
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_stdin_eof");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("frsl_done");
+        // Drop the '\n' first (it is counted in len), then
+        // strip a trailing '\r' (LSP headers end "\r\n").
+        self.bytes(&[0x48, 0x83, 0x6D, 0xE0, 0x01]); // subq $1, -32(%rbp) (len -= 1)
+        self.mem_rbp(&[0x8B], RAX, -32); // len
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JE, "frsl_ok");
+        self.mem_rbp(&[0x8B], RSI, -16); // buf
+        self.imm8_reg(0, RSI, 8); // add $8, %rsi
+        self.mem_rbp(&[0x03], RSI, -32); // add -32(%rbp), %rsi
+        self.imm8_reg(5, RSI, 1); // sub $1, %rsi (buf+8+len-1)
+        self.bytes(&[0x48, 0x0F, 0xB6, 0x06]); // movzbq (%rsi), %rax
+        self.bytes(&[0x3C, 0x0D]); // cmp $13, %al ('\r')
+        self.jcc_local(CC_JNE, "frsl_ok");
+        self.bytes(&[0x48, 0x83, 0x6D, 0xE0, 0x01]); // subq $1, -32(%rbp) (len -= 1)
+        self.local("frsl_ok");
+        self.mem_rbp(&[0x8B], RAX, -16); // buf
+        self.mem_rbp(&[0x8B], RCX, -32); // len
+        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax) ([buf] = len)
+        self.mem_base(&[0x8D], RSI, RAX, 8); // lea 8(%rax), %rsi (payload)
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (tag 0 = Ok)
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("frsl_read_err");
+        self.mem_rbp(&[0x8B], RDI, -16); // free(buf)
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_stdin_read_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+    }
+
+    /// LSP port (P0): `ferra_read_stdin_bytes(n: i32 in %rdi)
+    /// -> %rax`: read exactly `n` bytes from stdin (fd 0),
+    /// looping over short reads, returning a
+    /// `Result<String, String>` box. EOF before `n` bytes is
+    /// `Err("eof")`; a negative `n` is
+    /// `Err("invalid read size")`; a read failure is
+    /// `Err("cannot read stdin")`. Frame slots (from %rbp):
+    /// -8 n, -16 buf, -24 len. Windows/macOS: returns `Err`
+    /// (P0 precedent).
+    fn emit_read_stdin_bytes(&mut self) {
+        self.sym("ferra_read_stdin_bytes");
+        if self.is_windows() || self.is_macos() {
+            self.lea_rip(RDI, ".Lferra_stdin_read_err");
+            self.call_sym("ferra_string_from");
+            self.rr(&[0x89], RAX, RSI); // Err payload
+            self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+            self.call_sym("ferra_enum_new");
+            self.ret();
+            return;
+        }
+        self.b(0x55); // push %rbp
+        self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+        self.imm8_reg(5, RSP, 32); // sub $32, %rsp
+        self.bytes(&[0x48, 0x63, 0xFF]); // movslq %edi, %rdi (sign-extend i32 n)
+        self.mem_rbp(&[0x89], RDI, -8); // n
+        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
+        self.jcc_local(CC_JS, "frsb_size_err");
+        self.mem_rbp(&[0x8B], RAX, -8); // n
+        self.imm8_reg(0, RAX, 8); // add $8, %rax (n+8)
+        self.rr(&[0x89], RAX, RDI); // alloc(n+8)
+        self.call_sym("ferra_alloc");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_rbp(&[0x89], RAX, -16); // buf
+        self.mem_rbp(&[0xC7], 0, -24);
+        self.u32(0); // movq $0, -24(%rbp) (len)
+        self.local("frsb_loop");
+        self.mem_rbp(&[0x8B], RAX, -24); // len
+        self.mem_rbp(&[0x3B], RAX, -8); // cmp -8(%rbp), %rax (n)
+        self.jcc_local(CC_JE, "frsb_done");
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (fd 0)
+        self.mem_rbp(&[0x8B], RSI, -16); // buf
+        self.imm8_reg(0, RSI, 8); // add $8, %rsi
+        self.mem_rbp(&[0x03], RSI, -24); // add -24(%rbp), %rsi (buf+8+len)
+        self.mem_rbp(&[0x8B], RDX, -8); // n
+        self.mem_rbp(&[0x2B], RDX, -24); // sub -24(%rbp), %rdx (n-len)
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (SYS_read = 0)
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JE, "frsb_eof");
+        self.jcc_local(CC_JS, "frsb_read_err");
+        self.mem_rbp(&[0x01], RAX, -24); // add %rax, -24(%rbp) (len += n)
+        self.jmp_local("frsb_loop");
+        self.local("frsb_done");
+        self.mem_rbp(&[0x8B], RAX, -16); // buf
+        self.mem_rbp(&[0x8B], RCX, -24); // len
+        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax) ([buf] = len)
+        self.mem_base(&[0x8D], RSI, RAX, 8); // lea 8(%rax), %rsi (payload)
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (tag 0 = Ok)
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("frsb_eof");
+        self.mem_rbp(&[0x8B], RDI, -16); // free(buf)
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_stdin_eof");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("frsb_read_err");
+        self.mem_rbp(&[0x8B], RDI, -16); // free(buf)
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_stdin_read_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("frsb_size_err");
+        self.lea_rip(RDI, ".Lferra_stdin_size_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+    }
 }
 
 #[cfg(test)]
@@ -6121,10 +7690,11 @@ mod tests {
         assert_eq!(u32::from_le_bytes(elf[68..72].try_into().unwrap()), 7);
         // `_start` now saves argc/argv first: `mov (%rsp), %rax`
         // (48 8B 04 24), then two RIP-relative stores, then
-        // `lea 8(%rsp), %rax`, then `call main` (E8 rel32) at
-        // TEXT_OFF + 23.
+        // `lea 8(%rsp), %rax`, then the `std::net` SIGPIPE ignore
+        // (`rt_sigaction`, 83 bytes), then `call main` (E8 rel32)
+        // at TEXT_OFF + 106.
         assert_eq!(&elf[TEXT_OFF as usize..TEXT_OFF as usize + 4], [0x48, 0x8B, 0x04, 0x24]);
-        assert_eq!(elf[TEXT_OFF as usize + 23], 0xE8);
+        assert_eq!(elf[TEXT_OFF as usize + 106], 0xE8);
         // The imm64 42 of `mov $42, %rax` is in .text.
         assert!(elf
             .windows(10)

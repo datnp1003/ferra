@@ -5217,6 +5217,51 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             args.push(string_ty);
             return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
         }
+        // LSP port (P0): `std::io::read_stdin_line()` reads
+        // one line from stdin, returning
+        // `Result<String, String>`: `Ok(line)` without the
+        // trailing newline, `Err("eof")` on EOF before any
+        // byte, `Err("cannot read stdin")` on a read failure.
+        if name == "std::io::read_stdin_line" {
+            if llen != 0 {
+                let msg = format!("`std::io::read_stdin_line` takes 0 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            let string_ty = ty_string(&mut *tys);
+            args.push(string_ty);
+            args.push(string_ty);
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        // LSP port (P0): `std::io::read_stdin_bytes(n: i32)`
+        // reads exactly `n` bytes from stdin, returning
+        // `Result<String, String>`: `Ok(s)` with `s.len() ==
+        // n`, `Err("eof")` on EOF before `n` bytes,
+        // `Err("invalid read size")` for a negative `n`.
+        if name == "std::io::read_stdin_bytes" {
+            if llen != 1 {
+                let msg = format!("`std::io::read_stdin_bytes` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let i32_ty = ty_int(&mut *tys, TY_I32);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], i32_ty);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match_or_coerce(&*tys, &*tych, at, i32_ty) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`std::io::read_stdin_bytes` expects `i32`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            let string_ty = ty_string(&mut *tys);
+            args.push(string_ty);
+            args.push(string_ty);
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
         // v1.2: `Mutex::new(v)` moves `v` into a mutex box.
         // The protected type comes from the expected type
         // (like `Box::new`); with no annotation it is inferred

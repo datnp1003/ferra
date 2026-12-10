@@ -1,0 +1,86 @@
+// NET.md §5.2: JSON helper tests, no sockets. Encoding must
+// produce `{"message":"hello, ferra"}` exactly (the §3.3 JSON
+// body); the getters read fields back out of a flat object,
+// including an escaped quote; a missing key and a type
+// mismatch both print `none`. Run as a package test
+// (tests/http_e2e.rs).
+fn main() {
+    // Encoding: the exact §3.3 JSON body.
+    let msg = http::json_escape("hello, ferra");
+    let field = http::json_field("message", &msg);
+    let mut fields: Vec<String> = Vec::new();
+    fields.push(field);
+    println!("{}", http::json_object(fields));
+    // Escapes: quote, backslash, newline, tab, carriage return.
+    println!("{}", http::json_escape("a\"b\\c\nd\te\rf"));
+    // A control byte below 0x20 becomes \u00XX (lowercase hex).
+    let mut ctl = String::from("a");
+    ctl.push((1 as char));
+    ctl.push_str("b");
+    println!("{}", http::json_escape(&ctl));
+    // Scalars.
+    println!("{}", http::json_int(-42));
+    println!("{}", http::json_int(0));
+    println!("{}", http::json_bool(true));
+    println!("{}", http::json_bool(false));
+    // An array of fragments.
+    let mut items: Vec<String> = Vec::new();
+    items.push(http::json_int(1));
+    items.push(http::json_escape("x"));
+    items.push(http::json_bool(true));
+    println!("{}", http::json_array(items));
+    // Decoding out of a flat object.
+    let body = "{\"name\":\"ferra\",\"count\":42,\"note\":\"a\\\"b\",\"big\":-7,\"empty\":\"\"}";
+    match http::json_get_string(body, "name") {
+        Some(v) => println!("s:{}", v),
+        None => println!("none"),
+    }
+    match http::json_get_int(body, "count") {
+        Some(v) => println!("i:{}", v),
+        None => println!("none"),
+    }
+    match http::json_get_string(body, "note") {
+        Some(v) => println!("s:{}", v),
+        None => println!("none"),
+    }
+    match http::json_get_int(body, "big") {
+        Some(v) => println!("i:{}", v),
+        None => println!("none"),
+    }
+    match http::json_get_string(body, "empty") {
+        Some(v) => println!("s:[{}]", v),
+        None => println!("none"),
+    }
+    // Missing key.
+    match http::json_get_string(body, "missing") {
+        Some(v) => println!("s:{}", v),
+        None => println!("none"),
+    }
+    match http::json_get_int(body, "missing") {
+        Some(v) => println!("i:{}", v),
+        None => println!("none"),
+    }
+    // Type mismatch: int where a string sits, and vice versa.
+    match http::json_get_int(body, "name") {
+        Some(v) => println!("i:{}", v),
+        None => println!("none"),
+    }
+    match http::json_get_string(body, "count") {
+        Some(v) => println!("s:{}", v),
+        None => println!("none"),
+    }
+    // A nested object value is not parsed (flat objects only).
+    match http::json_get_string("{\"o\":{\"a\":1}}", "o") {
+        Some(v) => println!("s:{}", v),
+        None => println!("none"),
+    }
+    // \u0041 decodes to 'A'; \u00e9 (>= 128) is None.
+    match http::json_get_string("{\"u\":\"\\u0041\"}", "u") {
+        Some(v) => println!("s:{}", v),
+        None => println!("none"),
+    }
+    match http::json_get_string("{\"u\":\"\\u00e9\"}", "u") {
+        Some(v) => println!("s:{}", v),
+        None => println!("none"),
+    }
+}

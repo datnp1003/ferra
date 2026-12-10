@@ -1,0 +1,24 @@
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+impl Point {
+    fn get_x(&self) -> i32 {
+        self.x
+    }
+}
+
+fn double(x: i32) -> i32 {
+    x * 2
+}
+
+fn make_point() -> Point {
+    Point { x: 0, y: 0 }
+}
+
+fn main() {
+    let p = Point { x: 1, y: 2 };
+    let s = String::from("hi");
+    let v = double(p.x);
+}

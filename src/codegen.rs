@@ -16,7 +16,7 @@
 //   followed by the bytes (see ir::StrLit), so the length is always
 //   `*(ptr - 8)` and embedded NULs are preserved. A `&str` literal
 //   points at `.rodata`; a `String` points at a heap buffer with the
-//   same layout, allocated by `ferra_string_from` (libc `malloc`) and
+//   same layout, allocated by `ferra_string_from` (`ferra_alloc`) and
 //   freed by `ferra_drop_string` when its owner drops (Phase 5a).
 // * `Box<T>` is a pointer to one heap-allocated 8-byte slot
 //   (`ferra_box_new` / `ferra_drop_box`, Phase 5a).
@@ -63,6 +63,26 @@ pub fn emit(prog: &IrProgram) -> String {
     writeln!(out, "    mov %rax, ferra_argc(%rip)").unwrap();
     writeln!(out, "    lea 8(%rsp), %rax").unwrap();
     writeln!(out, "    mov %rax, ferra_argv(%rip)").unwrap();
+    // `std::net` (NET.md §1): ignore SIGPIPE, so a write to a
+    // closed socket returns an error instead of killing the
+    // process. `rt_sigaction` (13): signum 13 (SIGPIPE), a
+    // 40-byte `struct sigaction` on the stack (handler =
+    // SIG_IGN (1), flags/restorer/mask = 0), no old action,
+    // sigsetsize 8.
+    writeln!(out, "    sub $40, %rsp").unwrap();
+    writeln!(out, "    mov $1, %rdi                  # SIG_IGN").unwrap();
+    writeln!(out, "    mov %rdi, (%rsp)").unwrap();
+    writeln!(out, "    movq $0, 8(%rsp)").unwrap();
+    writeln!(out, "    movq $0, 16(%rsp)").unwrap();
+    writeln!(out, "    movq $0, 24(%rsp)").unwrap();
+    writeln!(out, "    movq $0, 32(%rsp)").unwrap();
+    writeln!(out, "    mov %rsp, %rsi               # act").unwrap();
+    writeln!(out, "    mov $13, %rdi                 # SIGPIPE").unwrap();
+    writeln!(out, "    xor %edx, %edx                # no oldact").unwrap();
+    writeln!(out, "    mov $8, %r10                  # sigsetsize").unwrap();
+    writeln!(out, "    mov $13, %rax                 # rt_sigaction").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    add $40, %rsp").unwrap();
     writeln!(out, "    call main").unwrap();
     writeln!(out, "    mov %rax, %rdi        # exit code = main's return value").unwrap();
     writeln!(out, "    mov $231, %rax").unwrap();
@@ -138,6 +158,62 @@ pub fn emit(prog: &IrProgram) -> String {
     writeln!(out, "    .quad 28").unwrap();
     writeln!(out, ".Lferra_getcwd_err:").unwrap();
     writeln!(out, "    {}", byte_list(b"cannot get current directory")).unwrap();
+    // LSP port (P0): the `Err` payloads of the two new stdin
+    // std functions.
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 3").unwrap();
+    writeln!(out, ".Lferra_stdin_eof:").unwrap();
+    writeln!(out, "    {}", byte_list(b"eof")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 18").unwrap();
+    writeln!(out, ".Lferra_stdin_read_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"cannot read stdin")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 17").unwrap();
+    writeln!(out, ".Lferra_stdin_size_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"invalid read size")).unwrap();
+    // `std::net` (NET.md §1.4): the `Err` payloads of the socket
+    // builtins, length-prefixed like every other string literal.
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 15").unwrap();
+    writeln!(out, ".Lferra_net_invalid_addr:").unwrap();
+    writeln!(out, "    {}", byte_list(b"invalid address")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 19").unwrap();
+    writeln!(out, ".Lferra_net_bind_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"cannot bind address")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 14").unwrap();
+    writeln!(out, ".Lferra_net_connect_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"cannot connect")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 13").unwrap();
+    writeln!(out, ".Lferra_net_accept_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"accept failed")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 11").unwrap();
+    writeln!(out, ".Lferra_net_read_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"read failed")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 17").unwrap();
+    writeln!(out, ".Lferra_net_readsize_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"invalid read size")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 12").unwrap();
+    writeln!(out, ".Lferra_net_write_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"write failed")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 11").unwrap();
+    writeln!(out, ".Lferra_net_send_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"send failed")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 11").unwrap();
+    writeln!(out, ".Lferra_net_recv_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"recv failed")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 13").unwrap();
+    writeln!(out, ".Lferra_net_utf8_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"invalid utf-8")).unwrap();
     writeln!(out, "    .bss").unwrap();
     writeln!(out, "    .balign 8").unwrap();
     writeln!(out, "ferra_numbuf:").unwrap();
@@ -146,6 +222,19 @@ pub fn emit(prog: &IrProgram) -> String {
     writeln!(out, "ferra_argc:").unwrap();
     writeln!(out, "    .quad 0").unwrap();
     writeln!(out, "ferra_argv:").unwrap();
+    writeln!(out, "    .quad 0").unwrap();
+    // Allocator state for `ferra_alloc` / `ferra_free` (see
+    // `emit_runtime`): the bump-arena pointers, the freelist
+    // head/count, and the allocator lock word (0 = free).
+    writeln!(out, "ferra_arena_cur:").unwrap();
+    writeln!(out, "    .quad 0").unwrap();
+    writeln!(out, "ferra_arena_end:").unwrap();
+    writeln!(out, "    .quad 0").unwrap();
+    writeln!(out, "ferra_freelist:").unwrap();
+    writeln!(out, "    .quad 0").unwrap();
+    writeln!(out, "ferra_freecount:").unwrap();
+    writeln!(out, "    .quad 0").unwrap();
+    writeln!(out, "ferra_alloc_lock:").unwrap();
     writeln!(out, "    .quad 0").unwrap();
     out
 }
@@ -479,11 +568,11 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
             payloads,
         } => {
             // B0a: a new user-enum box `[tag:8][payload slots...]`
-            // via libc `malloc` (`8 * (1 + payloads.len())` bytes).
+            // via `ferra_alloc` (`8 * (1 + payloads.len())` bytes).
             // Payloads are stack slots, so they survive the call.
             let size = 8 * (1 + payloads.len());
             writeln!(out, "    mov ${size}, %rdi").unwrap();
-            writeln!(out, "    call malloc").unwrap();
+            writeln!(out, "    call ferra_alloc").unwrap();
             writeln!(out, "    test %rax, %rax").unwrap();
             writeln!(out, "    jz ferra_panic_oom").unwrap();
             writeln!(out, "    movq ${tag}, (%rax)").unwrap();
@@ -530,6 +619,8 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
                 // v1.3: channel handle drops (both null-safe).
                 DropKind::Sender => "ferra_channel_sender_drop",
                 DropKind::Receiver => "ferra_channel_receiver_drop",
+                // `std::net`: closing the fd (null-safe).
+                DropKind::NetSocket => "ferra_net_close",
             };
             writeln!(out, "    mov {}, %rdi", slot(*src)).unwrap();
             writeln!(out, "    call {helper}").unwrap();
@@ -751,8 +842,8 @@ fn emit_str_case(out: &mut String, lower: bool) {
     writeln!(out, "    push %rdi                      # save src").unwrap();
     writeln!(out, "    push %rax                      # save len").unwrap();
     writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
-    writeln!(out, "    lea 8(%rax), %rdi              # malloc(len + 8)").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    lea 8(%rax), %rdi              # ferra_alloc(len + 8)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, "    pop %rcx                       # len").unwrap();
     writeln!(out, "    pop %rsi                       # src").unwrap();
@@ -805,6 +896,249 @@ fn emit_char_case(out: &mut String, lower: bool) {
 /// and may clobber caller-saved registers only.
 fn emit_runtime(out: &mut String) {
     writeln!(out, "    # ---- Ferra runtime (v0.1) ----").unwrap();
+
+    // `ferra_alloc` / `ferra_free` / `ferra_realloc`: the
+    // program's own allocator — the same design as the direct
+    // emitter's (`src/elf.rs`, `emit_alloc`), so the two
+    // emitters share one allocation contract and one set of
+    // layout assumptions. Requests with `size + 8 <= 4088`
+    // are packed several-per-page into a bump arena (one 4
+    // KiB `mmap` page, `ferra_arena_cur` /
+    // `ferra_arena_end`); larger requests take a cached
+    // exactly-4096-byte block from `ferra_freelist` or a
+    // fresh page-rounded `mmap` region. Every block stores
+    // its size at `[ptr - 8]`; arena blocks (stored size <
+    // 4096) are never returned by `ferra_free`. The whole
+    // allocator runs under the `ferra_alloc_lock` futex lock
+    // (0 = free, 1 = locked, 2 = locked with a waiter), so
+    // two threads allocating at once cannot hand out
+    // overlapping blocks (NET.md §7 Q16).
+    //
+    // This used to be libc `malloc` / `free` / `realloc` —
+    // but a spawned thread is created with a raw `clone`
+    // syscall and no `CLONE_SETTLS`, so it inherits the
+    // parent's glibc TLS block, including the per-thread
+    // `tcache`: two threads then free into the same tcache
+    // and glibc aborts with `double free detected in tcache
+    // 2` (NET.md §7 Q15/Q16). Using the compiler's own
+    // `mmap`-based allocator keeps spawned threads off libc
+    // entirely — the asm emitter now calls no libc function
+    // at all (the `-lc` link is kept; it is unused).
+    // ferra_alloc(size in %rdi) -> %rax: never returns null
+    // (an `mmap` failure panics with exit 101). Clobbers
+    // rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11; the lock
+    // acquire preserves %rdi (the requested size).
+    writeln!(out, "ferra_alloc:").unwrap();
+    writeln!(out, "    mov $1, %eax").unwrap();
+    writeln!(out, "    xchg %eax, ferra_alloc_lock(%rip)").unwrap();
+    writeln!(out, "    test %eax, %eax").unwrap();
+    writeln!(out, "    jz .Lal_done").unwrap();
+    writeln!(out, ".Lal_wait:").unwrap();
+    writeln!(out, "    mov $2, %eax").unwrap();
+    writeln!(out, "    xchg %eax, ferra_alloc_lock(%rip)").unwrap();
+    writeln!(out, "    test %eax, %eax").unwrap();
+    writeln!(out, "    jz .Lal_done").unwrap();
+    writeln!(out, "    push %rdi                      # save size").unwrap();
+    writeln!(out, "    lea ferra_alloc_lock(%rip), %rdi").unwrap();
+    writeln!(out, "    xor %esi, %esi                 # FUTEX_WAIT").unwrap();
+    writeln!(out, "    mov $2, %edx                   # expected value").unwrap();
+    writeln!(out, "    xor %r10d, %r10d               # timeout = NULL").unwrap();
+    writeln!(out, "    mov $202, %eax                 # futex").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    pop %rdi").unwrap();
+    writeln!(out, "    jmp .Lal_wait").unwrap();
+    writeln!(out, ".Lal_done:").unwrap();
+    writeln!(out, "    mov %rdi, %rax").unwrap();
+    writeln!(out, "    add $8, %rax                   # stored value = size + 8").unwrap();
+    writeln!(out, "    cmp $4088, %rax").unwrap();
+    writeln!(out, "    ja .Lalloc_big").unwrap();
+    writeln!(out, "    mov %rax, %rdx").unwrap();
+    writeln!(out, "    add $7, %rdx").unwrap();
+    writeln!(out, "    and $-8, %rdx                  # block total, 8-aligned").unwrap();
+    writeln!(out, "    mov ferra_arena_cur(%rip), %rcx").unwrap();
+    writeln!(out, "    mov %rcx, %rsi                 # block base").unwrap();
+    writeln!(out, "    add %rdx, %rcx                 # new cur").unwrap();
+    writeln!(out, "    mov ferra_arena_end(%rip), %r8").unwrap();
+    writeln!(out, "    cmp %r8, %rcx").unwrap();
+    writeln!(out, "    ja .Larena_refill").unwrap();
+    writeln!(out, "    mov %rax, (%rsi)").unwrap();
+    writeln!(out, "    mov %rcx, ferra_arena_cur(%rip)").unwrap();
+    writeln!(out, "    lea 8(%rsi), %rax").unwrap();
+    writeln!(out, "    jmp .Lalloc_unlock").unwrap();
+    writeln!(out, ".Larena_refill:").unwrap();
+    writeln!(out, "    push %rdi                      # save requested size").unwrap();
+    writeln!(out, "    mov $4096, %rsi").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # addr = 0").unwrap();
+    writeln!(out, "    mov $9, %eax                   # mmap").unwrap();
+    writeln!(out, "    mov $3, %edx                   # PROT_READ|PROT_WRITE").unwrap();
+    writeln!(out, "    mov $0x22, %r10d               # MAP_PRIVATE|MAP_ANONYMOUS").unwrap();
+    writeln!(out, "    mov $-1, %r8").unwrap();
+    writeln!(out, "    xor %r9d, %r9d                 # offset = 0").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js ferra_panic_oom").unwrap();
+    writeln!(out, "    lea 8(%rax), %rcx").unwrap();
+    writeln!(out, "    mov %rcx, ferra_arena_cur(%rip)").unwrap();
+    writeln!(out, "    lea 4096(%rax), %rcx").unwrap();
+    writeln!(out, "    mov %rcx, ferra_arena_end(%rip)").unwrap();
+    writeln!(out, "    pop %rdi                       # requested size").unwrap();
+    writeln!(out, "    jmp .Lal_done                  # retry with a fresh page (lock still held)").unwrap();
+    writeln!(out, ".Lalloc_big:").unwrap();
+    writeln!(out, "    cmp $4096, %rax").unwrap();
+    writeln!(out, "    ja .Lalloc_mmap").unwrap();
+    writeln!(out, "    mov ferra_freelist(%rip), %rcx").unwrap();
+    writeln!(out, "    test %rcx, %rcx").unwrap();
+    writeln!(out, "    jz .Lalloc_mmap").unwrap();
+    writeln!(out, "    mov (%rcx), %rax").unwrap();
+    writeln!(out, "    mov %rax, ferra_freelist(%rip)").unwrap();
+    writeln!(out, "    mov ferra_freecount(%rip), %rdx").unwrap();
+    writeln!(out, "    sub $1, %rdx").unwrap();
+    writeln!(out, "    mov %rdx, ferra_freecount(%rip)").unwrap();
+    writeln!(out, "    mov $4096, %rdx").unwrap();
+    writeln!(out, "    mov %rdx, (%rcx)").unwrap();
+    writeln!(out, "    mov %rcx, %rax").unwrap();
+    writeln!(out, "    add $8, %rax").unwrap();
+    writeln!(out, "    jmp .Lalloc_unlock").unwrap();
+    writeln!(out, ".Lalloc_mmap:").unwrap();
+    writeln!(out, "    mov %rdi, %rax").unwrap();
+    writeln!(out, "    add $4103, %rax                # size + 8 + 4095").unwrap();
+    writeln!(out, "    and $-4096, %rax               # round down to a page multiple").unwrap();
+    writeln!(out, "    push %rax                      # save mapped size").unwrap();
+    writeln!(out, "    mov %rax, %rsi").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # addr = 0").unwrap();
+    writeln!(out, "    mov $9, %eax                   # mmap").unwrap();
+    writeln!(out, "    mov $3, %edx                   # PROT_READ|PROT_WRITE").unwrap();
+    writeln!(out, "    mov $0x22, %r10d               # MAP_PRIVATE|MAP_ANONYMOUS").unwrap();
+    writeln!(out, "    mov $-1, %r8").unwrap();
+    writeln!(out, "    xor %r9d, %r9d                 # offset = 0").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    pop %rcx                       # mapped size").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rcx, (%rax)").unwrap();
+    writeln!(out, "    add $8, %rax").unwrap();
+    writeln!(out, "    jmp .Lalloc_unlock").unwrap();
+    writeln!(out, ".Lalloc_unlock:").unwrap();
+    writeln!(out, "    push %rax                      # save result").unwrap();
+    writeln!(out, "    xor %eax, %eax").unwrap();
+    writeln!(out, "    xchg %eax, ferra_alloc_lock(%rip)").unwrap();
+    writeln!(out, "    cmp $2, %eax").unwrap();
+    writeln!(out, "    jne .Lal_rel_done").unwrap();
+    writeln!(out, "    lea ferra_alloc_lock(%rip), %rdi").unwrap();
+    writeln!(out, "    mov $1, %esi                   # FUTEX_WAKE").unwrap();
+    writeln!(out, "    mov $1, %edx                   # wake 1 waiter").unwrap();
+    writeln!(out, "    xor %r10d, %r10d").unwrap();
+    writeln!(out, "    mov $202, %eax                 # futex").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, ".Lal_rel_done:").unwrap();
+    writeln!(out, "    pop %rax").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_free(ptr in %rdi): return the region `ptr` came
+    // from. A null pointer is a no-op (and takes no lock).
+    // Arena blocks are never returned; exactly-4096-byte
+    // regions go on the freelist (capped at 4096 blocks);
+    // larger regions are munmapped. Runs under the
+    // allocator lock, like `ferra_alloc` — except the arena
+    // check, which runs before the lock is taken: the stored
+    // size is written once at allocation time and never
+    // changes, so a block whose size reads `< 4096` is an
+    // arena block that touches no shared state, and freeing
+    // it takes no lock at all.
+    writeln!(out, "ferra_free:").unwrap();
+    writeln!(out, "    test %rdi, %rdi").unwrap();
+    writeln!(out, "    jz .Lf_done                    # null: no-op, no lock").unwrap();
+    writeln!(out, "    mov -8(%rdi), %rsi             # size").unwrap();
+    writeln!(out, "    cmp $4096, %rsi").unwrap();
+    writeln!(out, "    jb .Lf_done                    # size < 4096 -> arena block, no lock").unwrap();
+    writeln!(out, "    mov $1, %eax").unwrap();
+    writeln!(out, "    xchg %eax, ferra_alloc_lock(%rip)").unwrap();
+    writeln!(out, "    test %eax, %eax").unwrap();
+    writeln!(out, "    jz .Lfl_done").unwrap();
+    writeln!(out, ".Lfl_wait:").unwrap();
+    writeln!(out, "    mov $2, %eax").unwrap();
+    writeln!(out, "    xchg %eax, ferra_alloc_lock(%rip)").unwrap();
+    writeln!(out, "    test %eax, %eax").unwrap();
+    writeln!(out, "    jz .Lfl_done").unwrap();
+    writeln!(out, "    push %rdi                      # save ptr").unwrap();
+    writeln!(out, "    lea ferra_alloc_lock(%rip), %rdi").unwrap();
+    writeln!(out, "    xor %esi, %esi                 # FUTEX_WAIT").unwrap();
+    writeln!(out, "    mov $2, %edx                   # expected value").unwrap();
+    writeln!(out, "    xor %r10d, %r10d               # timeout = NULL").unwrap();
+    writeln!(out, "    mov $202, %eax                 # futex").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    pop %rdi").unwrap();
+    writeln!(out, "    jmp .Lfl_wait").unwrap();
+    writeln!(out, ".Lfl_done:").unwrap();
+    writeln!(out, "    mov -8(%rdi), %rsi             # size").unwrap();
+    writeln!(out, "    cmp $4096, %rsi").unwrap();
+    writeln!(out, "    jb .Lf_unlock                  # size < 4096 -> arena block").unwrap();
+    writeln!(out, "    jne .Lf_munmap                 # size != 4096 -> munmap").unwrap();
+    writeln!(out, "    mov ferra_freecount(%rip), %rcx").unwrap();
+    writeln!(out, "    cmp $4096, %rcx").unwrap();
+    writeln!(out, "    jae .Lf_munmap                 # count >= 4096 -> munmap").unwrap();
+    writeln!(out, "    mov %rdi, %rax").unwrap();
+    writeln!(out, "    sub $8, %rax                   # block base = ptr - 8").unwrap();
+    writeln!(out, "    mov ferra_freelist(%rip), %rcx").unwrap();
+    writeln!(out, "    mov %rcx, (%rax)").unwrap();
+    writeln!(out, "    mov %rax, ferra_freelist(%rip)").unwrap();
+    writeln!(out, "    mov ferra_freecount(%rip), %rcx").unwrap();
+    writeln!(out, "    add $1, %rcx").unwrap();
+    writeln!(out, "    mov %rcx, ferra_freecount(%rip)").unwrap();
+    writeln!(out, "    jmp .Lf_unlock").unwrap();
+    writeln!(out, ".Lf_munmap:").unwrap();
+    writeln!(out, "    mov -8(%rdi), %rsi             # size").unwrap();
+    writeln!(out, "    lea -8(%rdi), %rdi             # base").unwrap();
+    writeln!(out, "    mov $11, %eax                  # munmap").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, ".Lf_unlock:").unwrap();
+    writeln!(out, "    push %rax").unwrap();
+    writeln!(out, "    xor %eax, %eax").unwrap();
+    writeln!(out, "    xchg %eax, ferra_alloc_lock(%rip)").unwrap();
+    writeln!(out, "    cmp $2, %eax").unwrap();
+    writeln!(out, "    jne .Lfl_rel_done").unwrap();
+    writeln!(out, "    lea ferra_alloc_lock(%rip), %rdi").unwrap();
+    writeln!(out, "    mov $1, %esi                   # FUTEX_WAKE").unwrap();
+    writeln!(out, "    mov $1, %edx                   # wake 1 waiter").unwrap();
+    writeln!(out, "    xor %r10d, %r10d").unwrap();
+    writeln!(out, "    mov $202, %eax                 # futex").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, ".Lfl_rel_done:").unwrap();
+    writeln!(out, "    pop %rax").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lf_done:").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_realloc(ptr in %rdi, size in %rsi) -> %rax:
+    // like libc realloc, but over `ferra_alloc` /
+    // `ferra_free`. Copies min(old usable size, new size)
+    // bytes. A null pointer behaves like `ferra_alloc`.
+    writeln!(out, "ferra_realloc:").unwrap();
+    writeln!(out, "    test %rdi, %rdi").unwrap();
+    writeln!(out, "    jne .Lre_grow").unwrap();
+    writeln!(out, "    mov %rsi, %rdi").unwrap();
+    writeln!(out, "    jmp ferra_alloc").unwrap();
+    writeln!(out, ".Lre_grow:").unwrap();
+    writeln!(out, "    push %rdi                      # save old ptr").unwrap();
+    writeln!(out, "    push %rsi                      # save new size").unwrap();
+    writeln!(out, "    mov %rsi, %rdi").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
+    writeln!(out, "    mov %rax, %r8                  # new ptr").unwrap();
+    writeln!(out, "    pop %rsi                       # new size").unwrap();
+    writeln!(out, "    pop %r9                        # old ptr").unwrap();
+    writeln!(out, "    mov -8(%r9), %rcx              # mapped size").unwrap();
+    writeln!(out, "    sub $8, %rcx                   # old usable size").unwrap();
+    writeln!(out, "    cmp %rsi, %rcx").unwrap();
+    writeln!(out, "    jbe .Lre_copy                  # old usable <= new size").unwrap();
+    writeln!(out, "    mov %rsi, %rcx                 # copy new size").unwrap();
+    writeln!(out, ".Lre_copy:").unwrap();
+    writeln!(out, "    mov %r9, %rsi                  # src").unwrap();
+    writeln!(out, "    mov %r8, %rdi                  # dst").unwrap();
+    writeln!(out, "    rep movsb").unwrap();
+    writeln!(out, "    mov %r9, %rdi").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    mov %r8, %rax").unwrap();
+    writeln!(out, "    ret").unwrap();
 
     // ferra_write_i64(value in %rdi, fd in %rsi): print as decimal.
     // Works on the unsigned magnitude, so INT64_MIN prints correctly.
@@ -952,19 +1286,19 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    syscall").unwrap();
 
     // Heap helpers (Phase 5a). All of them keep %rsp 16-byte aligned
-    // at the libc call: at a helper's entry %rsp is 8 mod 16, so an
+    // at the `ferra_alloc` call: at a helper's entry %rsp is 8 mod 16, so an
     // odd number of 8-byte pushes (or a `sub $8`) precedes `call`.
     //
     // ferra_string_from(src ptr in %rdi): heap-allocate a copy of a
-    // `&str`/`String` — malloc(len + 8), length prefix, copied bytes —
+    // `&str`/`String` — ferra_alloc(len + 8), length prefix, copied bytes —
     // and return the data pointer (same layout as a literal).
     writeln!(out, "ferra_string_from:").unwrap();
     writeln!(out, "    mov -8(%rdi), %rax             # len").unwrap();
     writeln!(out, "    push %rdi                      # save src").unwrap();
     writeln!(out, "    push %rax                      # save len").unwrap();
     writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
-    writeln!(out, "    lea 8(%rax), %rdi              # malloc(len + 8)").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    lea 8(%rax), %rdi              # ferra_alloc(len + 8)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, "    pop %rcx                       # len").unwrap();
     writeln!(out, "    pop %rsi                       # src").unwrap();
@@ -976,12 +1310,12 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    lea 8(%rax), %rax              # return data pointer").unwrap();
     writeln!(out, "    ret").unwrap();
 
-    // ferra_box_new(value in %rdi): malloc(8), store the value, return
+    // ferra_box_new(value in %rdi): ferra_alloc(8), store the value, return
     // the pointer.
     writeln!(out, "ferra_box_new:").unwrap();
     writeln!(out, "    push %rdi                      # save value").unwrap();
     writeln!(out, "    mov $8, %rdi").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    pop %rcx                       # value").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    jz ferra_panic_oom").unwrap();
@@ -996,7 +1330,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    jz .Lds_done").unwrap();
     writeln!(out, "    sub $8, %rdi                   # base = ptr - 8").unwrap();
     writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, ".Lds_done:").unwrap();
     writeln!(out, "    ret").unwrap();
@@ -1007,7 +1341,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    test %rdi, %rdi").unwrap();
     writeln!(out, "    jz .Ldb_done").unwrap();
     writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, ".Ldb_done:").unwrap();
     writeln!(out, "    ret").unwrap();
@@ -1015,11 +1349,11 @@ fn emit_runtime(out: &mut String) {
     // Vec helpers (Phase 5b). A Vec is a heap header `[len:8]`
     // `[cap:8]` followed by one 8-byte slot per element.
     //
-    // ferra_vec_new(): malloc(16), len = cap = 0, return the header.
+    // ferra_vec_new(): ferra_alloc(16), len = cap = 0, return the header.
     writeln!(out, "ferra_vec_new:").unwrap();
     writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
     writeln!(out, "    mov $16, %rdi").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    jz ferra_panic_oom").unwrap();
@@ -1049,7 +1383,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    shl $3, %rax                  # new_cap * 8").unwrap();
     writeln!(out, "    add $16, %rax                 # + header").unwrap();
     writeln!(out, "    mov %rax, %rsi                # realloc size").unwrap();
-    writeln!(out, "    call realloc").unwrap();
+    writeln!(out, "    call ferra_realloc").unwrap();
     writeln!(out, "    pop %rdi                      # old vec (discard)").unwrap();
     writeln!(out, "    pop %rcx                      # new cap").unwrap();
     writeln!(out, "    pop %rsi                      # elem").unwrap();
@@ -1066,7 +1400,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    ret").unwrap();
 
     // ferra_slice_new(data in %rdi, len in %rsi, start in %rdx, end
-    // in %rcx): malloc a 16-byte box `[data + start*8, end - start]`
+    // in %rcx): ferra_alloc a 16-byte box `[data + start*8, end - start]`
     // and return it. Panics (exit 101) unless `start <= end <= len`.
     writeln!(out, "ferra_slice_new:").unwrap();
     writeln!(out, "    cmp %rsi, %rcx                # end > len?").unwrap();
@@ -1079,7 +1413,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    push %rcx                     # save end").unwrap();
     writeln!(out, "    sub $8, %rsp                  # align for call").unwrap();
     writeln!(out, "    mov $16, %rdi").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, "    pop %rcx                      # end").unwrap();
     writeln!(out, "    pop %rdx                      # start").unwrap();
@@ -1114,7 +1448,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov %rax, %rdi").unwrap();
     writeln!(out, "    shl $3, %rdi                  # count * 8").unwrap();
     writeln!(out, "    add $16, %rdi                 # + header").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    pop %rcx                      # count").unwrap();
     writeln!(out, "    pop %rdx                      # start").unwrap();
     writeln!(out, "    pop %rsi                      # data").unwrap();
@@ -1145,7 +1479,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    test %rdi, %rdi").unwrap();
     writeln!(out, "    jz .Ldv_done").unwrap();
     writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, ".Ldv_done:").unwrap();
     writeln!(out, "    ret").unwrap();
@@ -1157,21 +1491,21 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    test %rdi, %rdi").unwrap();
     writeln!(out, "    jz .Ldslice_done").unwrap();
     writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, ".Ldslice_done:").unwrap();
     writeln!(out, "    ret").unwrap();
 
     // Enum / stdlib helpers (Phase 7).
     //
-    // ferra_enum_new(tag in %rdi, payload in %rsi): malloc a 16-byte
+    // ferra_enum_new(tag in %rdi, payload in %rsi): ferra_alloc a 16-byte
     // box `[tag:8][payload:8]` and return it.
     writeln!(out, "ferra_enum_new:").unwrap();
     writeln!(out, "    push %rdi                      # save tag").unwrap();
     writeln!(out, "    push %rsi                      # save payload").unwrap();
     writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
     writeln!(out, "    mov $16, %rdi").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, "    pop %rsi                       # payload").unwrap();
     writeln!(out, "    pop %rcx                       # tag").unwrap();
@@ -1211,7 +1545,7 @@ fn emit_runtime(out: &mut String) {
 
     // ferra_string_from_cstr(ptr in %rdi): like `ferra_string_from`,
     // but the source is a NUL-terminated C string (no length prefix):
-    // measure it first, then malloc(len + 8) and copy.
+    // measure it first, then ferra_alloc(len + 8) and copy.
     writeln!(out, "ferra_string_from_cstr:").unwrap();
     writeln!(out, "    xor %eax, %eax                 # len = 0").unwrap();
     writeln!(out, ".Lfsc_loop:").unwrap();
@@ -1223,8 +1557,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    push %rdi                      # save src").unwrap();
     writeln!(out, "    push %rax                      # save len").unwrap();
     writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
-    writeln!(out, "    lea 8(%rax), %rdi              # malloc(len + 8)").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    lea 8(%rax), %rdi              # ferra_alloc(len + 8)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, "    pop %rcx                       # len").unwrap();
     writeln!(out, "    pop %rsi                       # src").unwrap();
@@ -1247,8 +1581,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    push %rdi                      # save src").unwrap();
     writeln!(out, "    push %rsi                      # save len").unwrap();
     writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
-    writeln!(out, "    lea 8(%rsi), %rdi              # malloc(len + 8)").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    lea 8(%rsi), %rdi              # ferra_alloc(len + 8)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, "    pop %rcx                       # len").unwrap();
     writeln!(out, "    pop %rsi                       # src").unwrap();
@@ -1270,8 +1604,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    push %rsi                      # save b").unwrap();
     writeln!(out, "    push %rax                      # save total").unwrap();
     writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
-    writeln!(out, "    lea 8(%rax), %rdi              # malloc(total + 8)").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    lea 8(%rax), %rdi              # ferra_alloc(total + 8)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, "    pop %rcx                       # total").unwrap();
     writeln!(out, "    pop %rsi                       # b").unwrap();
@@ -1303,8 +1637,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    push %rsi                      # save start").unwrap();
     writeln!(out, "    push %rax                      # save n").unwrap();
     writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
-    writeln!(out, "    lea 8(%rax), %rdi              # malloc(n + 8)").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    lea 8(%rax), %rdi              # ferra_alloc(n + 8)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, "    pop %rcx                       # n").unwrap();
     writeln!(out, "    pop %rsi                       # start").unwrap();
@@ -1460,15 +1794,15 @@ fn emit_runtime(out: &mut String) {
     // "cannot set executable").
     //
     // ferra_path_to_cstr(path in %rdi): an internal helper — a
-    // malloc'd NUL-terminated copy of a `&str`/`String`, which the
+    // ferra_alloc'd NUL-terminated copy of a `&str`/`String`, which the
     // caller frees. The `open`/`chmod` syscalls need one.
     writeln!(out, "ferra_path_to_cstr:").unwrap();
     writeln!(out, "    mov -8(%rdi), %rax             # len").unwrap();
     writeln!(out, "    push %rdi                      # save path").unwrap();
     writeln!(out, "    push %rax                      # save len").unwrap();
     writeln!(out, "    sub $8, %rsp                   # align for call").unwrap();
-    writeln!(out, "    lea 1(%rax), %rdi              # malloc(len + 1)").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    lea 1(%rax), %rdi              # ferra_alloc(len + 1)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, "    pop %rcx                       # len").unwrap();
     writeln!(out, "    pop %rsi                       # src").unwrap();
@@ -1520,16 +1854,16 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov -8(%rbp), %rdi             # close(fd)").unwrap();
     writeln!(out, "    mov $3, %rax                   # SYS_close").unwrap();
     writeln!(out, "    syscall").unwrap();
-    writeln!(out, "    mov -16(%rbp), %rdi            # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
     writeln!(out, "    xor %esi, %esi                 # payload unused").unwrap();
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
     writeln!(out, ".Lfws_open_err:").unwrap();
-    writeln!(out, "    mov -16(%rbp), %rdi            # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    lea .Lferra_open_err(%rip), %rdi").unwrap();
     writeln!(out, "    call ferra_string_from").unwrap();
     writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
@@ -1541,8 +1875,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov -8(%rbp), %rdi             # close(fd)").unwrap();
     writeln!(out, "    mov $3, %rax                   # SYS_close").unwrap();
     writeln!(out, "    syscall").unwrap();
-    writeln!(out, "    mov -16(%rbp), %rdi            # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    lea .Lferra_write_err(%rip), %rdi").unwrap();
     writeln!(out, "    call ferra_string_from").unwrap();
     writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
@@ -1594,16 +1928,16 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov -8(%rbp), %rdi             # close(fd)").unwrap();
     writeln!(out, "    mov $3, %rax                   # SYS_close").unwrap();
     writeln!(out, "    syscall").unwrap();
-    writeln!(out, "    mov -16(%rbp), %rdi            # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
     writeln!(out, "    xor %esi, %esi                 # payload unused").unwrap();
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
     writeln!(out, ".Lfwb_open_err:").unwrap();
-    writeln!(out, "    mov -16(%rbp), %rdi            # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    lea .Lferra_open_err(%rip), %rdi").unwrap();
     writeln!(out, "    call ferra_string_from").unwrap();
     writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
@@ -1615,8 +1949,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov -8(%rbp), %rdi             # close(fd)").unwrap();
     writeln!(out, "    mov $3, %rax                   # SYS_close").unwrap();
     writeln!(out, "    syscall").unwrap();
-    writeln!(out, "    mov -16(%rbp), %rdi            # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    lea .Lferra_write_err(%rip), %rdi").unwrap();
     writeln!(out, "    call ferra_string_from").unwrap();
     writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
@@ -1639,8 +1973,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov $90, %rax                  # SYS_chmod").unwrap();
     writeln!(out, "    syscall").unwrap();
     writeln!(out, "    mov %rax, -16(%rbp)            # result").unwrap();
-    writeln!(out, "    mov -8(%rbp), %rdi             # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    mov -16(%rbp), %rax").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    js .Lfse_err").unwrap();
@@ -1708,8 +2042,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov %rdi, -56(%rbp)            # path").unwrap();
     writeln!(out, "    mov -8(%rdi), %rax             # path len").unwrap();
     writeln!(out, "    mov %rax, -40(%rbp)            # path_len").unwrap();
-    writeln!(out, "    lea 1(%rax), %rdi              # malloc(len + 1)").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    lea 1(%rax), %rdi              # ferra_alloc(len + 1)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    jz ferra_panic_oom").unwrap();
     writeln!(out, "    mov %rax, -48(%rbp)            # pathbuf").unwrap();
@@ -1726,8 +2060,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    js .Lfrs_open_err").unwrap();
     writeln!(out, "    mov %rax, -8(%rbp)             # fd").unwrap();
-    writeln!(out, "    mov $4104, %rdi                # malloc(4096 + 8)").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    mov $4104, %rdi                # ferra_alloc(4096 + 8)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    jz ferra_panic_oom").unwrap();
     writeln!(out, "    mov %rax, -16(%rbp)            # buf").unwrap();
@@ -1742,7 +2076,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    add %rax, %rax                 # cap *= 2").unwrap();
     writeln!(out, "    mov %rax, -24(%rbp)").unwrap();
     writeln!(out, "    lea 8(%rax), %rsi              # realloc(cap*2 + 8)").unwrap();
-    writeln!(out, "    call realloc").unwrap();
+    writeln!(out, "    call ferra_realloc").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    jz ferra_panic_oom").unwrap();
     writeln!(out, "    mov %rax, -16(%rbp)            # buf").unwrap();
@@ -1764,8 +2098,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov -8(%rbp), %rdi             # close(fd)").unwrap();
     writeln!(out, "    mov $3, %rax                   # SYS_close").unwrap();
     writeln!(out, "    syscall").unwrap();
-    writeln!(out, "    mov -48(%rbp), %rdi            # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -48(%rbp), %rdi            # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    mov -16(%rbp), %rax            # buf").unwrap();
     writeln!(out, "    mov -32(%rbp), %rcx            # len").unwrap();
     writeln!(out, "    mov %rcx, (%rax)               # [buf] = len").unwrap();
@@ -1775,8 +2109,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
     writeln!(out, ".Lfrs_open_err:").unwrap();
-    writeln!(out, "    mov -48(%rbp), %rdi            # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -48(%rbp), %rdi            # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    lea .Lferra_open_err(%rip), %rdi").unwrap();
     writeln!(out, "    call ferra_string_from").unwrap();
     writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
@@ -1788,10 +2122,10 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov -8(%rbp), %rdi             # close(fd)").unwrap();
     writeln!(out, "    mov $3, %rax                   # SYS_close").unwrap();
     writeln!(out, "    syscall").unwrap();
-    writeln!(out, "    mov -16(%rbp), %rdi            # free(buf)").unwrap();
-    writeln!(out, "    call free").unwrap();
-    writeln!(out, "    mov -48(%rbp), %rdi            # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # ferra_free(buf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    mov -48(%rbp), %rdi            # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    lea .Lferra_read_err(%rip), %rdi").unwrap();
     writeln!(out, "    call ferra_string_from").unwrap();
     writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
@@ -1852,8 +2186,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    jns .Lfcda_done").unwrap();
     writeln!(out, "    cmp $-17, %rax").unwrap();
     writeln!(out, "    jne .Lfcda_err                 # not EEXIST: a real error").unwrap();
-    writeln!(out, "    mov $144, %rdi                 # malloc(144)").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    mov $144, %rdi                 # ferra_alloc(144)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    jz ferra_panic_oom").unwrap();
     writeln!(out, "    mov %rax, -24(%rbp)            # statbuf").unwrap();
@@ -1872,24 +2206,24 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    je .Lfcda_isdir                # S_IFDIR: Ok").unwrap();
     writeln!(out, "    jmp .Lfcda_stat_err").unwrap();
     writeln!(out, ".Lfcda_isdir:").unwrap();
-    writeln!(out, "    mov -24(%rbp), %rdi            # free(statbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # ferra_free(statbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    jmp .Lfcda_done").unwrap();
     writeln!(out, ".Lfcda_stat_err:").unwrap();
-    writeln!(out, "    mov -24(%rbp), %rdi            # free(statbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # ferra_free(statbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    jmp .Lfcda_err").unwrap();
     writeln!(out, ".Lfcda_done:").unwrap();
-    writeln!(out, "    mov -8(%rbp), %rdi             # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
     writeln!(out, "    xor %esi, %esi                 # payload unused").unwrap();
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
     writeln!(out, ".Lfcda_err:").unwrap();
-    writeln!(out, "    mov -8(%rbp), %rdi             # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    lea .Lferra_mkdir_err(%rip), %rdi").unwrap();
     writeln!(out, "    call ferra_string_from").unwrap();
     writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
@@ -1908,7 +2242,7 @@ fn emit_runtime(out: &mut String) {
     // -8 fd, -16 dentbuf, -24 pathbuf, -32 n, -40 pos,
     // -48 entry, -56 reclen. The Vec lives in callee-saved
     // %rbx; the extra `sub $8` keeps the stack 16-aligned
-    // for the libc calls (see `ferra_args`).
+    // for the `ferra_alloc` calls (see `ferra_args`).
     writeln!(out, "ferra_read_dir:").unwrap();
     writeln!(out, "    push %rbp").unwrap();
     writeln!(out, "    mov %rsp, %rbp").unwrap();
@@ -1925,8 +2259,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    js .Lfrd_open_err").unwrap();
     writeln!(out, "    mov %rax, -8(%rbp)             # fd").unwrap();
-    writeln!(out, "    mov $4096, %rdi                # malloc(4096)").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    mov $4096, %rdi                # ferra_alloc(4096)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    jz ferra_panic_oom").unwrap();
     writeln!(out, "    mov %rax, -16(%rbp)            # dentbuf").unwrap();
@@ -1976,10 +2310,10 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov -8(%rbp), %rdi             # close(fd)").unwrap();
     writeln!(out, "    mov $3, %rax                   # SYS_close").unwrap();
     writeln!(out, "    syscall").unwrap();
-    writeln!(out, "    mov -16(%rbp), %rdi            # free(dentbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
-    writeln!(out, "    mov -24(%rbp), %rdi            # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # ferra_free(dentbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
     writeln!(out, "    mov %rbx, %rsi                 # payload = vec").unwrap();
     writeln!(out, "    call ferra_enum_new").unwrap();
@@ -1988,8 +2322,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
     writeln!(out, ".Lfrd_open_err:").unwrap();
-    writeln!(out, "    mov -24(%rbp), %rdi            # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    lea .Lferra_readdir_err(%rip), %rdi").unwrap();
     writeln!(out, "    call ferra_string_from").unwrap();
     writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
@@ -2003,10 +2337,10 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov -8(%rbp), %rdi             # close(fd)").unwrap();
     writeln!(out, "    mov $3, %rax                   # SYS_close").unwrap();
     writeln!(out, "    syscall").unwrap();
-    writeln!(out, "    mov -16(%rbp), %rdi            # free(dentbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
-    writeln!(out, "    mov -24(%rbp), %rdi            # free(pathbuf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # ferra_free(dentbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # ferra_free(pathbuf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    lea .Lferra_readdir_err(%rip), %rdi").unwrap();
     writeln!(out, "    call ferra_string_from").unwrap();
     writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
@@ -2025,8 +2359,8 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    push %rbp").unwrap();
     writeln!(out, "    mov %rsp, %rbp").unwrap();
     writeln!(out, "    sub $16, %rsp").unwrap();
-    writeln!(out, "    mov $4096, %rdi                # malloc(4096)").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    mov $4096, %rdi                # ferra_alloc(4096)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    jz ferra_panic_oom").unwrap();
     writeln!(out, "    mov %rax, -8(%rbp)             # buf").unwrap();
@@ -2039,17 +2373,186 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov -8(%rbp), %rdi             # string_from_cstr(buf)").unwrap();
     writeln!(out, "    call ferra_string_from_cstr").unwrap();
     writeln!(out, "    mov %rax, -16(%rbp)            # String").unwrap();
-    writeln!(out, "    mov -8(%rbp), %rdi             # free(buf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # ferra_free(buf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    mov -16(%rbp), %rsi            # payload = String").unwrap();
     writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
     writeln!(out, ".Lfcd_err:").unwrap();
-    writeln!(out, "    mov -8(%rbp), %rdi             # free(buf)").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # ferra_free(buf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    lea .Lferra_getcwd_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // LSP port (P0): `ferra_read_stdin_line() -> %rax`: read
+    // one line from stdin (fd 0), one byte per `read` syscall,
+    // returning a `Result<String, String>` box. Frame slots
+    // (from %rbp): -8 buf, -16 cap, -24 len. The `push %rbx`
+    // dance is not needed here (no callee-saved register is
+    // used); `ferra_alloc`/`ferra_free` are used, like the other
+    // `--emit-asm` mirrors.
+    writeln!(out, "ferra_read_stdin_line:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $64, %rsp").unwrap();
+    writeln!(out, "    mov $4104, %rdi                # ferra_alloc(4096 + 8)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, -8(%rbp)             # buf").unwrap();
+    writeln!(out, "    movq $4096, -16(%rbp)          # cap").unwrap();
+    writeln!(out, "    movq $0, -24(%rbp)             # len").unwrap();
+    writeln!(out, ".Lfrsl_loop:").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rax            # len").unwrap();
+    writeln!(out, "    cmp -16(%rbp), %rax            # cmp cap, %rax").unwrap();
+    writeln!(out, "    jne .Lfrsl_read").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # buf").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rax            # cap").unwrap();
+    writeln!(out, "    add %rax, %rax                 # cap *= 2").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)").unwrap();
+    writeln!(out, "    lea 8(%rax), %rsi              # size").unwrap();
+    writeln!(out, "    call ferra_realloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, -8(%rbp)             # buf").unwrap();
+    writeln!(out, ".Lfrsl_read:").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # fd 0").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rsi             # buf").unwrap();
+    writeln!(out, "    add $8, %rsi").unwrap();
+    writeln!(out, "    add -24(%rbp), %rsi            # buf+8+len").unwrap();
+    writeln!(out, "    mov $1, %rdx").unwrap();
+    writeln!(out, "    xor %eax, %eax                 # SYS_read = 0").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    je .Lfrsl_eof").unwrap();
+    writeln!(out, "    js .Lfrsl_read_err").unwrap();
+    writeln!(out, "    add %rax, -24(%rbp)            # len += 1").unwrap();
+    writeln!(out, "    movzbq (%rsi), %rax            # byte just read").unwrap();
+    writeln!(out, "    cmp $10, %al                   # '\\n'").unwrap();
+    writeln!(out, "    je .Lfrsl_done").unwrap();
+    writeln!(out, "    jmp .Lfrsl_loop").unwrap();
+    writeln!(out, ".Lfrsl_eof:").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rax            # len").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jne .Lfrsl_ok                  # partial line is Ok, unstripped").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # ferra_free(buf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    lea .Lferra_stdin_eof(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lfrsl_done:").unwrap();
+    writeln!(out, "    subq $1, -24(%rbp)             # drop the '\\n'").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rax            # len").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    je .Lfrsl_ok").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rsi             # buf").unwrap();
+    writeln!(out, "    add $8, %rsi").unwrap();
+    writeln!(out, "    add -24(%rbp), %rsi").unwrap();
+    writeln!(out, "    sub $1, %rsi                   # buf+8+len-1").unwrap();
+    writeln!(out, "    movzbq (%rsi), %rax").unwrap();
+    writeln!(out, "    cmp $13, %al                   # '\\r'").unwrap();
+    writeln!(out, "    jne .Lfrsl_ok").unwrap();
+    writeln!(out, "    subq $1, -24(%rbp)             # len -= 1").unwrap();
+    writeln!(out, ".Lfrsl_ok:").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rax             # buf").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rcx            # len").unwrap();
+    writeln!(out, "    mov %rcx, (%rax)               # [buf] = len").unwrap();
+    writeln!(out, "    lea 8(%rax), %rsi              # payload").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lfrsl_read_err:").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # ferra_free(buf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    lea .Lferra_stdin_read_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // LSP port (P0): `ferra_read_stdin_bytes(n: i32 in %rdi)
+    // -> %rax`: read exactly `n` bytes from stdin (fd 0),
+    // looping over short reads, returning a
+    // `Result<String, String>` box. Frame slots (from %rbp):
+    // -8 n, -16 buf, -24 len.
+    writeln!(out, "ferra_read_stdin_bytes:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $32, %rsp").unwrap();
+    writeln!(out, "    movslq %edi, %rdi              # sign-extend i32 n").unwrap();
+    writeln!(out, "    mov %rdi, -8(%rbp)             # n").unwrap();
+    writeln!(out, "    test %rdi, %rdi").unwrap();
+    writeln!(out, "    js .Lfrsb_size_err").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rax             # n").unwrap();
+    writeln!(out, "    add $8, %rax                   # n+8").unwrap();
+    writeln!(out, "    mov %rax, %rdi                 # ferra_alloc(n+8)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # buf").unwrap();
+    writeln!(out, "    movq $0, -24(%rbp)             # len").unwrap();
+    writeln!(out, ".Lfrsb_loop:").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rax            # len").unwrap();
+    writeln!(out, "    cmp -8(%rbp), %rax             # cmp n, %rax").unwrap();
+    writeln!(out, "    je .Lfrsb_done").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # fd 0").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rsi            # buf").unwrap();
+    writeln!(out, "    add $8, %rsi").unwrap();
+    writeln!(out, "    add -24(%rbp), %rsi            # buf+8+len").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdx             # n").unwrap();
+    writeln!(out, "    sub -24(%rbp), %rdx            # n-len").unwrap();
+    writeln!(out, "    xor %eax, %eax                 # SYS_read = 0").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    je .Lfrsb_eof").unwrap();
+    writeln!(out, "    js .Lfrsb_read_err").unwrap();
+    writeln!(out, "    add %rax, -24(%rbp)            # len += n").unwrap();
+    writeln!(out, "    jmp .Lfrsb_loop").unwrap();
+    writeln!(out, ".Lfrsb_done:").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rax            # buf").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rcx            # len").unwrap();
+    writeln!(out, "    mov %rcx, (%rax)               # [buf] = len").unwrap();
+    writeln!(out, "    lea 8(%rax), %rsi              # payload").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lfrsb_eof:").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # ferra_free(buf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    lea .Lferra_stdin_eof(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lfrsb_read_err:").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # ferra_free(buf)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    lea .Lferra_stdin_read_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lfrsb_size_err:").unwrap();
+    writeln!(out, "    lea .Lferra_stdin_size_err(%rip), %rdi").unwrap();
     writeln!(out, "    call ferra_string_from").unwrap();
     writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
     writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
@@ -2100,13 +2603,13 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov $101, %rdi").unwrap();
     writeln!(out, "    syscall").unwrap();
 
-    // v1.2: `ferra_mutex_new(value in %rdi) -> %rax`: malloc a
+    // v1.2: `ferra_mutex_new(value in %rdi) -> %rax`: ferra_alloc a
     // 16-byte box `[lock:8][value:8]`, lock word 0. Mirrors
-    // `ferra_box_new` (the push aligns the stack for `malloc`).
+    // `ferra_box_new` (the push aligns the stack for `ferra_alloc`).
     writeln!(out, "ferra_mutex_new:").unwrap();
     writeln!(out, "    push %rdi                      # save value").unwrap();
     writeln!(out, "    mov $16, %rdi").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    pop %rcx                       # value").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    jz ferra_panic_oom").unwrap();
@@ -2142,7 +2645,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    ret").unwrap();
 
     // v1.2: `ferra_thread_spawn(fn_ptr in %rdi, arg in %rsi) ->
-    // %rax`: clone a thread with a fresh 8 MiB malloc'd stack,
+    // %rax`: clone a thread with a fresh 8 MiB ferra_alloc'd stack,
     // returning a handle box `[done:8][stack_ptr:8][result:8]`
     // (see the direct-ELF `emit_thread_spawn` in elf.rs for the
     // full design note — in particular the handle's `done` flag
@@ -2157,24 +2660,33 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    push %r14").unwrap();
     writeln!(out, "    mov %rdi, %r12                # fn_ptr").unwrap();
     writeln!(out, "    mov %rsi, %r13                # arg").unwrap();
-    writeln!(out, "    sub $8, %rsp                  # align for malloc").unwrap();
+    writeln!(out, "    sub $8, %rsp                  # align for ferra_alloc").unwrap();
     writeln!(out, "    mov $24, %rdi").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    jz ferra_panic_oom").unwrap();
     writeln!(out, "    mov %rax, %r14                # handle").unwrap();
     writeln!(out, "    movq $0, (%rax)               # done = 0").unwrap();
     writeln!(out, "    movq $0, 16(%rax)             # result = 0").unwrap();
-    writeln!(out, "    sub $8, %rsp                  # align for malloc").unwrap();
+    writeln!(out, "    sub $8, %rsp                  # align for ferra_alloc").unwrap();
     writeln!(out, "    mov $8388608, %rdi            # 8 MiB stack").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    add $8, %rsp").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    jz ferra_panic_oom").unwrap();
     writeln!(out, "    mov %rax, %rbx                # stack ptr").unwrap();
     writeln!(out, "    mov %rbx, 8(%r14)             # stack ptr").unwrap();
-    writeln!(out, "    add $8388608, %rax            # stack top").unwrap();
+    // The stack top is the mapped base + the mapped size (read
+    // from the block header), not `ptr + 8388608`: `ferra_alloc`
+    // returns 8 bytes past the base, so adding the requested
+    // size would leave the child's stack misaligned by 8 (the
+    // direct emitter does the same — see `emit_thread_spawn`
+    // in elf.rs). The mapped size is page-rounded, so the top
+    // is 16-byte aligned, as the child expects.
+    writeln!(out, "    mov -8(%rax), %rcx            # mapped size").unwrap();
+    writeln!(out, "    lea -8(%rax), %rax            # base").unwrap();
+    writeln!(out, "    add %rcx, %rax                # stack top").unwrap();
     writeln!(out, "    mov %rax, %rsi").unwrap();
     writeln!(out, "    mov $0x50f00, %rdi            # clone flags").unwrap();
     writeln!(out, "    xor %edx, %edx                # parent_tid = NULL").unwrap();
@@ -2229,20 +2741,20 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov 16(%r13), %rax            # result").unwrap();
     writeln!(out, "    push %rax                      # save result").unwrap();
     writeln!(out, "    mov 8(%r13), %rdi             # stack ptr").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    mov %r13, %rdi                # handle").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    pop %rax                       # result").unwrap();
     writeln!(out, "    pop %r13").unwrap();
     writeln!(out, "    pop %rbx").unwrap();
     writeln!(out, "    ret").unwrap();
 
     // v1.3: channels (see V1.3.md §5). Mirrors the direct-ELF
-    // helpers in elf.rs exactly, with libc `malloc`/`free` in
-    // place of `ferra_alloc`/`ferra_free` — including the explicit
-    // header initialisation (`malloc` memory is not zeroed).
+    // helpers in elf.rs exactly — including the explicit
+    // header initialisation (`ferra_alloc` memory is not
+    // zeroed: freelist blocks are reused).
     //
-    // ferra_channel_new(cap in %rdi) -> %rax: malloc one channel
+    // ferra_channel_new(cap in %rdi) -> %rax: ferra_alloc one channel
     // box `[lock:8][cap:8][head:8][tail:8][len:8][senders:8]
     // [closed:8][empty_seq:8][full_seq:8][ring: 8*cap]`; `cap <=
     // 0` panics. The size `72 + 8 * cap` is computed in 64 bits.
@@ -2255,7 +2767,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    shl $3, %rax                  # 8 * cap").unwrap();
     writeln!(out, "    add $72, %rax                 # header").unwrap();
     writeln!(out, "    mov %rax, %rdi                # size").unwrap();
-    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    jz ferra_panic_oom").unwrap();
     writeln!(out, "    movq $0, (%rax)               # lock = 0").unwrap();
@@ -2471,7 +2983,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    xor %r10d, %r10d              # timeout = NULL").unwrap();
     writeln!(out, "    syscall").unwrap();
     writeln!(out, "    mov %rbx, %rdi").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    pop %rbx").unwrap();
     writeln!(out, "    ret").unwrap();
     writeln!(out, ".Lcsd_unlock:").unwrap();
@@ -2509,7 +3021,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    xor %r10d, %r10d              # timeout = NULL").unwrap();
     writeln!(out, "    syscall").unwrap();
     writeln!(out, "    mov %rbx, %rdi").unwrap();
-    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    pop %rbx").unwrap();
     writeln!(out, "    ret").unwrap();
     writeln!(out, ".Lcrd_wake:").unwrap();
@@ -2524,6 +3036,1076 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    pop %rbx").unwrap();
     writeln!(out, "    ret").unwrap();
     writeln!(out, ".Lcrd_done:").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ---------- `std::net` runtime (NET.md §1) ----------
+    //
+    // Linux raw syscalls only (socket 41, connect 42, accept 43,
+    // sendto 44, recvfrom 45, bind 49, listen 50, read 0, write 1,
+    // close 3). Same contract as the direct-ELF emitter's
+    // `emit_net_*` helpers; the differences are mechanical:
+    // `ferra_alloc`/`ferra_free` are used (with a null check
+    // into `ferra_panic_oom`), and frame-based helpers are
+    // already 16-byte aligned for the `ferra_alloc` calls.
+
+    // ferra_net_parse_addr(str in %rdi) -> %rax = IPv4 address
+    // (memory order), %rdx = port (host order), %rcx = 1 on
+    // success, 0 on failure. Accepts `"a.b.c.d:port"` and
+    // `"localhost:port"` (= 127.0.0.1); no DNS, no IPv6. Pure
+    // register code: no calls, no stack use, caller-saved
+    // registers only. On failure %rax/%rdx are garbage — callers
+    // must check %rcx first.
+    writeln!(out, "ferra_net_parse_addr:").unwrap();
+    writeln!(out, "    mov %rdi, %rsi                # str").unwrap();
+    writeln!(out, "    mov -8(%rsi), %r10            # len").unwrap();
+    writeln!(out, "    xor %eax, %eax                # i = 0").unwrap();
+    writeln!(out, "    xor %edi, %edi                # ip = 0").unwrap();
+    // "localhost" fast path: len >= 10, first 8 bytes
+    // "localho", byte 8 == 't', byte 9 == ':'.
+    writeln!(out, "    mov $10, %rcx").unwrap();
+    writeln!(out, "    cmp %rcx, %r10                # len vs 10").unwrap();
+    writeln!(out, "    jb .Lpa_ipv4").unwrap();
+    writeln!(out, "    mov (%rsi), %r8").unwrap();
+    writeln!(out, "    movabs $0x736f686c61636f6c, %rcx  # \"localho\"").unwrap();
+    writeln!(out, "    cmp %rcx, %r8").unwrap();
+    writeln!(out, "    jne .Lpa_ipv4").unwrap();
+    writeln!(out, "    movzbq 8(%rsi), %rcx").unwrap();
+    writeln!(out, "    mov $0x74, %rdx               # 't'").unwrap();
+    writeln!(out, "    cmp %rdx, %rcx").unwrap();
+    writeln!(out, "    jne .Lpa_ipv4").unwrap();
+    writeln!(out, "    movzbq 9(%rsi), %rcx").unwrap();
+    writeln!(out, "    mov $0x3a, %rdx               # ':'").unwrap();
+    writeln!(out, "    cmp %rdx, %rcx").unwrap();
+    writeln!(out, "    jne .Lpa_ipv4").unwrap();
+    writeln!(out, "    mov $0x100007f, %rdi          # ip = 127.0.0.1").unwrap();
+    writeln!(out, "    mov $10, %rax                 # i = 10").unwrap();
+    writeln!(out, "    jmp .Lpa_port").unwrap();
+    // IPv4: four dot-separated octets, then ':'.
+    writeln!(out, ".Lpa_ipv4:").unwrap();
+    writeln!(out, "    xor %edx, %edx                # octet index = 0").unwrap();
+    writeln!(out, ".Lpa_octet:").unwrap();
+    writeln!(out, "    mov $0, %r8                   # val = 0").unwrap();
+    writeln!(out, "    mov $0, %r9                   # digits = 0").unwrap();
+    writeln!(out, ".Lpa_digit:").unwrap();
+    writeln!(out, "    cmp %r10, %rax                # i vs len").unwrap();
+    writeln!(out, "    jae .Lpa_octet_end").unwrap();
+    writeln!(out, "    movzbq (%rsi,%rax), %rcx").unwrap();
+    writeln!(out, "    cmp $0x30, %rcx               # '0'").unwrap();
+    writeln!(out, "    jb .Lpa_octet_end").unwrap();
+    writeln!(out, "    cmp $0x39, %rcx               # '9'").unwrap();
+    writeln!(out, "    ja .Lpa_octet_end").unwrap();
+    // val = val * 10 + (c - '0'). No scratch register is free
+    // here (%rdx is the octet index), so `lea` does the
+    // multiply: val * 5, then double, then add the digit.
+    writeln!(out, "    sub $0x30, %rcx").unwrap();
+    writeln!(out, "    lea (%r8,%r8,4), %r8          # val * 5").unwrap();
+    writeln!(out, "    add %r8, %r8                  # val * 10").unwrap();
+    writeln!(out, "    add %rcx, %r8                 # + digit").unwrap();
+    writeln!(out, "    inc %r9                       # digits++").unwrap();
+    writeln!(out, "    inc %rax                      # i++").unwrap();
+    writeln!(out, "    cmp $3, %r9                   # digits vs 3").unwrap();
+    writeln!(out, "    ja .Lpa_fail").unwrap();
+    writeln!(out, "    jmp .Lpa_digit").unwrap();
+    writeln!(out, ".Lpa_octet_end:").unwrap();
+    // Empty octet, or an octet over 255: fail.
+    writeln!(out, "    test %r9, %r9                 # digits").unwrap();
+    writeln!(out, "    je .Lpa_fail").unwrap();
+    writeln!(out, "    cmp $255, %r8                 # val vs 255").unwrap();
+    writeln!(out, "    ja .Lpa_fail").unwrap();
+    // ip |= val << (8 * octet_index).
+    writeln!(out, "    mov %rdx, %rcx                # octet index").unwrap();
+    writeln!(out, "    shl $3, %rcx                  # bits").unwrap();
+    writeln!(out, "    shl %cl, %r8").unwrap();
+    writeln!(out, "    or %r8, %rdi                  # ip").unwrap();
+    // Last octet? Then expect ':'; otherwise expect '.'.
+    writeln!(out, "    cmp $3, %rdx                  # index vs 3").unwrap();
+    writeln!(out, "    je .Lpa_colon").unwrap();
+    writeln!(out, "    cmp %r10, %rax                # i vs len").unwrap();
+    writeln!(out, "    jae .Lpa_fail").unwrap();
+    writeln!(out, "    movzbq (%rsi,%rax), %rcx").unwrap();
+    writeln!(out, "    mov $0x2e, %r8                # '.'").unwrap();
+    writeln!(out, "    cmp %r8, %rcx").unwrap();
+    writeln!(out, "    jne .Lpa_fail").unwrap();
+    writeln!(out, "    inc %rax                      # skip '.'").unwrap();
+    writeln!(out, "    inc %rdx                      # octet index++").unwrap();
+    writeln!(out, "    jmp .Lpa_octet").unwrap();
+    writeln!(out, ".Lpa_colon:").unwrap();
+    writeln!(out, "    cmp %r10, %rax                # i vs len").unwrap();
+    writeln!(out, "    jae .Lpa_fail").unwrap();
+    writeln!(out, "    movzbq (%rsi,%rax), %rcx").unwrap();
+    writeln!(out, "    mov $0x3a, %r8                # ':'").unwrap();
+    writeln!(out, "    cmp %r8, %rcx").unwrap();
+    writeln!(out, "    jne .Lpa_fail").unwrap();
+    writeln!(out, "    inc %rax                      # skip ':'").unwrap();
+    // Port: 1-5 digits, must reach the end, <= 65535.
+    writeln!(out, ".Lpa_port:").unwrap();
+    writeln!(out, "    mov $0, %r8                   # port value = 0").unwrap();
+    writeln!(out, "    mov $0, %r9                   # digits = 0").unwrap();
+    writeln!(out, ".Lpa_pdigit:").unwrap();
+    writeln!(out, "    cmp %r10, %rax                # i vs len").unwrap();
+    writeln!(out, "    jae .Lpa_port_end").unwrap();
+    writeln!(out, "    movzbq (%rsi,%rax), %rcx").unwrap();
+    writeln!(out, "    cmp $0x30, %rcx               # '0'").unwrap();
+    writeln!(out, "    jb .Lpa_fail").unwrap();
+    writeln!(out, "    cmp $0x39, %rcx               # '9'").unwrap();
+    writeln!(out, "    ja .Lpa_fail").unwrap();
+    writeln!(out, "    sub $0x30, %rcx").unwrap();
+    writeln!(out, "    mov %r8, %rdx                 # val").unwrap();
+    writeln!(out, "    shl $3, %rdx                  # val * 8").unwrap();
+    writeln!(out, "    shl $1, %r8                   # val * 2").unwrap();
+    writeln!(out, "    add %rdx, %r8                 # val * 10").unwrap();
+    writeln!(out, "    add %rcx, %r8                 # + digit").unwrap();
+    writeln!(out, "    inc %r9                       # digits++").unwrap();
+    writeln!(out, "    inc %rax                      # i++").unwrap();
+    writeln!(out, "    cmp $5, %r9                   # digits vs 5").unwrap();
+    writeln!(out, "    ja .Lpa_fail").unwrap();
+    writeln!(out, "    jmp .Lpa_pdigit").unwrap();
+    writeln!(out, ".Lpa_port_end:").unwrap();
+    writeln!(out, "    test %r9, %r9                 # digits").unwrap();
+    writeln!(out, "    je .Lpa_fail").unwrap();
+    writeln!(out, "    cmp %r10, %rax                # i vs len").unwrap();
+    writeln!(out, "    jne .Lpa_fail                 # trailing garbage").unwrap();
+    writeln!(out, "    cmp $65535, %r8               # port vs 65535").unwrap();
+    writeln!(out, "    ja .Lpa_fail").unwrap();
+    // Success: %rax = ip, %rdx = port, %rcx = 1.
+    writeln!(out, "    mov %r8, %rdx                 # port").unwrap();
+    writeln!(out, "    mov %rdi, %rax                # ip").unwrap();
+    writeln!(out, "    mov $1, %rcx                  # ok = 1").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lpa_fail:").unwrap();
+    writeln!(out, "    xor %ecx, %ecx                # ok = 0").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_net_sockaddr(ip in %rdi, port in %rsi, dst in %rdx):
+    // fill a 16-byte `sockaddr_in` at `dst` (family AF_INET,
+    // port in network order, address bytes, `sin_zero`
+    // cleared). Leaf, no calls.
+    writeln!(out, "ferra_net_sockaddr:").unwrap();
+    writeln!(out, "    movw $2, (%rdx)               # AF_INET").unwrap();
+    writeln!(out, "    mov %rsi, %rax                # port").unwrap();
+    writeln!(out, "    rol $8, %ax                   # host -> network order").unwrap();
+    writeln!(out, "    movw %ax, 2(%rdx)             # sin_port").unwrap();
+    writeln!(out, "    mov %rdi, %rcx                # ip").unwrap();
+    writeln!(out, "    mov %ecx, 4(%rdx)             # sin_addr").unwrap();
+    writeln!(out, "    movq $0, 8(%rdx)              # sin_zero").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_net_put_u32(dst in %rdi, value in %rsi) -> %rax:
+    // write `value` as decimal ASCII at `dst`, return the end
+    // pointer (one past the last digit). Leaf, no calls; digits
+    // are pushed on the stack and popped in order. Used to
+    // format the sender address in `recv_from`.
+    writeln!(out, "ferra_net_put_u32:").unwrap();
+    writeln!(out, "    test %rsi, %rsi").unwrap();
+    writeln!(out, "    jne .Lpu_loop").unwrap();
+    writeln!(out, "    movb $0x30, (%rdi)            # '0'").unwrap();
+    writeln!(out, "    lea 1(%rdi), %rax").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lpu_loop:").unwrap();
+    writeln!(out, "    xor %ecx, %ecx                # digit count").unwrap();
+    writeln!(out, ".Lpu_div:").unwrap();
+    writeln!(out, "    xor %edx, %edx").unwrap();
+    writeln!(out, "    mov %rsi, %rax                # value").unwrap();
+    writeln!(out, "    mov $10, %r8").unwrap();
+    writeln!(out, "    div %r8                       # rax = quot, rdx = rem").unwrap();
+    writeln!(out, "    push %rdx                     # digit").unwrap();
+    writeln!(out, "    inc %rcx                      # count++").unwrap();
+    writeln!(out, "    mov %rax, %rsi                # quotient").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jne .Lpu_div").unwrap();
+    writeln!(out, "    mov %rdi, %rax                # out cursor").unwrap();
+    writeln!(out, ".Lpu_out:").unwrap();
+    writeln!(out, "    test %rcx, %rcx").unwrap();
+    writeln!(out, "    je .Lpu_done").unwrap();
+    writeln!(out, "    pop %rdx                      # digit").unwrap();
+    writeln!(out, "    add $0x30, %dl                # '0' + digit").unwrap();
+    writeln!(out, "    mov %dl, (%rax)").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    dec %rcx").unwrap();
+    writeln!(out, "    jmp .Lpu_out").unwrap();
+    writeln!(out, ".Lpu_done:").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_net_tcp_bind(addr in %rdi) -> Result<TcpListener,
+    // String>: `socket` + `bind` + `listen(fd, 128)`, with
+    // `SO_REUSEADDR` set so repeated test runs rebind promptly
+    // (it does not allow two simultaneous binds, so the
+    // bind-failure test still passes). Frame (80 bytes): -8 addr,
+    // -16 fd, -24 ip, -32 port, -40 optval, -64 sockaddr.
+    writeln!(out, "ferra_net_tcp_bind:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $80, %rsp").unwrap();
+    writeln!(out, "    mov %rdi, -8(%rbp)             # addr").unwrap();
+    writeln!(out, "    call ferra_net_parse_addr").unwrap();
+    writeln!(out, "    mov %rax, -24(%rbp)            # ip").unwrap();
+    writeln!(out, "    mov %rdx, -32(%rbp)            # port").unwrap();
+    writeln!(out, "    test %rcx, %rcx                # ok").unwrap();
+    writeln!(out, "    je .Ltb_bad_addr").unwrap();
+    writeln!(out, "    mov $41, %rax                  # socket").unwrap();
+    writeln!(out, "    mov $2, %rdi                   # AF_INET").unwrap();
+    writeln!(out, "    mov $1, %rsi                   # SOCK_STREAM").unwrap();
+    writeln!(out, "    xor %edx, %edx").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Ltb_bind_err").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # fd").unwrap();
+    writeln!(out, "    movq $1, -40(%rbp)             # optval").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    mov $1, %rsi                   # SOL_SOCKET").unwrap();
+    writeln!(out, "    mov $2, %rdx                   # SO_REUSEADDR").unwrap();
+    writeln!(out, "    lea -40(%rbp), %r10").unwrap();
+    writeln!(out, "    mov $4, %r8                    # optlen").unwrap();
+    writeln!(out, "    mov $54, %rax                  # setsockopt").unwrap();
+    writeln!(out, "    syscall                        # result ignored").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # ip").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rsi            # port").unwrap();
+    writeln!(out, "    lea -64(%rbp), %rdx            # sockaddr").unwrap();
+    writeln!(out, "    call ferra_net_sockaddr").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    lea -64(%rbp), %rsi            # sockaddr").unwrap();
+    writeln!(out, "    mov $16, %rdx").unwrap();
+    writeln!(out, "    mov $49, %rax                  # bind").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Ltb_close_err").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    mov $128, %rsi                 # backlog").unwrap();
+    writeln!(out, "    mov $50, %rax                  # listen").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Ltb_close_err").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    call ferra_box_new").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # payload").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Ltb_close_err:").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    mov $3, %rax                   # close").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, ".Ltb_bind_err:").unwrap();
+    writeln!(out, "    lea .Lferra_net_bind_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Ltb_bad_addr:").unwrap();
+    writeln!(out, "    lea .Lferra_net_invalid_addr(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_net_udp_bind(addr in %rdi) -> Result<UdpSocket,
+    // String>: like `ferra_net_tcp_bind` but `SOCK_DGRAM` and no
+    // `listen`. Same frame layout.
+    writeln!(out, "ferra_net_udp_bind:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $80, %rsp").unwrap();
+    writeln!(out, "    mov %rdi, -8(%rbp)             # addr").unwrap();
+    writeln!(out, "    call ferra_net_parse_addr").unwrap();
+    writeln!(out, "    mov %rax, -24(%rbp)            # ip").unwrap();
+    writeln!(out, "    mov %rdx, -32(%rbp)            # port").unwrap();
+    writeln!(out, "    test %rcx, %rcx                # ok").unwrap();
+    writeln!(out, "    je .Lub_bad_addr").unwrap();
+    writeln!(out, "    mov $41, %rax                  # socket").unwrap();
+    writeln!(out, "    mov $2, %rdi                   # AF_INET").unwrap();
+    writeln!(out, "    mov $2, %rsi                   # SOCK_DGRAM").unwrap();
+    writeln!(out, "    xor %edx, %edx").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Lub_bind_err").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # fd").unwrap();
+    writeln!(out, "    movq $1, -40(%rbp)             # optval").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    mov $1, %rsi                   # SOL_SOCKET").unwrap();
+    writeln!(out, "    mov $2, %rdx                   # SO_REUSEADDR").unwrap();
+    writeln!(out, "    lea -40(%rbp), %r10").unwrap();
+    writeln!(out, "    mov $4, %r8                    # optlen").unwrap();
+    writeln!(out, "    mov $54, %rax                  # setsockopt").unwrap();
+    writeln!(out, "    syscall                        # result ignored").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # ip").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rsi            # port").unwrap();
+    writeln!(out, "    lea -64(%rbp), %rdx            # sockaddr").unwrap();
+    writeln!(out, "    call ferra_net_sockaddr").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    lea -64(%rbp), %rsi            # sockaddr").unwrap();
+    writeln!(out, "    mov $16, %rdx").unwrap();
+    writeln!(out, "    mov $49, %rax                  # bind").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Lub_close_err").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    call ferra_box_new").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # payload").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lub_close_err:").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    mov $3, %rax                   # close").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, ".Lub_bind_err:").unwrap();
+    writeln!(out, "    lea .Lferra_net_bind_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lub_bad_addr:").unwrap();
+    writeln!(out, "    lea .Lferra_net_invalid_addr(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_net_tcp_accept(listener box in %rdi) ->
+    // Result<TcpStream, String>: one blocking `accept` (no peer
+    // address requested). Leaf, no frame.
+    writeln!(out, "ferra_net_tcp_accept:").unwrap();
+    writeln!(out, "    mov (%rdi), %rdi               # fd").unwrap();
+    writeln!(out, "    mov $43, %rax                  # accept").unwrap();
+    writeln!(out, "    xor %esi, %esi                 # no addr").unwrap();
+    writeln!(out, "    xor %edx, %edx                 # no addrlen").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Lta_err").unwrap();
+    writeln!(out, "    mov %rax, %rdi                 # fd").unwrap();
+    writeln!(out, "    call ferra_box_new").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # payload").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lta_err:").unwrap();
+    writeln!(out, "    lea .Lferra_net_accept_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_net_tcp_connect(addr in %rdi) -> Result<TcpStream,
+    // String>: `socket` + `connect`. Same frame layout as the
+    // bind helpers.
+    writeln!(out, "ferra_net_tcp_connect:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $80, %rsp").unwrap();
+    writeln!(out, "    mov %rdi, -8(%rbp)             # addr").unwrap();
+    writeln!(out, "    call ferra_net_parse_addr").unwrap();
+    writeln!(out, "    mov %rax, -24(%rbp)            # ip").unwrap();
+    writeln!(out, "    mov %rdx, -32(%rbp)            # port").unwrap();
+    writeln!(out, "    test %rcx, %rcx                # ok").unwrap();
+    writeln!(out, "    je .Ltc_bad_addr").unwrap();
+    writeln!(out, "    mov $41, %rax                  # socket").unwrap();
+    writeln!(out, "    mov $2, %rdi                   # AF_INET").unwrap();
+    writeln!(out, "    mov $1, %rsi                   # SOCK_STREAM").unwrap();
+    writeln!(out, "    xor %edx, %edx").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Ltc_conn_err").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # fd").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # ip").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rsi            # port").unwrap();
+    writeln!(out, "    lea -64(%rbp), %rdx            # sockaddr").unwrap();
+    writeln!(out, "    call ferra_net_sockaddr").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    lea -64(%rbp), %rsi            # sockaddr").unwrap();
+    writeln!(out, "    mov $16, %rdx").unwrap();
+    writeln!(out, "    mov $42, %rax                  # connect").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Ltc_close_err").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    call ferra_box_new").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # payload").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Ltc_close_err:").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    mov $3, %rax                   # close").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, ".Ltc_conn_err:").unwrap();
+    writeln!(out, "    lea .Lferra_net_connect_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Ltc_bad_addr:").unwrap();
+    writeln!(out, "    lea .Lferra_net_invalid_addr(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_net_tcp_read(stream box in %rdi, max in %rsi) ->
+    // Result<Vec<u8>, String>: ONE `read` syscall into a `Vec`
+    // of capacity `max`; the packed bytes are then expanded
+    // backwards into the Vec's 8-byte slots (slot `i` = byte
+    // `i`, safe since `8i >= i`). An empty `Vec` means EOF.
+    // Frame (64 bytes): -8 box, -16 fd, -24 max, -32 vec,
+    // -40 n, -48 data.
+    writeln!(out, "ferra_net_tcp_read:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $64, %rsp").unwrap();
+    writeln!(out, "    mov %rdi, -8(%rbp)             # box").unwrap();
+    writeln!(out, "    mov %rsi, -24(%rbp)            # max").unwrap();
+    writeln!(out, "    test %rsi, %rsi").unwrap();
+    writeln!(out, "    jle .Ltr_size_err").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rax             # box").unwrap();
+    writeln!(out, "    mov (%rax), %rax               # fd").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # fd").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rax            # max").unwrap();
+    writeln!(out, "    shl $3, %rax                   # max * 8").unwrap();
+    writeln!(out, "    add $16, %rax                  # + header").unwrap();
+    writeln!(out, "    mov %rax, %rdi                 # ferra_alloc(16 + max*8)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, -32(%rbp)            # vec").unwrap();
+    writeln!(out, "    movq $0, (%rax)                # len = 0").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rcx            # max").unwrap();
+    writeln!(out, "    mov %rcx, 8(%rax)              # cap = max").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rsi            # vec").unwrap();
+    writeln!(out, "    add $16, %rsi                  # data").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdx            # max").unwrap();
+    writeln!(out, "    xor %eax, %eax                 # SYS_read = 0").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov %rax, -40(%rbp)            # n").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Ltr_read_err").unwrap();
+    writeln!(out, "    je .Ltr_done                   # n == 0: EOF, empty Vec").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rsi            # vec").unwrap();
+    writeln!(out, "    add $16, %rsi                  # data").unwrap();
+    writeln!(out, "    mov %rsi, -48(%rbp)            # data").unwrap();
+    writeln!(out, "    mov -40(%rbp), %rax            # n").unwrap();
+    writeln!(out, "    dec %rax                       # i = n - 1").unwrap();
+    writeln!(out, ".Ltr_expand:").unwrap();
+    writeln!(out, "    mov -48(%rbp), %rsi            # data").unwrap();
+    writeln!(out, "    movzbq (%rsi,%rax), %r8        # byte i").unwrap();
+    writeln!(out, "    mov %rax, %rcx                 # i").unwrap();
+    writeln!(out, "    shl $3, %rcx                   # i * 8").unwrap();
+    writeln!(out, "    add %rsi, %rcx                 # slot addr").unwrap();
+    writeln!(out, "    mov %r8, (%rcx)                # slot i").unwrap();
+    writeln!(out, "    dec %rax                       # i--").unwrap();
+    writeln!(out, "    jns .Ltr_expand").unwrap();
+    writeln!(out, "    mov -40(%rbp), %rcx            # n").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rax            # vec").unwrap();
+    writeln!(out, "    mov %rcx, (%rax)               # len = n").unwrap();
+    writeln!(out, ".Ltr_done:").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rsi            # vec (payload)").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Ltr_read_err:").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdi            # ferra_free(vec)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    lea .Lferra_net_read_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Ltr_size_err:").unwrap();
+    writeln!(out, "    lea .Lferra_net_readsize_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_net_tcp_write_all(stream box in %rdi, slots in %rsi,
+    // len in %rdx) -> Result<(), String>: pack the `Vec<u8>`
+    // slots into a temp buffer, then loop `write` until
+    // everything is out (a `write` returning 0 is treated as an
+    // error, so no partial write is ever visible). Frame (64
+    // bytes): -8 box, -16 fd, -24 slots, -32 len, -40 packed,
+    // -48 done.
+    writeln!(out, "ferra_net_tcp_write_all:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $64, %rsp").unwrap();
+    writeln!(out, "    mov %rdi, -8(%rbp)             # box").unwrap();
+    writeln!(out, "    mov %rsi, -24(%rbp)            # slots").unwrap();
+    writeln!(out, "    mov %rdx, -32(%rbp)            # len").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rax             # box").unwrap();
+    writeln!(out, "    mov (%rax), %rax               # fd").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # fd").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rax            # len").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    je .Ltw_ok                     # empty write").unwrap();
+    writeln!(out, "    mov %rax, %rdi                 # ferra_alloc(len)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, -40(%rbp)            # packed").unwrap();
+    writeln!(out, "    xor %ecx, %ecx                 # i = 0").unwrap();
+    writeln!(out, ".Ltw_pack:").unwrap();
+    writeln!(out, "    cmp -32(%rbp), %rcx            # len vs i").unwrap();
+    writeln!(out, "    jae .Ltw_pack_done").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rsi            # slots").unwrap();
+    writeln!(out, "    mov %rcx, %rax                 # i").unwrap();
+    writeln!(out, "    shl $3, %rax                   # i * 8").unwrap();
+    writeln!(out, "    add %rsi, %rax                 # slot addr").unwrap();
+    writeln!(out, "    mov (%rax), %rax               # slot").unwrap();
+    writeln!(out, "    mov -40(%rbp), %rsi            # packed").unwrap();
+    writeln!(out, "    mov %al, (%rsi,%rcx)").unwrap();
+    writeln!(out, "    inc %rcx                       # i++").unwrap();
+    writeln!(out, "    jmp .Ltw_pack").unwrap();
+    writeln!(out, ".Ltw_pack_done:").unwrap();
+    writeln!(out, "    movq $0, -48(%rbp)             # done = 0").unwrap();
+    writeln!(out, ".Ltw_loop:").unwrap();
+    writeln!(out, "    mov -48(%rbp), %rax            # done").unwrap();
+    writeln!(out, "    cmp -32(%rbp), %rax            # len vs done").unwrap();
+    writeln!(out, "    jae .Ltw_free_ok").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    mov -40(%rbp), %rsi            # packed").unwrap();
+    writeln!(out, "    add -48(%rbp), %rsi            # + done").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdx            # len").unwrap();
+    writeln!(out, "    sub -48(%rbp), %rdx            # - done").unwrap();
+    writeln!(out, "    mov $1, %rax                   # write").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jle .Ltw_err").unwrap();
+    writeln!(out, "    add %rax, -48(%rbp)            # done += n").unwrap();
+    writeln!(out, "    jmp .Ltw_loop").unwrap();
+    writeln!(out, ".Ltw_free_ok:").unwrap();
+    writeln!(out, "    mov -40(%rbp), %rdi            # ferra_free(packed)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, ".Ltw_ok:").unwrap();
+    writeln!(out, "    xor %esi, %esi                 # unit payload").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Ltw_err:").unwrap();
+    writeln!(out, "    mov -40(%rbp), %rdi            # ferra_free(packed)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    lea .Lferra_net_write_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_net_tcp_write_str(stream box in %rdi, str in %rsi)
+    // -> Result<(), String>: like `ferra_net_tcp_write_all`,
+    // but the string's bytes are already packed, so no temp
+    // buffer. Frame (48 bytes): -8 box, -16 fd, -24 str,
+    // -32 len, -40 done.
+    writeln!(out, "ferra_net_tcp_write_str:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $48, %rsp").unwrap();
+    writeln!(out, "    mov %rdi, -8(%rbp)             # box").unwrap();
+    writeln!(out, "    mov %rsi, -24(%rbp)            # str").unwrap();
+    writeln!(out, "    mov -8(%rsi), %rax             # len").unwrap();
+    writeln!(out, "    mov %rax, -32(%rbp)            # len").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rax             # box").unwrap();
+    writeln!(out, "    mov (%rax), %rax               # fd").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # fd").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rax            # len").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    je .Lts_ok                     # empty write").unwrap();
+    writeln!(out, "    movq $0, -40(%rbp)             # done = 0").unwrap();
+    writeln!(out, ".Lts_loop:").unwrap();
+    writeln!(out, "    mov -40(%rbp), %rax            # done").unwrap();
+    writeln!(out, "    cmp -32(%rbp), %rax            # len vs done").unwrap();
+    writeln!(out, "    jae .Lts_ok").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rsi            # str").unwrap();
+    writeln!(out, "    add -40(%rbp), %rsi            # + done").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdx            # len").unwrap();
+    writeln!(out, "    sub -40(%rbp), %rdx            # - done").unwrap();
+    writeln!(out, "    mov $1, %rax                   # write").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jle .Lts_err").unwrap();
+    writeln!(out, "    add %rax, -40(%rbp)            # done += n").unwrap();
+    writeln!(out, "    jmp .Lts_loop").unwrap();
+    writeln!(out, ".Lts_ok:").unwrap();
+    writeln!(out, "    xor %esi, %esi                 # unit payload").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lts_err:").unwrap();
+    writeln!(out, "    lea .Lferra_net_write_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_net_udp_send_to(socket box in %rdi, slots in %rsi,
+    // len in %rdx, addr in %rcx) -> Result<i32, String>: pack
+    // the `Vec<u8>` slots, then loop `sendto` until everything
+    // is out (a `sendto` returning 0 is an error). An empty
+    // payload sends one empty datagram and returns 0. Frame (96
+    // bytes): -8 box, -16 fd, -24 slots, -32 len, -40 addr,
+    // -48 ip, -56 port, -64 packed, -72 done, -96 sockaddr.
+    writeln!(out, "ferra_net_udp_send_to:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $96, %rsp").unwrap();
+    writeln!(out, "    mov %rdi, -8(%rbp)             # box").unwrap();
+    writeln!(out, "    mov %rsi, -24(%rbp)            # slots").unwrap();
+    writeln!(out, "    mov %rdx, -32(%rbp)            # len").unwrap();
+    writeln!(out, "    mov %rcx, -40(%rbp)            # addr").unwrap();
+    writeln!(out, "    mov -40(%rbp), %rdi            # addr").unwrap();
+    writeln!(out, "    call ferra_net_parse_addr").unwrap();
+    writeln!(out, "    mov %rax, -48(%rbp)            # ip").unwrap();
+    writeln!(out, "    mov %rdx, -56(%rbp)            # port").unwrap();
+    writeln!(out, "    test %rcx, %rcx                # ok").unwrap();
+    writeln!(out, "    je .Lus_bad_addr").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rax             # box").unwrap();
+    writeln!(out, "    mov (%rax), %rax               # fd").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # fd").unwrap();
+    writeln!(out, "    mov -48(%rbp), %rdi            # ip").unwrap();
+    writeln!(out, "    mov -56(%rbp), %rsi            # port").unwrap();
+    writeln!(out, "    lea -96(%rbp), %rdx            # sockaddr").unwrap();
+    writeln!(out, "    call ferra_net_sockaddr").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rax            # len").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    je .Lus_empty                  # empty payload").unwrap();
+    writeln!(out, "    mov %rax, %rdi                 # ferra_alloc(len)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, -64(%rbp)            # packed").unwrap();
+    writeln!(out, "    xor %ecx, %ecx                 # i = 0").unwrap();
+    writeln!(out, ".Lus_pack:").unwrap();
+    writeln!(out, "    cmp -32(%rbp), %rcx            # len vs i").unwrap();
+    writeln!(out, "    jae .Lus_pack_done").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rsi            # slots").unwrap();
+    writeln!(out, "    mov %rcx, %rax                 # i").unwrap();
+    writeln!(out, "    shl $3, %rax                   # i * 8").unwrap();
+    writeln!(out, "    add %rsi, %rax                 # slot addr").unwrap();
+    writeln!(out, "    mov (%rax), %rax               # slot").unwrap();
+    writeln!(out, "    mov -64(%rbp), %rsi            # packed").unwrap();
+    writeln!(out, "    mov %al, (%rsi,%rcx)").unwrap();
+    writeln!(out, "    inc %rcx                       # i++").unwrap();
+    writeln!(out, "    jmp .Lus_pack").unwrap();
+    writeln!(out, ".Lus_pack_done:").unwrap();
+    writeln!(out, "    movq $0, -72(%rbp)             # done = 0").unwrap();
+    writeln!(out, ".Lus_loop:").unwrap();
+    writeln!(out, "    mov -72(%rbp), %rax            # done").unwrap();
+    writeln!(out, "    cmp -32(%rbp), %rax            # len vs done").unwrap();
+    writeln!(out, "    jae .Lus_free_ok").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    mov -64(%rbp), %rsi            # packed").unwrap();
+    writeln!(out, "    add -72(%rbp), %rsi            # + done").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdx            # len").unwrap();
+    writeln!(out, "    sub -72(%rbp), %rdx            # - done").unwrap();
+    writeln!(out, "    xor %r10d, %r10d               # flags = 0").unwrap();
+    writeln!(out, "    lea -96(%rbp), %r8             # sockaddr").unwrap();
+    writeln!(out, "    mov $16, %r9                   # addrlen").unwrap();
+    writeln!(out, "    mov $44, %rax                  # sendto").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jle .Lus_err").unwrap();
+    writeln!(out, "    add %rax, -72(%rbp)            # done += n").unwrap();
+    writeln!(out, "    jmp .Lus_loop").unwrap();
+    writeln!(out, ".Lus_free_ok:").unwrap();
+    writeln!(out, "    mov -64(%rbp), %rdi            # ferra_free(packed)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    mov -72(%rbp), %rsi            # sent (payload)").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lus_empty:").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rsi            # slots").unwrap();
+    writeln!(out, "    xor %edx, %edx                 # len = 0").unwrap();
+    writeln!(out, "    xor %r10d, %r10d               # flags = 0").unwrap();
+    writeln!(out, "    lea -96(%rbp), %r8             # sockaddr").unwrap();
+    writeln!(out, "    mov $16, %r9                   # addrlen").unwrap();
+    writeln!(out, "    mov $44, %rax                  # sendto").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Lus_err_no_free").unwrap();
+    writeln!(out, "    xor %esi, %esi                 # sent = 0").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lus_err:").unwrap();
+    writeln!(out, "    mov -64(%rbp), %rdi            # ferra_free(packed)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, ".Lus_err_no_free:").unwrap();
+    writeln!(out, "    lea .Lferra_net_send_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lus_bad_addr:").unwrap();
+    writeln!(out, "    lea .Lferra_net_invalid_addr(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_net_udp_recv_from(socket box in %rdi, max in %rsi)
+    // -> Result<(Vec<u8>, String), String>: one `recvfrom`;
+    // the payload `Vec` is built like `ferra_net_tcp_read`
+    // (datagrams longer than `max` are truncated by the
+    // kernel), and the sender is formatted as `"a.b.c.d:port"`
+    // from the returned `sockaddr_in`. The pair goes in the
+    // 24-byte multi-slot `Result` box (`[tag][vec][sender]`).
+    // Frame (128 bytes): -8 box, -16 fd, -24 max, -32 vec,
+    // -40 n, -48 addrlen, -56 cursor (then sender), -64 data,
+    // -80 sockaddr (16 bytes), -120 sender buffer (32 bytes).
+    writeln!(out, "ferra_net_udp_recv_from:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $128, %rsp").unwrap();
+    writeln!(out, "    mov %rdi, -8(%rbp)             # box").unwrap();
+    writeln!(out, "    mov %rsi, -24(%rbp)            # max").unwrap();
+    writeln!(out, "    test %rsi, %rsi").unwrap();
+    writeln!(out, "    jle .Lur_size_err").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rax             # box").unwrap();
+    writeln!(out, "    mov (%rax), %rax               # fd").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # fd").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rax            # max").unwrap();
+    writeln!(out, "    shl $3, %rax                   # max * 8").unwrap();
+    writeln!(out, "    add $16, %rax                  # + header").unwrap();
+    writeln!(out, "    mov %rax, %rdi                 # ferra_alloc(16 + max*8)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, -32(%rbp)            # vec").unwrap();
+    writeln!(out, "    movq $0, (%rax)                # len = 0").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rcx            # max").unwrap();
+    writeln!(out, "    mov %rcx, 8(%rax)              # cap = max").unwrap();
+    writeln!(out, "    movq $16, -48(%rbp)            # addrlen = 16").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # fd").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rsi            # vec").unwrap();
+    writeln!(out, "    add $16, %rsi                  # data").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdx            # max").unwrap();
+    writeln!(out, "    xor %r10d, %r10d               # flags = 0").unwrap();
+    writeln!(out, "    lea -80(%rbp), %r8             # sockaddr").unwrap();
+    writeln!(out, "    lea -48(%rbp), %r9             # &addrlen").unwrap();
+    writeln!(out, "    mov $45, %rax                  # recvfrom").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov %rax, -40(%rbp)            # n").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Lur_recv_err").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rsi            # vec").unwrap();
+    writeln!(out, "    add $16, %rsi                  # data").unwrap();
+    writeln!(out, "    mov %rsi, -64(%rbp)            # data").unwrap();
+    writeln!(out, "    mov -40(%rbp), %rax            # n").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    je .Lur_sender                 # n == 0: empty datagram").unwrap();
+    writeln!(out, "    dec %rax                       # i = n - 1").unwrap();
+    writeln!(out, ".Lur_expand:").unwrap();
+    writeln!(out, "    mov -64(%rbp), %rsi            # data").unwrap();
+    writeln!(out, "    movzbq (%rsi,%rax), %r8        # byte i").unwrap();
+    writeln!(out, "    mov %rax, %rcx                 # i").unwrap();
+    writeln!(out, "    shl $3, %rcx                   # i * 8").unwrap();
+    writeln!(out, "    add %rsi, %rcx                 # slot addr").unwrap();
+    writeln!(out, "    mov %r8, (%rcx)                # slot i").unwrap();
+    writeln!(out, "    dec %rax                       # i--").unwrap();
+    writeln!(out, "    jns .Lur_expand").unwrap();
+    writeln!(out, "    mov -40(%rbp), %rcx            # n").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rax            # vec").unwrap();
+    writeln!(out, "    mov %rcx, (%rax)               # len = n").unwrap();
+    writeln!(out, ".Lur_sender:").unwrap();
+    // Format "a.b.c.d:port" into the stack buffer with
+    // `ferra_net_put_u32`; the cursor lives in -56(%rbp).
+    writeln!(out, "    lea -120(%rbp), %rax           # buf").unwrap();
+    writeln!(out, "    mov %rax, -56(%rbp)            # cursor").unwrap();
+    writeln!(out, "    mov -56(%rbp), %rdi            # cursor").unwrap();
+    writeln!(out, "    movzbq -76(%rbp), %rsi         # octet 1").unwrap();
+    writeln!(out, "    call ferra_net_put_u32").unwrap();
+    writeln!(out, "    mov %rax, -56(%rbp)            # cursor").unwrap();
+    writeln!(out, "    mov -56(%rbp), %rax").unwrap();
+    writeln!(out, "    movb $0x2e, (%rax)             # '.'").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    mov %rax, -56(%rbp)").unwrap();
+    writeln!(out, "    mov -56(%rbp), %rdi            # cursor").unwrap();
+    writeln!(out, "    movzbq -75(%rbp), %rsi         # octet 2").unwrap();
+    writeln!(out, "    call ferra_net_put_u32").unwrap();
+    writeln!(out, "    mov %rax, -56(%rbp)            # cursor").unwrap();
+    writeln!(out, "    mov -56(%rbp), %rax").unwrap();
+    writeln!(out, "    movb $0x2e, (%rax)             # '.'").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    mov %rax, -56(%rbp)").unwrap();
+    writeln!(out, "    mov -56(%rbp), %rdi            # cursor").unwrap();
+    writeln!(out, "    movzbq -74(%rbp), %rsi         # octet 3").unwrap();
+    writeln!(out, "    call ferra_net_put_u32").unwrap();
+    writeln!(out, "    mov %rax, -56(%rbp)            # cursor").unwrap();
+    writeln!(out, "    mov -56(%rbp), %rax").unwrap();
+    writeln!(out, "    movb $0x2e, (%rax)             # '.'").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    mov %rax, -56(%rbp)").unwrap();
+    writeln!(out, "    mov -56(%rbp), %rdi            # cursor").unwrap();
+    writeln!(out, "    movzbq -73(%rbp), %rsi         # octet 4").unwrap();
+    writeln!(out, "    call ferra_net_put_u32").unwrap();
+    writeln!(out, "    mov %rax, -56(%rbp)            # cursor").unwrap();
+    writeln!(out, "    mov -56(%rbp), %rax").unwrap();
+    writeln!(out, "    movb $0x3a, (%rax)             # ':'").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    mov %rax, -56(%rbp)").unwrap();
+    writeln!(out, "    mov -56(%rbp), %rdi            # cursor").unwrap();
+    writeln!(out, "    movzwq -78(%rbp), %rax         # sin_port (network order)").unwrap();
+    writeln!(out, "    rol $8, %ax                    # host order").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # port").unwrap();
+    writeln!(out, "    call ferra_net_put_u32").unwrap();
+    writeln!(out, "    mov %rax, -56(%rbp)            # cursor").unwrap();
+    // sender = String::from the buffer (len = cursor - buf).
+    writeln!(out, "    mov -56(%rbp), %rax            # end").unwrap();
+    writeln!(out, "    lea -120(%rbp), %rcx           # buf").unwrap();
+    writeln!(out, "    sub %rcx, %rax                 # len = end - buf").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # len").unwrap();
+    writeln!(out, "    lea -120(%rbp), %rdi           # buf").unwrap();
+    writeln!(out, "    call ferra_string_from_bytes").unwrap();
+    writeln!(out, "    mov %rax, -56(%rbp)            # sender").unwrap();
+    // Ok((vec, sender)): a 24-byte box [tag][vec][sender].
+    writeln!(out, "    mov $24, %rdi                  # ferra_alloc(24)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    movq $0, (%rax)                # tag = 0").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rcx            # vec").unwrap();
+    writeln!(out, "    mov %rcx, 8(%rax)").unwrap();
+    writeln!(out, "    mov -56(%rbp), %rcx            # sender").unwrap();
+    writeln!(out, "    mov %rcx, 16(%rax)").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lur_recv_err:").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdi            # ferra_free(vec)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    lea .Lferra_net_recv_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lur_size_err:").unwrap();
+    writeln!(out, "    lea .Lferra_net_readsize_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_net_close(box in %rdi): the `DropKind::NetSocket`
+    // finaliser: close the fd inside the box (never free the box
+    // itself — the slot drop does that like `Mutex` boxes). A
+    // null box or a negative fd is a no-op. Leaf, no frame.
+    writeln!(out, "ferra_net_close:").unwrap();
+    writeln!(out, "    test %rdi, %rdi").unwrap();
+    writeln!(out, "    jz .Lnc_done").unwrap();
+    writeln!(out, "    mov (%rdi), %rax               # fd").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Lnc_done").unwrap();
+    writeln!(out, "    mov %rax, %rdi                 # fd").unwrap();
+    writeln!(out, "    mov $3, %rax                   # close").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, ".Lnc_done:").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_utf8_validate(ptr in %rdi, len in %rsi) -> %rax
+    // (1 = valid UTF-8, 0 = invalid). Full validation:
+    // overlong forms (C0/C1, E0 below A0, F0 below 90),
+    // surrogates (ED above 9F), and code points above U+10FFFF
+    // (F4 above 8F, F5+) are rejected; lone continuations and
+    // truncated sequences are rejected. Leaf, no calls.
+    writeln!(out, "ferra_utf8_validate:").unwrap();
+    writeln!(out, "    mov %rdi, %rax                 # cursor").unwrap();
+    writeln!(out, "    mov %rdi, %rcx                 # end").unwrap();
+    writeln!(out, "    add %rsi, %rcx                 # end = ptr + len").unwrap();
+    writeln!(out, ".Luv_loop:").unwrap();
+    writeln!(out, "    cmp %rcx, %rax                 # cursor vs end").unwrap();
+    writeln!(out, "    jae .Luv_valid").unwrap();
+    writeln!(out, "    movzbq (%rax), %r8             # byte").unwrap();
+    writeln!(out, "    inc %rax                       # cursor++").unwrap();
+    writeln!(out, "    cmp $0x80, %r8                 # ASCII?").unwrap();
+    writeln!(out, "    jb .Luv_loop").unwrap();
+    writeln!(out, "    cmp $0xc2, %r8                 # continuation / overlong").unwrap();
+    writeln!(out, "    jb .Luv_invalid").unwrap();
+    writeln!(out, "    cmp $0xe0, %r8").unwrap();
+    writeln!(out, "    jb .Luv_two                    # 2-byte").unwrap();
+    writeln!(out, "    cmp $0xf0, %r8").unwrap();
+    writeln!(out, "    jb .Luv_three                  # 3-byte").unwrap();
+    writeln!(out, "    cmp $0xf4, %r8").unwrap();
+    writeln!(out, "    jbe .Luv_four                  # 4-byte").unwrap();
+    writeln!(out, "    jmp .Luv_invalid").unwrap();
+    writeln!(out, ".Luv_two:").unwrap();
+    writeln!(out, "    mov $1, %r9                    # remaining = 1").unwrap();
+    writeln!(out, "    mov $0x80, %r10                # lo").unwrap();
+    writeln!(out, "    mov $0xbf, %rdx                # hi").unwrap();
+    writeln!(out, "    jmp .Luv_second").unwrap();
+    writeln!(out, ".Luv_three:").unwrap();
+    writeln!(out, "    mov $2, %r9                    # remaining = 2").unwrap();
+    writeln!(out, "    mov $0x80, %r10                # lo").unwrap();
+    writeln!(out, "    mov $0xbf, %rdx                # hi").unwrap();
+    writeln!(out, "    cmp $0xe0, %r8                 # E0 -> [A0, BF]").unwrap();
+    writeln!(out, "    je .Luv_three_e0").unwrap();
+    writeln!(out, "    cmp $0xed, %r8                 # ED -> [80, 9F]").unwrap();
+    writeln!(out, "    je .Luv_three_ed").unwrap();
+    writeln!(out, "    jmp .Luv_second").unwrap();
+    writeln!(out, ".Luv_three_e0:").unwrap();
+    writeln!(out, "    mov $0xa0, %r10                # lo = 0xA0").unwrap();
+    writeln!(out, "    jmp .Luv_second").unwrap();
+    writeln!(out, ".Luv_three_ed:").unwrap();
+    writeln!(out, "    mov $0x9f, %rdx                # hi = 0x9F").unwrap();
+    writeln!(out, "    jmp .Luv_second").unwrap();
+    writeln!(out, ".Luv_four:").unwrap();
+    writeln!(out, "    mov $3, %r9                    # remaining = 3").unwrap();
+    writeln!(out, "    mov $0x80, %r10                # lo").unwrap();
+    writeln!(out, "    mov $0xbf, %rdx                # hi").unwrap();
+    writeln!(out, "    cmp $0xf0, %r8                 # F0 -> [90, BF]").unwrap();
+    writeln!(out, "    je .Luv_four_f0").unwrap();
+    writeln!(out, "    cmp $0xf4, %r8                 # F4 -> [80, 8F]").unwrap();
+    writeln!(out, "    je .Luv_four_f4").unwrap();
+    writeln!(out, "    jmp .Luv_second").unwrap();
+    writeln!(out, ".Luv_four_f0:").unwrap();
+    writeln!(out, "    mov $0x90, %r10                # lo = 0x90").unwrap();
+    writeln!(out, "    jmp .Luv_second").unwrap();
+    writeln!(out, ".Luv_four_f4:").unwrap();
+    writeln!(out, "    mov $0x8f, %rdx                # hi = 0x8F").unwrap();
+    writeln!(out, "    jmp .Luv_second").unwrap();
+    writeln!(out, ".Luv_second:").unwrap();
+    writeln!(out, "    cmp %rcx, %rax                 # cursor vs end").unwrap();
+    writeln!(out, "    jae .Luv_invalid").unwrap();
+    writeln!(out, "    movzbq (%rax), %r8             # byte").unwrap();
+    writeln!(out, "    inc %rax                       # cursor++").unwrap();
+    writeln!(out, "    cmp %r10, %r8                  # byte vs lo").unwrap();
+    writeln!(out, "    jb .Luv_invalid").unwrap();
+    writeln!(out, "    cmp %rdx, %r8                  # byte vs hi").unwrap();
+    writeln!(out, "    ja .Luv_invalid").unwrap();
+    writeln!(out, "    dec %r9                        # remaining--").unwrap();
+    writeln!(out, "    je .Luv_loop").unwrap();
+    writeln!(out, ".Luv_rest:").unwrap();
+    writeln!(out, "    cmp %rcx, %rax                 # cursor vs end").unwrap();
+    writeln!(out, "    jae .Luv_invalid").unwrap();
+    writeln!(out, "    movzbq (%rax), %r8             # byte").unwrap();
+    writeln!(out, "    inc %rax                       # cursor++").unwrap();
+    writeln!(out, "    cmp $0x80, %r8").unwrap();
+    writeln!(out, "    jb .Luv_invalid").unwrap();
+    writeln!(out, "    cmp $0xbf, %r8").unwrap();
+    writeln!(out, "    ja .Luv_invalid").unwrap();
+    writeln!(out, "    dec %r9                        # remaining--").unwrap();
+    writeln!(out, "    jne .Luv_rest").unwrap();
+    writeln!(out, "    jmp .Luv_loop").unwrap();
+    writeln!(out, ".Luv_valid:").unwrap();
+    writeln!(out, "    mov $1, %rax                   # valid").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Luv_invalid:").unwrap();
+    writeln!(out, "    xor %eax, %eax                 # invalid").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // ferra_string_from_utf8(vec in %rdi) -> Result<String,
+    // String>: pack the `Vec`'s slots into a temp buffer,
+    // validate it as UTF-8, then build the `String` from the
+    // packed bytes (a `Vec<u8>`'s 8-byte slots cannot be reused
+    // as the `String`'s packed buffer, so this repacks). The
+    // `Vec` is dropped on both paths. Frame (48 bytes): -8 vec,
+    // -16 len, -24 slots (then string), -32 packed.
+    writeln!(out, "ferra_string_from_utf8:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $48, %rsp").unwrap();
+    writeln!(out, "    mov %rdi, -8(%rbp)             # vec").unwrap();
+    writeln!(out, "    mov (%rdi), %rax               # len").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # len").unwrap();
+    writeln!(out, "    lea 16(%rdi), %rax             # slots").unwrap();
+    writeln!(out, "    mov %rax, -24(%rbp)            # slots").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rax            # len").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    je .Lfu_empty                  # empty input").unwrap();
+    writeln!(out, "    mov %rax, %rdi                 # ferra_alloc(len)").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, -32(%rbp)            # packed").unwrap();
+    writeln!(out, "    xor %ecx, %ecx                 # i = 0").unwrap();
+    writeln!(out, ".Lfu_pack:").unwrap();
+    writeln!(out, "    cmp -16(%rbp), %rcx            # len vs i").unwrap();
+    writeln!(out, "    jae .Lfu_pack_done").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rsi            # slots").unwrap();
+    writeln!(out, "    mov %rcx, %rax                 # i").unwrap();
+    writeln!(out, "    shl $3, %rax                   # i * 8").unwrap();
+    writeln!(out, "    add %rsi, %rax                 # slot addr").unwrap();
+    writeln!(out, "    mov (%rax), %rax               # slot").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rsi            # packed").unwrap();
+    writeln!(out, "    mov %al, (%rsi,%rcx)").unwrap();
+    writeln!(out, "    inc %rcx                       # i++").unwrap();
+    writeln!(out, "    jmp .Lfu_pack").unwrap();
+    writeln!(out, ".Lfu_pack_done:").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdi            # packed").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rsi            # len").unwrap();
+    writeln!(out, "    call ferra_utf8_validate").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    je .Lfu_invalid").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdi            # packed").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rsi            # len").unwrap();
+    writeln!(out, "    call ferra_string_from_bytes").unwrap();
+    writeln!(out, "    mov %rax, -24(%rbp)            # string").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdi            # ferra_free(packed)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # drop vec").unwrap();
+    writeln!(out, "    call ferra_drop_vec").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rsi            # string (payload)").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lfu_empty:").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # drop vec").unwrap();
+    writeln!(out, "    call ferra_drop_vec").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # slots").unwrap();
+    writeln!(out, "    xor %esi, %esi                 # len = 0").unwrap();
+    writeln!(out, "    call ferra_string_from_bytes").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # string (payload)").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lfu_invalid:").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdi            # ferra_free(packed)").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # drop vec").unwrap();
+    writeln!(out, "    call ferra_drop_vec").unwrap();
+    writeln!(out, "    lea .Lferra_net_utf8_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
 }
 
@@ -2567,7 +4149,7 @@ mod tests {
     #[test]
     fn runtime_helpers_are_emitted() {
         let asm = asm_for("fn main() { println!(\"{}\", 1); }");
-        for helper in ["ferra_write_i64:", "ferra_write_bool:", "ferra_write_str:", "ferra_str_eq:", "ferra_str_cmp:", "ferra_str_lower:", "ferra_str_upper:", "ferra_char_lower:", "ferra_char_upper:", "ferra_panic_divzero:", "ferra_string_from:", "ferra_box_new:", "ferra_drop_string:", "ferra_drop_box:", "ferra_panic_index:", "ferra_panic_oom:", "ferra_vec_new:", "ferra_vec_push:", "ferra_slice_new:", "ferra_slice_of_array:", "ferra_drop_vec:", "ferra_drop_slice:", "ferra_enum_new:", "ferra_drop_vec_string:", "ferra_string_from_cstr:", "ferra_args:", "ferra_read_to_string:", "ferra_string_from_bytes:", "ferra_str_concat:", "ferra_str_slice:", "ferra_string_from_char:", "ferra_int_to_string:", "ferra_bool_to_string:", "ferra_str_contains:", "ferra_str_find:", "ferra_path_to_cstr:", "ferra_write_to_string:", "ferra_write_bytes:", "ferra_set_executable:", "ferra_create_dir_all:", "ferra_read_dir:", "ferra_current_dir:"] {
+        for helper in ["ferra_alloc:", "ferra_free:", "ferra_realloc:", "ferra_write_i64:", "ferra_write_bool:", "ferra_write_str:", "ferra_str_eq:", "ferra_str_cmp:", "ferra_str_lower:", "ferra_str_upper:", "ferra_char_lower:", "ferra_char_upper:", "ferra_panic_divzero:", "ferra_string_from:", "ferra_box_new:", "ferra_drop_string:", "ferra_drop_box:", "ferra_panic_index:", "ferra_panic_oom:", "ferra_vec_new:", "ferra_vec_push:", "ferra_slice_new:", "ferra_slice_of_array:", "ferra_drop_vec:", "ferra_drop_slice:", "ferra_enum_new:", "ferra_drop_vec_string:", "ferra_string_from_cstr:", "ferra_args:", "ferra_read_to_string:", "ferra_string_from_bytes:", "ferra_str_concat:", "ferra_str_slice:", "ferra_string_from_char:", "ferra_int_to_string:", "ferra_bool_to_string:", "ferra_str_contains:", "ferra_str_find:", "ferra_path_to_cstr:", "ferra_write_to_string:", "ferra_write_bytes:", "ferra_set_executable:", "ferra_create_dir_all:", "ferra_read_dir:", "ferra_current_dir:", "ferra_read_stdin_line:", "ferra_read_stdin_bytes:", "ferra_net_parse_addr:", "ferra_net_sockaddr:", "ferra_net_put_u32:", "ferra_net_tcp_bind:", "ferra_net_udp_bind:", "ferra_net_tcp_accept:", "ferra_net_tcp_connect:", "ferra_net_tcp_read:", "ferra_net_tcp_write_all:", "ferra_net_tcp_write_str:", "ferra_net_udp_send_to:", "ferra_net_udp_recv_from:", "ferra_net_close:", "ferra_utf8_validate:", "ferra_string_from_utf8:"] {
             assert!(asm.contains(helper), "missing {helper}\n{asm}");
         }
         // `_start` saves argc/argv for `ferra_args`.
@@ -2669,14 +4251,40 @@ fn main() {
     }
 
     #[test]
-    fn heap_ops_emit_libc_calls() {
+    fn stdin_emit_runtime_calls() {
+        // LSP port (P0): the two new stdin std functions emit
+        // their runtime calls and their `Err` payload labels in
+        // `--emit-asm`.
+        let asm = asm_for(
+            r#"
+fn main() {
+    match std::io::read_stdin_line() {
+        Ok(l) => println!("{}", l),
+        Err(e) => println!("{}", e),
+    }
+    match std::io::read_stdin_bytes(4) {
+        Ok(s) => println!("{}", s),
+        Err(e) => println!("{}", e),
+    }
+}
+"#,
+        );
+        assert!(asm.contains("call ferra_read_stdin_line"), "{asm}");
+        assert!(asm.contains("call ferra_read_stdin_bytes"), "{asm}");
+        assert!(asm.contains(".Lferra_stdin_eof:"), "{asm}");
+        assert!(asm.contains(".Lferra_stdin_read_err:"), "{asm}");
+        assert!(asm.contains(".Lferra_stdin_size_err:"), "{asm}");
+    }
+
+    #[test]
+    fn heap_ops_emit_alloc_calls() {
         let asm = asm_for(
             "fn main() { let s = String::from(\"hi\"); let b = Box::new(1); let a = [1, 2]; println!(\"{}\", a[0]); }",
         );
         assert!(asm.contains("call ferra_string_from"), "{asm}");
         assert!(asm.contains("call ferra_box_new"), "{asm}");
-        assert!(asm.contains("call malloc"), "{asm}");
-        assert!(asm.contains("call free"), "{asm}");
+        assert!(asm.contains("call ferra_alloc"), "{asm}");
+        assert!(asm.contains("call ferra_free"), "{asm}");
         assert!(asm.contains("ferra_panic_index"), "{asm}");
         assert!(asm.contains("call ferra_drop_string"), "{asm}");
         assert!(asm.contains("call ferra_drop_box"), "{asm}");
@@ -2691,7 +4299,7 @@ fn main() {
         assert!(asm.contains("call ferra_vec_push"), "{asm}");
         assert!(asm.contains("call ferra_slice_new"), "{asm}");
         assert!(asm.contains("call ferra_slice_of_array"), "{asm}");
-        assert!(asm.contains("call realloc"), "{asm}");
+        assert!(asm.contains("call ferra_realloc"), "{asm}");
         assert!(asm.contains("call ferra_drop_vec"), "{asm}");
         assert!(asm.contains("call ferra_drop_slice"), "{asm}");
         assert!(asm.contains("ferra_panic_index"), "{asm}");

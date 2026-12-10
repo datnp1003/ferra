@@ -1,0 +1,1765 @@
+// lsp_lsp.fer — the `ferra lsp` language server (LSP-FMT.md §2–§3,
+// PORT-LSP-FMT.md G10–G21).
+//
+// The server speaks JSON-RPC over stdio with Content-Length framing
+// (one frame per message, written with a single `print!`, which flushes
+// immediately). It owns a document store (full sync only), reuses the
+// Ferra compiler for checking (loader document-text overrides, so the
+// analysis always sees the open text, never stale disk text), and
+// answers hover, go-to-definition and completion from the symbol index
+// in `analysis_analysis.fer`.
+//
+// Design notes (all deliberate):
+//
+// * Server state lives in locals of `lsp_run`, not in a struct: the
+//   Ferra compiler forbids mutating through `&mut` struct parameters
+//   (BUG-3) and pushing to struct `Vec` fields (BUG-4).
+// * Every response is built by string concatenation with `json_escape`
+//   for strings, not through the `json_json` arena builders: the JSON
+//   text is the observable contract, and the arena would only add
+//   seven-way `&mut` threading. The arena is used for PARSING requests
+//   (`json_parse`) and for echoing the client id (`json_serialize`).
+// * `format!` is never used with literal braces (brace escaping in
+//   Ferra `format!` is unverified); envelopes are concatenated.
+// * Columns are BYTE columns (the Ferra lexer convention); they
+//   coincide with editor columns for ASCII text. LSP positions are
+//   0-based; the analysis works 1-based, converted here.
+// * Paths are compared NORMALIZED (`resolve_normalize_path`), not
+//   canonicalized: Ferra has no canonicalize, so symlinked paths are a
+//   known blind spot (documented in PORT-LSP-FMT.md G13).
+// * The server never panics on bad input: every handler returns an
+//   `LspOutcome` (error values, never a panic); malformed frames are
+//   logged to stderr and the loop continues. There is no `catch_unwind`
+//   in Ferra, so every arena index is bounds-guarded.
+// * The server never writes to stdout except framed messages: only
+//   `eprintln!` for logs. Driver errors print with `println!` in the
+//   driver, but the LSP path never calls the driver commands that do
+//   (no codegen, no lockfile writes, no project load that prints).
+// * Completion after `.` uses the FULL dotted receiver path
+//   (`p.x.` completes correctly), an improvement over the Rust server,
+//   whose `receiver_before_dot` takes only the last identifier.
+//
+// Files:
+// * `json_json.fer` (G07–G09): JSON value/parser/serializer.
+// * `analysis_analysis.fer` (G15): symbol index and queries.
+// * `modules_loader.fer` (G12): program/project loading with
+//   document-text overrides.
+// * `driver.fer`: project helpers (`driver_project_roots`,
+//   `driver_targets_for`, `driver_current_dir`,
+//   `driver_compiler_version`).
+
+mod json_json;
+mod analysis_analysis;
+mod modules_loader;
+mod expand_expand;
+mod types_typecheck;
+mod borrowck_borrowck;
+mod manifest_manifest;
+mod resolve_resolve;
+mod driver;
+
+pub struct LspRead {
+    kind: i32,
+    text: String,
+}
+
+pub struct LspOutcome {
+    has_reply: bool,
+    is_error: bool,
+    code: i32,
+    result: String,
+    message: String,
+}
+
+pub struct LspCheckOut {
+    ok: bool,
+    err_file: String,
+    err_line: i32,
+    err_col: i32,
+    err_message: String,
+    analysis: Analysis,
+}
+
+pub struct LspChecked {
+    ok: bool,
+    analysis: Analysis,
+}
+
+pub struct LspPos {
+    ok: bool,
+    err: String,
+    path: String,
+    line: i32,
+    col: i32,
+}
+
+// ---------------------------------------------------------------------
+// URI helpers (mirroring `src/lsp.rs`: `uri_to_path` / `path_to_uri`).
+// ---------------------------------------------------------------------
+
+fn lsp_hex_val(c: char) -> i32 {
+    if c >= '0' && c <= '9' {
+        return (c as i32) - 48;
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c as i32) - 87;
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c as i32) - 55;
+    }
+    return -1;
+}
+
+fn lsp_hex_digit(d: i32) -> char {
+    if d < 10 {
+        return (d + 48) as char;
+    }
+    return (d + 55) as char;
+}
+
+fn lsp_percent_decode(s: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == '%' && i + 2 < s.len() {
+            let h1 = lsp_hex_val(s[i + 1]);
+            let h2 = lsp_hex_val(s[i + 2]);
+            if h1 >= 0 && h2 >= 0 {
+                out.push((h1 * 16 + h2) as char);
+                i += 3;
+            } else {
+                out.push(s[i]);
+                i += 1;
+            }
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+pub fn lsp_uri_to_path(uri: &str) -> String {
+    let mut s = format!("{}", uri);
+    if s.starts_with("file://") {
+        let mut out = String::from("");
+        let mut i = 7;
+        while i < s.len() {
+            out.push(s[i]);
+            i += 1;
+        }
+        s = out;
+    }
+    return lsp_percent_decode(&s);
+}
+
+pub fn lsp_path_to_uri(path: &str) -> String {
+    let mut out = String::from("file://");
+    let mut i = 0;
+    while i < path.len() {
+        let b = path[i];
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' || b == '/' || b == ':' {
+            out.push(b);
+        } else {
+            out.push('%');
+            out.push(lsp_hex_digit((b as i32) / 16));
+            out.push(lsp_hex_digit((b as i32) % 16));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------
+// Small text helpers.
+// ---------------------------------------------------------------------
+
+fn lsp_trim(s: &str) -> String {
+    let mut a = 0;
+    let mut b = s.len();
+    while a < b && (s[a] == ' ' || s[a] == '\t') {
+        a += 1;
+    }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t') {
+        b -= 1;
+    }
+    let mut out = String::from("");
+    let mut i = a;
+    while i < b {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn lsp_trim_start(s: &str) -> String {
+    let mut a = 0;
+    while a < s.len() && (s[a] == ' ' || s[a] == '\t') {
+        a += 1;
+    }
+    let mut out = String::from("");
+    let mut i = a;
+    while i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn lsp_trim_end(s: &str) -> String {
+    let mut b = s.len();
+    while b > 0 && (s[b - 1] == ' ' || s[b - 1] == '\t') {
+        b -= 1;
+    }
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < b {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn lsp_lower(c: char) -> char {
+    if c >= 'A' && c <= 'Z' {
+        return ((c as i32) + 32) as char;
+    }
+    return c;
+}
+
+fn lsp_eq_ignore_case(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if lsp_lower(a[i]) != lsp_lower(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Parse a signed decimal integer; anything else is -1. Ferra has no
+// `str::parse`, so this is hand-written (Content-Length header values).
+fn lsp_parse_i64(s: &str) -> i64 {
+    let mut i = 0;
+    let mut neg = false;
+    if i < s.len() && s[i] == '-' {
+        neg = true;
+        i += 1;
+    }
+    if i >= s.len() {
+        return -1;
+    }
+    let mut v: i64 = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c < '0' || c > '9' {
+            return -1;
+        }
+        v = v * 10 + ((c as i32) - 48) as i64;
+        i += 1;
+    }
+    if neg {
+        let zero: i64 = 0;
+        return zero - v;
+    }
+    return v;
+}
+
+fn lsp_starts_with(s: &str, prefix: &str) -> bool {
+    if prefix.len() > s.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if s[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn lsp_str_less(a: &str, b: &str) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return (a[i] as i32) < (b[i] as i32);
+        }
+        i += 1;
+    }
+    return a.len() < b.len();
+}
+
+// ---------------------------------------------------------------------
+// Transport: one `print!` per frame (verified to flush immediately),
+// and the Content-Length reader.
+// ---------------------------------------------------------------------
+
+fn lsp_send_frame(body: &str) {
+    let mut frame = String::from("Content-Length: ");
+    frame.push_str(&format!("{}", body.len()));
+    frame.push_str("\r\n\r\n");
+    frame.push_str(body);
+    print!("{}", frame);
+}
+
+fn lsp_send_result(id_json: &str, result_json: &str) {
+    let mut out = String::from("{\"jsonrpc\":\"2.0\",\"id\":");
+    out.push_str(id_json);
+    out.push_str(",\"result\":");
+    out.push_str(result_json);
+    out.push('}');
+    lsp_send_frame(&out);
+}
+
+fn lsp_send_error(id_json: &str, code: i32, message: &str) {
+    let mut out = String::from("{\"jsonrpc\":\"2.0\",\"id\":");
+    out.push_str(id_json);
+    out.push_str(",\"error\":{\"code\":");
+    out.push_str(&format!("{}", code));
+    out.push_str(",\"message\":");
+    out.push_str(&json_escape(message));
+    out.push_str("}}");
+    lsp_send_frame(&out);
+}
+
+fn lsp_send_notification(method: &str, params_json: &str) {
+    let mut out = String::from("{\"jsonrpc\":\"2.0\",\"method\":");
+    out.push_str(&json_escape(method));
+    out.push_str(",\"params\":");
+    out.push_str(params_json);
+    out.push('}');
+    lsp_send_frame(&out);
+}
+
+// Read one framed message. kind: 0 = message, 1 = EOF, 2 = BadHeader.
+// A read error is EOF (the run loop exits 1); a malformed header is
+// BadHeader (the run loop logs it and keeps going), matching the Rust
+// server's `read_message`.
+fn lsp_read_message() -> LspRead {
+    let mut content_length: i64 = -1;
+    loop {
+        let r = std::io::read_stdin_line();
+        match r {
+            Ok(line) => {
+                if line == "" {
+                    break;
+                }
+                let mut colon = -1;
+                let mut i = 0;
+                while i < line.len() {
+                    if line[i] == ':' {
+                        colon = i;
+                        i = line.len();
+                    } else {
+                        i += 1;
+                    }
+                }
+                if colon < 0 {
+                    return LspRead { kind: 2, text: String::from("") };
+                }
+                let mut name = String::from("");
+                let mut j = 0;
+                while j < colon {
+                    name.push(line[j]);
+                    j += 1;
+                }
+                let tname = lsp_trim(&name);
+                if lsp_eq_ignore_case(&tname, "content-length") {
+                    let mut value = String::from("");
+                    let mut k = colon + 1;
+                    while k < line.len() {
+                        value.push(line[k]);
+                        k += 1;
+                    }
+                    content_length = lsp_parse_i64(&lsp_trim(&value));
+                }
+                // Any other header (Content-Type included) is ignored.
+            },
+            Err(_) => {
+                return LspRead { kind: 1, text: String::from("") };
+            },
+        }
+    }
+    if content_length < 0 || content_length > 2147483647 {
+        return LspRead { kind: 2, text: String::from("") };
+    }
+    let n = content_length as i32;
+    let r2 = std::io::read_stdin_bytes(n);
+    match r2 {
+        Ok(body) => {
+            return LspRead { kind: 0, text: body };
+        },
+        Err(_) => {
+            return LspRead { kind: 1, text: String::from("") };
+        },
+    }
+}
+
+// ---------------------------------------------------------------------
+// Diagnostics and publishing.
+// ---------------------------------------------------------------------
+
+// One diagnostic, severity 1, source "ferra", a single-character range
+// at (line, col) 1-based. Field order matches the Rust server:
+// range, severity, source, message.
+fn lsp_diagnostic_json(line: i32, col: i32, message: &str) -> String {
+    let l = if line < 1 { 0 } else { line - 1 };
+    let c = if col < 1 { 0 } else { col - 1 };
+    let mut out = String::from("{\"range\":{\"start\":{\"line\":");
+    out.push_str(&format!("{}", l));
+    out.push_str(",\"character\":");
+    out.push_str(&format!("{}", c));
+    out.push_str("},\"end\":{\"line\":");
+    out.push_str(&format!("{}", l));
+    out.push_str(",\"character\":");
+    out.push_str(&format!("{}", c + 1));
+    out.push_str("}},\"severity\":1,\"source\":\"ferra\",\"message\":");
+    out.push_str(&json_escape(message));
+    out.push('}');
+    return out;
+}
+
+fn lsp_publish(uri: &str, diagnostics_json: &str) {
+    let mut params = String::from("{\"uri\":");
+    params.push_str(&json_escape(uri));
+    params.push_str(",\"diagnostics\":");
+    params.push_str(diagnostics_json);
+    params.push('}');
+    lsp_send_notification("textDocument/publishDiagnostics", &params);
+}
+
+// ---------------------------------------------------------------------
+// Check pipeline (mirroring `src/lsp.rs`: `check_document`,
+// `check_project`, `find_manifest`). The first error stops the
+// pipeline; on success the symbol index is rebuilt from the current
+// document texts.
+// ---------------------------------------------------------------------
+
+fn lsp_parent_dir(path: &str) -> String {
+    let mut last = -1;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == '/' {
+            last = i;
+        }
+        i += 1;
+    }
+    if last < 0 {
+        return String::from("");
+    }
+    if last == 0 {
+        return String::from("/");
+    }
+    let mut out = String::from("");
+    let mut j = 0;
+    while j < last {
+        out.push(path[j]);
+        j += 1;
+    }
+    return out;
+}
+
+// Walk up from the trigger file's directory looking for `ferra.toml`.
+// "" when no manifest is found.
+fn lsp_find_manifest(trigger: &str) -> String {
+    let mut dir = lsp_parent_dir(trigger);
+    loop {
+        let cand = resolve_join(&dir, "ferra.toml");
+        if resolve_file_exists(&cand) {
+            return cand;
+        }
+        if dir == "" || dir == "/" {
+            return String::from("");
+        }
+        dir = lsp_parent_dir(&dir);
+    }
+}
+
+// Component-wise "path is inside dir": path == dir, or path starts
+// with dir + "/". (Rust uses `Path::starts_with`, which is
+// component-wise; a plain string prefix would wrongly match
+// `/proj2` under `/proj`.)
+fn lsp_starts_with_dir(path: &str, dir: &str) -> bool {
+    if dir == "" {
+        return true;
+    }
+    if path.len() < dir.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < dir.len() {
+        if path[i] != dir[i] {
+            return false;
+        }
+        i += 1;
+    }
+    if path.len() == dir.len() {
+        return true;
+    }
+    return path[dir.len()] == '/';
+}
+
+fn lsp_check_failed(message: &str, file: &str, line: i32, col: i32) -> LspCheckOut {
+    let mut l = line;
+    if l < 1 {
+        l = 1;
+    }
+    let mut c = col;
+    if c < 1 {
+        c = 1;
+    }
+    return LspCheckOut { ok: false, err_file: format!("{}", file), err_line: l, err_col: c, err_message: format!("{}", message), analysis: analysis_empty() };
+}
+
+fn lsp_err_file(e: &CompileError, trigger: &str) -> String {
+    let f = format!("{}", e.span.file);
+    if f == "" {
+        return format!("{}", trigger);
+    }
+    return f;
+}
+
+// Load -> expand -> typecheck -> borrowck, then rebuild the symbol
+// index from the open-document texts (overrides win over disk text).
+fn lsp_check_loaded(trigger: &str, prog: &Program, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> LspCheckOut {
+    let expanded = expand_program(prog);
+    if !expanded.ok {
+        let e = program_to_error(&expanded, String::from("expand"));
+        let m = format!("{}", e.message);
+        return lsp_check_failed(&m, &lsp_err_file(&e, trigger), e.span.line, e.span.col);
+    }
+    let info = typecheck_check_with_info(prog);
+    if !info.ok {
+        let e = tc_info_to_error(&info);
+        let m = format!("{}", e.message);
+        return lsp_check_failed(&m, &lsp_err_file(&e, trigger), e.span.line, e.span.col);
+    }
+    let bc = borrowck_check(&expanded, &info);
+    if !bc.ok {
+        let e = borrowck_to_error(&bc);
+        let m = format!("{}", e.message);
+        return lsp_check_failed(&m, &lsp_err_file(&e, trigger), e.span.line, e.span.col);
+    }
+    let mut texts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < prog.files.len() {
+        let f = format!("{}", prog.files[i]);
+        let ov = loader_find_override(&f, ov_paths, ov_texts);
+        if ov >= 0 {
+            texts.push(format!("{}", ov_texts[ov]));
+        } else {
+            let r = std::fs::read_to_string(&f);
+            match r {
+                Ok(c) => {
+                    texts.push(c);
+                },
+                Err(_) => {
+                    texts.push(String::from(""));
+                },
+            }
+        }
+        i += 1;
+    }
+    let analysis = analysis_build(prog, &info, &texts);
+    return LspCheckOut { ok: true, err_file: String::from(""), err_line: 0, err_col: 0, err_message: String::from(""), analysis: analysis };
+}
+
+fn lsp_check_document(trigger: &str, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> LspCheckOut {
+    let manifest_path = lsp_find_manifest(trigger);
+    if manifest_path != "" {
+        return lsp_check_project(trigger, &manifest_path, ov_paths, ov_texts);
+    }
+    let prog = loader_load_program_with_overrides(format!("{}", trigger), ov_paths, ov_texts);
+    if !prog.ok {
+        let m = format!("{}", prog.err_message);
+        let f = format!("{}", prog.err_file);
+        return lsp_check_failed(&m, &f, prog.err_line, prog.err_col);
+    }
+    return lsp_check_loaded(trigger, &prog, ov_paths, ov_texts);
+}
+
+fn lsp_check_project(trigger: &str, manifest_path: &str, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> LspCheckOut {
+    let mut manifest = manifest_parse_file(manifest_path);
+    if !manifest.ok {
+        let e = format!("{}", manifest.err);
+        return lsp_check_failed(&e, trigger, 1, 1);
+    }
+    let mut lockfile_dir = String::from("");
+    if manifest_has_package(&manifest) {
+        lockfile_dir = manifest_dir(&manifest);
+    } else {
+        // Virtual workspace: pick the member containing the trigger,
+        // else the first member, else error.
+        let root_dir = manifest_dir(&manifest);
+        let mut members: Vec<String> = Vec::new();
+        let mut mi = 0;
+        while mi < manifest_workspace_member_count(&manifest) {
+            members.push(manifest_workspace_member(&manifest, mi));
+            mi += 1;
+        }
+        let em = resolve_expand_workspace_members(&root_dir, &members);
+        if !em.ok {
+            let e = format!("{}", em.err);
+            return lsp_check_failed(&e, trigger, 1, 1);
+        }
+        let mut chosen = String::from("");
+        let mut di = 0;
+        while di < em.dirs.len() {
+            let d = format!("{}", em.dirs[di]);
+            if lsp_starts_with_dir(trigger, &d) {
+                chosen = d;
+                di = em.dirs.len();
+            } else {
+                di += 1;
+            }
+        }
+        if chosen == "" {
+            if em.dirs.len() > 0 {
+                chosen = format!("{}", em.dirs[0]);
+            } else {
+                return lsp_check_failed("workspace has no members", trigger, 1, 1);
+            }
+        }
+        let member_manifest = resolve_join(&chosen, "ferra.toml");
+        manifest = manifest_parse_file(&member_manifest);
+        if !manifest.ok {
+            let e = format!("{}", manifest.err);
+            return lsp_check_failed(&e, trigger, 1, 1);
+        }
+        lockfile_dir = root_dir;
+    }
+    // Read-only resolve: the LSP never writes `ferra.lock`.
+    let cwd = driver_current_dir();
+    let ver = driver_compiler_version();
+    let graph = resolve_resolve(manifest_path, &lockfile_dir, &cwd, &ver);
+    if !resolve_graph_ok(&graph) {
+        let e = resolve_graph_err(&graph);
+        return lsp_check_failed(&e, trigger, 1, 1);
+    }
+    let selected_norm = manifest_normalized_name(&manifest);
+    let mut names: Vec<String> = Vec::new();
+    let mut roots: Vec<String> = Vec::new();
+    let mut is_lib: Vec<i32> = Vec::new();
+    driver_targets_for(&manifest, 1, &mut names, &mut roots, &mut is_lib);
+    let ntrigger = resolve_normalize_path(trigger);
+    let mut spec = -1;
+    let mut si = 0;
+    while si < roots.len() {
+        let nr = resolve_normalize_path(&roots[si]);
+        if nr == ntrigger {
+            spec = si;
+            si = roots.len();
+        } else {
+            si += 1;
+        }
+    }
+    if spec < 0 {
+        let mut sj = 0;
+        while sj < roots.len() {
+            if is_lib[sj] == 0 {
+                spec = sj;
+                sj = roots.len();
+            } else {
+                sj += 1;
+            }
+        }
+    }
+    if spec < 0 && roots.len() > 0 {
+        spec = 0;
+    }
+    if spec < 0 {
+        return lsp_check_failed("package has no targets to check", trigger, 1, 1);
+    }
+    let spec_name = format!("{}", names[spec]);
+    let spec_root = format!("{}", roots[spec]);
+    let r = driver_project_roots(&graph, &selected_norm, &spec_name, &spec_root, is_lib[spec]);
+    if !r.ok {
+        let e = format!("{}", r.err);
+        return lsp_check_failed(&e, trigger, 1, 1);
+    }
+    let prog = loader_load_project_with_overrides(&graph, &r.roots, &r.pkgs, &r.is_lib, &r.is_main, ov_paths, ov_texts);
+    if !prog.ok {
+        let m = format!("{}", prog.err_message);
+        let f = format!("{}", prog.err_file);
+        return lsp_check_failed(&m, &f, prog.err_line, prog.err_col);
+    }
+    return lsp_check_loaded(trigger, &prog, ov_paths, ov_texts);
+}
+
+// Check a document, then publish: the diagnostic on its file and
+// empty arrays for every other open document (plus the error file's
+// URI even when it is not open).
+fn lsp_check_and_publish(trigger: &str, doc_paths: &Vec<String>, doc_texts: &Vec<String>, doc_uris: &Vec<String>) -> LspChecked {
+    let out = lsp_check_document(trigger, doc_paths, doc_texts);
+    let ok = out.ok;
+    let ef = format!("{}", out.err_file);
+    let em = format!("{}", out.err_message);
+    let el = out.err_line;
+    let ec = out.err_col;
+    if ok {
+        let a = out.analysis;
+        let mut i = 0;
+        while i < doc_uris.len() {
+            lsp_publish(&doc_uris[i], "[]");
+            i += 1;
+        }
+        return LspChecked { ok: true, analysis: a };
+    }
+    let diag_uri = lsp_path_to_uri(&ef);
+    let diag = lsp_diagnostic_json(el, ec, &em);
+    let mut diag_arr = String::from("[");
+    diag_arr.push_str(&diag);
+    diag_arr.push(']');
+    let mut published = false;
+    let mut i = 0;
+    while i < doc_uris.len() {
+        if doc_uris[i] == diag_uri {
+            lsp_publish(&doc_uris[i], &diag_arr);
+            published = true;
+        } else {
+            lsp_publish(&doc_uris[i], "[]");
+        }
+        i += 1;
+    }
+    if !published {
+        lsp_publish(&diag_uri, &diag_arr);
+    }
+    return LspChecked { ok: false, analysis: analysis_empty() };
+}
+
+// ---------------------------------------------------------------------
+// Request handlers: hover, definition, completion.
+// ---------------------------------------------------------------------
+
+fn lsp_result_null() -> LspOutcome {
+    return LspOutcome { has_reply: true, is_error: false, code: 0, result: String::from("null"), message: String::from("") };
+}
+
+fn lsp_error_outcome(code: i32, message: &str) -> LspOutcome {
+    return LspOutcome { has_reply: true, is_error: true, code: code, result: String::from(""), message: format!("{}", message) };
+}
+
+fn lsp_doc_index(paths: &Vec<String>, path: &str) -> i32 {
+    let mut i = 0;
+    while i < paths.len() {
+        if paths[i] == path {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Ferra `Vec` has no `remove`/`pop`, so didClose rebuilds each
+// document vec without the closed entry.
+fn lsp_without_string(v: Vec<String>, idx: i32) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        if i != idx {
+            out.push(format!("{}", v[i]));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn lsp_without_i64(v: Vec<i64>, idx: i32) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        if i != idx {
+            out.push(v[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Extract (normalized path, 1-based line, 1-based col) from a
+// textDocument/position request. Single exit: the struct is built
+// once at the end.
+fn lsp_doc_pos(doc: &JsonDoc, params: i32) -> LspPos {
+    let mut err = String::from("");
+    let mut path = String::from("");
+    let mut line = 0;
+    let mut col = 0;
+    if params < 0 {
+        err = String::from("missing params");
+    } else {
+        let td = json_get(doc, params, "textDocument");
+        if td < 0 {
+            err = String::from("missing textDocument");
+        } else {
+            let uri_node = json_get(doc, td, "uri");
+            if uri_node < 0 || json_kind(doc, uri_node) != JSON_STR {
+                err = String::from("missing textDocument.uri");
+            } else {
+                let uri = json_str(doc, uri_node);
+                let raw_path = lsp_uri_to_path(&uri);
+                path = resolve_normalize_path(&raw_path);
+                let pos = json_get(doc, params, "position");
+                if pos < 0 {
+                    err = String::from("missing position");
+                } else {
+                    let line_node = json_get(doc, pos, "line");
+                    let char_node = json_get(doc, pos, "character");
+                    if line_node < 0 || char_node < 0 || json_kind(doc, line_node) != JSON_NUM || json_kind(doc, char_node) != JSON_NUM {
+                        err = String::from("missing position");
+                    } else {
+                        line = json_num(doc, line_node) as i32 + 1;
+                        col = json_num(doc, char_node) as i32 + 1;
+                    }
+                }
+            }
+        }
+    }
+    let ok = err == "";
+    return LspPos { ok: ok, err: err, path: path, line: line, col: col };
+}
+
+fn lsp_handle_hover(doc: &JsonDoc, params: i32, a: &Analysis, has_analysis: bool, doc_paths: &Vec<String>, doc_texts: &Vec<String>) -> LspOutcome {
+    let p = lsp_doc_pos(doc, params);
+    if !p.ok {
+        let e = format!("{}", p.err);
+        return lsp_error_outcome(-32602, &e);
+    }
+    let ppath = format!("{}", p.path);
+    let di = lsp_doc_index(doc_paths, &ppath);
+    if di < 0 || !has_analysis {
+        return lsp_result_null();
+    }
+    let text = format!("{}", doc_texts[di]);
+    let r = analysis_resolve_at(a, &ppath, &text, p.line, p.col);
+    if !r.found || !r.has_detail {
+        return lsp_result_null();
+    }
+    let detail = format!("{}", r.detail);
+    let mut value = String::from("```ferra\n");
+    value.push_str(&detail);
+    value.push_str("\n```");
+    let mut out = String::from("{\"contents\":{\"kind\":\"markdown\",\"value\":");
+    out.push_str(&json_escape(&value));
+    out.push('}');
+    let w = analysis_word_at(&text, p.line, p.col);
+    if w.found {
+        out.push_str(",\"range\":{\"start\":{\"line\":");
+        out.push_str(&format!("{}", p.line - 1));
+        out.push_str(",\"character\":");
+        out.push_str(&format!("{}", w.start - 1));
+        out.push_str("},\"end\":{\"line\":");
+        out.push_str(&format!("{}", p.line - 1));
+        out.push_str(",\"character\":");
+        out.push_str(&format!("{}", w.end - 1));
+        out.push_str("}}");
+    }
+    out.push('}');
+    return LspOutcome { has_reply: true, is_error: false, code: 0, result: out, message: String::from("") };
+}
+
+fn lsp_handle_definition(doc: &JsonDoc, params: i32, a: &Analysis, has_analysis: bool, doc_paths: &Vec<String>, doc_texts: &Vec<String>) -> LspOutcome {
+    let p = lsp_doc_pos(doc, params);
+    if !p.ok {
+        let e = format!("{}", p.err);
+        return lsp_error_outcome(-32602, &e);
+    }
+    let ppath = format!("{}", p.path);
+    let di = lsp_doc_index(doc_paths, &ppath);
+    if di < 0 || !has_analysis {
+        return lsp_result_null();
+    }
+    let text = format!("{}", doc_texts[di]);
+    let r = analysis_resolve_at(a, &ppath, &text, p.line, p.col);
+    if !r.found || !r.has_def {
+        return lsp_result_null();
+    }
+    let df = format!("{}", r.def_file);
+    let duri = lsp_path_to_uri(&df);
+    let mut out = String::from("{\"uri\":");
+    out.push_str(&json_escape(&duri));
+    out.push_str(",\"range\":{\"start\":{\"line\":");
+    out.push_str(&format!("{}", r.def_line - 1));
+    out.push_str(",\"character\":");
+    out.push_str(&format!("{}", r.def_col - 1));
+    out.push_str("},\"end\":{\"line\":");
+    out.push_str(&format!("{}", r.def_line - 1));
+    out.push_str(",\"character\":");
+    out.push_str(&format!("{}", r.def_col));
+    out.push_str("}}}");
+    return LspOutcome { has_reply: true, is_error: false, code: 0, result: out, message: String::from("") };
+}
+
+// ---------------------------------------------------------------------
+// Completion.
+// ---------------------------------------------------------------------
+
+// The line text before the cursor (1-based byte column).
+fn lsp_prefix_before(line_text: &str, col: i32) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < col - 1 && i < line_text.len() {
+        out.push(line_text[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// The trailing run of word characters of the prefix.
+fn lsp_trailing_word(prefix: &str) -> String {
+    let mut start = prefix.len();
+    while start > 0 && analysis_is_word_char(prefix[start - 1]) {
+        start -= 1;
+    }
+    let mut out = String::from("");
+    let mut i = start;
+    while i < prefix.len() {
+        out.push(prefix[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn lsp_is_blank(c: char) -> bool {
+    return c == ' ' || c == '\t';
+}
+
+// True when the cursor sits after a `.` (ignoring a trailing word and
+// trailing blanks): `p.`, `p.x.`, `p.len`.
+fn lsp_after_dot(prefix: &str) -> bool {
+    let mut end = prefix.len();
+    while end > 0 && analysis_is_word_char(prefix[end - 1]) {
+        end -= 1;
+    }
+    while end > 0 && lsp_is_blank(prefix[end - 1]) {
+        end -= 1;
+    }
+    if end == 0 {
+        return false;
+    }
+    return prefix[end - 1] == '.';
+}
+
+// The full dotted receiver path before the dot (`p.x` for `p.x.`).
+// Improvement over the Rust server, which takes only the last
+// identifier before the dot and so returns nothing for `p.x.`.
+fn lsp_receiver_path(prefix: &str) -> String {
+    let mut end = prefix.len();
+    while end > 0 && analysis_is_word_char(prefix[end - 1]) {
+        end -= 1;
+    }
+    while end > 0 && lsp_is_blank(prefix[end - 1]) {
+        end -= 1;
+    }
+    if end == 0 || prefix[end - 1] != '.' {
+        return String::from("");
+    }
+    end -= 1;
+    while end > 0 && lsp_is_blank(prefix[end - 1]) {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && (analysis_is_word_char(prefix[start - 1]) || prefix[start - 1] == '.') {
+        start -= 1;
+    }
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        out.push(prefix[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// The `::` segments before the cursor, or an empty vec when the
+// cursor is not in a `::` context. Mirrors the Rust
+// `path_before_coloncolon`: segments are split on `::`, empties
+// dropped.
+fn lsp_coloncolon_segments(prefix: &str) -> Vec<String> {
+    let mut segs: Vec<String> = Vec::new();
+    let mut end = prefix.len();
+    while end > 0 && analysis_is_word_char(prefix[end - 1]) {
+        end -= 1;
+    }
+    while end > 0 && lsp_is_blank(prefix[end - 1]) {
+        end -= 1;
+    }
+    let mut is_ctx = true;
+    if end < 2 || prefix[end - 1] != ':' || prefix[end - 2] != ':' {
+        is_ctx = false;
+    }
+    if is_ctx {
+        let path_end = end - 2;
+        let mut start = path_end;
+        while start > 0 && (analysis_is_word_char(prefix[start - 1]) || prefix[start - 1] == ':') {
+            start -= 1;
+        }
+        let mut cur = String::from("");
+        let mut k = start;
+        while k < path_end {
+            if prefix[k] == ':' {
+                if cur != "" {
+                    segs.push(cur);
+                    cur = String::from("");
+                }
+                while k < path_end && prefix[k] == ':' {
+                    k += 1;
+                }
+            } else {
+                cur.push(prefix[k]);
+                k += 1;
+            }
+        }
+        if cur != "" {
+            segs.push(cur);
+        }
+    }
+    return segs;
+}
+
+fn lsp_join_segments(segs: &Vec<String>, from: i32) -> String {
+    let mut out = String::from("");
+    let mut i = from;
+    while i < segs.len() {
+        if out != "" {
+            out.push_str("::");
+        }
+        let s = format!("{}", segs[i]);
+        out.push_str(&s);
+        i += 1;
+    }
+    return out;
+}
+
+fn lsp_all_word_chars(s: &str) -> bool {
+    let mut i = 0;
+    while i < s.len() {
+        if !analysis_is_word_char(s[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn lsp_ends_with(s: &str, suffix: &str) -> bool {
+    if suffix.len() > s.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < suffix.len() {
+        if s[s.len() - suffix.len() + i] != suffix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// One completion item as JSON. Field order matches the Rust server:
+// label, kind, detail, insertText, insertTextFormat.
+fn lsp_item_json(label: &str, kind: i32, detail: &str, insert: &str, format: i32) -> String {
+    let mut out = String::from("{\"label\":");
+    out.push_str(&json_escape(label));
+    out.push_str(",\"kind\":");
+    out.push_str(&format!("{}", kind));
+    out.push_str(",\"detail\":");
+    out.push_str(&json_escape(detail));
+    out.push_str(",\"insertText\":");
+    out.push_str(&json_escape(insert));
+    out.push_str(",\"insertTextFormat\":");
+    out.push_str(&format!("{}", format));
+    out.push('}');
+    return out;
+}
+
+pub fn lsp_items_json(labels: &Vec<String>, kinds: &Vec<i32>, details: &Vec<String>, inserts: &Vec<String>, formats: &Vec<i32>) -> String {
+    let mut out = String::from("[");
+    let mut i = 0;
+    while i < labels.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        let lb = format!("{}", labels[i]);
+        let dt = format!("{}", details[i]);
+        let it = format!("{}", inserts[i]);
+        out.push_str(&lsp_item_json(&lb, kinds[i], &dt, &it, formats[i]));
+        i += 1;
+    }
+    out.push(']');
+    return out;
+}
+
+// Strictly-before for the item sort: snippets (kind 15) first, then
+// symbols, alphabetical by label within each group. The insertion
+// sort below uses strict `<`, so it is stable (Rust's `sort_by` is
+// stable too).
+fn lsp_item_less(l1: &str, k1: i32, l0: &str, k0: i32) -> bool {
+    let g1 = if k1 == 15 { 0 } else { 1 };
+    let g0 = if k0 == 15 { 0 } else { 1 };
+    if g1 != g0 {
+        return g1 < g0;
+    }
+    return lsp_str_less(l1, l0);
+}
+
+pub fn lsp_sort_items(labels: &mut Vec<String>, kinds: &mut Vec<i32>, details: &mut Vec<String>, inserts: &mut Vec<String>, formats: &mut Vec<i32>) {
+    let mut s = 1;
+    while s < labels.len() {
+        let kl = format!("{}", labels[s]);
+        let kk = kinds[s];
+        let kd = format!("{}", details[s]);
+        let ki = format!("{}", inserts[s]);
+        let kf = formats[s];
+        let mut t = s;
+        let mut done = false;
+        while t > 0 && !done {
+            let pl = format!("{}", labels[t - 1]);
+            let pk = kinds[t - 1];
+            if lsp_item_less(&kl, kk, &pl, pk) {
+                labels[t] = format!("{}", labels[t - 1]);
+                kinds[t] = kinds[t - 1];
+                details[t] = format!("{}", details[t - 1]);
+                inserts[t] = format!("{}", inserts[t - 1]);
+                formats[t] = formats[t - 1];
+                t -= 1;
+            } else {
+                done = true;
+            }
+        }
+        labels[t] = kl;
+        kinds[t] = kk;
+        details[t] = kd;
+        inserts[t] = ki;
+        formats[t] = kf;
+        s += 1;
+    }
+}
+
+// The 12 snippet templates, byte-for-byte identical to `src/lsp.rs`
+// (LSP-FMT.md §2.6). Note the `while`/`if` parens and the space
+// inside the `let` placeholder (`${1:mut }`) — reproduce them, do
+// not "fix" them.
+fn lsp_add_snippet(word: &str, label: &str, insert: &str, labels: &mut Vec<String>, kinds: &mut Vec<i32>, details: &mut Vec<String>, inserts: &mut Vec<String>, formats: &mut Vec<i32>) {
+    let key = if lsp_ends_with(label, "!") {
+        let mut out = String::from("");
+        let mut i = 0;
+        while i < label.len() - 1 {
+            out.push(label[i]);
+            i += 1;
+        }
+        out
+    } else {
+        format!("{}", label)
+    };
+    if word == "" || lsp_starts_with(&key, word) || lsp_starts_with(label, word) {
+        labels.push(format!("{}", label));
+        kinds.push(15);
+        details.push(String::from("snippet"));
+        inserts.push(format!("{}", insert));
+        formats.push(2);
+    }
+}
+
+pub fn lsp_add_snippets(word: &str, labels: &mut Vec<String>, kinds: &mut Vec<i32>, details: &mut Vec<String>, inserts: &mut Vec<String>, formats: &mut Vec<i32>) {
+    lsp_add_snippet(word, "fn", "fn ${1:name}(${2:args}) -> ${3:Ret} {\n\t$0\n}", &mut *labels, &mut *kinds, &mut *details, &mut *inserts, &mut *formats);
+    lsp_add_snippet(word, "struct", "struct ${1:Name} {\n\t${2:field}: ${3:Type},\n}", &mut *labels, &mut *kinds, &mut *details, &mut *inserts, &mut *formats);
+    lsp_add_snippet(word, "enum", "enum ${1:Name} {\n\t${2:Variant},\n}", &mut *labels, &mut *kinds, &mut *details, &mut *inserts, &mut *formats);
+    lsp_add_snippet(word, "impl", "impl ${1:Type} {\n\t$0\n}", &mut *labels, &mut *kinds, &mut *details, &mut *inserts, &mut *formats);
+    lsp_add_snippet(word, "trait", "trait ${1:Name} {\n\tfn ${2:method}(&self) -> ${3:Ret};\n}", &mut *labels, &mut *kinds, &mut *details, &mut *inserts, &mut *formats);
+    lsp_add_snippet(word, "match", "match ${1:expr} {\n\t${2:pattern} => ${3:expr},\n\t_ => ${4:expr},\n}", &mut *labels, &mut *kinds, &mut *details, &mut *inserts, &mut *formats);
+    lsp_add_snippet(word, "println!", "println!(${1:\"{}\"}${2:, args});", &mut *labels, &mut *kinds, &mut *details, &mut *inserts, &mut *formats);
+    lsp_add_snippet(word, "eprintln!", "eprintln!(${1:\"{}\"}${2:, args});", &mut *labels, &mut *kinds, &mut *details, &mut *inserts, &mut *formats);
+    lsp_add_snippet(word, "let", "let ${1:mut }${2:name} = ${3:expr};", &mut *labels, &mut *kinds, &mut *details, &mut *inserts, &mut *formats);
+    lsp_add_snippet(word, "for", "for ${1:item} in ${2:iter} {\n\t$0\n}", &mut *labels, &mut *kinds, &mut *details, &mut *inserts, &mut *formats);
+    lsp_add_snippet(word, "while", "while (${1:cond}) {\n\t$0\n}", &mut *labels, &mut *kinds, &mut *details, &mut *inserts, &mut *formats);
+    lsp_add_snippet(word, "if", "if (${1:cond}) {\n\t$0\n}", &mut *labels, &mut *kinds, &mut *details, &mut *inserts, &mut *formats);
+}
+
+// `::` completion (mirroring the Rust `coloncolon_items`): a known
+// package first segment completes public items of that package; any
+// other path completes visible symbols of that module.
+pub fn lsp_coloncolon_items(a: &Analysis, file: &str, segs: &Vec<String>, word: &str, labels: &mut Vec<String>, kinds: &mut Vec<i32>, details: &mut Vec<String>, inserts: &mut Vec<String>, formats: &mut Vec<i32>) {
+    let viewer_pkg = analysis_file_package(a, file);
+    if segs.len() == 0 {
+        return;
+    }
+    let first = format!("{}", segs[0]);
+    if analysis_pkg_known(a, &first) {
+        let orig = analysis_pkg_original(a, &first);
+        let mut idxs: Vec<i32> = Vec::new();
+        analysis_pub_items_of_package(a, &orig, &mut idxs);
+        if segs.len() == 1 {
+            let mut i = 0;
+            while i < idxs.len() {
+                let si = idxs[i];
+                let nm = format!("{}", a.sym_names[si]);
+                if word == "" || lsp_starts_with(&nm, word) {
+                    let mut label = format!("{}", first);
+                    label.push_str("::");
+                    label.push_str(&nm);
+                    labels.push(format!("{}", label));
+                    kinds.push(analysis_completion_kind(a.sym_kinds[si]));
+                    details.push(analysis_detail_for(a, si, &viewer_pkg));
+                    inserts.push(label);
+                    formats.push(1);
+                }
+                i += 1;
+            }
+            return;
+        }
+        let module = lsp_join_segments(segs, 1);
+        let mut i = 0;
+        while i < idxs.len() {
+            let si = idxs[i];
+            let smod = format!("{}", a.sym_modules[si]);
+            if smod == module {
+                let nm = format!("{}", a.sym_names[si]);
+                if word == "" || lsp_starts_with(&nm, word) {
+                    let mut label = lsp_join_segments(segs, 0);
+                    label.push_str("::");
+                    label.push_str(&nm);
+                    labels.push(format!("{}", label));
+                    kinds.push(analysis_completion_kind(a.sym_kinds[si]));
+                    details.push(analysis_detail_for(a, si, &viewer_pkg));
+                    inserts.push(label);
+                    formats.push(1);
+                }
+            }
+            i += 1;
+        }
+        return;
+    }
+    let module = lsp_join_segments(segs, 0);
+    let mut vis: Vec<i32> = Vec::new();
+    analysis_visible_symbols(a, file, &viewer_pkg, &mut vis);
+    let mut i = 0;
+    while i < vis.len() {
+        let si = vis[i];
+        let smod = format!("{}", a.sym_modules[si]);
+        let mut match_mod = false;
+        if smod == module {
+            match_mod = true;
+        }
+        if !match_mod {
+            let mut pref = format!("{}", module);
+            pref.push_str("::");
+            if lsp_starts_with(&smod, &pref) {
+                match_mod = true;
+            }
+        }
+        if match_mod {
+            let nm = format!("{}", a.sym_names[si]);
+            if word == "" || lsp_starts_with(&nm, word) {
+                labels.push(format!("{}", nm));
+                kinds.push(analysis_completion_kind(a.sym_kinds[si]));
+                details.push(analysis_detail_for(a, si, &viewer_pkg));
+                inserts.push(format!("{}", nm));
+                formats.push(1);
+            }
+        }
+        i += 1;
+    }
+    // `Enum::Variant` — the path names an enum; complete its
+    // variants (kind 20, EnumMember; detail is the enum's
+    // declaration, as in `resolve_qualified`). Improvement over
+    // the Rust server, which completes nothing after `Enum::`:
+    // the variant names are already in the analysis.
+    let mut ei = 0;
+    while ei < vis.len() {
+        let si = vis[ei];
+        if a.sym_kinds[si] == ANALYSIS_SYM_ENUM {
+            let q = format!("{}", a.sym_qualified[si]);
+            if q == module {
+                let mut v = 0;
+                while v < a.var_names.len() {
+                    if a.var_syms[v] == si {
+                        let vn = format!("{}", a.var_names[v]);
+                        if word == "" || lsp_starts_with(&vn, word) {
+                            labels.push(format!("{}", vn));
+                            kinds.push(20);
+                            details.push(analysis_detail_for(a, si, &viewer_pkg));
+                            inserts.push(format!("{}", vn));
+                            formats.push(1);
+                        }
+                    }
+                    v += 1;
+                }
+            }
+        }
+        ei += 1;
+    }
+}
+
+// Assemble the completion list for (file, line, col) 1-based and
+// return it as a JSON array string.
+pub fn lsp_completion_items(a: &Analysis, has_analysis: bool, file: &str, text: &str, line: i32, col: i32) -> String {
+    let mut labels: Vec<String> = Vec::new();
+    let mut kinds: Vec<i32> = Vec::new();
+    let mut details: Vec<String> = Vec::new();
+    let mut inserts: Vec<String> = Vec::new();
+    let mut formats: Vec<i32> = Vec::new();
+    if analysis_in_string_or_comment(text, line, col) == 1 {
+        return String::from("[]");
+    }
+    let lt = analysis_line_text(text, line);
+    let prefix = lsp_prefix_before(&lt, col);
+    let word = lsp_trailing_word(&prefix);
+    if lsp_after_dot(&prefix) {
+        if has_analysis {
+            let path = lsp_receiver_path(&prefix);
+            if path != "" {
+                let recv_ty = analysis_recv_ty(a, file, line, &path);
+                if recv_ty != "" {
+                    let mut mnames: Vec<String> = Vec::new();
+                    let mut mdetails: Vec<String> = Vec::new();
+                    analysis_methods_of(a, &recv_ty, &mut mnames, &mut mdetails);
+                    let mut i = 0;
+                    while i < mnames.len() {
+                        let nm = format!("{}", mnames[i]);
+                        labels.push(format!("{}", nm));
+                        kinds.push(2);
+                        details.push(format!("{}", mdetails[i]));
+                        inserts.push(nm);
+                        formats.push(1);
+                        i += 1;
+                    }
+                }
+            }
+        }
+        return lsp_items_json(&labels, &kinds, &details, &inserts, &formats);
+    }
+    let segs = lsp_coloncolon_segments(&prefix);
+    if segs.len() > 0 {
+        if has_analysis {
+            lsp_coloncolon_items(a, file, &segs, &word, &mut labels, &mut kinds, &mut details, &mut inserts, &mut formats);
+        }
+        return lsp_items_json(&labels, &kinds, &details, &inserts, &formats);
+    }
+    // Statement / symbol position.
+    let trimmed = lsp_trim_end(&prefix);
+    let bare = if lsp_ends_with(&trimmed, "!") {
+        let mut out = String::from("");
+        let mut i = 0;
+        while i < trimmed.len() - 1 {
+            out.push(trimmed[i]);
+            i += 1;
+        }
+        out
+    } else {
+        format!("{}", trimmed)
+    };
+    let bare_trimmed = lsp_trim_start(&bare);
+    let mut at_statement_pos = false;
+    if trimmed == "" {
+        at_statement_pos = true;
+    }
+    if lsp_ends_with(&trimmed, "{") || lsp_ends_with(&trimmed, ";") || lsp_ends_with(&trimmed, "}") {
+        at_statement_pos = true;
+    }
+    if lsp_all_word_chars(&bare_trimmed) {
+        at_statement_pos = true;
+    }
+    if at_statement_pos {
+        lsp_add_snippets(&word, &mut labels, &mut kinds, &mut details, &mut inserts, &mut formats);
+    }
+    if has_analysis {
+        let viewer_pkg = analysis_file_package(a, file);
+        let fn_line = analysis_enclosing_fn(a, file, line);
+        if fn_line >= 0 {
+            let mut locs: Vec<i32> = Vec::new();
+            analysis_locals_at(a, file, fn_line, line, &mut locs);
+            let mut i = 0;
+            while i < locs.len() {
+                let li = locs[i];
+                let nm = format!("{}", a.loc_names[li]);
+                if word == "" || lsp_starts_with(&nm, &word) {
+                    labels.push(format!("{}", nm));
+                    kinds.push(6);
+                    details.push(analysis_local_detail(a, li));
+                    inserts.push(format!("{}", nm));
+                    formats.push(1);
+                }
+                i += 1;
+            }
+        }
+        let mut vis: Vec<i32> = Vec::new();
+        analysis_visible_symbols(a, file, &viewer_pkg, &mut vis);
+        let mut j = 0;
+        while j < vis.len() {
+            let si = vis[j];
+            if a.sym_kinds[si] != 5 && a.sym_kinds[si] != 6 {
+                let nm = format!("{}", a.sym_names[si]);
+                let q = format!("{}", a.sym_qualified[si]);
+                let filter_key = analysis_last_segment(&q);
+                if word == "" || lsp_starts_with(&filter_key, &word) {
+                    let mut label = String::from("");
+                    let spkg = format!("{}", a.sym_packages[si]);
+                    if spkg == viewer_pkg || spkg == "" {
+                        label = format!("{}", nm);
+                    } else {
+                        label = format!("{}", q);
+                    }
+                    if lsp_doc_index(&labels, &label) < 0 {
+                        labels.push(format!("{}", label));
+                        kinds.push(analysis_completion_kind(a.sym_kinds[si]));
+                        details.push(analysis_detail_for(a, si, &viewer_pkg));
+                        inserts.push(label);
+                        formats.push(1);
+                    }
+                }
+            }
+            j += 1;
+        }
+    }
+    lsp_sort_items(&mut labels, &mut kinds, &mut details, &mut inserts, &mut formats);
+    return lsp_items_json(&labels, &kinds, &details, &inserts, &formats);
+}
+
+fn lsp_handle_completion(doc: &JsonDoc, params: i32, a: &Analysis, has_analysis: bool, doc_paths: &Vec<String>, doc_texts: &Vec<String>) -> LspOutcome {
+    let p = lsp_doc_pos(doc, params);
+    if !p.ok {
+        let e = format!("{}", p.err);
+        return lsp_error_outcome(-32602, &e);
+    }
+    let ppath = format!("{}", p.path);
+    let di = lsp_doc_index(doc_paths, &ppath);
+    if di < 0 {
+        return LspOutcome { has_reply: true, is_error: false, code: 0, result: String::from("[]"), message: String::from("") };
+    }
+    let text = format!("{}", doc_texts[di]);
+    let items = lsp_completion_items(a, has_analysis, &ppath, &text, p.line, p.col);
+    return LspOutcome { has_reply: true, is_error: false, code: 0, result: items, message: String::from("") };
+}
+
+// The `initialize` result: capabilities exactly per LSP-FMT.md §2.4,
+// `serverInfo` version 2.1.0.
+fn lsp_initialize_result() -> String {
+    return String::from("{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"],\"resolveProvider\":false}},\"serverInfo\":{\"name\":\"ferra-lsp\",\"version\":\"2.1.0\"}}");
+}
+
+// ---------------------------------------------------------------------
+// The run loop.
+// ---------------------------------------------------------------------
+
+pub fn lsp_run(args: Vec<String>) -> i32 {
+    if args.len() > 0 {
+        eprintln!("error: 'ferra lsp' takes no arguments");
+        return 2;
+    }
+    let mut initialized = false;
+    let mut shutdown = false;
+    let mut root = String::from("");
+    let mut doc_paths: Vec<String> = Vec::new();
+    let mut doc_uris: Vec<String> = Vec::new();
+    let mut doc_texts: Vec<String> = Vec::new();
+    let mut doc_versions: Vec<i64> = Vec::new();
+    let mut has_analysis = false;
+    let mut analysis = analysis_empty();
+    loop {
+        let mr = lsp_read_message();
+        if mr.kind == 1 {
+            return 1;
+        }
+        if mr.kind == 2 {
+            eprintln!("ferra-lsp: malformed header; skipping");
+            continue;
+        }
+        let msg_text = format!("{}", mr.text);
+        let doc = json_parse(&msg_text);
+        if !doc.ok {
+            let e = format!("{}", doc.err);
+            eprintln!("ferra-lsp: parse error: {}; staying alive", e);
+            continue;
+        }
+        if json_kind(&doc, doc.root) != JSON_OBJ {
+            eprintln!("ferra-lsp: message is not a JSON object; ignoring");
+            continue;
+        }
+        let method_node = json_get(&doc, doc.root, "method");
+        let id_node = json_get(&doc, doc.root, "id");
+        let params_node = json_get(&doc, doc.root, "params");
+        if method_node < 0 || json_kind(&doc, method_node) != JSON_STR {
+            if id_node >= 0 {
+                eprintln!("ferra-lsp: ignoring client response");
+            }
+            continue;
+        }
+        let method = json_str(&doc, method_node);
+        if method == "exit" {
+            if shutdown {
+                return 0;
+            }
+            return 1;
+        }
+        if !initialized && method != "initialize" {
+            if id_node >= 0 {
+                let id_json = json_serialize(&doc, id_node);
+                lsp_send_error(&id_json, -32002, "Server not initialized");
+            }
+            continue;
+        }
+        if method == "initialize" {
+            let mut new_root = String::from("");
+            let mut have_root = false;
+            if params_node >= 0 {
+                let ru = json_get(&doc, params_node, "rootUri");
+                if ru >= 0 && json_kind(&doc, ru) == JSON_STR {
+                    let u = json_str(&doc, ru);
+                    new_root = lsp_uri_to_path(&u);
+                    have_root = true;
+                }
+                if !have_root {
+                    let wf = json_get(&doc, params_node, "workspaceFolders");
+                    if wf >= 0 && json_kind(&doc, wf) == JSON_ARR && json_arr_len(&doc, wf) > 0 {
+                        let first = json_arr_at(&doc, wf, 0);
+                        if first >= 0 {
+                            let u2 = json_get(&doc, first, "uri");
+                            if u2 >= 0 && json_kind(&doc, u2) == JSON_STR {
+                                let u = json_str(&doc, u2);
+                                new_root = lsp_uri_to_path(&u);
+                                have_root = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if have_root {
+                root = new_root;
+            }
+            initialized = true;
+            if id_node >= 0 {
+                let id_json = json_serialize(&doc, id_node);
+                lsp_send_result(&id_json, &lsp_initialize_result());
+            }
+            continue;
+        }
+        if method == "initialized" {
+            continue;
+        }
+        if method == "shutdown" {
+            shutdown = true;
+            if id_node >= 0 {
+                let id_json = json_serialize(&doc, id_node);
+                lsp_send_result(&id_json, "null");
+            }
+            continue;
+        }
+        if method == "textDocument/didOpen" {
+            let mut err = String::from("");
+            let mut path = String::from("");
+            let mut uri = String::from("");
+            let mut version: i64 = 0;
+            let mut text = String::from("");
+            if params_node < 0 {
+                err = String::from("missing params");
+            } else {
+                let td = json_get(&doc, params_node, "textDocument");
+                if td < 0 {
+                    err = String::from("missing textDocument");
+                } else {
+                    let uri_node = json_get(&doc, td, "uri");
+                    if uri_node < 0 || json_kind(&doc, uri_node) != JSON_STR {
+                        err = String::from("missing textDocument.uri");
+                    } else {
+                        uri = json_str(&doc, uri_node);
+                        let raw = lsp_uri_to_path(&uri);
+                        path = resolve_normalize_path(&raw);
+                        let ver_node = json_get(&doc, td, "version");
+                        if ver_node >= 0 && json_kind(&doc, ver_node) == JSON_NUM {
+                            version = json_num(&doc, ver_node);
+                        }
+                        let text_node = json_get(&doc, td, "text");
+                        if text_node < 0 || json_kind(&doc, text_node) != JSON_STR {
+                            err = String::from("missing textDocument.text");
+                        } else {
+                            text = json_str(&doc, text_node);
+                        }
+                    }
+                }
+            }
+            if err != "" {
+                if id_node >= 0 {
+                    let id_json = json_serialize(&doc, id_node);
+                    lsp_send_error(&id_json, -32602, &err);
+                }
+                continue;
+            }
+            let idx = lsp_doc_index(&doc_paths, &path);
+            if idx >= 0 {
+                doc_uris[idx] = format!("{}", uri);
+                doc_texts[idx] = format!("{}", text);
+                doc_versions[idx] = version;
+            } else {
+                doc_paths.push(format!("{}", path));
+                doc_uris.push(format!("{}", uri));
+                doc_texts.push(format!("{}", text));
+                doc_versions.push(version);
+            }
+            let checked = lsp_check_and_publish(&path, &doc_paths, &doc_texts, &doc_uris);
+            if checked.ok {
+                analysis = checked.analysis;
+                has_analysis = true;
+            }
+            continue;
+        }
+        if method == "textDocument/didChange" {
+            let mut err = String::from("");
+            let mut path = String::from("");
+            let mut uri = String::from("");
+            let mut version: i64 = 0;
+            let mut new_text = String::from("");
+            let mut have_change = false;
+            let mut incremental = false;
+            if params_node < 0 {
+                err = String::from("missing params");
+            } else {
+                let td = json_get(&doc, params_node, "textDocument");
+                if td < 0 {
+                    err = String::from("missing textDocument");
+                } else {
+                    let uri_node = json_get(&doc, td, "uri");
+                    if uri_node < 0 || json_kind(&doc, uri_node) != JSON_STR {
+                        err = String::from("missing textDocument.uri");
+                    } else {
+                        uri = json_str(&doc, uri_node);
+                        let raw = lsp_uri_to_path(&uri);
+                        path = resolve_normalize_path(&raw);
+                        let ver_node = json_get(&doc, td, "version");
+                        if ver_node >= 0 && json_kind(&doc, ver_node) == JSON_NUM {
+                            version = json_num(&doc, ver_node);
+                        }
+                        let changes = json_get(&doc, params_node, "contentChanges");
+                        if changes < 0 || json_kind(&doc, changes) != JSON_ARR {
+                            err = String::from("missing contentChanges");
+                        } else {
+                            let mut ci = 0;
+                            while ci < json_arr_len(&doc, changes) {
+                                let c = json_arr_at(&doc, changes, ci);
+                                if c >= 0 && json_get(&doc, c, "range") >= 0 {
+                                    incremental = true;
+                                }
+                                ci += 1;
+                            }
+                            if incremental {
+                                eprintln!("ferra-lsp: incremental didChange ignored (full sync only); document text unchanged");
+                            } else if json_arr_len(&doc, changes) == 0 {
+                                have_change = false;
+                            } else {
+                                let last = json_arr_at(&doc, changes, json_arr_len(&doc, changes) - 1);
+                                let text_node = json_get(&doc, last, "text");
+                                if text_node < 0 || json_kind(&doc, text_node) != JSON_STR {
+                                    err = String::from("missing change text");
+                                } else {
+                                    new_text = json_str(&doc, text_node);
+                                    have_change = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if err != "" {
+                if id_node >= 0 {
+                    let id_json = json_serialize(&doc, id_node);
+                    lsp_send_error(&id_json, -32602, &err);
+                }
+                continue;
+            }
+            if incremental {
+                continue;
+            }
+            if have_change {
+                let idx = lsp_doc_index(&doc_paths, &path);
+                if idx >= 0 {
+                    doc_texts[idx] = new_text;
+                    doc_versions[idx] = version;
+                } else {
+                    doc_paths.push(format!("{}", path));
+                    doc_uris.push(format!("{}", uri));
+                    doc_texts.push(new_text);
+                    doc_versions.push(version);
+                }
+                let checked = lsp_check_and_publish(&path, &doc_paths, &doc_texts, &doc_uris);
+                if checked.ok {
+                    analysis = checked.analysis;
+                    has_analysis = true;
+                }
+            }
+            continue;
+        }
+        if method == "textDocument/didClose" {
+            if params_node >= 0 {
+                let td = json_get(&doc, params_node, "textDocument");
+                if td >= 0 {
+                    let uri_node = json_get(&doc, td, "uri");
+                    if uri_node >= 0 && json_kind(&doc, uri_node) == JSON_STR {
+                        let uri = json_str(&doc, uri_node);
+                        let raw = lsp_uri_to_path(&uri);
+                        let path = resolve_normalize_path(&raw);
+                        let idx = lsp_doc_index(&doc_paths, &path);
+                        if idx >= 0 {
+                            doc_paths = lsp_without_string(doc_paths, idx);
+                            doc_uris = lsp_without_string(doc_uris, idx);
+                            doc_texts = lsp_without_string(doc_texts, idx);
+                            doc_versions = lsp_without_i64(doc_versions, idx);
+                        }
+                        lsp_publish(&uri, "[]");
+                    }
+                }
+            }
+            continue;
+        }
+        if method == "textDocument/hover" {
+            let outcome = lsp_handle_hover(&doc, params_node, &analysis, has_analysis, &doc_paths, &doc_texts);
+            if outcome.has_reply && id_node >= 0 {
+                let id_json = json_serialize(&doc, id_node);
+                if outcome.is_error {
+                    let m = format!("{}", outcome.message);
+                    lsp_send_error(&id_json, outcome.code, &m);
+                } else {
+                    let r = format!("{}", outcome.result);
+                    lsp_send_result(&id_json, &r);
+                }
+            }
+            continue;
+        }
+        if method == "textDocument/definition" {
+            let outcome = lsp_handle_definition(&doc, params_node, &analysis, has_analysis, &doc_paths, &doc_texts);
+            if outcome.has_reply && id_node >= 0 {
+                let id_json = json_serialize(&doc, id_node);
+                if outcome.is_error {
+                    let m = format!("{}", outcome.message);
+                    lsp_send_error(&id_json, outcome.code, &m);
+                } else {
+                    let r = format!("{}", outcome.result);
+                    lsp_send_result(&id_json, &r);
+                }
+            }
+            continue;
+        }
+        if method == "textDocument/completion" {
+            let outcome = lsp_handle_completion(&doc, params_node, &analysis, has_analysis, &doc_paths, &doc_texts);
+            if outcome.has_reply && id_node >= 0 {
+                let id_json = json_serialize(&doc, id_node);
+                if outcome.is_error {
+                    let m = format!("{}", outcome.message);
+                    lsp_send_error(&id_json, outcome.code, &m);
+                } else {
+                    let r = format!("{}", outcome.result);
+                    lsp_send_result(&id_json, &r);
+                }
+            }
+            continue;
+        }
+        if id_node >= 0 {
+            let id_json = json_serialize(&doc, id_node);
+            let msg = format!("Method not found: {}", method);
+            lsp_send_error(&id_json, -32601, &msg);
+        }
+    }
+}

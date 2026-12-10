@@ -49,10 +49,14 @@ page-rounded `mmap` allocator, in both emitters
   retained; larger regions still `munmap`). The Rust emitter
   gains the freelist too (STAGE1.md B0 follow-up A), so
   stage-1 binaries get the same allocator as stage-2 binaries.
-- The arena is single-threaded, like the freelist before it.
-  The Ferra-written compiler does not yet support v1.2 threads
-  / v1.3 channels, and the threads tests only do integer
-  arithmetic, so no concurrent allocation is exercised.
+- The arena is guarded by the allocator lock (`ferra_alloc_lock`,
+  2026-12-10 — see NET.md §7 Q16), like the freelist it shares
+  the lock with. The lock is a 3-state futex lock on Linux in
+  both compilers (Rust: `src/elf.rs`; Ferra:
+  `ferra-src-clean/codegen_runtime.fer`, ported 2026-12-10);
+  `ferra_free` skips the lock for arena blocks (stored size
+  < 4096). The `.rodata` tail is 56 bytes (argc/argv +
+  freelist/freecount + arena cur/end + lock).
 - Parser interning of per-occurrence token texts (the other
   half of the documented design) was **not** needed: the arena
   alone clears the goal with 5× margin, so it was not done.
@@ -81,6 +85,21 @@ base+4096  end (ferra_arena_end)
 - `ferra-src/codegen_codegen.fer` and
   `ferra-src-clean/codegen_codegen.fer` — `codegen_build_rodata`
   (arena quads, tail 32 → 48 bytes). Identical section in both.
+
+Allocator lock (2026-12-10, NET.md §7 Q16): `src/elf.rs`
+(`emit_alloc_lock_acquire` / `emit_alloc_lock_release`,
+`ferra_alloc_lock` quad, tail 48 → 56 bytes) and the Ferra
+port in `ferra-src-clean/` only (`codegen_runtime.fer`:
+`runtime_alloc_lock_acquire` / `runtime_alloc_lock_release`;
+`codegen_x86.fer`: new `x86_xchg_rip` helper;
+`codegen_codegen.fer`: `ferra_alloc_lock` quad, tail 48 →
+56 bytes). `ferra-src/` was not touched (read-only).
+Re-bootstrap: port-stage2 vs port-stage3 byte-identical
+(3,518,839 bytes); repro `tests/threads_alloc.fer` 10/10
+under port-stage3 (0/10 under the pre-fix port-stage2);
+alloc-loop cost +15% on the Ferra side (22.31 → 25.64 ms
+median), fib30 unchanged (11.59 → 11.64 ms), test-driver
+`check` 5.8–6.0 s / 405 MB RSS unchanged.
 
 No other files changed. `Cargo.toml` untouched (no crates).
 

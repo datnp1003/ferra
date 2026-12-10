@@ -891,7 +891,30 @@ pub fn loader_merge(pr: &ParseResult, module: &str, pkg: &str, file_idx: i32, ro
 // is in `em[0]` but whose location is still pending — the
 // caller fills it in from its own `mod` item, which is the
 // declaration that closes the cycle.
-fn loader_load_file(path: String, module: String, pkg: &str, content: String, ld: &mut Vec<i32>, em: &mut Vec<String>, roots: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, files: &mut Vec<String>, file_modules: &mut Vec<String>, node_files: &mut Vec<i32>, vis_names: &mut Vec<String>, vis_modules: &mut Vec<String>, vis_public: &mut Vec<i32>, vis_packages: &mut Vec<String>, loading: &mut Vec<String>, loaded: &mut Vec<String>) -> i32 {
+// ---------- document-text overrides (LSP) ----------
+//
+// The language server checks the text the editor holds,
+// which may differ from disk. Callers pass the open
+// documents as parallel (path, text) vecs; the loader
+// reads from them instead of disk wherever one exists.
+// Paths are compared after `resolve_normalize_path`, so a
+// document registered under a normalized path matches
+// however the loader spelled it.
+pub fn loader_find_override(path: &str, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> i32 {
+    let np = resolve_normalize_path(path);
+    let mut i = 0;
+    while i < ov_paths.len() {
+        let op_raw = format!("{}", ov_paths[i]);
+        let op = resolve_normalize_path(&op_raw);
+        if op == np {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn loader_load_file(path: String, module: String, pkg: &str, content: String, ld: &mut Vec<i32>, em: &mut Vec<String>, roots: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, files: &mut Vec<String>, file_modules: &mut Vec<String>, node_files: &mut Vec<i32>, vis_names: &mut Vec<String>, vis_modules: &mut Vec<String>, vis_public: &mut Vec<i32>, vis_packages: &mut Vec<String>, loading: &mut Vec<String>, loaded: &mut Vec<String>, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> i32 {
     let depth = ld[3];
     // Circular? The file is already on the loading stack.
     let mut i = 0;
@@ -978,28 +1001,37 @@ fn loader_load_file(path: String, module: String, pkg: &str, content: String, ld
                 sub_path.push_str(&name);
                 sub_path.push_str(".fer");
                 // One owned copy per match arm (a value moved in
-                // one arm cannot be used in the other).
+                // one arm cannot be used in the other), plus one
+                // for the document-text override branch.
                 let sub_path_a = format!("{}", sub_path);
                 let sub_path_b = format!("{}", sub_path);
-                let sub_module = loader_join_module(&module, &name);
+                let sub_path_c = format!("{}", sub_path);
+                let sub_module_a = loader_join_module(&module, &name);
+                let sub_module_b = loader_join_module(&module, &name);
                 let mut sub_status = 1;
-                match std::fs::read_to_string(&sub_path) {
-                    Ok(c) => {
-                        sub_status = loader_load_file(sub_path_a, sub_module, pkg, c, &mut *ld, &mut *em, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *files, &mut *file_modules, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public, &mut *vis_packages, &mut *loading, &mut *loaded);
-                    },
-                    Err(_e) => {
-                        let mut msg = String::from("cannot find module `");
-                        msg.push_str(&name);
-                        msg.push_str("` (looked for ");
-                        msg.push_str(&sub_path_b);
-                        msg.push_str(")");
-                        em[0] = msg;
-                        em[1] = format!("{}", path);
-                        ld[0] = 0;
-                        ld[1] = mline;
-                        ld[2] = mcol;
-                        sub_status = 0;
-                    },
+                let ov = loader_find_override(&sub_path, ov_paths, ov_texts);
+                if ov >= 0 {
+                    let c = format!("{}", ov_texts[ov]);
+                    sub_status = loader_load_file(sub_path_c, sub_module_a, pkg, c, &mut *ld, &mut *em, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *files, &mut *file_modules, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public, &mut *vis_packages, &mut *loading, &mut *loaded, ov_paths, ov_texts);
+                } else {
+                    match std::fs::read_to_string(&sub_path) {
+                        Ok(c) => {
+                            sub_status = loader_load_file(sub_path_a, sub_module_b, pkg, c, &mut *ld, &mut *em, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *files, &mut *file_modules, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public, &mut *vis_packages, &mut *loading, &mut *loaded, ov_paths, ov_texts);
+                        },
+                        Err(_e) => {
+                            let mut msg = String::from("cannot find module `");
+                            msg.push_str(&name);
+                            msg.push_str("` (looked for ");
+                            msg.push_str(&sub_path_b);
+                            msg.push_str(")");
+                            em[0] = msg;
+                            em[1] = format!("{}", path);
+                            ld[0] = 0;
+                            ld[1] = mline;
+                            ld[2] = mcol;
+                            sub_status = 0;
+                        },
+                    }
                 }
                 if sub_status == 2 {
                     // Locate the cycle at this `mod` item.
@@ -1541,6 +1573,18 @@ fn loader_root_for_pkg(target_roots: &Vec<String>, target_pkgs: &Vec<i32>, pi: i
 }
 
 pub fn loader_load_project(g: &ResolveGraph, target_roots: &Vec<String>, target_pkgs: &Vec<i32>, target_is_lib: &Vec<i32>, target_is_main: &Vec<i32>) -> Program {
+    let empty_paths: Vec<String> = Vec::new();
+    let empty_texts: Vec<String> = Vec::new();
+    return loader_load_project_inner(g, target_roots, target_pkgs, target_is_lib, target_is_main, &empty_paths, &empty_texts);
+}
+
+// As `loader_load_project`, but file contents come from the
+// document-text overrides where one exists (LSP).
+pub fn loader_load_project_with_overrides(g: &ResolveGraph, target_roots: &Vec<String>, target_pkgs: &Vec<i32>, target_is_lib: &Vec<i32>, target_is_main: &Vec<i32>, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> Program {
+    return loader_load_project_inner(g, target_roots, target_pkgs, target_is_lib, target_is_main, ov_paths, ov_texts);
+}
+
+fn loader_load_project_inner(g: &ResolveGraph, target_roots: &Vec<String>, target_pkgs: &Vec<i32>, target_is_lib: &Vec<i32>, target_is_main: &Vec<i32>, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> Program {
     let mut files: Vec<String> = Vec::new();
     let mut file_pkgs: Vec<i32> = Vec::new();
     let mut file_modules: Vec<String> = Vec::new();
@@ -1578,28 +1622,42 @@ pub fn loader_load_project(g: &ResolveGraph, target_roots: &Vec<String>, target_
             let pkg_idx = target_pkgs[ri];
             let root_a = format!("{}", root);
             let root_b = format!("{}", root);
-            match std::fs::read_to_string(&root) {
-                Ok(content) => {
-                    let st = loader_collect_file(root_a, String::from(""), pkg_idx, ri, 1, is_main, content, g, &mut files, &mut file_pkgs, &mut file_modules, &mut file_contents, &mut file_is_root, &mut file_is_main, &mut file_root_idx, &mut decl_file, &mut decl_kind, &mut decl_name, &mut decl_line, &mut decl_public, &mut decl_variants, &mut decl_target, &mut decl_trait, &mut decl_methods, &mut ld, &mut em, &mut loading, &mut loaded);
-                    if st == 2 {
-                        // Defensive: a cycle reported at the top
-                        // level (cannot normally happen — the
-                        // cycle is always located by the
-                        // declaring file's `mod` loop).
-                        em[1] = root_b;
+            // A document-text override supplies the root content;
+            // otherwise the root is read from disk.
+            let mut have_content = false;
+            let mut content = String::from("");
+            let ov = loader_find_override(&root, ov_paths, ov_texts);
+            if ov >= 0 {
+                content = format!("{}", ov_texts[ov]);
+                have_content = true;
+            } else {
+                match std::fs::read_to_string(&root) {
+                    Ok(c) => {
+                        content = c;
+                        have_content = true;
+                    },
+                    Err(_e) => {
+                        let mut msg = String::from("cannot read ");
+                        msg.push_str(&root_b);
+                        em[0] = msg;
+                        em[1] = format!("{}", root_b);
+                        ld[0] = 0;
                         ld[1] = 1;
                         ld[2] = 1;
-                    }
-                },
-                Err(_e) => {
-                    let mut msg = String::from("cannot read ");
-                    msg.push_str(&root_b);
-                    em[0] = msg;
-                    em[1] = format!("{}", root_b);
-                    ld[0] = 0;
+                    },
+                }
+            }
+            if have_content {
+                let st = loader_collect_file(root_a, String::from(""), pkg_idx, ri, 1, is_main, content, g, &mut files, &mut file_pkgs, &mut file_modules, &mut file_contents, &mut file_is_root, &mut file_is_main, &mut file_root_idx, &mut decl_file, &mut decl_kind, &mut decl_name, &mut decl_line, &mut decl_public, &mut decl_variants, &mut decl_target, &mut decl_trait, &mut decl_methods, &mut ld, &mut em, &mut loading, &mut loaded, ov_paths, ov_texts);
+                if st == 2 {
+                    // Defensive: a cycle reported at the top
+                    // level (cannot normally happen — the
+                    // cycle is always located by the
+                    // declaring file's `mod` loop).
+                    em[1] = root_b;
                     ld[1] = 1;
                     ld[2] = 1;
-                },
+                }
             }
         }
         ri += 1;
@@ -1987,6 +2045,18 @@ pub fn loader_load_project(g: &ResolveGraph, target_roots: &Vec<String>, target_
 // Load the program rooted at `root` (usually the file on the
 // command line), resolving every `mod foo;` recursively.
 pub fn loader_load_program(root: String) -> Program {
+    let empty_paths: Vec<String> = Vec::new();
+    let empty_texts: Vec<String> = Vec::new();
+    return loader_load_program_inner(root, &empty_paths, &empty_texts);
+}
+
+// As `loader_load_program`, but file contents come from the
+// document-text overrides where one exists (LSP).
+pub fn loader_load_program_with_overrides(root: String, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> Program {
+    return loader_load_program_inner(root, ov_paths, ov_texts);
+}
+
+fn loader_load_program_inner(root: String, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> Program {
     let mut roots: Vec<i32> = Vec::new();
     let mut nodes: Vec<i32> = Vec::new();
     let mut children: Vec<i32> = Vec::new();
@@ -2015,27 +2085,41 @@ pub fn loader_load_program(root: String) -> Program {
     let root_a = format!("{}", root);
     let root_b = format!("{}", root);
     let root_c = format!("{}", root);
-    match std::fs::read_to_string(&root) {
-        Ok(content) => {
-            let st = loader_load_file(root_a, String::from(""), "", content, &mut ld, &mut em, &mut roots, &mut nodes, &mut children, &mut strs, &mut files, &mut file_modules, &mut node_files, &mut vis_names, &mut vis_modules, &mut vis_public, &mut vis_packages, &mut loading, &mut loaded);
-            if st == 2 {
-                // Defensive: a cycle reported at the top level
-                // (cannot normally happen — the cycle is always
-                // located by the declaring file's `mod` loop).
-                em[1] = root_c;
+    // A document-text override supplies the root content;
+    // otherwise the root is read from disk.
+    let mut have_content = false;
+    let mut content = String::from("");
+    let ov = loader_find_override(&root, ov_paths, ov_texts);
+    if ov >= 0 {
+        content = format!("{}", ov_texts[ov]);
+        have_content = true;
+    } else {
+        match std::fs::read_to_string(&root) {
+            Ok(c) => {
+                content = c;
+                have_content = true;
+            },
+            Err(_e) => {
+                let mut msg = String::from("cannot read ");
+                msg.push_str(&root_b);
+                em[0] = msg;
+                em[1] = format!("{}", root_b);
+                ld[0] = 0;
                 ld[1] = 1;
                 ld[2] = 1;
-            }
-        },
-        Err(_e) => {
-            let mut msg = String::from("cannot read ");
-            msg.push_str(&root_b);
-            em[0] = msg;
-            em[1] = format!("{}", root_b);
-            ld[0] = 0;
+            },
+        }
+    }
+    if have_content {
+        let st = loader_load_file(root_a, String::from(""), "", content, &mut ld, &mut em, &mut roots, &mut nodes, &mut children, &mut strs, &mut files, &mut file_modules, &mut node_files, &mut vis_names, &mut vis_modules, &mut vis_public, &mut vis_packages, &mut loading, &mut loaded, ov_paths, ov_texts);
+        if st == 2 {
+            // Defensive: a cycle reported at the top level
+            // (cannot normally happen — the cycle is always
+            // located by the declaring file's `mod` loop).
+            em[1] = root_c;
             ld[1] = 1;
             ld[2] = 1;
-        },
+        }
     }
     let mut err_ok = true;
     if ld[0] == 0 {
@@ -2185,7 +2269,7 @@ pub fn loader_program_failed(msg: String, file: String, line: i32, col: i32) -> 
 // 2 for a circular module dependency whose message is in
 // `em[0]` but whose location is still pending — the caller
 // fills it in from its own `mod` item.
-fn loader_collect_file(path: String, module: String, pkg_idx: i32, root_idx: i32, is_root: i32, is_main: i32, content: String, g: &ResolveGraph, files: &mut Vec<String>, file_pkgs: &mut Vec<i32>, file_modules: &mut Vec<String>, file_contents: &mut Vec<String>, file_is_root: &mut Vec<i32>, file_is_main: &mut Vec<i32>, file_root_idx: &mut Vec<i32>, decl_file: &mut Vec<i32>, decl_kind: &mut Vec<i32>, decl_name: &mut Vec<String>, decl_line: &mut Vec<i32>, decl_public: &mut Vec<i32>, decl_variants: &mut Vec<String>, decl_target: &mut Vec<String>, decl_trait: &mut Vec<String>, decl_methods: &mut Vec<String>, ld: &mut Vec<i32>, em: &mut Vec<String>, loading: &mut Vec<String>, loaded: &mut Vec<String>) -> i32 {
+fn loader_collect_file(path: String, module: String, pkg_idx: i32, root_idx: i32, is_root: i32, is_main: i32, content: String, g: &ResolveGraph, files: &mut Vec<String>, file_pkgs: &mut Vec<i32>, file_modules: &mut Vec<String>, file_contents: &mut Vec<String>, file_is_root: &mut Vec<i32>, file_is_main: &mut Vec<i32>, file_root_idx: &mut Vec<i32>, decl_file: &mut Vec<i32>, decl_kind: &mut Vec<i32>, decl_name: &mut Vec<String>, decl_line: &mut Vec<i32>, decl_public: &mut Vec<i32>, decl_variants: &mut Vec<String>, decl_target: &mut Vec<String>, decl_trait: &mut Vec<String>, decl_methods: &mut Vec<String>, ld: &mut Vec<i32>, em: &mut Vec<String>, loading: &mut Vec<String>, loaded: &mut Vec<String>, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> i32 {
     let depth = ld[3];
     // Circular? The file is already on the loading stack.
     let mut i = 0;
@@ -2405,28 +2489,37 @@ fn loader_collect_file(path: String, module: String, pkg_idx: i32, root_idx: i32
                 } else {
                     // One owned copy per match arm (a value
                     // moved in one arm cannot be used in the
-                    // other).
+                    // other), plus one for the document-text
+                    // override branch.
                     let sub_path_a = format!("{}", sub_path);
                     let sub_path_b = format!("{}", sub_path);
-                    let sub_module = loader_join_module(&module, &name);
+                    let sub_path_c = format!("{}", sub_path);
+                    let sub_module_a = loader_join_module(&module, &name);
+                    let sub_module_b = loader_join_module(&module, &name);
                     let mut sub_status = 1;
-                    match std::fs::read_to_string(&sub_path) {
-                        Ok(c) => {
-                            sub_status = loader_collect_file(sub_path_a, sub_module, pkg_idx, root_idx, 0, 0, c, g, &mut *files, &mut *file_pkgs, &mut *file_modules, &mut *file_contents, &mut *file_is_root, &mut *file_is_main, &mut *file_root_idx, &mut *decl_file, &mut *decl_kind, &mut *decl_name, &mut *decl_line, &mut *decl_public, &mut *decl_variants, &mut *decl_target, &mut *decl_trait, &mut *decl_methods, &mut *ld, &mut *em, &mut *loading, &mut *loaded);
-                        },
-                        Err(_e) => {
-                            let mut msg = String::from("cannot find module `");
-                            msg.push_str(&name);
-                            msg.push_str("` (looked for ");
-                            msg.push_str(&sub_path_b);
-                            msg.push_str(")");
-                            em[0] = msg;
-                            em[1] = format!("{}", path);
-                            ld[0] = 0;
-                            ld[1] = mline;
-                            ld[2] = mcol;
-                            sub_status = 0;
-                        },
+                    let ov = loader_find_override(&sub_path, ov_paths, ov_texts);
+                    if ov >= 0 {
+                        let c = format!("{}", ov_texts[ov]);
+                        sub_status = loader_collect_file(sub_path_c, sub_module_a, pkg_idx, root_idx, 0, 0, c, g, &mut *files, &mut *file_pkgs, &mut *file_modules, &mut *file_contents, &mut *file_is_root, &mut *file_is_main, &mut *file_root_idx, &mut *decl_file, &mut *decl_kind, &mut *decl_name, &mut *decl_line, &mut *decl_public, &mut *decl_variants, &mut *decl_target, &mut *decl_trait, &mut *decl_methods, &mut *ld, &mut *em, &mut *loading, &mut *loaded, ov_paths, ov_texts);
+                    } else {
+                        match std::fs::read_to_string(&sub_path) {
+                            Ok(c) => {
+                                sub_status = loader_collect_file(sub_path_a, sub_module_b, pkg_idx, root_idx, 0, 0, c, g, &mut *files, &mut *file_pkgs, &mut *file_modules, &mut *file_contents, &mut *file_is_root, &mut *file_is_main, &mut *file_root_idx, &mut *decl_file, &mut *decl_kind, &mut *decl_name, &mut *decl_line, &mut *decl_public, &mut *decl_variants, &mut *decl_target, &mut *decl_trait, &mut *decl_methods, &mut *ld, &mut *em, &mut *loading, &mut *loaded, ov_paths, ov_texts);
+                            },
+                            Err(_e) => {
+                                let mut msg = String::from("cannot find module `");
+                                msg.push_str(&name);
+                                msg.push_str("` (looked for ");
+                                msg.push_str(&sub_path_b);
+                                msg.push_str(")");
+                                em[0] = msg;
+                                em[1] = format!("{}", path);
+                                ld[0] = 0;
+                                ld[1] = mline;
+                                ld[2] = mcol;
+                                sub_status = 0;
+                            },
+                        }
                     }
                     if sub_status == 2 {
                         // Locate the cycle at this `mod` item.

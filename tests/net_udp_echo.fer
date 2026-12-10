@@ -1,0 +1,49 @@
+// NET.md §1: UDP echo — a receiver on 127.0.0.1:18082, a sender
+// on 127.0.0.1:18083; the sender sends "hello", the receiver
+// prints the payload and the sender address. Expected stdout on
+// a normal Linux host: `hello` + `127.0.0.1:18083`.
+//
+// Sandboxed hosts (including this repo's dev VM) block the
+// `sendto` syscall with a destination (EPERM — verified against
+// Python's `socket.sendto`, while a connected `send()` works),
+// so when `send_to` fails the fixture prints `udp send blocked`
+// instead and the Rust test accepts either outcome.
+fn main() {
+    let recv_sock = match std::net::UdpSocket::bind("127.0.0.1:18082") {
+        Ok(s) => s,
+        Err(e) => {
+            println!("bind err {}", e);
+            return;
+        },
+    };
+    let send_sock = match std::net::UdpSocket::bind("127.0.0.1:18083") {
+        Ok(s) => s,
+        Err(e) => {
+            println!("bind err {}", e);
+            return;
+        },
+    };
+    let _n = match send_sock.send_to(&vec![104, 101, 108, 108, 111], "127.0.0.1:18082") {
+        Ok(n) => n,
+        Err(_) => {
+            println!("udp send blocked");
+            return;
+        },
+    };
+    let (data, from) = match recv_sock.recv_from(64) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("recv err {}", e);
+            return;
+        },
+    };
+    let s = match String::from_utf8(data) {
+        Ok(s) => s,
+        Err(e) => {
+            println!("utf8 err {}", e);
+            return;
+        },
+    };
+    println!("{}", s);
+    println!("{}", from);
+}

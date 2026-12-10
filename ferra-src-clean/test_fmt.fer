@@ -1,0 +1,402 @@
+// ferra-src-clean/test_fmt.fer — test driver for the Ferra
+// formatter (`fmt_fmt.fer`, LSP-FMT.md §1, §5.1).
+//
+// The driver lives flat next to the module it tests, like
+// `test_manifest.fer`. Unit programs print PASS/FAIL per case
+// plus a "<n> passed, <n> failed" summary, and exit 0
+// when all pass, 1 otherwise.
+//
+// Coverage: the 10 golden pairs from `tests/fmt/` (exact
+// byte equality + idempotency), the §1.11 worked example,
+// the Rust `src/fmt.rs` unit cases (error inputs, type
+// errors, array/grouped expressions, generic assignment,
+// empty/comment-only files, `& &x`, `..=`, `unsafe`), the
+// unified-diff unit cases, and the tree checks —
+// `examples/` + `tests/` (minus `tests/fmt/`) must already
+// be in canonical form, `tests/fmt/` + `ferra-src-clean/`
+// must at least be idempotent (LSP-FMT.md §5.1, §8 Q7).
+//
+// Usage (run from the repo root, `workspace/work/ferra-lang`):
+//   ferra run ferra-src-clean/test_fmt.fer
+//   (With the Rust-built compiler: prefix with
+//   `cargo run -q -- run`.)
+
+mod fmt_fmt;
+mod resolve_resolve;
+
+fn report(passed: bool, name: &str) -> bool {
+    if passed {
+        println!("PASS {}", name);
+    } else {
+        println!("FAIL {}", name);
+    }
+    return passed;
+}
+
+fn check_golden(name: &str, input: &str, expected: &str) -> bool {
+    let r = fmt_format_source(input, "test.fer");
+    if !r.ok {
+        let m = format!("{}", r.err_message);
+        println!("FAIL {}: format failed: {} at {}:{}", name, m, r.err_line, r.err_col);
+        return false;
+    }
+    let once = format!("{}", r.text);
+    if once != expected {
+        println!("FAIL {}: output differs from expected", name);
+        return false;
+    }
+    let r2 = fmt_format_source(&once, "test.fer");
+    if !r2.ok {
+        println!("FAIL {}: formatted output does not parse", name);
+        return false;
+    }
+    let twice = format!("{}", r2.text);
+    if twice != once {
+        println!("FAIL {}: not idempotent", name);
+        return false;
+    }
+    println!("PASS {}", name);
+    return true;
+}
+
+// A source that must format to itself (a fixed point).
+fn check_fixed(name: &str, src: &str) -> bool {
+    return check_golden(name, src, src);
+}
+
+// A source that must fail to format (lex/parse error).
+fn check_rejects(name: &str, src: &str) -> bool {
+    let r = fmt_format_source(src, "test.fer");
+    if r.ok {
+        println!("FAIL {}: expected Err, got output", name);
+        return false;
+    }
+    println!("PASS {}", name);
+    return true;
+}
+
+fn golden_indent() -> bool {
+    let input = "fn fib(n:i32)->i32{\nif n<=1{return n;}\nreturn fib(n-1)+fib(n-2);\n}\nfn main(){\nlet x=1;\nif x>0{\nprintln!(\"pos\");\n}else{\nprintln!(\"neg\");\n}\nmatch x{\n1=>println!(\"one\"),\n_=>println!(\"other\"),\n}\n}\n";
+    let expected = "fn fib(n: i32) -> i32 {\n    if n <= 1 {\n        return n;\n    }\n    return fib(n - 1) + fib(n - 2);\n}\n\nfn main() {\n    let x = 1;\n    if x > 0 {\n        println!(\"pos\");\n    } else {\n        println!(\"neg\");\n    }\n    match x {\n        1 => println!(\"one\"),\n        _ => println!(\"other\"),\n    }\n}\n";
+    return check_golden("indent", input, expected);
+}
+
+fn golden_spacing() -> bool {
+    let input = "fn id<T>(x:T)->T{return x;}\nfn cmp(a:i32,b:i32)->bool{return a<b;}\nfn use_vec(v:Vec<i32>)->i32{return v.len();}\nfn nested(v:Vec<Vec<i32>>)->i32{return v.len();}\nfn ops(a:i32,b:i32)->i32{\nlet x=a+b*2-b/3+b%2;\nlet y=x==1&&x!=2||x<3&&x>=4||x>5;\nlet z=-x;\nlet w=!true;\nlet v=&x;\nlet u=*v;\nlet s=\"hi\";\nlet t=s.len();\nlet arr=[1,2,3];\nlet e=arr[0];\nlet r=0..10;\nlet q=read()?;\nlet c=x as i64;\nlet d=a<<1;\nlet e2=b>>2;\nlet f=a&b;\nlet g=a|b;\nlet h=a^b;\nx+=1;\nx-=2;\nx*=3;\nx/=4;\nx%=5;\nfor i in 0..10{\nprintln!(\"{}\",i);\n}\nlet p=Point{x:1,y:2};\nlet n=std::fs::read_to_string(\"f\")?;\nreturn x;\n}\n";
+    let expected = "fn id<T>(x: T) -> T {\n    return x;\n}\n\nfn cmp(a: i32, b: i32) -> bool {\n    return a < b;\n}\n\nfn use_vec(v: Vec<i32>) -> i32 {\n    return v.len();\n}\n\nfn nested(v: Vec<Vec<i32>>) -> i32 {\n    return v.len();\n}\n\nfn ops(a: i32, b: i32) -> i32 {\n    let x = a + b * 2 - b / 3 + b % 2;\n    let y = x == 1 && x != 2 || x < 3 && x >= 4 || x > 5;\n    let z = -x;\n    let w = !true;\n    let v = &x;\n    let u = *v;\n    let s = \"hi\";\n    let t = s.len();\n    let arr = [1, 2, 3];\n    let e = arr[0];\n    let r = 0..10;\n    let q = read()?;\n    let c = x as i64;\n    let d = a << 1;\n    let e2 = b >> 2;\n    let f = a & b;\n    let g = a | b;\n    let h = a ^ b;\n    x += 1;\n    x -= 2;\n    x *= 3;\n    x /= 4;\n    x %= 5;\n    for i in 0..10 {\n        println!(\"{}\", i);\n    }\n    let p = Point { x: 1, y: 2 };\n    let n = std::fs::read_to_string(\"f\")?;\n    return x;\n}\n";
+    return check_golden("spacing", input, expected);
+}
+
+fn golden_blank_lines() -> bool {
+    let input = "mod a;\nmod b;\nfn f() {}\n\n\n\nfn g() {\n    let x = 1;\n\n\n    let y = 2;\n}\nstruct S { x: i32 }\nfn h() {\n\n    let z = 3;\n\n}\n";
+    let expected = "mod a;\nmod b;\n\nfn f() {}\n\nfn g() {\n    let x = 1;\n\n    let y = 2;\n}\n\nstruct S {\n    x: i32,\n}\n\nfn h() {\n    let z = 3;\n}\n";
+    return check_golden("blank_lines", input, expected);
+}
+
+fn golden_trailing_commas() -> bool {
+    let input = "fn f(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n\nfn main() {\n    let v = vec![1, 2, 3,];\n    let x = f(1, 2,);\n    let y = f(\n        1,\n        2\n    );\n    let p = Point { x: 1, y: 2, };\n    let q = Point {\n        x: 1,\n        y: 2\n    };\n    match x {\n        1 => println!(\"one\"),\n        _ => println!(\"other\"),\n    }\n}\n";
+    let expected = "fn f(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n\nfn main() {\n    let v = vec![1, 2, 3];\n    let x = f(1, 2);\n    let y = f(\n        1,\n        2,\n    );\n    let p = Point { x: 1, y: 2 };\n    let q = Point {\n        x: 1,\n        y: 2,\n    };\n    match x {\n        1 => println!(\"one\"),\n        _ => println!(\"other\"),\n    }\n}\n";
+    return check_golden("trailing_commas", input, expected);
+}
+
+fn golden_line_length() -> bool {
+    let input = "fn very_long_function_name(first_param: VeryLongTypeName, second_param: AnotherTypeName, third_param: YetAnotherType) -> i32 {\n    return 0;\n}\n\nfn main() {\n    let result = some_function_name(first_argument_value, second_argument_value, third_argument_value, fourth_argument);\n    let z = f(\n        1,\n        2\n    );\n    let long_binary = aaaa + bbbb + cccc + dddd + eeee + ffff + gggg + hhhh + iiii + jjjj + kkkk + llll;\n    let long_string = \"this is a very long string literal that goes on and on and on and on and on and on and on\";\n    println!(\"{} {} {} {}\", result, z, long_binary, long_string);\n}\n";
+    let expected = "fn very_long_function_name(\n    first_param: VeryLongTypeName,\n    second_param: AnotherTypeName,\n    third_param: YetAnotherType,\n) -> i32 {\n    return 0;\n}\n\nfn main() {\n    let result = some_function_name(\n        first_argument_value,\n        second_argument_value,\n        third_argument_value,\n        fourth_argument,\n    );\n    let z = f(\n        1,\n        2,\n    );\n    let long_binary = aaaa + bbbb + cccc + dddd + eeee + ffff + gggg + hhhh + iiii + jjjj + kkkk + llll;\n    let long_string = \"this is a very long string literal that goes on and on and on and on and on and on and on\";\n    println!(\"{} {} {} {}\", result, z, long_binary, long_string);\n}\n";
+    return check_golden("line_length", input, expected);
+}
+
+fn golden_comments() -> bool {
+    let input = "// File header comment.\n// Second header line.\nfn main() {\nlet x = 5; // trailing note\n        // own-line note\n    let y = 6; // another trailing\n/* block on its own line */\n    let z = /* inline default */ 7;\n        /* multi\n           line\n           block */\n    println!(\"{} {} {}\", x, y, z);\n}\n";
+    let expected = "// File header comment.\n// Second header line.\nfn main() {\n    let x = 5; // trailing note\n    // own-line note\n    let y = 6; // another trailing\n    /* block on its own line */\n    let z = /* inline default */ 7;\n    /* multi\n       line\n       block */\n    println!(\"{} {} {}\", x, y, z);\n}\n";
+    return check_golden("comments", input, expected);
+}
+
+fn golden_macros() -> bool {
+    let input = "fn main() {\n    println! (\"{}\",42);\n    println! (\"{} {}\",\"a\",\"b\");\n    let s=format! (\"{}-{}\",1,2);\n    eprintln! (\"error: {}\",\"x\");\n    panic! (\"boom\");\n    let v=vec! [1,2,3];\n    println!(\"{} {} {}\",s,v.len(),v[0]);\n}\n";
+    let expected = "fn main() {\n    println!(\"{}\", 42);\n    println!(\"{} {}\", \"a\", \"b\");\n    let s = format!(\"{}-{}\", 1, 2);\n    eprintln!(\"error: {}\", \"x\");\n    panic!(\"boom\");\n    let v = vec![1, 2, 3];\n    println!(\"{} {} {}\", s, v.len(), v[0]);\n}\n";
+    return check_golden("macros", input, expected);
+}
+
+fn golden_structs_enums() -> bool {
+    let input = "struct Point{x:i32,y:i32}\nenum Color{Red,Green,Blue}\nenum Shape{Circle(i32),Rect(i32,i32)}\ntrait Show{fn show(&self)->String;}\nimpl Show for Point{\nfn show(&self)->String{return format!(\"({}, {})\",self.x,self.y);}\n}\nimpl Point{\nfn get_x(&self)->i32{return self.x;}\n}\nfn main(){\nlet p=Point{x:1,y:2};\nprintln!(\"{}\",p.x);\n}\n";
+    let expected = "struct Point {\n    x: i32,\n    y: i32,\n}\n\nenum Color {\n    Red,\n    Green,\n    Blue,\n}\n\nenum Shape {\n    Circle(i32),\n    Rect(i32, i32),\n}\n\ntrait Show {\n    fn show(&self) -> String;\n}\n\nimpl Show for Point {\n    fn show(&self) -> String {\n        return format!(\"({}, {})\", self.x, self.y);\n    }\n}\n\nimpl Point {\n    fn get_x(&self) -> i32 {\n        return self.x;\n    }\n}\n\nfn main() {\n    let p = Point { x: 1, y: 2 };\n    println!(\"{}\", p.x);\n}\n";
+    return check_golden("structs_enums", input, expected);
+}
+
+fn golden_no_reformat() -> bool {
+    let input = "fn main() {\n    let a=\"a\\nb\\t\\\"q\\\"\\\\\";\n    let b='x';\n    let c='\\n';\n    let d='\\'';\n    let e=1_000;\n    let f=5u64;\n    let g=2.0f32;\n    let h=\"tab\\there\";\n    println!(\"{} {} {} {} {} {} {} {}\",a,b,c,d,e,f,g,h);\n}\n";
+    let expected = "fn main() {\n    let a = \"a\\nb\\t\\\"q\\\"\\\\\";\n    let b = 'x';\n    let c = '\\n';\n    let d = '\\'';\n    let e = 1_000;\n    let f = 5u64;\n    let g = 2.0f32;\n    let h = \"tab\\there\";\n    println!(\"{} {} {} {} {} {} {} {}\", a, b, c, d, e, f, g, h);\n}\n";
+    return check_golden("no_reformat", input, expected);
+}
+
+fn golden_already_formatted() -> bool {
+    let input = "fn fib(n: i32) -> i32 {\n    if n <= 1 {\n        return n;\n    }\n    return fib(n - 1) + fib(n - 2);\n}\n\nfn main() {\n    println!(\"{}\", fib(10));\n    let xs = vec![1, 2, 3];\n    let p = Point { x: 1, y: 2 };\n    match fib(3) {\n        2 => println!(\"two\"),\n        _ => println!(\"other\"),\n    }\n}\n";
+    let expected = "fn fib(n: i32) -> i32 {\n    if n <= 1 {\n        return n;\n    }\n    return fib(n - 1) + fib(n - 2);\n}\n\nfn main() {\n    println!(\"{}\", fib(10));\n    let xs = vec![1, 2, 3];\n    let p = Point { x: 1, y: 2 };\n    match fib(3) {\n        2 => println!(\"two\"),\n        _ => println!(\"other\"),\n    }\n}\n";
+    return check_golden("already_formatted", input, expected);
+}
+
+// ---------- hand-written cases (Rust src/fmt.rs unit tests) ----------
+
+fn case_worked_example() -> bool {
+    let input = "fn fib(n:i32)->i32{\n    if n<=1{return n;}\n    return fib(n-1)+fib(n-2);\n}\n\n\nfn main(){\n    println!(\"{}\",fib(10));\n    let xs = vec![1,2,3,];\n    let p = Point{x:1,y:2};\n    match fib(3){ 2=>println!(\"two\"), _=>println!(\"other\"), }\n}\n";
+    let expected = "fn fib(n: i32) -> i32 {\n    if n <= 1 {\n        return n;\n    }\n    return fib(n - 1) + fib(n - 2);\n}\n\nfn main() {\n    println!(\"{}\", fib(10));\n    let xs = vec![1, 2, 3];\n    let p = Point { x: 1, y: 2 };\n    match fib(3) {\n        2 => println!(\"two\"),\n        _ => println!(\"other\"),\n    }\n}\n";
+    return check_golden("worked_example", input, expected);
+}
+
+fn case_type_error_ok() -> bool {
+    let src = "fn main() {\n    let x: i32 = \"hi\";\n}\n";
+    return check_fixed("type_error_ok", src);
+}
+
+fn case_array_type_index() -> bool {
+    let src = "fn f(a: [i32; 3], b: [i32]) -> i32 {\n    let x = a[0];\n    return x + b[1];\n}\n";
+    if !check_fixed("array_type_index", src) { return false; }
+    let long_ty = "fn f(x: [VeryLongTypeName; 100]) -> [VeryLongTypeName; 100] {\n    return x;\n}\n";
+    if !check_fixed("array_type_long", long_ty) { return false; }
+    let lit = "fn main() {\n    let a = [1111111111, 2222222222, 3333333333, 4444444444, 5555555555, 6666666666, 7777777777, 8888888888];\n}\n";
+    let lit_expected = "fn main() {\n    let a = [\n        1111111111,\n        2222222222,\n        3333333333,\n        4444444444,\n        5555555555,\n        6666666666,\n        7777777777,\n        8888888888,\n    ];\n}\n";
+    return check_golden("array_literal_breaks", lit, lit_expected);
+}
+
+fn case_grouped_expr() -> bool {
+    let src = "fn main() {\n    let x = (a + b);\n    let y = !(a && b);\n    if (x > 0) {\n        println!(\"{}\", x);\n    }\n}\n";
+    if !check_fixed("grouped_expr", src) { return false; }
+    let tup = "fn main() {\n    let t = (1111111111, 2222222222, 3333333333, 4444444444, 5555555555, 6666666666, 7777777777, 8888888888);\n}\n";
+    let tup_expected = "fn main() {\n    let t = (\n        1111111111,\n        2222222222,\n        3333333333,\n        4444444444,\n        5555555555,\n        6666666666,\n        7777777777,\n        8888888888,\n    );\n}\n";
+    return check_golden("tuple_breaks", tup, tup_expected);
+}
+
+fn case_generic_assign() -> bool {
+    let src = "fn main() {\n    let v: Vec<i32> = Vec::new();\n    let m: HashMap<String, Vec<i32>> = HashMap::new();\n}\n";
+    return check_fixed("generic_assign", src);
+}
+
+fn case_empty_and_comment_only() -> bool {
+    let e = fmt_format_source("", "test.fer");
+    if !e.ok || format!("{}", e.text) != "" { println!("FAIL empty"); return false; }
+    let c = fmt_format_source("// only a comment\n", "test.fer");
+    if !c.ok || format!("{}", c.text) != "// only a comment\n" { println!("FAIL comment_only"); return false; }
+    let w = fmt_format_source("   \n\n", "test.fer");
+    if !w.ok || format!("{}", w.text) != "" { println!("FAIL whitespace_only"); return false; }
+    println!("PASS empty_and_comment_only");
+    return true;
+}
+
+fn case_ref_of_ref() -> bool {
+    let src = "fn main() {\n    let r = & &x;\n}\n";
+    return check_fixed("ref_of_ref", src);
+}
+
+fn case_inclusive_range() -> bool {
+    let src = "fn main() {\n    for i in 0..=10 {\n        println!(\"{}\", i);\n    }\n}\n";
+    return check_fixed("inclusive_range", src);
+}
+
+fn case_unsafe_blocks() -> bool {
+    let src = "fn main() {\n    let x = unsafe { 40 + 2 };\n    println!(\"{}\", x);\n}\n";
+    let expected = "fn main() {\n    let x = unsafe {\n        40 + 2\n    };\n    println!(\"{}\", x);\n}\n";
+    return check_golden("unsafe_blocks", src, expected);
+}
+
+fn case_rejects() -> bool {
+    let mut ok = true;
+    ok = check_rejects("reject_unterminated_string", "fn main() { let s = \"abc; }") && ok;
+    ok = check_rejects("reject_unbalanced_brace", "fn main() { let x = 1; ") && ok;
+    ok = check_rejects("reject_bad_token", "fn main() { let x = @; }") && ok;
+    ok = check_rejects("reject_unterminated_comment", "fn main() { /* never closed") && ok;
+    ok = check_rejects("reject_garbage", "fn main() { let x = 1 } garbage @@@") && ok;
+    return ok;
+}
+
+// ---------- unified diff cases (Rust src/fmt.rs unit tests) ----------
+
+fn case_diff() -> bool {
+    let mut ok = true;
+    let d0 = fmt_unified_diff("a.fer", "x\n", "x\n");
+    if d0 != "" { println!("FAIL diff_identical"); ok = false; } else { println!("PASS diff_identical"); }
+    let d1 = fmt_unified_diff("a.fer", "a\nb\nc\nd\ne\nf\ng\n", "a\nb\nc\nD\ne\nf\ng\n");
+    if d1 != "--- a.fer\n+++ a.fer\n@@ -1,7 +1,7 @@\n a\n b\n c\n-d\n+D\n e\n f\n g\n" { println!("FAIL diff_single_line"); ok = false; } else { println!("PASS diff_single_line"); }
+    let d2 = fmt_unified_diff("a.fer", "b\nc\n", "a\nb\nc\n");
+    if d2 != "--- a.fer\n+++ a.fer\n@@ -1,2 +1,3 @@\n+a\n b\n c\n" { println!("FAIL diff_insertion"); ok = false; } else { println!("PASS diff_insertion"); }
+    let d3 = fmt_unified_diff("a.fer", "", "a\n");
+    if d3 != "--- a.fer\n+++ a.fer\n@@ -0,0 +1 @@\n+a\n" { println!("FAIL diff_empty_old"); ok = false; } else { println!("PASS diff_empty_old"); }
+    let d4 = fmt_unified_diff("a.fer", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n", "1\nX\n3\n4\n5\n6\n7\n8\n9\n10\n11\nY\n");
+    if !d4.starts_with("--- a.fer\n+++ a.fer\n@@ -1,5 +1,5 @@\n") || !d4.contains("@@ -9,4 +9,4 @@\n") || !d4.contains("-2\n+X\n") || !d4.contains("-12\n+Y\n") { println!("FAIL diff_two_hunks"); ok = false; } else { println!("PASS diff_two_hunks"); }
+    return ok;
+}
+
+// ---------- tree checks ----------
+
+// Collect every `*.fer` file under `dir`, recursively,
+// in sorted order; hidden directories (names starting
+// with `.`), any directory named `target`, and the
+// directories in `skip_dirs` are not descended into.
+fn collect_fer(dir: &str, files: &mut Vec<String>, skip_dirs: &Vec<String>) {
+    match std::fs::read_dir(dir) {
+        Ok(names) => {
+            let mut sorted: Vec<String> = Vec::new();
+            let mut k = 0;
+            while k < names.len() {
+                sorted.push(format!("{}", names[k]));
+                k += 1;
+            }
+            resolve_sort_strings(&mut sorted);
+            let mut i = 0;
+            while i < sorted.len() {
+                let name = format!("{}", sorted[i]);
+                let full = resolve_join(dir, &name);
+                if resolve_dir_exists(&full) {
+                    let mut skip = false;
+                    if name.starts_with(".") || name == "target" {
+                        skip = true;
+                    }
+                    let mut s = 0;
+                    while s < skip_dirs.len() {
+                        if name == skip_dirs[s] {
+                            skip = true;
+                        }
+                        s += 1;
+                    }
+                    if !skip {
+                        collect_fer(&full, files, skip_dirs);
+                    }
+                } else if name.ends_with(".fer") {
+                    files.push(format!("{}", full));
+                }
+                i += 1;
+            }
+        },
+        Err(_e) => {},
+    }
+}
+
+// (passed, failed) over one tree. `canonical == 1`
+// also requires the file on disk to already be in
+// canonical form; otherwise only idempotency is
+// asserted (and the file must still parse).
+fn check_tree(dir: &str, skip_dirs: &Vec<String>, canonical: i32) -> (i32, i32) {
+    let mut files: Vec<String> = Vec::new();
+    collect_fer(dir, &mut files, skip_dirs);
+    let mut passed = 0;
+    let mut failed = 0;
+    let mut i = 0;
+    while i < files.len() {
+        let path = format!("{}", files[i]);
+        let mut src = String::from("");
+        let mut read_ok = true;
+        match std::fs::read_to_string(&path) {
+            Ok(t) => {
+                src = format!("{}", t);
+            },
+            Err(_e) => {
+                read_ok = false;
+            },
+        }
+        if !read_ok {
+            println!("FAIL {}: cannot read", path);
+            failed += 1;
+            i += 1;
+            continue;
+        }
+        let r = fmt_format_source(&src, &path);
+        if !r.ok {
+            let m = format!("{}", r.err_message);
+            println!("FAIL {}: does not format: {} at {}:{}", path, m, r.err_line, r.err_col);
+            failed += 1;
+            i += 1;
+            continue;
+        }
+        let once = format!("{}", r.text);
+        let r2 = fmt_format_source(&once, &path);
+        if !r2.ok {
+            println!("FAIL {}: formatted output does not parse", path);
+            failed += 1;
+            i += 1;
+            continue;
+        }
+        let twice = format!("{}", r2.text);
+        if twice != once {
+            println!("FAIL {}: not idempotent", path);
+            failed += 1;
+            i += 1;
+            continue;
+        }
+        if canonical == 1 && once != src {
+            println!("FAIL {}: not in canonical form", path);
+            failed += 1;
+            i += 1;
+            continue;
+        }
+        passed += 1;
+        i += 1;
+    }
+    return (passed, failed);
+}
+
+fn main() -> i32 {
+    // Optional section selector: `test_fmt golden|hand|diff|trees`.
+    // With no argument every section runs.
+    let args = std::env::args();
+    let mut only = String::from("");
+    if args.len() > 1 {
+        only = format!("{}", args[1]);
+    }
+    let mut passed = 0;
+    let mut failed = 0;
+
+    if only == "" || only == "golden" {
+        println!("== golden ==");
+    if golden_indent() { passed += 1; } else { failed += 1; }
+    if golden_spacing() { passed += 1; } else { failed += 1; }
+    if golden_blank_lines() { passed += 1; } else { failed += 1; }
+    if golden_trailing_commas() { passed += 1; } else { failed += 1; }
+    if golden_line_length() { passed += 1; } else { failed += 1; }
+    if golden_comments() { passed += 1; } else { failed += 1; }
+    if golden_macros() { passed += 1; } else { failed += 1; }
+    if golden_structs_enums() { passed += 1; } else { failed += 1; }
+    if golden_no_reformat() { passed += 1; } else { failed += 1; }
+    if golden_already_formatted() { passed += 1; } else { failed += 1; }
+    }
+    if only == "" || only == "hand" {
+        println!("== hand ==");
+    if case_worked_example() { passed += 1; } else { failed += 1; }
+    if case_type_error_ok() { passed += 1; } else { failed += 1; }
+    if case_array_type_index() { passed += 1; } else { failed += 1; }
+    if case_grouped_expr() { passed += 1; } else { failed += 1; }
+    if case_generic_assign() { passed += 1; } else { failed += 1; }
+    if case_empty_and_comment_only() { passed += 1; } else { failed += 1; }
+    if case_ref_of_ref() { passed += 1; } else { failed += 1; }
+    if case_inclusive_range() { passed += 1; } else { failed += 1; }
+    if case_unsafe_blocks() { passed += 1; } else { failed += 1; }
+    if case_rejects() { passed += 1; } else { failed += 1; }
+    }
+    if only == "" || only == "diff" {
+        println!("== diff ==");
+    if case_diff() { passed += 1; } else { failed += 1; }
+    }
+    if only == "" || only == "trees" {
+        println!("== trees ==");
+
+    let no_skip: Vec<String> = Vec::new();
+    let mut skip_fmt: Vec<String> = Vec::new();
+    skip_fmt.push(String::from("fmt"));
+    let t1 = check_tree("examples", &no_skip, 1);
+    passed += t1.0;
+    failed += t1.1;
+    let t2 = check_tree("tests", &skip_fmt, 1);
+    passed += t2.0;
+    failed += t2.1;
+    let t3 = check_tree("tests/fmt", &no_skip, 0);
+    passed += t3.0;
+    failed += t3.1;
+    let t4 = check_tree("ferra-src-clean", &no_skip, 0);
+    passed += t4.0;
+    failed += t4.1;
+    }
+
+    println!("{} passed, {} failed", passed, failed);
+    if failed > 0 {
+        return 1;
+    }
+    return 0;
+}

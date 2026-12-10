@@ -6674,6 +6674,39 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, ir_ty122, ir_ty123);
         return t;
     }
+    // LSP port (P0): `std::io::read_stdin_line()` calls the
+    // `ferra_read_stdin_line` helper, returning a
+    // `Result<String, String>` box.
+    if name == "std::io::read_stdin_line" {
+        if llen != 0 {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes 0 arguments, got {}", name, llen));
+            return -1;
+        }
+        let t = ir_call_runtime_0(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_read_stdin_line");
+        let ir_ty124 = ir_ty_string(&mut *irt);
+        let ir_ty125 = ir_ty_string(&mut *irt);
+        st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, ir_ty124, ir_ty125);
+        return t;
+    }
+    // LSP port (P0): `std::io::read_stdin_bytes(n)` calls
+    // the `ferra_read_stdin_bytes` helper, returning a
+    // `Result<String, String>` box.
+    if name == "std::io::read_stdin_bytes" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes 1 argument, got {}", name, llen));
+            return -1;
+        }
+        let a0 = p.children[lst + 0];
+        let t0 = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, a0);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_read_stdin_bytes", t0);
+        let ir_ty126 = ir_ty_string(&mut *irt);
+        let ir_ty127 = ir_ty_string(&mut *irt);
+        st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, ir_ty126, ir_ty127);
+        return t;
+    }
     if name == "std::fs::write" || name == "std::fs::write_bytes" {
         if llen != 2 {
             ir_err(&mut *st, &mut *errs, format!("`{}` takes 2 arguments, got {}", name, llen));

@@ -1,0 +1,82 @@
+// hello-server — the example HTTP server (NET.md §3).
+//
+// Binds 127.0.0.1:18080 (loopback only), one thread per
+// connection, one request per connection. Routes (exact path +
+// exact method, query string stripped before matching):
+//   GET /          -> 200, the hello page (HTML)
+//   GET /api/hello -> 200, {"message":"hello, ferra"} (JSON)
+//   GET anything else        -> 404, "not found\n"
+//   non-GET on / or /api/hello -> 405, "method not allowed\n"
+//   non-GET anywhere else    -> 404 (unknown path wins)
+// One `eprintln!` line per request; bind failure is fatal
+// (panic, exit 101); a failed `accept` is logged, not fatal.
+
+fn route(req: &http::Request) -> http::Response {
+    if req.path == "/" {
+        if req.method == "GET" {
+            return http::response_html(
+                String::from(
+                    "<!DOCTYPE html>\n<html>\n<body>\n<h1>hello, ferra</h1>\n</body>\n</html>\n",
+                ),
+            );
+        }
+        return http::response_status(405, String::from("method not allowed\n"));
+    }
+    if req.path == "/api/hello" {
+        if req.method == "GET" {
+            let msg = http::json_escape("hello, ferra");
+            let field = http::json_field("message", &msg);
+            let mut fields: Vec<String> = Vec::new();
+            fields.push(field);
+            let body = http::json_object(fields);
+            return http::response_json(body);
+        }
+        return http::response_status(405, String::from("method not allowed\n"));
+    }
+    return http::response_status(404, String::from("not found\n"));
+}
+
+fn handle_connection(stream: TcpStream) -> i32 {
+    let mut stream = stream;
+    let mut req = http::empty_request();
+    let res = http::read_request(&mut stream, &mut req);
+    match res {
+        Ok(()) => {
+            let resp = route(&req);
+            let status = resp.status;
+            let _ = http::write_response(&mut stream, &resp);
+            eprintln!("{} {} -> {}", req.method, req.path, status);
+            return 0;
+        },
+        Err(e) => {
+            let status = if e == "headers too large" || e == "body too large" {
+                413
+            } else {
+                400
+            };
+            let resp = http::response_status(status, String::from("bad request\n"));
+            let _ = http::write_response(&mut stream, &resp);
+            return 0;
+        },
+    }
+}
+
+fn main() {
+    let listener = match std::net::TcpListener::bind("127.0.0.1:18080") {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("cannot bind: {}", e);
+            panic!("cannot bind address");
+        },
+    };
+    loop {
+        match listener.accept() {
+            Ok(stream) => {
+                let _h = std::thread::spawn(handle_connection, stream);
+            },
+            Err(e) => {
+                eprintln!("accept failed: {}", e);
+            },
+        }
+    }
+}

@@ -1,0 +1,779 @@
+// json/json.fer
+//
+// JSON values, parser and serializer for `ferra lsp`.
+//
+// REPRESENTATION — FLAT ARENA, NOT ENUMS: the Ferra codegen
+// rejects `Vec<Json>` / `Vec<(String, Json)>`, so a JSON
+// document is one flat node table of parallel `Vec`s (the
+// same layout decision as the AST arena):
+//   * `kinds` — node kind (JSON_NULL/BOOL/NUM/STR/ARR/OBJ).
+//   * `nums` — the `i64` payload of NUM nodes.
+//   * `bools` — the payload of BOOL nodes.
+//   * `strs` — the payload of STR nodes, and the keys of OBJ
+//     nodes (a key is an index into this table).
+//   * `cstart` / `clen` — the child list of ARR/OBJ nodes.
+//   * `children` — ARR children are node indices; OBJ children
+//     are PAIRS (key `strs` index, value node index), so an
+//     object with N entries has `clen == N` and 2*N entries in
+//     `children` starting at `cstart`.
+// Insertion order is preserved by the child lists; no HashMap
+// is involved anywhere, so object key order round-trips.
+//
+// NUMBERS ARE `i64` (G08): the Rust server stores `f64`,
+// but Ferra has no floats in codegen, so a JSON number with
+// a fraction or exponent is a parse error, as is a number
+// outside the `i64` range. LSP messages only carry small
+// integers (ids, lines, columns, versions), so this loses
+// nothing the protocol needs.
+//
+// The parser never panics: malformed input yields
+// `ok == false` with `err` set. Duplicate object keys keep
+// the first value and warn on stderr (a client bug).
+
+// ---------- node kinds ----------
+
+pub const JSON_NULL: i32 = 0;
+pub const JSON_BOOL: i32 = 1;
+pub const JSON_NUM: i32 = 2;
+pub const JSON_STR: i32 = 3;
+pub const JSON_ARR: i32 = 4;
+pub const JSON_OBJ: i32 = 5;
+
+// The maximum nesting depth the parser accepts. LSP messages
+// are shallow; anything deeper is treated as malformed rather
+// than risking a stack overflow in the recursive parser.
+pub const JSON_MAX_DEPTH: i32 = 200;
+
+// ---------- the document ----------
+
+// A parsed (or freshly built) JSON document. The arena vecs
+// are built as locals and assembled exactly once; after that
+// the document is read-only. `ok` is false when parsing
+// failed, in which case `err` holds the message and `root`
+// is -1.
+pub struct JsonDoc {
+    kinds: Vec<i32>,
+    nums: Vec<i64>,
+    bools: Vec<bool>,
+    strs: Vec<String>,
+    // Object keys live in their own vec: they used to be
+    // interned into `strs`, but `strs` is indexed by node
+    // index, so a string node allocated after an object was
+    // built overwrote that object's key (a silent misparse:
+    // `json_get` then missed the key). Keys are indexed by
+    // their position in this vec, disjoint from node indices.
+    keys: Vec<String>,
+    cstart: Vec<i32>,
+    clen: Vec<i32>,
+    children: Vec<i32>,
+    ok: bool,
+    root: i32,
+    err: String,
+}
+
+// Assemble a document from arena vecs built by the caller.
+// The vecs are moved in; the document is the single owner.
+pub fn json_assemble(kinds: Vec<i32>, nums: Vec<i64>, bools: Vec<bool>, strs: Vec<String>, keys: Vec<String>, cstart: Vec<i32>, clen: Vec<i32>, children: Vec<i32>, ok: bool, root: i32, err: String) -> JsonDoc {
+    return JsonDoc { kinds: kinds, nums: nums, bools: bools, strs: strs, keys: keys, cstart: cstart, clen: clen, children: children, ok: ok, root: root, err: err };
+}
+
+// ---------- builders ----------
+//
+// Every builder appends one slot to each of the six node vecs
+// (so the tables stay parallel) and returns the new node
+// index. The vecs are plain locals threaded as `&mut`
+// parameters, exactly like the parser threads its arena.
+
+// Push the common slots for one node; returns its index.
+fn json_b_slot(kinds: &mut Vec<i32>, nums: &mut Vec<i64>, bools: &mut Vec<bool>, strs: &mut Vec<String>, cstart: &mut Vec<i32>, clen: &mut Vec<i32>, kind: i32) -> i32 {
+    let idx = kinds.len();
+    kinds.push(kind);
+    nums.push(0);
+    bools.push(false);
+    strs.push(String::from(""));
+    cstart.push(-1);
+    clen.push(0);
+    return idx;
+}
+
+pub fn json_b_null(kinds: &mut Vec<i32>, nums: &mut Vec<i64>, bools: &mut Vec<bool>, strs: &mut Vec<String>, cstart: &mut Vec<i32>, clen: &mut Vec<i32>, children: &mut Vec<i32>) -> i32 {
+    let idx = json_b_slot(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, JSON_NULL);
+    return idx;
+}
+
+pub fn json_b_bool(kinds: &mut Vec<i32>, nums: &mut Vec<i64>, bools: &mut Vec<bool>, strs: &mut Vec<String>, cstart: &mut Vec<i32>, clen: &mut Vec<i32>, children: &mut Vec<i32>, b: bool) -> i32 {
+    let idx = json_b_slot(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, JSON_BOOL);
+    bools[idx] = b;
+    return idx;
+}
+
+pub fn json_b_num(kinds: &mut Vec<i32>, nums: &mut Vec<i64>, bools: &mut Vec<bool>, strs: &mut Vec<String>, cstart: &mut Vec<i32>, clen: &mut Vec<i32>, children: &mut Vec<i32>, n: i64) -> i32 {
+    let idx = json_b_slot(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, JSON_NUM);
+    nums[idx] = n;
+    return idx;
+}
+
+pub fn json_b_str(kinds: &mut Vec<i32>, nums: &mut Vec<i64>, bools: &mut Vec<bool>, strs: &mut Vec<String>, cstart: &mut Vec<i32>, clen: &mut Vec<i32>, children: &mut Vec<i32>, s: &str) -> i32 {
+    let idx = json_b_slot(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, JSON_STR);
+    strs[idx] = format!("{}", s);
+    return idx;
+}
+
+// An array from already-built element nodes, in order.
+pub fn json_b_arr(kinds: &mut Vec<i32>, nums: &mut Vec<i64>, bools: &mut Vec<bool>, strs: &mut Vec<String>, cstart: &mut Vec<i32>, clen: &mut Vec<i32>, children: &mut Vec<i32>, elems: &Vec<i32>) -> i32 {
+    let idx = json_b_slot(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, JSON_ARR);
+    let start = children.len();
+    let mut i = 0;
+    while i < elems.len() {
+        children.push(elems[i]);
+        i += 1;
+    }
+    cstart[idx] = start;
+    clen[idx] = elems.len();
+    return idx;
+}
+
+// An object from parallel key/value vecs, in order. Keys are
+// interned into `keystore` (NOT `strs` — see the `JsonDoc`
+// comment); duplicate keys are the caller's
+// problem (the parser keeps the first).
+pub fn json_b_obj(kinds: &mut Vec<i32>, nums: &mut Vec<i64>, bools: &mut Vec<bool>, strs: &mut Vec<String>, cstart: &mut Vec<i32>, clen: &mut Vec<i32>, children: &mut Vec<i32>, keystore: &mut Vec<String>, keys: &Vec<String>, vals: &Vec<i32>) -> i32 {
+    let idx = json_b_slot(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, JSON_OBJ);
+    let start = children.len();
+    let mut i = 0;
+    while i < keys.len() {
+        let k = format!("{}", keys[i]);
+        keystore.push(k);
+        let kidx = keystore.len() - 1;
+        children.push(kidx);
+        children.push(vals[i]);
+        i += 1;
+    }
+    cstart[idx] = start;
+    clen[idx] = keys.len();
+    return idx;
+}
+
+// ---------- accessors ----------
+
+pub fn json_kind(doc: &JsonDoc, node: i32) -> i32 {
+    if node < 0 || node >= doc.kinds.len() {
+        return -1;
+    }
+    return doc.kinds[node];
+}
+
+pub fn json_num(doc: &JsonDoc, node: i32) -> i64 {
+    if node < 0 || node >= doc.kinds.len() {
+        return 0;
+    }
+    if doc.kinds[node] != JSON_NUM {
+        return 0;
+    }
+    return doc.nums[node];
+}
+
+pub fn json_bool(doc: &JsonDoc, node: i32) -> bool {
+    if node < 0 || node >= doc.kinds.len() {
+        return false;
+    }
+    if doc.kinds[node] != JSON_BOOL {
+        return false;
+    }
+    return doc.bools[node];
+}
+
+// A copy of the string payload ("" when the node is not a
+// string). Callers check `json_kind` first when "" is
+// ambiguous.
+pub fn json_str(doc: &JsonDoc, node: i32) -> String {
+    if node < 0 || node >= doc.kinds.len() {
+        return String::from("");
+    }
+    if doc.kinds[node] != JSON_STR {
+        return String::from("");
+    }
+    return format!("{}", doc.strs[node]);
+}
+
+pub fn json_arr_len(doc: &JsonDoc, node: i32) -> i32 {
+    if node < 0 || node >= doc.kinds.len() {
+        return -1;
+    }
+    if doc.kinds[node] != JSON_ARR {
+        return -1;
+    }
+    return doc.clen[node];
+}
+
+pub fn json_arr_at(doc: &JsonDoc, node: i32, i: i32) -> i32 {
+    if node < 0 || node >= doc.kinds.len() {
+        return -1;
+    }
+    if doc.kinds[node] != JSON_ARR {
+        return -1;
+    }
+    if i < 0 || i >= doc.clen[node] {
+        return -1;
+    }
+    return doc.children[doc.cstart[node] + i];
+}
+
+// The value node for `key` in an object, or -1 when the node
+// is not an object or the key is absent. First match wins.
+pub fn json_get(doc: &JsonDoc, node: i32, key: &str) -> i32 {
+    if node < 0 || node >= doc.kinds.len() {
+        return -1;
+    }
+    if doc.kinds[node] != JSON_OBJ {
+        return -1;
+    }
+    let mut i = 0;
+    while i < doc.clen[node] {
+        let kidx = doc.children[doc.cstart[node] + i * 2];
+        if doc.keys[kidx] == key {
+            return doc.children[doc.cstart[node] + i * 2 + 1];
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// ---------- serializer ----------
+
+// The escaped form of a string, including the quotes.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::from("\"");
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == '"' {
+            out.push_str("\\\"");
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else if c == '\n' {
+            out.push_str("\\n");
+        } else if c == '\r' {
+            out.push_str("\\r");
+        } else if c == '\t' {
+            out.push_str("\\t");
+        } else if (c as i32) == 8 {
+            out.push_str("\\b");
+        } else if (c as i32) == 12 {
+            out.push_str("\\f");
+        } else if (c as i32) < 32 {
+            out.push_str("\\u00");
+            out.push_str(&json_hex2(c as i32));
+        } else {
+            // Raw bytes pass through unchanged (Ferra strings
+            // are byte buffers; a multi-byte UTF-8 sequence is
+            // copied byte by byte).
+            out.push(c);
+        }
+        i += 1;
+    }
+    out.push('"');
+    return out;
+}
+
+// Two lowercase hex digits for a byte value 0..255.
+fn json_hex2(v: i32) -> String {
+    let mut out = String::from("");
+    out.push(json_hex_digit(v / 16));
+    out.push(json_hex_digit(v % 16));
+    return out;
+}
+
+fn json_hex_digit(d: i32) -> char {
+    if d < 10 {
+        return (48 + d) as char;
+    }
+    return (87 + d) as char;
+}
+
+// Compact JSON for the subtree at `node` (no whitespace).
+pub fn json_serialize(doc: &JsonDoc, node: i32) -> String {
+    if node < 0 || node >= doc.kinds.len() {
+        return String::from("null");
+    }
+    let kind = doc.kinds[node];
+    if kind == JSON_NULL {
+        return String::from("null");
+    }
+    if kind == JSON_BOOL {
+        if doc.bools[node] {
+            return String::from("true");
+        }
+        return String::from("false");
+    }
+    if kind == JSON_NUM {
+        return format!("{}", doc.nums[node]);
+    }
+    if kind == JSON_STR {
+        let s = format!("{}", doc.strs[node]);
+        return json_escape(&s);
+    }
+    if kind == JSON_ARR {
+        let mut out = String::from("[");
+        let mut i = 0;
+        while i < doc.clen[node] {
+            if i > 0 {
+                out.push(',');
+            }
+            let child = doc.children[doc.cstart[node] + i];
+            let cs = json_serialize(doc, child);
+            out.push_str(&cs);
+            i += 1;
+        }
+        out.push(']');
+        return out;
+    }
+    if kind == JSON_OBJ {
+        let mut out = String::from("{");
+        let mut i = 0;
+        while i < doc.clen[node] {
+            if i > 0 {
+                out.push(',');
+            }
+            let kidx = doc.children[doc.cstart[node] + i * 2];
+            let k = format!("{}", doc.keys[kidx]);
+            let ke = json_escape(&k);
+            out.push_str(&ke);
+            out.push(':');
+            let vnode = doc.children[doc.cstart[node] + i * 2 + 1];
+            let vs = json_serialize(doc, vnode);
+            out.push_str(&vs);
+            i += 1;
+        }
+        out.push('}');
+        return out;
+    }
+    return String::from("null");
+}
+
+// ---------- parser ----------
+
+// Parse one JSON document. Never panics: on malformed input
+// the returned doc has `ok == false` and `err` set.
+pub fn json_parse(text: &str) -> JsonDoc {
+    let mut kinds: Vec<i32> = Vec::new();
+    let mut nums: Vec<i64> = Vec::new();
+    let mut bools: Vec<bool> = Vec::new();
+    let mut strs: Vec<String> = Vec::new();
+    let mut keystore: Vec<String> = Vec::new();
+    let mut cstart: Vec<i32> = Vec::new();
+    let mut clen: Vec<i32> = Vec::new();
+    let mut children: Vec<i32> = Vec::new();
+    let mut pos: Vec<i32> = Vec::new();
+    pos.push(0);
+    let mut em: Vec<String> = Vec::new();
+    em.push(String::from(""));
+    json_p_ws(text, &mut pos);
+    let root = json_p_value(text, &mut pos, &mut em, &mut kinds, &mut nums, &mut bools, &mut strs, &mut keystore, &mut cstart, &mut clen, &mut children, 0);
+    if em[0] == "" && root >= 0 {
+        json_p_ws(text, &mut pos);
+        if pos[0] != text.len() {
+            em[0] = String::from("trailing characters after JSON value");
+        }
+    }
+    let ok = em[0] == "" && root >= 0;
+    let err = format!("{}", em[0]);
+    return json_assemble(kinds, nums, bools, strs, keystore, cstart, clen, children, ok, root, err);
+}
+
+fn json_p_ws(text: &str, pos: &mut Vec<i32>) {
+    while pos[0] < text.len() {
+        let c = text[pos[0]];
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            pos[0] = pos[0] + 1;
+        } else {
+            return;
+        }
+    }
+}
+
+fn json_p_fail(em: &mut Vec<String>, msg: &str) {
+    if em[0] == "" {
+        em[0] = format!("{}", msg);
+    }
+}
+
+// Parse a value at the cursor; returns the node index or -1.
+fn json_p_value(text: &str, pos: &mut Vec<i32>, em: &mut Vec<String>, kinds: &mut Vec<i32>, nums: &mut Vec<i64>, bools: &mut Vec<bool>, strs: &mut Vec<String>, keystore: &mut Vec<String>, cstart: &mut Vec<i32>, clen: &mut Vec<i32>, children: &mut Vec<i32>, depth: i32) -> i32 {
+    if depth > JSON_MAX_DEPTH {
+        json_p_fail(&mut *em, "JSON nesting too deep");
+        return -1;
+    }
+    if pos[0] >= text.len() {
+        json_p_fail(&mut *em, "unexpected end of JSON input");
+        return -1;
+    }
+    let c = text[pos[0]];
+    if c == '{' {
+        return json_p_object(text, &mut *pos, &mut *em, &mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *keystore, &mut *cstart, &mut *clen, &mut *children, depth);
+    }
+    if c == '[' {
+        return json_p_array(text, &mut *pos, &mut *em, &mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *keystore, &mut *cstart, &mut *clen, &mut *children, depth);
+    }
+    if c == '"' {
+        let s = json_p_string(text, &mut *pos, &mut *em);
+        if em[0] != "" {
+            return -1;
+        }
+        return json_b_str(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, &mut *children, &s);
+    }
+    if c == 't' {
+        if json_p_lit(text, &mut *pos, "true") {
+            return json_b_bool(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, &mut *children, true);
+        }
+        json_p_fail(&mut *em, "invalid literal");
+        return -1;
+    }
+    if c == 'f' {
+        if json_p_lit(text, &mut *pos, "false") {
+            return json_b_bool(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, &mut *children, false);
+        }
+        json_p_fail(&mut *em, "invalid literal");
+        return -1;
+    }
+    if c == 'n' {
+        if json_p_lit(text, &mut *pos, "null") {
+            return json_b_null(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, &mut *children);
+        }
+        json_p_fail(&mut *em, "invalid literal");
+        return -1;
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        return json_p_number(text, &mut *pos, &mut *em, &mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, &mut *children);
+    }
+    json_p_fail(&mut *em, "unexpected character in JSON input");
+    return -1;
+}
+
+// Consume the literal `lit` at the cursor; false when the
+// input does not match.
+fn json_p_lit(text: &str, pos: &mut Vec<i32>, lit: &str) -> bool {
+    let mut i = 0;
+    while i < lit.len() {
+        if pos[0] + i >= text.len() {
+            return false;
+        }
+        if text[pos[0] + i] != lit[i] {
+            return false;
+        }
+        i += 1;
+    }
+    pos[0] = pos[0] + lit.len();
+    return true;
+}
+
+// Parse a string at the cursor (which must be `"`); returns
+// the decoded string. Handles `\" \\ \/ \b \f \n \r \t` and
+// `\uXXXX` including surrogate pairs. Raw bytes (including
+// multi-byte UTF-8) are copied through unchanged.
+fn json_p_string(text: &str, pos: &mut Vec<i32>, em: &mut Vec<String>) -> String {
+    // Single-exit style: the borrow checker is
+    // flow-insensitive about moves, so `out` is returned
+    // exactly once at the end; every error path sets `stop`
+    // instead of returning early.
+    let mut out = String::from("");
+    pos[0] = pos[0] + 1;
+    let mut done = false;
+    let mut stop = false;
+    while pos[0] < text.len() && !done && !stop {
+        let c = text[pos[0]];
+        if c == '"' {
+            pos[0] = pos[0] + 1;
+            done = true;
+        } else if c == '\\' {
+            pos[0] = pos[0] + 1;
+            if pos[0] >= text.len() {
+                stop = true;
+            } else {
+                let e = text[pos[0]];
+                if e == '"' {
+                    out.push('"');
+                    pos[0] = pos[0] + 1;
+                } else if e == '\\' {
+                    out.push('\\');
+                    pos[0] = pos[0] + 1;
+                } else if e == '/' {
+                    out.push('/');
+                    pos[0] = pos[0] + 1;
+                } else if e == 'b' {
+                    out.push(8 as char);
+                    pos[0] = pos[0] + 1;
+                } else if e == 'f' {
+                    out.push(12 as char);
+                    pos[0] = pos[0] + 1;
+                } else if e == 'n' {
+                    out.push('\n');
+                    pos[0] = pos[0] + 1;
+                } else if e == 'r' {
+                    out.push('\r');
+                    pos[0] = pos[0] + 1;
+                } else if e == 't' {
+                    out.push('\t');
+                    pos[0] = pos[0] + 1;
+                } else if e == 'u' {
+                    pos[0] = pos[0] + 1;
+                    let cp = json_p_hex4(text, &mut *pos, &mut *em);
+                    if em[0] != "" {
+                        stop = true;
+                    } else if cp >= 55296 && cp <= 56319 {
+                        // High surrogate: a `\uDC00-\uDFFF`
+                        // escape must follow.
+                        if pos[0] + 1 < text.len() && text[pos[0]] == '\\' && text[pos[0] + 1] == 'u' {
+                            pos[0] = pos[0] + 2;
+                            let lo = json_p_hex4(text, &mut *pos, &mut *em);
+                            if em[0] != "" {
+                                stop = true;
+                            } else if lo < 56320 || lo > 57343 {
+                                json_p_fail(&mut *em, "invalid low surrogate in \\u escape");
+                                stop = true;
+                            } else {
+                                let full = 65536 + (cp - 55296) * 1024 + (lo - 56320);
+                                let enc = json_utf8_encode(full);
+                                out.push_str(&enc);
+                            }
+                        } else {
+                            json_p_fail(&mut *em, "unpaired high surrogate in \\u escape");
+                            stop = true;
+                        }
+                    } else if cp >= 56320 && cp <= 57343 {
+                        json_p_fail(&mut *em, "unpaired low surrogate in \\u escape");
+                        stop = true;
+                    } else {
+                        let enc = json_utf8_encode(cp);
+                        out.push_str(&enc);
+                    }
+                } else {
+                    json_p_fail(&mut *em, "invalid escape in JSON string");
+                    stop = true;
+                }
+            }
+        } else {
+            if (c as i32) < 32 {
+                json_p_fail(&mut *em, "control character in JSON string");
+                stop = true;
+            } else {
+                out.push(c);
+                pos[0] = pos[0] + 1;
+            }
+        }
+    }
+    if !done && em[0] == "" {
+        json_p_fail(&mut *em, "unterminated JSON string");
+    }
+    return out;
+}
+
+// Four hex digits at the cursor; -1 on failure (with `em` set).
+fn json_p_hex4(text: &str, pos: &mut Vec<i32>, em: &mut Vec<String>) -> i32 {
+    let mut v = 0;
+    let mut i = 0;
+    while i < 4 {
+        if pos[0] >= text.len() {
+            json_p_fail(&mut *em, "truncated \\u escape in JSON string");
+            return -1;
+        }
+        let c = text[pos[0]];
+        let mut d = -1;
+        if c >= '0' && c <= '9' {
+            d = c as i32 - 48;
+        } else if c >= 'a' && c <= 'f' {
+            d = c as i32 - 87;
+        } else if c >= 'A' && c <= 'F' {
+            d = c as i32 - 55;
+        }
+        if d < 0 {
+            json_p_fail(&mut *em, "invalid hex digit in \\u escape");
+            return -1;
+        }
+        v = v * 16 + d;
+        pos[0] = pos[0] + 1;
+        i += 1;
+    }
+    return v;
+}
+
+// The UTF-8 encoding of one code point (0..0x10FFFF) as a
+// String. Ferra `char` is a byte at runtime, so each byte of
+// the encoding is pushed as its own char.
+pub fn json_utf8_encode(cp: i32) -> String {
+    let mut out = String::from("");
+    if cp < 128 {
+        out.push(cp as char);
+    } else if cp < 2048 {
+        out.push((192 + cp / 64) as char);
+        out.push((128 + cp % 64) as char);
+    } else if cp < 65536 {
+        out.push((224 + cp / 4096) as char);
+        out.push((128 + (cp / 64) % 64) as char);
+        out.push((128 + cp % 64) as char);
+    } else {
+        out.push((240 + cp / 262144) as char);
+        out.push((128 + (cp / 4096) % 64) as char);
+        out.push((128 + (cp / 64) % 64) as char);
+        out.push((128 + cp % 64) as char);
+    }
+    return out;
+}
+
+// Parse an integer at the cursor; fractions, exponents and
+// out-of-range values are errors (numbers are `i64`).
+fn json_p_number(text: &str, pos: &mut Vec<i32>, em: &mut Vec<String>, kinds: &mut Vec<i32>, nums: &mut Vec<i64>, bools: &mut Vec<bool>, strs: &mut Vec<String>, cstart: &mut Vec<i32>, clen: &mut Vec<i32>, children: &mut Vec<i32>) -> i32 {
+    let mut neg = false;
+    if pos[0] < text.len() && text[pos[0]] == '-' {
+        neg = true;
+        pos[0] = pos[0] + 1;
+    }
+    if pos[0] >= text.len() || text[pos[0]] < '0' || text[pos[0]] > '9' {
+        json_p_fail(&mut *em, "invalid JSON number");
+        return -1;
+    }
+    // No leading zeros (`01` is not a JSON number).
+    if text[pos[0]] == '0' && pos[0] + 1 < text.len() && text[pos[0] + 1] >= '0' && text[pos[0] + 1] <= '9' {
+        json_p_fail(&mut *em, "invalid JSON number");
+        return -1;
+    }
+    let dstart = pos[0];
+    let mut acc: i64 = 0;
+    let mut overflow = false;
+    while pos[0] < text.len() && text[pos[0]] >= '0' && text[pos[0]] <= '9' {
+        let d = text[pos[0]] as i64 - 48;
+        if acc > 922337203685477580 {
+            overflow = true;
+        } else {
+            acc = acc * 10 + d;
+            if acc < 0 {
+                overflow = true;
+            }
+        }
+        pos[0] = pos[0] + 1;
+    }
+    if pos[0] < text.len() && (text[pos[0]] == '.' || text[pos[0]] == 'e' || text[pos[0]] == 'E') {
+        json_p_fail(&mut *em, "non-integer JSON number");
+        return -1;
+    }
+    if overflow {
+        // Exactly one magnitude overflows `i64` without being
+        // out of range: -9223372036854775808.
+        let mut digits = String::from("");
+        let mut i = dstart;
+        while i < pos[0] {
+            digits.push(text[i]);
+            i += 1;
+        }
+        if neg && digits == "9223372036854775808" {
+            let imax: i64 = 9223372036854775807;
+            let zero: i64 = 0;
+            let minv: i64 = zero - imax - 1;
+            return json_b_num(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, &mut *children, minv);
+        }
+        json_p_fail(&mut *em, "JSON number out of range");
+        return -1;
+    }
+    let mut v = acc;
+    if neg {
+        let zero: i64 = 0;
+        v = zero - acc;
+    }
+    return json_b_num(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, &mut *children, v);
+}
+
+// Parse an array at the cursor (which must be `[`).
+fn json_p_array(text: &str, pos: &mut Vec<i32>, em: &mut Vec<String>, kinds: &mut Vec<i32>, nums: &mut Vec<i64>, bools: &mut Vec<bool>, strs: &mut Vec<String>, keystore: &mut Vec<String>, cstart: &mut Vec<i32>, clen: &mut Vec<i32>, children: &mut Vec<i32>, depth: i32) -> i32 {
+    pos[0] = pos[0] + 1;
+    let mut elems: Vec<i32> = Vec::new();
+    json_p_ws(text, &mut *pos);
+    if pos[0] < text.len() && text[pos[0]] == ']' {
+        pos[0] = pos[0] + 1;
+        return json_b_arr(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, &mut *children, &elems);
+    }
+    loop {
+        json_p_ws(text, &mut *pos);
+        let v = json_p_value(text, &mut *pos, &mut *em, &mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *keystore, &mut *cstart, &mut *clen, &mut *children, depth + 1);
+        if em[0] != "" {
+            return -1;
+        }
+        elems.push(v);
+        json_p_ws(text, &mut *pos);
+        if pos[0] >= text.len() {
+            break;
+        }
+        if text[pos[0]] == ',' {
+            pos[0] = pos[0] + 1;
+            continue;
+        }
+        if text[pos[0]] == ']' {
+            pos[0] = pos[0] + 1;
+            return json_b_arr(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, &mut *children, &elems);
+        }
+        break;
+    }
+    json_p_fail(&mut *em, "expected ',' or ']' in JSON array");
+    return -1;
+}
+
+// Parse an object at the cursor (which must be `{`).
+// Duplicate keys keep the first value and warn on stderr.
+fn json_p_object(text: &str, pos: &mut Vec<i32>, em: &mut Vec<String>, kinds: &mut Vec<i32>, nums: &mut Vec<i64>, bools: &mut Vec<bool>, strs: &mut Vec<String>, keystore: &mut Vec<String>, cstart: &mut Vec<i32>, clen: &mut Vec<i32>, children: &mut Vec<i32>, depth: i32) -> i32 {
+    pos[0] = pos[0] + 1;
+    let mut keys: Vec<String> = Vec::new();
+    let mut vals: Vec<i32> = Vec::new();
+    json_p_ws(text, &mut *pos);
+    if pos[0] < text.len() && text[pos[0]] == '}' {
+        pos[0] = pos[0] + 1;
+        return json_b_obj(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, &mut *children, &mut *keystore, &keys, &vals);
+    }
+    loop {
+        json_p_ws(text, &mut *pos);
+        if pos[0] >= text.len() || text[pos[0]] != '"' {
+            break;
+        }
+        let key = json_p_string(text, &mut *pos, &mut *em);
+        if em[0] != "" {
+            return -1;
+        }
+        json_p_ws(text, &mut *pos);
+        if pos[0] >= text.len() || text[pos[0]] != ':' {
+            break;
+        }
+        pos[0] = pos[0] + 1;
+        json_p_ws(text, &mut *pos);
+        let v = json_p_value(text, &mut *pos, &mut *em, &mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *keystore, &mut *cstart, &mut *clen, &mut *children, depth + 1);
+        if em[0] != "" {
+            return -1;
+        }
+        let mut dup = false;
+        let mut i = 0;
+        while i < keys.len() {
+            if keys[i] == key {
+                dup = true;
+            }
+            i += 1;
+        }
+        if dup {
+            eprintln!("warning: duplicate key `{}` in JSON object; keeping the first", key);
+        } else {
+            keys.push(key);
+            vals.push(v);
+        }
+        json_p_ws(text, &mut *pos);
+        if pos[0] >= text.len() {
+            break;
+        }
+        if text[pos[0]] == ',' {
+            pos[0] = pos[0] + 1;
+            continue;
+        }
+        if text[pos[0]] == '}' {
+            pos[0] = pos[0] + 1;
+            return json_b_obj(&mut *kinds, &mut *nums, &mut *bools, &mut *strs, &mut *cstart, &mut *clen, &mut *children, &mut *keystore, &keys, &vals);
+        }
+        break;
+    }
+    json_p_fail(&mut *em, "expected ',' or '}' in JSON object");
+    return -1;
+}

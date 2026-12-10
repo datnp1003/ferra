@@ -316,6 +316,18 @@ Full design: `V2.0.md`. A **package** is a directory with a `ferra.toml` manifes
     - `tx.send(v)` blocks when the channel is full and moves `v` into the channel; `rx.recv() -> Option<T>` blocks when the channel is empty and returns `Some(v)`, or `None` once all senders have dropped and the channel is drained. `tx.clone()` returns another `Sender<T>`; `Receiver` cannot be cloned. `Sender` and `Receiver` are `Move` (not `Copy`); `Sender` is `Send` when `T` is `Send`, neither is `Sync`.
     - Close semantics: dropping the `Receiver` closes the channel — a later `send` panics (`send on closed channel`, exit 101). Dropping all `Sender`s makes a drained `recv` return `None`. Sender/receiver handles may be held in structs and drop with them, but they may not cross a thread boundary (multi-slot).
     - Not in v1.3: unbounded channels, `try_send`/`try_recv`, `select`, channels of borrowed/multi-slot values, destructuring-free field moves out of tuples (use `let (tx, rx) = ...`).
+  - Networking (NET.md §1, Linux-only v1; see NET.md for the full design):
+    - `std::net::TcpListener::bind(addr: &str) -> Result<TcpListener, String>` — binds and listens (backlog 128); `listener.accept() -> Result<TcpStream, String>` blocks until a connection arrives.
+    - `std::net::TcpStream::connect(addr: &str) -> Result<TcpStream, String>`; `stream.read_up_to(max: i32) -> Result<Vec<u8>, String>` reads once (empty `Vec` = EOF; `max <= 0` is `Err("invalid read size")`); `stream.write_all(bytes) -> Result<(), String>` and `stream.write_all_str(s: &str) -> Result<(), String>` loop internally until all bytes are written.
+    - `std::net::UdpSocket::bind(addr: &str) -> Result<UdpSocket, String>`; `sock.send_to(bytes, addr: &str) -> Result<i32, String>`; `sock.recv_from(max: i32) -> Result<(Vec<u8>, String), String>` returns the datagram and the sender as `"a.b.c.d:port"` (a datagram longer than `max` is truncated).
+    - `String::from_utf8(bytes: Vec<u8>) -> Result<String, String>` — full UTF-8 validation (`Err("invalid utf-8")` on overlong forms, surrogates, or code points above U+10FFFF).
+    - Addresses are literal IPv4 `"a.b.c.d:port"` only, plus `"localhost"` for 127.0.0.1 — no DNS, no IPv6. All three socket types are `Move`, single-slot heap-box handles (the fd closes on drop), `Send` (usable as a `spawn` argument), not `Sync`/`Copy`. Errors are fixed `Result<String>` messages (`"invalid address"`, `"cannot bind address"`, `"cannot connect"`, `"accept failed"`, `"read failed"`, `"write failed"`, `"send failed"`, `"recv failed"`). Runtime: raw `socket`/`connect`/`accept`/`sendto`/`recvfrom`/`bind`/`listen`/`read`/`write`/`close` syscalls, no libc, in both emitters; SIGPIPE is ignored in `_start` so a write to a closed socket returns `Err("write failed")` instead of killing the process. `std::net` is a compile error on Windows and macOS in v1.
+    - Not in v1: `shutdown`, `try_clone`, timeouts, non-blocking mode, `local_addr`, DNS, IPv6, TLS.
+  - HTTP library (NET.md §2 + §3, 2026-12-10, unreleased) — a Ferra package, not a compiler builtin (`packages/http/`, with the example server in `packages/hello-server/`):
+    - `Request` / `Response` structs (`HashMap<String, String>` headers, lower-cased keys); `http::empty_request() -> Request`; `http::read_request(stream: &mut TcpStream, req: &mut Request) -> Result<(), String>` (8 KiB header cap, 1 MiB body cap → 413, chunked → 400) and the string-level `http::parse_request(raw: &str, req: &mut Request) -> Result<(), String>` (same caps and error strings); `http::write_response(stream: &mut TcpStream, resp: &Response)` emits one `String` with fixed header order, always `Content-Length` + `Connection: close`. Response constructors are free functions (`http::response_text` / `response_html` / `response_json` / `response_status`) — associated functions do not exist in v1.0. Minimal JSON: fragment-composing encode helpers (`json_escape`, `json_int`, `json_bool`, `json_field`, `json_object`, `json_array`) + flat-object-only `json_get_string` / `json_get_int` (i32 only). Routing is a hand-written `if`/`else` chain; threading is one thread per connection; handlers are stateless in v1.
+    - The out-parameter shape (`read_request` / `parse_request` taking `&mut Request`) is as-built: user structs cannot be `Result` payloads in codegen v0.1 (see NET.md §7 Q12). String range slicing (`&s[a..b]`) does not compile (NET.md §7 Q9); `mut` parameters do not parse (Q11); never take `&` of a struct field (Q13).
+    - Example server: binds `127.0.0.1:18080`; `GET /` → 200 HTML (166 bytes total), `GET /api/hello` → 200 JSON `{"message":"hello, ferra"}` (116 bytes), unknown path → 404 (116 bytes), wrong method on a known path → 405 (134 bytes); golden files in `packages/hello-server/golden/`.
+    - Not in v1: TLS, WebSocket, HTTP/2, chunked transfer encoding, keep-alive, DNS, IPv6, timeouts, static files, full JSON, router/middleware, Windows/macOS. The §5.2 smoke gate (NET.md §7 Q15 + Q16) was blocked under both emitters by pre-existing compiler bugs — concurrent heap allocation in spawned threads corrupted memory — and was fixed on 2026-12-10 (allocator lock: `ferra_alloc`/`ferra_free` under a futex lock in the direct emitter; the asm emitter now uses the same `ferra_alloc` instead of libc `malloc`; the Ferra-written compiler ported the same lock the same day, `ferra-src-clean/codegen_runtime.fer`, re-bootstrapped with port-stage2 vs port-stage3 byte-identical); the smoke test runs un-ignored in both emitters, while the hello-server `curl` tests (sequential requests, external client) pass reliably.
   - String indexing: `s[i]` returns the `i`-th byte as a `char` (bounds-checked; multi-byte UTF-8 characters yield individual bytes, not a `char`). `&String` coerces to `&str`. Assigning to a byte of a `String`/`&str` is a compile error.
   - String building and methods (B0b, see below).
 
@@ -450,10 +462,28 @@ Full design: `V2.0.md`. A **package** is a directory with a `ferra.toml` manifes
   host (`cargo test` 338/338), but no binary has been executed
   on a real Mac — execution is unverified and is Dat's manual
   step (WINDOWS-MACOS.md §7.5). Known v1 limits: no
-  `macos-aarch64`, no `__unwind_info`, `create_dir_all` /
+  `__unwind_info`, `create_dir_all` /
   `read_dir` / `current_dir` return `Err` on macOS, ad-hoc
   code signature not yet validated with `codesign --verify`.
   See WINDOWS-MACOS.md §2.5.
+- Fourth target (2026-12-10): **macOS aarch64, Mach-O**
+  (`--target macos-aarch64`; default output bare `<stem>`,
+  Apple Silicon only). The internal ABI is AAPCS64 (args in
+  `x0`–`x7`, hidden struct-return out-pointer in `x8`, SP
+  16-byte aligned, no red zone, `x18` reserved); OS calls go
+  through 12-byte `adrp`/`ldr`/`br` dyld lazy-bind stubs to
+  libSystem (same 21 imports as Intel). **Structural
+  verification only:** the Mach-O arm64 writer
+  (`src/arm64_macho.rs`, 16 KiB pages, `LC_BUILD_VERSION`
+  min 11.0, deterministic `LC_UUID`, CodeDirectory `0x20400`
+  ad-hoc signature) and Rust structural tests pass on the
+  Linux host, but no binary has been executed on a real Mac —
+  execution is unverified and is Dat's manual step
+  (WINDOWS-MACOS.md §7.7). Linux stays the primary target.
+  Known v1 limits: no `__unwind_info`, `create_dir_all` /
+  `read_dir` / `current_dir` return `Err` on macOS, ad-hoc
+  code signature not yet validated with `codesign --verify`.
+  See WINDOWS-MACOS.md §2.6.
 - Calling convention: arguments in `rdi, rsi, rdx, rcx, r8, r9`, the rest on the stack; return value in `rax`.
 - Small structs (<= 16 bytes) may be passed in registers under System V; larger structs are passed by pointer.
 - `main` is the entry point; the compiler generates `_start` itself, calls `main`, then exits via syscall.
@@ -517,6 +547,17 @@ fixtures in `tests/packages/`. What is still missing is listed
 in V2.0.md §11 (registry/git dependencies, features, publish,
 incremental compilation, project support in the Ferra-written
 compiler).
+
+**Next (unreleased):**
+Networking (`std::net`, NET.md §1): `TcpListener` / `TcpStream` /
+`UdpSocket` as `Move`, single-slot, `Send` heap-box handles over raw
+Linux syscalls, plus `String::from_utf8` with full UTF-8 validation.
+Linux-only in v1 — a program using `std::net` fails to build for
+Windows or macOS. The HTTP library and example server (NET.md §2 +
+§3) are also done: `packages/http/` + `packages/hello-server/`
+(127.0.0.1:18080, byte-exact `curl -i` responses). What is still
+missing is listed in NET.md §7 — including the blocked
+smoke-parity gates under both emitters (Q15 + Q16).
 
 ## 11. Branding
 

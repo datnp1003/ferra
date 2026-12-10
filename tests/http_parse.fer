@@ -1,0 +1,133 @@
+// NET.md §5.2: pure parser tests, no sockets. `parse_request`
+// is fed hand-built request strings; the parsed fields and the
+// error strings are printed. Run as a package test
+// (tests/http_e2e.rs) — a single file cannot import the `http`
+// package on its own.
+fn main() {
+    // GET with a query string + two headers (one mixed-case).
+    let mut req = http::empty_request();
+    let res = http::parse_request(
+        "GET /api/hello?x=1&y=2 HTTP/1.1\r\nHost: example.com\r\nX-Custom: Value\r\n\r\n",
+        &mut req,
+    );
+    match res {
+        Ok(()) => {
+            println!("{}", req.method);
+            println!("{}", req.path);
+            println!("{}", req.query);
+            println!("{}", req.version);
+            match req.headers.get("x-custom") {
+                Some(v) => println!("{}", v),
+                None => println!("missing"),
+            }
+            match req.headers.get("host") {
+                Some(v) => println!("{}", v),
+                None => println!("missing"),
+            }
+            println!("body=[{}]", req.body);
+        },
+        Err(e) => println!("err {}", e),
+    }
+    // POST with Content-Length: 5 and a body.
+    let mut post = http::empty_request();
+    let res2 = http::parse_request(
+        "POST /submit HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello",
+        &mut post,
+    );
+    match res2 {
+        Ok(()) => {
+            println!("{}", post.method);
+            println!("{}", post.path);
+            println!("body=[{}]", post.body);
+        },
+        Err(e) => println!("err {}", e),
+    }
+    // GET with two '?' — the query keeps the second one.
+    let mut multi = http::empty_request();
+    let res3 = http::parse_request("GET /a?b?c HTTP/1.1\r\n\r\n", &mut multi);
+    match res3 {
+        Ok(()) => {
+            println!("{}", multi.path);
+            println!("{}", multi.query);
+        },
+        Err(e) => println!("err {}", e),
+    }
+    // Malformed inputs: each prints its error string, no panic.
+    // No colon in a header line.
+    let mut bad1 = http::empty_request();
+    let r1 = http::parse_request("GET / HTTP/1.1\r\nBadHeader\r\n\r\n", &mut bad1);
+    match r1 {
+        Ok(()) => println!("ok?!"),
+        Err(e) => println!("{}", e),
+    }
+    // Bad request line (two parts, not three).
+    let mut bad2 = http::empty_request();
+    let r2 = http::parse_request("GET /only-two\r\n\r\n", &mut bad2);
+    match r2 {
+        Ok(()) => println!("ok?!"),
+        Err(e) => println!("{}", e),
+    }
+    // Bad Content-Length (not digits).
+    let mut bad3 = http::empty_request();
+    let r3 = http::parse_request("POST / HTTP/1.1\r\nContent-Length: abc\r\n\r\n", &mut bad3);
+    match r3 {
+        Ok(()) => println!("ok?!"),
+        Err(e) => println!("{}", e),
+    }
+    // Chunked transfer encoding is rejected.
+    let mut bad4 = http::empty_request();
+    let r4 = http::parse_request("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", &mut bad4);
+    match r4 {
+        Ok(()) => println!("ok?!"),
+        Err(e) => println!("{}", e),
+    }
+    // No header terminator at all.
+    let mut bad5 = http::empty_request();
+    let r5 = http::parse_request("GET / HTTP/1.1\r\nHost: x\r\n", &mut bad5);
+    match r5 {
+        Ok(()) => println!("ok?!"),
+        Err(e) => println!("{}", e),
+    }
+    // Header block over the 8192-byte cap.
+    let mut big = String::from("GET / HTTP/1.1\r\nX-Pad: ");
+    let mut i = 0;
+    while i < 9000 {
+        big.push('a');
+        i += 1;
+    }
+    big.push_str("\r\n\r\n");
+    let mut bad6 = http::empty_request();
+    let r6 = http::parse_request(&big, &mut bad6);
+    match r6 {
+        Ok(()) => println!("ok?!"),
+        Err(e) => println!("{}", e),
+    }
+    // Body over the 1 MiB cap.
+    let mut bad7 = http::empty_request();
+    let r7 = http::parse_request("POST / HTTP/1.1\r\nContent-Length: 2000000\r\n\r\n", &mut bad7);
+    match r7 {
+        Ok(()) => println!("ok?!"),
+        Err(e) => println!("{}", e),
+    }
+    // Body shorter than Content-Length.
+    let mut bad8 = http::empty_request();
+    let r8 = http::parse_request("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhel", &mut bad8);
+    match r8 {
+        Ok(()) => println!("ok?!"),
+        Err(e) => println!("{}", e),
+    }
+    // Unsupported HTTP version.
+    let mut bad9 = http::empty_request();
+    let r9 = http::parse_request("GET / HTTP/2.0\r\n\r\n", &mut bad9);
+    match r9 {
+        Ok(()) => println!("ok?!"),
+        Err(e) => println!("{}", e),
+    }
+    // Absolute-URI target (origin form only).
+    let mut bad10 = http::empty_request();
+    let r10 = http::parse_request("GET http://x/ HTTP/1.1\r\n\r\n", &mut bad10);
+    match r10 {
+        Ok(()) => println!("ok?!"),
+        Err(e) => println!("{}", e),
+    }
+}

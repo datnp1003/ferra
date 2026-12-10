@@ -1,0 +1,130 @@
+// NET.md §5.2: the automated gate for §3 — one program, no
+// `curl`, no `sleep`. `main` spawns a server thread (bind
+// 127.0.0.1:18080, ready signal on a channel, then the §2.7
+// accept loop with the §3.2 routes), then acts as a client:
+// connects, writes a GET request, `read_exact`s the full
+// response, and compares it byte-for-byte with the §3.3
+// literal. Expected stdout: `ok` per route (3 lines). The
+// server thread is never joined — `main` returning ends the
+// process and kills it. Run as a package test
+// (tests/http_e2e.rs).
+
+fn route(req: &http::Request) -> http::Response {
+    if req.path == "/" {
+        if req.method == "GET" {
+            return http::response_html(
+                String::from(
+                    "<!DOCTYPE html>\n<html>\n<body>\n<h1>hello, ferra</h1>\n</body>\n</html>\n",
+                ),
+            );
+        }
+        return http::response_status(405, String::from("method not allowed\n"));
+    }
+    if req.path == "/api/hello" {
+        if req.method == "GET" {
+            let msg = http::json_escape("hello, ferra");
+            let field = http::json_field("message", &msg);
+            let mut fields: Vec<String> = Vec::new();
+            fields.push(field);
+            let body = http::json_object(fields);
+            return http::response_json(body);
+        }
+        return http::response_status(405, String::from("method not allowed\n"));
+    }
+    return http::response_status(404, String::from("not found\n"));
+}
+
+fn handle_connection(stream: TcpStream) -> i32 {
+    let mut stream = stream;
+    let mut req = http::empty_request();
+    let res = http::read_request(&mut stream, &mut req);
+    match res {
+        Ok(()) => {
+            let resp = route(&req);
+            let _ = http::write_response(&mut stream, &resp);
+            return 0;
+        },
+        Err(e) => {
+            let status = if e == "headers too large" || e == "body too large" {
+                413
+            } else {
+                400
+            };
+            let resp = http::response_status(status, String::from("bad request\n"));
+            let _ = http::write_response(&mut stream, &resp);
+            return 0;
+        },
+    }
+}
+
+fn serve(tx: Sender<i32>) {
+    let listener = match std::net::TcpListener::bind("127.0.0.1:18080") {
+        Ok(l) => l,
+        Err(e) => {
+            println!("bind err {}", e);
+            return;
+        },
+    };
+    tx.send(1);
+    loop {
+        match listener.accept() {
+            Ok(stream) => {
+                let _h = std::thread::spawn(handle_connection, stream);
+            },
+            Err(e) => {
+                println!("accept err {}", e);
+            },
+        }
+    }
+}
+
+fn get(path: &str, expected: &str) {
+    let mut stream = match std::net::TcpStream::connect("127.0.0.1:18080") {
+        Ok(s) => s,
+        Err(e) => {
+            println!("connect err {}", e);
+            return;
+        },
+    };
+    let req = format!("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", path);
+    let _ = stream.write_all_str(&req);
+    let data = match http::read_exact(&mut stream, expected.len()) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("read err {}", e);
+            return;
+        },
+    };
+    let got = match String::from_utf8(data) {
+        Ok(s) => s,
+        Err(_) => {
+            println!("utf8 err");
+            return;
+        },
+    };
+    if got == expected {
+        println!("ok");
+    } else {
+        println!("mismatch {}", path);
+        println!("got [{}]", got);
+        println!("want [{}]", expected);
+    }
+}
+
+fn main() {
+    let (tx, rx) = std::sync::mpsc::channel(1);
+    let _h = std::thread::spawn(serve, tx);
+    let _ = rx.recv();
+    get(
+        "/",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 68\r\nConnection: close\r\n\r\n<!DOCTYPE html>\n<html>\n<body>\n<h1>hello, ferra</h1>\n</body>\n</html>\n",
+    );
+    get(
+        "/api/hello",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{\"message\":\"hello, ferra\"}",
+    );
+    get(
+        "/nope",
+        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 10\r\nConnection: close\r\n\r\nnot found\n",
+    );
+}

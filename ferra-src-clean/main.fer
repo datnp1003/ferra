@@ -10,9 +10,29 @@
 // has no process spawning); see the `driver.fer` header.
 
 mod driver;
+mod lsp_lsp;
 
 fn main() -> i32 {
     let args = std::env::args();
+    // `ferra lsp` is dispatched here, not in `driver_run`:
+    // the server mods `driver` (project helpers), so a
+    // dispatch inside the driver would be a circular module
+    // dependency, which the loader rejects.
+    let mut is_lsp = false;
+    if args.len() > 1 {
+        if args[1] == "lsp" {
+            is_lsp = true;
+        }
+    }
+    if is_lsp {
+        let mut rest: Vec<String> = Vec::new();
+        let mut i = 2;
+        while i < args.len() {
+            rest.push(format!("{}", args[i]));
+            i += 1;
+        }
+        return lsp_run(rest);
+    }
     let code = driver_run(args);
     return code;
 }

@@ -504,6 +504,18 @@ pub fn x86_load_rip(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Ve
     x86_fixup_add(&mut *code, &mut *fx_pos, &mut *fx_kind, &mut *fx_name, &mut *fx_fn, &mut *fx_label, X86_FX_DATA, symbol, -1, -1);
 }
 
+// `xchg %eax, <data symbol>(%rip)` — a locked atomic
+// exchange against a `.rodata` quad (the `xchg` is
+// implicitly locked when the operand is memory, so no
+// separate `lock` prefix is needed). This is what the
+// allocator lock uses, so its fast path is one instruction
+// plus the `xchg`. Mirrors `xchg_rip` in `src/elf.rs`.
+pub fn x86_xchg_rip(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec<i32>, fx_name: &mut Vec<String>, fx_fn: &mut Vec<i32>, fx_label: &mut Vec<i32>, symbol: &str) {
+    x86_b(&mut *code, 135);
+    x86_b(&mut *code, x86_modrm(0, X86_RAX, 5));
+    x86_fixup_add(&mut *code, &mut *fx_pos, &mut *fx_kind, &mut *fx_name, &mut *fx_fn, &mut *fx_label, X86_FX_DATA, symbol, -1, -1);
+}
+
 // `call <code symbol>`.
 pub fn x86_call_sym(code: &mut Vec<i32>, fx_pos: &mut Vec<i32>, fx_kind: &mut Vec<i32>, fx_name: &mut Vec<String>, fx_fn: &mut Vec<i32>, fx_label: &mut Vec<i32>, name: &str) {
     x86_b(&mut *code, 232);

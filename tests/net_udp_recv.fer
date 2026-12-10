@@ -1,0 +1,32 @@
+// NET.md §1: UDP `recv_from` on its own — the receiver binds
+// 127.0.0.1:18086, prints `ready`, then blocks in `recv_from`
+// and prints the payload and the sender address. The Rust test
+// sends the datagram from the host (std `UdpSocket`), because
+// the sandbox blocks Ferra's `send_to` (see net_udp_echo.fer).
+// Expected stdout: `ready` + `hello` + `127.0.0.1:<port>`.
+fn main() {
+    let recv_sock = match std::net::UdpSocket::bind("127.0.0.1:18086") {
+        Ok(s) => s,
+        Err(e) => {
+            println!("bind err {}", e);
+            return;
+        },
+    };
+    println!("ready");
+    let (data, from) = match recv_sock.recv_from(64) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("recv err {}", e);
+            return;
+        },
+    };
+    let s = match String::from_utf8(data) {
+        Ok(s) => s,
+        Err(e) => {
+            println!("utf8 err {}", e);
+            return;
+        },
+    };
+    println!("{}", s);
+    println!("{}", from);
+}

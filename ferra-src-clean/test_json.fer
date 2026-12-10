@@ -1,0 +1,285 @@
+// ferra-src-clean/test_json.fer — test driver for the JSON
+// layer (`json_json.fer`, LSP-FMT.md §2/§3, PORT-LSP-FMT.md
+// G07–G09).
+//
+// Unit programs print PASS/FAIL per case plus a
+// "<n> passed, <n> failed" summary, and exit 0 when all
+// pass, 1 otherwise.
+//
+// Coverage: scalar parsing (null/bool/i64, including the
+// i64 extremes), the escape table, `\uXXXX` including
+// surrogate pairs, malformed-input rejection (non-integer
+// numbers, leading zeros, bad literals, trailing garbage,
+// unterminated strings/objects/arrays, lone surrogates,
+// nesting past the depth limit), duplicate keys (first
+// wins), object/array accessors, and serializer round-trips
+// (compact output, control-character escaping, non-ASCII
+// passthrough).
+//
+// Usage (run from the repo root, `workspace/work/ferra-lang`):
+//   ferra run ferra-src-clean/test_json.fer
+
+mod json_json;
+
+fn expect(cond: bool, name: &str, passed: &mut i32, failed: &mut i32) {
+    if cond {
+        println!("PASS {}", name);
+        *passed = *passed + 1;
+    } else {
+        println!("FAIL {}", name);
+        *failed = *failed + 1;
+    }
+}
+
+fn expect_str(actual: String, expected: &str, name: &str, passed: &mut i32, failed: &mut i32) {
+    if actual == expected {
+        println!("PASS {}", name);
+        *passed = *passed + 1;
+    } else {
+        println!("FAIL {}: got [{}], want [{}]", name, actual, expected);
+        *failed = *failed + 1;
+    }
+}
+
+// Parse `text` and require success with the given root kind.
+fn parse_ok(text: &str) -> JsonDoc {
+    return json_parse(text);
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+    let mut failed = 0;
+
+    // ---------- scalars ----------
+    let d = parse_ok("null");
+    expect(d.ok, "null.ok", &mut passed, &mut failed);
+    expect(json_kind(&d, d.root) == JSON_NULL, "null.kind", &mut passed, &mut failed);
+    expect_str(json_serialize(&d, d.root), "null", "null.ser", &mut passed, &mut failed);
+
+    let d = parse_ok("true");
+    expect(d.ok && json_kind(&d, d.root) == JSON_BOOL && json_bool(&d, d.root), "true", &mut passed, &mut failed);
+    let d = parse_ok("false");
+    expect(d.ok && json_kind(&d, d.root) == JSON_BOOL && !json_bool(&d, d.root), "false", &mut passed, &mut failed);
+
+    let d = parse_ok("0");
+    expect(d.ok && json_num(&d, d.root) == 0, "num.zero", &mut passed, &mut failed);
+    let d = parse_ok("-1");
+    expect(d.ok && json_num(&d, d.root) == -1, "num.neg", &mut passed, &mut failed);
+    let imax: i64 = 9223372036854775807;
+    let d = parse_ok("9223372036854775807");
+    expect(d.ok && json_num(&d, d.root) == imax, "num.i64max", &mut passed, &mut failed);
+    let zero: i64 = 0;
+    let imin: i64 = zero - imax - 1;
+    let d = parse_ok("-9223372036854775808");
+    expect(d.ok && json_num(&d, d.root) == imin, "num.i64min", &mut passed, &mut failed);
+    let d = parse_ok("42");
+    expect_str(json_serialize(&d, d.root), "42", "num.ser", &mut passed, &mut failed);
+
+    // ---------- strings ----------
+    let d = parse_ok("\"hello\"");
+    expect(d.ok && json_kind(&d, d.root) == JSON_STR, "str.kind", &mut passed, &mut failed);
+    expect_str(json_str(&d, d.root), "hello", "str.value", &mut passed, &mut failed);
+
+    // The escape table: \" \\ \/ \b \f \n \r \t.
+    let d = parse_ok("\"a\\nb\\\"c\\\\d\\/e\\tf\\rg\\bh\\fi\"");
+    expect(d.ok, "str.escapes.ok", &mut passed, &mut failed);
+    let mut want = String::from("a");
+    want.push('\n');
+    want.push_str("b\"c\\d/e\tf\rg");
+    want.push(8 as char);
+    want.push_str("h");
+    want.push(12 as char);
+    want.push_str("i");
+    expect_str(json_str(&d, d.root), &want, "str.escapes.value", &mut passed, &mut failed);
+
+    // \uXXXX: ASCII, two-byte, three-byte, surrogate pair.
+    let d = parse_ok("\"\\u0041\\u00e9\\u20ac\"");
+    expect(d.ok, "str.unicode.ok", &mut passed, &mut failed);
+    expect_str(json_str(&d, d.root), "Aé€", "str.unicode.value", &mut passed, &mut failed);
+    let d = parse_ok("\"\\uD83D\\uDE00\"");
+    expect(d.ok, "str.surrogate.ok", &mut passed, &mut failed);
+    expect_str(json_str(&d, d.root), "😀", "str.surrogate.value", &mut passed, &mut failed);
+    // Raw multi-byte UTF-8 passes through unchanged.
+    let d = parse_ok("\"café 😀\"");
+    expect(d.ok, "str.rawutf8.ok", &mut passed, &mut failed);
+    expect_str(json_str(&d, d.root), "café 😀", "str.rawutf8.value", &mut passed, &mut failed);
+
+    // ---------- objects / arrays ----------
+    let d = parse_ok("{\"a\": 1, \"b\": [true, null, \"x\"], \"c\": {}}");
+    expect(d.ok && json_kind(&d, d.root) == JSON_OBJ, "obj.kind", &mut passed, &mut failed);
+    let a = json_get(&d, d.root, "a");
+    expect(a >= 0 && json_num(&d, a) == 1, "obj.get.num", &mut passed, &mut failed);
+    expect(json_get(&d, d.root, "missing") == -1, "obj.get.missing", &mut passed, &mut failed);
+    let b = json_get(&d, d.root, "b");
+    expect(b >= 0 && json_kind(&d, b) == JSON_ARR && json_arr_len(&d, b) == 3, "obj.get.arr", &mut passed, &mut failed);
+    expect(json_bool(&d, json_arr_at(&d, b, 0)), "arr.at.bool", &mut passed, &mut failed);
+    expect(json_kind(&d, json_arr_at(&d, b, 1)) == JSON_NULL, "arr.at.null", &mut passed, &mut failed);
+    expect(json_arr_at(&d, b, 3) == -1, "arr.at.oob", &mut passed, &mut failed);
+    expect(json_arr_at(&d, b, -1) == -1, "arr.at.neg", &mut passed, &mut failed);
+    let c = json_get(&d, d.root, "c");
+    expect(c >= 0 && json_kind(&d, c) == JSON_OBJ, "obj.get.obj", &mut passed, &mut failed);
+    expect_str(json_serialize(&d, d.root), "{\"a\":1,\"b\":[true,null,\"x\"],\"c\":{}}", "obj.ser", &mut passed, &mut failed);
+
+    // Duplicate keys: first wins (warning goes to stderr).
+    let d = parse_ok("{\"a\": 1, \"a\": 2}");
+    expect(d.ok, "obj.dup.ok", &mut passed, &mut failed);
+    let a = json_get(&d, d.root, "a");
+    expect(a >= 0 && json_num(&d, a) == 1, "obj.dup.first", &mut passed, &mut failed);
+
+    // Regression: keys of a nested object must survive a string
+    // node allocated after it (the `didChange` shape). Keys used
+    // to be interned into `strs` (indexed by node index), so the
+    // later `text` string overwrote the nested object's first
+    // key and `json_get(td, "uri")` returned -1.
+    let d = parse_ok("{\"textDocument\": {\"uri\": \"file:///x.fer\", \"version\": 2}, \"contentChanges\": [{\"text\": \"hello\"}]}");
+    expect(d.ok, "obj.nested.ok", &mut passed, &mut failed);
+    let td = json_get(&d, d.root, "textDocument");
+    expect(td >= 0 && json_kind(&d, td) == JSON_OBJ, "obj.nested.td", &mut passed, &mut failed);
+    let u = json_get(&d, td, "uri");
+    expect(u >= 0 && json_str(&d, u) == "file:///x.fer", "obj.nested.uri", &mut passed, &mut failed);
+    let v = json_get(&d, td, "version");
+    expect(v >= 0 && json_num(&d, v) == 2, "obj.nested.version", &mut passed, &mut failed);
+    let ch = json_get(&d, d.root, "contentChanges");
+    expect(ch >= 0 && json_kind(&d, ch) == JSON_ARR && json_arr_len(&d, ch) == 1, "obj.nested.changes", &mut passed, &mut failed);
+    let t = json_get(&d, json_arr_at(&d, ch, 0), "text");
+    expect(t >= 0 && json_str(&d, t) == "hello", "obj.nested.text", &mut passed, &mut failed);
+    expect_str(json_serialize(&d, d.root), "{\"textDocument\":{\"uri\":\"file:///x.fer\",\"version\":2},\"contentChanges\":[{\"text\":\"hello\"}]}", "obj.nested.ser", &mut passed, &mut failed);
+
+    // Empty containers, whitespace, nested values.
+    let d = parse_ok("  {  }  ");
+    expect(d.ok && json_kind(&d, d.root) == JSON_OBJ, "obj.empty", &mut passed, &mut failed);
+    let d = parse_ok("\n\t[ ]\r\n");
+    expect(d.ok && json_kind(&d, d.root) == JSON_ARR && json_arr_len(&d, d.root) == 0, "arr.empty", &mut passed, &mut failed);
+    let d = parse_ok("[[[[\"deep\"]]]]");
+    expect(d.ok, "nested.ok", &mut passed, &mut failed);
+    expect_str(json_serialize(&d, d.root), "[[[[\"deep\"]]]]", "nested.ser", &mut passed, &mut failed);
+
+    // ---------- serializer escaping ----------
+    let mut kinds: Vec<i32> = Vec::new();
+    let mut nums: Vec<i64> = Vec::new();
+    let mut bools: Vec<bool> = Vec::new();
+    let mut strs: Vec<String> = Vec::new();
+    let mut cstart: Vec<i32> = Vec::new();
+    let mut clen: Vec<i32> = Vec::new();
+    let mut children: Vec<i32> = Vec::new();
+    let mut ctrl = String::from("");
+    ctrl.push(0 as char);
+    ctrl.push(1 as char);
+    ctrl.push(31 as char);
+    ctrl.push(8 as char);
+    ctrl.push(12 as char);
+    ctrl.push('\n');
+    ctrl.push('"');
+    ctrl.push('\\');
+    let sn = json_b_str(&mut kinds, &mut nums, &mut bools, &mut strs, &mut cstart, &mut clen, &mut children, &ctrl);
+    let keys: Vec<String> = Vec::new();
+    let built = json_assemble(kinds, nums, bools, strs, keys, cstart, clen, children, true, sn, String::from(""));
+    expect_str(json_serialize(&built, built.root), "\"\\u0000\\u0001\\u001f\\b\\f\\n\\\"\\\\\"", "ser.ctrl", &mut passed, &mut failed);
+
+    // Builder: object + array + scalars serialize compactly.
+    let mut kinds2: Vec<i32> = Vec::new();
+    let mut nums2: Vec<i64> = Vec::new();
+    let mut bools2: Vec<bool> = Vec::new();
+    let mut strs2: Vec<String> = Vec::new();
+    let mut cstart2: Vec<i32> = Vec::new();
+    let mut clen2: Vec<i32> = Vec::new();
+    let mut children2: Vec<i32> = Vec::new();
+    let n1 = json_b_num(&mut kinds2, &mut nums2, &mut bools2, &mut strs2, &mut cstart2, &mut clen2, &mut children2, -7);
+    let s1 = json_b_str(&mut kinds2, &mut nums2, &mut bools2, &mut strs2, &mut cstart2, &mut clen2, &mut children2, "café");
+    let b1 = json_b_bool(&mut kinds2, &mut nums2, &mut bools2, &mut strs2, &mut cstart2, &mut clen2, &mut children2, true);
+    let z1 = json_b_null(&mut kinds2, &mut nums2, &mut bools2, &mut strs2, &mut cstart2, &mut clen2, &mut children2);
+    let mut elems: Vec<i32> = Vec::new();
+    elems.push(n1);
+    elems.push(s1);
+    let arr = json_b_arr(&mut kinds2, &mut nums2, &mut bools2, &mut strs2, &mut cstart2, &mut clen2, &mut children2, &elems);
+    let mut keys: Vec<String> = Vec::new();
+    keys.push(String::from("arr"));
+    keys.push(String::from("ok"));
+    keys.push(String::from("nil"));
+    let mut vals: Vec<i32> = Vec::new();
+    vals.push(arr);
+    vals.push(b1);
+    vals.push(z1);
+    let mut keys2: Vec<String> = Vec::new();
+    let obj = json_b_obj(&mut kinds2, &mut nums2, &mut bools2, &mut strs2, &mut cstart2, &mut clen2, &mut children2, &mut keys2, &keys, &vals);
+    let built2 = json_assemble(kinds2, nums2, bools2, strs2, keys2, cstart2, clen2, children2, true, obj, String::from(""));
+    expect_str(json_serialize(&built2, built2.root), "{\"arr\":[-7,\"café\"],\"ok\":true,\"nil\":null}", "builder.obj", &mut passed, &mut failed);
+    // Non-ASCII is passed through raw, not \u-escaped.
+    expect_str(json_escape("café 😀"), "\"café 😀\"", "ser.rawutf8", &mut passed, &mut failed);
+
+    // ---------- malformed input ----------
+    let mut bads: Vec<String> = Vec::new();
+    bads.push(String::from(""));
+    bads.push(String::from(" "));
+    bads.push(String::from("1.5"));
+    bads.push(String::from("1e3"));
+    bads.push(String::from("1E-2"));
+    bads.push(String::from("01"));
+    bads.push(String::from("-"));
+    bads.push(String::from("+1"));
+    bads.push(String::from("tru"));
+    bads.push(String::from("nul"));
+    bads.push(String::from("nulll"));
+    bads.push(String::from("{} x"));
+    bads.push(String::from("[] []"));
+    bads.push(String::from("{\"a\":1"));
+    bads.push(String::from("[1,2"));
+    bads.push(String::from("[1,]"));
+    bads.push(String::from("{\"a\":1,}"));
+    bads.push(String::from("{\"a\" 1}"));
+    bads.push(String::from("{\"a\":}"));
+    bads.push(String::from("\"unterminated"));
+    bads.push(String::from("\"bad \\x escape\""));
+    bads.push(String::from("\"\\u12\""));
+    bads.push(String::from("\"\\uD83D\""));
+    bads.push(String::from("\"\\uD83D\\u0041\""));
+    bads.push(String::from("\"\\uDE00\""));
+    bads.push(String::from("9223372036854775808"));
+    bads.push(String::from("-9223372036854775809"));
+    bads.push(String::from("{"));
+    bads.push(String::from("["));
+    bads.push(String::from("}"));
+    bads.push(String::from("\"a\" \"b\""));
+    let mut bi = 0;
+    while bi < bads.len() {
+        let d = json_parse(&bads[bi]);
+        let nm = format!("bad[{}]", bi);
+        expect(!d.ok, &nm, &mut passed, &mut failed);
+        bi += 1;
+    }
+
+    // Nesting past the depth limit is rejected.
+    let mut deep = String::from("");
+    let mut di = 0;
+    while di < 210 {
+        deep.push('[');
+        di += 1;
+    }
+    di = 0;
+    while di < 210 {
+        deep.push(']');
+        di += 1;
+    }
+    let d = json_parse(&deep);
+    expect(!d.ok, "bad.deep", &mut passed, &mut failed);
+    // 100 deep is fine.
+    let mut ok_deep = String::from("");
+    let mut oi = 0;
+    while oi < 100 {
+        ok_deep.push('[');
+        oi += 1;
+    }
+    oi = 0;
+    while oi < 100 {
+        ok_deep.push(']');
+        oi += 1;
+    }
+    let d = json_parse(&ok_deep);
+    expect(d.ok, "ok.deep100", &mut passed, &mut failed);
+
+    println!("{} passed, {} failed", passed, failed);
+    if failed > 0 {
+        return 1;
+    }
+    return 0;
+}

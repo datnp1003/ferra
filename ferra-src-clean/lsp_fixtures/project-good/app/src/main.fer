@@ -1,0 +1,17 @@
+mod cli;
+
+fn double(x: i32) -> i32 {
+    x * 2
+}
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn main() {
+    let p = Point { x: 1, y: 2 };
+    let v = double(p.x);
+    let h = cli::helper();
+    println!("{}", text_utils::double(v + h));
+}

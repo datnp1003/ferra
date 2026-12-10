@@ -438,6 +438,10 @@ pub(crate) fn ty_is_send(
             "Mutex" | "JoinHandle" | "Sender" | "Receiver" => args
                 .iter()
                 .all(|a| ty_is_send(a, structs, enums, generic_structs)),
+            // `std::net` (NET.md §1.3): the socket handles are
+            // `Send` — a single-slot owned fd box, no reference —
+            // so a `TcpStream` can cross into a handler thread.
+            "TcpListener" | "TcpStream" | "UdpSocket" => true,
             "MutexGuard" => false,
             "Option" | "Result" | "HashMap" => args
                 .iter()
@@ -504,6 +508,10 @@ pub(crate) fn ty_is_sync(
             // v1.3: `Sender<T>` / `Receiver<T>` are never `Sync`
             // (like `JoinHandle<T>`).
             "MutexGuard" | "JoinHandle" | "Sender" | "Receiver" => false,
+            // `std::net` (NET.md §1.3): socket handles are never
+            // `Sync` — a `&TcpStream` cannot be shared between
+            // threads (references never cross, §2.3).
+            "TcpListener" | "TcpStream" | "UdpSocket" => false,
             "Option" | "Result" | "HashMap" => args
                 .iter()
                 .all(|a| ty_is_sync(a, structs, enums, generic_structs)),
@@ -553,7 +561,10 @@ pub(crate) fn ty_is_single_slot(ty: &Ty) -> bool {
             name.as_str(),
             // v1.3: `Sender<T>` / `Receiver<T>` are one 64-bit
             // slot (the box pointer).
+            // `std::net` (NET.md §1.3): the socket handles are
+            // one 64-bit slot (the fd box pointer) too.
             "Option" | "Result" | "HashMap" | "Mutex" | "MutexGuard" | "JoinHandle" | "Sender" | "Receiver"
+                | "TcpListener" | "TcpStream" | "UdpSocket"
         ),
         Ty::Never | Ty::Error => true,
         _ => false,
@@ -1149,7 +1160,7 @@ impl Checker {
                 || matches!(
                     tp.as_str(),
                     "bool" | "char" | "str" | "String" | "Vec" | "Box" | "Option"
-                        | "Result"
+                        | "Result" | "TcpListener" | "TcpStream" | "UdpSocket"
                 )
                 || self.type_names.contains(tp);
             if builtin {
@@ -1630,6 +1641,31 @@ impl Checker {
                             return Err(TypeError::new(msg, 1, 1));
                         }
                         Ok(Ty::Named(name.clone(), vec![inner]))
+                    }
+                    // `std::net` (NET.md §1.1–§1.3): the socket
+                    // handles. Bare names (`TcpListener`), like
+                    // `Mutex` / `Sender`; the `std::net::` path
+                    // is accepted in type position too, and
+                    // normalises to the bare name. No type
+                    // arguments; `Move`, single-slot, `Send`,
+                    // not `Sync`, not `Copy`.
+                    "TcpListener" | "TcpStream" | "UdpSocket"
+                    | "std::net::TcpListener" | "std::net::TcpStream"
+                    | "std::net::UdpSocket" => {
+                        if !args.is_empty() {
+                            return Err(TypeError::new(
+                                format!(
+                                    "type `{name}` does not take generic arguments"
+                                ),
+                                1, 1,
+                            ));
+                        }
+                        let bare = name
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(name)
+                            .to_string();
+                        Ok(Ty::Named(bare, vec![]))
                     }
                     _ => {
                         // Phase 8: a type parameter in scope (e.g.
@@ -3329,6 +3365,40 @@ impl Checker {
         Ok(Some(ret_ty))
     }
 
+    /// `std::net` (NET.md §1.1): `TcpListener::bind(addr)` /
+    /// `TcpStream::connect(addr)` / `UdpSocket::bind(addr)` — one
+    /// `&str` address argument, returning
+    /// `Result<Handle, String>`. `name` is the bare handle name
+    /// for the return type and the error text.
+    fn infer_net_bind(
+        &mut self,
+        args: &[Expr],
+        name: &str,
+    ) -> Result<Ty, TypeError> {
+        if args.len() != 1 {
+            return self.err(format!(
+                "`std::net::{name}::{} takes 1 argument, got {}",
+                if name == "TcpStream" { "connect" } else { "bind" },
+                args.len()
+            ));
+        }
+        let str_ref = Ty::Ref {
+            mutable: false,
+            inner: Box::new(Ty::Str),
+        };
+        let at = self.infer(&args[0], Some(&str_ref))?;
+        if !types_match(&at, &str_ref) {
+            return self.err(format!(
+                "`std::net::{name}::{} expects `&str`, found `{at}`",
+                if name == "TcpStream" { "connect" } else { "bind" },
+            ));
+        }
+        Ok(Ty::Named(
+            "Result".to_string(),
+            vec![Ty::Named(name.to_string(), vec![]), Ty::String],
+        ))
+    }
+
     fn infer_call(
         &mut self,
         callee: &Expr,
@@ -3414,6 +3484,47 @@ impl Checker {
                         ));
                     }
                     return Ok(Ty::String);
+                }
+                // `std::net` (NET.md §1.7): `String::from_utf8`
+                // moves a `Vec<u8>` in (any `Vec` of integers, like
+                // `std::fs::write_bytes` — each element's low byte
+                // is the UTF-8 byte) and returns the `String`
+                // reusing the validated bytes, or
+                // `Err("invalid utf-8")`.
+                "String::from_utf8" => {
+                    if args.len() != 1 {
+                        return self.err(format!(
+                            "`String::from_utf8` takes 1 argument, got {}",
+                            args.len()
+                        ));
+                    }
+                    let at = self.infer(&args[0], None)?;
+                    let is_bytes = match &at {
+                        Ty::Vec(t) => is_int(t),
+                        _ => false,
+                    };
+                    if !is_bytes {
+                        return self.err(format!(
+                            "`String::from_utf8` expects `Vec<u8>`, found `{at}`"
+                        ));
+                    }
+                    return Ok(Ty::Named(
+                        "Result".to_string(),
+                        vec![Ty::String, Ty::String],
+                    ));
+                }
+                // `std::net` (NET.md §1.1): the socket associated
+                // functions. Each takes one `&str` address
+                // (`"a.b.c.d:port"`, or `"localhost:port"`) and
+                // returns a `Result` with the fixed §1.4 messages.
+                "std::net::TcpListener::bind" => {
+                    return self.infer_net_bind(args, "TcpListener");
+                }
+                "std::net::TcpStream::connect" => {
+                    return self.infer_net_bind(args, "TcpStream");
+                }
+                "std::net::UdpSocket::bind" => {
+                    return self.infer_net_bind(args, "UdpSocket");
                 }
                 // Phase 5a: `Box::new(v)` moves `v` into a heap box.
                 // Only `Box<i32>`/`Box<bool>` (and the other plain
@@ -3707,6 +3818,58 @@ impl Checker {
                     return self.err(format!(
                         "`std::env::current_dir` takes 0 arguments, got {}",
                         args.len()
+                    ));
+                }
+                return Ok(Ty::Named(
+                    "Result".to_string(),
+                    vec![Ty::String, Ty::String],
+                ));
+            }
+            // LSP port (P0): `std::io::read_stdin_line()` reads
+            // one line from stdin (fd 0), blocking until a `\n`
+            // arrives. Returns `Ok(line)` with the line without
+            // its trailing `\n` (and without a trailing `\r`,
+            // since LSP headers end `\r\n`); a final line with
+            // no trailing newline is also `Ok`. EOF before any
+            // byte is `Err("eof")`; a read failure is
+            // `Err("cannot read stdin")`. The bytes are NOT
+            // UTF-8-validated here — the LSP layer validates
+            // them in Ferra before parsing (the runtime stores
+            // strings as byte buffers, so validation in Ferra
+            // is exact and testable). Windows/macOS return
+            // `Err("cannot read stdin")` (P0 precedent).
+            if name == "std::io::read_stdin_line" {
+                if !args.is_empty() {
+                    return self.err(format!(
+                        "`std::io::read_stdin_line` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                return Ok(Ty::Named(
+                    "Result".to_string(),
+                    vec![Ty::String, Ty::String],
+                ));
+            }
+            // LSP port (P0): `std::io::read_stdin_bytes(n: i32)`
+            // reads exactly `n` bytes from stdin (fd 0),
+            // looping over short reads. Returns `Ok(s)` with
+            // `s.len() == n`; EOF before `n` bytes is
+            // `Err("eof")`; a negative `n` is
+            // `Err("invalid read size")`; a read failure is
+            // `Err("cannot read stdin")`. `n == 0` is `Ok("")`.
+            // UTF-8 validation is the caller's job, as above.
+            if name == "std::io::read_stdin_bytes" {
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`std::io::read_stdin_bytes` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let expected = Ty::Int(IntTy::I32);
+                let at = self.infer(&args[0], Some(&expected))?;
+                if at != expected {
+                    return self.err(format!(
+                        "`std::io::read_stdin_bytes` expects `i32`, found `{at}`"
                     ));
                 }
                 return Ok(Ty::Named(
@@ -4027,6 +4190,219 @@ impl Checker {
                     Ty::Error => Ok(Ty::Error),
                     _ => self.err(format!(
                         "type `{bt}` has no method `recv()`"
+                    )),
+                };
+            }
+            // `std::net` (NET.md §1.1): the socket methods. The
+            // arms fire on the method name first, so calling the
+            // wrong method on a handle is the `has no method`
+            // error, not the generic one (the `send` / `recv`
+            // pattern above). The receiver is only borrowed: a
+            // listener stays usable after `accept()`, a stream
+            // after `read_up_to` / `write_all`.
+            if name == "accept" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "TcpListener" => {
+                        if !args.is_empty() {
+                            return self.err(format!(
+                                "`accept` takes 0 arguments, got {}",
+                                args.len()
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Result".to_string(),
+                            vec![
+                                Ty::Named("TcpStream".to_string(), vec![]),
+                                Ty::String,
+                            ],
+                        ))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `accept()`"
+                    )),
+                };
+            }
+            if name == "read_up_to" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "TcpStream" => {
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`read_up_to` takes 1 argument, got {}",
+                                args.len()
+                            ));
+                        }
+                        let at = self.infer(
+                            &args[0],
+                            Some(&Ty::Int(IntTy::I32)),
+                        )?;
+                        if !types_match_or_coerce(
+                            &at,
+                            &Ty::Int(IntTy::I32),
+                        ) {
+                            return self.err(format!(
+                                "argument to `read_up_to` has wrong type: expected `i32`, found `{at}`"
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Result".to_string(),
+                            vec![
+                                Ty::Vec(Box::new(Ty::Int(IntTy::U8))),
+                                Ty::String,
+                            ],
+                        ))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `read_up_to()`"
+                    )),
+                };
+            }
+            if name == "write_all" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "TcpStream" => {
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`write_all` takes 1 argument, got {}",
+                                args.len()
+                            ));
+                        }
+                        let at = self.infer(&args[0], None)?;
+                        let is_bytes = match strip_refs(at.clone()) {
+                            Ty::Vec(t) | Ty::Slice(t) => is_int(&t),
+                            _ => false,
+                        };
+                        if !is_bytes {
+                            return self.err(format!(
+                                "`write_all` expects `Vec<u8>` or `&[u8]`, found `{at}`"
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Result".to_string(),
+                            vec![Ty::Unit, Ty::String],
+                        ))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `write_all()`"
+                    )),
+                };
+            }
+            if name == "write_all_str" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "TcpStream" => {
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`write_all_str` takes 1 argument, got {}",
+                                args.len()
+                            ));
+                        }
+                        let str_ref = Ty::Ref {
+                            mutable: false,
+                            inner: Box::new(Ty::Str),
+                        };
+                        let at = self.infer(&args[0], Some(&str_ref))?;
+                        if !types_match(&at, &str_ref)
+                            && at != Ty::String
+                        {
+                            return self.err(format!(
+                                "`write_all_str` expects `&str` or `String`, found `{at}`"
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Result".to_string(),
+                            vec![Ty::Unit, Ty::String],
+                        ))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `write_all_str()`"
+                    )),
+                };
+            }
+            if name == "send_to" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "UdpSocket" => {
+                        if args.len() != 2 {
+                            return self.err(format!(
+                                "`send_to` takes 2 arguments, got {}",
+                                args.len()
+                            ));
+                        }
+                        let dt = self.infer(&args[0], None)?;
+                        let is_bytes = match strip_refs(dt.clone()) {
+                            Ty::Vec(t) | Ty::Slice(t) => is_int(&t),
+                            _ => false,
+                        };
+                        if !is_bytes {
+                            return self.err(format!(
+                                "`send_to` expects `Vec<u8>` or `&[u8]` as its first argument, found `{dt}`"
+                            ));
+                        }
+                        let str_ref = Ty::Ref {
+                            mutable: false,
+                            inner: Box::new(Ty::Str),
+                        };
+                        let at = self.infer(&args[1], Some(&str_ref))?;
+                        if !types_match(&at, &str_ref) {
+                            return self.err(format!(
+                                "`send_to` expects `&str` as its second argument, found `{at}`"
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Result".to_string(),
+                            vec![Ty::Int(IntTy::I32), Ty::String],
+                        ))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `send_to()`"
+                    )),
+                };
+            }
+            if name == "recv_from" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "UdpSocket" => {
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`recv_from` takes 1 argument, got {}",
+                                args.len()
+                            ));
+                        }
+                        let at = self.infer(
+                            &args[0],
+                            Some(&Ty::Int(IntTy::I32)),
+                        )?;
+                        if !types_match_or_coerce(
+                            &at,
+                            &Ty::Int(IntTy::I32),
+                        ) {
+                            return self.err(format!(
+                                "argument to `recv_from` has wrong type: expected `i32`, found `{at}`"
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Result".to_string(),
+                            vec![
+                                Ty::Tuple(vec![
+                                    Ty::Vec(Box::new(Ty::Int(
+                                        IntTy::U8,
+                                    ))),
+                                    Ty::String,
+                                ]),
+                                Ty::String,
+                            ],
+                        ))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `recv_from()`"
                     )),
                 };
             }
@@ -5166,6 +5542,35 @@ mod tests {
         assert_err(
             "fn main() { std::env::current_dir(1); }",
             "`std::env::current_dir` takes 0 arguments, got 1",
+        );
+    }
+
+    // LSP port (P0): the two new stdin std functions typecheck.
+    #[test]
+    fn stdin_typecheck() {
+        assert_ok(
+            r#"fn main() {
+                match std::io::read_stdin_line() {
+                    Ok(l) => println!("{}", l),
+                    Err(e) => println!("{}", e),
+                }
+                match std::io::read_stdin_bytes(4) {
+                    Ok(s) => println!("{}", s),
+                    Err(e) => println!("{}", e),
+                }
+            }"#,
+        );
+        assert_err(
+            "fn main() { std::io::read_stdin_line(1); }",
+            "`std::io::read_stdin_line` takes 0 arguments, got 1",
+        );
+        assert_err(
+            "fn main() { std::io::read_stdin_bytes(); }",
+            "`std::io::read_stdin_bytes` takes 1 argument, got 0",
+        );
+        assert_err(
+            "fn main() { std::io::read_stdin_bytes(\"x\"); }",
+            "`std::io::read_stdin_bytes` expects `i32`, found `&str`",
         );
     }
 

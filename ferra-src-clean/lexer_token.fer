@@ -125,6 +125,12 @@ pub enum TokenKind {
     RBracket,
     Question,
     Eof,
+    // Comment tokens (LSP-FMT.md §6.1): only produced by
+    // `lex_with_comments` in `lexer_lexer.fer`. The payload is
+    // the comment text WITHOUT the delimiters (`//` / `/* */`).
+    // Kind codes 80 (line) / 81 (block).
+    LineComment(String),
+    BlockComment(String),
 }
 
 pub struct Token {
@@ -233,6 +239,8 @@ pub fn token_kind_code(kind: TokenKind) -> i32 {
         TokenKind::RBracket => { return 78; },
         TokenKind::Question => { return 79; },
         TokenKind::Eof => { return 0; },
+        TokenKind::LineComment(_) => { return 80; },
+        TokenKind::BlockComment(_) => { return 81; },
     }
 }
 
@@ -252,6 +260,8 @@ pub fn token_kind_from_code(code: i32, text: String, ch: i32) -> TokenKind {
     if code == 3 { return TokenKind::Float(str_copy(&text)); }
     if code == 4 { return TokenKind::Str(str_copy(&text)); }
     if code == 5 { return TokenKind::Char(ch as char); }
+    if code == 80 { return TokenKind::LineComment(str_copy(&text)); }
+    if code == 81 { return TokenKind::BlockComment(str_copy(&text)); }
     if code == 10 { return TokenKind::KwFn; }
     if code == 11 { return TokenKind::KwLet; }
     if code == 12 { return TokenKind::KwMut; }
@@ -392,14 +402,16 @@ pub fn token_kind_name(code: i32) -> String {
         77 => { return "LBracket".to_string(); },
         78 => { return "RBracket".to_string(); },
         79 => { return "Question".to_string(); },
+        80 => { return "LineComment".to_string(); },
+        81 => { return "BlockComment".to_string(); },
         _ => { return format!("Unknown({})", code); },
     }
 }
 
 // True when the kind carries literal text (Ident/Int/Float/Str)
-// or a char payload (Char).
+// or a char payload (Char), or a comment payload.
 pub fn token_kind_has_text(code: i32) -> bool {
-    return code == 1 || code == 2 || code == 3 || code == 4 || code == 5;
+    return code == 1 || code == 2 || code == 3 || code == 4 || code == 5 || code == 80 || code == 81;
 }
 
 // One-line rendering, e.g. `Ident("main") at hello.fer:1:4`.
@@ -480,5 +492,7 @@ pub fn token_describe(kind: TokenKind, span: Span) -> String {
         TokenKind::RBracket => { return format!("RBracket at {}:{}:{}", span.file, line, col); },
         TokenKind::Question => { return format!("Question at {}:{}:{}", span.file, line, col); },
         TokenKind::Eof => { return format!("Eof at {}:{}:{}", span.file, line, col); },
+        TokenKind::LineComment(s) => { return format!("LineComment(\"{}\") at {}:{}:{}", s, span.file, line, col); },
+        TokenKind::BlockComment(s) => { return format!("BlockComment(\"{}\") at {}:{}:{}", s, span.file, line, col); },
     }
 }

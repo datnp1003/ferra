@@ -232,6 +232,26 @@ pub fn codegen_build_rodata(strs: &Vec<String>, rodata: &mut Vec<i32>, data_name
     codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l7);
     let idx7 = data_off.len() - 1;
     data_off[idx7] = data_off[idx7] - e7.len();
+    // LSP port (P0): the `Err` payloads of the two new
+    // stdin std functions.
+    let e8 = "eof".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e8);
+    let l8 = format!(".Lferra_stdin_eof");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l8);
+    let idx8 = data_off.len() - 1;
+    data_off[idx8] = data_off[idx8] - e8.len();
+    let e9 = "cannot read stdin".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e9);
+    let l9 = format!(".Lferra_stdin_read_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l9);
+    let idx9 = data_off.len() - 1;
+    data_off[idx9] = data_off[idx9] - e9.len();
+    let e10 = "invalid read size".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e10);
+    let l10 = format!(".Lferra_stdin_size_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l10);
+    let idx10 = data_off.len() - 1;
+    data_off[idx10] = data_off[idx10] - e10.len();
     // Two writable quads for argc/argv, written by
     // `_start` and read by `ferra_args`.
     while rodata.len() % 8 != 0 {
@@ -262,8 +282,14 @@ pub fn codegen_build_rodata(strs: &Vec<String>, rodata: &mut Vec<i32>, data_name
     data_off.push(argc_off + 32);
     data_names.push("ferra_arena_end".to_string());
     data_off.push(argc_off + 40);
+    // One more writable quad for the allocator lock
+    // (NET.md §7 Q16): `ferra_alloc_lock` (0 = free),
+    // written by `ferra_alloc` / `ferra_free`. It lives in
+    // the same writable tail and starts zeroed.
+    data_names.push("ferra_alloc_lock".to_string());
+    data_off.push(argc_off + 48);
     let mut z = 0;
-    while z < 48 {
+    while z < 56 {
         rodata.push(0);
         z += 1;
     }

@@ -111,6 +111,19 @@ pub enum IrTy {
     /// pointer to the channel box. `Move`, never cloned; dropping
     /// it sets the box's `closed` flag (`DropKind::Receiver`).
     Receiver(Box<IrTy>),
+    /// `std::net` (NET.md §1.3): a `TcpListener` — a single
+    /// 64-bit slot holding a pointer to a heap box `[fd:8]`.
+    /// `Move`; dropping it closes the listen fd
+    /// (`DropKind::NetSocket`).
+    TcpListener,
+    /// `std::net` (NET.md §1.3): a `TcpStream` — a single
+    /// 64-bit slot holding a pointer to a heap box `[fd:8]`.
+    /// `Move`; dropping it closes the fd (`DropKind::NetSocket`).
+    TcpStream,
+    /// `std::net` (NET.md §1.3): a `UdpSocket` — a single
+    /// 64-bit slot holding a pointer to a heap box `[fd:8]`.
+    /// `Move`; dropping it closes the fd (`DropKind::NetSocket`).
+    UdpSocket,
     Unit,
     /// Heap box `[tag:8][payload:8]` (Phase 7): `None` = tag 0,
     /// `Some` = tag 1. The payload slot is unused for `None`.
@@ -166,6 +179,9 @@ impl fmt::Display for IrTy {
             IrTy::Handle(inner) => write!(f, "JoinHandle<{inner}>"),
             IrTy::Sender(inner) => write!(f, "Sender<{inner}>"),
             IrTy::Receiver(inner) => write!(f, "Receiver<{inner}>"),
+            IrTy::TcpListener => write!(f, "TcpListener"),
+            IrTy::TcpStream => write!(f, "TcpStream"),
+            IrTy::UdpSocket => write!(f, "UdpSocket"),
             IrTy::Unit => write!(f, "()"),
             IrTy::Option(inner) => write!(f, "Option<{inner}>"),
             IrTy::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
@@ -302,6 +318,11 @@ pub enum DropKind {
     /// also observes `senders == 0`
     /// (`ferra_channel_receiver_drop`, null-safe).
     Receiver,
+    /// `std::net` (NET.md §1.3): a socket handle (`TcpListener` /
+    /// `TcpStream` / `UdpSocket`): close the fd in the box
+    /// (`ferra_net_close`, null-safe; the box itself is never
+    /// freed, like a `Mutex` box).
+    NetSocket,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -616,6 +637,7 @@ impl fmt::Display for IrInstr {
                     DropKind::MutexGuard => "MutexGuard",
                     DropKind::Sender => "Sender",
                     DropKind::Receiver => "Receiver",
+                    DropKind::NetSocket => "NetSocket",
                 };
                 write!(f, "drop[{k}] t{src}")
             }
@@ -1059,6 +1081,25 @@ fn check_enum_payload(ty: &IrTy, enum_name: &str) -> Result<(), String> {
         | IrTy::Ptr(_)
         | IrTy::Enum { .. }
         | IrTy::Unit => Ok(()),
+        // `std::net` (NET.md §1.6): `recv_from` returns
+        // `Result<(Vec<u8>, String), String>`, so a tuple may
+        // be an `Option`/`Result` payload — but only when every
+        // element is itself a valid single-slot payload. The
+        // box then has one slot per element after the tag
+        // (`[tag][elem0][elem1]`, the `EnumNewMulti` layout),
+        // and extraction loads each element out of it (see
+        // `emit_extract_enum_payload`).
+        IrTy::Tuple(elems) => {
+            for e in elems {
+                if slot_count(e) != 1 {
+                    return err(format!(
+                        "type `{ty}` cannot be an `{enum_name}` payload in codegen v0.1; tuple payload elements must fit in one 64-bit slot"
+                    ));
+                }
+                check_enum_payload(e, enum_name)?;
+            }
+            Ok(())
+        }
         _ => err(format!(
             "type `{ty}` cannot be an `{enum_name}` payload in codegen v0.1; payloads must be i32/bool/f64/String/Box/Vec/slice/&T, a user enum, or a nested Option/Result"
         )),
@@ -1222,6 +1263,30 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                             Ok(IrTy::Receiver(Box::new(inner)))
                         }
                     }
+                }
+            }
+            // `std::net` (NET.md §1.3): the socket handles — a
+            // heap box `[fd:8]`; no type arguments. The
+            // `std::net::` path normalises to the bare name (the
+            // type checker already does this; this arm is a
+            // defence in depth for IR built without it).
+            "TcpListener" | "TcpStream" | "UdpSocket"
+            | "std::net::TcpListener" | "std::net::TcpStream"
+            | "std::net::UdpSocket" => {
+                if !args.is_empty() {
+                    return err(format!(
+                        "type `{name}` takes 0 type arguments, got {}",
+                        args.len()
+                    ));
+                }
+                match name.as_str() {
+                    "TcpListener" | "std::net::TcpListener" => {
+                        Ok(IrTy::TcpListener)
+                    }
+                    "TcpStream" | "std::net::TcpStream" => {
+                        Ok(IrTy::TcpStream)
+                    }
+                    _ => Ok(IrTy::UdpSocket),
                 }
             }
             // Phase 7: `Option<T>` / `Result<T, E>` as heap boxes
@@ -1599,6 +1664,9 @@ fn ir_ty_to_ast(ty: &IrTy) -> Type {
         IrTy::Receiver(inner) => {
             Type::Named("Receiver".to_string(), vec![ir_ty_to_ast(inner)])
         }
+        IrTy::TcpListener => Type::Named("TcpListener".to_string(), vec![]),
+        IrTy::TcpStream => Type::Named("TcpStream".to_string(), vec![]),
+        IrTy::UdpSocket => Type::Named("UdpSocket".to_string(), vec![]),
         IrTy::Slice(inner) => Type::Ref {
             mutable: false,
             inner: Box::new(Type::Slice(Box::new(ir_ty_to_ast(inner)))),
@@ -2230,7 +2298,10 @@ impl FnLower {
             | IrTy::Map(_) | IrTy::Guard(_)
             // v1.3: a live `Sender` / `Receiver` local must be
             // dropped at scope end (decrement / close).
-            | IrTy::Sender(_) | IrTy::Receiver(_) => true,
+            | IrTy::Sender(_) | IrTy::Receiver(_)
+            // `std::net`: a live socket handle local must be
+            // dropped at scope end (close the fd).
+            | IrTy::TcpListener | IrTy::TcpStream | IrTy::UdpSocket => true,
             IrTy::Struct { fields, .. } => fields.iter().any(Self::is_heap_ty),
             IrTy::Tuple(elems) => elems.iter().any(Self::is_heap_ty),
             IrTy::Array(elem, _) => Self::is_heap_ty(elem),
@@ -2372,6 +2443,16 @@ impl FnLower {
                     kind: DropKind::Receiver,
                 });
             }
+            // `std::net`: dropping a socket handle closes its
+            // fd (`ferra_net_close`). The helper is null-safe,
+            // so dropping a moved-from (zeroed) slot is a no-op
+            // — mirroring the guard / channel drops above.
+            IrTy::TcpListener | IrTy::TcpStream | IrTy::UdpSocket => {
+                self.emit(IrInstr::Drop {
+                    src,
+                    kind: DropKind::NetSocket,
+                });
+            }
             _ => {
                 self.emit(IrInstr::Drop {
                     src,
@@ -2433,6 +2514,41 @@ impl FnLower {
         self.emit(IrInstr::Label(done_label));
     }
 
+    /// Load an enum box's payload out of `src` into fresh temps
+    /// and return the base temp. A single-slot payload is one
+    /// `EnumPayload`; a tuple payload (`Result<(Vec<u8>,
+    /// String), String>` from `recv_from` — see
+    /// `check_enum_payload`) loads each element out of the box
+    /// (`LoadOff` at `8 + 8 * slot`, the `EnumNewMulti` layout).
+    fn emit_extract_enum_payload(
+        &mut self,
+        src: Temp,
+        payload_ty: &IrTy,
+    ) -> Temp {
+        match payload_ty {
+            IrTy::Tuple(elems) => {
+                let base = self.alloc_for_ty(payload_ty);
+                let offsets = field_offsets(elems);
+                for (i, _) in elems.iter().enumerate() {
+                    self.emit(IrInstr::LoadOff {
+                        dest: base + offsets[i] as u32,
+                        base: src,
+                        offset: (8 + offsets[i] * 8) as i64,
+                    });
+                }
+                base
+            }
+            _ => {
+                let payload = self.fresh_temp();
+                self.emit(IrInstr::EnumPayload {
+                    dest: payload,
+                    src,
+                });
+                payload
+            }
+        }
+    }
+
     /// If the enum box in `src` has tag `live_tag` (already loaded
     /// into `tag`), drop its payload — but only when the payload
     /// type is a heap type; a plain payload needs no drop, and the
@@ -2467,11 +2583,7 @@ impl FnLower {
         });
         self.emit(IrInstr::Jump { label: done_label });
         self.emit(IrInstr::Label(drop_label));
-        let payload = self.fresh_temp();
-        self.emit(IrInstr::EnumPayload {
-            dest: payload,
-            src,
-        });
+        let payload = self.emit_extract_enum_payload(src, payload_ty);
         self.emit_drop_value(payload, payload_ty);
         self.emit(IrInstr::Label(done_label));
     }
@@ -4268,21 +4380,33 @@ impl FnLower {
                             kind: DropKind::Enum,
                         });
                     }
-                    IrTy::Result(_, _) => {
-                        let payload = self.fresh_temp();
-                        self.emit(IrInstr::EnumPayload {
-                            dest: payload,
-                            src: et,
-                        });
+                    IrTy::Result(_, err_ty) => {
+                        let payload =
+                            self.emit_extract_enum_payload(et, err_ty);
                         self.emit(IrInstr::Drop {
                             src: et,
                             kind: DropKind::Enum,
                         });
-                        self.emit(IrInstr::EnumNew {
-                            dest: ret,
-                            tag: 1,
-                            payload,
-                        });
+                        match err_ty.as_ref() {
+                            IrTy::Tuple(elems) => {
+                                let payloads: Vec<Temp> = (0
+                                    ..elems.len())
+                                    .map(|i| payload + i as u32)
+                                    .collect();
+                                self.emit(IrInstr::EnumNewMulti {
+                                    dest: ret,
+                                    tag: 1,
+                                    payloads,
+                                });
+                            }
+                            _ => {
+                                self.emit(IrInstr::EnumNew {
+                                    dest: ret,
+                                    tag: 1,
+                                    payload,
+                                });
+                            }
+                        }
                     }
                     _ => unreachable!(),
                 }
@@ -4291,11 +4415,7 @@ impl FnLower {
                 // Success path: extract the payload, free the box,
                 // and yield the payload.
                 self.emit(IrInstr::Label(ok_label));
-                let payload = self.fresh_temp();
-                self.emit(IrInstr::EnumPayload {
-                    dest: payload,
-                    src: et,
-                });
+                let payload = self.emit_extract_enum_payload(et, &ok_ty);
                 self.emit(IrInstr::Drop {
                     src: et,
                     kind: DropKind::Enum,
@@ -5688,11 +5808,7 @@ impl FnLower {
                 if let Some((bname, pty)) =
                     self.enum_arm_payload_binding(&arm.pattern, sty)?
                 {
-                    let payload = self.fresh_temp();
-                    self.emit(IrInstr::EnumPayload {
-                        dest: payload,
-                        src: st,
-                    });
+                    let payload = self.emit_extract_enum_payload(st, &pty);
                     let owned = Self::is_heap_ty(&pty);
                     self.declare_var(bname, payload, pty, owned);
                 }
@@ -7942,6 +8058,134 @@ impl FnLower {
         result
     }
 
+    /// `std::net`: (data pointer, length) for a `Vec<u8>` value
+    /// or a `&[u8]` slice — the byte source of `write_all` /
+    /// `send_to`. The pointer addresses 8-byte slots (one per
+    /// byte, like `std::fs::write_bytes`); the runtime helper
+    /// packs the low byte of each slot before writing.
+    fn net_data_len(
+        &mut self,
+        t: Temp,
+        ty: &IrTy,
+    ) -> Result<(Temp, Temp), String> {
+        match ty {
+            IrTy::Vec(inner) if **inner == IrTy::Int => {
+                let data = self.fresh_temp();
+                self.emit(IrInstr::VecData { dest: data, src: t });
+                let len = self.fresh_temp();
+                self.emit(IrInstr::VecLen { dest: len, src: t });
+                Ok((data, len))
+            }
+            IrTy::Slice(inner) if **inner == IrTy::Int => {
+                let data = self.fresh_temp();
+                self.emit(IrInstr::SliceData { dest: data, src: t });
+                let len = self.fresh_temp();
+                self.emit(IrInstr::SliceLen { dest: len, src: t });
+                Ok((data, len))
+            }
+            IrTy::Ptr(inner) => {
+                let v = self.load_vec_ptr(t);
+                self.net_data_len(v, inner)
+            }
+            _ => err(format!(
+                "expected `Vec<u8>` or `&[u8]`, found `{ty}`"
+            )),
+        }
+    }
+
+    /// A whole-`&Vec<u8>` borrow as a byte source (`&v`, `v` a
+    /// variable): read (data, len) straight from the Vec, with no
+    /// slice box at all. The box `&v` would build is
+    /// `[data, len]` — exactly the pair read back out of it — so
+    /// allocating it just to unpack it is pure waste, and the box
+    /// was never freed (NET.md §7 Q15). Only a plain `&v` borrow
+    /// of a `Vec<i32>` variable qualifies: `&mut v` is rejected
+    /// by `lower_ref`, ranged borrows (`&v[a..b]`) need the box's
+    /// bounds check, and anything else falls through to
+    /// `lower_net_data_arg`'s normal path.
+    fn net_whole_vec_borrow(&mut self, arg: &Expr) -> Option<(Temp, Temp)> {
+        let Expr::Unary { op, expr } = arg else {
+            return None;
+        };
+        if *op != UnOp::Ref {
+            return None;
+        }
+        let Expr::Ident(name) = expr.as_ref() else {
+            return None;
+        };
+        let slot = self.lookup_var(name)?;
+        let IrTy::Vec(elem) = &slot.ty else {
+            return None;
+        };
+        if **elem != IrTy::Int {
+            return None;
+        }
+        let data = self.fresh_temp();
+        self.emit(IrInstr::VecData {
+            dest: data,
+            src: slot.temp,
+        });
+        let len = self.fresh_temp();
+        self.emit(IrInstr::VecLen {
+            dest: len,
+            src: slot.temp,
+        });
+        Some((data, len))
+    }
+
+    /// Whether the instructions emitted since `mark` created temp
+    /// `dest` as a fresh slice box (`SliceNew` / `SliceOfArray`
+    /// with that destination). A slice the caller already owns (a
+    /// variable, a parameter, a reborrow) creates no box, so it
+    /// must not be dropped here — its owner drops it exactly once.
+    fn slice_box_created_since(&self, mark: usize, dest: Temp) -> bool {
+        self.instrs[mark..].iter().any(|i| {
+            matches!(
+                i,
+                IrInstr::SliceNew { dest: d, .. }
+                    | IrInstr::SliceOfArray { dest: d, .. }
+                    if *d == dest
+            )
+        })
+    }
+
+    /// Lower the byte-source argument of `write_all` / `send_to` /
+    /// `std::fs::write_bytes`: (data pointer, length, fresh slice
+    /// box to drop after the call, if any). A whole-`&Vec<u8>`
+    /// borrow allocates nothing (`net_whole_vec_borrow`); every
+    /// other source is lowered normally, and when that creates a
+    /// fresh slice box (`&v[a..b]`, `&a`, a slice-returning call)
+    /// the box is returned for the caller to drop after the
+    /// helper call — the helper itself only receives (data, len)
+    /// and can never free it, which is the NET.md §7 Q15 leak
+    /// (16 bytes per call). The drop runs on both the `Ok` and
+    /// the `Err` path: the helper returns a `Result` box, it
+    /// never aborts, so straight-line code after the `Call`
+    /// always executes.
+    fn lower_net_data_arg(
+        &mut self,
+        arg: &Expr,
+    ) -> Result<(Temp, Temp, Option<Temp>), String> {
+        if let Some((data, len)) = self.net_whole_vec_borrow(arg) {
+            return Ok((data, len, None));
+        }
+        let mark = self.instrs.len();
+        let (dt, dty) = self.lower_expr(arg)?;
+        let (data, len) = self.net_data_len(dt, &dty)?;
+        let fresh =
+            matches!(dty, IrTy::Slice(_)) && self.slice_box_created_since(mark, dt);
+        Ok((data, len, fresh.then_some(dt)))
+    }
+
+    /// Drop a fresh slice box returned by `lower_net_data_arg`,
+    /// if any. The box holds `[data_ptr, len]` only — the data
+    /// itself belongs to the Vec/array and is never freed.
+    fn drop_net_slice_box(&mut self, slice_box: Option<Temp>) {
+        if let Some(t) = slice_box {
+            self.emit_drop_value(t, &IrTy::Slice(Box::new(IrTy::Int)));
+        }
+    }
+
     fn lower_call(
         &mut self,
         callee: &Expr,
@@ -8036,6 +8280,208 @@ impl FnLower {
                     }
                     _ => err(format!(
                         "type `{bty}` has no method `recv()` in codegen v0.1"
+                    )),
+                };
+            }
+            // `std::net` (NET.md §1.1): the socket methods. Each
+            // is one runtime-helper call returning the `Result`
+            // box directly (the `ferra_channel_recv` precedent),
+            // so no branching in the IR. The receiver is only
+            // borrowed, so it stays live for the next call.
+            if name == "accept" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::TcpListener => {
+                        if !args.is_empty() {
+                            return err(
+                                "`accept` takes 0 arguments".to_string()
+                            );
+                        }
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_net_tcp_accept".to_string(),
+                            args: vec![bt],
+                        });
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::TcpStream),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `accept()` in codegen v0.1"
+                    )),
+                };
+            }
+            if name == "read_up_to" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::TcpStream => {
+                        if args.len() != 1 {
+                            return err(
+                                "`read_up_to` takes 1 argument".to_string()
+                            );
+                        }
+                        let (mt, _) = self.lower_expr(&args[0])?;
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_net_tcp_read".to_string(),
+                            args: vec![bt, mt],
+                        });
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::Vec(Box::new(IrTy::Int))),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `read_up_to()` in codegen v0.1"
+                    )),
+                };
+            }
+            if name == "write_all" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::TcpStream => {
+                        if args.len() != 1 {
+                            return err(
+                                "`write_all` takes 1 argument".to_string()
+                            );
+                        }
+                        let (data, len, slice_box) =
+                            self.lower_net_data_arg(&args[0])?;
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_net_tcp_write_all".to_string(),
+                            args: vec![bt, data, len],
+                        });
+                        self.drop_net_slice_box(slice_box);
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::Unit),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `write_all()` in codegen v0.1"
+                    )),
+                };
+            }
+            if name == "write_all_str" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::TcpStream => {
+                        if args.len() != 1 {
+                            return err(
+                                "`write_all_str` takes 1 argument".to_string()
+                            );
+                        }
+                        let (st, sty) = self.lower_expr(&args[0])?;
+                        match sty {
+                            IrTy::Str | IrTy::String => {}
+                            _ => {
+                                return err(format!(
+                                    "`write_all_str` expects `&str` or `String`, found `{sty}`"
+                                ))
+                            }
+                        }
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_net_tcp_write_str".to_string(),
+                            args: vec![bt, st],
+                        });
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::Unit),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `write_all_str()` in codegen v0.1"
+                    )),
+                };
+            }
+            if name == "send_to" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::UdpSocket => {
+                        if args.len() != 2 {
+                            return err(
+                                "`send_to` takes 2 arguments".to_string()
+                            );
+                        }
+                        let (data, len, slice_box) =
+                            self.lower_net_data_arg(&args[0])?;
+                        let (at, aty) = self.lower_expr(&args[1])?;
+                        match aty {
+                            IrTy::Str | IrTy::String => {}
+                            _ => {
+                                return err(format!(
+                                    "`send_to` expects `&str` as its second argument, found `{aty}`"
+                                ))
+                            }
+                        }
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_net_udp_send_to".to_string(),
+                            args: vec![bt, data, len, at],
+                        });
+                        self.drop_net_slice_box(slice_box);
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::Int),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `send_to()` in codegen v0.1"
+                    )),
+                };
+            }
+            if name == "recv_from" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::UdpSocket => {
+                        if args.len() != 1 {
+                            return err(
+                                "`recv_from` takes 1 argument".to_string()
+                            );
+                        }
+                        let (mt, _) = self.lower_expr(&args[0])?;
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_net_udp_recv_from".to_string(),
+                            args: vec![bt, mt],
+                        });
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::Tuple(vec![
+                                    IrTy::Vec(Box::new(IrTy::Int)),
+                                    IrTy::String,
+                                ])),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `recv_from()` in codegen v0.1"
                     )),
                 };
             }
@@ -8733,6 +9179,39 @@ impl FnLower {
                     )),
                 }
             }
+            // `std::net` (NET.md §1.7): `String::from_utf8`
+            // moves a `Vec<u8>` in; `ferra_string_from_utf8`
+            // validates it and repacks it into a `String`
+            // (or `Err("invalid utf-8")`).
+            "String::from_utf8" => {
+                if args.len() != 1 {
+                    return err(
+                        "`String::from_utf8` takes 1 argument".to_string()
+                    );
+                }
+                let (t, ty) =
+                    self.lower_expr_ctx(&args[0], UseCtx::Move)?;
+                match ty {
+                    IrTy::Vec(inner) if *inner == IrTy::Int => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_string_from_utf8".to_string(),
+                            args: vec![t],
+                        });
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::String),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "`String::from_utf8` expects `Vec<u8>`, found `{ty}`"
+                    )),
+                }
+            }
             "Box::new" => {
                 if args.len() != 1 {
                     return err("`Box::new` takes 1 argument".to_string());
@@ -8870,6 +9349,12 @@ impl FnLower {
                     &aty,
                     if name.as_str() == "Some" { "Option" } else { "Result" },
                 )?;
+                // A tuple payload's slot count, taken before
+                // `aty` moves into `full_ty` below.
+                let tuple_len = match &aty {
+                    IrTy::Tuple(elems) => Some(elems.len()),
+                    _ => None,
+                };
                 let full_ty = match (name.as_str(), expected_enum) {
                     (_, Some(t)) => t,
                     ("Some", None) => IrTy::Option(Box::new(aty)),
@@ -8878,11 +9363,29 @@ impl FnLower {
                     _ => unreachable!(),
                 };
                 let dest = self.fresh_temp();
-                self.emit(IrInstr::EnumNew {
-                    dest,
-                    tag,
-                    payload: at,
-                });
+                // A tuple payload (`Ok((v, s))` — the `recv_from`
+                // shape) goes in the multi-slot box layout
+                // (`EnumNewMulti`), matching the runtime helper's
+                // box; anything else is the single-slot `EnumNew`.
+                match tuple_len {
+                    Some(n) => {
+                        let payloads: Vec<Temp> = (0..n)
+                            .map(|i| at + i as u32)
+                            .collect();
+                        self.emit(IrInstr::EnumNewMulti {
+                            dest,
+                            tag,
+                            payloads,
+                        });
+                    }
+                    None => {
+                        self.emit(IrInstr::EnumNew {
+                            dest,
+                            tag,
+                            payload: at,
+                        });
+                    }
+                }
                 Ok((dest, full_ty))
             }
             "None" => {
@@ -9025,7 +9528,14 @@ impl FnLower {
                 // the low byte of each element of a `Vec<u8>` (any
                 // integer element type) or a `&[u8]` slice, via
                 // `ferra_write_bytes(path, data, len)`. Returns a
-                // `Result<(), String>` box.
+                // `Result<(), String>` box. The byte source goes
+                // through `lower_net_data_arg`, like `write_all` /
+                // `send_to`: a whole-`&Vec<u8>` borrow allocates no
+                // slice box, and any other fresh box is dropped
+                // after the call (NET.md §7 Q15). This also accepts
+                // a `&Vec<u8>` variable, which the old inline
+                // extraction rejected at codegen after passing the
+                // type checker.
                 if args.len() != 2 {
                     return err(format!(
                         "`std::fs::write_bytes` takes 2 arguments, got {}",
@@ -9041,34 +9551,15 @@ impl FnLower {
                         ))
                     }
                 }
-                let (bt, bty) = self.lower_expr(&args[1])?;
-                let (data, len) = match &bty {
-                    IrTy::Vec(inner) if **inner == IrTy::Int => {
-                        let data = self.fresh_temp();
-                        self.emit(IrInstr::VecData { dest: data, src: bt });
-                        let len = self.fresh_temp();
-                        self.emit(IrInstr::VecLen { dest: len, src: bt });
-                        (data, len)
-                    }
-                    IrTy::Slice(inner) if **inner == IrTy::Int => {
-                        let data = self.fresh_temp();
-                        self.emit(IrInstr::SliceData { dest: data, src: bt });
-                        let len = self.fresh_temp();
-                        self.emit(IrInstr::SliceLen { dest: len, src: bt });
-                        (data, len)
-                    }
-                    _ => {
-                        return err(format!(
-                            "`std::fs::write_bytes` expects `Vec<u8>` or `&[u8]`, found `{bty}`"
-                        ))
-                    }
-                };
+                let (data, len, slice_box) =
+                    self.lower_net_data_arg(&args[1])?;
                 let dest = self.fresh_temp();
                 self.emit(IrInstr::Call {
                     dest: Some(dest),
                     name: "ferra_write_bytes".to_string(),
                     args: vec![pt, data, len],
                 });
+                self.drop_net_slice_box(slice_box);
                 Ok((
                     dest,
                     IrTy::Result(Box::new(IrTy::Unit), Box::new(IrTy::String)),
@@ -9190,6 +9681,147 @@ impl FnLower {
                         Box::new(IrTy::String),
                     ),
                 ))
+            }
+            "std::io::read_stdin_line" => {
+                // LSP port (P0): `std::io::read_stdin_line()` ->
+                // the `ferra_read_stdin_line` helper, returning a
+                // `Result<String, String>` box.
+                if !args.is_empty() {
+                    return err(format!(
+                        "`std::io::read_stdin_line` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_read_stdin_line".to_string(),
+                    args: vec![],
+                });
+                Ok((
+                    dest,
+                    IrTy::Result(
+                        Box::new(IrTy::String),
+                        Box::new(IrTy::String),
+                    ),
+                ))
+            }
+            "std::io::read_stdin_bytes" => {
+                // LSP port (P0): `std::io::read_stdin_bytes(n)` ->
+                // the `ferra_read_stdin_bytes` helper, returning a
+                // `Result<String, String>` box. The type checker
+                // already validated the argument is `i32`.
+                if args.len() != 1 {
+                    return err(format!(
+                        "`std::io::read_stdin_bytes` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (nt, _) = self.lower_expr(&args[0])?;
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_read_stdin_bytes".to_string(),
+                    args: vec![nt],
+                });
+                Ok((
+                    dest,
+                    IrTy::Result(
+                        Box::new(IrTy::String),
+                        Box::new(IrTy::String),
+                    ),
+                ))
+            }
+            // `std::net` (NET.md §1.1): the socket associated
+            // functions — one runtime-helper call each, returning
+            // the `Result` box directly. The address is only
+            // borrowed.
+            "std::net::TcpListener::bind" => {
+                if args.len() != 1 {
+                    return err(
+                        "`std::net::TcpListener::bind` takes 1 argument"
+                            .to_string(),
+                    );
+                }
+                let (t, ty) = self.lower_expr(&args[0])?;
+                match ty {
+                    IrTy::Str | IrTy::String => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_net_tcp_bind".to_string(),
+                            args: vec![t],
+                        });
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::TcpListener),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "`std::net::TcpListener::bind` expects `&str`, found `{ty}`"
+                    )),
+                }
+            }
+            "std::net::TcpStream::connect" => {
+                if args.len() != 1 {
+                    return err(
+                        "`std::net::TcpStream::connect` takes 1 argument"
+                            .to_string(),
+                    );
+                }
+                let (t, ty) = self.lower_expr(&args[0])?;
+                match ty {
+                    IrTy::Str | IrTy::String => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_net_tcp_connect".to_string(),
+                            args: vec![t],
+                        });
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::TcpStream),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "`std::net::TcpStream::connect` expects `&str`, found `{ty}`"
+                    )),
+                }
+            }
+            "std::net::UdpSocket::bind" => {
+                if args.len() != 1 {
+                    return err(
+                        "`std::net::UdpSocket::bind` takes 1 argument"
+                            .to_string(),
+                    );
+                }
+                let (t, ty) = self.lower_expr(&args[0])?;
+                match ty {
+                    IrTy::Str | IrTy::String => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_net_udp_bind".to_string(),
+                            args: vec![t],
+                        });
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::UdpSocket),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "`std::net::UdpSocket::bind` expects `&str`, found `{ty}`"
+                    )),
+                }
             }
             "std::fs::read_to_string" => {
                 // Phase 7: `std::fs::read_to_string(path: &str)` ->
@@ -9581,6 +10213,25 @@ impl FnLower {
                         Box::new(IrTy::String),
                         Box::new(IrTy::String),
                     )),
+                    // `std::net` (NET.md §1.1/§1.7).
+                    "std::net::TcpListener::bind" => Some(IrTy::Result(
+                        Box::new(IrTy::TcpListener),
+                        Box::new(IrTy::String),
+                    )),
+                    "std::net::TcpStream::connect" => {
+                        Some(IrTy::Result(
+                            Box::new(IrTy::TcpStream),
+                            Box::new(IrTy::String),
+                        ))
+                    }
+                    "std::net::UdpSocket::bind" => Some(IrTy::Result(
+                        Box::new(IrTy::UdpSocket),
+                        Box::new(IrTy::String),
+                    )),
+                    "String::from_utf8" => Some(IrTy::Result(
+                        Box::new(IrTy::String),
+                        Box::new(IrTy::String),
+                    )),
                     "std::fs::write"
                     | "std::fs::write_bytes"
                     | "std::fs::set_executable" => Some(IrTy::Result(
@@ -9676,6 +10327,30 @@ impl FnLower {
                         }
                         _ => None,
                     },
+                    // `std::net` (NET.md §1.1): the socket methods.
+                    "accept" => Some(IrTy::Result(
+                        Box::new(IrTy::TcpStream),
+                        Box::new(IrTy::String),
+                    )),
+                    "read_up_to" => Some(IrTy::Result(
+                        Box::new(IrTy::Vec(Box::new(IrTy::Int))),
+                        Box::new(IrTy::String),
+                    )),
+                    "write_all" | "write_all_str" => Some(IrTy::Result(
+                        Box::new(IrTy::Unit),
+                        Box::new(IrTy::String),
+                    )),
+                    "send_to" => Some(IrTy::Result(
+                        Box::new(IrTy::Int),
+                        Box::new(IrTy::String),
+                    )),
+                    "recv_from" => Some(IrTy::Result(
+                        Box::new(IrTy::Tuple(vec![
+                            IrTy::Vec(Box::new(IrTy::Int)),
+                            IrTy::String,
+                        ])),
+                        Box::new(IrTy::String),
+                    )),
                     "push" | "push_str" | "insert" | "remove" => {
                         Some(IrTy::Unit)
                     }
@@ -9994,7 +10669,10 @@ impl FnLower {
                         | IrTy::Guard(_)
                         | IrTy::Handle(_)
                         | IrTy::Sender(_)
-                        | IrTy::Receiver(_) => {
+                        | IrTy::Receiver(_)
+                        | IrTy::TcpListener
+                        | IrTy::TcpStream
+                        | IrTy::UdpSocket => {
                             return err(format!(
                                 "cannot print a value of type `{ty}` with `{{}}` in codegen v0.1 (print its fields (`p.x`, `t.0`) instead)"
                             ))
@@ -10976,6 +11654,142 @@ fn main() {
             i,
             IrInstr::VecIndexAddr { .. }
         )));
+    }
+
+    #[test]
+    fn net_write_all_slice_box_is_freed_or_never_built() {
+        // NET.md §7 Q15: the `&Vec<u8>` -> `&[u8]` slice box was
+        // never freed — 16 bytes leaked per `write_all` call.
+        // A whole-`&v` borrow now reads (data, len) straight from
+        // the Vec, so no box is allocated at all; a ranged borrow
+        // still builds one, but it is dropped right after the call.
+        let slice_news = |f: &crate::ir::IrFn| {
+            f.instrs
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i,
+                        IrInstr::SliceNew { .. } | IrInstr::SliceOfArray { .. }
+                    )
+                })
+                .count()
+        };
+        let slice_drops = |f: &crate::ir::IrFn| {
+            f.instrs
+                .iter()
+                .filter(|i| {
+                    matches!(i, IrInstr::Drop { kind: DropKind::Slice, .. })
+                })
+                .count()
+        };
+
+        // Whole borrow: no slice box, `write_all` reads the Vec.
+        let ir = lower_src(
+            "fn f(s: TcpStream, v: Vec<i32>) { let _ = s.write_all(&v); } fn main() {}",
+        )
+        .unwrap();
+        let f = ir.fns.iter().find(|f| f.name == "f").unwrap();
+        assert_eq!(slice_news(f), 0, "{ir}");
+        assert_eq!(slice_drops(f), 0, "{ir}");
+        assert!(f.instrs.iter().any(|i| matches!(
+            i,
+            IrInstr::Call { name, .. } if name == "ferra_net_tcp_write_all"
+        )));
+
+        // Ranged borrow: one box, dropped right after the call,
+        // and the dropped temp is the box itself.
+        let ir = lower_src(
+            "fn f(s: TcpStream, v: Vec<i32>) { let _ = s.write_all(&v[0..2]); } fn main() {}",
+        )
+        .unwrap();
+        let f = ir.fns.iter().find(|f| f.name == "f").unwrap();
+        assert_eq!(slice_news(f), 1, "{ir}");
+        assert_eq!(slice_drops(f), 1, "{ir}");
+        let box_dest = f.instrs.iter().find_map(|i| match i {
+            IrInstr::SliceNew { dest, .. } => Some(*dest),
+            _ => None,
+        });
+        let drop_src = f.instrs.iter().find_map(|i| match i {
+            IrInstr::Drop {
+                src,
+                kind: DropKind::Slice,
+            } => Some(*src),
+            _ => None,
+        });
+        assert_eq!(box_dest, drop_src, "{ir}");
+        let call_pos = f
+            .instrs
+            .iter()
+            .position(|i| {
+                matches!(i, IrInstr::Call { name, .. } if name == "ferra_net_tcp_write_all")
+            })
+            .unwrap();
+        let drop_pos = f
+            .instrs
+            .iter()
+            .position(|i| matches!(i, IrInstr::Drop { kind: DropKind::Slice, .. }))
+            .unwrap();
+        assert!(drop_pos > call_pos, "{ir}");
+
+        // An owned slice is dropped exactly once, by its owner —
+        // not by the `write_all` call that borrowed it.
+        let ir = lower_src(
+            "fn f(s: TcpStream, v: Vec<i32>) { let t = &v; let _ = s.write_all(t); } fn main() {}",
+        )
+        .unwrap();
+        let f = ir.fns.iter().find(|f| f.name == "f").unwrap();
+        assert_eq!(slice_news(f), 1, "{ir}");
+        assert_eq!(slice_drops(f), 1, "{ir}");
+
+        // A `&Vec<u8>` parameter never builds a box either (the
+        // `Ptr` path loads the Vec directly), so nothing is dropped.
+        let ir = lower_src(
+            "fn f(s: TcpStream, v: &Vec<i32>) { let _ = s.write_all(v); } fn main() {}",
+        )
+        .unwrap();
+        let f = ir.fns.iter().find(|f| f.name == "f").unwrap();
+        assert_eq!(slice_news(f), 0, "{ir}");
+        assert_eq!(slice_drops(f), 0, "{ir}");
+    }
+
+    #[test]
+    fn net_send_to_and_write_bytes_share_the_slice_box_fix() {
+        // Same leak class as `write_all` (NET.md §7 Q15):
+        // `send_to` and `std::fs::write_bytes` consumed a fresh
+        // slice box and never freed it either.
+        let slice_news = |f: &crate::ir::IrFn| {
+            f.instrs
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i,
+                        IrInstr::SliceNew { .. } | IrInstr::SliceOfArray { .. }
+                    )
+                })
+                .count()
+        };
+        let slice_drops = |f: &crate::ir::IrFn| {
+            f.instrs
+                .iter()
+                .filter(|i| {
+                    matches!(i, IrInstr::Drop { kind: DropKind::Slice, .. })
+                })
+                .count()
+        };
+        let ir = lower_src(
+            "fn g(u: UdpSocket, v: Vec<i32>) { let _ = u.send_to(&v, \"127.0.0.1:1\"); let _ = u.send_to(&v[0..1], \"127.0.0.1:1\"); } fn main() {}",
+        )
+        .unwrap();
+        let g = ir.fns.iter().find(|f| f.name == "g").unwrap();
+        assert_eq!(slice_news(g), 1, "{ir}");
+        assert_eq!(slice_drops(g), 1, "{ir}");
+        let ir = lower_src(
+            "fn h(v: Vec<i32>) { let _ = std::fs::write_bytes(\"x\", &v); let _ = std::fs::write_bytes(\"x\", &v[0..1]); } fn main() {}",
+        )
+        .unwrap();
+        let h = ir.fns.iter().find(|f| f.name == "h").unwrap();
+        assert_eq!(slice_news(h), 1, "{ir}");
+        assert_eq!(slice_drops(h), 1, "{ir}");
     }
 
     #[test]

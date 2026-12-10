@@ -1,0 +1,30 @@
+enum Color {
+    Red,
+    Green,
+}
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+impl Point {
+    fn sum(&self) -> i32 {
+        return self.x + self.y;
+    }
+}
+
+fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn main() {
+    let p = Point { x: 1, y: 2 };
+    let total = p.sum();
+    let s = String::from("hi");
+    let n = s.len();
+    let v = add(total, n);
+    let c = Color::Red;
+    println!("{}", v);
+}
+// end of fixture

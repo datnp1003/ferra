@@ -1,0 +1,27 @@
+// Thread-unsafe allocator repro (NET.md §7 Q16): two threads each
+// build a fresh `String` in a tight loop (`String::from` +
+// `push_str`), then report the summed length. Expected stdout:
+// `22000 22000` (2000 iterations x 11 bytes per thread).
+// Before the allocator lock this segfaults 5/5 under the direct
+// emitter and aborts 5/5 under `--emit-asm` (double free /
+// unaligned tcache chunk); single-threaded the same logic prints
+// `22000 22000`.
+fn worker(_dummy: i32) -> i32 {
+    let mut total = 0;
+    let mut i = 0;
+    while i < 2000 {
+        let mut s = String::from("hello ");
+        s.push_str("world");
+        total += s.len();
+        i += 1;
+    }
+    return total;
+}
+
+fn main() {
+    let h0 = std::thread::spawn(worker, 0);
+    let h1 = std::thread::spawn(worker, 0);
+    let a = h0.join();
+    let b = h1.join();
+    println!("{} {}", a, b);
+}

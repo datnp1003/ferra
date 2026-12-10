@@ -1,0 +1,17 @@
+// NET.md §1: binding the same address twice must fail with
+// "cannot bind address" (SO_REUSEADDR does not allow two
+// simultaneous binds). Expected stdout:
+// `cannot bind address`.
+fn main() {
+    let _l1 = match std::net::TcpListener::bind("127.0.0.1:18084") {
+        Ok(l) => l,
+        Err(e) => {
+            println!("bind1 err {}", e);
+            return;
+        },
+    };
+    match std::net::TcpListener::bind("127.0.0.1:18084") {
+        Ok(_) => println!("bind2 ok?!"),
+        Err(e) => println!("{}", e),
+    }
+}

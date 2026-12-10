@@ -1,0 +1,210 @@
+// ferra-src-clean/test_analysis.fer — test driver for the
+// analysis layer (`analysis_analysis.fer`, LSP-FMT.md §2/§3,
+// PORT-LSP-FMT.md G13–G16).
+//
+// Unit programs print PASS/FAIL per case plus a
+// "<n> passed, <n> failed" summary, and exit 0 when all
+// pass, 1 otherwise.
+//
+// Coverage: `analysis_build` on a fixture with a struct,
+// impl methods, a free function and locals; `resolve_at`
+// for structs, methods (user and builtin), fields,
+// locals, free functions and `std::` items (which resolve
+// to nothing); `word_at` and `in_string_or_comment`;
+// `enclosing_fn` / `enclosing_impl`; `methods_of`;
+// `locals_at`; `visible_symbols`.
+//
+// Usage (run from the repo root, `workspace/work/ferra-lang`):
+//   ferra run ferra-src-clean/test_analysis.fer [fixture]
+// Default fixture: ferra-src-clean/lsp_fixtures/basic.fer
+
+mod analysis_analysis;
+mod modules_loader;
+mod types_typecheck;
+mod expand_expand;
+
+fn expect(cond: bool, name: &str, passed: &mut i32, failed: &mut i32) {
+    if cond {
+        println!("PASS {}", name);
+        *passed = *passed + 1;
+    } else {
+        println!("FAIL {}", name);
+        *failed = *failed + 1;
+    }
+}
+
+fn str_contains(hay: &str, needle: &str) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        let mut ok = true;
+        let mut j = 0;
+        while j < needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false;
+            }
+            j += 1;
+        }
+        if ok {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn vec_contains_str(v: &Vec<String>, want: &str) -> bool {
+    let mut i = 0;
+    while i < v.len() {
+        if v[i] == want {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn read_file_or_empty(path: &str) -> String {
+    let r = std::fs::read_to_string(path);
+    match r {
+        Ok(s) => {
+            return s;
+        }
+        Err(_) => {
+            return String::from("");
+        }
+    }
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+    let mut failed = 0;
+    let args = std::env::args();
+    let mut fixture = String::from("ferra-src-clean/lsp_fixtures/basic.fer");
+    if args.len() > 1 {
+        fixture = format!("{}", args[1]);
+    }
+    let prog = loader_load_program(format!("{}", fixture));
+    if !prog.ok {
+        println!("FAIL load: {} at {}:{}:{}", prog.err_message, prog.err_file, prog.err_line, prog.err_col);
+        return 1;
+    }
+    expect(prog.ok, "load ok", &mut passed, &mut failed);
+    let info = typecheck_check_with_info(&prog);
+    if !info.ok {
+        println!("FAIL check: {} at {}:{}:{}", info.err_message, info.err_file, info.err_line, info.err_col);
+        return 1;
+    }
+    expect(info.ok, "check ok", &mut passed, &mut failed);
+    let mut texts: Vec<String> = Vec::new();
+    let mut fi = 0;
+    while fi < prog.files.len() {
+        let f = format!("{}", prog.files[fi]);
+        texts.push(read_file_or_empty(&f));
+        fi += 1;
+    }
+    let a = analysis_build(&prog, &info, &texts);
+    let file = format!("{}", prog.files[0]);
+    let text = format!("{}", texts[0]);
+
+    // --- resolve_at ---
+    let r1 = analysis_resolve_at(&a, &file, &text, 22, 13);
+    expect(r1.found && r1.has_def && r1.def_line == 6 && r1.def_col == 8 && r1.detail == "struct Point { x: i32, y: i32 }", "resolve struct Point", &mut passed, &mut failed);
+    let r2 = analysis_resolve_at(&a, &file, &text, 27, 20);
+    let d2 = format!("{}", r2.detail);
+    expect(r2.found && r2.has_def && r2.def_line == 1 && r2.def_col == 6 && str_contains(&d2, "enum Color"), "resolve enum variant Red via ::", &mut passed, &mut failed);
+    let r2b = analysis_resolve_at(&a, &file, &text, 27, 13);
+    let d2b = format!("{}", r2b.detail);
+    expect(r2b.found && r2b.has_def && r2b.def_line == 1 && r2b.def_col == 6 && str_contains(&d2b, "enum Color"), "resolve enum Color", &mut passed, &mut failed);
+    let r3 = analysis_resolve_at(&a, &file, &text, 23, 19);
+    expect(r3.found && r3.has_def && r3.def_line == 12 && r3.def_col == 8 && r3.detail == "fn Point::sum(&self) -> i32", "resolve method sum via dot", &mut passed, &mut failed);
+    let r4 = analysis_resolve_at(&a, &file, &text, 23, 17);
+    expect(r4.found && r4.has_def && r4.def_line == 22 && r4.def_col == 9 && r4.detail == "let p: Point", "resolve local p", &mut passed, &mut failed);
+    let r5 = analysis_resolve_at(&a, &file, &text, 25, 15);
+    let d5 = format!("{}", r5.detail);
+    expect(r5.found && !r5.has_def && r5.has_detail && str_contains(&d5, "len"), "resolve builtin len (detail only)", &mut passed, &mut failed);
+    let r6 = analysis_resolve_at(&a, &file, &text, 13, 21);
+    expect(r6.found && r6.has_def && r6.def_line == 6 && r6.def_col == 8 && r6.detail == "Point.x: i32", "resolve field self.x", &mut passed, &mut failed);
+    let r7 = analysis_resolve_at(&a, &file, &text, 26, 13);
+    expect(r7.found && r7.has_def && r7.def_line == 17 && r7.def_col == 4 && r7.detail == "fn add(a: i32, b: i32) -> i32", "resolve fn add", &mut passed, &mut failed);
+    let r8 = analysis_resolve_at(&a, &file, &text, 26, 17);
+    expect(r8.found && r8.has_def && r8.def_line == 23 && r8.def_col == 9 && r8.detail == "let total: i32", "resolve local total", &mut passed, &mut failed);
+    let r9 = analysis_resolve_at(&a, &file, &text, 28, 20);
+    expect(r9.found && r9.has_def && r9.def_line == 26 && r9.def_col == 9 && r9.detail == "let v: i32", "resolve local v", &mut passed, &mut failed);
+    let r10 = analysis_resolve_at(&a, &file, &text, 24, 13);
+    expect(!r10.found, "std String resolves to nothing", &mut passed, &mut failed);
+    let r11 = analysis_resolve_at(&a, &file, &text, 24, 21);
+    expect(!r11.found, "std from resolves to nothing", &mut passed, &mut failed);
+    let r12 = analysis_resolve_at(&a, &file, &text, 22, 12);
+    expect(!r12.found, "whitespace resolves to nothing", &mut passed, &mut failed);
+    let r13 = analysis_resolve_at(&a, &file, &text, 13, 16);
+    expect(r13.found && r13.has_def && r13.def_line == 11 && r13.detail == "struct Point { x: i32, y: i32 }", "resolve self", &mut passed, &mut failed);
+
+    // --- word_at / strings / comments ---
+    let w1 = analysis_word_at(&text, 22, 13);
+    expect(w1.found && w1.word == "Point" && w1.start == 13 && w1.end == 18, "word_at Point", &mut passed, &mut failed);
+    let w2 = analysis_word_at(&text, 22, 18);
+    expect(w2.found && w2.word == "Point", "word_at just after word", &mut passed, &mut failed);
+    expect(analysis_in_string_or_comment(&text, 24, 27) == 1, "inside string", &mut passed, &mut failed);
+    expect(analysis_in_string_or_comment(&text, 24, 13) == 0, "outside string", &mut passed, &mut failed);
+    expect(analysis_in_string_or_comment(&text, 30, 5) == 1, "inside line comment", &mut passed, &mut failed);
+
+    // --- enclosing scopes ---
+    expect(analysis_enclosing_fn(&a, &file, 23) == 21, "enclosing fn of line 23", &mut passed, &mut failed);
+    expect(analysis_enclosing_fn(&a, &file, 12) == 12, "enclosing fn of line 12", &mut passed, &mut failed);
+    expect(analysis_enclosing_fn(&a, &file, 7) == -1, "no enclosing fn on line 7", &mut passed, &mut failed);
+    let ei = analysis_enclosing_impl(&a, &file, 13);
+    expect(ei >= 0 && a.impl_lines[ei] == 11, "enclosing impl of line 13", &mut passed, &mut failed);
+    expect(analysis_enclosing_impl(&a, &file, 23) == -1, "no enclosing impl on line 23", &mut passed, &mut failed);
+
+    // --- methods_of ---
+    let mut mnames: Vec<String> = Vec::new();
+    let mut mdetails: Vec<String> = Vec::new();
+    analysis_methods_of(&a, "Point", &mut mnames, &mut mdetails);
+    expect(vec_contains_str(&mnames, "sum") && !vec_contains_str(&mnames, "new"), "methods_of Point has sum, not new", &mut passed, &mut failed);
+    let mut snames: Vec<String> = Vec::new();
+    let mut sdetails: Vec<String> = Vec::new();
+    analysis_methods_of(&a, "String", &mut snames, &mut sdetails);
+    expect(vec_contains_str(&snames, "len") && vec_contains_str(&snames, "push_str"), "methods_of String has len/push_str", &mut passed, &mut failed);
+    let mut sorted = true;
+    let mut si = 1;
+    while si < snames.len() {
+        if snames[si - 1] > snames[si] {
+            sorted = false;
+        }
+        si += 1;
+    }
+    expect(sorted, "methods_of String sorted", &mut passed, &mut failed);
+
+    // --- locals_at / visible_symbols ---
+    let mut locs: Vec<i32> = Vec::new();
+    analysis_locals_at(&a, &file, 21, 26, &mut locs);
+    let mut lnames: Vec<String> = Vec::new();
+    let mut li = 0;
+    while li < locs.len() {
+        lnames.push(format!("{}", a.loc_names[locs[li]]));
+        li += 1;
+    }
+    expect(vec_contains_str(&lnames, "p") && vec_contains_str(&lnames, "total") && vec_contains_str(&lnames, "s") && vec_contains_str(&lnames, "n"), "locals_at main line 26", &mut passed, &mut failed);
+    let pkg = analysis_file_package(&a, &file);
+    let mut vis: Vec<i32> = Vec::new();
+    analysis_visible_symbols(&a, &file, &pkg, &mut vis);
+    let mut vnames: Vec<String> = Vec::new();
+    let mut vi = 0;
+    while vi < vis.len() {
+        vnames.push(format!("{}", a.sym_names[vis[vi]]));
+        vi += 1;
+    }
+    expect(vec_contains_str(&vnames, "Point") && vec_contains_str(&vnames, "add") && vec_contains_str(&vnames, "main") && vec_contains_str(&vnames, "Color"), "visible_symbols has Point/add/main/Color", &mut passed, &mut failed);
+
+    println!("{} passed, {} failed", passed, failed);
+    if failed > 0 {
+        return 1;
+    }
+    return 0;
+}

@@ -779,7 +779,52 @@ impl<'a> BChecker<'a> {
                         "std::env::args" => {
                             return Ty::Vec(Box::new(Ty::String));
                         }
-                        "std::fs::read_to_string" | "std::env::current_dir" => {
+                        "std::fs::read_to_string"
+                        | "std::env::current_dir"
+                        | "std::io::read_stdin_line"
+                        | "std::io::read_stdin_bytes" => {
+                            return Ty::Named(
+                                "Result".to_string(),
+                                vec![Ty::String, Ty::String],
+                            );
+                        }
+                        // `std::net` (NET.md §1.1): the socket
+                        // associated functions return `Result`s
+                        // over the handle types (all `Move`, so
+                        // the exact inner type matters for
+                        // move tracking — a stream moved into
+                        // `spawn` must be marked moved).
+                        "std::net::TcpListener::bind" => {
+                            return Ty::Named(
+                                "Result".to_string(),
+                                vec![
+                                    Ty::Named("TcpListener".to_string(), vec![]),
+                                    Ty::String,
+                                ],
+                            );
+                        }
+                        "std::net::TcpStream::connect" => {
+                            return Ty::Named(
+                                "Result".to_string(),
+                                vec![
+                                    Ty::Named("TcpStream".to_string(), vec![]),
+                                    Ty::String,
+                                ],
+                            );
+                        }
+                        "std::net::UdpSocket::bind" => {
+                            return Ty::Named(
+                                "Result".to_string(),
+                                vec![
+                                    Ty::Named("UdpSocket".to_string(), vec![]),
+                                    Ty::String,
+                                ],
+                            );
+                        }
+                        // `std::net` (NET.md §1.7):
+                        // `String::from_utf8` moves the bytes in
+                        // and returns `Result<String, String>`.
+                        "String::from_utf8" => {
                             return Ty::Named(
                                 "Result".to_string(),
                                 vec![Ty::String, Ty::String],
@@ -954,6 +999,103 @@ impl<'a> BChecker<'a> {
                                 Ty::Named(
                                     "Option".to_string(),
                                     vec![a[0].clone()],
+                                )
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    // `std::net` (NET.md §1.1): the socket
+                    // methods. `accept` / `read_up_to` return
+                    // `Result`s (unwrapped by `?` via the
+                    // `Expr::Try` arm above); `write_all` /
+                    // `write_all_str` return `Result<(), String>`;
+                    // `send_to` returns `Result<i32, String>`;
+                    // `recv_from` returns
+                    // `Result<(Vec<u8>, String), String>`.
+                    if name == "accept" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, _)
+                                if n == "TcpListener" =>
+                            {
+                                Ty::Named(
+                                    "Result".to_string(),
+                                    vec![
+                                        Ty::Named(
+                                            "TcpStream".to_string(),
+                                            vec![],
+                                        ),
+                                        Ty::String,
+                                    ],
+                                )
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "read_up_to" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, _)
+                                if n == "TcpStream" =>
+                            {
+                                Ty::Named(
+                                    "Result".to_string(),
+                                    vec![
+                                        Ty::Vec(Box::new(Ty::Int(
+                                            crate::typecheck::IntTy::U8,
+                                        ))),
+                                        Ty::String,
+                                    ],
+                                )
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "write_all" || name == "write_all_str" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, _)
+                                if n == "TcpStream" =>
+                            {
+                                Ty::Named(
+                                    "Result".to_string(),
+                                    vec![Ty::Unit, Ty::String],
+                                )
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "send_to" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, _)
+                                if n == "UdpSocket" =>
+                            {
+                                Ty::Named(
+                                    "Result".to_string(),
+                                    vec![
+                                        Ty::Int(
+                                            crate::typecheck::IntTy::I32,
+                                        ),
+                                        Ty::String,
+                                    ],
+                                )
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "recv_from" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, _)
+                                if n == "UdpSocket" =>
+                            {
+                                Ty::Named(
+                                    "Result".to_string(),
+                                    vec![
+                                        Ty::Tuple(vec![
+                                            Ty::Vec(Box::new(Ty::Int(
+                                                crate::typecheck::IntTy::U8,
+                                            ))),
+                                            Ty::String,
+                                        ]),
+                                        Ty::String,
+                                    ],
                                 )
                             }
                             _ => Ty::Error,
@@ -1697,7 +1839,9 @@ impl<'a> BChecker<'a> {
                         | "std::fs::set_executable"
                         | "std::fs::create_dir_all"
                         | "std::fs::read_dir"
-                        | "std::env::current_dir" => {
+                        | "std::env::current_dir"
+                        | "std::io::read_stdin_line"
+                        | "std::io::read_stdin_bytes" => {
                             // B0b: these return owned values (or
                             // `()`) that borrow from nothing local;
                             // their arguments are only read.
@@ -3174,6 +3318,15 @@ impl<'a> BChecker<'a> {
                     }
                     return Ok(());
                 }
+                // `std::net` (NET.md §1.7): `String::from_utf8`
+                // moves its `Vec<u8>` argument in (the bytes are
+                // consumed whether validation succeeds or not).
+                "String::from_utf8" => {
+                    for arg in args {
+                        self.check_expr(arg, Ctx::Move, Dest::Transient)?;
+                    }
+                    return Ok(());
+                }
                 // B0b: `format!` only reads its arguments, and the
                 // `std::fs` / `std::env` builtins only read theirs
                 // (a `write` does not move its content, so the
@@ -3191,7 +3344,20 @@ impl<'a> BChecker<'a> {
                 | "std::fs::set_executable"
                 | "std::fs::create_dir_all"
                 | "std::fs::read_dir"
-                | "std::env::current_dir" => {
+                | "std::env::current_dir"
+                | "std::io::read_stdin_line"
+                | "std::io::read_stdin_bytes" => {
+                    for arg in args {
+                        self.check_expr(arg, Ctx::Read, Dest::Transient)?;
+                    }
+                    return Ok(());
+                }
+                // `std::net` (NET.md §1.1): the socket bind /
+                // connect associated functions only read their
+                // `&str` address argument.
+                "std::net::TcpListener::bind"
+                | "std::net::TcpStream::connect"
+                | "std::net::UdpSocket::bind" => {
                     for arg in args {
                         self.check_expr(arg, Ctx::Read, Dest::Transient)?;
                     }

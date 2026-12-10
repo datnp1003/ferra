@@ -1,0 +1,2255 @@
+// fmt/fmt.fer — the Ferra formatter, ported from Rust `src/fmt.rs`
+// (LSP-FMT.md §1, §3.1, §3.5).
+//
+// A token-stream formatter, not an AST pretty-printer: it
+// normalizes whitespace, indentation and blank lines between
+// tokens and re-emits every token's original spelling. It never
+// parses expressions into a tree and never re-prints one, so
+// formatting cannot change what a program means.
+//
+// Rules (LSP-FMT.md §1): 4-space indent, K&R braces, the §1.4
+// spacing table, max 100 columns with all-or-nothing breaking
+// of parameter/argument lists (§1.5), trailing commas (§1.6),
+// blank-line rules (§1.7), byte-identical comments (§1.8).
+// Formatting is idempotent (§1.10).
+//
+// The formatter requires the file to parse (§1.1): it lexes
+// with comments (`lex_with_comments`), strips the comment
+// tokens, and runs `parse_tokens` on the bare stream. A file
+// that does not lex or parse yields `FmtResult { ok: false }`
+// with no output. It does not typecheck.
+//
+// REPRESENTATION (flat-arena style, as in the rest of the
+// compiler): the token stream is the `LexResult` parallel
+// `Vec`s, never `Vec<Token>`. Per-token and per-group data
+// live in indexed `Vec`s (the Rust formatter's `HashMap`s do
+// not exist in Ferra):
+//   - groups: `grp_closer` / `grp_kind` / `grp_broken`, indexed
+//     by opener token; `opener_of`, indexed by closer token;
+//     `parent_of` (direct parent opener, -1 at top level) plus
+//     `child_broken_count` replaces the Rust `children` map.
+//   - `unary`, `angle_generic`, `bracket_type`: 0/1 per token.
+//   - `oneline` / `oneline_has`: cached single-line rendering
+//     of each list group; `trailing`: 0/1 per token (a comma
+//     must be inserted after this token).
+//   - emission keeps the line being built as the LAST element
+//     of `lines: Vec<String>` (a `&mut Vec<String>` element
+//     accepts `push_str`/`push`, verified by probe; a `String`
+//     held in a struct field would not — see the P1 notes).
+//     Completed lines are the elements before it.
+//
+// COMPILER-BUG DISCIPLINE (PORT-V2.0.md §2, P1/P2 findings):
+//   - Never take `&` of a struct field / match-bound variable /
+//     `&str`-typed binding. Token text is copied with
+//     `format!("{}", r.texts[i])` before it is borrowed.
+//   - Never destructure a tuple under `mod`: `fmt_render_oneline`
+//     and friends return `(bool, String)` / `(bool, i32)` and
+//     callers read the Copy field first, then move the owned
+//     field once (`let t = r.1;` as the last use).
+//   - `String` methods do not work through `&mut String`: the
+//     emitter never threads a `&mut String`; it threads
+//     `&mut Vec<String>` (`lines`) instead.
+//   - No `Vec<Vec<T>>`, no `HashMap<i32, _>`: all tables are
+//     flat indexed `Vec`s. Group decisions run in DECREASING
+//     opener-index order instead of the Rust smallest-span
+//     sort: a child opener always has a larger index than its
+//     parent opener, so children are decided before parents.
+//   - `format!` of a `char` VARIABLE prints its code point:
+//     chars are emitted with `push(c)`, never `format!`.
+//   - Widths use `String::len()` (bytes), where Rust counts
+//     chars: identical for ASCII sources; a non-ASCII string
+//     literal may shift a width decision. Documented, not
+//     silent: this is the one known divergence from `src/fmt.rs`.
+//
+// Entry point: `fmt_format_source(src, file) -> FmtResult`.
+// Diff: `fmt_unified_diff(path, old, new) -> String` (the
+// formatter's own line differ, LSP-FMT.md §4.1; no external
+// `diff`, the compiler spawns no tools).
+
+mod lexer_lexer;
+mod parser_parser;
+
+// ---------- group kinds (i32 codes) ----------
+
+fn fmt_g_paren() -> i32 { return 0; }
+fn fmt_g_bracket() -> i32 { return 1; }
+fn fmt_g_block() -> i32 { return 2; }
+fn fmt_g_structlit() -> i32 { return 3; }
+fn fmt_g_structdecl() -> i32 { return 4; }
+fn fmt_g_enumdecl() -> i32 { return 5; }
+fn fmt_g_trait() -> i32 { return 6; }
+fn fmt_g_impl() -> i32 { return 7; }
+fn fmt_g_match() -> i32 { return 8; }
+fn fmt_g_empty() -> i32 { return 9; }
+
+// ---------- top-level item kinds (i32 codes; -1 = none) ----------
+
+fn fmt_t_fn() -> i32 { return 0; }
+fn fmt_t_struct() -> i32 { return 1; }
+fn fmt_t_enum() -> i32 { return 2; }
+fn fmt_t_const() -> i32 { return 3; }
+fn fmt_t_impl() -> i32 { return 4; }
+fn fmt_t_trait() -> i32 { return 5; }
+fn fmt_t_mod() -> i32 { return 6; }
+
+// ---------- token kind codes used here (see lexer_token.fer) ----------
+// 0 Eof, 1 Ident, 2 Int, 3 Float, 4 Str, 5 Char,
+// 10 Fn, 11 Let, 12 Mut, 13 Const, 14 Struct, 15 Enum, 16 If,
+// 17 Else, 18 Match, 19 Loop, 20 While, 21 For, 22 In, 23 Break,
+// 24 Continue, 25 Return, 26 True, 27 False, 28 As, 29 Unsafe,
+// 30 Pub, 31 Mod, 32 Impl, 33 Trait,
+// 40 Plus, 41 Minus, 42 Star, 43 Slash, 44 Percent, 45 Eq,
+// 46 PlusEq, 47 MinusEq, 48 StarEq, 49 SlashEq, 50 PercentEq,
+// 51 EqEq, 52 NotEq, 53 Lt, 54 LtEq, 55 Gt, 56 GtEq, 57 AndAnd,
+// 58 OrOr, 59 Not, 60 Amp, 61 Pipe, 62 Caret, 63 Shl, 64 Shr,
+// 65 Arrow, 66 FatArrow, 67 Dot, 68 DotDot, 69 Comma, 70 Colon,
+// 71 ColonColon, 72 Semi, 73 LParen, 74 RParen, 75 LBrace,
+// 76 RBrace, 77 LBracket, 78 RBracket, 79 Question,
+// 80 LineComment, 81 BlockComment.
+
+// ---------- result ----------
+
+pub struct FmtResult {
+    ok: bool,
+    text: String,
+    err_message: String,
+    err_line: i32,
+    err_col: i32,
+}
+
+pub fn fmt_max_width() -> i32 {
+    return 100;
+}
+
+// ---------- tiny predicates ----------
+
+fn fmt_is_comment(code: i32) -> bool {
+    return code == 80 || code == 81;
+}
+
+// Does this token kind end an operand (so a following `-`, `*`
+// or `&` is a binary operator, not a unary one)?
+fn fmt_ends_operand(code: i32) -> bool {
+    return code == 1 || code == 2 || code == 3 || code == 4 || code == 5 || code == 26 || code == 27 || code == 74 || code == 78 || code == 76 || code == 79;
+}
+
+// Top-level item kind for a keyword code, or -1.
+fn fmt_is_item_keyword(code: i32) -> i32 {
+    if code == 10 { return 0; }
+    if code == 14 { return 1; }
+    if code == 15 { return 2; }
+    if code == 13 { return 3; }
+    if code == 32 { return 4; }
+    if code == 33 { return 5; }
+    if code == 31 { return 6; }
+    return -1;
+}
+
+// Fixed spelling of a token kind (literals and comments are
+// handled by `fmt_token_text`).
+fn fmt_kind_text(code: i32) -> String {
+    match code {
+        10 => { return "fn".to_string(); },
+        11 => { return "let".to_string(); },
+        12 => { return "mut".to_string(); },
+        13 => { return "const".to_string(); },
+        14 => { return "struct".to_string(); },
+        15 => { return "enum".to_string(); },
+        16 => { return "if".to_string(); },
+        17 => { return "else".to_string(); },
+        18 => { return "match".to_string(); },
+        19 => { return "loop".to_string(); },
+        20 => { return "while".to_string(); },
+        21 => { return "for".to_string(); },
+        22 => { return "in".to_string(); },
+        23 => { return "break".to_string(); },
+        24 => { return "continue".to_string(); },
+        25 => { return "return".to_string(); },
+        26 => { return "true".to_string(); },
+        27 => { return "false".to_string(); },
+        28 => { return "as".to_string(); },
+        29 => { return "unsafe".to_string(); },
+        30 => { return "pub".to_string(); },
+        31 => { return "mod".to_string(); },
+        32 => { return "impl".to_string(); },
+        33 => { return "trait".to_string(); },
+        40 => { return "+".to_string(); },
+        41 => { return "-".to_string(); },
+        42 => { return "*".to_string(); },
+        43 => { return "/".to_string(); },
+        44 => { return "%".to_string(); },
+        45 => { return "=".to_string(); },
+        46 => { return "+=".to_string(); },
+        47 => { return "-=".to_string(); },
+        48 => { return "*=".to_string(); },
+        49 => { return "/=".to_string(); },
+        50 => { return "%=".to_string(); },
+        51 => { return "==".to_string(); },
+        52 => { return "!=".to_string(); },
+        53 => { return "<".to_string(); },
+        54 => { return "<=".to_string(); },
+        55 => { return ">".to_string(); },
+        56 => { return ">=".to_string(); },
+        57 => { return "&&".to_string(); },
+        58 => { return "||".to_string(); },
+        59 => { return "!".to_string(); },
+        60 => { return "&".to_string(); },
+        61 => { return "|".to_string(); },
+        62 => { return "^".to_string(); },
+        63 => { return "<<".to_string(); },
+        64 => { return ">>".to_string(); },
+        65 => { return "->".to_string(); },
+        66 => { return "=>".to_string(); },
+        67 => { return ".".to_string(); },
+        68 => { return "..".to_string(); },
+        69 => { return ",".to_string(); },
+        70 => { return ":".to_string(); },
+        71 => { return "::".to_string(); },
+        72 => { return ";".to_string(); },
+        73 => { return "(".to_string(); },
+        74 => { return ")".to_string(); },
+        75 => { return "{".to_string(); },
+        76 => { return "}".to_string(); },
+        77 => { return "[".to_string(); },
+        78 => { return "]".to_string(); },
+        79 => { return "?".to_string(); },
+        _ => { return String::from(""); },
+    }
+}
+
+fn fmt_opener_text(code: i32) -> String {
+    if code == 73 { return "(".to_string(); }
+    if code == 77 { return "[".to_string(); }
+    if code == 75 { return "{".to_string(); }
+    return String::from("");
+}
+
+fn fmt_closer_text(code: i32) -> String {
+    if code == 74 { return ")".to_string(); }
+    if code == 78 { return "]".to_string(); }
+    if code == 76 { return "}".to_string(); }
+    return String::from("");
+}
+
+fn fmt_closer_text_for(kind: i32) -> String {
+    if kind == 0 { return ")".to_string(); }
+    if kind == 1 { return "]".to_string(); }
+    if kind == 3 { return "}".to_string(); }
+    return String::from("");
+}
+
+// ---------- token text (original spellings, §1.9) ----------
+
+// The substring of `src` from byte `start` to `end`
+// (exclusive), built char by char (no string slicing in Ferra).
+fn fmt_slice(src: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// Re-encode a literal from its decoded value (fallback when
+// the raw slice does not scan; never happens for lexer output).
+fn fmt_reencoded_literal(decoded: &str, code: i32, is_str: i32) -> String {
+    if is_str == 1 {
+        let mut out = String::from("\"");
+        let mut i = 0;
+        while i < decoded.len() {
+            let c = decoded[i];
+            if c == '\n' {
+                out.push_str("\\n");
+            } else if c == '\t' {
+                out.push_str("\\t");
+            } else if c == '\r' {
+                out.push_str("\\r");
+            } else if c == '\\' {
+                out.push_str("\\\\");
+            } else if c == '"' {
+                out.push_str("\\\"");
+            } else if c == '\0' {
+                out.push_str("\\0");
+            } else {
+                out.push(c);
+            }
+            i += 1;
+        }
+        out.push('"');
+        return out;
+    }
+    let mut out = String::from("'");
+    if code == 10 {
+        out.push_str("\\n");
+    } else if code == 9 {
+        out.push_str("\\t");
+    } else if code == 13 {
+        out.push_str("\\r");
+    } else if code == 92 {
+        out.push_str("\\\\");
+    } else if code == 39 {
+        out.push_str("\\'");
+    } else if code == 0 {
+        out.push_str("\\0");
+    } else {
+        out.push(code as char);
+    }
+    out.push('\'');
+    return out;
+}
+
+// Slice a string/char literal's raw source spelling (including
+// quotes and escapes) from its line/col.
+fn fmt_raw_literal(src: &str, line_starts: &Vec<i32>, line: i32, col: i32, quote: char, decoded: &str, code: i32, is_str: i32) -> String {
+    let start = line_starts[line - 1] + (col - 1);
+    if start < 0 || start >= src.len() || src[start] != quote {
+        return fmt_reencoded_literal(decoded, code, is_str);
+    }
+    let mut j = start + 1;
+    while j < src.len() {
+        let c = src[j];
+        if c == '\\' {
+            j += 2;
+            continue;
+        }
+        if c == quote {
+            j += 1;
+            return fmt_slice(src, start, j);
+        }
+        if c == '\n' {
+            break;
+        }
+        j += 1;
+    }
+    return fmt_reencoded_literal(decoded, code, is_str);
+}
+
+// The original spelling of the token at `idx`. String and char
+// literals are sliced from the source text (§1.9): the lexer
+// stores decoded values, and re-printing those would change
+// escapes. Every other token kind has a fixed spelling.
+fn fmt_token_text(r: &LexResult, src: &str, line_starts: &Vec<i32>, idx: i32) -> String {
+    let code = r.kinds[idx];
+    if code == 1 || code == 2 || code == 3 {
+        return format!("{}", r.texts[idx]);
+    }
+    if code == 4 {
+        let decoded = format!("{}", r.texts[idx]);
+        return fmt_raw_literal(src, line_starts, r.lines[idx], r.cols[idx], '"', &decoded, 0, 1);
+    }
+    if code == 5 {
+        return fmt_raw_literal(src, line_starts, r.lines[idx], r.cols[idx], '\'', "", r.chars[idx], 0);
+    }
+    if code == 80 {
+        let t = format!("{}", r.texts[idx]);
+        let mut s = String::from("//");
+        s.push_str(&t);
+        return s;
+    }
+    if code == 81 {
+        let t = format!("{}", r.texts[idx]);
+        let mut s = String::from("/*");
+        s.push_str(&t);
+        s.push_str("*/");
+        return s;
+    }
+    return fmt_kind_text(code);
+}
+
+// ---------- spacing (§1.4) ----------
+
+// Spaces before the token at `idx` (0 or 1). Consults the
+// previous token (and, for unary operators, the one before
+// that) — never the token after, except for the `..=` pair.
+fn fmt_space_before(r: &LexResult, unary: &Vec<i32>, angle_generic: &Vec<i32>, bracket_type: &Vec<i32>, grp_closer: &Vec<i32>, grp_kind: &Vec<i32>, opener_of: &Vec<i32>, idx: i32) -> i32 {
+    if idx == 0 {
+        return 0;
+    }
+    let prev = idx - 1;
+    let pk = r.kinds[prev];
+    let ck = r.kinds[idx];
+    // A block comment acts like an operand for spacing: one
+    // space on each side, except against punctuation that takes
+    // no space before it, and except right after `(`/`[`.
+    if pk == 81 {
+        if ck == 69 || ck == 72 || ck == 74 || ck == 78 || ck == 67 || ck == 68 || ck == 71 || ck == 79 {
+            return 0;
+        }
+        if ck == 76 {
+            let open = opener_of[idx];
+            if grp_kind[open] == 3 {
+                return 1;
+            }
+            return 0;
+        }
+        return 1;
+    }
+    if ck == 81 {
+        if pk == 73 || pk == 77 {
+            return 0;
+        }
+        return 1;
+    }
+    // No space before these.
+    if ck == 69 || ck == 72 || ck == 70 || ck == 74 || ck == 78 || ck == 67 || ck == 68 || ck == 71 || ck == 79 {
+        return 0;
+    }
+    if ck == 76 {
+        let open = opener_of[idx];
+        if grp_kind[open] == 3 {
+            return 1;
+        }
+        return 0;
+    }
+    // No space after these.
+    if pk == 73 || pk == 77 || pk == 67 || pk == 68 || pk == 71 || pk == 59 {
+        return 0;
+    }
+    // `..=`: no space after the `=` that follows `..`.
+    if pk == 45 && prev > 0 && r.kinds[prev - 1] == 68 {
+        return 0;
+    }
+    // No space after a unary operator (`-x`, `*p`, `&x`).
+    // Except `& &x`: a space keeps the two `&` from lexing as `&&`.
+    if (pk == 41 || pk == 42 || pk == 60) && unary[prev] == 1 {
+        if pk == 60 && ck == 60 {
+            return 1;
+        }
+        return 0;
+    }
+    // `{`: one space inside a single-line struct literal.
+    if pk == 75 {
+        if grp_kind[prev] == 3 {
+            return 1;
+        }
+        return 0;
+    }
+    // `<` / `>` / `>>`: generic punctuation takes no space.
+    if (ck == 53 || ck == 55 || ck == 64) && angle_generic[idx] == 1 {
+        return 0;
+    }
+    // No space *after* a generic `<` / `>` / `>>`, but only
+    // before a token that continues the type or path. Anything
+    // else falls through to its own rule — in particular `=`
+    // after `>`: `Vec<i32> = ...` must keep its space, or the
+    // pair re-lexes as the `>=` operator and the file stops
+    // parsing.
+    if (pk == 53 || pk == 55 || pk == 64) && angle_generic[prev] == 1 {
+        if ck == 1 || ck == 53 || ck == 55 || ck == 64 || ck == 69 || ck == 71 || ck == 77 || ck == 78 || ck == 73 || ck == 74 {
+            return 0;
+        }
+    }
+    // `(` after a name or a closer: `f(x)`, `v[0](...)` — no space.
+    if ck == 73 {
+        if pk == 1 || pk == 74 || pk == 78 || pk == 76 || pk == 2 || pk == 3 || pk == 4 || pk == 5 || pk == 26 || pk == 27 || pk == 79 {
+            return 0;
+        }
+        return 1;
+    }
+    // `[` after a value: `v[0]`, `f()[0]` — no space.
+    if ck == 77 {
+        if pk == 1 || pk == 74 || pk == 78 || pk == 76 || pk == 2 || pk == 3 || pk == 4 || pk == 5 || pk == 26 || pk == 27 || pk == 79 {
+            return 0;
+        }
+        return 1;
+    }
+    // `{` after a header or a value: one space, except after `(`/`[`.
+    if ck == 75 {
+        if pk == 73 || pk == 77 {
+            return 0;
+        }
+        return 1;
+    }
+    // `!` after an identifier is a macro bang: `println!(...)`.
+    if ck == 59 && pk == 1 {
+        return 0;
+    }
+    // Everything else: one space.
+    return 1;
+}
+
+// ---------- group classification helpers ----------
+
+// Index of the nearest non-comment token before `idx`, or -1.
+fn fmt_prev_non_comment(r: &LexResult, idx: i32) -> i32 {
+    let mut j = idx;
+    while j > 0 {
+        j -= 1;
+        if !fmt_is_comment(r.kinds[j]) {
+            return j;
+        }
+    }
+    return -1;
+}
+
+fn fmt_prev_is_ident_or_gt(r: &LexResult, idx: i32) -> bool {
+    if idx == 0 {
+        return false;
+    }
+    let c = r.kinds[idx - 1];
+    return c == 1 || c == 55 || c == 64;
+}
+
+// Does the group `(open, close)` contain `kind_code` at its own
+// depth (not inside a nested group)? Comments are skipped.
+fn fmt_has_top_level(r: &LexResult, open: i32, close: i32, kind_code: i32) -> bool {
+    let mut depth = 0;
+    let mut i = open + 1;
+    while i < close {
+        let code = r.kinds[i];
+        if code == 73 || code == 77 || code == 75 {
+            depth += 1;
+        } else if code == 74 || code == 78 || code == 76 {
+            if depth > 0 {
+                depth -= 1;
+            }
+        } else if depth == 0 && code == kind_code {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Is the `(...)` group at `open` a list (call args, params,
+// tuple) rather than a parenthesised expression? A list has a
+// top-level comma, or follows a value / a generic close / a
+// macro `!`. A grouped expression (`(a + b)`, `if (x)`,
+// `return (y)`) has neither — and must never gain a trailing
+// comma: `(a + b,)` would be a 1-tuple, a different value.
+fn fmt_paren_is_list(r: &LexResult, grp_closer: &Vec<i32>, angle_generic: &Vec<i32>, open: i32) -> bool {
+    let close = grp_closer[open];
+    if close == open + 1 {
+        return false;
+    }
+    if fmt_has_top_level(r, open, close, 69) {
+        return true;
+    }
+    let p = fmt_prev_non_comment(r, open);
+    if p < 0 {
+        return false;
+    }
+    let pc = r.kinds[p];
+    if pc == 1 || pc == 74 || pc == 78 || pc == 76 || pc == 2 || pc == 3 || pc == 4 || pc == 5 || pc == 26 || pc == 27 || pc == 79 {
+        return true;
+    }
+    if (pc == 55 || pc == 64) && angle_generic[p] == 1 {
+        return true;
+    }
+    if pc == 59 {
+        let q = fmt_prev_non_comment(r, p);
+        if q >= 0 && r.kinds[q] == 1 {
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+// Is the `[...]` group at `open` an array literal rather than
+// an array/slice type (`[i32]`, `[i32; 3]`) or an index
+// (`a[i]`)? Types and indexes must never gain a trailing
+// comma: `[i32; 3,]` and `a[i,]` do not parse.
+fn fmt_bracket_is_list(r: &LexResult, grp_closer: &Vec<i32>, bracket_type: &Vec<i32>, open: i32) -> bool {
+    if bracket_type[open] == 1 {
+        return false;
+    }
+    let close = grp_closer[open];
+    if fmt_has_top_level(r, open, close, 72) {
+        return false;
+    }
+    let p = fmt_prev_non_comment(r, open);
+    if p < 0 {
+        return true;
+    }
+    let pc = r.kinds[p];
+    if pc == 1 || pc == 74 || pc == 78 || pc == 76 || pc == 2 || pc == 3 || pc == 4 || pc == 5 || pc == 26 || pc == 27 || pc == 79 {
+        return false;
+    }
+    return true;
+}
+
+// Is the `(...)` / `[...]` group at `open` a list? Other group
+// kinds (struct literals, declarations, match arms) are lists
+// by construction. Only lists break by width and take a
+// trailing comma (§1.5, §1.6).
+fn fmt_is_list_group(r: &LexResult, grp_kind: &Vec<i32>, grp_closer: &Vec<i32>, angle_generic: &Vec<i32>, bracket_type: &Vec<i32>, open: i32) -> bool {
+    let kind = grp_kind[open];
+    if kind == 0 {
+        return fmt_paren_is_list(r, grp_closer, angle_generic, open);
+    }
+    if kind == 1 {
+        return fmt_bracket_is_list(r, grp_closer, bracket_type, open);
+    }
+    return true;
+}
+
+fn fmt_part_is_field(r: &LexResult, first: i32, second: i32) -> bool {
+    if first < 0 || second < 0 {
+        return false;
+    }
+    return r.kinds[first] == 1 && r.kinds[second] == 70;
+}
+
+// Is the content of the brace group at `open` a struct-literal
+// field list (`Ident : value` items separated by commas, no
+// top-level `;`)? A block can never match this pattern: no
+// Ferra statement has the shape `name : ...`.
+fn fmt_content_is_field_list(r: &LexResult, open: i32, close: i32) -> bool {
+    let mut i = open + 1;
+    if i >= close {
+        return false;
+    }
+    let mut depth = 0;
+    let mut part_first = -1;
+    let mut part_second = -1;
+    while i < close {
+        let code = r.kinds[i];
+        if code == 73 || code == 77 || code == 75 {
+            depth += 1;
+        } else if code == 74 || code == 78 || code == 76 {
+            if depth > 0 {
+                depth -= 1;
+            }
+        } else if code == 72 && depth == 0 {
+            return false;
+        } else if code == 69 && depth == 0 {
+            if !fmt_part_is_field(r, part_first, part_second) {
+                return false;
+            }
+            part_first = -1;
+            part_second = -1;
+        } else {
+            if depth == 0 {
+                if part_first < 0 {
+                    part_first = i;
+                } else if part_second < 0 {
+                    part_second = i;
+                }
+            }
+        }
+        i += 1;
+    }
+    if part_first >= 0 {
+        return fmt_part_is_field(r, part_first, part_second);
+    }
+    return true;
+}
+
+// ---------- blank lines (§1.7) ----------
+
+// Blank lines in the input between the previous token and
+// `next_idx` (0 when there is no previous token).
+fn fmt_input_blanks(r: &LexResult, end_line: &Vec<i32>, prev_idx: i32, next_idx: i32) -> i32 {
+    if prev_idx < 0 {
+        return 0;
+    }
+    let gap = r.lines[next_idx] - end_line[prev_idx] - 1;
+    if gap < 0 {
+        return 0;
+    }
+    return gap;
+}
+
+// Blank lines between two top-level items: exactly one, except
+// consecutive `mod` declarations, which stay adjacent (§1.7).
+fn fmt_item_boundary_blanks(prev_top: i32, next_kind: i32) -> i32 {
+    if prev_top == 6 && next_kind == 6 {
+        return 0;
+    }
+    if prev_top >= 0 {
+        return 1;
+    }
+    return 0;
+}
+
+// The item kind starting at `idx` (`pub` skipped), or -1.
+fn fmt_item_kind_at(r: &LexResult, idx: i32, ntok: i32) -> i32 {
+    let mut j = idx;
+    if j < ntok && r.kinds[j] == 30 {
+        j += 1;
+        while j < ntok && fmt_is_comment(r.kinds[j]) {
+            j += 1;
+        }
+    }
+    if j < ntok {
+        return fmt_is_item_keyword(r.kinds[j]);
+    }
+    return -1;
+}
+
+// If the comment run starting at `idx` leads (with no blank
+// line between its last comment and the item) to a top-level
+// item, return that item's kind, else -1.
+fn fmt_comment_run_leads_to_item(r: &LexResult, end_line: &Vec<i32>, idx: i32, ntok: i32) -> i32 {
+    let mut last_comment = idx;
+    let mut j = idx;
+    while j < ntok && fmt_is_comment(r.kinds[j]) {
+        last_comment = j;
+        j += 1;
+    }
+    let kind = fmt_item_kind_at(r, j, ntok);
+    if kind < 0 {
+        return -1;
+    }
+    let gap = r.lines[j] - end_line[last_comment] - 1;
+    if gap == 0 {
+        return kind;
+    }
+    return -1;
+}
+
+fn fmt_top_level_blanks(r: &LexResult, end_line: &Vec<i32>, prev_idx: i32, prev_top: i32, next_idx: i32, ntok: i32) -> i32 {
+    let prev_is_comment = prev_idx >= 0 && fmt_is_comment(r.kinds[prev_idx]);
+    if fmt_is_comment(r.kinds[next_idx]) {
+        if prev_is_comment {
+            let g = fmt_input_blanks(r, end_line, prev_idx, next_idx);
+            if g > 1 {
+                return 1;
+            }
+            return g;
+        }
+        let nk = fmt_comment_run_leads_to_item(r, end_line, next_idx, ntok);
+        if nk >= 0 {
+            return fmt_item_boundary_blanks(prev_top, nk);
+        }
+        let g = fmt_input_blanks(r, end_line, prev_idx, next_idx);
+        if g > 1 {
+            return 1;
+        }
+        return g;
+    }
+    let nk = fmt_item_kind_at(r, next_idx, ntok);
+    if nk >= 0 {
+        if prev_is_comment {
+            let gap = r.lines[next_idx] - end_line[prev_idx] - 1;
+            if gap == 0 {
+                return 0;
+            }
+            let g = fmt_input_blanks(r, end_line, prev_idx, next_idx);
+            if g > 1 {
+                return 1;
+            }
+            return g;
+        }
+        return fmt_item_boundary_blanks(prev_top, nk);
+    }
+    let g = fmt_input_blanks(r, end_line, prev_idx, next_idx);
+    if g > 1 {
+        return 1;
+    }
+    return g;
+}
+
+// Blank lines to insert before the token at `next_idx`.
+// `completed` is the number of finished lines (elements of
+// `lines` before the current one); `cur_blank` says whether
+// the current line holds nothing yet (a newline then is a
+// no-op, so the blanks are irrelevant — but the Rust
+// `newline` computes them AFTER pushing the current line, so
+// a non-blank current line counts as already having a line).
+fn fmt_blanks_before(r: &LexResult, end_line: &Vec<i32>, completed: i32, stack_empty: i32, prev_idx: i32, prev_top: i32, next_idx: i32, ntok: i32, cur_blank: bool) -> i32 {
+    if next_idx >= ntok {
+        return 0;
+    }
+    if completed == 0 && cur_blank {
+        return 0;
+    }
+    let nk = r.kinds[next_idx];
+    if nk == 76 || nk == 74 || nk == 78 {
+        return 0;
+    }
+    if prev_idx >= 0 {
+        let pk = r.kinds[prev_idx];
+        if pk == 75 || pk == 73 || pk == 77 {
+            return 0;
+        }
+    }
+    if stack_empty == 1 {
+        return fmt_top_level_blanks(r, end_line, prev_idx, prev_top, next_idx, ntok);
+    }
+    let g = fmt_input_blanks(r, end_line, prev_idx, next_idx);
+    if g > 1 {
+        return 1;
+    }
+    return g;
+}
+
+// ---------- comment helpers (§1.8) ----------
+
+// End line of the previous non-comment token before `idx`
+// (used to tell whether a block comment starts a line), or -1.
+fn fmt_prev_code_end_line(r: &LexResult, end_line: &Vec<i32>, idx: i32) -> i32 {
+    let mut j = idx;
+    while j > 0 {
+        j -= 1;
+        if !fmt_is_comment(r.kinds[j]) {
+            return end_line[j];
+        }
+    }
+    return -1;
+}
+
+// Shift the inner lines of a multi-line block comment by
+// `delta` columns (positive: add spaces; negative: strip up to
+// that many leading whitespace characters), preserving each
+// line's indentation relative to the comment's first line
+// (§1.8). The first line is untouched.
+fn fmt_reindent_comment_inner(text: &str, delta: i32) -> String {
+    if delta == 0 {
+        return String::from(text);
+    }
+    let parts = text.split("\n");
+    let mut out = String::from("");
+    let mut n = 0;
+    while n < parts.len() {
+        if n > 0 {
+            out.push('\n');
+        }
+        if n == 0 {
+            out.push_str(&parts[n]);
+        } else if delta > 0 {
+            let mut k = 0;
+            while k < delta {
+                out.push(' ');
+                k += 1;
+            }
+            out.push_str(&parts[n]);
+        } else {
+            let line = format!("{}", parts[n]);
+            let strip = -delta;
+            let mut removed = 0;
+            let mut rest = 0;
+            while removed < strip && rest < line.len() {
+                let c = line[rest];
+                if c == ' ' || c == '\t' {
+                    removed += 1;
+                    rest += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut k = rest;
+            while k < line.len() {
+                out.push(line[k]);
+                k += 1;
+            }
+        }
+        n += 1;
+    }
+    return out;
+}
+
+// Does the token after a `}` continue the same line?
+fn fmt_continues_after_rbrace(r: &LexResult, next_idx: i32) -> bool {
+    let c = r.kinds[next_idx];
+    return c == 17 || c == 69 || c == 72 || c == 74 || c == 78 || c == 67 || c == 79 || c == 28 || c == 77 || c == 73 || c == 40 || c == 41 || c == 42 || c == 43 || c == 44 || c == 51 || c == 52 || c == 53 || c == 54 || c == 55 || c == 56 || c == 57 || c == 58 || c == 60 || c == 61 || c == 62 || c == 63 || c == 64;
+}
+
+// Is the token at `next_idx` a comment on the same input line
+// as the last emitted token?
+fn fmt_next_is_same_line_comment(r: &LexResult, end_line: &Vec<i32>, prev_idx: i32, next_idx: i32, ntok: i32) -> bool {
+    if next_idx >= ntok {
+        return false;
+    }
+    if !fmt_is_comment(r.kinds[next_idx]) {
+        return false;
+    }
+    if prev_idx < 0 {
+        return false;
+    }
+    return r.lines[next_idx] == end_line[prev_idx];
+}
+
+// ---------- single-line rendering + width (§1.5) ----------
+
+// Render tokens `[start, end)` on one line, or (false, "")
+// when the range cannot sit on one line (it holds a line
+// comment, a multi-line block comment, or a group that is
+// multi-line). Used for the width decision (§1.5) and the tail
+// measurement. Returns (ok, text): read `.0` first, then move
+// `.1` once.
+fn fmt_render_oneline(r: &LexResult, src: &str, line_starts: &Vec<i32>, grp_closer: &Vec<i32>, grp_kind: &Vec<i32>, grp_broken: &Vec<i32>, unary: &Vec<i32>, angle_generic: &Vec<i32>, bracket_type: &Vec<i32>, opener_of: &Vec<i32>, start: i32, end: i32) -> (bool, String) {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        if i > start {
+            let sp = fmt_space_before(r, unary, angle_generic, bracket_type, grp_closer, grp_kind, opener_of, i);
+            let mut k = 0;
+            while k < sp {
+                out.push(' ');
+                k += 1;
+            }
+        }
+        let code = r.kinds[i];
+        if code == 80 {
+            return (false, String::from(""));
+        }
+        if code == 81 {
+            let t = format!("{}", r.texts[i]);
+            if t.contains("\n") {
+                return (false, String::from(""));
+            }
+            out.push_str("/*");
+            out.push_str(&t);
+            out.push_str("*/");
+            i += 1;
+            continue;
+        }
+        if code == 73 || code == 77 || code == 75 {
+            let close = grp_closer[i];
+            if close < 0 {
+                return (false, String::from(""));
+            }
+            if grp_broken[i] == 1 {
+                return (false, String::from(""));
+            }
+            let gk = grp_kind[i];
+            if gk == 9 {
+                out.push_str("{}");
+                i = close + 1;
+                continue;
+            }
+            if gk == 0 || gk == 1 || gk == 3 {
+                let o = fmt_opener_text(code);
+                out.push_str(&o);
+                let inner = fmt_render_oneline(r, src, line_starts, grp_closer, grp_kind, grp_broken, unary, angle_generic, bracket_type, opener_of, i + 1, close);
+                if !inner.0 {
+                    return (false, String::from(""));
+                }
+                let inner_text = inner.1;
+                if gk == 3 && !inner_text.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&inner_text);
+                if gk == 3 && !inner_text.is_empty() {
+                    out.push(' ');
+                }
+                let c = fmt_closer_text_for(gk);
+                out.push_str(&c);
+                i = close + 1;
+                continue;
+            }
+            return (false, String::from(""));
+        }
+        if code == 74 || code == 78 || code == 76 {
+            let c = fmt_closer_text(code);
+            out.push_str(&c);
+            i += 1;
+            continue;
+        }
+        if code == 68 {
+            if i + 1 < end && r.kinds[i + 1] == 45 {
+                out.push_str("..=");
+                i += 2;
+                continue;
+            }
+            out.push_str("..");
+            i += 1;
+            continue;
+        }
+        let t = fmt_token_text(r, src, line_starts, i);
+        out.push_str(&t);
+        i += 1;
+    }
+    return (true, out);
+}
+
+// Length of the rest of the current statement after
+// `after_idx`, rendered on one line, or 0 when it cannot be
+// rendered single-line. The tail ends at the next `;`, `,`,
+// `{` or `}` at the same nesting level — the tokens that would
+// follow the group on its output line, e.g. ` -> i32 {` after
+// a parameter list.
+fn fmt_tail_len(r: &LexResult, src: &str, line_starts: &Vec<i32>, grp_closer: &Vec<i32>, grp_kind: &Vec<i32>, grp_broken: &Vec<i32>, unary: &Vec<i32>, angle_generic: &Vec<i32>, bracket_type: &Vec<i32>, opener_of: &Vec<i32>, after_idx: i32, ntok: i32) -> i32 {
+    let mut depth = 0;
+    let mut j = after_idx;
+    while j < ntok {
+        let k = r.kinds[j];
+        if depth == 0 {
+            if k == 72 || k == 69 || k == 75 || k == 76 {
+                break;
+            }
+            if k == 73 || k == 77 {
+                depth += 1;
+            }
+        } else {
+            if k == 73 || k == 77 || k == 75 {
+                depth += 1;
+            }
+            if k == 74 || k == 78 || k == 76 {
+                depth -= 1;
+            }
+        }
+        j += 1;
+    }
+    let t = fmt_render_oneline(r, src, line_starts, grp_closer, grp_kind, grp_broken, unary, angle_generic, bracket_type, opener_of, after_idx, j);
+    if !t.0 {
+        return 0;
+    }
+    let text = t.1;
+    return text.len();
+}
+
+// Would this list group break because its one-line form (plus
+// the rest of its statement) exceeds the width limit (§1.5)?
+// `cur_col` is the column the opener will be emitted at.
+fn fmt_broken_by_width(r: &LexResult, src: &str, line_starts: &Vec<i32>, grp_closer: &Vec<i32>, grp_kind: &Vec<i32>, grp_broken: &Vec<i32>, unary: &Vec<i32>, angle_generic: &Vec<i32>, bracket_type: &Vec<i32>, opener_of: &Vec<i32>, oneline: &Vec<String>, oneline_has: &Vec<i32>, opener: i32, cur_col: i32, ntok: i32) -> bool {
+    if grp_broken[opener] == 1 {
+        return true;
+    }
+    let gk = grp_kind[opener];
+    if (gk == 0 || gk == 1) && !fmt_is_list_group(r, grp_kind, grp_closer, angle_generic, bracket_type, opener) {
+        return false;
+    }
+    if oneline_has[opener] == 0 {
+        return true;
+    }
+    let text = format!("{}", oneline[opener]);
+    let tail = fmt_tail_len(r, src, line_starts, grp_closer, grp_kind, grp_broken, unary, angle_generic, bracket_type, opener_of, grp_closer[opener] + 1, ntok);
+    return cur_col + text.len() + tail > 100;
+}
+
+// Record a trailing comma after the last non-comment token
+// inside a multi-line list (§1.6). No-op when the last token
+// is already a comma, the group is empty, or the group is not
+// a list kind.
+fn fmt_record_trailing_comma(r: &LexResult, grp_closer: &Vec<i32>, grp_kind: &Vec<i32>, angle_generic: &Vec<i32>, bracket_type: &Vec<i32>, trailing: &mut Vec<i32>, open: i32) {
+    let close = grp_closer[open];
+    let kind = grp_kind[open];
+    if kind != 0 && kind != 1 && kind != 3 && kind != 4 && kind != 5 && kind != 8 {
+        return;
+    }
+    if (kind == 0 || kind == 1) && !fmt_is_list_group(r, grp_kind, grp_closer, angle_generic, bracket_type, open) {
+        return;
+    }
+    let mut j = close;
+    while j > open + 1 {
+        j -= 1;
+        if fmt_is_comment(r.kinds[j]) {
+            continue;
+        }
+        if r.kinds[j] != 69 {
+            trailing[j] = 1;
+        }
+        break;
+    }
+}
+
+// ---------- emission state: the `lines` vector ----------
+
+// The line being built is the LAST element of `lines`;
+// completed lines are the elements before it.
+
+// Is the current line blank (indent only)?
+fn fmt_lines_cur_blank(lines: &Vec<String>) -> bool {
+    let last = lines.len() - 1;
+    let s = format!("{}", lines[last]);
+    return s.trim().is_empty();
+}
+
+// Length of the current line (indent included).
+fn fmt_lines_cur_len(lines: &Vec<String>) -> i32 {
+    let last = lines.len() - 1;
+    let s = format!("{}", lines[last]);
+    return s.len();
+}
+
+fn fmt_indent_str(indent: i32) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < indent {
+        out.push_str("    ");
+        i += 1;
+    }
+    return out;
+}
+
+// Append text to the current line. A multi-line block comment
+// carries its own newlines: completed lines are pushed as-is
+// (their inner lines keep their original indentation, §1.8)
+// and the last segment stays as the current line.
+fn fmt_lines_append(lines: &mut Vec<String>, text: &str) {
+    if !text.contains("\n") {
+        let last = lines.len() - 1;
+        lines[last].push_str(text);
+        return;
+    }
+    let mut seg = String::from("");
+    let mut first = true;
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        if c == '\n' {
+            if first {
+                let last = lines.len() - 1;
+                let cur = format!("{}", lines[last]);
+                let mut nc = cur;
+                nc.push_str(&seg);
+                lines[last] = nc;
+                first = false;
+            } else {
+                let seg_copy = format!("{}", seg);
+                lines.push(seg_copy);
+            }
+            seg = String::from("");
+        } else {
+            seg.push(c);
+        }
+        i += 1;
+    }
+    if first {
+        let last = lines.len() - 1;
+        let cur = format!("{}", lines[last]);
+        let mut nc = cur;
+        nc.push_str(&seg);
+        lines[last] = nc;
+    } else {
+        let seg_copy = format!("{}", seg);
+        lines.push(seg_copy);
+    }
+}
+
+// End the current line and start a new one at the given
+// indent, inserting `blanks` blank lines first. A no-op (apart
+// from resetting the indent) when the current line holds
+// nothing yet: blank lines are never doubled.
+fn fmt_lines_newline(lines: &mut Vec<String>, blanks: i32, indent: i32) {
+    let last = lines.len() - 1;
+    let cur_copy = format!("{}", lines[last]);
+    let content = format!("{}", cur_copy.trim_end());
+    if content.trim().is_empty() {
+        lines[last] = fmt_indent_str(indent);
+        return;
+    }
+    lines[last] = content;
+    let mut b = 0;
+    while b < blanks {
+        lines.push(String::from(""));
+        b += 1;
+    }
+    lines.push(fmt_indent_str(indent));
+}
+
+fn fmt_lines_push_spaces(lines: &mut Vec<String>, n: i32) {
+    let last = lines.len() - 1;
+    let mut k = 0;
+    while k < n {
+        lines[last].push(' ');
+        k += 1;
+    }
+}
+
+fn fmt_lines_push_char(lines: &mut Vec<String>, c: char) {
+    let last = lines.len() - 1;
+    lines[last].push(c);
+}
+
+// Number of open groups on the stack that are broken
+// (multi-line): the current indent level.
+fn fmt_cur_indent(stack: &Vec<i32>, sp: i32, grp_broken: &Vec<i32>) -> i32 {
+    let mut n = 0;
+    let mut i = 0;
+    while i < sp {
+        if grp_broken[stack[i]] == 1 {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+// Column the opener at `idx` will be emitted at (current
+// column plus the space before it, if any).
+fn fmt_opener_col(lines: &Vec<String>, r: &LexResult, unary: &Vec<i32>, angle_generic: &Vec<i32>, bracket_type: &Vec<i32>, grp_closer: &Vec<i32>, grp_kind: &Vec<i32>, opener_of: &Vec<i32>, idx: i32) -> i32 {
+    let base = fmt_lines_cur_len(lines);
+    if fmt_lines_cur_blank(lines) {
+        return base;
+    }
+    return base + fmt_space_before(r, unary, angle_generic, bracket_type, grp_closer, grp_kind, opener_of, idx);
+}
+
+// End the current line (see `fmt_lines_newline`), with the
+// blank-line count for `next_idx` computed first.
+fn fmt_do_newline(lines: &mut Vec<String>, r: &LexResult, end_line: &Vec<i32>, grp_broken: &Vec<i32>, stack: &Vec<i32>, sp: i32, prev_idx: i32, prev_top: i32, next_idx: i32, ntok: i32) {
+    let blank = fmt_lines_cur_blank(&*lines);
+    let comp = lines.len() - 1;
+    let stack_empty = if sp == 0 { 1 } else { 0 };
+    let b = fmt_blanks_before(r, end_line, comp, stack_empty, prev_idx, prev_top, next_idx, ntok, blank);
+    let ind = fmt_cur_indent(stack, sp, grp_broken);
+    fmt_lines_newline(&mut *lines, b, ind);
+}
+
+// Like `fmt_do_newline`, but defers to a trailing `//`
+// comment: the comment stays on this line and newlines after
+// itself.
+fn fmt_newline_deferred(lines: &mut Vec<String>, r: &LexResult, end_line: &Vec<i32>, grp_broken: &Vec<i32>, stack: &Vec<i32>, sp: i32, prev_idx: i32, prev_top: i32, next_idx: i32, ntok: i32) {
+    if fmt_next_is_same_line_comment(r, end_line, prev_idx, next_idx, ntok) {
+        return;
+    }
+    fmt_do_newline(&mut *lines, r, end_line, grp_broken, stack, sp, prev_idx, prev_top, next_idx, ntok);
+}
+
+// Emit a token with the spacing §1.4 requires before it.
+// `prev_token` is the token recorded as previously emitted
+// (usually `idx` itself; the closer for `{}` and the `=` for
+// `..=`): a trailing comma is appended after it when the
+// multi-line list it ends requires one (§1.6). The caller
+// sets `prev_idx` itself.
+fn fmt_emit_spaced(lines: &mut Vec<String>, r: &LexResult, src: &str, line_starts: &Vec<i32>, grp_closer: &Vec<i32>, grp_kind: &Vec<i32>, unary: &Vec<i32>, angle_generic: &Vec<i32>, bracket_type: &Vec<i32>, opener_of: &Vec<i32>, trailing: &Vec<i32>, idx: i32, prev_token: i32) {
+    if !fmt_lines_cur_blank(&*lines) {
+        let sp = fmt_space_before(r, unary, angle_generic, bracket_type, grp_closer, grp_kind, opener_of, idx);
+        fmt_lines_push_spaces(&mut *lines, sp);
+    }
+    let text = fmt_token_text(r, src, line_starts, idx);
+    fmt_lines_append(&mut *lines, &text);
+    if trailing[prev_token] == 1 {
+        fmt_lines_push_char(&mut *lines, ',');
+    }
+}
+
+// Emit fixed text (for `{}` and `..=`) with the spacing the
+// token at `idx` requires before it.
+fn fmt_emit_spaced_text(lines: &mut Vec<String>, r: &LexResult, unary: &Vec<i32>, angle_generic: &Vec<i32>, bracket_type: &Vec<i32>, grp_closer: &Vec<i32>, grp_kind: &Vec<i32>, opener_of: &Vec<i32>, trailing: &Vec<i32>, idx: i32, text: &str, prev_token: i32) {
+    if !fmt_lines_cur_blank(&*lines) {
+        let sp = fmt_space_before(r, unary, angle_generic, bracket_type, grp_closer, grp_kind, opener_of, idx);
+        fmt_lines_push_spaces(&mut *lines, sp);
+    }
+    fmt_lines_append(&mut *lines, text);
+    if trailing[prev_token] == 1 {
+        fmt_lines_push_char(&mut *lines, ',');
+    }
+}
+
+// Remember that a top-level item starts at `idx` (`pub`
+// skipped). Called for every token while the group stack is
+// empty, exactly like the Rust `note_item_start`.
+fn fmt_note_item_start(r: &LexResult, idx: i32, ntok: i32, pending: &mut i32) {
+    let kind = fmt_item_kind_at(r, idx, ntok);
+    if kind >= 0 {
+        *pending = kind;
+    }
+}
+
+// ---------- pre-passes ----------
+
+// Match every bracket pair. The file parses, so the stack
+// discipline holds; a stray closer is ignored.
+fn fmt_match_brackets(r: &LexResult, grp_closer: &mut Vec<i32>, grp_kind: &mut Vec<i32>, opener_of: &mut Vec<i32>, parent_of: &mut Vec<i32>) {
+    let n = r.kinds.len();
+    let mut stack: Vec<i32> = Vec::new();
+    let mut sp = 0;
+    let mut i = 0;
+    while i < n {
+        let code = r.kinds[i];
+        if code == 73 || code == 77 || code == 75 {
+            let parent = if sp > 0 { stack[sp - 1] } else { -1 };
+            parent_of[i] = parent;
+            if stack.len() > sp {
+                stack[sp] = i;
+            } else {
+                stack.push(i);
+            }
+            sp += 1;
+        } else if code == 74 || code == 78 || code == 76 {
+            if sp > 0 {
+                sp -= 1;
+                let open = stack[sp];
+                grp_closer[open] = i;
+                opener_of[i] = open;
+                grp_kind[open] = 2;
+            }
+        }
+        i += 1;
+    }
+}
+
+// Classify every `{...}` group: declaration / match / block /
+// struct literal / empty. Keyword context decides the
+// declaration and block kinds; the field-list pattern decides
+// struct literals (§1.3, §1.6).
+fn fmt_classify_braces(r: &LexResult, grp_closer: &Vec<i32>, grp_kind: &mut Vec<i32>) {
+    let n = r.kinds.len();
+    // Pending expectation: -1 none, else a group kind
+    // (StructDecl 4, EnumDecl 5, Trait 6, Impl 7, Match 8,
+    // Block 2) at `pend_depth`.
+    let mut pend_kind = -1;
+    let mut pend_depth = 0;
+    let mut depth = 0;
+    let mut i = 0;
+    while i < n {
+        let code = r.kinds[i];
+        if code == 14 {
+            pend_kind = 4;
+            pend_depth = depth;
+        } else if code == 15 {
+            pend_kind = 5;
+            pend_depth = depth;
+        } else if code == 33 {
+            pend_kind = 6;
+            pend_depth = depth;
+        } else if code == 32 {
+            pend_kind = 7;
+            pend_depth = depth;
+        } else if code == 10 {
+            pend_kind = 2;
+            pend_depth = depth;
+        } else if code == 16 || code == 20 || code == 21 || code == 19 || code == 29 || code == 17 {
+            pend_kind = 2;
+            pend_depth = depth;
+        } else if code == 18 {
+            pend_kind = 8;
+            pend_depth = depth;
+        } else if code == 72 {
+            if pend_kind >= 0 && pend_depth == depth {
+                pend_kind = -1;
+            }
+        } else if code == 75 {
+            let close = grp_closer[i];
+            let mut kind = 2;
+            if close == i + 1 {
+                kind = 9;
+            } else {
+                // A `{` directly after its own keyword is a block
+                // used as a condition/scrutinee (`if { ... } { ... }`,
+                // `match { ... } { ... }`, `loop { ... }`): it is a
+                // block either way, and the pending expectation
+                // belongs to the block that follows it.
+                let directly_after_kw = i > 0 && (r.kinds[i - 1] == 16 || r.kinds[i - 1] == 20 || r.kinds[i - 1] == 21 || r.kinds[i - 1] == 19 || r.kinds[i - 1] == 29 || r.kinds[i - 1] == 18 || r.kinds[i - 1] == 17);
+                let is_decl = pend_kind >= 0 && (pend_kind == 4 || pend_kind == 5 || pend_kind == 6 || pend_kind == 7) && pend_depth == depth;
+                if is_decl {
+                    kind = pend_kind;
+                    pend_kind = -1;
+                } else if directly_after_kw {
+                    kind = 2;
+                } else if fmt_prev_is_ident_or_gt(r, i) && fmt_content_is_field_list(r, i, close) {
+                    // A struct literal: the pending expectation (if
+                    // any) belongs to a later `{`, so keep it.
+                    kind = 3;
+                } else if pend_kind >= 0 {
+                    if pend_depth == depth {
+                        if pend_kind == 8 {
+                            kind = 8;
+                        } else {
+                            kind = 2;
+                        }
+                        pend_kind = -1;
+                    } else {
+                        kind = 2;
+                    }
+                } else if fmt_content_is_field_list(r, i, close) {
+                    kind = 3;
+                } else {
+                    kind = 2;
+                }
+            }
+            grp_kind[i] = kind;
+            depth += 1;
+        } else if code == 73 || code == 77 {
+            depth += 1;
+        } else if code == 74 || code == 78 || code == 76 {
+            if depth > 0 {
+                depth -= 1;
+            }
+            if pend_kind >= 0 && pend_depth > depth {
+                pend_kind = -1;
+            }
+        }
+        i += 1;
+    }
+    // Parens and brackets are lists; braces were classified above.
+    let mut j = 0;
+    while j < n {
+        if grp_kind[j] == 2 {
+            let c = r.kinds[j];
+            if c == 73 {
+                grp_kind[j] = 0;
+            } else if c == 77 {
+                grp_kind[j] = 1;
+            }
+        }
+        j += 1;
+    }
+}
+
+// Mark `-`, `*`, `&` tokens as unary or binary, from the
+// previous non-comment token (§1.4).
+fn fmt_compute_unary(r: &LexResult, unary: &mut Vec<i32>) {
+    let n = r.kinds.len();
+    let mut prev = -1;
+    let mut i = 0;
+    while i < n {
+        let code = r.kinds[i];
+        if code == 41 || code == 42 || code == 60 {
+            if prev < 0 {
+                unary[i] = 1;
+            } else if !fmt_ends_operand(r.kinds[prev]) {
+                unary[i] = 1;
+            } else {
+                unary[i] = 0;
+            }
+            prev = i;
+        } else if code == 80 || code == 81 {
+            // A comment does not change the previous token.
+        } else {
+            prev = i;
+        }
+        i += 1;
+    }
+}
+
+// Push a frame onto the three parallel angle-state stacks.
+// Slots past `sp` are stale tail, reused by later pushes.
+fn fmt_frame_push(a: &mut Vec<i32>, b: &mut Vec<i32>, c: &mut Vec<i32>, sp: i32, x: i32, y: i32, z: i32) -> i32 {
+    if a.len() > sp {
+        a[sp] = x;
+        b[sp] = y;
+        c[sp] = z;
+    } else {
+        a.push(x);
+        b.push(y);
+        c.push(z);
+    }
+    return sp + 1;
+}
+
+// Decide for every `<`, `>` and `>>` whether it is generic
+// punctuation or a comparison/shift (§1.4), and for every `[`
+// whether it opens an array/slice type. Tracks a small "in a
+// type" state: types start after `:`, `->`, `as`, `for` and
+// `impl`, end at `=`, `;`, `=>` and `in`, and do not span
+// blocks. Type parameters (`fn f<T>`, `struct S<T>`,
+// `enum E<T>`) are generic by position.
+fn fmt_compute_angle_generic(r: &LexResult, grp_kind: &Vec<i32>, angle_generic: &mut Vec<i32>, bracket_type: &mut Vec<i32>) {
+    let n = r.kinds.len();
+    let mut st_in: Vec<i32> = Vec::new();
+    st_in.push(0);
+    let mut st_angle: Vec<i32> = Vec::new();
+    st_angle.push(0);
+    let mut st_brace: Vec<i32> = Vec::new();
+    st_brace.push(-1);
+    let mut sp = 1;
+    let mut i = 0;
+    while i < n {
+        let code = r.kinds[i];
+        let top = sp - 1;
+        if code == 73 {
+            let inh = st_in[top];
+            sp = fmt_frame_push(&mut st_in, &mut st_angle, &mut st_brace, sp, inh, 0, -1);
+        } else if code == 77 {
+            bracket_type[i] = st_in[top];
+            let inh = st_in[top];
+            sp = fmt_frame_push(&mut st_in, &mut st_angle, &mut st_brace, sp, inh, 0, -1);
+        } else if code == 75 {
+            st_in[top] = 0;
+            let gk = grp_kind[i];
+            let in_ty = if gk == 4 || gk == 5 || gk == 6 { 1 } else { 0 };
+            sp = fmt_frame_push(&mut st_in, &mut st_angle, &mut st_brace, sp, in_ty, 0, gk);
+        } else if code == 74 || code == 78 || code == 76 {
+            if sp > 1 {
+                sp -= 1;
+            }
+        } else if code == 70 {
+            // `:` inside a struct literal is a field colon,
+            // not a type annotation.
+            if st_brace[top] != 3 {
+                st_in[top] = 1;
+            }
+        } else if code == 65 || code == 28 || code == 32 || code == 21 {
+            st_in[top] = 1;
+        } else if code == 22 || code == 66 || code == 72 {
+            st_in[top] = 0;
+        } else if code == 45 {
+            // `..=` is not an assignment.
+            if !(i > 0 && r.kinds[i - 1] == 68) {
+                st_in[top] = 0;
+            }
+        } else if code == 53 {
+            let mut is_generic = st_in[top] == 1;
+            if !is_generic && i >= 2 {
+                if r.kinds[i - 1] == 1 && (r.kinds[i - 2] == 10 || r.kinds[i - 2] == 14 || r.kinds[i - 2] == 15) {
+                    is_generic = true;
+                }
+            }
+            if is_generic {
+                angle_generic[i] = 1;
+                st_angle[top] += 1;
+                st_in[top] = 1;
+            }
+        } else if code == 55 {
+            if st_angle[top] > 0 {
+                angle_generic[i] = 1;
+                st_angle[top] -= 1;
+            }
+        } else if code == 64 {
+            // `>>` closing nested generics (`Vec<Vec<i32>>`).
+            if st_in[top] == 1 && st_angle[top] > 0 {
+                angle_generic[i] = 1;
+                let a = st_angle[top];
+                if a >= 2 {
+                    st_angle[top] = a - 2;
+                } else {
+                    st_angle[top] = 0;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+// Decide which groups are forced multi-line (§1.3, §1.5, §1.6)
+// and render the single-line form of the rest (§1.5). Also
+// records where a trailing comma must be inserted (§1.6).
+// Openers are processed in DECREASING index order: a child
+// opener always has a larger index than its parent opener, so
+// children are decided before parents (this replaces the Rust
+// smallest-span-first sort).
+fn fmt_compute_broken(r: &LexResult, src: &str, line_starts: &Vec<i32>, grp_closer: &Vec<i32>, grp_kind: &Vec<i32>, grp_broken: &mut Vec<i32>, parent_of: &Vec<i32>, child_broken_count: &mut Vec<i32>, angle_generic: &Vec<i32>, bracket_type: &Vec<i32>, unary: &Vec<i32>, opener_of: &Vec<i32>, oneline: &mut Vec<String>, oneline_has: &mut Vec<i32>, trailing: &mut Vec<i32>) {
+    let n = r.kinds.len();
+    let mut oi = n - 1;
+    while oi >= 0 {
+        let code = r.kinds[oi];
+        if code == 73 || code == 77 || code == 75 {
+            let close = grp_closer[oi];
+            if close >= 0 {
+                let gk = grp_kind[oi];
+                let is_empty = close == oi + 1;
+                let mut has_line_comment = false;
+                let mut has_multi_block = false;
+                let mut k = oi + 1;
+                while k < close {
+                    let kc = r.kinds[k];
+                    if kc == 80 {
+                        has_line_comment = true;
+                    } else if kc == 81 {
+                        let t = format!("{}", r.texts[k]);
+                        if t.contains("\n") {
+                            has_multi_block = true;
+                        }
+                    }
+                    k += 1;
+                }
+                let input_multiline = r.lines[oi] != r.lines[close];
+                let child_broken = child_broken_count[oi] > 0;
+                // A parenthesised expression, an index or an
+                // array/slice type is not a list, and it never
+                // breaks by width (§1.5): a child breaking
+                // inside it must not force it to break. Only a
+                // comment inside forces such a group. A list is
+                // different: if a child breaks by width, the
+                // parent's own single-line form is at least as
+                // wide, so the parent breaks by width too.
+                let is_list = fmt_is_list_group(r, grp_kind, grp_closer, angle_generic, bracket_type, oi);
+                let mut broken = false;
+                if gk == 9 {
+                    broken = false;
+                } else if gk == 2 || gk == 6 || gk == 7 || gk == 8 || gk == 4 || gk == 5 {
+                    broken = !is_empty;
+                } else if !is_empty && (has_line_comment || has_multi_block || (is_list && (input_multiline || child_broken))) {
+                    broken = true;
+                }
+                if broken {
+                    grp_broken[oi] = 1;
+                } else {
+                    grp_broken[oi] = 0;
+                }
+                if broken {
+                    let p = parent_of[oi];
+                    if p >= 0 {
+                        child_broken_count[p] += 1;
+                    }
+                    fmt_record_trailing_comma(r, grp_closer, grp_kind, angle_generic, bracket_type, &mut *trailing, oi);
+                }
+                if !broken && (gk == 0 || gk == 1 || gk == 3) {
+                    let t = fmt_render_oneline(r, src, line_starts, grp_closer, grp_kind, &*grp_broken, unary, angle_generic, bracket_type, opener_of, oi, close + 1);
+                    if t.0 {
+                        let text = t.1;
+                        oneline[oi] = text;
+                        oneline_has[oi] = 1;
+                    }
+                }
+            }
+        }
+        oi -= 1;
+    }
+}
+
+// Last source line occupied by each token (a multi-line block
+// comment spans several lines; every other token spans one).
+fn fmt_build_end_line(r: &LexResult) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < r.kinds.len() {
+        if r.kinds[i] == 81 {
+            let t = format!("{}", r.texts[i]);
+            let mut extra = 0;
+            let mut k = 0;
+            while k < t.len() {
+                if t[k] == '\n' {
+                    extra += 1;
+                }
+                k += 1;
+            }
+            out.push(r.lines[i] + extra);
+        } else {
+            out.push(r.lines[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Char index of each line start (line 1 is at index 0).
+fn fmt_build_line_starts(src: &str) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    out.push(0);
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == '\n' {
+            out.push(i + 1);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ---------- emission ----------
+
+// Format the token stream. `ntok` is the token count
+// excluding the trailing Eof. `lines` starts as one empty
+// element (the current line); `stack` holds open group
+// openers, `sp` its depth.
+fn fmt_run(src: &str, r: &LexResult, line_starts: &Vec<i32>, end_line: &Vec<i32>, grp_closer: &Vec<i32>, grp_kind: &Vec<i32>, grp_broken: &mut Vec<i32>, unary: &Vec<i32>, angle_generic: &Vec<i32>, bracket_type: &Vec<i32>, opener_of: &Vec<i32>, oneline: &Vec<String>, oneline_has: &Vec<i32>, trailing: &mut Vec<i32>) -> String {
+    let ntok = r.kinds.len() - 1;
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(String::from(""));
+    let mut stack: Vec<i32> = Vec::new();
+    let mut sp = 0;
+    let mut prev_idx = -1;
+    let mut prev_top = -1;
+    let mut pending = -1;
+    let mut item_brace: Vec<i32> = Vec::new();
+    let mut b = 0;
+    while b < r.kinds.len() {
+        item_brace.push(-1);
+        b += 1;
+    }
+    let mut i = 0;
+    while i < ntok {
+        let code = r.kinds[i];
+        if code == 80 {
+            // Line comment (§1.8): trailing comments stay
+            // trailing (one space); own-line comments are
+            // re-indented by the newline machinery.
+            let trailing_c = prev_idx >= 0 && r.lines[i] == end_line[prev_idx];
+            if trailing_c && !fmt_lines_cur_blank(&lines) {
+                fmt_lines_push_char(&mut lines, ' ');
+            }
+            let text = fmt_token_text(r, src, line_starts, i);
+            fmt_lines_append(&mut lines, &text);
+            prev_idx = i;
+            fmt_do_newline(&mut lines, r, end_line, &*grp_broken, &stack, sp, prev_idx, prev_top, i + 1, ntok);
+            i += 1;
+        } else if code == 81 {
+            // Block comment (§1.8): byte-identical text; a
+            // comment that starts a line is re-indented (only
+            // its first line moves; inner lines keep their
+            // original relative indentation).
+            let starts_line = fmt_lines_cur_blank(&lines);
+            if !starts_line {
+                let mut spn = 1;
+                if prev_idx >= 0 {
+                    let pk = r.kinds[prev_idx];
+                    if pk == 73 || pk == 77 {
+                        spn = 0;
+                    }
+                } else {
+                    spn = 0;
+                }
+                fmt_lines_push_spaces(&mut lines, spn);
+            }
+            let raw = format!("{}", r.texts[i]);
+            let mut text = format!("{}", raw);
+            if starts_line && raw.contains("\n") {
+                let old_indent = r.cols[i] - 1;
+                let new_indent = fmt_cur_indent(&stack, sp, &*grp_broken) * 4;
+                text = fmt_reindent_comment_inner(&raw, new_indent - old_indent);
+            }
+            fmt_lines_append(&mut lines, "/*");
+            fmt_lines_append(&mut lines, &text);
+            fmt_lines_append(&mut lines, "*/");
+            prev_idx = i;
+            let next = i + 1;
+            if next < ntok {
+                let prev_end = fmt_prev_code_end_line(r, end_line, i);
+                let started_line = if prev_end < 0 { true } else { prev_end < r.lines[i] };
+                let nk = r.kinds[next];
+                let is_closer = nk == 74 || nk == 78 || nk == 76;
+                let next_same_line = r.lines[next] <= end_line[i];
+                let next_is_trailing = nk == 80 && r.lines[next] == end_line[i];
+                if started_line && !next_same_line && !is_closer && !next_is_trailing {
+                    fmt_do_newline(&mut lines, r, end_line, &*grp_broken, &stack, sp, prev_idx, prev_top, next, ntok);
+                }
+            }
+            i += 1;
+        } else if code == 75 {
+            let gk = grp_kind[i];
+            if gk == 9 {
+                // `{}` exactly (§1.3). The item ends here if
+                // this empty block is a top-level item body.
+                let close = grp_closer[i];
+                let mut item_end = false;
+                if sp == 0 && pending >= 0 && (pending == 0 || pending == 1 || pending == 2 || pending == 4 || pending == 5) {
+                    item_end = true;
+                }
+                if item_end {
+                    prev_top = pending;
+                    pending = -1;
+                }
+                fmt_emit_spaced_text(&mut lines, r, unary, angle_generic, bracket_type, grp_closer, grp_kind, opener_of, &*trailing, i, "{}", close);
+                prev_idx = close;
+                if item_end {
+                    fmt_newline_deferred(&mut lines, r, end_line, &*grp_broken, &stack, sp, prev_idx, prev_top, close + 1, ntok);
+                }
+                i = close + 1;
+            } else {
+                // A top-level item's own brace: remember its
+                // kind so the item's end can set the
+                // blank-line state.
+                if sp == 0 && pending >= 0 && (pending == 0 || pending == 1 || pending == 2 || pending == 4 || pending == 5) {
+                    item_brace[i] = pending;
+                    pending = -1;
+                }
+                let mut broken = false;
+                if gk == 3 {
+                    let col = fmt_opener_col(&lines, r, unary, angle_generic, bracket_type, grp_closer, grp_kind, opener_of, i);
+                    broken = fmt_broken_by_width(r, src, line_starts, grp_closer, grp_kind, &*grp_broken, unary, angle_generic, bracket_type, opener_of, oneline, oneline_has, i, col, ntok);
+                } else {
+                    broken = grp_broken[i] == 1;
+                }
+                if broken {
+                    grp_broken[i] = 1;
+                    fmt_record_trailing_comma(r, grp_closer, grp_kind, angle_generic, bracket_type, &mut *trailing, i);
+                }
+                fmt_emit_spaced(&mut lines, r, src, line_starts, grp_closer, grp_kind, unary, angle_generic, bracket_type, opener_of, &*trailing, i, i);
+                prev_idx = i;
+                if stack.len() > sp {
+                    stack[sp] = i;
+                } else {
+                    stack.push(i);
+                }
+                sp += 1;
+                if broken {
+                    fmt_newline_deferred(&mut lines, r, end_line, &*grp_broken, &stack, sp, prev_idx, prev_top, i + 1, ntok);
+                }
+                i += 1;
+            }
+        } else if code == 76 {
+            let open = opener_of[i];
+            while sp > 0 {
+                sp -= 1;
+                if stack[sp] == open {
+                    break;
+                }
+            }
+            if grp_broken[open] == 1 {
+                fmt_do_newline(&mut lines, r, end_line, &*grp_broken, &stack, sp, prev_idx, prev_top, i, ntok);
+                fmt_lines_append(&mut lines, "}");
+                if trailing[i] == 1 {
+                    fmt_lines_push_char(&mut lines, ',');
+                }
+                prev_idx = i;
+                if sp == 0 {
+                    if item_brace[open] >= 0 {
+                        prev_top = item_brace[open];
+                        item_brace[open] = -1;
+                    }
+                }
+                // Newline after `}` unless the next token
+                // continues on this line (`} else {`, `},`,
+                // `};`, `} + 1`, ...) or a comment on this
+                // line takes the newline with it.
+                let next = i + 1;
+                if next < ntok && !fmt_next_is_same_line_comment(r, end_line, prev_idx, next, ntok) && !fmt_continues_after_rbrace(r, next) {
+                    fmt_do_newline(&mut lines, r, end_line, &*grp_broken, &stack, sp, prev_idx, prev_top, next, ntok);
+                }
+            } else {
+                // Single-line struct literal: one space inside
+                // (`{ x: 1 }`).
+                if !fmt_lines_cur_blank(&lines) {
+                    fmt_lines_push_char(&mut lines, ' ');
+                }
+                fmt_lines_append(&mut lines, "}");
+                if trailing[i] == 1 {
+                    fmt_lines_push_char(&mut lines, ',');
+                }
+                prev_idx = i;
+            }
+            i += 1;
+        } else if code == 73 || code == 77 {
+            let col = fmt_opener_col(&lines, r, unary, angle_generic, bracket_type, grp_closer, grp_kind, opener_of, i);
+            let broken = fmt_broken_by_width(r, src, line_starts, grp_closer, grp_kind, &*grp_broken, unary, angle_generic, bracket_type, opener_of, oneline, oneline_has, i, col, ntok);
+            if broken {
+                grp_broken[i] = 1;
+                fmt_record_trailing_comma(r, grp_closer, grp_kind, angle_generic, bracket_type, &mut *trailing, i);
+            }
+            fmt_emit_spaced(&mut lines, r, src, line_starts, grp_closer, grp_kind, unary, angle_generic, bracket_type, opener_of, &*trailing, i, i);
+            prev_idx = i;
+            if stack.len() > sp {
+                stack[sp] = i;
+            } else {
+                stack.push(i);
+            }
+            sp += 1;
+            if broken {
+                fmt_newline_deferred(&mut lines, r, end_line, &*grp_broken, &stack, sp, prev_idx, prev_top, i + 1, ntok);
+            }
+            i += 1;
+        } else if code == 74 || code == 78 {
+            let open = opener_of[i];
+            while sp > 0 {
+                sp -= 1;
+                if stack[sp] == open {
+                    break;
+                }
+            }
+            if grp_broken[open] == 1 {
+                fmt_do_newline(&mut lines, r, end_line, &*grp_broken, &stack, sp, prev_idx, prev_top, i, ntok);
+                let ct = fmt_closer_text(code);
+                fmt_lines_append(&mut lines, &ct);
+                if trailing[i] == 1 {
+                    fmt_lines_push_char(&mut lines, ',');
+                }
+                prev_idx = i;
+            } else {
+                fmt_emit_spaced(&mut lines, r, src, line_starts, grp_closer, grp_kind, unary, angle_generic, bracket_type, opener_of, &*trailing, i, i);
+                prev_idx = i;
+            }
+            i += 1;
+        } else if code == 72 {
+            fmt_emit_spaced(&mut lines, r, src, line_starts, grp_closer, grp_kind, unary, angle_generic, bracket_type, opener_of, &*trailing, i, i);
+            prev_idx = i;
+            // `;` inside parens/brackets is an array-type
+            // separator (`[i32; 3]`), not a statement end: no
+            // newline.
+            let mut in_list = false;
+            if sp > 0 {
+                let top = stack[sp - 1];
+                let tk = grp_kind[top];
+                if tk == 0 || tk == 1 {
+                    in_list = true;
+                }
+            }
+            if in_list {
+                i += 1;
+                continue;
+            }
+            if sp == 0 && pending >= 0 {
+                prev_top = pending;
+                pending = -1;
+            }
+            fmt_newline_deferred(&mut lines, r, end_line, &*grp_broken, &stack, sp, prev_idx, prev_top, i + 1, ntok);
+            i += 1;
+        } else if code == 69 {
+            // A trailing comma in a single-line list is
+            // removed (§1.6).
+            let mut skip = false;
+            if sp > 0 {
+                let open = stack[sp - 1];
+                if grp_broken[open] == 0 {
+                    let tk = grp_kind[open];
+                    if tk == 0 || tk == 1 || tk == 3 {
+                        let mut j = i + 1;
+                        while j < ntok && fmt_is_comment(r.kinds[j]) {
+                            j += 1;
+                        }
+                        if j == grp_closer[open] {
+                            skip = true;
+                        }
+                    }
+                }
+            }
+            if skip {
+                i += 1;
+                continue;
+            }
+            fmt_emit_spaced(&mut lines, r, src, line_starts, grp_closer, grp_kind, unary, angle_generic, bracket_type, opener_of, &*trailing, i, i);
+            prev_idx = i;
+            if sp > 0 {
+                let open = stack[sp - 1];
+                if grp_broken[open] == 1 {
+                    let tk = grp_kind[open];
+                    if tk == 0 || tk == 1 || tk == 3 || tk == 4 || tk == 5 || tk == 8 {
+                        fmt_newline_deferred(&mut lines, r, end_line, &*grp_broken, &stack, sp, prev_idx, prev_top, i + 1, ntok);
+                    }
+                }
+            }
+            i += 1;
+        } else if code == 68 {
+            if i + 1 < ntok && r.kinds[i + 1] == 45 {
+                fmt_emit_spaced_text(&mut lines, r, unary, angle_generic, bracket_type, grp_closer, grp_kind, opener_of, &*trailing, i, "..=", i + 1);
+                prev_idx = i + 1;
+                i += 2;
+            } else {
+                if sp == 0 {
+                    fmt_note_item_start(r, i, ntok, &mut pending);
+                }
+                fmt_emit_spaced(&mut lines, r, src, line_starts, grp_closer, grp_kind, unary, angle_generic, bracket_type, opener_of, &*trailing, i, i);
+                prev_idx = i;
+                i += 1;
+            }
+        } else {
+            if sp == 0 {
+                fmt_note_item_start(r, i, ntok, &mut pending);
+            }
+            fmt_emit_spaced(&mut lines, r, src, line_starts, grp_closer, grp_kind, unary, angle_generic, bracket_type, opener_of, &*trailing, i, i);
+            prev_idx = i;
+            i += 1;
+        }
+    }
+    // Final assembly: the current line (last element) is
+    // trimmed; a blank tail is dropped. Lines are joined with
+    // `\n` plus a trailing newline.
+    let last = lines.len() - 1;
+    let cur_copy = format!("{}", lines[last]);
+    let trimmed = format!("{}", cur_copy.trim_end());
+    let mut eff = lines.len();
+    if trimmed.trim().is_empty() {
+        eff = lines.len() - 1;
+    } else {
+        lines[last] = trimmed;
+    }
+    if eff == 0 {
+        return String::from("");
+    }
+    let mut out = String::from("");
+    let mut k = 0;
+    while k < eff {
+        if k > 0 {
+            out.push('\n');
+        }
+        let piece = format!("{}", lines[k]);
+        out.push_str(&piece);
+        k += 1;
+    }
+    out.push('\n');
+    return out;
+}
+
+// ---------- entry point ----------
+
+// Format Ferra source text. Returns `ok: false` (with no
+// output) when the file does not lex or parse; never panics on
+// any input.
+pub fn fmt_format_source(src: &str, file: &str) -> FmtResult {
+    let src_owned = String::from(src);
+    let file_owned = String::from(file);
+    let r = lex_with_comments(src_owned, file_owned);
+    if !r.ok {
+        return FmtResult { ok: false, text: String::from(""), err_message: format!("{}", r.err_message), err_line: r.err_line, err_col: r.err_col };
+    }
+    // The file must parse (§1.1). Strip the comment tokens
+    // first — the parser never sees them.
+    let stripped = lex_strip_comments(&r);
+    let parsed = parse_tokens(&stripped);
+    if !parsed.ok {
+        return FmtResult { ok: false, text: String::from(""), err_message: format!("{}", parsed.err_message), err_line: parsed.err_line, err_col: parsed.err_col };
+    }
+    let n = r.kinds.len();
+    let end_line = fmt_build_end_line(&r);
+    let line_starts = fmt_build_line_starts(src);
+    let mut grp_closer: Vec<i32> = Vec::new();
+    let mut grp_kind: Vec<i32> = Vec::new();
+    let mut grp_broken: Vec<i32> = Vec::new();
+    let mut opener_of: Vec<i32> = Vec::new();
+    let mut parent_of: Vec<i32> = Vec::new();
+    let mut child_broken_count: Vec<i32> = Vec::new();
+    let mut unary: Vec<i32> = Vec::new();
+    let mut angle_generic: Vec<i32> = Vec::new();
+    let mut bracket_type: Vec<i32> = Vec::new();
+    let mut oneline: Vec<String> = Vec::new();
+    let mut oneline_has: Vec<i32> = Vec::new();
+    let mut trailing: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        grp_closer.push(-1);
+        grp_kind.push(2);
+        grp_broken.push(0);
+        opener_of.push(-1);
+        parent_of.push(-1);
+        child_broken_count.push(0);
+        unary.push(0);
+        angle_generic.push(0);
+        bracket_type.push(0);
+        oneline.push(String::from(""));
+        oneline_has.push(0);
+        trailing.push(0);
+        i += 1;
+    }
+    fmt_match_brackets(&r, &mut grp_closer, &mut grp_kind, &mut opener_of, &mut parent_of);
+    fmt_classify_braces(&r, &grp_closer, &mut grp_kind);
+    fmt_compute_unary(&r, &mut unary);
+    fmt_compute_angle_generic(&r, &grp_kind, &mut angle_generic, &mut bracket_type);
+    fmt_compute_broken(&r, src, &line_starts, &grp_closer, &grp_kind, &mut grp_broken, &parent_of, &mut child_broken_count, &angle_generic, &bracket_type, &unary, &opener_of, &mut oneline, &mut oneline_has, &mut trailing);
+    let text = fmt_run(src, &r, &line_starts, &end_line, &grp_closer, &grp_kind, &mut grp_broken, &unary, &angle_generic, &bracket_type, &opener_of, &oneline, &oneline_has, &mut trailing);
+    return FmtResult { ok: true, text: text, err_message: String::from(""), err_line: 0, err_col: 0 };
+}
+
+// ---------- unified diff (§4.1) ----------
+
+fn fmt_diff_range(start: i32, len: i32) -> String {
+    if len == 1 {
+        return format!("{}", start);
+    }
+    return format!("{},{}", start, len);
+}
+
+// A unified diff (`diff -u` style) of `new` against `old`,
+// with `--- <path>` / `+++ <path>` headers and `@@ -l,c +l,c @@`
+// hunks with 3 lines of context (§4.1). Empty when the texts
+// are identical. The differ is the formatter's own (std only):
+// the compiler spawns no external tools. A hunk's count of 1
+// is written without `,1`, as `diff -u` does.
+pub fn fmt_unified_diff(path: &str, old: &str, new: &str) -> String {
+    let old_lines = old.lines();
+    let new_lines = new.lines();
+    let old_len = old_lines.len();
+    let new_len = new_lines.len();
+    // Common prefix and suffix — the changed middle is usually
+    // small, so the LCS table stays small.
+    let mut prefix = 0;
+    while prefix < old_len && prefix < new_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_len - prefix && suffix < new_len - prefix && old_lines[old_len - 1 - suffix] == new_lines[new_len - 1 - suffix] {
+        suffix += 1;
+    }
+    let n = old_len - prefix - suffix;
+    let m = new_len - prefix - suffix;
+    if n == 0 && m == 0 {
+        return String::from("");
+    }
+    // Edit script for the middle, as (op, old index, new
+    // index) into the middle slices. Ops: 0 Same, 1 Del, 2 Add.
+    let mut mid_op: Vec<i32> = Vec::new();
+    let mut mid_oi: Vec<i32> = Vec::new();
+    let mut mid_ni: Vec<i32> = Vec::new();
+    if n * m > 4000000 {
+        // Too large for the LCS table: one coarse change
+        // (delete the whole middle, then add the new one).
+        let mut a = 0;
+        while a < n {
+            mid_op.push(1);
+            mid_oi.push(a);
+            mid_ni.push(0);
+            a += 1;
+        }
+        let mut b = 0;
+        while b < m {
+            mid_op.push(2);
+            mid_oi.push(0);
+            mid_ni.push(b);
+            b += 1;
+        }
+    } else {
+        // LCS table: dp[i][j] is the LCS length of
+        // old_mid[..i] and new_mid[..j].
+        let w = m + 1;
+        let mut dp: Vec<i32> = Vec::new();
+        let mut c = 0;
+        while c < (n + 1) * w {
+            dp.push(0);
+            c += 1;
+        }
+        let mut a = 1;
+        while a <= n {
+            let mut b = 1;
+            while b <= m {
+                let oi = prefix + a - 1;
+                let ni = prefix + b - 1;
+                if old_lines[oi] == new_lines[ni] {
+                    dp[a * w + b] = dp[(a - 1) * w + b - 1] + 1;
+                } else {
+                    let up = dp[(a - 1) * w + b];
+                    let left = dp[a * w + b - 1];
+                    if up > left {
+                        dp[a * w + b] = up;
+                    } else {
+                        dp[a * w + b] = left;
+                    }
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+        let mut rev_op: Vec<i32> = Vec::new();
+        let mut rev_oi: Vec<i32> = Vec::new();
+        let mut rev_ni: Vec<i32> = Vec::new();
+        let mut a2 = n;
+        let mut b2 = m;
+        while a2 > 0 || b2 > 0 {
+            if a2 > 0 && b2 > 0 && old_lines[prefix + a2 - 1] == new_lines[prefix + b2 - 1] {
+                rev_op.push(0);
+                rev_oi.push(a2 - 1);
+                rev_ni.push(b2 - 1);
+                a2 -= 1;
+                b2 -= 1;
+            } else if b2 > 0 && (a2 == 0 || dp[a2 * w + b2 - 1] >= dp[(a2 - 1) * w + b2]) {
+                rev_op.push(2);
+                rev_oi.push(0);
+                rev_ni.push(b2 - 1);
+                b2 -= 1;
+            } else {
+                rev_op.push(1);
+                rev_oi.push(a2 - 1);
+                rev_ni.push(0);
+                a2 -= 1;
+            }
+        }
+        let mut k = rev_op.len() - 1;
+        while k >= 0 {
+            mid_op.push(rev_op[k]);
+            mid_oi.push(rev_oi[k]);
+            mid_ni.push(rev_ni[k]);
+            k -= 1;
+        }
+    }
+    // Full op list over the whole files, as (op, old line, new
+    // line) with absolute indices.
+    let mut ops_op: Vec<i32> = Vec::new();
+    let mut ops_oi: Vec<i32> = Vec::new();
+    let mut ops_ni: Vec<i32> = Vec::new();
+    let mut k = 0;
+    while k < prefix {
+        ops_op.push(0);
+        ops_oi.push(k);
+        ops_ni.push(k);
+        k += 1;
+    }
+    let mut k2 = 0;
+    while k2 < mid_op.len() {
+        ops_op.push(mid_op[k2]);
+        ops_oi.push(prefix + mid_oi[k2]);
+        ops_ni.push(prefix + mid_ni[k2]);
+        k2 += 1;
+    }
+    let mut k3 = 0;
+    while k3 < suffix {
+        ops_op.push(0);
+        ops_oi.push(old_len - suffix + k3);
+        ops_ni.push(new_len - suffix + k3);
+        k3 += 1;
+    }
+    // Group the changes into hunks with 3 lines of context
+    // around them, merging hunks whose context would overlap.
+    let mut changes: Vec<i32> = Vec::new();
+    let mut ci = 0;
+    while ci < ops_op.len() {
+        if ops_op[ci] != 0 {
+            changes.push(ci);
+        }
+        ci += 1;
+    }
+    if changes.len() == 0 {
+        return String::from("");
+    }
+    let mut hunk_start: Vec<i32> = Vec::new();
+    let mut hunk_end: Vec<i32> = Vec::new();
+    let mut start = changes[0] - 3;
+    if start < 0 {
+        start = 0;
+    }
+    let mut end = changes[0] + 4;
+    if end > ops_op.len() {
+        end = ops_op.len();
+    }
+    let mut ci2 = 1;
+    while ci2 < changes.len() {
+        let c = changes[ci2];
+        let cs = if c - 3 < 0 { 0 } else { c - 3 };
+        let mut ce = c + 4;
+        if ce > ops_op.len() {
+            ce = ops_op.len();
+        }
+        if cs <= end {
+            end = ce;
+        } else {
+            hunk_start.push(start);
+            hunk_end.push(end);
+            start = cs;
+            end = ce;
+        }
+        ci2 += 1;
+    }
+    hunk_start.push(start);
+    hunk_end.push(end);
+    let mut out = String::from("");
+    out.push_str("--- ");
+    out.push_str(path);
+    out.push_str("\n+++ ");
+    out.push_str(path);
+    out.push_str("\n");
+    let mut h = 0;
+    while h < hunk_start.len() {
+        let hs = hunk_start[h];
+        let he = hunk_end[h];
+        let mut old_count = 0;
+        let mut new_count = 0;
+        let mut t = hs;
+        while t < he {
+            if ops_op[t] != 2 {
+                old_count += 1;
+            }
+            if ops_op[t] != 1 {
+                new_count += 1;
+            }
+            t += 1;
+        }
+        let mut old_before = 0;
+        let mut new_before = 0;
+        let mut t2 = 0;
+        while t2 < hs {
+            if ops_op[t2] != 2 {
+                old_before += 1;
+            }
+            if ops_op[t2] != 1 {
+                new_before += 1;
+            }
+            t2 += 1;
+        }
+        let old_start = if old_count == 0 { old_before } else { old_before + 1 };
+        let new_start = if new_count == 0 { new_before } else { new_before + 1 };
+        let orng = fmt_diff_range(old_start, old_count);
+        let nrng = fmt_diff_range(new_start, new_count);
+        out.push_str("@@ -");
+        out.push_str(&orng);
+        out.push_str(" +");
+        out.push_str(&nrng);
+        out.push_str(" @@\n");
+        let mut t3 = hs;
+        while t3 < he {
+            if ops_op[t3] == 0 {
+                out.push_str(" ");
+                let l = format!("{}", old_lines[ops_oi[t3]]);
+                out.push_str(&l);
+                out.push_str("\n");
+            } else if ops_op[t3] == 1 {
+                out.push_str("-");
+                let l = format!("{}", old_lines[ops_oi[t3]]);
+                out.push_str(&l);
+                out.push_str("\n");
+            } else {
+                out.push_str("+");
+                let l = format!("{}", new_lines[ops_ni[t3]]);
+                out.push_str(&l);
+                out.push_str("\n");
+            }
+            t3 += 1;
+        }
+        h += 1;
+    }
+    return out;
+}

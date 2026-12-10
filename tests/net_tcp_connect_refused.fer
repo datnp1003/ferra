@@ -1,0 +1,8 @@
+// NET.md §1: connecting where nothing listens must fail with
+// "cannot connect". Expected stdout: `cannot connect`.
+fn main() {
+    match std::net::TcpStream::connect("127.0.0.1:18089") {
+        Ok(_) => println!("conn ok?!"),
+        Err(e) => println!("{}", e),
+    }
+}

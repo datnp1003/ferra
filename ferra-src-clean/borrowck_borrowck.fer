@@ -1186,7 +1186,7 @@ fn bc_expr_borrow_of(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &
                 let out: Vec<i32> = Vec::new();
                 return out;
             }
-            if name == "std::env::args" || name == "std::fs::read_to_string" || name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::read_dir" || name == "std::env::current_dir" {
+            if name == "std::env::args" || name == "std::fs::read_to_string" || name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::read_dir" || name == "std::env::current_dir" || name == "std::io::read_stdin_line" || name == "std::io::read_stdin_bytes" {
                 let out: Vec<i32> = Vec::new();
                 return out;
             }
@@ -2054,7 +2054,7 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         if name == "std::env::args" {
             return tc_info_find_ty(info, "Vec<String>");
         }
-        if name == "std::fs::read_to_string" || name == "std::env::current_dir" {
+        if name == "std::fs::read_to_string" || name == "std::env::current_dir" || name == "std::io::read_stdin_line" || name == "std::io::read_stdin_bytes" {
             return tc_info_find_ty(info, "Result<String, String>");
         }
         // v2.0 port (P0): `read_dir` lists entry names.
@@ -3621,7 +3621,7 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             }
             return;
         }
-        if name == "String::from" || name == "format!" || name == "std::env::args" || name == "std::fs::read_to_string" || name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::read_dir" || name == "std::env::current_dir" {
+        if name == "String::from" || name == "format!" || name == "std::env::args" || name == "std::fs::read_to_string" || name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::read_dir" || name == "std::env::current_dir" || name == "std::io::read_stdin_line" || name == "std::io::read_stdin_bytes" {
             let mut i = 0;
             while i < args_len {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_READ,  BC_DEST_TRANSIENT);
