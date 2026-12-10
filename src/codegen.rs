@@ -124,6 +124,20 @@ pub fn emit(prog: &IrProgram) -> String {
     writeln!(out, "    .quad 22").unwrap();
     writeln!(out, ".Lferra_chmod_err:").unwrap();
     writeln!(out, "    {}", byte_list(b"cannot set executable")).unwrap();
+    // v2.0 port (P0): the `Err` payloads of the three new std
+    // functions `create_dir_all` / `read_dir` / `current_dir`.
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 23").unwrap();
+    writeln!(out, ".Lferra_mkdir_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"cannot create directory")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 21").unwrap();
+    writeln!(out, ".Lferra_readdir_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"cannot read directory")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 28").unwrap();
+    writeln!(out, ".Lferra_getcwd_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"cannot get current directory")).unwrap();
     writeln!(out, "    .bss").unwrap();
     writeln!(out, "    .balign 8").unwrap();
     writeln!(out, "ferra_numbuf:").unwrap();
@@ -1786,6 +1800,263 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
 
+    // v2.0 port (P0): `ferra_create_dir_all(path in %rdi)`:
+    // mkdir -p (SYS_mkdir = 83, mode 0o755), returning a
+    // `Result<(), String>` box. Intermediate prefixes are
+    // created at each '/' (EEXIST there is Ok); the final
+    // component treats EEXIST as Ok only when the existing
+    // path is a directory (SYS_newfstatat = 262, S_ISDIR).
+    // Frame slots (from %rbp): -8 pathbuf, -16 i, -24 statbuf.
+    writeln!(out, "ferra_create_dir_all:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $32, %rsp").unwrap();
+    writeln!(out, "    call ferra_path_to_cstr").unwrap();
+    writeln!(out, "    mov %rax, -8(%rbp)             # pathbuf").unwrap();
+    writeln!(out, "    movq $0, -16(%rbp)             # i = 0").unwrap();
+    writeln!(out, ".Lfcda_loop:").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rax            # i").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rsi             # pathbuf").unwrap();
+    writeln!(out, "    movzbq (%rsi,%rax), %rcx       # c = pathbuf[i]").unwrap();
+    writeln!(out, "    test %rcx, %rcx").unwrap();
+    writeln!(out, "    je .Lfcda_final                # c == 0: end of string").unwrap();
+    writeln!(out, "    cmp $0x2f, %ecx                # '/'").unwrap();
+    writeln!(out, "    jne .Lfcda_next                # c != '/'").unwrap();
+    writeln!(out, "    test %rax, %rax                # i == 0?").unwrap();
+    writeln!(out, "    je .Lfcda_next                 # leading '/': no mkdir").unwrap();
+    writeln!(out, "    movb $0, (%rsi,%rax)           # NUL-terminate the prefix").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # mkdir(pathbuf, 0o755)").unwrap();
+    writeln!(out, "    mov $493, %esi").unwrap();
+    writeln!(out, "    mov $83, %rax                  # SYS_mkdir").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jns .Lfcda_mkdir_ok            # >= 0: created").unwrap();
+    writeln!(out, "    cmp $-17, %rax").unwrap();
+    writeln!(out, "    je .Lfcda_mkdir_ok             # EEXIST: already there").unwrap();
+    writeln!(out, "    jmp .Lfcda_err").unwrap();
+    writeln!(out, ".Lfcda_mkdir_ok:").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rax            # restore the '/'").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rsi").unwrap();
+    writeln!(out, "    movb $0x2f, (%rsi,%rax)").unwrap();
+    writeln!(out, ".Lfcda_next:").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rax            # i += 1").unwrap();
+    writeln!(out, "    inc %rax").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)").unwrap();
+    writeln!(out, "    jmp .Lfcda_loop").unwrap();
+    writeln!(out, ".Lfcda_final:").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # mkdir(pathbuf, 0o755)").unwrap();
+    writeln!(out, "    mov $493, %esi").unwrap();
+    writeln!(out, "    mov $83, %rax                  # SYS_mkdir").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jns .Lfcda_done").unwrap();
+    writeln!(out, "    cmp $-17, %rax").unwrap();
+    writeln!(out, "    jne .Lfcda_err                 # not EEXIST: a real error").unwrap();
+    writeln!(out, "    mov $144, %rdi                 # malloc(144)").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, -24(%rbp)            # statbuf").unwrap();
+    writeln!(out, "    mov $-100, %rdi                # AT_FDCWD").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rsi             # pathbuf").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdx            # statbuf").unwrap();
+    writeln!(out, "    xor %r10d, %r10d               # flags").unwrap();
+    writeln!(out, "    mov $262, %rax                 # SYS_newfstatat").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Lfcda_stat_err             # stat failed").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdx            # mode = statbuf->st_mode").unwrap();
+    writeln!(out, "    mov 24(%rdx), %eax").unwrap();
+    writeln!(out, "    and $0xF000, %eax").unwrap();
+    writeln!(out, "    cmp $0x4000, %eax").unwrap();
+    writeln!(out, "    je .Lfcda_isdir                # S_IFDIR: Ok").unwrap();
+    writeln!(out, "    jmp .Lfcda_stat_err").unwrap();
+    writeln!(out, ".Lfcda_isdir:").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # free(statbuf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    jmp .Lfcda_done").unwrap();
+    writeln!(out, ".Lfcda_stat_err:").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # free(statbuf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    jmp .Lfcda_err").unwrap();
+    writeln!(out, ".Lfcda_done:").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # free(pathbuf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    xor %esi, %esi                 # payload unused").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lfcda_err:").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # free(pathbuf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    lea .Lferra_mkdir_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // v2.0 port (P0): `ferra_read_dir(path in %rdi) -> %rax`:
+    // list a directory's entry names (not full paths, `.` and
+    // `..` excluded, filesystem order) into a `Vec<String>`,
+    // via SYS_getdents64 (217) — returning a
+    // `Result<Vec<String>, String>` box. A `linux_dirent64`
+    // entry is `{d_ino:8, d_off:8, d_reclen:u16 @ 16,
+    // d_type:u8 @ 18, d_name @ 19}`. Frame slots (from %rbp):
+    // -8 fd, -16 dentbuf, -24 pathbuf, -32 n, -40 pos,
+    // -48 entry, -56 reclen. The Vec lives in callee-saved
+    // %rbx; the extra `sub $8` keeps the stack 16-aligned
+    // for the libc calls (see `ferra_args`).
+    writeln!(out, "ferra_read_dir:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $64, %rsp").unwrap();
+    writeln!(out, "    push %rbx                      # save the Vec holder").unwrap();
+    writeln!(out, "    sub $8, %rsp                   # align for calls").unwrap();
+    writeln!(out, "    call ferra_path_to_cstr").unwrap();
+    writeln!(out, "    mov %rax, -24(%rbp)            # pathbuf").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # open(pathbuf, O_RDONLY|O_DIRECTORY)").unwrap();
+    writeln!(out, "    mov $65536, %esi               # O_DIRECTORY").unwrap();
+    writeln!(out, "    xor %edx, %edx").unwrap();
+    writeln!(out, "    mov $2, %rax                   # SYS_open").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Lfrd_open_err").unwrap();
+    writeln!(out, "    mov %rax, -8(%rbp)             # fd").unwrap();
+    writeln!(out, "    mov $4096, %rdi                # malloc(4096)").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # dentbuf").unwrap();
+    writeln!(out, "    call ferra_vec_new").unwrap();
+    writeln!(out, "    mov %rax, %rbx                 # vec").unwrap();
+    writeln!(out, ".Lfrd_read_loop:").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # fd").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rsi            # dentbuf").unwrap();
+    writeln!(out, "    mov $4096, %rdx").unwrap();
+    writeln!(out, "    mov $217, %rax                 # SYS_getdents64").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Lfrd_read_err").unwrap();
+    writeln!(out, "    je .Lfrd_done                  # n == 0: end of directory").unwrap();
+    writeln!(out, "    mov %rax, -32(%rbp)            # n").unwrap();
+    writeln!(out, "    movq $0, -40(%rbp)             # pos = 0").unwrap();
+    writeln!(out, ".Lfrd_parse_loop:").unwrap();
+    writeln!(out, "    mov -40(%rbp), %rax            # pos").unwrap();
+    writeln!(out, "    cmp -32(%rbp), %rax").unwrap();
+    writeln!(out, "    jae .Lfrd_read_loop            # pos >= n: next batch").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rsi            # entry = dentbuf + pos").unwrap();
+    writeln!(out, "    add %rax, %rsi").unwrap();
+    writeln!(out, "    movzwq 16(%rsi), %rax          # d_reclen").unwrap();
+    writeln!(out, "    mov %rsi, -48(%rbp)            # entry").unwrap();
+    writeln!(out, "    mov %rax, -56(%rbp)            # reclen").unwrap();
+    writeln!(out, "    lea 19(%rsi), %rdi             # d_name").unwrap();
+    writeln!(out, "    cmpb $0x2e, (%rdi)             # name[0] == '.'?").unwrap();
+    writeln!(out, "    jne .Lfrd_push").unwrap();
+    writeln!(out, "    cmpb $0, 1(%rdi)               # name[1] == 0? (\".\")").unwrap();
+    writeln!(out, "    je .Lfrd_skip").unwrap();
+    writeln!(out, "    cmpb $0x2e, 1(%rdi)            # name[1] == '.'?").unwrap();
+    writeln!(out, "    jne .Lfrd_push").unwrap();
+    writeln!(out, "    cmpb $0, 2(%rdi)               # name[2] == 0? (\"..\")").unwrap();
+    writeln!(out, "    je .Lfrd_skip").unwrap();
+    writeln!(out, ".Lfrd_push:").unwrap();
+    writeln!(out, "    call ferra_string_from_cstr    # rdi = name").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # elem").unwrap();
+    writeln!(out, "    mov %rbx, %rdi                 # vec").unwrap();
+    writeln!(out, "    call ferra_vec_push").unwrap();
+    writeln!(out, "    mov %rax, %rbx                 # vec (may have moved)").unwrap();
+    writeln!(out, ".Lfrd_skip:").unwrap();
+    writeln!(out, "    mov -40(%rbp), %rax            # pos += reclen").unwrap();
+    writeln!(out, "    add -56(%rbp), %rax").unwrap();
+    writeln!(out, "    mov %rax, -40(%rbp)").unwrap();
+    writeln!(out, "    jmp .Lfrd_parse_loop").unwrap();
+    writeln!(out, ".Lfrd_done:").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # close(fd)").unwrap();
+    writeln!(out, "    mov $3, %rax                   # SYS_close").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # free(dentbuf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # free(pathbuf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    mov %rbx, %rsi                 # payload = vec").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lfrd_open_err:").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # free(pathbuf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    lea .Lferra_readdir_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lfrd_read_err:").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # close(fd)").unwrap();
+    writeln!(out, "    mov $3, %rax                   # SYS_close").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi            # free(dentbuf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # free(pathbuf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    lea .Lferra_readdir_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    add $8, %rsp").unwrap();
+    writeln!(out, "    pop %rbx").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+
+    // v2.0 port (P0): `ferra_current_dir() -> %rax`: the
+    // process working directory via SYS_getcwd (79) into a
+    // 4096-byte buffer, returning a `Result<String, String>`
+    // box. Frame slots (from %rbp): -8 buf, -16 String.
+    writeln!(out, "ferra_current_dir:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $16, %rsp").unwrap();
+    writeln!(out, "    mov $4096, %rdi                # malloc(4096)").unwrap();
+    writeln!(out, "    call malloc").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    jz ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, -8(%rbp)             # buf").unwrap();
+    writeln!(out, "    mov %rax, %rdi                 # getcwd(buf, 4096)").unwrap();
+    writeln!(out, "    mov $4096, %rsi").unwrap();
+    writeln!(out, "    mov $79, %rax                  # SYS_getcwd").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Lfcd_err                   # NULL on failure").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # string_from_cstr(buf)").unwrap();
+    writeln!(out, "    call ferra_string_from_cstr").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # String").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # free(buf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rsi            # payload = String").unwrap();
+    writeln!(out, "    xor %edi, %edi                 # tag = 0 (Ok)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lfcd_err:").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # free(buf)").unwrap();
+    writeln!(out, "    call free").unwrap();
+    writeln!(out, "    lea .Lferra_getcwd_err(%rip), %rdi").unwrap();
+    writeln!(out, "    call ferra_string_from").unwrap();
+    writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();
+    writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
+    writeln!(out, "    call ferra_enum_new").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+
     // Index-out-of-bounds panic: message to stderr, exit 101.
     writeln!(out, "ferra_panic_index:").unwrap();
     writeln!(out, "    mov $1, %rax").unwrap();
@@ -2296,7 +2567,7 @@ mod tests {
     #[test]
     fn runtime_helpers_are_emitted() {
         let asm = asm_for("fn main() { println!(\"{}\", 1); }");
-        for helper in ["ferra_write_i64:", "ferra_write_bool:", "ferra_write_str:", "ferra_str_eq:", "ferra_str_cmp:", "ferra_str_lower:", "ferra_str_upper:", "ferra_char_lower:", "ferra_char_upper:", "ferra_panic_divzero:", "ferra_string_from:", "ferra_box_new:", "ferra_drop_string:", "ferra_drop_box:", "ferra_panic_index:", "ferra_panic_oom:", "ferra_vec_new:", "ferra_vec_push:", "ferra_slice_new:", "ferra_slice_of_array:", "ferra_drop_vec:", "ferra_drop_slice:", "ferra_enum_new:", "ferra_drop_vec_string:", "ferra_string_from_cstr:", "ferra_args:", "ferra_read_to_string:", "ferra_string_from_bytes:", "ferra_str_concat:", "ferra_str_slice:", "ferra_string_from_char:", "ferra_int_to_string:", "ferra_bool_to_string:", "ferra_str_contains:", "ferra_str_find:", "ferra_path_to_cstr:", "ferra_write_to_string:", "ferra_write_bytes:", "ferra_set_executable:"] {
+        for helper in ["ferra_write_i64:", "ferra_write_bool:", "ferra_write_str:", "ferra_str_eq:", "ferra_str_cmp:", "ferra_str_lower:", "ferra_str_upper:", "ferra_char_lower:", "ferra_char_upper:", "ferra_panic_divzero:", "ferra_string_from:", "ferra_box_new:", "ferra_drop_string:", "ferra_drop_box:", "ferra_panic_index:", "ferra_panic_oom:", "ferra_vec_new:", "ferra_vec_push:", "ferra_slice_new:", "ferra_slice_of_array:", "ferra_drop_vec:", "ferra_drop_slice:", "ferra_enum_new:", "ferra_drop_vec_string:", "ferra_string_from_cstr:", "ferra_args:", "ferra_read_to_string:", "ferra_string_from_bytes:", "ferra_str_concat:", "ferra_str_slice:", "ferra_string_from_char:", "ferra_int_to_string:", "ferra_bool_to_string:", "ferra_str_contains:", "ferra_str_find:", "ferra_path_to_cstr:", "ferra_write_to_string:", "ferra_write_bytes:", "ferra_set_executable:", "ferra_create_dir_all:", "ferra_read_dir:", "ferra_current_dir:"] {
             assert!(asm.contains(helper), "missing {helper}\n{asm}");
         }
         // `_start` saves argc/argv for `ferra_args`.
@@ -2365,6 +2636,36 @@ fn main() {
         // so assert on their labels, not the text.
         assert!(asm.contains(".Lferra_open_err:"), "{asm}");
         assert!(asm.contains(".Lferra_read_err:"), "{asm}");
+    }
+
+    #[test]
+    fn fs_dirs_emit_runtime_calls() {
+        // v2.0 port (P0): the three new std functions emit their
+        // runtime calls and their `Err` payload labels in `--emit-asm`.
+        let asm = asm_for(
+            r#"
+fn main() {
+    match std::fs::create_dir_all("/tmp/x") {
+        Ok(()) => {},
+        Err(e) => println!("error: {}", e),
+    }
+    match std::fs::read_dir("/tmp") {
+        Ok(names) => println!("{}", names.len()),
+        Err(e) => println!("error: {}", e),
+    }
+    match std::env::current_dir() {
+        Ok(d) => println!("{}", d),
+        Err(e) => println!("error: {}", e),
+    }
+}
+"#,
+        );
+        assert!(asm.contains("call ferra_create_dir_all"), "{asm}");
+        assert!(asm.contains("call ferra_read_dir"), "{asm}");
+        assert!(asm.contains("call ferra_current_dir"), "{asm}");
+        assert!(asm.contains(".Lferra_mkdir_err:"), "{asm}");
+        assert!(asm.contains(".Lferra_readdir_err:"), "{asm}");
+        assert!(asm.contains(".Lferra_getcwd_err:"), "{asm}");
     }
 
     #[test]

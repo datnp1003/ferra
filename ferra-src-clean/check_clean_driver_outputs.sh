@@ -197,8 +197,8 @@ else
     echo "running the stage-1-built test_driver (this takes a few minutes)..."
     timeout 600 /tmp/clean_stage1_test_driver > /tmp/clean_harness_s1_driver.txt 2>&1
     rc=$?
-    if [ "$rc" = "0" ] && grep -q "DRIVER: 56 passed, 0 failed" /tmp/clean_harness_s1_driver.txt; then
-        ok "s1-test-driver-56-56"
+    if [ "$rc" = "0" ] && grep -q "DRIVER: 94 passed, 0 failed" /tmp/clean_harness_s1_driver.txt; then
+        ok "s1-test-driver-94-94"
     else
         bad "s1-test-driver (rc=$rc)"; tail -n 10 /tmp/clean_harness_s1_driver.txt
     fi

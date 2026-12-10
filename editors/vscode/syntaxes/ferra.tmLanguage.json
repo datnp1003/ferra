@@ -1,0 +1,123 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "fileTypes": [
+    "fer"
+  ],
+  "name": "Ferra",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#char"
+    },
+    {
+      "include": "#macros"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#punctuation"
+    }
+  ],
+  "repository": {
+    "char": {
+      "match": "'(\\\\(n|t|r|\\\\|'|0|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\})|[^\\\\'])'",
+      "name": "string.quoted.single.ferra"
+    },
+    "comments": {
+      "patterns": [
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.ferra"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.ferra"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "match": "\\b(if|else|match|loop|while|for|in|break|continue|return|as|unsafe)\\b",
+          "name": "keyword.control.ferra"
+        },
+        {
+          "match": "\\b(fn|let|mut|const|struct|enum|trait|impl|mod|pub)\\b",
+          "name": "storage.type.ferra"
+        },
+        {
+          "match": "\\b(true|false)\\b",
+          "name": "constant.language.ferra"
+        }
+      ]
+    },
+    "macros": {
+      "patterns": [
+        {
+          "match": "\\b(println|print|eprintln|panic|format|vec)!\\b",
+          "name": "support.macro.ferra"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0x[0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.ferra"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(f32|f64)?\\b",
+          "name": "constant.numeric.float.ferra"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(i32|i64|u32|u64|i8|i16|u8|u16|isize|usize|f32|f64)?\\b",
+          "name": "constant.numeric.integer.ferra"
+        }
+      ]
+    },
+    "operators": {
+      "match": "->|=>|\\+\\+|--|==|!=|<=|>=|&&|\\|\\||<<|>>|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|[+\\-*/%=<>!&|^~]",
+      "name": "keyword.operator.ferra"
+    },
+    "punctuation": {
+      "match": "[{}()\\[\\];:,\\.]",
+      "name": "punctuation.ferra"
+    },
+    "strings": {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.ferra",
+      "patterns": [
+        {
+          "match": "\\\\(n|t|r|\\\\|\"|0|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\})",
+          "name": "constant.character.escape.ferra"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "match": "\\b(i32|i64|u32|u64|i8|i16|u8|u16|isize|usize|f32|f64|bool|char|str|String|Vec|Box|Option|Result)\\b",
+          "name": "support.type.ferra"
+        }
+      ]
+    }
+  },
+  "scopeName": "source.ferra"
+}

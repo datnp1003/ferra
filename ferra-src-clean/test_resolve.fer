@@ -1,0 +1,476 @@
+// ferra-src-clean/test_resolve.fer — test driver for dependency
+// resolution + lockfile (v2.0 package manager,
+// `resolve_resolve.fer` + `lockfile_lockfile.fer`, P2).
+//
+// The driver lives flat next to the modules it tests, like
+// `test_manifest.fer`. Unit programs print PASS/FAIL per case plus
+// a "<n> passed, <n> failed" summary, and exit 0 when all pass,
+// 1 otherwise. Fixture trees are written under
+// `/tmp/ferra-resolve-test/<case>/` (overwritten on every run).
+//
+// Usage (run from the repo root, `workspace/work/ferra-lang`):
+//   ferra run ferra-src-clean/test_resolve.fer
+//   (With the Rust-built compiler: prefix with
+//   `cargo run -q -- run`.)
+//
+// Test cases mirror the Rust unit tests in `src/resolve.rs` and
+// `src/lockfile.rs` (T1 graph, diamond-once, mismatch, conflict,
+// cycle, same-name, normalized-duplicate, missing path/manifest,
+// self-dep, two-spellings, compiler-too-old, workspace glob,
+// lockfile exact text, write/verify/stale, unsupported version)
+// plus Ferra-side extras (lexical normalization matrix,
+// relative-path matrix, display-path stripping, string sort).
+
+mod manifest_manifest;
+mod resolve_resolve;
+mod lockfile_lockfile;
+
+fn report(passed: bool, name: &str) -> bool {
+    if passed {
+        println!("PASS {}", name);
+    } else {
+        println!("FAIL {}", name);
+    }
+    return passed;
+}
+
+fn t_mkdir(dir: &str) {
+    match std::fs::create_dir_all(dir) {
+        Ok(()) => {},
+        Err(_e) => {},
+    }
+}
+
+fn t_write(path: &str, content: &str) {
+    match std::fs::write(path, content) {
+        Ok(()) => {},
+        Err(_e) => {},
+    }
+}
+
+// Write a package dir: `ferra.toml` + `src/lib.fer` (lib) or
+// `src/main.fer` (bin). `deps` is the full `[dependencies]`
+// section text ("" when none), e.g.
+// "[dependencies]\ntext-utils = { path = \"../text-utils\", version = \"^0.1.0\" }\n".
+fn t_pkg(dir: &str, name: &str, version: &str, lib: bool, deps: &str) {
+    let src_dir = format!("{}/src", dir);
+    t_mkdir(&src_dir);
+    let mut toml = format!("[package]\nname = \"{}\"\nversion = \"{}\"\n", name, version);
+    if deps != "" {
+        toml.push_str("\n");
+        toml.push_str(deps);
+    }
+    if lib {
+        toml.push_str("\n[lib]\n");
+        let lib_path = format!("{}/src/lib.fer", dir);
+        t_write(&lib_path, "pub fn f() -> i32 { 1 }\n");
+    } else {
+        let main_path = format!("{}/src/main.fer", dir);
+        t_write(&main_path, "fn main() {}\n");
+    }
+    let toml_path = format!("{}/ferra.toml", dir);
+    t_write(&toml_path, &toml);
+}
+
+fn t_resolve(manifest_path: &str, lock_dir: &str) -> ResolveGraph {
+    return resolve_resolve(manifest_path, lock_dir, "", "2.0.0");
+}
+
+fn t_resolve_cwd(manifest_path: &str, lock_dir: &str, cwd: &str) -> ResolveGraph {
+    return resolve_resolve(manifest_path, lock_dir, cwd, "2.0.0");
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+    let mut failed = 0;
+    let base = String::from("/tmp/ferra-resolve-test");
+    t_mkdir(&base);
+
+    // 1. normalize-matrix: lexical path normalization (G04).
+    let mut ok1 = resolve_normalize_path("a/./b") == "a/b";
+    ok1 = ok1 && resolve_normalize_path("a/b/../c") == "a/c";
+    ok1 = ok1 && resolve_normalize_path("./x") == "x";
+    ok1 = ok1 && resolve_normalize_path("x/") == "x";
+    ok1 = ok1 && resolve_normalize_path(".") == ".";
+    ok1 = ok1 && resolve_normalize_path("./") == ".";
+    ok1 = ok1 && resolve_normalize_path("") == ".";
+    ok1 = ok1 && resolve_normalize_path("/a/./b/../c") == "/a/c";
+    ok1 = ok1 && resolve_normalize_path("a/../../b") == "../b";
+    ok1 = ok1 && resolve_normalize_path("a//b") == "a/b";
+    ok1 = ok1 && resolve_normalize_path("../x") == "../x";
+    ok1 = ok1 && resolve_normalize_path("/") == "/";
+    ok1 = ok1 && resolve_normalize_path("a/b/") == "a/b";
+    ok1 = ok1 && resolve_normalize_path("./../d") == "../d";
+    if report(ok1, "normalize-matrix") { passed += 1; } else { failed += 1; }
+
+    // 2. relative-path-matrix.
+    let mut ok2 = resolve_relative_path("/a/b", "/a/c") == "../c";
+    ok2 = ok2 && resolve_relative_path("/a/b", "/a/b") == ".";
+    ok2 = ok2 && resolve_relative_path("/a", "/a/b/c") == "b/c";
+    ok2 = ok2 && resolve_relative_path("a/b", "a/c") == "../c";
+    ok2 = ok2 && resolve_relative_path("tmp/t1/app", "tmp/t1/text-utils") == "../text-utils";
+    ok2 = ok2 && resolve_relative_path("/x/y", "/a/b") == "../../a/b";
+    if report(ok2, "relative-path-matrix") { passed += 1; } else { failed += 1; }
+
+    // 3. display-path: strip the cwd prefix, else unchanged.
+    let mut ok3 = resolve_display_path("/tmp/base/app/ferra.toml", "/tmp/base") == "app/ferra.toml";
+    ok3 = ok3 && resolve_display_path("/other/app/ferra.toml", "/tmp/base") == "/other/app/ferra.toml";
+    ok3 = ok3 && resolve_display_path("app/ferra.toml", "") == "app/ferra.toml";
+    if report(ok3, "display-path") { passed += 1; } else { failed += 1; }
+
+    // 4. sort-strings: hand-written insertion sort (G14).
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("b"));
+    v.push(String::from("a"));
+    v.push(String::from("d"));
+    v.push(String::from("c"));
+    resolve_sort_strings(&mut v);
+    let mut ok4 = v.len() == 4;
+    ok4 = ok4 && format!("{}", v[0]) == "a" && format!("{}", v[1]) == "b" && format!("{}", v[2]) == "c" && format!("{}", v[3]) == "d";
+    if report(ok4, "sort-strings") { passed += 1; } else { failed += 1; }
+
+    // 5. t1-graph: app -> text-utils, topo order + sources.
+    let t1 = format!("{}/t1", base);
+    t_pkg(&format!("{}/text-utils", t1), "text-utils", "0.1.0", true, "");
+    t_pkg(&format!("{}/app", t1), "app", "0.1.0", false, "[dependencies]\ntext-utils = { path = \"../text-utils\", version = \"^0.1.0\" }\n");
+    let g5 = t_resolve(&format!("{}/app/ferra.toml", t1), &format!("{}/app", t1));
+    let mut ok5 = resolve_graph_ok(&g5) && resolve_graph_count(&g5) == 2;
+    ok5 = ok5 && resolve_graph_pkg_norm(&g5, 0) == "text_utils" && resolve_graph_pkg_norm(&g5, 1) == "app";
+    ok5 = ok5 && resolve_graph_pkg_source(&g5, 0) == "path+../text-utils" && resolve_graph_pkg_source(&g5, 1) == "path+.";
+    ok5 = ok5 && resolve_graph_root(&g5) == "app";
+    if report(ok5, "t1-graph") { passed += 1; } else { failed += 1; }
+
+    // 6. lockfile-text-exact: T1 lockfile bytes (Rust oracle).
+    let mut ok6 = false;
+    if resolve_graph_ok(&g5) {
+        let text = lockfile_text(&g5);
+        let mut expected = String::from("# This file is automatically generated by ferra. Do not edit it by hand.\n");
+        expected.push_str("# Format version 1. It records the exact resolved dependency graph\n");
+        expected.push_str("# (name, version, and source path) for reproducible builds.\n");
+        expected.push_str("\nversion = 1\n");
+        expected.push_str("\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\nsource = \"path+.\"\n");
+        expected.push_str("\n[[package]]\nname = \"text-utils\"\nversion = \"0.1.0\"\nsource = \"path+../text-utils\"\n");
+        ok6 = text == expected;
+        if !ok6 {
+            println!("got lockfile:\n{}", text);
+        }
+    }
+    if report(ok6, "lockfile-text-exact") { passed += 1; } else { failed += 1; }
+
+    // 7. diamond-once: d loaded once, d before b/c before a.
+    let t2 = format!("{}/diamond", base);
+    t_pkg(&format!("{}/d", t2), "d", "0.1.0", true, "");
+    t_pkg(&format!("{}/b", t2), "b", "0.1.0", true, "[dependencies]\nd = { path = \"../d\", version = \"^0.1.0\" }\n");
+    t_pkg(&format!("{}/c", t2), "c", "0.1.0", true, "[dependencies]\nd = { path = \"../d\" }\n");
+    t_pkg(&format!("{}/a", t2), "a", "0.1.0", false, "[dependencies]\nb = { path = \"../b\" }\nc = { path = \"../c\" }\n");
+    let g7 = t_resolve(&format!("{}/a/ferra.toml", t2), &format!("{}/a", t2));
+    let mut ok7 = resolve_graph_ok(&g7) && resolve_graph_count(&g7) == 4;
+    let mut pos_d = -1;
+    let mut pos_b = -1;
+    let mut pos_c = -1;
+    let mut pos_a = -1;
+    let mut n_d = 0;
+    let mut i7 = 0;
+    while i7 < resolve_graph_count(&g7) {
+        let n = resolve_graph_pkg_norm(&g7, i7);
+        if n == "d" {
+            pos_d = i7;
+            n_d += 1;
+        }
+        if n == "b" {
+            pos_b = i7;
+        }
+        if n == "c" {
+            pos_c = i7;
+        }
+        if n == "a" {
+            pos_a = i7;
+        }
+        i7 += 1;
+    }
+    ok7 = ok7 && n_d == 1 && pos_d < pos_b && pos_d < pos_c && pos_b < pos_a && pos_c < pos_a;
+    if report(ok7, "diamond-once") { passed += 1; } else { failed += 1; }
+
+    // 8. mismatch-exact: per-edge requirement failure.
+    let t8 = format!("{}/mismatch", base);
+    t_pkg(&format!("{}/text-utils", t8), "text-utils", "0.1.0", true, "");
+    t_pkg(&format!("{}/app", t8), "app", "0.1.0", false, "[dependencies]\ntext-utils = { path = \"../text-utils\", version = \"^0.2.0\" }\n");
+    let g8 = t_resolve(&format!("{}/app/ferra.toml", t8), &format!("{}/app", t8));
+    let e8 = resolve_graph_err(&g8);
+    let ok8 = !resolve_graph_ok(&g8) && e8 == "error: package 'app' requires 'text-utils' ^0.2.0, but ../text-utils is version 0.1.0";
+    if !ok8 {
+        println!("mismatch err: {}", e8);
+    }
+    if report(ok8, "mismatch-exact") { passed += 1; } else { failed += 1; }
+
+    // 9. conflict: two requirers, disjoint requirements.
+    let t9 = format!("{}/conflict", base);
+    t_pkg(&format!("{}/d", t9), "d", "0.1.0", true, "");
+    t_pkg(&format!("{}/b", t9), "b", "0.1.0", true, "[dependencies]\nd = { path = \"../d\", version = \"^0.1.0\" }\n");
+    t_pkg(&format!("{}/c", t9), "c", "0.1.0", true, "[dependencies]\nd = { path = \"../d\", version = \"^0.2.0\" }\n");
+    t_pkg(&format!("{}/a", t9), "a", "0.1.0", false, "[dependencies]\nb = { path = \"../b\" }\nc = { path = \"../c\" }\n");
+    let g9 = t_resolve(&format!("{}/a/ferra.toml", t9), &format!("{}/a", t9));
+    let e9 = resolve_graph_err(&g9);
+    let ok9 = !resolve_graph_ok(&g9) && e9.contains("error: version conflict for package 'd': 'b' requires d ^0.1.0, but 'c' requires d ^0.2.0") && e9.contains("no single version of 'd' can satisfy both requirements");
+    if !ok9 {
+        println!("conflict err: {}", e9);
+    }
+    if report(ok9, "conflict") { passed += 1; } else { failed += 1; }
+
+    // 10. cycle-exact.
+    let t10 = format!("{}/cycle", base);
+    t_pkg(&format!("{}/a", t10), "a", "0.1.0", false, "[dependencies]\nb = { path = \"../b\" }\n");
+    t_pkg(&format!("{}/b", t10), "b", "0.1.0", true, "[dependencies]\na = { path = \"../a\" }\n");
+    let g10 = t_resolve(&format!("{}/a/ferra.toml", t10), &format!("{}/a", t10));
+    let e10 = resolve_graph_err(&g10);
+    let ok10 = !resolve_graph_ok(&g10) && e10 == "error: circular package dependency: a -> b -> a";
+    if !ok10 {
+        println!("cycle err: {}", e10);
+    }
+    if report(ok10, "cycle-exact") { passed += 1; } else { failed += 1; }
+
+    // 11. same-name-different-paths.
+    let t11 = format!("{}/samename", base);
+    t_pkg(&format!("{}/d1", t11), "d", "0.1.0", true, "");
+    t_pkg(&format!("{}/d2", t11), "d", "0.1.0", true, "");
+    t_pkg(&format!("{}/b", t11), "b", "0.1.0", true, "[dependencies]\nd = { path = \"../d2\" }\n");
+    t_pkg(&format!("{}/a", t11), "a", "0.1.0", false, "[dependencies]\nd = { path = \"../d1\" }\nb = { path = \"../b\" }\n");
+    let g11 = t_resolve(&format!("{}/a/ferra.toml", t11), &format!("{}/a", t11));
+    let e11 = resolve_graph_err(&g11);
+    let ok11 = !resolve_graph_ok(&g11) && e11.contains("error: package 'd' is provided by two different paths:") && e11.contains("../d1") && e11.contains("../d2");
+    if !ok11 {
+        println!("samename err: {}", e11);
+    }
+    if report(ok11, "same-name-different-paths") { passed += 1; } else { failed += 1; }
+
+    // 12. normalized-duplicate.
+    let t12 = format!("{}/normdup", base);
+    t_pkg(&format!("{}/tu1", t12), "text-utils", "0.1.0", true, "");
+    t_pkg(&format!("{}/tu2", t12), "text_utils", "0.1.0", true, "");
+    t_pkg(&format!("{}/a", t12), "a", "0.1.0", false, "[dependencies]\ntext-utils = { path = \"../tu1\" }\ntext_utils = { path = \"../tu2\" }\n");
+    let g12 = t_resolve(&format!("{}/a/ferra.toml", t12), &format!("{}/a", t12));
+    let e12 = resolve_graph_err(&g12);
+    let ok12 = !resolve_graph_ok(&g12) && e12.contains("error: duplicate package name 'text_utils'");
+    if !ok12 {
+        println!("normdup err: {}", e12);
+    }
+    if report(ok12, "normalized-duplicate") { passed += 1; } else { failed += 1; }
+
+    // 13. missing-path (with cwd display stripping: the dep line
+    // is line 6 of the app manifest).
+    let t13 = format!("{}/missing", base);
+    t_pkg(&format!("{}/app", t13), "app", "0.1.0", false, "[dependencies]\nghost = { path = \"../ghost\" }\n");
+    let g13 = t_resolve_cwd(&format!("{}/app/ferra.toml", t13), &format!("{}/app", t13), &format!("{}", t13));
+    let e13 = resolve_graph_err(&g13);
+    let ok13 = !resolve_graph_ok(&g13) && e13.contains("error: cannot find dependency 'ghost' (looked for ../ghost)") && e13.contains("declared in ferra.toml at app/ferra.toml:6");
+    if !ok13 {
+        println!("missing err: {}", e13);
+    }
+    if report(ok13, "missing-path") { passed += 1; } else { failed += 1; }
+
+    // 14. no-manifest-exact: bare directory of .fer files.
+    let bare = format!("{}/bare", t13);
+    t_mkdir(&bare);
+    t_write(&format!("{}/lib.fer", bare), "pub fn f() -> i32 { 1 }\n");
+    t_pkg(&format!("{}/app2", t13), "app2", "0.1.0", false, "[dependencies]\nbare = { path = \"../bare\" }\n");
+    let g14 = t_resolve(&format!("{}/app2/ferra.toml", t13), &format!("{}/app2", t13));
+    let e14 = resolve_graph_err(&g14);
+    let ok14 = !resolve_graph_ok(&g14) && e14 == "error: dependency 'bare' at ../bare has no ferra.toml; a dependency must be a package (see V2.0.md §2.1)";
+    if !ok14 {
+        println!("nomanifest err: {}", e14);
+    }
+    if report(ok14, "no-manifest-exact") { passed += 1; } else { failed += 1; }
+
+    // 15. self-dep-exact.
+    let t15 = format!("{}/selfdep", base);
+    t_pkg(&format!("{}/app", t15), "app", "0.1.0", false, "[dependencies]\napp = { path = \".\" }\n");
+    let g15 = t_resolve(&format!("{}/app/ferra.toml", t15), &format!("{}/app", t15));
+    let e15 = resolve_graph_err(&g15);
+    let ok15 = !resolve_graph_ok(&g15) && e15 == "error: package 'app' depends on itself";
+    if !ok15 {
+        println!("selfdep err: {}", e15);
+    }
+    if report(ok15, "self-dep-exact") { passed += 1; } else { failed += 1; }
+
+    // 16. two-spellings-once: `../d` and `./../d` load once.
+    let t16 = format!("{}/spellings", base);
+    t_pkg(&format!("{}/d", t16), "d", "0.1.0", true, "");
+    t_pkg(&format!("{}/b", t16), "b", "0.1.0", true, "[dependencies]\nd = { path = \"../d\" }\n");
+    t_pkg(&format!("{}/c", t16), "c", "0.1.0", true, "[dependencies]\nd = { path = \"./../d\" }\n");
+    t_pkg(&format!("{}/a", t16), "a", "0.1.0", false, "[dependencies]\nb = { path = \"../b\" }\nc = { path = \"../c\" }\n");
+    let g16 = t_resolve(&format!("{}/a/ferra.toml", t16), &format!("{}/a", t16));
+    let mut n16 = 0;
+    let mut i16 = 0;
+    while i16 < resolve_graph_count(&g16) {
+        if resolve_graph_pkg_norm(&g16, i16) == "d" {
+            n16 += 1;
+        }
+        i16 += 1;
+    }
+    let ok16 = resolve_graph_ok(&g16) && n16 == 1;
+    if report(ok16, "two-spellings-once") { passed += 1; } else { failed += 1; }
+
+    // 17. compiler-too-old: dep requires ferra 99.0.
+    let t17 = format!("{}/oldcomp", base);
+    t_mkdir(&format!("{}/lib/src", t17));
+    t_write(&format!("{}/lib/ferra.toml", t17), "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nferra = \"99.0\"\n[lib]\n");
+    t_write(&format!("{}/lib/src/lib.fer", t17), "pub fn f() -> i32 { 1 }\n");
+    t_pkg(&format!("{}/app", t17), "app", "0.1.0", false, "[dependencies]\nlib = { path = \"../lib\" }\n");
+    let g17 = t_resolve(&format!("{}/app/ferra.toml", t17), &format!("{}/app", t17));
+    let e17 = resolve_graph_err(&g17);
+    let ok17 = !resolve_graph_ok(&g17) && e17.contains("requires ferra >=");
+    if !ok17 {
+        println!("oldcomp err: {}", e17);
+    }
+    if report(ok17, "compiler-too-old") { passed += 1; } else { failed += 1; }
+
+    // 18. virtual-manifest-dep: a dependency with no [package].
+    let t18 = format!("{}/virtualdep", base);
+    t_mkdir(&format!("{}/virt", t18));
+    t_write(&format!("{}/virt/ferra.toml", t18), "[workspace]\nmembers = [\"a\"]\n");
+    t_pkg(&format!("{}/app", t18), "app", "0.1.0", false, "[dependencies]\nvirt = { path = \"../virt\" }\n");
+    let g18 = t_resolve(&format!("{}/app/ferra.toml", t18), &format!("{}/app", t18));
+    let e18 = resolve_graph_err(&g18);
+    let ok18 = !resolve_graph_ok(&g18) && e18.contains("manifest has no [package] section; a dependency must be a package");
+    if !ok18 {
+        println!("virtualdep err: {}", e18);
+    }
+    if report(ok18, "virtual-manifest-dep") { passed += 1; } else { failed += 1; }
+
+    // 19. workspace-glob: crates/* + tools/wc -> 3 members.
+    let t19 = format!("{}/wsglob", base);
+    t_pkg(&format!("{}/crates/a", t19), "a", "0.1.0", true, "");
+    t_pkg(&format!("{}/crates/b", t19), "b", "0.1.0", true, "");
+    t_pkg(&format!("{}/tools/wc", t19), "wc", "0.1.0", false, "");
+    let mut members19: Vec<String> = Vec::new();
+    members19.push(String::from("crates/*"));
+    members19.push(String::from("tools/wc"));
+    let w19 = resolve_expand_workspace_members(&t19, &members19);
+    let mut ok19 = w19.ok && w19.dirs.len() == 3;
+    if ok19 {
+        let d0 = format!("{}", w19.dirs[0]);
+        let d1 = format!("{}", w19.dirs[1]);
+        let d2 = format!("{}", w19.dirs[2]);
+        ok19 = d0.contains("crates/a") && d1.contains("crates/b") && d2.contains("tools/wc");
+    }
+    if !ok19 {
+        println!("wsglob err: {}", w19.err);
+    }
+    if report(ok19, "workspace-glob") { passed += 1; } else { failed += 1; }
+
+    // 20. workspace-glob-unsupported-pattern: `**` / `?`.
+    let mut members20: Vec<String> = Vec::new();
+    members20.push(String::from("crates/**"));
+    let w20 = resolve_expand_workspace_members(&t19, &members20);
+    let ok20 = !w20.ok && w20.err.contains("unsupported workspace member pattern 'crates/**'");
+    if report(ok20, "workspace-glob-unsupported-pattern") { passed += 1; } else { failed += 1; }
+
+    // 21. workspace-glob-non-package: glob member without ferra.toml.
+    let t21 = format!("{}/wsnonpkg", base);
+    t_mkdir(&format!("{}/crates/plain", t21));
+    t_write(&format!("{}/crates/plain/x.txt", t21), "hi\n");
+    let mut members21: Vec<String> = Vec::new();
+    members21.push(String::from("crates/*"));
+    let w21 = resolve_expand_workspace_members(&t21, &members21);
+    let ok21 = !w21.ok && w21.err.contains("is not a package (no ferra.toml in ");
+    if !ok21 {
+        println!("wsnonpkg err: {}", w21.err);
+    }
+    if report(ok21, "workspace-glob-non-package") { passed += 1; } else { failed += 1; }
+
+    // 22. workspace-literal-missing: literal member without ferra.toml.
+    let mut members22: Vec<String> = Vec::new();
+    members22.push(String::from("nope"));
+    let w22 = resolve_expand_workspace_members(&t19, &members22);
+    let ok22 = !w22.ok && w22.err.contains("error: workspace member 'nope' is not a package");
+    if report(ok22, "workspace-literal-missing") { passed += 1; } else { failed += 1; }
+
+    // 23. lockfile-write-verify-stale: write, no-op rewrite,
+    // verify, bump dep, stale error, rewrite, verify ok.
+    let t23 = format!("{}/lockstale", base);
+    t_pkg(&format!("{}/text-utils", t23), "text-utils", "0.1.0", true, "");
+    t_pkg(&format!("{}/app", t23), "app", "0.1.0", false, "[dependencies]\ntext-utils = { path = \"../text-utils\" }\n");
+    let lock23 = format!("{}/app/ferra.lock", t23);
+    let g23 = t_resolve(&format!("{}/app/ferra.toml", t23), &format!("{}/app", t23));
+    let mut ok23 = resolve_graph_ok(&g23);
+    let w23a = lockfile_write_if_changed(&g23, &lock23);
+    ok23 = ok23 && w23a.0;
+    let w23b = lockfile_write_if_changed(&g23, &lock23);
+    ok23 = ok23 && !w23b.0;
+    let v23a = lockfile_verify(&g23, &lock23);
+    ok23 = ok23 && v23a.0;
+    t_write(&format!("{}/text-utils/ferra.toml", t23), "[package]\nname = \"text-utils\"\nversion = \"0.1.1\"\n[lib]\n");
+    let g23b = t_resolve(&format!("{}/app/ferra.toml", t23), &format!("{}/app", t23));
+    let v23b = lockfile_verify(&g23b, &lock23);
+    let v23b_ok = v23b.0;
+    let v23b_err = format!("{}", v23b.1);
+    ok23 = ok23 && !v23b_ok && v23b_err == "error: ferra.lock is out of date: 'text-utils' is 0.1.0 in the lockfile but resolves to 0.1.1; run `ferra build` to update it";
+    if !v23b_ok {
+        println!("stale err: {}", v23b_err);
+    }
+    let w23c = lockfile_write_if_changed(&g23b, &lock23);
+    ok23 = ok23 && w23c.0;
+    let v23c = lockfile_verify(&g23b, &lock23);
+    ok23 = ok23 && v23c.0;
+    if report(ok23, "lockfile-write-verify-stale") { passed += 1; } else { failed += 1; }
+
+    // 24. lockfile-unsupported-version.
+    let lock24 = format!("{}/ver.lock", base);
+    t_write(&lock24, "version = 2\n");
+    let e24 = lockfile_read(&lock24);
+    let ok24 = !lockfile_entries_ok(&e24) && lockfile_entries_err(&e24) == "error: unsupported ferra.lock format version 2 (this compiler supports version 1); delete ferra.lock and rebuild";
+    if !ok24 {
+        println!("ver err: {}", lockfile_entries_err(&e24));
+    }
+    if report(ok24, "lockfile-unsupported-version") { passed += 1; } else { failed += 1; }
+
+    // 25. lockfile-missing-verify.
+    let v25 = lockfile_verify(&g23, &format!("{}/nope.lock", t23));
+    let v25_ok = v25.0;
+    let v25_err = format!("{}", v25.1);
+    let ok25 = !v25_ok && v25_err == "error: ferra.lock not found; run `ferra build` to generate it (or remove --locked)";
+    if !ok25 {
+        println!("missing lock err: {}", v25_err);
+    }
+    if report(ok25, "lockfile-missing-verify") { passed += 1; } else { failed += 1; }
+
+    // 26. lockfile-source-mismatch: hand-edit the source line.
+    let lock26 = format!("{}/app/ferra.lock", t23);
+    let mut lock_text = String::from("");
+    match std::fs::read_to_string(&lock26) {
+        Ok(c) => {
+            lock_text = format!("{}", c);
+        },
+        Err(_e) => {},
+    }
+    // The current lockfile (after case 23) pins text-utils 0.1.1
+    // at path+../text-utils; rewrite the source to a wrong path.
+    let mut fixed = String::from("");
+    let lns = lock_text.lines();
+    let mut li = 0;
+    while li < lns.len() {
+        let ln = format!("{}", lns[li]);
+        if ln == "source = \"path+../text-utils\"" {
+            fixed.push_str("source = \"path+../elsewhere\"\n");
+        } else {
+            fixed.push_str(&ln);
+            fixed.push_str("\n");
+        }
+        li += 1;
+    }
+    t_write(&lock26, &fixed);
+    let v26 = lockfile_verify(&g23b, &lock26);
+    let v26_ok = v26.0;
+    let v26_err = format!("{}", v26.1);
+    let ok26 = !v26_ok && v26_err.contains("source in the lockfile is 'path+../elsewhere' but resolves to 'path+../text-utils'");
+    if !ok26 {
+        println!("src mismatch err: {}", v26_err);
+    }
+    if report(ok26, "lockfile-source-mismatch") { passed += 1; } else { failed += 1; }
+
+    println!("{} passed, {} failed", passed, failed);
+    if failed > 0 {
+        return 1;
+    }
+    return 0;
+}

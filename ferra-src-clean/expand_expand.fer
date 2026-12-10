@@ -124,6 +124,72 @@ fn expand_node_text(nd: &Vec<i32>, ss: &Vec<String>, node: i32) -> String {
     return format!("{}", ss[t]);
 }
 
+// v2.0 display routing (G31): the display name for an
+// internal (mangled) name, or the name itself when the
+// program has no display map entry for it. `expand` cannot
+// use `tc_disp` (that lives in `types_typecheck.fer`, which
+// mods this file), so the two lines are mirrored here over
+// `program_display_name` from `modules_loader.fer`.
+fn expand_disp(p: &Program, name: &str) -> String {
+    let d = program_display_name(p, name);
+    if d == "" {
+        return format!("{}", name);
+    }
+    return d;
+}
+
+// Display form of a (possibly qualified) path: only the
+// first segment can be an internal name.
+
+// Package of a loader-recorded visibility entry, or "" when
+// the name was never recorded. Used for generated method
+// functions: the loader recorded the method under its
+// `__method_<target>_<name>` name with the impl's package,
+// and the generated `__trait_...` / `__method_...` free
+// function belongs to that same package.
+fn expand_vis_package(p: &Program, name: &str) -> String {
+    let vi = program_vis_lookup(p, name);
+    if vi < 0 {
+        return String::from("");
+    }
+    return program_vis_package(p, vi);
+}
+
+fn expand_disp_path(p: &Program, name: &str) -> String {
+    let mut i = 0;
+    let mut first = format!("{}", name);
+    while i + 1 < name.len() {
+        if name[i] == ':' && name[i + 1] == ':' {
+            let mut s = String::from("");
+            let mut j = 0;
+            while j < i {
+                s.push(name[j]);
+                j += 1;
+            }
+            first = s;
+            break;
+        }
+        i += 1;
+    }
+    if first == name {
+        return expand_disp(p, name);
+    }
+    let d = expand_disp(p, &first);
+    if d == first {
+        return format!("{}", name);
+    }
+    let mut rest = String::from("");
+    let mut k = first.len() + 2;
+    while k < name.len() {
+        rest.push(name[k]);
+        k += 1;
+    }
+    let mut out = format!("{}", d);
+    out.push_str("::");
+    out.push_str(&rest);
+    return out;
+}
+
 // ---------- syntactic type helpers (mirror ast_ast.fer) ----------
 
 pub fn expand_type_to_string(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: i32) -> String {
@@ -1179,6 +1245,51 @@ pub fn expand_program(p: &Program) -> Program {
         vis_public2.push(p.vis_public[v]);
         v += 1;
     }
+    // v2.0 (P3): carry the project-mode maps through expansion
+    // unchanged (the prelude merge below extends vis_packages2
+    // with "" entries for its own items).
+    let mut vis_packages2: Vec<String> = Vec::new();
+    let mut v2a = 0;
+    while v2a < p.vis_packages.len() {
+        vis_packages2.push(format!("{}", p.vis_packages[v2a]));
+        v2a += 1;
+    }
+    let mut display_keys2: Vec<String> = Vec::new();
+    let mut v2b = 0;
+    while v2b < p.display_keys.len() {
+        display_keys2.push(format!("{}", p.display_keys[v2b]));
+        v2b += 1;
+    }
+    let mut display_names2: Vec<String> = Vec::new();
+    let mut v2c = 0;
+    while v2c < p.display_names.len() {
+        display_names2.push(format!("{}", p.display_names[v2c]));
+        v2c += 1;
+    }
+    let mut package_names2: Vec<String> = Vec::new();
+    let mut v2d = 0;
+    while v2d < p.package_names.len() {
+        package_names2.push(format!("{}", p.package_names[v2d]));
+        v2d += 1;
+    }
+    let mut package_origs2: Vec<String> = Vec::new();
+    let mut v2e = 0;
+    while v2e < p.package_origs.len() {
+        package_origs2.push(format!("{}", p.package_origs[v2e]));
+        v2e += 1;
+    }
+    let mut pkg_dep_pkgs2: Vec<String> = Vec::new();
+    let mut v2f = 0;
+    while v2f < p.pkg_dep_pkgs.len() {
+        pkg_dep_pkgs2.push(format!("{}", p.pkg_dep_pkgs[v2f]));
+        v2f += 1;
+    }
+    let mut pkg_dep_names2: Vec<String> = Vec::new();
+    let mut v2g = 0;
+    while v2g < p.pkg_dep_names.len() {
+        pkg_dep_names2.push(format!("{}", p.pkg_dep_names[v2g]));
+        v2g += 1;
+    }
     // Error state: `es` = [ok, line, col], `em` = [message, file].
     let mut es: Vec<i32> = Vec::new();
     es.push(1);
@@ -1299,7 +1410,7 @@ pub fn expand_program(p: &Program) -> Program {
                     tpos += 1;
                 }
                 if trait_item < 0 {
-                    let msg = format!("unknown trait `{}` in `impl {} for {}`; the trait must be declared before it is implemented", tname, tname, tstr);
+                    let msg = format!("unknown trait `{}` in `impl {} for {}`; the trait must be declared before it is implemented", expand_disp_path(p, &tname), expand_disp_path(p, &tname), expand_disp_path(p, &tstr));
                     expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
                 } else {
                     let chk = expand_check_target(&nodes2, &children2, &strs2, target, &struct_names, &enum_names);
@@ -1360,7 +1471,7 @@ pub fn expand_program(p: &Program) -> Program {
                                 q += 1;
                             }
                             if missing != "" {
-                                let msg = format!("impl of trait `{}` for `{}` does not implement method `{}`", tname, tstr, missing);
+                                let msg = format!("impl of trait `{}` for `{}` does not implement method `{}`", expand_disp_path(p, &tname), expand_disp_path(p, &tstr), missing);
                                 expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
                             } else {
                                 let fidx = node_files2[item];
@@ -1470,6 +1581,16 @@ pub fn expand_program(p: &Program) -> Program {
                                                             // copy).
                                                             vis_modules2.push(format!("{}", modpath));
                                                             vis_public2.push(pubf);
+                                                            // The four `vis_*`
+                                                            // tables are parallel:
+                                                            // the generated fn
+                                                            // belongs to the impl's
+                                                            // package (recorded
+                                                            // under the loader's
+                                                            // `__method_...`
+                                                            // name).
+                                                            let lm = expand_method_fn_name(&nodes2, &children2, &strs2, target, &mname);
+                                                            vis_packages2.push(expand_vis_package(p, &lm));
                                                         }
                                                         // Generated free
                                                         // function: the
@@ -1610,6 +1731,7 @@ pub fn expand_program(p: &Program) -> Program {
                                                 vis_names2.push(format!("{}", mangled));
                                                 vis_modules2.push(modpath);
                                                 vis_public2.push(pubf);
+                                                vis_packages2.push(expand_vis_package(p, &mangled));
                                             }
                                             // Generated free
                                             // function: a copy of
@@ -1701,7 +1823,7 @@ pub fn expand_program(p: &Program) -> Program {
             let fidx = files2.len();
             files2.push(String::from("<prelude>"));
             file_modules2.push(String::from(""));
-            loader_merge(&pr, "", fidx, &mut new_roots, &mut nodes2, &mut children2, &mut strs2, &mut node_files2, &mut vis_names2, &mut vis_modules2, &mut vis_public2);
+            loader_merge(&pr, "", "", fidx, &mut new_roots, &mut nodes2, &mut children2, &mut strs2, &mut node_files2, &mut vis_names2, &mut vis_modules2, &mut vis_public2, &mut vis_packages2);
         }
     }
     let mut out_ok = true;
@@ -1712,7 +1834,7 @@ pub fn expand_program(p: &Program) -> Program {
     let efile = format!("{}", em[1]);
     let eline = es[1];
     let ecol = es[2];
-    return program_new(out_ok, emsg, efile, eline, ecol, new_roots, nodes2, children2, strs2, files2, file_modules2, node_files2, vis_names2, vis_modules2, vis_public2, trait_impls2);
+    return program_new(out_ok, emsg, efile, eline, ecol, new_roots, nodes2, children2, strs2, files2, file_modules2, node_files2, vis_names2, vis_modules2, vis_public2, vis_packages2, display_keys2, display_names2, package_names2, package_origs2, pkg_dep_pkgs2, pkg_dep_names2, trait_impls2);
 }
 
 // The float-printing prelude, as Ferra source (see `src/prelude.rs`:

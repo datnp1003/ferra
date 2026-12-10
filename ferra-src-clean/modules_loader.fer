@@ -66,6 +66,7 @@ mod lexer_token;
 mod lexer_lexer;
 mod ast_ast;
 mod parser_parser;
+mod resolve_resolve;
 
 // ---------- the merged program ----------
 
@@ -73,6 +74,22 @@ mod parser_parser;
 // per-node file identity and the visibility table. `ok == false`
 // means the first-error channel (`err_message` / `err_file` /
 // `err_line` / `err_col`) is set and the arena must be ignored.
+//
+// v2.0 (P3): project-mode fields, parallel to the Rust `Program`
+// (`src/modules.rs`, `src/ast.rs`). `vis_packages` is parallel to
+// `vis_names`/`vis_modules`/`vis_public` (the package that owns
+// each visible item; "" in single-file mode). `display_keys` /
+// `display_names` map internal names to qualified display names
+// (`__ferra__text_utils__double` -> `text_utils::double`);
+// `package_names` / `package_origs` map normalized package names
+// to original names; `pkg_dep_pkgs` / `pkg_dep_names` are parallel
+// rows, one per direct-dependency edge (normalized names).
+// Single-file programs carry all of these EMPTY (Rust
+// `load_program` initialises them empty) — `loader_merge` only
+// records `vis_packages` (always) and never the display maps;
+// the project loader builds the display/package/dep maps from
+// its index (Phase B), where both the source and internal names
+// are known.
 pub struct Program {
     ok: bool,
     err_message: String,
@@ -89,6 +106,13 @@ pub struct Program {
     vis_names: Vec<String>,
     vis_modules: Vec<String>,
     vis_public: Vec<i32>,
+    vis_packages: Vec<String>,
+    display_keys: Vec<String>,
+    display_names: Vec<String>,
+    package_names: Vec<String>,
+    package_origs: Vec<String>,
+    pkg_dep_pkgs: Vec<String>,
+    pkg_dep_names: Vec<String>,
     // Trait implementations recorded by expansion (v1.1):
     // flat records, one per `impl Trait for Type`, of
     // `[trait_str_idx, mangled_str_idx, target_str_idx,
@@ -102,8 +126,8 @@ pub struct Program {
     trait_impls: Vec<i32>,
 }
 
-pub fn program_new(ok: bool, err_message: String, err_file: String, err_line: i32, err_col: i32, roots: Vec<i32>, nodes: Vec<i32>, children: Vec<i32>, strs: Vec<String>, files: Vec<String>, file_modules: Vec<String>, node_files: Vec<i32>, vis_names: Vec<String>, vis_modules: Vec<String>, vis_public: Vec<i32>, trait_impls: Vec<i32>) -> Program {
-    return Program { ok: ok, err_message: err_message, err_file: err_file, err_line: err_line, err_col: err_col, roots: roots, nodes: nodes, children: children, strs: strs, files: files, file_modules: file_modules, node_files: node_files, vis_names: vis_names, vis_modules: vis_modules, vis_public: vis_public, trait_impls: trait_impls };
+pub fn program_new(ok: bool, err_message: String, err_file: String, err_line: i32, err_col: i32, roots: Vec<i32>, nodes: Vec<i32>, children: Vec<i32>, strs: Vec<String>, files: Vec<String>, file_modules: Vec<String>, node_files: Vec<i32>, vis_names: Vec<String>, vis_modules: Vec<String>, vis_public: Vec<i32>, vis_packages: Vec<String>, display_keys: Vec<String>, display_names: Vec<String>, package_names: Vec<String>, package_origs: Vec<String>, pkg_dep_pkgs: Vec<String>, pkg_dep_names: Vec<String>, trait_impls: Vec<i32>) -> Program {
+    return Program { ok: ok, err_message: err_message, err_file: err_file, err_line: err_line, err_col: err_col, roots: roots, nodes: nodes, children: children, strs: strs, files: files, file_modules: file_modules, node_files: node_files, vis_names: vis_names, vis_modules: vis_modules, vis_public: vis_public, vis_packages: vis_packages, display_keys: display_keys, display_names: display_names, package_names: package_names, package_origs: package_origs, pkg_dep_pkgs: pkg_dep_pkgs, pkg_dep_names: pkg_dep_names, trait_impls: trait_impls };
 }
 
 // All traits implemented for the erased target mangle
@@ -190,8 +214,47 @@ pub fn program_trait_method_self_kind(p: &Program, method_node: i32) -> i32 {
 
 // The shared error type for a failed load/expand (stage "load"
 // or "expand"). Only call this when `p.ok` is false.
+// Strip a leading "error: " from a loader message, if
+// present: the loader's `em[0]` messages are inconsistent —
+// some carry the prefix (ambiguity, lib-main, collision,
+// containment, module-vs-dep — mirroring Rust's
+// `load_project` Err strings, which include it) and some do
+// not ("cannot find module") — while `diag_render` always
+// adds it. Without the strip the driver prints
+// "error: error: ..." for the prefixed ones (P7 e2e
+// neg10/neg12). The loader's own `err_message` keeps the
+// prefix (test_loader_project pins it, matching Rust).
+fn loader_strip_error_prefix(msg: &str) -> String {
+    let prefix = "error: ";
+    if msg.len() >= prefix.len() {
+        let mut matches = true;
+        let mut i = 0;
+        while i < prefix.len() {
+            if msg[i] != prefix[i] {
+                matches = false;
+            }
+            i += 1;
+        }
+        if matches {
+            let mut out = String::from("");
+            let mut j = prefix.len();
+            while j < msg.len() {
+                out.push(msg[j]);
+                j += 1;
+            }
+            return out;
+        }
+    }
+    return format!("{}", msg);
+}
+
 pub fn program_to_error(p: &Program, stage: String) -> CompileError {
-    return diag_at(format!("{}", p.err_message), format!("{}", p.err_file), p.err_line, p.err_col, stage);
+    // Copy the message out first: `&p.err_message` (a `&` of a
+    // String struct field) miscompiles to a garbage slice
+    // (PORT-V2.0.md §2 pitfall 3); `&` of the local is fine.
+    let raw = format!("{}", p.err_message);
+    let msg = loader_strip_error_prefix(&raw);
+    return diag_at(msg, format!("{}", p.err_file), p.err_line, p.err_col, stage);
 }
 
 pub fn program_item_count(p: &Program) -> i32 {
@@ -251,12 +314,106 @@ pub fn program_vis_lookup(p: &Program, name: &str) -> i32 {
     return -1;
 }
 
+// Defensive: the four `vis_*` tables are parallel, but a
+// generator that appends a name without its package (see
+// `expand_program`) must not crash a reader — an out-of-range
+// index reads as unknown / private.
 pub fn program_vis_module(p: &Program, idx: i32) -> String {
+    if idx < 0 || idx >= p.vis_modules.len() {
+        return String::from("");
+    }
     return format!("{}", p.vis_modules[idx]);
 }
 
 pub fn program_vis_public(p: &Program, idx: i32) -> i32 {
+    if idx < 0 || idx >= p.vis_public.len() {
+        return 0;
+    }
     return p.vis_public[idx];
+}
+
+// The package owning the visible item at `idx` ("" in
+// single-file mode).
+pub fn program_vis_package(p: &Program, idx: i32) -> String {
+    if idx < 0 || idx >= p.vis_packages.len() {
+        return String::from("");
+    }
+    return format!("{}", p.vis_packages[idx]);
+}
+
+// The qualified display name for an internal name, or "" when
+// the program has no display map entry for it (single-file
+// mode, or an unmapped generated name). Identity is NOT
+// applied here — callers that need a fallback use the
+// internal name themselves.
+// True when some node's `text` slot in the merged program
+// names `needle` exactly. Test support for P4: it scans the
+// text slots actually referenced by nodes — NOT the raw
+// `strs` table, which keeps orphaned pre-rewrite entries
+// (interning is append-only, so a renamed item's old name
+// still sits in `strs` after the rewrite).
+pub fn program_node_text_has(p: &Program, needle: &str) -> bool {
+    let n = p.nodes.len() / 12;
+    let mut k = 0;
+    while k < n {
+        let t = ast_text(&p.nodes, k);
+        if t >= 0 && p.strs[t] == needle {
+            return true;
+        }
+        k += 1;
+    }
+    return false;
+}
+
+pub fn program_display_name(p: &Program, internal: &str) -> String {
+    let mut i = 0;
+    while i < p.display_keys.len() {
+        if p.display_keys[i] == internal {
+            return format!("{}", p.display_names[i]);
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+// The original (un-normalized) name of a package, or "" when
+// absent.
+pub fn program_pkg_orig(p: &Program, pkg_norm: &str) -> String {
+    let mut i = 0;
+    while i < p.package_names.len() {
+        if p.package_names[i] == pkg_norm {
+            return format!("{}", p.package_origs[i]);
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+// The direct dependencies (normalized names, in graph order)
+// of a package, or empty when absent.
+pub fn program_pkg_deps(p: &Program, pkg_norm: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < p.pkg_dep_pkgs.len() {
+        if p.pkg_dep_pkgs[i] == pkg_norm {
+            out.push(format!("{}", p.pkg_dep_names[i]));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// True when `dep` is a direct dependency of `pkg` (both
+// normalized names).
+pub fn program_pkg_is_dep(p: &Program, pkg_norm: &str, dep_norm: &str) -> bool {
+    let mut i = 0;
+    while i < p.pkg_dep_pkgs.len() {
+        if p.pkg_dep_pkgs[i] == pkg_norm && p.pkg_dep_names[i] == dep_norm {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
 }
 
 // Convert a (single-file) program back to a `ParseResult` so
@@ -348,6 +505,54 @@ pub fn loader_join_module(module: &str, name: &str) -> String {
         return str_copy(name);
     }
     return format!("{}::{}", module, name);
+}
+
+// v2.0 §5.2: the mangled internal name for an item. Root
+// module: `__ferra__{pkg}__{name}`; module `m1::m2`:
+// `__ferra__{pkg}__{m1}__{m2}__{name}`.
+pub fn loader_mangle_name(pkg: &str, module: &str, name: &str) -> String {
+    if module == "" {
+        return format!("__ferra__{}__{}", pkg, name);
+    }
+    let mut m = String::from("");
+    let mut i = 0;
+    while i < module.len() {
+        if module[i] == ':' && i + 1 < module.len() && module[i + 1] == ':' {
+            m.push_str("__");
+            i += 2;
+        } else {
+            m.push(module[i]);
+            i += 1;
+        }
+    }
+    return format!("__ferra__{}__{}__{}", pkg, m, name);
+}
+
+// v2.0 §5.2: the qualified display name for an item
+// (`pkg::mod::name`).
+pub fn loader_display_name(pkg: &str, module: &str, name: &str) -> String {
+    if module == "" {
+        return format!("{}::{}", pkg, name);
+    }
+    return format!("{}::{}::{}", pkg, module, name);
+}
+
+// First segment of a module path (`"cli::net"` -> `"cli"`,
+// `""` -> `""`). Single exit: the borrow checker is
+// flow-insensitive, so `s` may only be moved once.
+pub fn loader_module_first_seg(module: &str) -> String {
+    let mut s = String::from("");
+    let mut i = 0;
+    let mut done = false;
+    while i < module.len() && !done {
+        if module[i] == ':' {
+            done = true;
+        } else {
+            s.push(module[i]);
+            i += 1;
+        }
+    }
+    return s;
 }
 
 // ---------- arena remap ----------
@@ -489,8 +694,15 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
                     ch[lst + k] = old + n0;
                     k += 1;
                 }
-            } else if kind == AST_EXPR_STRUCT || kind == AST_ITEM_FN || kind == AST_ITEM_STRUCT {
-                // (strs, node) pairs.
+            } else if kind == AST_EXPR_STRUCT || kind == AST_ITEM_FN || kind == AST_ITEM_STRUCT || kind == AST_ITEM_TRAIT_METHOD {
+                // (strs, node) pairs. TraitMethod has the same
+                // params-list layout as Fn (P4 fix: it was
+                // missing here, so a trait method's parameter
+                // names and types kept file-local indices after
+                // a merge — the expand pass then read a garbage
+                // first-parameter name and rejected the trait
+                // with "must take `self`..." whenever the trait
+                // lived in a non-root file).
                 let mut k = 0;
                 while k < llen {
                     let s0 = ch[lst + k];
@@ -521,16 +733,18 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
         // Fn / TraitMethod extra lists: type params (at `d`)
         // are strs indices; body (at `b`) entries are nodes.
         // These run even when the params list (`llen`) is
-        // empty — see the note above pass 2.
+        // empty — see the note above pass 2. The type-param
+        // list holds per parameter `[name, n_bounds, b1, ...]`
+        // (`parser_parser.fer:609`), so the remap must walk
+        // it parameter by parameter (P4 fix: the old code
+        // remapped the first `i0` entries, which corrupted the
+        // `n_bounds` count of the second parameter when a fn
+        // had 2+ type params, and never remapped bounds at
+        // all).
         if kind == AST_ITEM_FN || kind == AST_ITEM_TRAIT_METHOD {
             let d = nd[base + 7];
             let i0 = nd[base + 3];
-            let mut t = 0;
-            while t < i0 {
-                let old = ch[d + t];
-                ch[d + t] = old + soff;
-                t += 1;
-            }
+            loader_remap_type_params(&mut *ch, d, i0, soff);
             let b = nd[base + 5];
             let c = nd[base + 6];
             let mut s = 0;
@@ -541,18 +755,39 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
             }
         }
         // Struct extra list: type params (at `d`) are strs
-        // indices (same empty-fields caveat as Fn bodies).
+        // indices (same empty-fields caveat as Fn bodies;
+        // same P4 walk fix as Fn above).
         if kind == AST_ITEM_STRUCT {
             let d = nd[base + 7];
             let i0 = nd[base + 3];
-            let mut t = 0;
-            while t < i0 {
-                let old = ch[d + t];
-                ch[d + t] = old + soff;
-                t += 1;
-            }
+            loader_remap_type_params(&mut *ch, d, i0, soff);
         }
         j += 1;
+    }
+}
+
+// Remap a type-parameter list (`[name, n_bounds, b1, ...]`
+// per parameter, `parser_parser.fer:609`): the names and the
+// bounds are `strs` indices (+ `soff`); the `n_bounds` counts
+// are not. (P4 fix — see the `loader_remap` pass-2 note.)
+fn loader_remap_type_params(ch: &mut Vec<i32>, d: i32, n_params: i32, soff: i32) {
+    if d < 0 || n_params <= 0 {
+        return;
+    }
+    let mut pos = d;
+    let mut p = 0;
+    while p < n_params {
+        let old_name = ch[pos];
+        ch[pos] = old_name + soff;
+        let n = ch[pos + 1];
+        let mut b = 0;
+        while b < n {
+            let old_b = ch[pos + 2 + b];
+            ch[pos + 2 + b] = old_b + soff;
+            b += 1;
+        }
+        pos += 2 + n;
+        p += 1;
     }
 }
 
@@ -560,7 +795,9 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
 
 // Merge one parsed file into the merged arena. `file_idx` is
 // this file's index in `files`/`file_modules` (already pushed
-// by the caller). `Item::Mod` nodes are NOT added to `roots`
+// by the caller). `pkg` is the normalized package that owns the
+// file ("" in single-file mode); every visibility entry records
+// it in `vis_packages`. `Item::Mod` nodes are NOT added to `roots`
 // (the loader consumes them); their nodes stay in the table as
 // unreachable garbage, exactly as dropped `Impl`/`Trait` nodes
 // do after expansion. Visibility is recorded per item (`module`
@@ -568,7 +805,15 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
 // for `impl` blocks it is recorded per method, under the
 // mangled free-function name the expansion pass will use
 // (mirrors `src/parser.rs` + `src/modules.rs`).
-pub fn loader_merge(pr: &ParseResult, module: &str, file_idx: i32, roots: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, vis_names: &mut Vec<String>, vis_modules: &mut Vec<String>, vis_public: &mut Vec<i32>) {
+//
+// NOTE (v2.0): the display map (`display_keys` /
+// `display_names` on `Program`) is NOT built here. In project
+// mode the arena is rewritten to internal names BEFORE the
+// merge (P4), so by merge time the source name is gone; the
+// project loader builds the display map from its index, where
+// both names are known. In single-file mode the display map
+// stays empty (Rust `load_program`).
+pub fn loader_merge(pr: &ParseResult, module: &str, pkg: &str, file_idx: i32, roots: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, vis_names: &mut Vec<String>, vis_modules: &mut Vec<String>, vis_public: &mut Vec<i32>, vis_packages: &mut Vec<String>) {
     let node_off = nd.len() / AST_STRIDE;
     let strs_off = ss.len();
     let ch_off = ch.len();
@@ -619,6 +864,7 @@ pub fn loader_merge(pr: &ParseResult, module: &str, file_idx: i32, roots: &mut V
                 vis_names.push(mangled);
                 vis_modules.push(format!("{}", module));
                 vis_public.push(pubf);
+                vis_packages.push(format!("{}", pkg));
                 m += 1;
             }
         } else if kind != AST_ITEM_MOD {
@@ -627,6 +873,7 @@ pub fn loader_merge(pr: &ParseResult, module: &str, file_idx: i32, roots: &mut V
             vis_names.push(nm);
             vis_modules.push(format!("{}", module));
             vis_public.push(pubf);
+            vis_packages.push(format!("{}", pkg));
         }
         r += 1;
     }
@@ -644,7 +891,7 @@ pub fn loader_merge(pr: &ParseResult, module: &str, file_idx: i32, roots: &mut V
 // is in `em[0]` but whose location is still pending — the
 // caller fills it in from its own `mod` item, which is the
 // declaration that closes the cycle.
-fn loader_load_file(path: String, module: String, content: String, ld: &mut Vec<i32>, em: &mut Vec<String>, roots: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, files: &mut Vec<String>, file_modules: &mut Vec<String>, node_files: &mut Vec<i32>, vis_names: &mut Vec<String>, vis_modules: &mut Vec<String>, vis_public: &mut Vec<i32>, loading: &mut Vec<String>, loaded: &mut Vec<String>) -> i32 {
+fn loader_load_file(path: String, module: String, pkg: &str, content: String, ld: &mut Vec<i32>, em: &mut Vec<String>, roots: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, files: &mut Vec<String>, file_modules: &mut Vec<String>, node_files: &mut Vec<i32>, vis_names: &mut Vec<String>, vis_modules: &mut Vec<String>, vis_public: &mut Vec<i32>, vis_packages: &mut Vec<String>, loading: &mut Vec<String>, loaded: &mut Vec<String>) -> i32 {
     let depth = ld[3];
     // Circular? The file is already on the loading stack.
     let mut i = 0;
@@ -712,7 +959,7 @@ fn loader_load_file(path: String, module: String, content: String, ld: &mut Vec<
         let file_idx = files.len();
         files.push(format!("{}", path));
         file_modules.push(format!("{}", module));
-        loader_merge(&pr, &module, file_idx, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public);
+        loader_merge(&pr, &module, pkg, file_idx, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public, &mut *vis_packages);
         // This file's own items first (root file first overall),
         // then its submodules, in declaration order.
         let mut m = 0;
@@ -738,7 +985,7 @@ fn loader_load_file(path: String, module: String, content: String, ld: &mut Vec<
                 let mut sub_status = 1;
                 match std::fs::read_to_string(&sub_path) {
                     Ok(c) => {
-                        sub_status = loader_load_file(sub_path_a, sub_module, c, &mut *ld, &mut *em, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *files, &mut *file_modules, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public, &mut *loading, &mut *loaded);
+                        sub_status = loader_load_file(sub_path_a, sub_module, pkg, c, &mut *ld, &mut *em, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *files, &mut *file_modules, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public, &mut *vis_packages, &mut *loading, &mut *loaded);
                     },
                     Err(_e) => {
                         let mut msg = String::from("cannot find module `");
@@ -776,6 +1023,965 @@ fn loader_load_file(path: String, module: String, content: String, ld: &mut Vec<
     return status;
 }
 
+// ---------- v2.0: reference rewriter (P4) ----------
+//
+// Mirrors Rust `RewriteCtx` (`src/modules.rs`, ~1070-1860): a
+// whole-AST walk over ONE file's `ParseResult` arena, rewriting
+// every reference to its mangled internal name (or leaving it
+// as written when unresolvable — the type checker reports it).
+// Runs in `loader_load_project` pass 2, between the re-parse
+// and `loader_merge`, so visibility is recorded under the
+// already-mangled names.
+//
+// Representation: names live as `strs` indices in a node's
+// `text` slot, or in `children` entries (param/field pairs,
+// type-param lists). Rewriting a name interns the new string
+// (append-only, `rw_intern` — `ast_ss_push` does not dedup,
+// so appending never shifts an existing index) and patches
+// the slot. The walk is kind-aware exactly like
+// `loader_remap` (same per-kind slot table): a wrong slot
+// patched as a string index corrupts the program silently.
+//
+// Error channel: `rw` = [ok, err_line, err_col], `rwm` =
+// [err_message]. Only the ambiguity error is produced here
+// (`ambiguous name 'x': candidates are a and b; qualify it
+// with the module path` — no `error:` prefix, no embedded
+// location: the channel carries the real reference node
+// line/col, and the driver renders `error: {msg} at
+// {file}:{line}:{col}`). Every rewrite function checks
+// `rw[0]` on entry and after each fallible sub-call and
+// returns immediately when it is 0.
+//
+// Parameter convention (kept identical everywhere, in this
+// order): the arena `nd` / `ch` / `ss` (`&mut`); the index
+// `rp` / `rm` / `rn` / `rk` / `ri` / `rd` (rec pkg / module /
+// name / kind / internal / display); the module-first-segments
+// `sp` / `sn` (pkg / seg); the builtin-impl-methods `bp` /
+// `bn` (pkg / method); the graph `g`; the current package
+// `cpi` (index) / `cm` (module) / `cp` (normalized name); the
+// bound names `bd` and type parameters `tp` (`&mut`, fresh
+// per item — see `rw_rewrite_fn`); the error channel `rw` /
+// `rwm`. Lookup-only functions drop the arena and `bd`/`tp`.
+//
+// Item-kind codes in the index (from P3): 0 fn, 1 struct,
+// 2 enum, 3 const, 4 trait. Lookup classes: 0 fn, 1 type
+// (struct|enum), 2 const, 3 trait, 4 enum-only.
+
+// One lookup result: 0 = not found, 1 = item (index in
+// `idx`), 2 = enum variant (rewritten `mangled::Variant` path
+// in `variant`).
+pub struct RwRef {
+    kind: i32,
+    idx: i32,
+    variant: String,
+}
+
+fn rw_fail(rw: &mut Vec<i32>, rwm: &mut Vec<String>, line: i32, col: i32, msg: String) {
+    rw[0] = 0;
+    rw[1] = line;
+    rw[2] = col;
+    rwm[0] = msg;
+}
+
+fn rw_clear_err(rw: &mut Vec<i32>, rwm: &mut Vec<String>) {
+    rw[0] = 1;
+    rw[1] = 0;
+    rw[2] = 0;
+    rwm[0] = String::from("");
+}
+
+// Builtin type names the rewriter never touches (Rust
+// `is_builtin_type_name`).
+pub fn rw_is_builtin_type(name: &str) -> bool {
+    return name == "i8" || name == "i16" || name == "i32" || name == "i64" || name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "isize" || name == "usize" || name == "f32" || name == "f64" || name == "bool" || name == "char" || name == "str" || name == "String" || name == "Vec" || name == "Box" || name == "Option" || name == "Result" || name == "HashMap" || name == "Mutex" || name == "MutexGuard" || name == "JoinHandle" || name == "Sender" || name == "Receiver" || name == "Range" || name == "Self" || name == "__Self";
+}
+
+// Split a `::` path into segments (`"a::b::c"` ->
+// `["a", "b", "c"]`).
+pub fn rw_split_path(name: &str) -> Vec<String> {
+    let mut segs: Vec<String> = Vec::new();
+    let mut cur = String::from("");
+    let mut i = 0;
+    while i < name.len() {
+        if name[i] == ':' && i + 1 < name.len() && name[i + 1] == ':' {
+            segs.push(format!("{}", cur));
+            cur = String::from("");
+            i += 2;
+        } else {
+            cur.push(name[i]);
+            i += 1;
+        }
+    }
+    segs.push(cur);
+    return segs;
+}
+
+// Join segments `segs[start..end]` with `"::"`.
+fn rw_join_segs(segs: &Vec<String>, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        if i > start {
+            out.push_str("::");
+        }
+        out.push_str(&format!("{}", segs[i]));
+        i += 1;
+    }
+    return out;
+}
+
+// True when `s` starts with `prefix` (byte-wise).
+fn rw_starts_with(s: &str, prefix: &str) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if s[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// True when `s` contains `needle` (byte-wise substring).
+fn rw_contains(s: &str, needle: &str) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if s.len() < needle.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + needle.len() <= s.len() {
+        let mut ok = true;
+        let mut j = 0;
+        while j < needle.len() {
+            if s[i + j] != needle[j] {
+                ok = false;
+            }
+            j += 1;
+        }
+        if ok {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Intern a string in the arena's string table (append-only)
+// and return its new index.
+fn rw_intern(ss: &mut Vec<String>, s: &str) -> i32 {
+    let idx = ss.len();
+    ss.push(format!("{}", s));
+    return idx;
+}
+
+// The string payload of a node (`text` slot), or "" when the
+// node has no text.
+fn rw_node_text(nd: &Vec<i32>, ss: &Vec<String>, node: i32) -> String {
+    let t = ast_text(nd, node);
+    if t < 0 {
+        return String::from("");
+    }
+    return format!("{}", ss[t]);
+}
+
+// Rewrite a node's `text` slot to `name` (intern + patch).
+fn rw_set_text(nd: &mut Vec<i32>, ss: &mut Vec<String>, node: i32, name: &str) {
+    let idx = rw_intern(ss, name);
+    nd[node * AST_STRIDE + 1] = idx;
+}
+
+// Kind-class predicate for lookups (classes: 0 fn, 1 type,
+// 2 const, 3 trait, 4 enum-only).
+fn rw_kind_ok(kind: i32, class: i32) -> bool {
+    if class == 0 {
+        return kind == 0;
+    }
+    if class == 1 {
+        return kind == 1 || kind == 2;
+    }
+    if class == 2 {
+        return kind == 3;
+    }
+    if class == 3 {
+        return kind == 4;
+    }
+    if class == 4 {
+        return kind == 2;
+    }
+    return false;
+}
+
+// Bare-name lookup in the current package, across its modules
+// (Rust `lookup_bare`). Returns (found, idx): (0, -1) when no
+// candidate, (1, idx) when exactly one. More than one
+// candidate sets the ambiguity error on the `rw` channel
+// (line/col of the reference site) and returns (0, -1) —
+// callers must check `rw[0]` to tell the two apart.
+fn rw_lookup_bare(name: &str, class: i32, line: i32, col: i32, rp: &Vec<i32>, rn: &Vec<String>, rk: &Vec<i32>, ri: &Vec<String>, rd: &Vec<String>, cpi: i32, rw: &mut Vec<i32>, rwm: &mut Vec<String>) -> (i32, i32) {
+    let mut cands: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < rn.len() {
+        if rp[i] == cpi && rn[i] == name && rw_kind_ok(rk[i], class) {
+            cands.push(i);
+        }
+        i += 1;
+    }
+    if cands.len() == 0 {
+        return (0, -1);
+    }
+    if cands.len() == 1 {
+        return (1, cands[0]);
+    }
+    let mut msg = String::from("error: ambiguous name '");
+    msg.push_str(name);
+    msg.push_str("': candidates are ");
+    let mut j = 0;
+    while j < cands.len() {
+        if j > 0 {
+            msg.push_str(" and ");
+        }
+        msg.push_str(&format!("{}", rd[cands[j]]));
+        j += 1;
+    }
+    msg.push_str("; qualify it with the module path");
+    rw_fail(&mut *rw, &mut *rwm, line, col, msg);
+    return (0, -1);
+}
+
+// Qualified-path lookup (Rust `lookup_qualified`). `segs` is
+// the `::`-split path. Returns an `RwRef`: kind 0 (not a path
+// this loader resolves — leave for the type checker), 1
+// (item), 2 (rewritten `Enum::Variant` path). An ambiguity
+// inside the 2-segment `Type::Variant` branch is swallowed
+// (returns kind 0), exactly as in Rust.
+fn rw_lookup_qualified(segs: &Vec<String>, class: i32, rp: &Vec<i32>, rm: &Vec<String>, rn: &Vec<String>, rk: &Vec<i32>, ri: &Vec<String>, rd: &Vec<String>, sp: &Vec<i32>, sn: &Vec<String>, g: &ResolveGraph, cpi: i32, cm: &str, cp: &str, rw: &mut Vec<i32>, rwm: &mut Vec<String>) -> RwRef {
+    let none_ref = RwRef { kind: 0, idx: -1, variant: String::from("") };
+    if segs.len() == 0 {
+        return RwRef { kind: 0, idx: -1, variant: String::from("") };
+    }
+    let first = format!("{}", segs[0]);
+    if first == "std" {
+        return RwRef { kind: 0, idx: -1, variant: String::from("") };
+    }
+    // (package index, first rest segment).
+    let mut pkg_idx = -1;
+    let mut rest_start = 0;
+    let mut resolved = false;
+    if first == cp {
+        pkg_idx = cpi;
+        rest_start = 1;
+        resolved = true;
+    } else {
+        // First segment in the current package's
+        // module-first-segments?
+        let mut s = 0;
+        while s < sp.len() {
+            if sp[s] == cpi && sn[s] == first {
+                pkg_idx = cpi;
+                rest_start = 0;
+                resolved = true;
+            }
+            s += 1;
+        }
+        if !resolved {
+            // First segment a direct dependency?
+            let nd = resolve_graph_pkg_dep_count(g, cpi);
+            let mut d = 0;
+            while d < nd {
+                let dep = resolve_graph_pkg_dep_norm(g, cpi, d);
+                if dep == first {
+                    let di = resolve_graph_pkg_index(g, &first);
+                    if di >= 0 {
+                        pkg_idx = di;
+                        rest_start = 1;
+                        resolved = true;
+                    }
+                }
+                d += 1;
+            }
+        }
+        if !resolved {
+            if segs.len() == 2 {
+                // `Type::Variant`: first segment is an enum of
+                // the current package.
+                let lb = rw_lookup_bare(&first, 4, 1, 1, rp, rn, rk, ri, rd, cpi, &mut *rw, &mut *rwm);
+                if rw[0] == 0 {
+                    rw_clear_err(&mut *rw, &mut *rwm);
+                    return RwRef { kind: 0, idx: -1, variant: String::from("") };
+                }
+                if lb.0 == 1 {
+                    let internal = format!("{}", ri[lb.1]);
+                    let mut v = format!("{}", internal);
+                    v.push_str("::");
+                    v.push_str(&format!("{}", segs[1]));
+                    return RwRef { kind: 2, idx: -1, variant: v };
+                }
+                return RwRef { kind: 0, idx: -1, variant: String::from("") };
+            }
+            return RwRef { kind: 0, idx: -1, variant: String::from("") };
+        }
+    }
+    let rest_len = segs.len() - rest_start;
+    if rest_len == 0 {
+        return RwRef { kind: 0, idx: -1, variant: String::from("") };
+    }
+    // (module, item) split of the rest.
+    let mut module: String;
+    let mut item: String;
+    if rest_len == 1 {
+        module = String::from("");
+        item = format!("{}", segs[rest_start]);
+    } else {
+        module = rw_join_segs(segs, rest_start, rest_start + rest_len - 1);
+        item = format!("{}", segs[rest_start + rest_len - 1]);
+    }
+    let mut i = 0;
+    while i < rn.len() {
+        if rp[i] == pkg_idx && rm[i] == module && rn[i] == item && rw_kind_ok(rk[i], class) {
+            return RwRef { kind: 1, idx: i, variant: String::from("") };
+        }
+        i += 1;
+    }
+    // Enum-variant form: `...::Type::Variant`.
+    if rest_len >= 2 {
+        let mut vmodule: String;
+        let mut type_name: String;
+        if rest_len == 2 {
+            vmodule = String::from("");
+            type_name = format!("{}", segs[rest_start]);
+        } else {
+            vmodule = rw_join_segs(segs, rest_start, rest_start + rest_len - 2);
+            type_name = format!("{}", segs[rest_start + rest_len - 2]);
+        }
+        let variant = format!("{}", segs[rest_start + rest_len - 1]);
+        let mut j = 0;
+        while j < rn.len() {
+            if rp[j] == pkg_idx && rm[j] == vmodule && rn[j] == type_name && rk[j] == 2 {
+                let internal = format!("{}", ri[j]);
+                let mut v = format!("{}", internal);
+                v.push_str("::");
+                v.push_str(&variant);
+                return RwRef { kind: 2, idx: -1, variant: v };
+            }
+            j += 1;
+        }
+    }
+    return RwRef { kind: 0, idx: -1, variant: String::from("") };
+}
+
+// Resolve a function path to its internal name (Rust
+// `resolve_fn_path`). Returns (found, internal-or-variant);
+// ambiguity sets the `rw` error channel.
+fn rw_resolve_fn_path(name: &str, line: i32, col: i32, rp: &Vec<i32>, rm: &Vec<String>, rn: &Vec<String>, rk: &Vec<i32>, ri: &Vec<String>, rd: &Vec<String>, sp: &Vec<i32>, sn: &Vec<String>, g: &ResolveGraph, cpi: i32, cm: &str, cp: &str, rw: &mut Vec<i32>, rwm: &mut Vec<String>) -> (bool, String) {
+    if rw_contains(name, "::") {
+        let segs = rw_split_path(name);
+        let r = rw_lookup_qualified(&segs, 0, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return (false, String::from(""));
+        }
+        if r.kind == 1 {
+            return (true, format!("{}", ri[r.idx]));
+        }
+        if r.kind == 2 {
+            return (true, format!("{}", r.variant));
+        }
+        return (false, String::from(""));
+    }
+    let lb = rw_lookup_bare(name, 0, line, col, rp, rn, rk, ri, rd, cpi, &mut *rw, &mut *rwm);
+    if rw[0] == 0 {
+        return (false, String::from(""));
+    }
+    if lb.0 == 1 {
+        return (true, format!("{}", ri[lb.1]));
+    }
+    return (false, String::from(""));
+}
+
+// Resolve a type path to its internal name (Rust
+// `resolve_type_path`). Builtins and type parameters are never
+// rewritten. Variant resolutions resolve to nothing.
+fn rw_resolve_type_path(name: &str, line: i32, col: i32, tp: &Vec<String>, rp: &Vec<i32>, rm: &Vec<String>, rn: &Vec<String>, rk: &Vec<i32>, ri: &Vec<String>, rd: &Vec<String>, sp: &Vec<i32>, sn: &Vec<String>, g: &ResolveGraph, cpi: i32, cm: &str, cp: &str, rw: &mut Vec<i32>, rwm: &mut Vec<String>) -> (bool, String) {
+    if rw_contains(name, "::") {
+        let segs = rw_split_path(name);
+        let r = rw_lookup_qualified(&segs, 1, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return (false, String::from(""));
+        }
+        if r.kind == 1 {
+            return (true, format!("{}", ri[r.idx]));
+        }
+        return (false, String::from(""));
+    }
+    if rw_is_builtin_type(name) {
+        return (false, String::from(""));
+    }
+    let mut t = 0;
+    while t < tp.len() {
+        if tp[t] == name {
+            return (false, String::from(""));
+        }
+        t += 1;
+    }
+    let lb = rw_lookup_bare(name, 1, line, col, rp, rn, rk, ri, rd, cpi, &mut *rw, &mut *rwm);
+    if rw[0] == 0 {
+        return (false, String::from(""));
+    }
+    if lb.0 == 1 {
+        return (true, format!("{}", ri[lb.1]));
+    }
+    return (false, String::from(""));
+}
+
+// Resolve a trait path to its internal name (Rust
+// `resolve_trait_path`). Ambiguity is swallowed (returns
+// not-found), exactly as in Rust.
+fn rw_resolve_trait_path(name: &str, rp: &Vec<i32>, rm: &Vec<String>, rn: &Vec<String>, rk: &Vec<i32>, ri: &Vec<String>, rd: &Vec<String>, sp: &Vec<i32>, sn: &Vec<String>, g: &ResolveGraph, cpi: i32, cm: &str, cp: &str, rw: &mut Vec<i32>, rwm: &mut Vec<String>) -> (bool, String) {
+    if rw_contains(name, "::") {
+        let segs = rw_split_path(name);
+        let r = rw_lookup_qualified(&segs, 3, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            rw_clear_err(&mut *rw, &mut *rwm);
+            return (false, String::from(""));
+        }
+        if r.kind == 1 {
+            return (true, format!("{}", ri[r.idx]));
+        }
+        return (false, String::from(""));
+    }
+    let lb = rw_lookup_bare(name, 3, 1, 1, rp, rn, rk, ri, rd, cpi, &mut *rw, &mut *rwm);
+    if rw[0] == 0 {
+        rw_clear_err(&mut *rw, &mut *rwm);
+        return (false, String::from(""));
+    }
+    if lb.0 == 1 {
+        return (true, format!("{}", ri[lb.1]));
+    }
+    return (false, String::from(""));
+}
+
+// Does a (rewritten) type mention a mangled user type? (Rust
+// `type_contains_mangled`: a Named starting with `__ferra__`,
+// or any type argument doing so.)
+fn rw_type_contains_mangled(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: i32) -> bool {
+    if ty < 0 {
+        return false;
+    }
+    let kind = ast_kind(nd, ty);
+    if kind == AST_TYPE_NAMED {
+        let name = rw_node_text(nd, ss, ty);
+        if rw_starts_with(&name, "__ferra__") {
+            return true;
+        }
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut i = 0;
+        while i < llen {
+            if rw_type_contains_mangled(nd, ch, ss, ch[lst + i]) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    if kind == AST_TYPE_REF || kind == AST_TYPE_ARRAY || kind == AST_TYPE_SLICE {
+        let inner = ast_a(nd, ty);
+        return rw_type_contains_mangled(nd, ch, ss, inner);
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut i = 0;
+        while i < llen {
+            if rw_type_contains_mangled(nd, ch, ss, ch[lst + i]) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    return false;
+}
+
+// ---------- project entry point ----------
+
+// Load a whole project (Rust `load_project`, `src/modules.rs`):
+// every target root in graph order (topological, dependencies
+// first) plus each root's `mod` tree, with per-package
+// attribution. `target_roots` is a FLAT list of root files —
+// one entry per root, NOT one per graph package: a package
+// contributes two roots when a binary target is checked (its
+// own lib, then the target root; Rust `project_roots`,
+// `src/main.rs`). `target_pkgs[i]` is the graph package index
+// of root `i`; `target_is_lib[i]` / `target_is_main[i]` are
+// 0/1 flags (the lib-`fn main` check and the §5.2 `main`
+// exception).
+//
+// Phase A (collect) parses every file once, extracting item
+// declarations; Phase B builds the item index and runs the
+// collision / module-vs-dependency / lib-`main` checks; pass 2
+// re-parses each collected file, rewrites it to internal
+// names (P4), and merges it.
+// First target-root path belonging to graph package `pi`
+// ("" when the package has no root in this load) — the error
+// location for checks that are keyed by package, not by root.
+fn loader_root_for_pkg(target_roots: &Vec<String>, target_pkgs: &Vec<i32>, pi: i32) -> String {
+    let mut i = 0;
+    while i < target_roots.len() {
+        if target_pkgs[i] == pi {
+            return format!("{}", target_roots[i]);
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+pub fn loader_load_project(g: &ResolveGraph, target_roots: &Vec<String>, target_pkgs: &Vec<i32>, target_is_lib: &Vec<i32>, target_is_main: &Vec<i32>) -> Program {
+    let mut files: Vec<String> = Vec::new();
+    let mut file_pkgs: Vec<i32> = Vec::new();
+    let mut file_modules: Vec<String> = Vec::new();
+    let mut file_contents: Vec<String> = Vec::new();
+    let mut file_is_root: Vec<i32> = Vec::new();
+    let mut file_is_main: Vec<i32> = Vec::new();
+    let mut file_root_idx: Vec<i32> = Vec::new();
+    let mut decl_file: Vec<i32> = Vec::new();
+    let mut decl_kind: Vec<i32> = Vec::new();
+    let mut decl_name: Vec<String> = Vec::new();
+    let mut decl_line: Vec<i32> = Vec::new();
+    let mut decl_public: Vec<i32> = Vec::new();
+    let mut decl_variants: Vec<String> = Vec::new();
+    let mut decl_target: Vec<String> = Vec::new();
+    let mut decl_trait: Vec<String> = Vec::new();
+    let mut decl_methods: Vec<String> = Vec::new();
+    let mut loading: Vec<String> = Vec::new();
+    let mut loaded: Vec<String> = Vec::new();
+    let mut ld: Vec<i32> = Vec::new();
+    ld.push(1);
+    ld.push(0);
+    ld.push(0);
+    ld.push(0);
+    let mut em: Vec<String> = Vec::new();
+    em.push(String::from(""));
+    em.push(String::from(""));
+    // Phase A: parse every target root + its `mod` tree.
+    // (`npkg` is still used below for the per-package checks.)
+    let npkg = resolve_graph_count(g);
+    let mut ri = 0;
+    while ri < target_roots.len() && ld[0] == 1 {
+        let root = format!("{}", target_roots[ri]);
+        if root != "" {
+            let is_main = target_is_main[ri];
+            let pkg_idx = target_pkgs[ri];
+            let root_a = format!("{}", root);
+            let root_b = format!("{}", root);
+            match std::fs::read_to_string(&root) {
+                Ok(content) => {
+                    let st = loader_collect_file(root_a, String::from(""), pkg_idx, ri, 1, is_main, content, g, &mut files, &mut file_pkgs, &mut file_modules, &mut file_contents, &mut file_is_root, &mut file_is_main, &mut file_root_idx, &mut decl_file, &mut decl_kind, &mut decl_name, &mut decl_line, &mut decl_public, &mut decl_variants, &mut decl_target, &mut decl_trait, &mut decl_methods, &mut ld, &mut em, &mut loading, &mut loaded);
+                    if st == 2 {
+                        // Defensive: a cycle reported at the top
+                        // level (cannot normally happen — the
+                        // cycle is always located by the
+                        // declaring file's `mod` loop).
+                        em[1] = root_b;
+                        ld[1] = 1;
+                        ld[2] = 1;
+                    }
+                },
+                Err(_e) => {
+                    let mut msg = String::from("cannot read ");
+                    msg.push_str(&root_b);
+                    em[0] = msg;
+                    em[1] = format!("{}", root_b);
+                    ld[0] = 0;
+                    ld[1] = 1;
+                    ld[2] = 1;
+                },
+            }
+        }
+        ri += 1;
+    }
+    if ld[0] == 0 {
+        let m0 = format!("{}", em[0]);
+        let f0 = format!("{}", em[1]);
+        return loader_program_failed(m0, f0, ld[1], ld[2]);
+    }
+    // Phase B: build the item index (records + collision
+    // check). rec_* are parallel vecs, one row per item
+    // (kinds 0-4; impls have no record of their own).
+    let mut rec_pkg: Vec<i32> = Vec::new();
+    let mut rec_module: Vec<String> = Vec::new();
+    let mut rec_name: Vec<String> = Vec::new();
+    let mut rec_kind: Vec<i32> = Vec::new();
+    let mut rec_internal: Vec<String> = Vec::new();
+    let mut rec_display: Vec<String> = Vec::new();
+    let mut rec_public: Vec<i32> = Vec::new();
+    let mut rec_file: Vec<i32> = Vec::new();
+    let mut rec_line: Vec<i32> = Vec::new();
+    let mut rec_variants: Vec<String> = Vec::new();
+    let mut di = 0;
+    while di < decl_kind.len() && ld[0] == 1 {
+        let kind = decl_kind[di];
+        if kind != 5 {
+            let fidx = decl_file[di];
+            let pkg_idx = file_pkgs[fidx];
+            let pkg = resolve_graph_pkg_norm(g, pkg_idx);
+            let module = format!("{}", file_modules[fidx]);
+            let name = format!("{}", decl_name[di]);
+            let line = decl_line[di];
+            let public = decl_public[di];
+            let is_main_root = file_is_root[fidx] == 1 && file_is_main[fidx] == 1 && module == "" && name == "main";
+            let mut internal: String;
+            let mut display: String;
+            if is_main_root {
+                internal = String::from("main");
+                display = format!("{}::main", pkg);
+            } else {
+                internal = loader_mangle_name(&pkg, &module, &name);
+                display = loader_display_name(&pkg, &module, &name);
+            }
+            // Collision: two items mangling to one internal name.
+            let mut ci = 0;
+            while ci < rec_internal.len() && ld[0] == 1 {
+                if rec_internal[ci] == internal {
+                    let prev_display = format!("{}", rec_display[ci]);
+                    let prev_file = format!("{}", files[rec_file[ci]]);
+                    let prev_line = rec_line[ci];
+                    let prev_dir = resolve_graph_pkg_dir(g, rec_pkg[ci]);
+                    let prev_rel = resolve_relative_path(&prev_dir, &prev_file);
+                    let cur_dir = resolve_graph_pkg_dir(g, pkg_idx);
+                    let cur_file = format!("{}", files[fidx]);
+                    let cur_rel = resolve_relative_path(&cur_dir, &cur_file);
+                    let mut msg = String::from("error: internal name collision: '");
+                    msg.push_str(&internal);
+                    msg.push_str("' is defined by both ");
+                    msg.push_str(&prev_display);
+                    msg.push_str(" (");
+                    msg.push_str(&prev_rel);
+                    msg.push_str(":");
+                    msg.push_str(&prev_line.to_string());
+                    msg.push_str(":1) and ");
+                    msg.push_str(&display);
+                    msg.push_str(" (");
+                    msg.push_str(&cur_rel);
+                    msg.push_str(":");
+                    msg.push_str(&line.to_string());
+                    msg.push_str(":1); do not name items starting with '__ferra__'");
+                    em[0] = msg;
+                    em[1] = cur_file;
+                    ld[0] = 0;
+                    ld[1] = line;
+                    ld[2] = 1;
+                }
+                ci += 1;
+            }
+            if ld[0] == 1 {
+                rec_pkg.push(pkg_idx);
+                rec_module.push(module);
+                rec_name.push(name);
+                rec_kind.push(kind);
+                rec_internal.push(internal);
+                rec_display.push(display);
+                rec_public.push(public);
+                rec_file.push(fidx);
+                rec_line.push(line);
+                rec_variants.push(format!("{}", decl_variants[di]));
+            }
+        }
+        di += 1;
+    }
+    if ld[0] == 0 {
+        let m0 = format!("{}", em[0]);
+        let f0 = format!("{}", em[1]);
+        return loader_program_failed(m0, f0, ld[1], ld[2]);
+    }
+    // Module first segments, per package (flat (pkg, seg)
+    // rows, deduplicated).
+    let mut seg_pkg: Vec<i32> = Vec::new();
+    let mut seg_name: Vec<String> = Vec::new();
+    let mut rj = 0;
+    while rj < rec_module.len() {
+        let module = format!("{}", rec_module[rj]);
+        if module != "" {
+            let seg = loader_module_first_seg(&module);
+            let pkg_idx = rec_pkg[rj];
+            let mut found = false;
+            let mut s = 0;
+            while s < seg_pkg.len() {
+                if seg_pkg[s] == pkg_idx && seg_name[s] == seg {
+                    found = true;
+                }
+                s += 1;
+            }
+            if !found {
+                seg_pkg.push(pkg_idx);
+                seg_name.push(seg);
+            }
+        }
+        rj += 1;
+    }
+    // Inherent methods on builtin targets, per package (flat
+    // (pkg, method) rows, deduplicated): the rewriter renames
+    // these per package (P4). A target mentions a user type
+    // when its first-named type is a struct/enum of any loaded
+    // package; a qualified target name never does (Rust
+    // `target_mentions_user_type` returns false for qualified
+    // paths — they are handled by rewrite).
+    let mut bim_pkg: Vec<i32> = Vec::new();
+    let mut bim_name: Vec<String> = Vec::new();
+    let mut dj = 0;
+    while dj < decl_kind.len() {
+        if decl_kind[dj] == 5 {
+            let trait_name = format!("{}", decl_trait[dj]);
+            if trait_name == "" {
+                let target = format!("{}", decl_target[dj]);
+                let mut is_user = false;
+                if !resolve_contains(&target, "::") {
+                    let mut q = 0;
+                    while q < rec_name.len() {
+                        let rk = rec_kind[q];
+                        if (rk == 1 || rk == 2) && rec_name[q] == target {
+                            is_user = true;
+                        }
+                        q += 1;
+                    }
+                }
+                if !is_user {
+                    let pkg_idx = file_pkgs[decl_file[dj]];
+                    let methods = format!("{}", decl_methods[dj]);
+                    let mut start = 0;
+                    let mut mi = 0;
+                    while mi <= methods.len() {
+                        if mi == methods.len() || methods[mi] == ',' {
+                            let mut mname = String::from("");
+                            let mut c = start;
+                            while c < mi {
+                                mname.push(methods[c]);
+                                c += 1;
+                            }
+                            if mname != "" {
+                                let mut found = false;
+                                let mut s = 0;
+                                while s < bim_pkg.len() {
+                                    if bim_pkg[s] == pkg_idx && bim_name[s] == mname {
+                                        found = true;
+                                    }
+                                    s += 1;
+                                }
+                                if !found {
+                                    bim_pkg.push(pkg_idx);
+                                    bim_name.push(mname);
+                                }
+                            }
+                            start = mi + 1;
+                        }
+                        mi += 1;
+                    }
+                }
+            }
+        }
+        dj += 1;
+    }
+    // Module-vs-dependency clash (§5.3 rule 4): a module first
+    // segment equal to a direct dependency name.
+    let mut pi = 0;
+    while pi < npkg && ld[0] == 1 {
+        let orig = resolve_graph_pkg_name(g, pi);
+        let ndeps = resolve_graph_pkg_dep_count(g, pi);
+        let mut si = 0;
+        while si < seg_pkg.len() && ld[0] == 1 {
+            if seg_pkg[si] == pi {
+                let seg = format!("{}", seg_name[si]);
+                let mut dd = 0;
+                while dd < ndeps && ld[0] == 1 {
+                    let dep = resolve_graph_pkg_dep_norm(g, pi, dd);
+                    if dep == seg {
+                        let mut msg = String::from("error: name '");
+                        msg.push_str(&seg);
+                        msg.push_str("' is both a module of package '");
+                        msg.push_str(&orig);
+                        msg.push_str("' and a dependency; rename the module");
+                        em[0] = msg;
+                        em[1] = loader_root_for_pkg(target_roots, target_pkgs, pi);
+                        ld[0] = 0;
+                        ld[1] = 1;
+                        ld[2] = 1;
+                    }
+                    dd += 1;
+                }
+            }
+            si += 1;
+        }
+        pi += 1;
+    }
+    if ld[0] == 0 {
+        let m0 = format!("{}", em[0]);
+        let f0 = format!("{}", em[1]);
+        return loader_program_failed(m0, f0, ld[1], ld[2]);
+    }
+    // Library `fn main` check (§2.5), per lib root's file set.
+    let mut li = 0;
+    while li < target_roots.len() && ld[0] == 1 {
+        if target_is_lib[li] == 1 {
+            let orig = resolve_graph_pkg_name(g, target_pkgs[li]);
+            let pdir = resolve_graph_pkg_dir(g, target_pkgs[li]);
+            let mut dk = 0;
+            while dk < decl_kind.len() && ld[0] == 1 {
+                if decl_kind[dk] == 0 && file_root_idx[decl_file[dk]] == li {
+                    let nm = format!("{}", decl_name[dk]);
+                    if nm == "main" {
+                        let fidx = decl_file[dk];
+                        let fpath = format!("{}", files[fidx]);
+                        let rel = resolve_relative_path(&pdir, &fpath);
+                        let line = decl_line[dk];
+                        let mut msg = String::from("error: library package '");
+                        msg.push_str(&orig);
+                        msg.push_str("' defines fn main in ");
+                        msg.push_str(&rel);
+                        msg.push_str(":");
+                        msg.push_str(&line.to_string());
+                        msg.push_str(":1; only binary targets may define fn main");
+                        em[0] = msg;
+                        em[1] = fpath;
+                        ld[0] = 0;
+                        ld[1] = line;
+                        ld[2] = 1;
+                    }
+                }
+                dk += 1;
+            }
+        }
+        li += 1;
+    }
+    if ld[0] == 0 {
+        let m0 = format!("{}", em[0]);
+        let f0 = format!("{}", em[1]);
+        return loader_program_failed(m0, f0, ld[1], ld[2]);
+    }
+    // Pass 2 (P4): re-parse each collected file, REWRITE its
+    // arena to internal names, and merge it. The rewrite runs
+    // on copies of the file's arena vecs (the
+    // `program_to_parse_result` pattern — do NOT mutate a
+    // `ParseResult`'s `Vec` fields in place, BUG-4); the
+    // rewritten arena is rebuilt into a fresh `ParseResult`
+    // for `loader_merge`, which then records visibility under
+    // the already-mangled names.
+    let mut roots: Vec<i32> = Vec::new();
+    let mut nodes: Vec<i32> = Vec::new();
+    let mut children: Vec<i32> = Vec::new();
+    let mut strs: Vec<String> = Vec::new();
+    let mut pfiles: Vec<String> = Vec::new();
+    let mut pfile_modules: Vec<String> = Vec::new();
+    let mut node_files: Vec<i32> = Vec::new();
+    let mut vis_names: Vec<String> = Vec::new();
+    let mut vis_modules: Vec<String> = Vec::new();
+    let mut vis_public: Vec<i32> = Vec::new();
+    let mut vis_packages: Vec<String> = Vec::new();
+    let mut rw: Vec<i32> = Vec::new();
+    rw.push(1);
+    rw.push(0);
+    rw.push(0);
+    let mut rwm: Vec<String> = Vec::new();
+    rwm.push(String::from(""));
+    let mut fi = 0;
+    while fi < files.len() && rw[0] == 1 {
+        let content = format!("{}", file_contents[fi]);
+        let fpath = format!("{}", files[fi]);
+        let pr = parse_source(content, format!("{}", fpath));
+        if !pr.ok {
+            let m0 = format!("{}", pr.err_message);
+            let f0 = format!("{}", pr.file);
+            return loader_program_failed(m0, f0, pr.err_line, pr.err_col);
+        }
+        let mut rroots: Vec<i32> = Vec::new();
+        let mut i2 = 0;
+        while i2 < pr.roots.len() {
+            rroots.push(pr.roots[i2]);
+            i2 += 1;
+        }
+        let mut nodes2: Vec<i32> = Vec::new();
+        let mut j2 = 0;
+        while j2 < pr.nodes.len() {
+            nodes2.push(pr.nodes[j2]);
+            j2 += 1;
+        }
+        let mut children2: Vec<i32> = Vec::new();
+        let mut k2 = 0;
+        while k2 < pr.children.len() {
+            children2.push(pr.children[k2]);
+            k2 += 1;
+        }
+        let mut strs2: Vec<String> = Vec::new();
+        let mut m2 = 0;
+        while m2 < pr.strs.len() {
+            strs2.push(format!("{}", pr.strs[m2]));
+            m2 += 1;
+        }
+        let cpi = file_pkgs[fi];
+        let cp = resolve_graph_pkg_norm(g, cpi);
+        let cm = format!("{}", file_modules[fi]);
+        let mut fimr = 0;
+        if file_is_root[fi] == 1 && file_is_main[fi] == 1 {
+            fimr = 1;
+        }
+        rw_rewrite_items(&mut nodes2, &mut children2, &mut strs2, &rroots, fimr, &rec_pkg, &rec_module, &rec_name, &rec_kind, &rec_internal, &rec_display, &seg_pkg, &seg_name, &bim_pkg, &bim_name, g, cpi, &cm, &cp, &mut rw, &mut rwm);
+        if rw[0] == 0 {
+            let m0 = format!("{}", rwm[0]);
+            let f0 = format!("{}", files[fi]);
+            return loader_program_failed(m0, f0, rw[1], rw[2]);
+        }
+        let pr2 = ast_parse_result_new(format!("{}", fpath), true, String::from(""), 0, 0, rroots, nodes2, children2, strs2);
+        let fidx = pfiles.len();
+        pfiles.push(format!("{}", files[fi]));
+        pfile_modules.push(format!("{}", file_modules[fi]));
+        let pkg = resolve_graph_pkg_norm(g, file_pkgs[fi]);
+        loader_merge(&pr2, &file_modules[fi], &pkg, fidx, &mut roots, &mut nodes, &mut children, &mut strs, &mut node_files, &mut vis_names, &mut vis_modules, &mut vis_public, &mut vis_packages);
+        fi += 1;
+    }
+    // Project maps, from the index (both names known here) and
+    // the graph.
+    let mut display_keys: Vec<String> = Vec::new();
+    let mut display_names: Vec<String> = Vec::new();
+    let mut rk = 0;
+    while rk < rec_internal.len() {
+        display_keys.push(format!("{}", rec_internal[rk]));
+        display_names.push(format!("{}", rec_display[rk]));
+        rk += 1;
+    }
+    let mut package_names: Vec<String> = Vec::new();
+    let mut package_origs: Vec<String> = Vec::new();
+    let mut pk = 0;
+    while pk < npkg {
+        package_names.push(resolve_graph_pkg_norm(g, pk));
+        package_origs.push(resolve_graph_pkg_name(g, pk));
+        pk += 1;
+    }
+    let mut pkg_dep_pkgs: Vec<String> = Vec::new();
+    let mut pkg_dep_names: Vec<String> = Vec::new();
+    let mut pd = 0;
+    while pd < npkg {
+        let pkg = resolve_graph_pkg_norm(g, pd);
+        let nd = resolve_graph_pkg_dep_count(g, pd);
+        let mut jd = 0;
+        while jd < nd {
+            let dep = resolve_graph_pkg_dep_norm(g, pd, jd);
+            pkg_dep_pkgs.push(format!("{}", pkg));
+            pkg_dep_names.push(dep);
+            jd += 1;
+        }
+        pd += 1;
+    }
+    let trait_impls: Vec<i32> = Vec::new();
+    // NOTE (P4): `bim_pkg` / `bim_name` (inherent methods on
+    // builtin targets, per package) are NOT part of `Program`:
+    // the P4 rewriter runs inside this function's pass 2, where
+    // the tables are in scope as locals.
+    return program_new(true, String::from(""), String::from(""), 0, 0, roots, nodes, children, strs, pfiles, pfile_modules, node_files, vis_names, vis_modules, vis_public, vis_packages, display_keys, display_names, package_names, package_origs, pkg_dep_pkgs, pkg_dep_names, trait_impls);
+}
+
 // ---------- entry point ----------
 
 // Load the program rooted at `root` (usually the file on the
@@ -791,6 +1997,7 @@ pub fn loader_load_program(root: String) -> Program {
     let mut vis_names: Vec<String> = Vec::new();
     let mut vis_modules: Vec<String> = Vec::new();
     let mut vis_public: Vec<i32> = Vec::new();
+    let mut vis_packages: Vec<String> = Vec::new();
     let mut loading: Vec<String> = Vec::new();
     let mut loaded: Vec<String> = Vec::new();
     let mut ld: Vec<i32> = Vec::new();
@@ -810,7 +2017,7 @@ pub fn loader_load_program(root: String) -> Program {
     let root_c = format!("{}", root);
     match std::fs::read_to_string(&root) {
         Ok(content) => {
-            let st = loader_load_file(root_a, String::from(""), content, &mut ld, &mut em, &mut roots, &mut nodes, &mut children, &mut strs, &mut files, &mut file_modules, &mut node_files, &mut vis_names, &mut vis_modules, &mut vis_public, &mut loading, &mut loaded);
+            let st = loader_load_file(root_a, String::from(""), "", content, &mut ld, &mut em, &mut roots, &mut nodes, &mut children, &mut strs, &mut files, &mut file_modules, &mut node_files, &mut vis_names, &mut vis_modules, &mut vis_public, &mut vis_packages, &mut loading, &mut loaded);
             if st == 2 {
                 // Defensive: a cycle reported at the top level
                 // (cannot normally happen — the cycle is always
@@ -839,7 +2046,1334 @@ pub fn loader_load_program(root: String) -> Program {
     let eline = ld[1];
     let ecol = ld[2];
     // Trait implementations are recorded by expansion, not
-    // loading: the loaded program carries none.
+    // loading: the loaded program carries none. Project-mode
+    // maps are empty in single-file mode (Rust `load_program`).
     let trait_impls: Vec<i32> = Vec::new();
-    return program_new(err_ok, emsg, efile, eline, ecol, roots, nodes, children, strs, files, file_modules, node_files, vis_names, vis_modules, vis_public, trait_impls);
+    let display_keys_e: Vec<String> = Vec::new();
+    let display_names_e: Vec<String> = Vec::new();
+    let package_names_e: Vec<String> = Vec::new();
+    let package_origs_e: Vec<String> = Vec::new();
+    let pkg_dep_pkgs_e: Vec<String> = Vec::new();
+    let pkg_dep_names_e: Vec<String> = Vec::new();
+    return program_new(err_ok, emsg, efile, eline, ecol, roots, nodes, children, strs, files, file_modules, node_files, vis_names, vis_modules, vis_public, vis_packages, display_keys_e, display_names_e, package_names_e, package_origs_e, pkg_dep_pkgs_e, pkg_dep_names_e, trait_impls);
+}
+
+// ---------- v2.0: project loading (P3) ----------
+//
+// `loader_load_project` mirrors Rust `load_project`
+// (`src/modules.rs`, three phases) but with the Ferra order
+// decided in PORT-V2.0.md §8: collect -> index -> rewrite
+// per-file -> merge. P3 implemented collect (Phase A) + index
+// and checks (Phase B); P4 rewrites each file between the
+// pass-2 parse and the merge, so `loader_merge` records
+// visibility under the already-mangled names.
+//
+// State (all plain locals threaded as `&mut Vec` params, the
+// flat-arena style of the rest of the compiler):
+//   * files: file paths, in collection order (roots in graph
+//     order, each root's `mod` tree in declaration order — the
+//     same order as Rust's `ProjectLoader::files`);
+//   * file_pkgs / file_modules / file_contents / file_is_root /
+//     file_is_main / file_root_idx: per-file package index,
+//     module path, source text, root flags, and the flat
+//     target-root ordinal whose file set the file belongs to
+//     (for the lib `fn main` check);
+//   * decl_*: per-item declarations extracted from each file's
+//     `ParseResult` while it is alive (kind 0 fn, 1 struct,
+//     2 enum, 3 const, 4 trait, 5 impl; name/line/public;
+//     enum variants as a CSV string; impl target first-named
+//     type, trait name ("" when inherent), method names CSV).
+//     The parse arenas are then discarded — only the content
+//     strings are kept, for the pass-2 re-parse.
+//   * loading / loaded: the `mod` cycle stack + load-once set
+//     (path strings, as in `loader_load_file`);
+//   * ld: [ok, err_line, err_col, loading_depth]; em:
+//     [err_message, err_file]. First error wins.
+//
+// Lexical paths only (G04/G22): there is no canonicalize, so
+// containment is a lexical prefix test on normalized paths.
+// A symlinked module file escaping the package directory is
+// NOT detected (documented blind spot).
+
+// Lexical containment predicate (§3.4): true when the
+// normalized `path` lives strictly inside the normalized
+// `pkg_dir` (i.e. it starts with `pkg_dir + "/"`).
+pub fn loader_path_inside_pkg(path: &str, pkg_dir: &str) -> bool {
+    let np = resolve_normalize_path(path);
+    let nd = resolve_normalize_path(pkg_dir);
+    if nd == "" || nd == "." {
+        return true;
+    }
+    let mut prefix = format!("{}", nd);
+    prefix.push('/');
+    if np.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if np[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// The first named type in a type node, for the builtin-impl
+// check (Rust `target_mentions_user_type`): Named -> its name
+// (the joined path, so a qualified name contains "::");
+// Ref/Array/Slice -> recurse into the inner type; Tuple ->
+// recurse into the first element; anything else -> "".
+fn loader_type_first_named(pr: &ParseResult, ty: i32) -> String {
+    if ty < 0 {
+        return String::from("");
+    }
+    let kind = ast_kind(&pr.nodes, ty);
+    if kind == AST_TYPE_NAMED {
+        return ast_text_str(pr, ty);
+    }
+    if kind == AST_TYPE_REF || kind == AST_TYPE_ARRAY || kind == AST_TYPE_SLICE {
+        let inner = ast_a(&pr.nodes, ty);
+        return loader_type_first_named(pr, inner);
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(&pr.nodes, ty);
+        let llen = ast_llen(&pr.nodes, ty);
+        if llen > 0 {
+            let first = pr.children[lst];
+            return loader_type_first_named(pr, first);
+        }
+        return String::from("");
+    }
+    return String::from("");
+}
+
+// A failed program: empty arena, error channel set. Every
+// empty vec needs a typed local (an inline `Vec::new()` in
+// the literal defaults to `Vec<i32>` and fails codegen).
+pub fn loader_program_failed(msg: String, file: String, line: i32, col: i32) -> Program {
+    let e_r: Vec<i32> = Vec::new();
+    let e_n: Vec<i32> = Vec::new();
+    let e_c: Vec<i32> = Vec::new();
+    let e_s: Vec<String> = Vec::new();
+    let e_f: Vec<String> = Vec::new();
+    let e_m: Vec<String> = Vec::new();
+    let e_nf: Vec<i32> = Vec::new();
+    let e_vn: Vec<String> = Vec::new();
+    let e_vm: Vec<String> = Vec::new();
+    let e_vp: Vec<i32> = Vec::new();
+    let e_vpk: Vec<String> = Vec::new();
+    let e_dk: Vec<String> = Vec::new();
+    let e_dn: Vec<String> = Vec::new();
+    let e_pn: Vec<String> = Vec::new();
+    let e_po: Vec<String> = Vec::new();
+    let e_dp: Vec<String> = Vec::new();
+    let e_dn2: Vec<String> = Vec::new();
+    let e_ti: Vec<i32> = Vec::new();
+    return program_new(false, msg, file, line, col, e_r, e_n, e_c, e_s, e_f, e_m, e_nf, e_vn, e_vm, e_vp, e_vpk, e_dk, e_dn, e_pn, e_po, e_dp, e_dn2, e_ti);
+}
+
+// Phase A: parse one file of a project package and record it
+// (+ its `mod` tree) in the collect state. Mirrors
+// `loader_load_file` for the walk (cycle stack, load-once,
+// `mod` resolved relative to the declaring file) plus the
+// project additions: per-file package attribution, the §3.4
+// lexical containment check on every `mod` target, and item
+// declaration extraction into the `decl_*` vecs.
+//
+// Returns 1 on success, 0 on a located error (in `ld`/`em`),
+// 2 for a circular module dependency whose message is in
+// `em[0]` but whose location is still pending — the caller
+// fills it in from its own `mod` item.
+fn loader_collect_file(path: String, module: String, pkg_idx: i32, root_idx: i32, is_root: i32, is_main: i32, content: String, g: &ResolveGraph, files: &mut Vec<String>, file_pkgs: &mut Vec<i32>, file_modules: &mut Vec<String>, file_contents: &mut Vec<String>, file_is_root: &mut Vec<i32>, file_is_main: &mut Vec<i32>, file_root_idx: &mut Vec<i32>, decl_file: &mut Vec<i32>, decl_kind: &mut Vec<i32>, decl_name: &mut Vec<String>, decl_line: &mut Vec<i32>, decl_public: &mut Vec<i32>, decl_variants: &mut Vec<String>, decl_target: &mut Vec<String>, decl_trait: &mut Vec<String>, decl_methods: &mut Vec<String>, ld: &mut Vec<i32>, em: &mut Vec<String>, loading: &mut Vec<String>, loaded: &mut Vec<String>) -> i32 {
+    let depth = ld[3];
+    // Circular? The file is already on the loading stack.
+    let mut i = 0;
+    let mut cyc = false;
+    while i < depth {
+        let e = format!("{}", loading[i]);
+        if e == path {
+            cyc = true;
+        }
+        i += 1;
+    }
+    if cyc {
+        let mut chain = String::from("");
+        let mut j = 0;
+        while j < depth {
+            if j > 0 {
+                chain.push_str(" -> ");
+            }
+            let nm = loader_file_name(&loading[j]);
+            chain.push_str(&nm);
+            j += 1;
+        }
+        chain.push_str(" -> ");
+        let last = loader_file_name(&path);
+        chain.push_str(&last);
+        let mut msg = String::from("circular module dependency: ");
+        msg.push_str(&chain);
+        em[0] = msg;
+        ld[0] = 0;
+        ld[1] = 0;
+        ld[2] = 0;
+        return 2;
+    }
+    // Already loaded (at most once).
+    let mut k = 0;
+    let mut done = false;
+    while k < loaded.len() {
+        let e = format!("{}", loaded[k]);
+        if e == path {
+            done = true;
+        }
+        k += 1;
+    }
+    if done {
+        return 1;
+    }
+    // Push onto the loading stack (stale tail past the depth is
+    // reused, never scanned — `Vec::pop` does not exist).
+    if loading.len() > depth {
+        loading[depth] = format!("{}", path);
+    } else {
+        loading.push(format!("{}", path));
+    }
+    ld[3] = depth + 1;
+    // `content` is moved into the parser, so keep a copy for
+    // the pass-2 re-parse first.
+    let content_copy = format!("{}", content);
+    let pr = parse_source(content, format!("{}", path));
+    let mut status = 1;
+    if !pr.ok {
+        em[0] = format!("{}", pr.err_message);
+        em[1] = format!("{}", pr.file);
+        ld[0] = 0;
+        ld[1] = pr.err_line;
+        ld[2] = pr.err_col;
+        status = 0;
+    } else {
+        let file_idx = files.len();
+        files.push(format!("{}", path));
+        file_pkgs.push(pkg_idx);
+        file_modules.push(format!("{}", module));
+        file_contents.push(content_copy);
+        file_is_root.push(is_root);
+        file_is_main.push(is_main);
+        file_root_idx.push(root_idx);
+        // Extract item declarations (kinds 0-5) for Phase B.
+        let mut r = 0;
+        while r < pr.roots.len() {
+            let item = pr.roots[r];
+            let kind = ast_kind(&pr.nodes, item);
+            if kind != AST_ITEM_MOD {
+                let line = ast_line(&pr.nodes, item);
+                let pubf = ast_ch(&pr.nodes, item);
+                if kind == AST_ITEM_FN {
+                    decl_file.push(file_idx);
+                    decl_kind.push(0);
+                    decl_name.push(ast_text_str(&pr, item));
+                    decl_line.push(line);
+                    decl_public.push(pubf);
+                    decl_variants.push(String::from(""));
+                    decl_target.push(String::from(""));
+                    decl_trait.push(String::from(""));
+                    decl_methods.push(String::from(""));
+                } else if kind == AST_ITEM_STRUCT {
+                    decl_file.push(file_idx);
+                    decl_kind.push(1);
+                    decl_name.push(ast_text_str(&pr, item));
+                    decl_line.push(line);
+                    decl_public.push(pubf);
+                    decl_variants.push(String::from(""));
+                    decl_target.push(String::from(""));
+                    decl_trait.push(String::from(""));
+                    decl_methods.push(String::from(""));
+                } else if kind == AST_ITEM_ENUM {
+                    // Variant names from the (name, fields start,
+                    // fields len) triples in the children list.
+                    let mut vars = String::from("");
+                    let vstart = ast_lst(&pr.nodes, item);
+                    let vlen = ast_llen(&pr.nodes, item);
+                    let mut v = 0;
+                    while v * 3 < vlen {
+                        if v > 0 {
+                            vars.push(',');
+                        }
+                        let sidx = pr.children[vstart + v * 3];
+                        vars.push_str(&format!("{}", pr.strs[sidx]));
+                        v += 1;
+                    }
+                    decl_file.push(file_idx);
+                    decl_kind.push(2);
+                    decl_name.push(ast_text_str(&pr, item));
+                    decl_line.push(line);
+                    decl_public.push(pubf);
+                    decl_variants.push(vars);
+                    decl_target.push(String::from(""));
+                    decl_trait.push(String::from(""));
+                    decl_methods.push(String::from(""));
+                } else if kind == AST_ITEM_CONST {
+                    decl_file.push(file_idx);
+                    decl_kind.push(3);
+                    decl_name.push(ast_text_str(&pr, item));
+                    decl_line.push(line);
+                    decl_public.push(pubf);
+                    decl_variants.push(String::from(""));
+                    decl_target.push(String::from(""));
+                    decl_trait.push(String::from(""));
+                    decl_methods.push(String::from(""));
+                } else if kind == AST_ITEM_TRAIT {
+                    decl_file.push(file_idx);
+                    decl_kind.push(4);
+                    decl_name.push(ast_text_str(&pr, item));
+                    decl_line.push(line);
+                    decl_public.push(pubf);
+                    decl_variants.push(String::from(""));
+                    decl_target.push(String::from(""));
+                    decl_trait.push(String::from(""));
+                    decl_methods.push(String::from(""));
+                } else if kind == AST_ITEM_IMPL {
+                    let target_node = ast_a(&pr.nodes, item);
+                    let target_name = loader_type_first_named(&pr, target_node);
+                    let tslot = ast_text(&pr.nodes, item);
+                    let mut trait_name = String::from("");
+                    if tslot >= 0 {
+                        trait_name = format!("{}", pr.strs[tslot]);
+                    }
+                    let mut methods = String::from("");
+                    let mstart = ast_lst(&pr.nodes, item);
+                    let mlen = ast_llen(&pr.nodes, item);
+                    let mut m = 0;
+                    while m < mlen {
+                        if m > 0 {
+                            methods.push(',');
+                        }
+                        let mn = pr.children[mstart + m];
+                        methods.push_str(&ast_text_str(&pr, mn));
+                        m += 1;
+                    }
+                    decl_file.push(file_idx);
+                    decl_kind.push(5);
+                    decl_name.push(String::from(""));
+                    decl_line.push(line);
+                    decl_public.push(pubf);
+                    decl_variants.push(String::from(""));
+                    decl_target.push(target_name);
+                    decl_trait.push(trait_name);
+                    decl_methods.push(methods);
+                }
+            }
+            r += 1;
+        }
+        // This file's `mod` declarations, in order.
+        let pkg_dir = resolve_graph_pkg_dir(g, pkg_idx);
+        let pkg_orig = resolve_graph_pkg_name(g, pkg_idx);
+        let mut m = 0;
+        let mut mod_ok = true;
+        while m < pr.roots.len() && mod_ok {
+            let item = pr.roots[m];
+            if ast_kind(&pr.nodes, item) == AST_ITEM_MOD {
+                let name = ast_text_str(&pr, item);
+                let mline = ast_line(&pr.nodes, item);
+                let mcol = ast_col(&pr.nodes, item);
+                let dir = loader_dir_of(&path);
+                let mut sub_path = dir;
+                if sub_path != "" {
+                    sub_path.push_str("/");
+                }
+                sub_path.push_str(&name);
+                sub_path.push_str(".fer");
+                // §3.4 containment (lexical): the module file
+                // must live inside its own package directory.
+                if !loader_path_inside_pkg(&sub_path, &pkg_dir) {
+                    let rel = resolve_relative_path(&pkg_dir, &resolve_normalize_path(&sub_path));
+                    let mut msg = String::from("error: module '");
+                    msg.push_str(&name);
+                    msg.push_str("' in package '");
+                    msg.push_str(&pkg_orig);
+                    msg.push_str("' resolves outside the package directory (");
+                    msg.push_str(&rel);
+                    msg.push_str("); use a [dependencies] entry instead");
+                    em[0] = msg;
+                    em[1] = format!("{}", path);
+                    ld[0] = 0;
+                    ld[1] = mline;
+                    ld[2] = 1;
+                    mod_ok = false;
+                    status = 0;
+                } else {
+                    // One owned copy per match arm (a value
+                    // moved in one arm cannot be used in the
+                    // other).
+                    let sub_path_a = format!("{}", sub_path);
+                    let sub_path_b = format!("{}", sub_path);
+                    let sub_module = loader_join_module(&module, &name);
+                    let mut sub_status = 1;
+                    match std::fs::read_to_string(&sub_path) {
+                        Ok(c) => {
+                            sub_status = loader_collect_file(sub_path_a, sub_module, pkg_idx, root_idx, 0, 0, c, g, &mut *files, &mut *file_pkgs, &mut *file_modules, &mut *file_contents, &mut *file_is_root, &mut *file_is_main, &mut *file_root_idx, &mut *decl_file, &mut *decl_kind, &mut *decl_name, &mut *decl_line, &mut *decl_public, &mut *decl_variants, &mut *decl_target, &mut *decl_trait, &mut *decl_methods, &mut *ld, &mut *em, &mut *loading, &mut *loaded);
+                        },
+                        Err(_e) => {
+                            let mut msg = String::from("cannot find module `");
+                            msg.push_str(&name);
+                            msg.push_str("` (looked for ");
+                            msg.push_str(&sub_path_b);
+                            msg.push_str(")");
+                            em[0] = msg;
+                            em[1] = format!("{}", path);
+                            ld[0] = 0;
+                            ld[1] = mline;
+                            ld[2] = mcol;
+                            sub_status = 0;
+                        },
+                    }
+                    if sub_status == 2 {
+                        // Locate the cycle at this `mod` item.
+                        em[1] = format!("{}", path);
+                        ld[1] = mline;
+                        ld[2] = mcol;
+                        sub_status = 0;
+                    }
+                    if sub_status == 0 {
+                        mod_ok = false;
+                        status = 0;
+                    }
+                }
+            }
+            m += 1;
+        }
+    }
+    ld[3] = depth;
+    if status == 1 {
+        loaded.push(format!("{}", path));
+    }
+    return status;
+}
+
+// Rewrite a type node in place (Rust `rewrite_type`): Named
+// names resolve via `rw_resolve_type_path` (builtins and type
+// parameters never rewritten, `std::` paths untouched);
+// Ref/Array/Slice recurse into the inner type; Tuple
+// rewrites each element; Unit is unchanged.
+fn rw_rewrite_type(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, ty: i32, tp: &Vec<String>, rp: &Vec<i32>, rm: &Vec<String>, rn: &Vec<String>, rk: &Vec<i32>, ri: &Vec<String>, rd: &Vec<String>, sp: &Vec<i32>, sn: &Vec<String>, g: &ResolveGraph, cpi: i32, cm: &str, cp: &str, rw: &mut Vec<i32>, rwm: &mut Vec<String>) {
+    if rw[0] == 0 || ty < 0 {
+        return;
+    }
+    let kind = ast_kind(&*nd, ty);
+    if kind == AST_TYPE_UNIT {
+        return;
+    }
+    if kind == AST_TYPE_NAMED {
+        // Rewrite the argument types first (their nodes are
+        // independent of this node's text slot).
+        let lst = ast_lst(&*nd, ty);
+        let llen = ast_llen(&*nd, ty);
+        let mut i = 0;
+        while i < llen && rw[0] == 1 {
+            let arg = ch[lst + i];
+            rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, arg, tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            i += 1;
+        }
+        if rw[0] == 0 {
+            return;
+        }
+        let name = rw_node_text(&*nd, &*ss, ty);
+        if rw_starts_with(&name, "std::") {
+            return;
+        }
+        let line = ast_line(&*nd, ty);
+        let col = ast_col(&*nd, ty);
+        let r = rw_resolve_type_path(&name, line, col, tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        if r.0 {
+            let internal = format!("{}", r.1);
+            rw_set_text(&mut *nd, &mut *ss, ty, &internal);
+        }
+        return;
+    }
+    if kind == AST_TYPE_REF || kind == AST_TYPE_ARRAY || kind == AST_TYPE_SLICE {
+        let inner = ast_a(&*nd, ty);
+        rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, inner, tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+        return;
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(&*nd, ty);
+        let llen = ast_llen(&*nd, ty);
+        let mut i = 0;
+        while i < llen && rw[0] == 1 {
+            let elem = ch[lst + i];
+            rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, elem, tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            i += 1;
+        }
+        return;
+    }
+}
+
+// Rewrite the trait bounds of a type-parameter list (Rust
+// `rewrite_bounds`): the list at `ch[tp_start..]` holds per
+// parameter `[name, n_bounds, b1, ...]`; each bound is a
+// `strs` index, rewritten via `rw_resolve_trait_path` (left
+// as written when unresolvable). `n_params` counts parameters.
+fn rw_rewrite_bounds(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, tp_start: i32, n_params: i32, rp: &Vec<i32>, rm: &Vec<String>, rn: &Vec<String>, rk: &Vec<i32>, ri: &Vec<String>, rd: &Vec<String>, sp: &Vec<i32>, sn: &Vec<String>, g: &ResolveGraph, cpi: i32, cm: &str, cp: &str, rw: &mut Vec<i32>, rwm: &mut Vec<String>) {
+    if rw[0] == 0 || tp_start < 0 {
+        return;
+    }
+    let mut pos = tp_start;
+    let mut p = 0;
+    while p < n_params && rw[0] == 1 {
+        let n = ch[pos + 1];
+        let mut b = 0;
+        while b < n && rw[0] == 1 {
+            let bidx = ch[pos + 2 + b];
+            let name = format!("{}", ss[bidx]);
+            let r = rw_resolve_trait_path(&name, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            if rw[0] == 0 {
+                return;
+            }
+            if r.0 {
+                let internal = format!("{}", r.1);
+                let nidx = rw_intern(&mut *ss, &internal);
+                ch[pos + 2 + b] = nidx;
+            }
+            b += 1;
+        }
+        pos += 2 + n;
+        p += 1;
+    }
+}
+
+// Collect the type-parameter NAMES of a type-parameter list
+// (per parameter `[name, n_bounds, b1, ...]`) into `out`.
+fn rw_collect_type_param_names(ch: &Vec<i32>, ss: &Vec<String>, tp_start: i32, n_params: i32, out: &mut Vec<String>) {
+    if tp_start < 0 {
+        return;
+    }
+    let mut pos = tp_start;
+    let mut p = 0;
+    while p < n_params {
+        let nidx = ch[pos];
+        out.push(format!("{}", ss[nidx]));
+        let n = ch[pos + 1];
+        pos += 2 + n;
+        p += 1;
+    }
+}
+
+// True when `name` is already bound (linear scan; the sets
+// are per-function small).
+fn rw_is_bound(bd: &Vec<String>, name: &str) -> bool {
+    let mut i = 0;
+    while i < bd.len() {
+        if bd[i] == name {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Collect every name bound inside a list of statements
+// (parameters are added by the caller): `let` /
+// `let (a, b)` names, `for` variables, and match-arm
+// bindings (Rust `collect_bound_names_stmts`).
+fn rw_collect_bound_names_stmts(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, start: i32, len: i32, out: &mut Vec<String>) {
+    let mut s = 0;
+    while s < len {
+        let stmt = ch[start + s];
+        rw_collect_bound_names_stmt(nd, ch, ss, stmt, &mut *out);
+        s += 1;
+    }
+}
+
+fn rw_collect_bound_names_stmt(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, stmt: i32, out: &mut Vec<String>) {
+    let kind = ast_kind(nd, stmt);
+    if kind == AST_STMT_LET {
+        let name = rw_node_text(nd, ss, stmt);
+        if !rw_is_bound(&*out, &name) {
+            out.push(name);
+        }
+        let v = ast_a(nd, stmt);
+        if v >= 0 {
+            rw_collect_bound_names_expr(nd, ch, ss, v, &mut *out);
+        }
+        return;
+    }
+    if kind == AST_STMT_LET_TUPLE {
+        let lst = ast_lst(nd, stmt);
+        let llen = ast_llen(nd, stmt);
+        let mut i = 0;
+        while i < llen {
+            let nidx = ch[lst + i];
+            let name = format!("{}", ss[nidx]);
+            if !rw_is_bound(&*out, &name) {
+                out.push(name);
+            }
+            i += 1;
+        }
+        let v = ast_a(nd, stmt);
+        if v >= 0 {
+            rw_collect_bound_names_expr(nd, ch, ss, v, &mut *out);
+        }
+        return;
+    }
+    if kind == AST_STMT_RETURN {
+        let e = ast_a(nd, stmt);
+        if e >= 0 {
+            rw_collect_bound_names_expr(nd, ch, ss, e, &mut *out);
+        }
+        return;
+    }
+    if kind == AST_STMT_EXPR {
+        let e = ast_a(nd, stmt);
+        if e >= 0 {
+            rw_collect_bound_names_expr(nd, ch, ss, e, &mut *out);
+        }
+        return;
+    }
+    if kind == AST_STMT_ASSIGN {
+        let t = ast_a(nd, stmt);
+        if t >= 0 {
+            rw_collect_bound_names_expr(nd, ch, ss, t, &mut *out);
+        }
+        let v = ast_b(nd, stmt);
+        if v >= 0 {
+            rw_collect_bound_names_expr(nd, ch, ss, v, &mut *out);
+        }
+        return;
+    }
+}
+
+fn rw_collect_bound_names_expr(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, expr: i32, out: &mut Vec<String>) {
+    let kind = ast_kind(nd, expr);
+    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_LOOP {
+        let lst = ast_lst(nd, expr);
+        let llen = ast_llen(nd, expr);
+        rw_collect_bound_names_stmts(nd, ch, ss, lst, llen, &mut *out);
+        return;
+    }
+    if kind == AST_EXPR_IF {
+        let lst = ast_lst(nd, expr);
+        let llen = ast_llen(nd, expr);
+        rw_collect_bound_names_stmts(nd, ch, ss, lst, llen, &mut *out);
+        let els = ast_b(nd, expr);
+        if els >= 0 {
+            rw_collect_bound_names_expr(nd, ch, ss, els, &mut *out);
+        }
+        return;
+    }
+    if kind == AST_EXPR_WHILE {
+        let lst = ast_lst(nd, expr);
+        let llen = ast_llen(nd, expr);
+        rw_collect_bound_names_stmts(nd, ch, ss, lst, llen, &mut *out);
+        return;
+    }
+    if kind == AST_EXPR_FOR {
+        let var = rw_node_text(nd, ss, expr);
+        if !rw_is_bound(&*out, &var) {
+            out.push(var);
+        }
+        let lst = ast_lst(nd, expr);
+        let llen = ast_llen(nd, expr);
+        rw_collect_bound_names_stmts(nd, ch, ss, lst, llen, &mut *out);
+        return;
+    }
+    if kind == AST_EXPR_MATCH {
+        let lst = ast_lst(nd, expr);
+        let llen = ast_llen(nd, expr);
+        let mut i = 0;
+        while i < llen {
+            let pat = ch[lst + i];
+            let body = ch[lst + i + 1];
+            rw_collect_bound_names_pattern(nd, ch, ss, pat, &mut *out);
+            rw_collect_bound_names_expr(nd, ch, ss, body, &mut *out);
+            i += 2;
+        }
+        return;
+    }
+}
+
+fn rw_collect_bound_names_pattern(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, pat: i32, out: &mut Vec<String>) {
+    let kind = ast_kind(nd, pat);
+    if kind == AST_PAT_IDENT {
+        let name = rw_node_text(nd, ss, pat);
+        if !rw_is_bound(&*out, &name) {
+            out.push(name);
+        }
+        return;
+    }
+    if kind == AST_PAT_TUPLE {
+        let lst = ast_lst(nd, pat);
+        let llen = ast_llen(nd, pat);
+        let mut i = 0;
+        while i < llen {
+            rw_collect_bound_names_pattern(nd, ch, ss, ch[lst + i], &mut *out);
+            i += 1;
+        }
+        return;
+    }
+    if kind == AST_PAT_VARIANT {
+        let lst = ast_lst(nd, pat);
+        let llen = ast_llen(nd, pat);
+        let mut i = 0;
+        while i < llen {
+            rw_collect_bound_names_pattern(nd, ch, ss, ch[lst + i], &mut *out);
+            i += 1;
+        }
+        return;
+    }
+}
+
+// Rewrite one statement in place (Rust `rewrite_stmt`).
+fn rw_rewrite_stmt(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, stmt: i32, tp: &Vec<String>, rp: &Vec<i32>, rm: &Vec<String>, rn: &Vec<String>, rk: &Vec<i32>, ri: &Vec<String>, rd: &Vec<String>, sp: &Vec<i32>, sn: &Vec<String>, bp: &Vec<i32>, bn: &Vec<String>, g: &ResolveGraph, cpi: i32, cm: &str, cp: &str, bd: &mut Vec<String>, rw: &mut Vec<i32>, rwm: &mut Vec<String>) {
+    if rw[0] == 0 {
+        return;
+    }
+    let kind = ast_kind(&*nd, stmt);
+    if kind == AST_STMT_LET || kind == AST_STMT_LET_TUPLE {
+        let ty = ast_b(&*nd, stmt);
+        if ty >= 0 {
+            rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, ty, tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            if rw[0] == 0 {
+                return;
+            }
+        }
+        let v = ast_a(&*nd, stmt);
+        if v >= 0 {
+            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        }
+        return;
+    }
+    if kind == AST_STMT_RETURN {
+        let e = ast_a(&*nd, stmt);
+        if e >= 0 {
+            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, e, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        }
+        return;
+    }
+    if kind == AST_STMT_BREAK || kind == AST_STMT_CONTINUE {
+        return;
+    }
+    if kind == AST_STMT_EXPR {
+        let e = ast_a(&*nd, stmt);
+        if e >= 0 {
+            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, e, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        }
+        return;
+    }
+    if kind == AST_STMT_ASSIGN {
+        let t = ast_a(&*nd, stmt);
+        if t >= 0 {
+            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, t, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+            if rw[0] == 0 {
+                return;
+            }
+        }
+        let v = ast_b(&*nd, stmt);
+        if v >= 0 {
+            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        }
+        return;
+    }
+}
+
+fn rw_rewrite_stmts(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, start: i32, len: i32, tp: &Vec<String>, rp: &Vec<i32>, rm: &Vec<String>, rn: &Vec<String>, rk: &Vec<i32>, ri: &Vec<String>, rd: &Vec<String>, sp: &Vec<i32>, sn: &Vec<String>, bp: &Vec<i32>, bn: &Vec<String>, g: &ResolveGraph, cpi: i32, cm: &str, cp: &str, bd: &mut Vec<String>, rw: &mut Vec<i32>, rwm: &mut Vec<String>) {
+    let mut i = 0;
+    while i < len && rw[0] == 1 {
+        let stmt = ch[start + i];
+        rw_rewrite_stmt(&mut *nd, &mut *ch, &mut *ss, stmt, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        i += 1;
+    }
+}
+
+// Rewrite one expression in place (Rust `rewrite_expr`).
+fn rw_rewrite_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, expr: i32, tp: &Vec<String>, rp: &Vec<i32>, rm: &Vec<String>, rn: &Vec<String>, rk: &Vec<i32>, ri: &Vec<String>, rd: &Vec<String>, sp: &Vec<i32>, sn: &Vec<String>, bp: &Vec<i32>, bn: &Vec<String>, g: &ResolveGraph, cpi: i32, cm: &str, cp: &str, bd: &mut Vec<String>, rw: &mut Vec<i32>, rwm: &mut Vec<String>) {
+    if rw[0] == 0 {
+        return;
+    }
+    let kind = ast_kind(&*nd, expr);
+    if kind == AST_EXPR_INT || kind == AST_EXPR_FLOAT || kind == AST_EXPR_STR || kind == AST_EXPR_CHAR || kind == AST_EXPR_BOOL {
+        return;
+    }
+    if kind == AST_EXPR_IDENT {
+        let name = rw_node_text(&*nd, &*ss, expr);
+        if rw_is_bound(&*bd, &name) {
+            return;
+        }
+        let line = ast_line(&*nd, expr);
+        let col = ast_col(&*nd, expr);
+        if rw_contains(&name, "::") {
+            let segs = rw_split_path(&name);
+            let r = rw_lookup_qualified(&segs, 2, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            if rw[0] == 0 {
+                return;
+            }
+            if r.kind == 1 {
+                let internal = format!("{}", ri[r.idx]);
+                rw_set_text(&mut *nd, &mut *ss, expr, &internal);
+            } else if r.kind == 2 {
+                let variant = format!("{}", r.variant);
+                rw_set_text(&mut *nd, &mut *ss, expr, &variant);
+            }
+            return;
+        }
+        let lb = rw_lookup_bare(&name, 2, line, col, rp, rn, rk, ri, rd, cpi, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        if lb.0 == 1 {
+            let internal = format!("{}", ri[lb.1]);
+            rw_set_text(&mut *nd, &mut *ss, expr, &internal);
+        }
+        return;
+    }
+    if kind == AST_EXPR_BINARY {
+        let l = ast_a(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, l, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        let r = ast_b(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, r, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        return;
+    }
+    if kind == AST_EXPR_UNARY {
+        let e = ast_a(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, e, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        return;
+    }
+    if kind == AST_EXPR_CALL {
+        let callee = ast_a(&*nd, expr);
+        let lst = ast_lst(&*nd, expr);
+        let llen = ast_llen(&*nd, expr);
+        // `std::thread::spawn(worker, arg)`: the first argument
+        // is a function reference, not a value.
+        if ast_kind(&*nd, callee) == AST_EXPR_IDENT {
+            let cname = rw_node_text(&*nd, &*ss, callee);
+            if cname == "std::thread::spawn" {
+                let mut a = 0;
+                while a < llen && rw[0] == 1 {
+                    let arg = ch[lst + a];
+                    if a == 0 && ast_kind(&*nd, arg) == AST_EXPR_IDENT {
+                        let fname = rw_node_text(&*nd, &*ss, arg);
+                        let line = ast_line(&*nd, arg);
+                        let col = ast_col(&*nd, arg);
+                        let r = rw_resolve_fn_path(&fname, line, col, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+                        if rw[0] == 0 {
+                            return;
+                        }
+                        if r.0 {
+                            let resolved = format!("{}", r.1);
+                            rw_set_text(&mut *nd, &mut *ss, arg, &resolved);
+                        } else {
+                            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, arg, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+                        }
+                    } else {
+                        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, arg, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+                    }
+                    a += 1;
+                }
+                return;
+            }
+        }
+        // General call: resolve the callee, then the args.
+        if ast_kind(&*nd, callee) == AST_EXPR_IDENT {
+            let cname = rw_node_text(&*nd, &*ss, callee);
+            if !rw_contains(&cname, "!") {
+                let line = ast_line(&*nd, callee);
+                let col = ast_col(&*nd, callee);
+                let r = rw_resolve_fn_path(&cname, line, col, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+                if rw[0] == 0 {
+                    return;
+                }
+                if r.0 {
+                    let resolved = format!("{}", r.1);
+                    rw_set_text(&mut *nd, &mut *ss, callee, &resolved);
+                } else {
+                    rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, callee, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+                    if rw[0] == 0 {
+                        return;
+                    }
+                }
+            } else {
+                rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, callee, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+                if rw[0] == 0 {
+                    return;
+                }
+            }
+        } else if ast_kind(&*nd, callee) == AST_EXPR_FIELD {
+            let base = ast_a(&*nd, callee);
+            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, base, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+            if rw[0] == 0 {
+                return;
+            }
+            let mname = rw_node_text(&*nd, &*ss, callee);
+            let mut is_bim = false;
+            let mut b = 0;
+            while b < bp.len() {
+                if bp[b] == cpi && bn[b] == mname {
+                    is_bim = true;
+                }
+                b += 1;
+            }
+            if is_bim {
+                let mut renamed = format!("{}", mname);
+                renamed.push_str("__ferra_pkg_");
+                renamed.push_str(cp);
+                rw_set_text(&mut *nd, &mut *ss, callee, &renamed);
+            }
+        } else {
+            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, callee, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+            if rw[0] == 0 {
+                return;
+            }
+        }
+        let mut a = 0;
+        while a < llen && rw[0] == 1 {
+            let arg = ch[lst + a];
+            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, arg, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+            a += 1;
+        }
+        return;
+    }
+    if kind == AST_EXPR_INDEX {
+        let b = ast_a(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, b, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        let ix = ast_b(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, ix, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        return;
+    }
+    if kind == AST_EXPR_STRUCT {
+        let name = rw_node_text(&*nd, &*ss, expr);
+        let line = ast_line(&*nd, expr);
+        let col = ast_col(&*nd, expr);
+        let r = rw_resolve_type_path(&name, line, col, tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        if r.0 {
+            let internal = format!("{}", r.1);
+            rw_set_text(&mut *nd, &mut *ss, expr, &internal);
+        }
+        let lst = ast_lst(&*nd, expr);
+        let llen = ast_llen(&*nd, expr);
+        let mut i = 0;
+        while i < llen && rw[0] == 1 {
+            let v = ch[lst + i + 1];
+            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+            i += 2;
+        }
+        return;
+    }
+    if kind == AST_EXPR_FIELD {
+        let b = ast_a(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, b, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        return;
+    }
+    if kind == AST_EXPR_IF {
+        let cond = ast_a(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, cond, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        let lst = ast_lst(&*nd, expr);
+        let llen = ast_llen(&*nd, expr);
+        rw_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        let els = ast_b(&*nd, expr);
+        if els >= 0 {
+            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, els, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        }
+        return;
+    }
+    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_LOOP {
+        let lst = ast_lst(&*nd, expr);
+        let llen = ast_llen(&*nd, expr);
+        rw_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        return;
+    }
+    if kind == AST_EXPR_WHILE {
+        let cond = ast_a(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, cond, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        let lst = ast_lst(&*nd, expr);
+        let llen = ast_llen(&*nd, expr);
+        rw_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        return;
+    }
+    if kind == AST_EXPR_FOR {
+        let iter = ast_a(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, iter, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        let lst = ast_lst(&*nd, expr);
+        let llen = ast_llen(&*nd, expr);
+        rw_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        return;
+    }
+    if kind == AST_EXPR_MATCH {
+        let scrut = ast_a(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, scrut, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        let lst = ast_lst(&*nd, expr);
+        let llen = ast_llen(&*nd, expr);
+        let mut i = 0;
+        while i < llen && rw[0] == 1 {
+            let pat = ch[lst + i];
+            let body = ch[lst + i + 1];
+            rw_rewrite_pattern(&mut *nd, &mut *ch, &mut *ss, pat, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            if rw[0] == 0 {
+                return;
+            }
+            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, body, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+            i += 2;
+        }
+        return;
+    }
+    if kind == AST_EXPR_ARRAY || kind == AST_EXPR_TUPLE {
+        let lst = ast_lst(&*nd, expr);
+        let llen = ast_llen(&*nd, expr);
+        let mut i = 0;
+        while i < llen && rw[0] == 1 {
+            let e = ch[lst + i];
+            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, e, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+            i += 1;
+        }
+        return;
+    }
+    if kind == AST_EXPR_CAST {
+        let e = ast_a(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, e, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        let ty = ast_b(&*nd, expr);
+        rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, ty, tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+        return;
+    }
+    if kind == AST_EXPR_TRY {
+        let e = ast_a(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, e, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        return;
+    }
+    if kind == AST_EXPR_RANGE {
+        let s = ast_a(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, s, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        let e = ast_b(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, e, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        return;
+    }
+}
+
+// Rewrite one pattern in place (Rust `rewrite_pattern`).
+// Variant paths resolve with the Fn filter, exactly as in
+// Rust; other patterns only recurse.
+fn rw_rewrite_pattern(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, pat: i32, rp: &Vec<i32>, rm: &Vec<String>, rn: &Vec<String>, rk: &Vec<i32>, ri: &Vec<String>, rd: &Vec<String>, sp: &Vec<i32>, sn: &Vec<String>, g: &ResolveGraph, cpi: i32, cm: &str, cp: &str, rw: &mut Vec<i32>, rwm: &mut Vec<String>) {
+    if rw[0] == 0 {
+        return;
+    }
+    let kind = ast_kind(&*nd, pat);
+    if kind == AST_PAT_VARIANT {
+        let name = rw_node_text(&*nd, &*ss, pat);
+        if rw_contains(&name, "::") {
+            let segs = rw_split_path(&name);
+            let r = rw_lookup_qualified(&segs, 0, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            if rw[0] == 0 {
+                return;
+            }
+            if r.kind == 2 {
+                let variant = format!("{}", r.variant);
+                rw_set_text(&mut *nd, &mut *ss, pat, &variant);
+            } else if r.kind == 1 {
+                let internal = format!("{}", ri[r.idx]);
+                rw_set_text(&mut *nd, &mut *ss, pat, &internal);
+            }
+        }
+        let lst = ast_lst(&*nd, pat);
+        let llen = ast_llen(&*nd, pat);
+        let mut i = 0;
+        while i < llen && rw[0] == 1 {
+            let arg = ch[lst + i];
+            rw_rewrite_pattern(&mut *nd, &mut *ch, &mut *ss, arg, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            i += 1;
+        }
+        return;
+    }
+    if kind == AST_PAT_TUPLE {
+        let lst = ast_lst(&*nd, pat);
+        let llen = ast_llen(&*nd, pat);
+        let mut i = 0;
+        while i < llen && rw[0] == 1 {
+            let arg = ch[lst + i];
+            rw_rewrite_pattern(&mut *nd, &mut *ch, &mut *ss, arg, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            i += 1;
+        }
+        return;
+    }
+}
+
+// Rewrite one function/method item in place (Rust
+// `rewrite_fn`): rename it to `internal_name`, rewrite its
+// type-parameter bounds, parameter types, return type, and
+// body. Bound names (parameters + all `let`/`for`/match
+// bindings, collected BEFORE rewriting the body) and type
+// parameters (the fn's own) are fresh locals per call —
+// Ferra has no nested fn definitions, so nothing needs to be
+// saved and restored across calls.
+fn rw_rewrite_fn(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, fn_node: i32, internal_name: &str, rp: &Vec<i32>, rm: &Vec<String>, rn: &Vec<String>, rk: &Vec<i32>, ri: &Vec<String>, rd: &Vec<String>, sp: &Vec<i32>, sn: &Vec<String>, bp: &Vec<i32>, bn: &Vec<String>, g: &ResolveGraph, cpi: i32, cm: &str, cp: &str, rw: &mut Vec<i32>, rwm: &mut Vec<String>) {
+    if rw[0] == 0 {
+        return;
+    }
+    // Fresh bound names: parameters + collected body bindings.
+    let mut bd: Vec<String> = Vec::new();
+    let mut tp: Vec<String> = Vec::new();
+    let d = ast_d(&*nd, fn_node);
+    let i0 = ast_i0(&*nd, fn_node);
+    rw_collect_type_param_names(&*ch, &*ss, d, i0, &mut tp);
+    let lst = ast_lst(&*nd, fn_node);
+    let llen = ast_llen(&*nd, fn_node);
+    let mut p = 0;
+    while p < llen {
+        let nidx = ch[lst + p];
+        let pname = format!("{}", ss[nidx]);
+        if !rw_is_bound(&bd, &pname) {
+            bd.push(pname);
+        }
+        p += 2;
+    }
+    let bstart = ast_b(&*nd, fn_node);
+    let blen = ast_c(&*nd, fn_node);
+    rw_collect_bound_names_stmts(&*nd, &*ch, &*ss, bstart, blen, &mut bd);
+    // Rename.
+    rw_set_text(&mut *nd, &mut *ss, fn_node, internal_name);
+    // Type-parameter bounds.
+    rw_rewrite_bounds(&mut *nd, &mut *ch, &mut *ss, d, i0, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+    if rw[0] == 0 {
+        return;
+    }
+    // Parameter types.
+    let mut q = 0;
+    while q < llen && rw[0] == 1 {
+        let ty = ch[lst + q + 1];
+        rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, ty, &tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+        q += 2;
+    }
+    if rw[0] == 0 {
+        return;
+    }
+    // Return type.
+    let ret = ast_a(&*nd, fn_node);
+    if ret >= 0 {
+        rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, ret, &tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+    }
+    // Body.
+    rw_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, bstart, blen, &tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut bd, &mut *rw, &mut *rwm);
+}
+
+// The internal name of an item in the current file's module
+// (index lookup, falling back to `loader_mangle_name`, as in
+// Rust `rewrite_item`'s `rec_internal`).
+fn rw_item_internal(name: &str, rp: &Vec<i32>, rm: &Vec<String>, rn: &Vec<String>, ri: &Vec<String>, cpi: i32, cm: &str, cp: &str) -> String {
+    let mut i = 0;
+    while i < rn.len() {
+        if rp[i] == cpi && rm[i] == cm && rn[i] == name {
+            return format!("{}", ri[i]);
+        }
+        i += 1;
+    }
+    return loader_mangle_name(cp, cm, name);
+}
+
+// Rewrite one item in place (Rust `rewrite_item`).
+fn rw_rewrite_item(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, item: i32, file_is_main_root: i32, rp: &Vec<i32>, rm: &Vec<String>, rn: &Vec<String>, rk: &Vec<i32>, ri: &Vec<String>, rd: &Vec<String>, sp: &Vec<i32>, sn: &Vec<String>, bp: &Vec<i32>, bn: &Vec<String>, g: &ResolveGraph, cpi: i32, cm: &str, cp: &str, rw: &mut Vec<i32>, rwm: &mut Vec<String>) {
+    if rw[0] == 0 {
+        return;
+    }
+    let kind = ast_kind(&*nd, item);
+    if kind == AST_ITEM_FN {
+        let name = rw_node_text(&*nd, &*ss, item);
+        let mut internal: String;
+        if file_is_main_root == 1 && cm == "" && name == "main" {
+            internal = String::from("main");
+        } else {
+            internal = rw_item_internal(&name, rp, rm, rn, ri, cpi, cm, cp);
+        }
+        rw_rewrite_fn(&mut *nd, &mut *ch, &mut *ss, item, &internal, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+        return;
+    }
+    if kind == AST_ITEM_STRUCT {
+        let name = rw_node_text(&*nd, &*ss, item);
+        let internal = rw_item_internal(&name, rp, rm, rn, ri, cpi, cm, cp);
+        let mut tp: Vec<String> = Vec::new();
+        let d = ast_d(&*nd, item);
+        let i0 = ast_i0(&*nd, item);
+        rw_collect_type_param_names(&*ch, &*ss, d, i0, &mut tp);
+        rw_set_text(&mut *nd, &mut *ss, item, &internal);
+        let lst = ast_lst(&*nd, item);
+        let llen = ast_llen(&*nd, item);
+        let mut i = 0;
+        while i < llen && rw[0] == 1 {
+            let ty = ch[lst + i + 1];
+            rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, ty, &tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            i += 2;
+        }
+        return;
+    }
+    if kind == AST_ITEM_ENUM {
+        let name = rw_node_text(&*nd, &*ss, item);
+        let internal = rw_item_internal(&name, rp, rm, rn, ri, cpi, cm, cp);
+        let tp: Vec<String> = Vec::new();
+        rw_set_text(&mut *nd, &mut *ss, item, &internal);
+        let lst = ast_lst(&*nd, item);
+        let llen = ast_llen(&*nd, item);
+        let mut i = 0;
+        while i < llen && rw[0] == 1 {
+            let fstart = ch[lst + i + 1];
+            let flen = ch[lst + i + 2];
+            let mut m = 0;
+            while m < flen && rw[0] == 1 {
+                let ty = ch[fstart + m];
+                rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, ty, &tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+                m += 1;
+            }
+            i += 3;
+        }
+        return;
+    }
+    if kind == AST_ITEM_CONST {
+        let name = rw_node_text(&*nd, &*ss, item);
+        let internal = rw_item_internal(&name, rp, rm, rn, ri, cpi, cm, cp);
+        let tp: Vec<String> = Vec::new();
+        let mut bd: Vec<String> = Vec::new();
+        rw_set_text(&mut *nd, &mut *ss, item, &internal);
+        let ty = ast_b(&*nd, item);
+        if ty >= 0 {
+            rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, ty, &tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            if rw[0] == 0 {
+                return;
+            }
+        }
+        let v = ast_a(&*nd, item);
+        if v >= 0 {
+            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, &tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut bd, &mut *rw, &mut *rwm);
+        }
+        return;
+    }
+    if kind == AST_ITEM_TRAIT {
+        let name = rw_node_text(&*nd, &*ss, item);
+        let internal = rw_item_internal(&name, rp, rm, rn, ri, cpi, cm, cp);
+        let tp: Vec<String> = Vec::new();
+        rw_set_text(&mut *nd, &mut *ss, item, &internal);
+        // Trait methods: rewrite parameter and return types
+        // (never the names, never the bounds — Rust does not
+        // rewrite trait-method bounds).
+        let lst = ast_lst(&*nd, item);
+        let llen = ast_llen(&*nd, item);
+        let mut i = 0;
+        while i < llen && rw[0] == 1 {
+            let m = ch[lst + i];
+            let plst = ast_lst(&*nd, m);
+            let plen = ast_llen(&*nd, m);
+            let mut p = 0;
+            while p < plen && rw[0] == 1 {
+                let ty = ch[plst + p + 1];
+                rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, ty, &tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+                p += 2;
+            }
+            if rw[0] == 0 {
+                return;
+            }
+            let ret = ast_a(&*nd, m);
+            if ret >= 0 {
+                rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, ret, &tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+                if rw[0] == 0 {
+                    return;
+                }
+            }
+            i += 1;
+        }
+        return;
+    }
+    if kind == AST_ITEM_IMPL {
+        let tp: Vec<String> = Vec::new();
+        // Target type first (the builtin check reads the
+        // REWRITTEN target).
+        let target = ast_a(&*nd, item);
+        rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, target, &tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        // Trait name (text slot, -1 when inherent).
+        let tslot = ast_text(&*nd, item);
+        let has_trait = tslot >= 0;
+        if has_trait {
+            let tname = format!("{}", ss[tslot]);
+            let r = rw_resolve_trait_path(&tname, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            if rw[0] == 0 {
+                return;
+            }
+            if r.0 {
+                let internal = format!("{}", r.1);
+                rw_set_text(&mut *nd, &mut *ss, item, &internal);
+            }
+        }
+        // Inherent methods on builtin targets are renamed per
+        // package (`{method}__ferra_pkg_{pkg}`); trait methods
+        // are never renamed. The builtin check reads the
+        // rewritten target: a user type there is already
+        // mangled (`__ferra__...`).
+        let builtin_target = !has_trait && !rw_type_contains_mangled(&*nd, &*ch, &*ss, target);
+        let lst = ast_lst(&*nd, item);
+        let llen = ast_llen(&*nd, item);
+        let mut i = 0;
+        while i < llen && rw[0] == 1 {
+            let m = ch[lst + i];
+            let mname = rw_node_text(&*nd, &*ss, m);
+            let mut renamed: String;
+            if builtin_target {
+                let mut r2 = format!("{}", mname);
+                r2.push_str("__ferra_pkg_");
+                r2.push_str(cp);
+                renamed = r2;
+            } else {
+                renamed = mname;
+            }
+            rw_rewrite_fn(&mut *nd, &mut *ch, &mut *ss, m, &renamed, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            i += 1;
+        }
+        return;
+    }
+}
+
+// Rewrite every item of one parsed file in place (the P4
+// pass-2 step). `items` are the file's root item nodes;
+// `mod` items are skipped (the loader consumes them).
+// `file_is_main_root` is 1 for the root binary target's file.
+pub fn rw_rewrite_items(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, items: &Vec<i32>, file_is_main_root: i32, rp: &Vec<i32>, rm: &Vec<String>, rn: &Vec<String>, rk: &Vec<i32>, ri: &Vec<String>, rd: &Vec<String>, sp: &Vec<i32>, sn: &Vec<String>, bp: &Vec<i32>, bn: &Vec<String>, g: &ResolveGraph, cpi: i32, cm: &str, cp: &str, rw: &mut Vec<i32>, rwm: &mut Vec<String>) {
+    let mut i = 0;
+    while i < items.len() && rw[0] == 1 {
+        let item = items[i];
+        if ast_kind(&*nd, item) != AST_ITEM_MOD {
+            rw_rewrite_item(&mut *nd, &mut *ch, &mut *ss, item, file_is_main_root, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+        }
+        i += 1;
+    }
 }

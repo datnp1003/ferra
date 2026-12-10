@@ -86,6 +86,19 @@ pub fn emit_windows(prog: &IrProgram) -> Result<Vec<u8>, String> {
     e.finish(prog)
 }
 
+/// Emit a whole program as a complete Mach-O 64-bit file image
+/// (macOS x86-64 / Intel only, libSystem runtime). Same IR, same
+/// internal System V ABI — only the object format and the OS
+/// runtime differ (see WINDOWS-MACOS.md §2.5/§4.5). `ident` is the
+/// CodeDirectory identifier: the output file's stem (e.g. `fib`).
+/// Structural only: no macOS runner exists on the Linux build
+/// host, so execution is unverified (see WINDOWS-MACOS.md §7.5).
+pub fn emit_macos(prog: &IrProgram, ident: &str) -> Result<Vec<u8>, String> {
+    let mut e = Emitter::new_for(OsTarget::MacOS);
+    e.emit_program(prog);
+    e.finish_macos(prog, ident)
+}
+
 /// Compile target: the object format + OS runtime the direct
 /// emitter produces. The language, type checker, borrow checker
 /// and IR are identical on every target.
@@ -93,6 +106,7 @@ pub fn emit_windows(prog: &IrProgram) -> Result<Vec<u8>, String> {
 enum OsTarget {
     Linux,
     Windows,
+    MacOS,
 }
 
 /// Windows imports (fixed list, always emitted whole — see
@@ -121,6 +135,47 @@ const WIN_IMPORTS: &[(&str, &str)] = &[
     ("kernel32.dll", "WriteFile"),
     ("shell32.dll", "CommandLineToArgvW"),
 ];
+
+/// macOS imports (fixed list, always emitted whole — see
+/// WINDOWS-MACOS.md §4.5.1): plain libSystem names, in
+/// alphabetical order. The Mach-O writer adds the leading
+/// underscore (`_mmap`, …) in the lazy-bind stream and the
+/// symbol table. `dyld_stub_binder` is NOT in this list: it is
+/// bound non-lazily into the `__got` slot (see `write_macho`),
+/// and its bind-stream name carries no underscore.
+const MAC_IMPORTS: &[&str] = &[
+    "chmod",
+    "close",
+    "exit",
+    "mmap",
+    "munmap",
+    "open",
+    "pthread_attr_destroy",
+    "pthread_attr_init",
+    "pthread_attr_setstacksize",
+    "pthread_cond_broadcast",
+    "pthread_cond_init",
+    "pthread_cond_signal",
+    "pthread_cond_wait",
+    "pthread_create",
+    "pthread_exit",
+    "pthread_join",
+    "pthread_mutex_init",
+    "pthread_mutex_lock",
+    "pthread_mutex_unlock",
+    "read",
+    "write",
+];
+
+/// macOS constants (see WINDOWS-MACOS.md §2.5/§4.5).
+const MAC_TEXT_VADDR: u64 = 0x1_0000_0000;
+const MAC_PAGE: u64 = 0x1000;
+/// File offset (== offset from MAC_TEXT_VADDR) where `__text`
+/// starts: the 32-byte header + all load commands fit in the
+/// first page, so `__text` starts at 0x1000.
+const MAC_TEXT_OFF: u64 = 0x1000;
+/// `__PAGEZERO` reservation: 4 GiB, no file bytes.
+const MAC_PAGEZERO_SIZE: u64 = 0x1_0000_0000;
 
 /// PE32+ constants (see WINDOWS-MACOS.md §3.3/§5.2).
 const PE_IMAGE_BASE: u64 = 0x1400_0000_00;
@@ -187,6 +242,24 @@ impl Emitter {
     /// True on the Windows target (PE + Windows API runtime).
     fn is_windows(&self) -> bool {
         self.target == OsTarget::Windows
+    }
+
+    /// True on the macOS target (Mach-O + libSystem runtime).
+    fn is_macos(&self) -> bool {
+        self.target == OsTarget::MacOS
+    }
+
+    /// True when the channel wait is a condition-variable wait
+    /// with the box lock held across it (Windows SRWLOCK +
+    /// CONDITION_VARIABLE, macOS pthread mutex + pthread_cond_t).
+    /// On those targets the sequence counters at channel offsets
+    /// 56/64 are not incremented (the words hold condition
+    /// variables instead), and the send/recv waits resume at
+    /// `cs_check` / `cr_check`, not at the loop head (which
+    /// would re-lock). Linux uses futex waits and bumps the
+    /// counters instead (see WINDOWS-MACOS.md §4.5.3/§5.1).
+    fn uses_cond_wait(&self) -> bool {
+        self.is_windows() || self.is_macos()
     }
 
     // ---------- raw output ----------
@@ -476,6 +549,24 @@ impl Emitter {
         self.pop_reg(RBP); // pop %rbp
     }
 
+    /// `call <__stubs slot for _name>` (macOS, see
+    /// WINDOWS-MACOS.md §2.5.4/§5.3): a plain System V call —
+    /// no shadow space, no alignment shim, no `rbp`-repointing
+    /// prologue. The caller MUST have `%rsp % 16 == 0` before
+    /// this call (the ordinary System V rule): every macOS call
+    /// site in this file is audited for it, because a misaligned
+    /// stack is the classic silent macOS crash (SSE in libSystem
+    /// faults on a misaligned stack). At a runtime-helper entry
+    /// `%rsp % 16 == 8` (a return address was pushed), so a site
+    /// with no pushes since entry must push one word (or `sub
+    /// $8, %rsp`) first; a site after an odd number of pushes is
+    /// already aligned. `name` is the plain libSystem name
+    /// (`mmap`, not `_mmap`); the writer adds the underscore.
+    fn mac_call(&mut self, name: &str) {
+        self.b(0xE8);
+        self.fixup(Target::Import(name.to_string()));
+    }
+
     /// `mov %reg, disp(%rsp)` (64-bit store to a stack slot — a
     /// Win64 stack argument, or a scratch slot below the shadow
     /// space). `disp` must fit in a byte.
@@ -671,6 +762,21 @@ impl Emitter {
                 ".Lferra_chmod_err",
                 b"cannot set executable".as_slice(),
             ),
+            // v2.0 port (P0): the `Err` payloads of the three new
+            // std functions `create_dir_all` / `read_dir` /
+            // `current_dir`.
+            (
+                ".Lferra_mkdir_err",
+                b"cannot create directory".as_slice(),
+            ),
+            (
+                ".Lferra_readdir_err",
+                b"cannot read directory".as_slice(),
+            ),
+            (
+                ".Lferra_getcwd_err",
+                b"cannot get current directory".as_slice(),
+            ),
         ] {
             while self.rodata.len() % 8 != 0 {
                 self.rodata.push(0);
@@ -729,6 +835,98 @@ impl Emitter {
         let data_vaddr = text_vaddr + self.code.len() as u64;
         self.resolve_fixups(text_vaddr, data_vaddr, None)?;
         Ok(write_elf(&self.code, &self.rodata))
+    }
+
+    /// macOS finish: resolve fixups against the Mach-O layout
+    /// (`macho_layout`) and write the Mach-O file. `ident` is
+    /// the CodeDirectory identifier (the output file's stem).
+    fn finish_macos(mut self, prog: &IrProgram, ident: &str) -> Result<Vec<u8>, String> {
+        self.build_rodata(prog);
+        let layout = macho_layout(self.code.len(), self.rodata.len());
+        let main_off = *self
+            .syms
+            .get("main")
+            .ok_or_else(|| "internal error: unresolved code symbol `main`".to_string())?;
+        self.resolve_fixups_macos(&layout)?;
+        Ok(write_macho(
+            &self.code,
+            &self.rodata,
+            &layout,
+            main_off,
+            ident,
+        ))
+    }
+
+    /// Patch every rel32 fixup for the macOS target. Code and
+    /// local labels resolve against `__text` (as on Linux);
+    /// `.rodata` symbols resolve against `__const`, EXCEPT the
+    /// six writable quads at the rodata tail (`ferra_argc`,
+    /// `ferra_argv`, `ferra_freelist`, `ferra_freecount`,
+    /// `ferra_arena_cur`, `ferra_arena_end`), which live in
+    /// `__DATA.__data` after the 8-byte image-loader-cache word;
+    /// imports resolve to the `__stubs` slot for that symbol
+    /// (not an IAT slot as on Windows).
+    fn resolve_fixups_macos(&mut self, layout: &MachoLayout) -> Result<(), String> {
+        // The six writable quads are the last 48 bytes of the
+        // rodata buffer (`build_rodata` appends them last).
+        let quads_base = self.rodata.len() - 48;
+        for fx in &self.fixups {
+            let target = match &fx.target {
+                Target::Code(name) => match self.syms.get(name) {
+                    Some(&off) => layout.text_vaddr + off as u64,
+                    None => {
+                        return Err(format!(
+                            "internal error: unresolved code symbol `{name}` \
+                             (no such function — is `main` missing?)"
+                        ))
+                    }
+                },
+                Target::Data(name) => match self.data.get(name) {
+                    Some(&off) => {
+                        if off >= quads_base {
+                            layout.data_vaddr + 8 + (off - quads_base) as u64
+                        } else {
+                            layout.const_vaddr + off as u64
+                        }
+                    }
+                    None => {
+                        return Err(format!(
+                            "internal error: unresolved data symbol `{name}`"
+                        ))
+                    }
+                },
+                Target::Label(f, l) => match self.labels.get(&(*f, *l)) {
+                    Some(&off) => layout.text_vaddr + off as u64,
+                    None => {
+                        return Err(format!(
+                            "internal error: unresolved label L{l} in function {f}"
+                        ))
+                    }
+                },
+                Target::Local(name) => match self.locals.get(name) {
+                    Some(&off) => layout.text_vaddr + off as u64,
+                    None => {
+                        return Err(format!(
+                            "internal error: unresolved local label `{name}`"
+                        ))
+                    }
+                },
+                Target::Import(name) => match MAC_IMPORTS.iter().position(|n| *n == name) {
+                    Some(i) => layout.stubs_vaddr + (i * 6) as u64,
+                    None => {
+                        return Err(format!(
+                            "internal error: unresolved macOS import `{name}`"
+                        ))
+                    }
+                },
+            };
+            // rel32 is relative to the address just past the field.
+            let rel = target as i64 - (layout.text_vaddr + fx.pos as u64 + 4) as i64;
+            let rel32 = i32::try_from(rel)
+                .map_err(|_| "internal error: jump/call target out of range".to_string())?;
+            self.code[fx.pos..fx.pos + 4].copy_from_slice(&rel32.to_le_bytes());
+        }
+        Ok(())
     }
 
     /// Patch every rel32 fixup. `text_vaddr` / `data_vaddr` are the
@@ -818,6 +1016,13 @@ fn put_u16(out: &mut [u8], off: usize, v: u16) {
 
 fn put_u32(out: &mut [u8], off: usize, v: u32) {
     out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Big-endian u32 write: the Mach-O code signature (SuperBlob
+/// and CodeDirectory) is big-endian, unlike the rest of the
+/// Mach-O file (see WINDOWS-MACOS.md §2.5.6).
+fn put_u32_be(out: &mut [u8], off: usize, v: u32) {
+    out[off..off + 4].copy_from_slice(&v.to_be_bytes());
 }
 
 fn put_u64(out: &mut [u8], off: usize, v: u64) {
@@ -1063,6 +1268,689 @@ fn write_pe(
     out
 }
 
+// ---------- Mach-O writer (macOS x86-64) ----------
+
+/// Layout of a Mach-O file produced by `write_macho`, computed
+/// once from the code + rodata sizes so `resolve_fixups_macos`
+/// and `write_macho` agree on every address (see
+/// WINDOWS-MACOS.md §2.5.3/§5.3). `__text` starts at file
+/// offset 0x1000 (the header + load commands occupy the first
+/// page); `__DATA` follows at the next page boundary, then
+/// `__LINKEDIT`. All segment file offsets equal their vmaddr
+/// minus `MAC_TEXT_VADDR`, so a file offset inside `__TEXT`
+/// maps 1:1 onto `vmaddr - 0x100000000`.
+struct MachoLayout {
+    /// Virtual address of `__text` (== first code byte).
+    text_vaddr: u64,
+    /// Offset of `__stubs` within `__text` (== code length:
+    /// the stubs follow the code).
+    stubs_off: usize,
+    stubs_vaddr: u64,
+    /// Offset / address of `__stub_helper` within `__text`.
+    helper_off: usize,
+    helper_vaddr: u64,
+    /// Offset / address of `__const` within `__text`, and its
+    /// length (rodata without the 48-byte writable-quad tail,
+    /// which lives in `__DATA` instead).
+    const_off: usize,
+    const_vaddr: u64,
+    const_len: usize,
+    /// `__TEXT` segment file size (== vmsize), page-rounded.
+    text_filesz: u64,
+    /// File offset / virtual address of `__DATA`.
+    data_fileoff: u64,
+    data_vaddr: u64,
+    /// Address of the first `__la_symbol_ptr` slot.
+    la_vaddr: u64,
+    /// Address of the single `__got` slot (`dyld_stub_binder`).
+    got_vaddr: u64,
+    /// File offset / virtual address of `__LINKEDIT`.
+    linkedit_fileoff: u64,
+    linkedit_vaddr: u64,
+}
+
+fn macho_layout(code_len: usize, rodata_len: usize) -> MachoLayout {
+    let stubs_len = MAC_IMPORTS.len() * 6;
+    let helper_len = 15 + MAC_IMPORTS.len() * 10;
+    let const_len = rodata_len - 48;
+    let text_vaddr = MAC_TEXT_VADDR + MAC_TEXT_OFF;
+    let stubs_off = code_len;
+    let helper_off = stubs_off + stubs_len;
+    let const_off = helper_off + helper_len;
+    let text_filesz = align_up(MAC_TEXT_OFF + (const_off + const_len) as u64, MAC_PAGE);
+    let data_fileoff = text_filesz;
+    let data_vaddr = MAC_TEXT_VADDR + data_fileoff;
+    MachoLayout {
+        text_vaddr,
+        stubs_off,
+        stubs_vaddr: text_vaddr + stubs_off as u64,
+        helper_off,
+        helper_vaddr: text_vaddr + helper_off as u64,
+        const_off,
+        const_vaddr: text_vaddr + const_off as u64,
+        const_len,
+        text_filesz,
+        data_fileoff,
+        data_vaddr,
+        // `__data` is 56 bytes (8-byte image-loader-cache word
+        // + the 48 writable quads), so the lazy pointers start
+        // at data + 56 and the single `__got` slot at data + 224.
+        la_vaddr: data_vaddr + 56,
+        got_vaddr: data_vaddr + 224,
+        linkedit_fileoff: data_fileoff + MAC_PAGE,
+        linkedit_vaddr: MAC_TEXT_VADDR + data_fileoff + MAC_PAGE,
+    }
+}
+
+/// Append `v` as an unsigned LEB128 to `out`.
+fn uleb(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+/// SHA-256 (FIPS 180-4), hand-written: the standard library has
+/// no hash function, and Ferra takes no crates. Used only for
+/// the Mach-O CodeDirectory page hashes (`write_macho`).
+/// Tested against the FIPS vectors in `tests::sha256_vectors`.
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bitlen = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+/// Write one 80-byte `section_64` into `out` at `at`.
+#[allow(clippy::too_many_arguments)]
+fn put_section(
+    out: &mut [u8],
+    at: usize,
+    sectname: &str,
+    segname: &str,
+    addr: u64,
+    size: u64,
+    offset: u64,
+    align: u32,
+    flags: u32,
+    reserved1: u32,
+    reserved2: u32,
+) {
+    out[at..at + 16].copy_from_slice(&{
+        let mut b = [0u8; 16];
+        b[..sectname.len()].copy_from_slice(sectname.as_bytes());
+        b
+    });
+    out[at + 16..at + 32].copy_from_slice(&{
+        let mut b = [0u8; 16];
+        b[..segname.len()].copy_from_slice(segname.as_bytes());
+        b
+    });
+    put_u64(out, at + 32, addr);
+    put_u64(out, at + 40, size);
+    put_u32(out, at + 48, offset as u32);
+    put_u32(out, at + 52, align);
+    put_u32(out, at + 56, 0); // reloff
+    put_u32(out, at + 60, 0); // nreloc
+    put_u32(out, at + 64, flags);
+    put_u32(out, at + 68, reserved1);
+    put_u32(out, at + 72, reserved2);
+    put_u32(out, at + 76, 0); // reserved3
+}
+
+/// Build the minimal export trie containing exactly `_main` at
+/// `main_vaddr` (see WINDOWS-MACOS.md §2.5.4): root node with
+/// one child, the child node with a terminal entry (flags 0 =
+/// EXPORT_SYMBOL_FLAGS_KIND_REGULAR, address = main's vmaddr).
+fn build_export_trie(main_vaddr: u64) -> Vec<u8> {
+    let mut addr = Vec::new();
+    uleb(main_vaddr, &mut addr);
+    let terminal_size = 1 + addr.len(); // flags ULEB + address ULEB
+    // Root node: [terminal_size=0][nchildren=1]["_main\0"]
+    // [child_off]. The child node starts right after it, at
+    // offset 2 + 6 + 1 = 9 (the offset fits in one ULEB byte).
+    let child_off = 9usize;
+    let mut trie = vec![0u8, 1u8];
+    trie.extend_from_slice(b"_main\0");
+    uleb(child_off as u64, &mut trie);
+    debug_assert_eq!(trie.len(), child_off);
+    uleb(terminal_size as u64, &mut trie);
+    trie.push(0); // flags
+    trie.extend_from_slice(&addr);
+    trie.push(0); // nchildren
+    trie
+}
+
+/// Mach-O 64-bit header + load commands + segments for the
+/// macOS target (see WINDOWS-MACOS.md §2.5). `main_off` is the
+/// offset of `main` in `code` (for the `_main` export and
+/// symtab entry); `ident` is the CodeDirectory identifier
+/// (the output file's stem). The code signature is computed
+/// last, after every other byte is final (§2.5.6).
+fn write_macho(
+    code: &[u8],
+    rodata: &[u8],
+    layout: &MachoLayout,
+    main_off: usize,
+    ident: &str,
+) -> Vec<u8> {
+    let main_vaddr = layout.text_vaddr + main_off as u64;
+    let n_imports = MAC_IMPORTS.len();
+    // --- dyld info streams (in __LINKEDIT, in this order) ---
+    // Rebase: one REBASE_TYPE_POINTER entry per __la_symbol_ptr
+    // slot — each slot initially holds an absolute address (its
+    // __stub_helper entry), so dyld must add the ASLR slide.
+    // Segment indices are 0-based over the LC_SEGMENT_64s in
+    // file order (__PAGEZERO=0, __TEXT=1, __DATA=2, __LINKEDIT=3).
+    let mut rebase = vec![0x11u8]; // REBASE_OPCODE_SET_TYPE_IMM(1)
+    rebase.push(0x20); // REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB
+    uleb(2, &mut rebase); // __DATA
+    uleb(56, &mut rebase); // offset of the first lazy-pointer slot
+    rebase.push(0x60); // REBASE_OPCODE_DO_REBASE_ULEB_TIMES
+    uleb(n_imports as u64, &mut rebase);
+    rebase.push(0x00); // REBASE_OPCODE_DONE
+    // Bind: NOT empty — the single `__got` slot holds
+    // `dyld_stub_binder`, bound non-lazily at load time from
+    // libSystem (ordinal 1). The bind-stream name carries no
+    // leading underscore (see WINDOWS-MACOS.md §2.5.4).
+    let mut bind = vec![0x70u8]; // BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB
+    uleb(2, &mut bind); // __DATA
+    uleb(224, &mut bind); // offset of the __got slot
+    bind.push(0x11); // BIND_OPCODE_SET_DYLIB_ORDINAL_IMM(1)
+    bind.push(0x40); // BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM(0)
+    bind.extend_from_slice(b"dyld_stub_binder\0");
+    bind.push(0x90); // BIND_OPCODE_DO_BIND
+    bind.push(0x00); // BIND_OPCODE_DONE
+    // Weak bind: empty (DONE only). No weak imports.
+    let weak_bind = vec![0x00u8];
+    // Lazy bind: one DONE-terminated block per import, in the
+    // same order as the __stubs / __la_symbol_ptr slots.
+    // Record each block's byte offset from lazy_bind_off: the
+    // __stub_helper entry for that import pushes it.
+    let mut lazy_bind = Vec::new();
+    let mut lazy_offs = Vec::new();
+    for (i, name) in MAC_IMPORTS.iter().enumerate() {
+        lazy_offs.push(lazy_bind.len());
+        lazy_bind.push(0x70); // BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB
+        uleb(2, &mut lazy_bind); // __DATA
+        uleb((56 + i * 8) as u64, &mut lazy_bind); // this slot's offset
+        lazy_bind.push(0x11); // BIND_OPCODE_SET_DYLIB_ORDINAL_IMM(1)
+        lazy_bind.push(0x40); // BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM(0)
+        lazy_bind.extend_from_slice(format!("_{name}\0").as_bytes());
+        lazy_bind.push(0x90); // BIND_OPCODE_DO_BIND
+        lazy_bind.push(0x00); // BIND_OPCODE_DONE
+    }
+    // Export trie: exactly `_main`.
+    let export = build_export_trie(main_vaddr);
+    // --- symbol table + string table ---
+    // Entries, in order: `_main` (defined), one undefined entry
+    // per import (underscored name), `dyld_stub_binder`
+    // (undefined, no underscore — matching the bind stream).
+    let mut strtab = vec![0u8];
+    let mut str_offs: Vec<u32> = Vec::new();
+    str_offs.push(strtab.len() as u32);
+    strtab.extend_from_slice(b"_main\0");
+    for name in MAC_IMPORTS {
+        str_offs.push(strtab.len() as u32);
+        strtab.extend_from_slice(format!("_{name}\0").as_bytes());
+    }
+    str_offs.push(strtab.len() as u32);
+    strtab.extend_from_slice(b"dyld_stub_binder\0");
+    let nsyms = (1 + n_imports + 1) as u32;
+    let mut symtab = Vec::with_capacity(nsyms as usize * 16);
+    let mut nlist = |strx: u32, n_type: u8, n_sect: u8, n_desc: u16, n_value: u64| {
+        symtab.extend_from_slice(&strx.to_le_bytes());
+        symtab.push(n_type);
+        symtab.push(n_sect);
+        symtab.extend_from_slice(&n_desc.to_le_bytes());
+        symtab.extend_from_slice(&n_value.to_le_bytes());
+    };
+    nlist(str_offs[0], 0x0F, 1, 0, main_vaddr); // _main: N_SECT|N_EXT, __text
+    for i in 0..n_imports {
+        // Undefined, library ordinal 1, REFERENCE_FLAG_UNDEFINED_LAZY.
+        nlist(str_offs[1 + i], 0x01, 0, (1 << 8) | 0x01, 0);
+    }
+    // dyld_stub_binder: undefined, ordinal 1, UNDEFINED_NON_LAZY.
+    nlist(str_offs[1 + n_imports], 0x01, 0, (1 << 8) | 0x00, 0);
+    // --- indirect symbol table ---
+    // Stubs then lazy pointers (symtab indices 1..=21, in import
+    // order), then the __got entry (symtab index 22).
+    let mut indirect = Vec::with_capacity((2 * n_imports + 1) * 4);
+    for i in 1..=n_imports as u32 {
+        indirect.extend_from_slice(&i.to_le_bytes());
+    }
+    for i in 1..=n_imports as u32 {
+        indirect.extend_from_slice(&i.to_le_bytes());
+    }
+    indirect.extend_from_slice(&(1 + n_imports as u32).to_le_bytes());
+    // --- __LINKEDIT layout (before the signature) ---
+    let le = layout.linkedit_fileoff;
+    let rebase_off = le;
+    let bind_off = rebase_off + rebase.len() as u64;
+    let weak_off = bind_off + bind.len() as u64;
+    let lazy_off = weak_off + weak_bind.len() as u64;
+    let export_off = lazy_off + lazy_bind.len() as u64;
+    let symoff = export_off + export.len() as u64;
+    let stroff = symoff + symtab.len() as u64;
+    let indirect_off = stroff + strtab.len() as u64;
+    let sig_off = align_up(indirect_off + indirect.len() as u64, 16);
+    let code_limit = sig_off;
+    let n_code_slots = code_limit.div_ceil(4096) as u32;
+    let ident = if ident.is_empty() { "ferra" } else { ident };
+    let cd_len = 52 + 32 * n_code_slots as usize + ident.len() + 1;
+    let sig_len = align_up(20 + cd_len as u64, 16);
+    let total = sig_off + sig_len;
+    let linkedit_filesz = total - le;
+    let linkedit_vmsize = align_up(linkedit_filesz, MAC_PAGE);
+    // --- load commands (12, in the §2.5.2 order) ---
+    let mut cmds = Vec::new();
+    let mut seg = |cmds: &mut Vec<u8>, name: &str, vmaddr: u64, vmsize: u64, fileoff: u64,
+                   filesize: u64, maxprot: u32, initprot: u32, nsects: u32| {
+        let at = cmds.len();
+        // The segment command is 72 bytes, followed immediately by
+        // one 80-byte section_64 per section.
+        cmds.resize(at + 72 + nsects as usize * 80, 0);
+        put_u32(cmds, at, 0x19); // LC_SEGMENT_64
+        put_u32(cmds, at + 4, 72 + nsects * 80);
+        cmds[at + 8..at + 8 + name.len()].copy_from_slice(name.as_bytes());
+        put_u64(cmds, at + 24, vmaddr);
+        put_u64(cmds, at + 32, vmsize);
+        put_u64(cmds, at + 40, fileoff);
+        put_u64(cmds, at + 48, filesize);
+        put_u32(cmds, at + 56, maxprot);
+        put_u32(cmds, at + 60, initprot);
+        put_u32(cmds, at + 64, nsects);
+        put_u32(cmds, at + 68, 0);
+    };
+    seg(&mut cmds, "__PAGEZERO", 0, MAC_PAGEZERO_SIZE, 0, 0, 0, 0, 0);
+    let text_at = cmds.len();
+    seg(
+        &mut cmds,
+        "__TEXT",
+        MAC_TEXT_VADDR,
+        layout.text_filesz,
+        0,
+        layout.text_filesz,
+        5,
+        5,
+        4,
+    );
+    put_section(
+        &mut cmds,
+        text_at + 72,
+        "__text",
+        "__TEXT",
+        layout.text_vaddr,
+        code.len() as u64,
+        MAC_TEXT_OFF,
+        4,
+        0x80000400,
+        0,
+        0,
+    );
+    put_section(
+        &mut cmds,
+        text_at + 72 + 80,
+        "__stubs",
+        "__TEXT",
+        layout.stubs_vaddr,
+        (n_imports * 6) as u64,
+        MAC_TEXT_OFF + layout.stubs_off as u64,
+        1,
+        0x80000408, // S_SYMBOL_STUBS | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+        6,          // reserved1: stub size
+        n_imports as u32, // reserved2: stub count
+    );
+    put_section(
+        &mut cmds,
+        text_at + 72 + 160,
+        "__stub_helper",
+        "__TEXT",
+        layout.helper_vaddr,
+        (15 + n_imports * 10) as u64,
+        MAC_TEXT_OFF + layout.helper_off as u64,
+        2,
+        0,
+        0,
+        0,
+    );
+    put_section(
+        &mut cmds,
+        text_at + 72 + 240,
+        "__const",
+        "__TEXT",
+        layout.const_vaddr,
+        layout.const_len as u64,
+        MAC_TEXT_OFF + layout.const_off as u64,
+        3,
+        0,
+        0,
+        0,
+    );
+    let data_at = cmds.len();
+    seg(
+        &mut cmds,
+        "__DATA",
+        layout.data_vaddr,
+        MAC_PAGE,
+        layout.data_fileoff,
+        MAC_PAGE,
+        3,
+        3,
+        3,
+    );
+    put_section(
+        &mut cmds,
+        data_at + 72,
+        "__data",
+        "__DATA",
+        layout.data_vaddr,
+        56,
+        layout.data_fileoff,
+        3,
+        0,
+        0,
+        0,
+    );
+    put_section(
+        &mut cmds,
+        data_at + 72 + 80,
+        "__la_symbol_ptr",
+        "__DATA",
+        layout.la_vaddr,
+        (n_imports * 8) as u64,
+        layout.data_fileoff + 56,
+        3,
+        0x7, // S_LAZY_SYMBOL_POINTERS
+        n_imports as u32, // reserved1: first indirect-symbol index
+        0,
+    );
+    put_section(
+        &mut cmds,
+        data_at + 72 + 160,
+        "__got",
+        "__DATA",
+        layout.got_vaddr,
+        8,
+        layout.data_fileoff + 224,
+        3,
+        0x6, // S_NON_LAZY_SYMBOL_POINTERS
+        (2 * n_imports) as u32, // reserved1: first indirect-symbol index
+        0,
+    );
+    seg(
+        &mut cmds,
+        "__LINKEDIT",
+        layout.linkedit_vaddr,
+        linkedit_vmsize,
+        layout.linkedit_fileoff,
+        linkedit_filesz,
+        7,
+        1,
+        0,
+    );
+    let mut lc = |cmds: &mut Vec<u8>, cmd: u32, size: u32| {
+        let at = cmds.len();
+        cmds.resize(at + size as usize, 0);
+        put_u32(cmds, at, cmd);
+        put_u32(cmds, at + 4, size);
+        at
+    };
+    let at = lc(&mut cmds, 0x80000022, 48); // LC_DYLD_INFO_ONLY
+    put_u32(&mut cmds, at + 8, rebase_off as u32);
+    put_u32(&mut cmds, at + 12, rebase.len() as u32);
+    put_u32(&mut cmds, at + 16, bind_off as u32);
+    put_u32(&mut cmds, at + 20, bind.len() as u32);
+    put_u32(&mut cmds, at + 24, weak_off as u32);
+    put_u32(&mut cmds, at + 28, weak_bind.len() as u32);
+    put_u32(&mut cmds, at + 32, lazy_off as u32);
+    put_u32(&mut cmds, at + 36, lazy_bind.len() as u32);
+    put_u32(&mut cmds, at + 40, export_off as u32);
+    put_u32(&mut cmds, at + 44, export.len() as u32);
+    let at = lc(&mut cmds, 0x2, 24); // LC_SYMTAB
+    put_u32(&mut cmds, at + 8, symoff as u32);
+    put_u32(&mut cmds, at + 12, nsyms);
+    put_u32(&mut cmds, at + 16, stroff as u32);
+    put_u32(&mut cmds, at + 20, strtab.len() as u32);
+    let at = lc(&mut cmds, 0xb, 80); // LC_DYSYMTAB
+    put_u32(&mut cmds, at + 8, 0); // ilocalsym
+    put_u32(&mut cmds, at + 12, 0); // nlocalsym
+    put_u32(&mut cmds, at + 16, 0); // iextdefsym
+    put_u32(&mut cmds, at + 20, 1); // nextdefsym (_main)
+    put_u32(&mut cmds, at + 24, 1); // iundefsym
+    put_u32(&mut cmds, at + 28, (n_imports + 1) as u32); // nundefsym
+    put_u32(&mut cmds, at + 32, 0); // tocoff
+    put_u32(&mut cmds, at + 36, 0); // ntoc
+    put_u32(&mut cmds, at + 40, 0); // modtaboff
+    put_u32(&mut cmds, at + 44, 0); // nmodtab
+    put_u32(&mut cmds, at + 48, 0); // extrefsymoff
+    put_u32(&mut cmds, at + 52, 0); // nextrefsyms
+    put_u32(&mut cmds, at + 56, indirect_off as u32);
+    // nindirectsyms is the ENTRY count (43), not the byte length.
+    put_u32(&mut cmds, at + 60, (2 * n_imports + 1) as u32);
+    put_u32(&mut cmds, at + 64, 0); // extreloff
+    put_u32(&mut cmds, at + 68, 0); // nextrel
+    put_u32(&mut cmds, at + 72, 0); // locreloff
+    put_u32(&mut cmds, at + 76, 0); // nlocrel
+    let at = lc(&mut cmds, 0xe, 32); // LC_LOAD_DYLINKER
+    put_u32(&mut cmds, at + 8, 12);
+    cmds[at + 12..at + 12 + 14].copy_from_slice(b"/usr/lib/dyld\0");
+    let at = lc(&mut cmds, 0xc, 56); // LC_LOAD_DYLIB
+    put_u32(&mut cmds, at + 8, 24);
+    put_u32(&mut cmds, at + 12, 0); // timestamp
+    put_u32(&mut cmds, at + 16, 0); // current_version
+    put_u32(&mut cmds, at + 20, 0); // compatibility_version
+    cmds[at + 24..at + 24 + 27].copy_from_slice(b"/usr/lib/libSystem.B.dylib\0");
+    let at = lc(&mut cmds, 0x24, 16); // LC_VERSION_MIN_MACOSX
+    put_u32(&mut cmds, at + 8, 0x000A0D00); // version 10.13
+    put_u32(&mut cmds, at + 12, 0); // sdk
+    let at = lc(&mut cmds, 0x80000028, 24); // LC_MAIN
+    put_u64(&mut cmds, at + 8, MAC_TEXT_OFF); // entryoff: first byte of __text
+    put_u64(&mut cmds, at + 16, 0); // stacksize
+    let at = lc(&mut cmds, 0x1d, 16); // LC_CODE_SIGNATURE
+    put_u32(&mut cmds, at + 8, sig_off as u32);
+    put_u32(&mut cmds, at + 12, sig_len as u32);
+    // --- assemble the file ---
+    let mut out = vec![0u8; total as usize];
+    put_u32(&mut out, 0, 0xFEEDFACF); // MH_MAGIC_64
+    put_u32(&mut out, 4, 0x01000007); // CPU_TYPE_X86_64
+    put_u32(&mut out, 8, 3); // CPU_SUBTYPE_X86_64_ALL
+    put_u32(&mut out, 12, 2); // MH_EXECUTE
+    put_u32(&mut out, 16, 12); // ncmds
+    put_u32(&mut out, 20, cmds.len() as u32); // sizeofcmds
+    put_u32(
+        &mut out,
+        24,
+        0x1 | 0x4 | 0x80 | 0x200000, // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+    );
+    put_u32(&mut out, 28, 0); // reserved
+    out[32..32 + cmds.len()].copy_from_slice(&cmds);
+    // __text: the emitted code.
+    let text_base = MAC_TEXT_OFF as usize;
+    out[text_base..text_base + code.len()].copy_from_slice(code);
+    // __stubs: one 6-byte `jmp *slot(%rip)` per import.
+    for i in 0..n_imports {
+        let at = text_base + layout.stubs_off + i * 6;
+        let stub_vaddr = layout.stubs_vaddr + (i * 6) as u64;
+        let slot_vaddr = layout.la_vaddr + (i * 8) as u64;
+        out[at] = 0xFF;
+        out[at + 1] = 0x25;
+        let rel = slot_vaddr as i64 - (stub_vaddr + 6) as i64;
+        out[at + 2..at + 6].copy_from_slice(&(rel as i32).to_le_bytes());
+    }
+    // __stub_helper: a 15-byte shared header, then one 10-byte
+    // entry per import (`push $lazy_bind_offset; jmp header`).
+    // Header: `lea imageLoaderCache(%rip), %r11` (the cache word
+    // is the first quad of __data), `push %r11`,
+    // `jmp *__got_slot(%rip)` (dyld_stub_binder, bound at load).
+    let hbase = text_base + layout.helper_off;
+    out[hbase] = 0x4C;
+    out[hbase + 1] = 0x8D;
+    out[hbase + 2] = 0x1D;
+    let rel = layout.data_vaddr as i64 - (layout.helper_vaddr + 7) as i64;
+    out[hbase + 3..hbase + 7].copy_from_slice(&(rel as i32).to_le_bytes());
+    out[hbase + 7] = 0x41; // push %r11
+    out[hbase + 8] = 0x53;
+    out[hbase + 9] = 0xFF;
+    out[hbase + 10] = 0x25;
+    let rel = layout.got_vaddr as i64 - (layout.helper_vaddr + 15) as i64;
+    out[hbase + 11..hbase + 15].copy_from_slice(&(rel as i32).to_le_bytes());
+    for i in 0..n_imports {
+        let at = hbase + 15 + i * 10;
+        let entry_vaddr = layout.helper_vaddr + 15 + (i * 10) as u64;
+        out[at] = 0x68; // push $imm32 (the lazy-bind offset)
+        out[at + 1..at + 5].copy_from_slice(&(lazy_offs[i] as u32).to_le_bytes());
+        out[at + 5] = 0xE9; // jmp header
+        let rel = layout.helper_vaddr as i64 - (entry_vaddr + 10) as i64;
+        out[at + 6..at + 10].copy_from_slice(&(rel as i32).to_le_bytes());
+    }
+    // __const: rodata without the writable-quad tail.
+    out[text_base + layout.const_off..text_base + layout.const_off + layout.const_len]
+        .copy_from_slice(&rodata[..layout.const_len]);
+    // __data: the image-loader-cache word (zero; dyld fills it
+    // in) followed by the 48 writable quads (the rodata tail).
+    let dbase = layout.data_fileoff as usize;
+    out[dbase + 8..dbase + 56].copy_from_slice(&rodata[rodata.len() - 48..]);
+    // __la_symbol_ptr: each slot initially points at its
+    // __stub_helper entry (dyld rebases these at load time,
+    // then patches them with the bound address on first call).
+    for i in 0..n_imports {
+        let at = dbase + 56 + i * 8;
+        let v = layout.helper_vaddr + 15 + (i * 10) as u64;
+        out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    // __got: zero — dyld binds dyld_stub_binder here at load time.
+    // __LINKEDIT streams and tables.
+    out[rebase_off as usize..rebase_off as usize + rebase.len()].copy_from_slice(&rebase);
+    out[bind_off as usize..bind_off as usize + bind.len()].copy_from_slice(&bind);
+    out[weak_off as usize..weak_off as usize + weak_bind.len()].copy_from_slice(&weak_bind);
+    out[lazy_off as usize..lazy_off as usize + lazy_bind.len()].copy_from_slice(&lazy_bind);
+    out[export_off as usize..export_off as usize + export.len()].copy_from_slice(&export);
+    out[symoff as usize..symoff as usize + symtab.len()].copy_from_slice(&symtab);
+    out[stroff as usize..stroff as usize + strtab.len()].copy_from_slice(&strtab);
+    out[indirect_off as usize..indirect_off as usize + indirect.len()]
+        .copy_from_slice(&indirect);
+    // --- code signature (last: the hashes cover [0..codeLimit)) ---
+    // SuperBlob (magic 0xFADE0CC0, length, count=1, one index
+    // entry {type 0, offset 20}) containing a single
+    // CodeDirectory (magic 0xFADE0C02, SHA-256, page size 4096,
+    // flags CS_ADHOC, identifier = the output file's stem).
+    // Version 0x20200: scatterOffset and teamOffset are present
+    // (both 0); the 0x20300/0x20400 fields are not.
+    let mut cd = vec![0u8; cd_len];
+    let hash_off = 52usize;
+    let ident_off = hash_off + 32 * n_code_slots as usize;
+    put_u32_be(&mut cd, 0, 0xFADE0C02);
+    put_u32_be(&mut cd, 4, cd_len as u32);
+    put_u32_be(&mut cd, 8, 0x20200);
+    put_u32_be(&mut cd, 12, 0x2); // CS_ADHOC
+    put_u32_be(&mut cd, 16, hash_off as u32);
+    put_u32_be(&mut cd, 20, ident_off as u32);
+    put_u32_be(&mut cd, 24, 0); // nSpecialSlots
+    put_u32_be(&mut cd, 28, n_code_slots);
+    put_u32_be(&mut cd, 32, code_limit as u32);
+    cd[36] = 32; // hashSize
+    cd[37] = 2; // hashType: SHA-256
+    cd[38] = 0; // platform
+    cd[39] = 12; // pageSize: 1 << 12 = 4096
+    put_u32_be(&mut cd, 40, 0); // spare2
+    put_u32_be(&mut cd, 44, 0); // scatterOffset
+    put_u32_be(&mut cd, 48, 0); // teamOffset
+    for p in 0..n_code_slots as usize {
+        let start = p * 4096;
+        let end = (start + 4096).min(code_limit as usize);
+        let hash = sha256(&out[start..end]);
+        cd[hash_off + p * 32..hash_off + (p + 1) * 32].copy_from_slice(&hash);
+    }
+    cd[ident_off..ident_off + ident.len()].copy_from_slice(ident.as_bytes());
+    let mut sig = vec![0u8; sig_len as usize];
+    put_u32_be(&mut sig, 0, 0xFADE0CC0);
+    put_u32_be(&mut sig, 4, sig_len as u32);
+    put_u32_be(&mut sig, 8, 1);
+    put_u32_be(&mut sig, 12, 0); // type: CSSLOT_CODEDIRECTORY
+    // The single CodeDirectory starts right after the 20-byte
+    // SuperBlob header (12 bytes + one 8-byte index entry).
+    put_u32_be(&mut sig, 16, 20); // offset
+    sig[20..20 + cd_len].copy_from_slice(&cd);
+    out[sig_off as usize..sig_off as usize + sig_len as usize].copy_from_slice(&sig);
+    out
+}
+
 // ---------- program emission (mirrors codegen.rs) ----------
 
 impl Emitter {
@@ -1077,6 +1965,35 @@ impl Emitter {
             self.call_sym("main");
             self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi (exit code)
             self.call_sym("ferra_exit"); // ExitProcess: never returns
+            for (i, f) in prog.fns.iter().enumerate() {
+                self.emit_fn(prog, i, f);
+            }
+            self.emit_runtime();
+            return;
+        }
+        if self.is_macos() {
+            // LC_MAIN entry point (first bytes of __text; see
+            // WINDOWS-MACOS.md §4.6): dyld enters with
+            // rdi=argc, rsi=argv, rdx=envp, rcx=apple, and rsp
+            // 16-byte MISALIGNED (rsp%16==8 — dyld pushes one
+            // word for the return address) — verified against
+            // dyld's `dyldStartup.s`. So `push %rbp` first: it
+            // both saves rbp and restores 16-byte alignment for
+            // every call below. Then save argc/argv for
+            // `std::env::args()`, call main, exit with its return
+            // value. The stack is then aligned at every call:
+            // after the push, rsp%16==0, so a `call` leaves the
+            // callee entry at rsp%16==8 as System V expects.
+            self.sym("ferra_macos_entry");
+            self.b(0x55); // push %rbp
+            self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax (argc)
+            self.store_rip(RAX, "ferra_argc");
+            self.rr(&[0x89], RSI, RAX); // mov %rsi, %rax (argv)
+            self.store_rip(RAX, "ferra_argv");
+            self.call_sym("ferra_init_args");
+            self.call_sym("main");
+            self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi (exit code)
+            self.call_sym("ferra_exit"); // _exit: never returns
             for (i, f) in prog.fns.iter().enumerate() {
                 self.emit_fn(prog, i, f);
             }
@@ -1752,6 +2669,10 @@ impl Emitter {
         self.emit_set_executable();
         self.emit_args();
         self.emit_read_to_string();
+        // v2.0 port (P0): the three new std functions.
+        self.emit_create_dir_all();
+        self.emit_read_dir();
+        self.emit_current_dir();
         // v1.2: threads and mutexes (see V1.2.md §3–§4).
         self.emit_mutex_new();
         self.emit_mutex_lock();
@@ -1781,11 +2702,13 @@ impl Emitter {
             b"index out of bounds\n".len(),
         );
         self.emit_panic("ferra_panic_oom", ".Lferra_oom", b"out of memory\n".len());
-        // Windows-only helpers: the command-line parser and the
-        // thread trampoline (they call Windows imports, so they
-        // must not be emitted on Linux — an Import fixup would
-        // fail to resolve there).
-        if self.is_windows() {
+        // Windows/macOS-only helpers: the command-line parser
+        // (Windows) and the thread trampoline (both — they call
+        // OS imports, so they must not be emitted on Linux, where
+        // an Import fixup would fail to resolve). On macOS
+        // `ferra_init_args` is a no-op: the LC_MAIN entry shim
+        // already stored argc/argv (see WINDOWS-MACOS.md §4.6).
+        if self.is_windows() || self.is_macos() {
             self.emit_init_args();
             self.emit_thread_trampoline();
         }
@@ -1853,6 +2776,21 @@ impl Emitter {
             self.win_call("VirtualAlloc");
             self.rr(&[0x85], RAX, RAX); // test %rax, %rax
             self.jcc_code(CC_JE, "ferra_panic_oom"); // NULL on failure
+        } else if self.is_macos() {
+            // macOS: `_mmap(NULL, 4096, PROT_READ|PROT_WRITE,
+            // MAP_PRIVATE|MAP_ANON, -1, 0)`. Failure is MAP_FAILED
+            // (-1), not a sign check (a mapped address is never
+            // -1). Alignment: `push %rdi` above left rsp%16==0,
+            // so the call is aligned.
+            self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (addr = NULL)
+            self.mov_imm32_reg(RSI, 4096); // length
+            self.mov_imm32_reg(RDX, 3); // PROT_READ|PROT_WRITE
+            self.mov_imm32_reg(RCX, 0x1002); // MAP_PRIVATE|MAP_ANON
+            self.mov_imm32_reg(R8, 0xFFFF_FFFF); // fd = -1
+            self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (offset = 0)
+            self.mac_call("mmap");
+            self.imm8_reg(7, RAX, 0xFF); // cmp $-1, %rax
+            self.jcc_code(CC_JE, "ferra_panic_oom"); // MAP_FAILED
         } else {
             self.mov_imm32_reg(RSI, 4096); // length
             self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (addr = 0)
@@ -1910,6 +2848,22 @@ impl Emitter {
             self.pop_reg(RCX); // mapped size
             self.rr(&[0x85], RAX, RAX); // test %rax, %rax
             self.jcc_code(CC_JE, "ferra_panic_oom"); // NULL on failure
+        } else if self.is_macos() {
+            // macOS: `_mmap(NULL, len, PROT_READ|PROT_WRITE,
+            // MAP_PRIVATE|MAP_ANON, -1, 0)` — same flags as the
+            // arena refill above; failure is MAP_FAILED (-1).
+            // `push %rax` above left rsp%16==0, so the call is
+            // aligned.
+            self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (length)
+            self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (addr = NULL)
+            self.mov_imm32_reg(RDX, 3); // PROT_READ|PROT_WRITE
+            self.mov_imm32_reg(RCX, 0x1002); // MAP_PRIVATE|MAP_ANON
+            self.mov_imm32_reg(R8, 0xFFFF_FFFF); // fd = -1
+            self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (offset = 0)
+            self.mac_call("mmap");
+            self.pop_reg(RCX); // mapped size
+            self.imm8_reg(7, RAX, 0xFF); // cmp $-1, %rax
+            self.jcc_code(CC_JE, "ferra_panic_oom"); // MAP_FAILED
         } else {
             self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (length)
             self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (addr = 0)
@@ -1969,6 +2923,15 @@ impl Emitter {
             self.mov_imm32_reg(R8, 0x8000); // MEM_RELEASE
             self.win_prologue(0);
             self.win_call("VirtualFree");
+        } else if self.is_macos() {
+            // macOS: `_munmap(base, len)`; the result is ignored.
+            // `free_munmap` is reached by a jump with rsp%16==8,
+            // so `push %rax` aligns the stack for the call.
+            self.mem_base(&[0x8B], RSI, RDI, -8); // mov -8(%rdi), %rsi (size)
+            self.mem_base(&[0x8D], RDI, RDI, -8); // lea -8(%rdi), %rdi (base)
+            self.push_reg(RAX);
+            self.mac_call("munmap");
+            self.pop_reg(RAX);
         } else {
             self.mem_base(&[0x8B], RSI, RDI, -8); // mov -8(%rdi), %rsi (size)
             self.mem_base(&[0x8D], RDI, RDI, -8); // lea -8(%rdi), %rdi (base)
@@ -2043,6 +3006,14 @@ impl Emitter {
             self.mov_imm32_rsp(32, 0); // lpOverlapped = NULL
             self.win_call("WriteFile");
             self.ret();
+        } else if self.is_macos() {
+            // macOS: `_write(fd, buf, len)` — the System V args
+            // are already in place (rdi=fd, rsi=buf, rdx=len);
+            // only the stack needs aligning (rsp%16==8 at entry).
+            self.push_reg(RAX);
+            self.mac_call("write");
+            self.pop_reg(RAX);
+            self.ret();
         } else {
             self.mov_imm32_reg(RAX, 1); // write
             self.syscall();
@@ -2061,6 +3032,12 @@ impl Emitter {
             self.rr(&[0x89], RDI, RCX); // mov %rdi, %rcx (uExitCode)
             self.win_prologue(0);
             self.win_call("ExitProcess");
+        } else if self.is_macos() {
+            // macOS: `_exit(code)` — rdi already holds the code;
+            // `push %rax` aligns the stack (rsp%16==8 at entry).
+            // Never returns, so there is no pop.
+            self.push_reg(RAX);
+            self.mac_call("exit");
         } else {
             self.mov_imm32_reg(RAX, 231); // exit_group
             self.syscall();
@@ -2079,6 +3056,13 @@ impl Emitter {
     /// `WaitOnAddress` was the first Windows choice, but Wine
     /// 9.0 does not implement it (nor `WakeByAddress*`), while
     /// condition variables work on real Windows and under Wine.
+    /// macOS: `_pthread_cond_wait` on the `pthread_cond_t` whose
+    /// pointer is at `box + offset`, with the `pthread_mutex_t`
+    /// whose pointer is at `box + 0` — the lock is held on entry
+    /// (the channel waits call this with the box lock held);
+    /// `pthread_cond_wait` releases it atomically and
+    /// re-acquires it on wake. `expected` is ignored, as on
+    /// Windows. The return value is ignored.
     fn emit_futex_wait(&mut self) {
         self.sym("ferra_futex_wait");
         if self.is_windows() {
@@ -2093,6 +3077,14 @@ impl Emitter {
             self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (Flags = 0)
             self.win_prologue(0);
             self.win_call("SleepConditionVariableSRW");
+            self.ret();
+        } else if self.is_macos() {
+            self.rr(&[0x89], RDI, RCX); // mov %rdi, %rcx (box)
+            self.lea_base_index(RDI, RCX, RSI); // cond = box + off
+            self.mem_base(&[0x8B], RSI, RCX, 0); // mutex ptr = (%rcx)
+            self.push_reg(RAX); // align: rsp%16==8 at entry
+            self.mac_call("pthread_cond_wait");
+            self.pop_reg(RAX);
             self.ret();
         } else {
             self.lea_base_index(RDI, RDI, RSI); // uaddr = box + off
@@ -2111,6 +3103,8 @@ impl Emitter {
     /// `WakeConditionVariable` when count == 1,
     /// `WakeAllConditionVariable` otherwise (the only other value
     /// used is INT_MAX, on receiver drop — see V1.3.md §5.2).
+    /// macOS: `_pthread_cond_signal` when count == 1,
+    /// `_pthread_cond_broadcast` otherwise.
     fn emit_futex_wake(&mut self) {
         self.sym("ferra_futex_wake");
         if self.is_windows() {
@@ -2126,6 +3120,25 @@ impl Emitter {
             self.local("fw_one");
             self.win_prologue(0);
             self.win_call("WakeConditionVariable");
+            self.ret();
+            self.local("fw_done");
+            self.ret();
+        } else if self.is_macos() {
+            self.lea_base_index(RDI, RDI, RSI); // cond = box + off
+            self.rr(&[0x85], RDX, RDX); // test %rdx, %rdx
+            self.jcc_local(CC_JE, "fw_done"); // count 0: nothing (defensive)
+            self.mov_imm32_reg(RAX, 1);
+            self.rr(&[0x39], RAX, RDX); // cmp %rax, %rdx
+            self.jcc_local(CC_JE, "fw_one");
+            // rsp%16==8 at entry, so `push %rax` aligns the call.
+            self.push_reg(RAX);
+            self.mac_call("pthread_cond_broadcast");
+            self.pop_reg(RAX);
+            self.ret();
+            self.local("fw_one");
+            self.push_reg(RAX);
+            self.mac_call("pthread_cond_signal");
+            self.pop_reg(RAX);
             self.ret();
             self.local("fw_done");
             self.ret();
@@ -2151,8 +3164,17 @@ impl Emitter {
     /// with `LocalFree`. Frame slots (from %rbp): -8 argc, -16
     /// argvW, -24 argv, -32 i, -40 argW, -48 buf, -56 size.
     /// Allocation failure panics OOM (see WINDOWS-MACOS.md §9 Q6).
+    ///
+    /// macOS: a no-op — the LC_MAIN entry shim (`ferra_macos_entry`)
+    /// already stored argc (rdi) and argv (rsi) into `ferra_argc` /
+    /// `ferra_argv` (see WINDOWS-MACOS.md §4.6), so there is
+    /// nothing to build.
     fn emit_init_args(&mut self) {
         self.sym("ferra_init_args");
+        if self.is_macos() {
+            self.ret();
+            return;
+        }
         self.b(0x55); // push %rbp
         self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
         self.imm8_reg(5, RSP, 64); // sub $64, %rsp
@@ -2266,8 +3288,39 @@ impl Emitter {
     /// sets `done = 1`, and exits the thread. Never returns. No
     /// futex wake: the joiner waits on the thread handle, not on
     /// `done` (see `emit_thread_join`).
+    ///
+    /// macOS: the same shape, System V — the param block arrives
+    /// in `%rdi` (not `%rcx`), and the thread exits with
+    /// `_pthread_exit(result)`: `pthread_join`'s return value IS
+    /// the result, which is how the joiner gets it (the `done`
+    /// flag is still set first, so a joiner that polls it sees a
+    /// consistent result — see WINDOWS-MACOS.md §4.5.2).
     fn emit_thread_trampoline(&mut self) {
         self.sym("ferra_thread_trampoline");
+        if self.is_macos() {
+            // The thread starts with an aligned stack, but round
+            // down anyway: this entry point never returns, so
+            // nothing needs the original rsp.
+            self.bytes(&[0x48, 0x83, 0xE4, 0xF0]); // and $-16, %rsp
+            self.push_reg(RBX);
+            self.push_reg(R12);
+            self.push_reg(R13);
+            self.push_reg(R14);
+            self.rr(&[0x89], RDI, RBX); // mov %rdi, %rbx (param block)
+            self.mem_base(&[0x8B], R12, RBX, 0); // fn_ptr
+            self.mem_base(&[0x8B], R13, RBX, 8); // arg
+            self.mem_base(&[0x8B], R14, RBX, 16); // handle
+            self.rr(&[0x89], RBX, RDI); // mov %rbx, %rdi
+            self.call_sym("ferra_free"); // free param block
+            self.rr(&[0x89], R13, RDI); // mov %r13, %rdi (arg)
+            self.bytes(&[0x49, 0xFF, 0xD4]); // call *%r12
+            self.mem_base(&[0x89], RAX, R14, 16); // mov %rax, 16(%r14) (result)
+            self.mem_base(&[0xC7], 0, R14, 0); // movq $1, (%r14) (done = 1)
+            self.u32(1);
+            self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi (result)
+            self.mac_call("pthread_exit"); // never returns
+            return;
+        }
         // The thread starts with an aligned stack, but round down
         // anyway: this entry point never returns, so nothing needs
         // the original rsp.
@@ -2296,6 +3349,10 @@ impl Emitter {
     /// mutex box `[lock:8][value:8]` (lock word 0 = free) and store
     /// the value. Clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11
     /// (via `ferra_alloc`); preserves rbx.
+    /// macOS: the lock word holds a POINTER to a heap-allocated,
+    /// initialised `pthread_mutex_t` (see WINDOWS-MACOS.md
+    /// §4.5.3) — an 8-byte word cannot hold the 64-byte object,
+    /// so a second 128-byte arena block holds it.
     fn emit_mutex_new(&mut self) {
         self.sym("ferra_mutex_new");
         self.push_reg(RBX); // save value
@@ -2304,6 +3361,36 @@ impl Emitter {
         self.call_sym("ferra_alloc");
         self.rr(&[0x85], RAX, RAX); // test %rax, %rax
         self.jcc_code(CC_JE, "ferra_panic_oom");
+        if self.is_macos() {
+            // Allocate the pthread_mutex_t (128 bytes), initialise
+            // it with default attributes, and store its pointer in
+            // the lock word. Four pushes keep rsp%16==0 for the
+            // calls below (entry rsp%16==8, one push so far).
+            self.push_reg(RAX); // save box
+            self.push_reg(RBX); // save value
+            self.push_reg(R12);
+            self.push_reg(R13);
+            self.mov_imm32_reg(RDI, 128);
+            self.call_sym("ferra_alloc");
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_code(CC_JE, "ferra_panic_oom");
+            self.rr(&[0x89], RAX, R12); // mutex ptr
+            self.rr(&[0x89], R12, RDI); // _pthread_mutex_init(mutex, NULL)
+            self.bytes(&[0x31, 0xF6]); // xor %esi, %esi (attr = NULL)
+            self.mac_call("pthread_mutex_init");
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_code(CC_JNE, "ferra_panic_oom"); // non-zero = failure
+            self.rr(&[0x89], R12, R8); // move the ptr out before restoring
+            self.pop_reg(R13);
+            self.pop_reg(R12);
+            self.pop_reg(RBX); // value
+            self.pop_reg(RAX); // box
+            self.mem_base(&[0x89], R8, RAX, 0); // mov %r8, (%rax) (lock = mutex)
+            self.mem_base(&[0x89], RBX, RAX, 8); // mov %rbx, 8(%rax) (value)
+            self.pop_reg(RBX);
+            self.ret();
+            return;
+        }
         self.mem_base(&[0xC7], 0, RAX, 0); // movq $0, (%rax) (lock)
         self.u32(0);
         self.mem_base(&[0x89], RBX, RAX, 8); // mov %rbx, 8(%rax) (value)
@@ -2329,6 +3416,18 @@ impl Emitter {
             self.rr(&[0x89], RDI, RCX); // mov %rdi, %rcx (SRWLock = box)
             self.win_prologue(0);
             self.win_call("AcquireSRWLockExclusive");
+            self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax (return the box)
+            self.ret();
+            return;
+        }
+        if self.is_macos() {
+            // The lock word holds a POINTER to the pthread_mutex_t
+            // (see `emit_mutex_new`). `push %rdi` saves the box
+            // AND aligns the stack (rsp%16==8 at entry).
+            self.push_reg(RDI);
+            self.mem_base(&[0x8B], RDI, RDI, 0); // mov (%rdi), %rdi (mutex ptr)
+            self.mac_call("pthread_mutex_lock");
+            self.pop_reg(RDI); // restore the box
             self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax (return the box)
             self.ret();
             return;
@@ -2361,6 +3460,13 @@ impl Emitter {
             self.rr(&[0x89], RDI, RCX); // mov %rdi, %rcx (SRWLock = box)
             self.win_prologue(0);
             self.win_call("ReleaseSRWLockExclusive");
+        } else if self.is_macos() {
+            // The lock word holds a POINTER to the pthread_mutex_t.
+            // `push %rdi` saves the box AND aligns the stack.
+            self.push_reg(RDI);
+            self.mem_base(&[0x8B], RDI, RDI, 0); // mov (%rdi), %rdi (mutex ptr)
+            self.mac_call("pthread_mutex_unlock");
+            self.pop_reg(RDI);
         } else {
             self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
             self.bytes(&[0x87, 0x07]); // xchg %eax, (%rdi)
@@ -2441,6 +3547,72 @@ impl Emitter {
             self.pop_reg(R12);
             self.pop_reg(RBX);
             self.ret();
+            return;
+        }
+        if self.is_macos() {
+            // macOS: `_pthread_create` with an explicit 8 MiB
+            // stack (see WINDOWS-MACOS.md §4.5.2). The handle
+            // box's offset 8 holds the `pthread_t` (the thread
+            // ID), written by `_pthread_create` through
+            // `&handle@8`; offset 16 is the result, written by
+            // the trampoline. The param block `[fn][arg][handle]`
+            // is freed by the trampoline. `pthread_attr_t` lives
+            // on the stack: `sub $80` keeps rsp%16==0 (entry
+            // rsp%16==8, four pushes above) — the attr object
+            // itself is 64 bytes, the extra 16 are slack.
+            self.mov_imm32_reg(RDI, 24);
+            self.call_sym("ferra_alloc"); // param block
+            self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+            self.jcc_code(CC_JE, "ferra_panic_oom");
+            self.rr(&[0x89], RAX, RBX); // mov %rax, %rbx (param block)
+            self.mem_base(&[0x89], R12, RBX, 0); // fn_ptr
+            self.mem_base(&[0x89], R13, RBX, 8); // arg
+            self.mem_base(&[0x89], R14, RBX, 16); // handle
+            self.imm8_reg(5, RSP, 80); // sub $80, %rsp (attr space)
+            self.rr(&[0x89], RSP, RDI); // _pthread_attr_init(attr)
+            self.mac_call("pthread_attr_init");
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_local(CC_JNE, "ts_mac_fail_noattr");
+            self.rr(&[0x89], RSP, RDI); // _pthread_attr_setstacksize(attr, 8 MiB)
+            self.mov_imm32_reg(RSI, 8 * 1024 * 1024);
+            self.mac_call("pthread_attr_setstacksize");
+            self.rr(&[0x85], RAX, RAX);
+            // A setstacksize failure panics OOM — there is no
+            // silent fallback to the default stack (a later stack
+            // overflow would look like a Ferra bug; see §4.8.4).
+            self.jcc_local(CC_JNE, "ts_mac_fail");
+            self.mem_base(&[0x8D], RDI, R14, 8); // lea 8(%r14), %rdi (&pthread_t)
+            self.rr(&[0x89], RSP, RSI); // attr
+            self.lea_code_rip(RDX, "ferra_thread_trampoline");
+            self.rr(&[0x89], RBX, RCX); // param block
+            self.mac_call("pthread_create");
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_local(CC_JNE, "ts_mac_fail");
+            self.rr(&[0x89], RSP, RDI); // _pthread_attr_destroy(attr)
+            self.mac_call("pthread_attr_destroy");
+            self.imm8_reg(0, RSP, 80); // add $80, %rsp
+            self.rr(&[0x89], R14, RAX); // mov %r14, %rax (return the handle)
+            self.pop_reg(R14);
+            self.pop_reg(R13);
+            self.pop_reg(R12);
+            self.pop_reg(RBX);
+            self.ret();
+            // Failure path (attr initialised, stack still
+            // subtracted): destroy the attr, free the param block
+            // and the handle box, restore the stack, panic OOM.
+            self.local("ts_mac_fail");
+            self.rr(&[0x89], RSP, RDI); // attr
+            self.mac_call("pthread_attr_destroy");
+            // Failure path when `_pthread_attr_init` itself
+            // failed: the attr was never initialised, so there
+            // is nothing to destroy — just free and panic.
+            self.local("ts_mac_fail_noattr");
+            self.rr(&[0x89], RBX, RDI);
+            self.call_sym("ferra_free"); // param block
+            self.rr(&[0x89], R14, RDI);
+            self.call_sym("ferra_free"); // handle box
+            self.imm8_reg(0, RSP, 80); // add $80, %rsp
+            self.jmp_code("ferra_panic_oom");
             return;
         }
         self.mov_imm32_reg(RDI, 8 * 1024 * 1024); // 8 MiB stack
@@ -2544,6 +3716,35 @@ impl Emitter {
             self.ret();
             return;
         }
+        if self.is_macos() {
+            // macOS: `_pthread_join(thread, &retval)` — the
+            // thread ID is at handle+8, the result comes back in
+            // the retval slot on the stack (the trampoline exits
+            // with `_pthread_exit(result)`, so the join's retval
+            // IS the result; handle+16 holds the same value —
+            // see WINDOWS-MACOS.md §4.5.2). The join's own return
+            // value is ignored: a non-zero return would mean the
+            // handle was already joined, a Ferra bug, not a
+            // runtime error the program can survive. `sub $8`
+            // aligns the stack for the call (entry rsp%16==8,
+            // two pushes above).
+            self.push_reg(RBX);
+            self.push_reg(R13);
+            self.rr(&[0x89], RDI, R13); // mov %rdi, %r13 (handle box)
+            self.imm8_reg(5, RSP, 8); // sub $8, %rsp (retval slot)
+            self.mem_base(&[0x8B], RDI, R13, 8); // mov 8(%r13), %rdi (pthread_t)
+            self.rr(&[0x89], RSP, RSI); // mov %rsp, %rsi (&retval)
+            self.mac_call("pthread_join");
+            self.pop_reg(RAX); // result
+            self.push_reg(RAX); // save result (aligns for the call)
+            self.rr(&[0x89], R13, RDI); // mov %r13, %rdi (handle box)
+            self.call_sym("ferra_free");
+            self.pop_reg(RAX); // result
+            self.pop_reg(R13);
+            self.pop_reg(RBX);
+            self.ret();
+            return;
+        }
         self.push_reg(RBX);
         // The handle lives in r13, not r12: `mem_base` cannot use
         // r12 as a base register (its low bits are 100, which needs
@@ -2617,6 +3818,48 @@ impl Emitter {
         self.u32(0);
         self.mem_base(&[0xC7], 0, RAX, 64); // movq $0, 64(%rax) (full_seq)
         self.u32(0);
+        if self.is_macos() {
+            // macOS: the words at offsets 56/64 hold POINTERS
+            // to heap-allocated, initialised `pthread_cond_t`
+            // objects (see WINDOWS-MACOS.md §4.5.3) — a
+            // `pthread_cond_t` is 48 bytes, far too big for the
+            // 8-byte word. Allocate two 128-byte arena blocks,
+            // initialise both with default attributes, and store
+            // the pointers. Four pushes keep rsp%16==0 for the
+            // calls (entry rsp%16==8, one push so far).
+            self.push_reg(RAX); // save box
+            self.push_reg(RBX); // save cap
+            self.push_reg(R12);
+            self.push_reg(R13);
+            self.mov_imm32_reg(RDI, 128);
+            self.call_sym("ferra_alloc"); // empty cond
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_code(CC_JE, "ferra_panic_oom");
+            self.rr(&[0x89], RAX, R12); // empty cond ptr
+            self.mov_imm32_reg(RDI, 128);
+            self.call_sym("ferra_alloc"); // full cond
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_code(CC_JE, "ferra_panic_oom");
+            self.rr(&[0x89], RAX, R13); // full cond ptr
+            self.rr(&[0x89], R12, RDI); // _pthread_cond_init(empty, NULL)
+            self.bytes(&[0x31, 0xF6]); // xor %esi, %esi (attr = NULL)
+            self.mac_call("pthread_cond_init");
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_code(CC_JNE, "ferra_panic_oom"); // non-zero = failure
+            self.rr(&[0x89], R13, RDI); // _pthread_cond_init(full, NULL)
+            self.bytes(&[0x31, 0xF6]); // xor %esi, %esi (attr = NULL)
+            self.mac_call("pthread_cond_init");
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_code(CC_JNE, "ferra_panic_oom");
+            self.rr(&[0x89], R12, R8); // move the ptrs out before restoring
+            self.rr(&[0x89], R13, R9);
+            self.pop_reg(R13);
+            self.pop_reg(R12);
+            self.pop_reg(RBX); // cap
+            self.pop_reg(RAX); // box
+            self.mem_base(&[0x89], R8, RAX, 56); // mov %r8, 56(%rax) (empty_cond)
+            self.mem_base(&[0x89], R9, RAX, 64); // mov %r9, 64(%rax) (full_cond)
+        }
         // Zero the ring slots explicitly (the asm path's `malloc`
         // memory is not zeroed — see V1.3.md §5.1).
         self.mem_base(&[0x8D], R8, RAX, 72); // lea 72(%rax), %r8
@@ -2675,10 +3918,10 @@ impl Emitter {
         self.mem_base(&[0x8B], RAX, R13, 32); // mov 32(%r13), %rax (len)
         self.reg_op(&[0xFF], 0, RAX); // inc %rax
         self.mem_base(&[0x89], RAX, R13, 32); // mov %rax, 32(%r13)
-        // Bump `empty_seq` — Linux only: on Windows offset 56 is
+        // Bump `empty_seq` — Linux only: on Windows/macOS offset 56 is
         // a CONDITION_VARIABLE, and writing a counter into it
         // would corrupt it (the CV wait needs no sequence).
-        if !self.is_windows() {
+        if !self.uses_cond_wait() {
             self.mem_base(&[0x8B], RAX, R13, 56); // mov 56(%r13), %rax (empty_seq)
             self.reg_op(&[0xFF], 0, RAX); // inc %rax
             self.mem_base(&[0x89], RAX, R13, 56); // mov %rax, 56(%r13)
@@ -2695,14 +3938,14 @@ impl Emitter {
         self.ret();
         // Queue full: record `full_seq` under the lock, unlock,
         // and futex-wait while it is unchanged; the loop re-checks.
-        // Windows: the lock is HELD across the wait —
-        // SleepConditionVariableSRW releases it atomically and
+        // Windows/macOS: the lock is HELD across the wait —
+        // SleepConditionVariableSRW / pthread_cond_wait releases it atomically and
         // re-acquires it on wake (calling it unlocked loses the
         // wakeup and hangs), so the wait resumes at `cs_check`.
         self.local("cs_full");
         self.mem_base(&[0x8B], RAX, R13, 64); // mov 64(%r13), %rax (full_seq)
         self.rr(&[0x89], RAX, RBX); // mov %rax, %rbx (seq)
-        if self.is_windows() {
+        if self.uses_cond_wait() {
             self.rr(&[0x89], R13, RDI); // mov %r13, %rdi (box)
             self.mov_imm32_reg(RSI, 64); // offset of full_cond
             self.rr(&[0x89], RBX, RDX); // mov %rbx, %rdx (expected seq, ignored)
@@ -2751,11 +3994,11 @@ impl Emitter {
         self.jcc_local(CC_JE, "cr_none");
         // Queue empty and senders live: record `empty_seq` under
         // the lock, unlock, and futex-wait while it is unchanged.
-        // Windows: the lock is HELD across the wait (see
+        // Windows/macOS: the lock is HELD across the wait (see
         // `cs_full`), so the wait resumes at `cr_check`.
         self.mem_base(&[0x8B], RAX, R13, 56); // mov 56(%r13), %rax (empty_seq)
         self.rr(&[0x89], RAX, RBX); // mov %rax, %rbx (seq)
-        if self.is_windows() {
+        if self.uses_cond_wait() {
             self.rr(&[0x89], R13, RDI); // mov %r13, %rdi (box)
             self.mov_imm32_reg(RSI, 56); // offset of empty_cond
             self.rr(&[0x89], RBX, RDX); // mov %rbx, %rdx (expected seq, ignored)
@@ -2790,9 +4033,9 @@ impl Emitter {
         self.mem_base(&[0x8B], RAX, R13, 32); // mov 32(%r13), %rax (len)
         self.reg_op(&[0xFF], 1, RAX); // dec %rax
         self.mem_base(&[0x89], RAX, R13, 32); // mov %rax, 32(%r13)
-        // Bump `full_seq` — Linux only (on Windows offset 64 is
+        // Bump `full_seq` — Linux only (on Windows/macOS offset 64 is
         // a CONDITION_VARIABLE; see the send-side note).
-        if !self.is_windows() {
+        if !self.uses_cond_wait() {
             self.mem_base(&[0x8B], RAX, R13, 64); // mov 64(%r13), %rax (full_seq)
             self.reg_op(&[0xFF], 0, RAX); // inc %rax
             self.mem_base(&[0x89], RAX, R13, 64); // mov %rax, 64(%r13)
@@ -2863,9 +4106,9 @@ impl Emitter {
         // them, so `jne` still tests the decremented count.
         self.jcc_local(CC_JNE, "csd_unlock");
         // Last sender: bump `empty_seq` (a receiver may be
-        // blocked in `recv`) — Linux only (on Windows offset 56
+        // blocked in `recv`) — Linux only (on Windows/macOS offset 56
         // is a CONDITION_VARIABLE; see the send-side note).
-        if !self.is_windows() {
+        if !self.uses_cond_wait() {
             self.mem_base(&[0x8B], RAX, RBX, 56); // mov 56(%rbx), %rax (empty_seq)
             self.reg_op(&[0xFF], 0, RAX); // inc %rax
             self.mem_base(&[0x89], RAX, RBX, 56); // mov %rax, 56(%rbx)
@@ -2920,9 +4163,9 @@ impl Emitter {
         self.call_sym("ferra_mutex_lock");
         self.mem_base(&[0xC7], 0, RBX, 48); // movq $1, 48(%rbx) (closed)
         self.u32(1);
-        // Bump `full_seq` — Linux only (on Windows offset 64 is
+        // Bump `full_seq` — Linux only (on Windows/macOS offset 64 is
         // a CONDITION_VARIABLE; see the send-side note).
-        if !self.is_windows() {
+        if !self.uses_cond_wait() {
             self.mem_base(&[0x8B], RAX, RBX, 64); // mov 64(%rbx), %rax (full_seq)
             self.reg_op(&[0xFF], 0, RAX); // inc %rax
             self.mem_base(&[0x89], RAX, RBX, 64); // mov %rax, 64(%rbx)
@@ -4029,12 +5272,20 @@ impl Emitter {
         self.call_sym("ferra_path_to_cstr");
         self.mem_rbp(&[0x89], RAX, -16); // pathbuf
         self.mem_rbp(&[0x8B], RDI, -16); // open(pathbuf, O_WRONLY|O_CREAT|O_TRUNC, 0644)
-        self.mov_imm32_reg(RSI, 577);
-        self.mov_imm32_reg(RDX, 420);
-        self.mov_imm32_reg(RAX, 2); // SYS_open
-        self.syscall();
-        self.rr(&[0x85], RAX, RAX);
-        self.jcc_local(CC_JS, "fws_open_err");
+        if self.is_macos() {
+            self.mov_imm32_reg(RSI, 0x601); // macOS O_WRONLY|O_CREAT|O_TRUNC
+            self.mov_imm32_reg(RDX, 420); // mode 0644
+            self.mac_call("open");
+            self.imm8_reg(7, RAX, 0xFF); // cmp $-1, %rax
+            self.jcc_local(CC_JE, "fws_open_err");
+        } else {
+            self.mov_imm32_reg(RSI, 577);
+            self.mov_imm32_reg(RDX, 420);
+            self.mov_imm32_reg(RAX, 2); // SYS_open
+            self.syscall();
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_local(CC_JS, "fws_open_err");
+        }
         self.mem_rbp(&[0x89], RAX, -8); // fd
         self.mem_rbp(&[0xC7], 0, -40);
         self.u32(0); // movq $0, -40(%rbp) (written)
@@ -4047,16 +5298,24 @@ impl Emitter {
         self.mem_rbp(&[0x03], RSI, -40); // add -40(%rbp), %rsi (content + written)
         self.mem_rbp(&[0x8B], RDX, -32); // len
         self.mem_rbp(&[0x2B], RDX, -40); // sub -40(%rbp), %rdx (len - written)
-        self.mov_imm32_reg(RAX, 1); // SYS_write
-        self.syscall();
+        if self.is_macos() {
+            self.mac_call("write");
+        } else {
+            self.mov_imm32_reg(RAX, 1); // SYS_write
+            self.syscall();
+        }
         self.rr(&[0x85], RAX, RAX);
         self.jcc_local(CC_JLE, "fws_write_err");
         self.mem_rbp(&[0x01], RAX, -40); // add %rax, -40(%rbp) (written += n)
         self.jmp_local("fws_loop");
         self.local("fws_done");
         self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
-        self.mov_imm32_reg(RAX, 3); // SYS_close
-        self.syscall();
+        if self.is_macos() {
+            self.mac_call("close");
+        } else {
+            self.mov_imm32_reg(RAX, 3); // SYS_close
+            self.syscall();
+        }
         self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
         self.call_sym("ferra_free");
         self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (tag 0 = Ok)
@@ -4076,8 +5335,12 @@ impl Emitter {
         self.ret();
         self.local("fws_write_err");
         self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
-        self.mov_imm32_reg(RAX, 3); // SYS_close
-        self.syscall();
+        if self.is_macos() {
+            self.mac_call("close");
+        } else {
+            self.mov_imm32_reg(RAX, 3); // SYS_close
+            self.syscall();
+        }
         self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
         self.call_sym("ferra_free");
         self.lea_rip(RDI, ".Lferra_write_err");
@@ -4108,12 +5371,20 @@ impl Emitter {
         self.call_sym("ferra_path_to_cstr");
         self.mem_rbp(&[0x89], RAX, -16); // pathbuf
         self.mem_rbp(&[0x8B], RDI, -16); // open(pathbuf, O_WRONLY|O_CREAT|O_TRUNC, 0644)
-        self.mov_imm32_reg(RSI, 577);
-        self.mov_imm32_reg(RDX, 420);
-        self.mov_imm32_reg(RAX, 2); // SYS_open
-        self.syscall();
-        self.rr(&[0x85], RAX, RAX);
-        self.jcc_local(CC_JS, "fwb_open_err");
+        if self.is_macos() {
+            self.mov_imm32_reg(RSI, 0x601); // macOS O_WRONLY|O_CREAT|O_TRUNC
+            self.mov_imm32_reg(RDX, 420); // mode 0644
+            self.mac_call("open");
+            self.imm8_reg(7, RAX, 0xFF); // cmp $-1, %rax
+            self.jcc_local(CC_JE, "fwb_open_err");
+        } else {
+            self.mov_imm32_reg(RSI, 577);
+            self.mov_imm32_reg(RDX, 420);
+            self.mov_imm32_reg(RAX, 2); // SYS_open
+            self.syscall();
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_local(CC_JS, "fwb_open_err");
+        }
         self.mem_rbp(&[0x89], RAX, -8); // fd
         self.mem_rbp(&[0xC7], 0, -40);
         self.u32(0); // movq $0, -40(%rbp) (i)
@@ -4127,16 +5398,24 @@ impl Emitter {
         self.shift_imm8(4, RCX, 3); // shl $3, %rcx (i * 8)
         self.rr(&[0x01], RCX, RSI); // add %rcx, %rsi (data + i*8)
         self.mov_imm32_reg(RDX, 1); // count = 1
-        self.mov_imm32_reg(RAX, 1); // SYS_write
-        self.syscall();
+        if self.is_macos() {
+            self.mac_call("write");
+        } else {
+            self.mov_imm32_reg(RAX, 1); // SYS_write
+            self.syscall();
+        }
         self.rr(&[0x85], RAX, RAX);
         self.jcc_local(CC_JLE, "fwb_write_err");
         self.mem_rbp(&[0xFF], 0, -40); // incq -40(%rbp) (i += 1)
         self.jmp_local("fwb_loop");
         self.local("fwb_done");
         self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
-        self.mov_imm32_reg(RAX, 3); // SYS_close
-        self.syscall();
+        if self.is_macos() {
+            self.mac_call("close");
+        } else {
+            self.mov_imm32_reg(RAX, 3); // SYS_close
+            self.syscall();
+        }
         self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
         self.call_sym("ferra_free");
         self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (tag 0 = Ok)
@@ -4156,8 +5435,12 @@ impl Emitter {
         self.ret();
         self.local("fwb_write_err");
         self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
-        self.mov_imm32_reg(RAX, 3); // SYS_close
-        self.syscall();
+        if self.is_macos() {
+            self.mac_call("close");
+        } else {
+            self.mov_imm32_reg(RAX, 3); // SYS_close
+            self.syscall();
+        }
         self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
         self.call_sym("ferra_free");
         self.lea_rip(RDI, ".Lferra_write_err");
@@ -4189,8 +5472,12 @@ impl Emitter {
         self.mem_rbp(&[0x89], RAX, -8); // pathbuf
         self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi
         self.mov_imm32_reg(RSI, 493); // mode 0o755
-        self.mov_imm32_reg(RAX, 90); // SYS_chmod
-        self.syscall();
+        if self.is_macos() {
+            self.mac_call("chmod");
+        } else {
+            self.mov_imm32_reg(RAX, 90); // SYS_chmod
+            self.syscall();
+        }
         self.mem_rbp(&[0x89], RAX, -16); // result
         self.mem_rbp(&[0x8B], RDI, -8); // free(pathbuf)
         self.call_sym("ferra_free");
@@ -4285,10 +5572,16 @@ impl Emitter {
         self.mem_rbp(&[0x8B], RDI, -48); // open(pathbuf, O_RDONLY)
         self.bytes(&[0x31, 0xF6]); // xor %esi, %esi
         self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
-        self.mov_imm32_reg(RAX, 2); // SYS_open
-        self.syscall();
-        self.rr(&[0x85], RAX, RAX);
-        self.jcc_local(CC_JS, "frs_open_err");
+        if self.is_macos() {
+            self.mac_call("open");
+            self.imm8_reg(7, RAX, 0xFF); // cmp $-1, %rax
+            self.jcc_local(CC_JE, "frs_open_err");
+        } else {
+            self.mov_imm32_reg(RAX, 2); // SYS_open
+            self.syscall();
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_local(CC_JS, "frs_open_err");
+        }
         self.mem_rbp(&[0x89], RAX, -8); // fd
         self.mov_imm32_reg(RDI, 4104); // alloc(4096 + 8)
         self.call_sym("ferra_alloc");
@@ -4319,8 +5612,12 @@ impl Emitter {
         self.mem_rbp(&[0x03], RSI, -32); // add -32(%rbp), %rsi (buf+8+len)
         self.mem_rbp(&[0x8B], RDX, -24); // cap
         self.mem_rbp(&[0x2B], RDX, -32); // sub -32(%rbp), %rdx (cap-len)
-        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (SYS_read = 0)
-        self.syscall();
+        if self.is_macos() {
+            self.mac_call("read");
+        } else {
+            self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (SYS_read = 0)
+            self.syscall();
+        }
         self.rr(&[0x85], RAX, RAX);
         self.jcc_local(CC_JE, "frs_done"); // EOF
         self.jcc_local(CC_JS, "frs_read_err");
@@ -4328,8 +5625,12 @@ impl Emitter {
         self.jmp_local("frs_loop");
         self.local("frs_done");
         self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
-        self.mov_imm32_reg(RAX, 3); // SYS_close
-        self.syscall();
+        if self.is_macos() {
+            self.mac_call("close");
+        } else {
+            self.mov_imm32_reg(RAX, 3); // SYS_close
+            self.syscall();
+        }
         self.mem_rbp(&[0x8B], RDI, -48); // free(pathbuf)
         self.call_sym("ferra_free");
         self.mem_rbp(&[0x8B], RAX, -16); // buf
@@ -4352,13 +5653,333 @@ impl Emitter {
         self.ret();
         self.local("frs_read_err");
         self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
-        self.mov_imm32_reg(RAX, 3); // SYS_close
-        self.syscall();
+        if self.is_macos() {
+            self.mac_call("close");
+        } else {
+            self.mov_imm32_reg(RAX, 3); // SYS_close
+            self.syscall();
+        }
         self.mem_rbp(&[0x8B], RDI, -16); // free(buf)
         self.call_sym("ferra_free");
         self.mem_rbp(&[0x8B], RDI, -48); // free(pathbuf)
         self.call_sym("ferra_free");
         self.lea_rip(RDI, ".Lferra_read_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+    }
+
+    /// v2.0 port (P0): `ferra_create_dir_all(path in %rdi) ->
+    /// %rax`: mkdir -p — create the directory and every missing
+    /// parent (mode 0o755, SYS_mkdir = 83), returning a
+    /// `Result<(), String>` box. An already-existing directory
+    /// (EEXIST, -17) is Ok. The loop scans the NUL-terminated
+    /// path byte by byte, mkdir-ing each `/`-terminated prefix
+    /// (skipping the leading `/`), then the full path. Frame
+    /// slots (from %rbp): -8 pathbuf, -16 i. Windows/macOS:
+    /// returns `Err` (no Win32 directory API is imported; the
+    /// Ferra-written compiler has no Windows target — and on
+    /// macOS the `mkdir`/`stat` libSystem calls are not in the
+    /// v1 import list, see WINDOWS-MACOS.md §4.5.1).
+    fn emit_create_dir_all(&mut self) {
+        self.sym("ferra_create_dir_all");
+        if self.is_windows() || self.is_macos() {
+            self.lea_rip(RDI, ".Lferra_mkdir_err");
+            self.call_sym("ferra_string_from");
+            self.rr(&[0x89], RAX, RSI); // Err payload
+            self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+            self.call_sym("ferra_enum_new");
+            self.ret();
+            return;
+        }
+        self.b(0x55); // push %rbp
+        self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+        self.imm8_reg(5, RSP, 32); // sub $32, %rsp
+        self.call_sym("ferra_path_to_cstr");
+        self.mem_rbp(&[0x89], RAX, -8); // pathbuf
+        self.mem_rbp(&[0xC7], 0, -16);
+        self.u32(0); // movq $0, -16(%rbp) (i = 0)
+        self.local("fcda_loop");
+        self.mem_rbp(&[0x8B], RAX, -16); // i
+        self.mem_rbp(&[0x8B], RSI, -8); // pathbuf
+        // movzbq (%rsi,%rax), %rcx (c = pathbuf[i])
+        self.bytes(&[0x48, 0x0F, 0xB6, 0x0C, 0x06]);
+        self.rr(&[0x85], RCX, RCX); // test %rcx, %rcx
+        self.jcc_local(CC_JE, "fcda_final"); // c == 0: end of string
+        self.bytes(&[0x83, 0xF9, 0x2F]); // cmp $0x2f, %ecx ('/')
+        self.jcc_local(CC_JNE, "fcda_next"); // c != '/'
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax (i == 0?)
+        self.jcc_local(CC_JE, "fcda_next"); // leading '/': no mkdir
+        // movb $0, (%rsi,%rax) (NUL-terminate the prefix)
+        self.bytes(&[0xC6, 0x04, 0x06, 0x00]);
+        self.mem_rbp(&[0x8B], RDI, -8); // mkdir(pathbuf, 0o755)
+        self.mov_imm32_reg(RSI, 493);
+        self.mov_imm32_reg(RAX, 83); // SYS_mkdir
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JNS, "fcda_mkdir_ok"); // >= 0: created
+        self.bytes(&[0x48, 0x83, 0xF8, 0xEF]); // cmp $-17, %rax
+        self.jcc_local(CC_JE, "fcda_mkdir_ok"); // EEXIST: already there
+        self.jmp_local("fcda_err");
+        self.local("fcda_mkdir_ok");
+        self.mem_rbp(&[0x8B], RAX, -16); // restore the '/'
+        self.mem_rbp(&[0x8B], RSI, -8);
+        // movb $0x2f, (%rsi,%rax)
+        self.bytes(&[0xC6, 0x04, 0x06, 0x2F]);
+        self.local("fcda_next");
+        self.mem_rbp(&[0x8B], RAX, -16); // i += 1
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax
+        self.mem_rbp(&[0x89], RAX, -16);
+        self.jmp_local("fcda_loop");
+        self.local("fcda_final");
+        self.mem_rbp(&[0x8B], RDI, -8); // mkdir(pathbuf, 0o755)
+        self.mov_imm32_reg(RSI, 493);
+        self.mov_imm32_reg(RAX, 83); // SYS_mkdir
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JNS, "fcda_done");
+        self.bytes(&[0x48, 0x83, 0xF8, 0xEF]); // cmp $-17, %rax
+        self.jcc_local(CC_JNE, "fcda_err"); // not EEXIST: a real error
+        // EEXIST: the path exists — Ok only if it is a directory
+        // (Rust `fs::create_dir_all` semantics; an existing file
+        // is an error). SYS_newfstatat (262) with AT_FDCWD (-100);
+        // `st_mode` is the u32 at offset 24 of `struct stat`,
+        // S_ISDIR is (mode & 0xF000) == 0x4000. Frame slot -24
+        // holds the stat buffer.
+        self.mov_imm32_reg(RDI, 144);
+        self.call_sym("ferra_alloc");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_rbp(&[0x89], RAX, -24); // statbuf
+        self.mov_imm32_reg(RDI, (-100i32) as u32); // AT_FDCWD
+        self.mem_rbp(&[0x8B], RSI, -8); // pathbuf
+        self.mem_rbp(&[0x8B], RDX, -24); // statbuf
+        self.bytes(&[0x45, 0x31, 0xD2]); // xor %r10d, %r10d (flags)
+        self.mov_imm32_reg(RAX, 262); // SYS_newfstatat
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JS, "fcda_stat_err"); // stat failed
+        self.mem_rbp(&[0x8B], RDX, -24); // mode = statbuf->st_mode
+        self.bytes(&[0x8B, 0x42, 0x18]); // mov 24(%rdx), %eax
+        self.bytes(&[0x25, 0x00, 0xF0, 0x00, 0x00]); // and $0xF000, %eax
+        self.bytes(&[0x3D, 0x00, 0x40, 0x00, 0x00]); // cmp $0x4000, %eax
+        self.jcc_local(CC_JE, "fcda_isdir"); // S_IFDIR: Ok
+        self.jmp_local("fcda_stat_err");
+        self.local("fcda_isdir");
+        self.mem_rbp(&[0x8B], RDI, -24); // free(statbuf)
+        self.call_sym("ferra_free");
+        self.jmp_local("fcda_done");
+        self.local("fcda_stat_err");
+        self.mem_rbp(&[0x8B], RDI, -24); // free(statbuf)
+        self.call_sym("ferra_free");
+        self.jmp_local("fcda_err");
+        self.local("fcda_done");
+        self.mem_rbp(&[0x8B], RDI, -8); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (tag 0 = Ok)
+        self.bytes(&[0x31, 0xF6]); // xor %esi, %esi (payload unused)
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("fcda_err");
+        self.mem_rbp(&[0x8B], RDI, -8); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_mkdir_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+    }
+
+    /// v2.0 port (P0): `ferra_read_dir(path in %rdi) -> %rax`:
+    /// list a directory's entry names (not full paths, `.` and
+    /// `..` excluded, filesystem order) into a `Vec<String>`,
+    /// via SYS_getdents64 (217) — returning a
+    /// `Result<Vec<String>, String>` box. A `linux_dirent64`
+    /// entry is `{d_ino:8, d_off:8, d_reclen:u16 @ 16,
+    /// d_type:u8 @ 18, d_name @ 19}`. Frame slots (from %rbp):
+    /// -8 fd, -16 dentbuf, -24 pathbuf, -32 n, -40 pos,
+    /// -48 entry, -56 reclen. The Vec lives in callee-saved
+    /// %rbx (like `ferra_args`). Windows/macOS: returns `Err`
+    /// (on macOS the `opendir`/`readdir` libSystem calls are
+    /// not in the v1 import list, see WINDOWS-MACOS.md §4.5.1).
+    fn emit_read_dir(&mut self) {
+        self.sym("ferra_read_dir");
+        if self.is_windows() || self.is_macos() {
+            self.lea_rip(RDI, ".Lferra_readdir_err");
+            self.call_sym("ferra_string_from");
+            self.rr(&[0x89], RAX, RSI); // Err payload
+            self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+            self.call_sym("ferra_enum_new");
+            self.ret();
+            return;
+        }
+        self.b(0x55); // push %rbp
+        self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+        self.imm8_reg(5, RSP, 64); // sub $64, %rsp
+        self.push_reg(RBX); // save the Vec holder
+        self.call_sym("ferra_path_to_cstr");
+        self.mem_rbp(&[0x89], RAX, -24); // pathbuf
+        self.mem_rbp(&[0x8B], RDI, -24); // open(pathbuf, O_RDONLY|O_DIRECTORY)
+        self.mov_imm32_reg(RSI, 65536); // O_DIRECTORY
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
+        self.mov_imm32_reg(RAX, 2); // SYS_open
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JS, "frd_open_err");
+        self.mem_rbp(&[0x89], RAX, -8); // fd
+        self.mov_imm32_reg(RDI, 4096);
+        self.call_sym("ferra_alloc");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_rbp(&[0x89], RAX, -16); // dentbuf
+        self.call_sym("ferra_vec_new");
+        self.rr(&[0x89], RAX, RBX); // vec
+        self.local("frd_read_loop");
+        self.mem_rbp(&[0x8B], RDI, -8); // fd
+        self.mem_rbp(&[0x8B], RSI, -16); // dentbuf
+        self.mov_imm32_reg(RDX, 4096);
+        self.mov_imm32_reg(RAX, 217); // SYS_getdents64
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JS, "frd_read_err");
+        self.jcc_local(CC_JE, "frd_done"); // n == 0: end of directory
+        self.mem_rbp(&[0x89], RAX, -32); // n
+        self.mem_rbp(&[0xC7], 0, -40);
+        self.u32(0); // movq $0, -40(%rbp) (pos = 0)
+        self.local("frd_parse_loop");
+        self.mem_rbp(&[0x8B], RAX, -40); // pos
+        self.mem_rbp(&[0x3B], RAX, -32); // cmp -32(%rbp), %rax
+        self.jcc_local(CC_JAE, "frd_read_loop"); // pos >= n: next batch
+        self.mem_rbp(&[0x8B], RSI, -16); // entry = dentbuf + pos
+        self.rr(&[0x01], RAX, RSI); // add %rax, %rsi
+        // movzwq 16(%rsi), %rax (d_reclen)
+        self.bytes(&[0x48, 0x0F, 0xB7, 0x46, 0x10]);
+        self.mem_rbp(&[0x89], RSI, -48); // entry
+        self.mem_rbp(&[0x89], RAX, -56); // reclen
+        self.mem_base(&[0x8D], RDI, RSI, 19); // lea 19(%rsi), %rdi (d_name)
+        // Skip "." and "..": name[0] == '.' (0x2e) and
+        // (name[1] == 0 or (name[1] == '.' and name[2] == 0)).
+        self.bytes(&[0x80, 0x3F, 0x2E]); // cmpb $0x2e, (%rdi)
+        self.jcc_local(CC_JNE, "frd_push");
+        self.bytes(&[0x80, 0x7F, 0x01, 0x00]); // cmpb $0, 1(%rdi)
+        self.jcc_local(CC_JE, "frd_skip");
+        self.bytes(&[0x80, 0x7F, 0x01, 0x2E]); // cmpb $0x2e, 1(%rdi)
+        self.jcc_local(CC_JNE, "frd_push");
+        self.bytes(&[0x80, 0x7F, 0x02, 0x00]); // cmpb $0, 2(%rdi)
+        self.jcc_local(CC_JE, "frd_skip");
+        self.local("frd_push");
+        self.call_sym("ferra_string_from_cstr"); // rdi = name
+        self.rr(&[0x89], RAX, RSI); // elem
+        self.rr(&[0x89], RBX, RDI); // vec
+        self.call_sym("ferra_vec_push");
+        self.rr(&[0x89], RAX, RBX); // vec (may have moved)
+        self.local("frd_skip");
+        self.mem_rbp(&[0x8B], RAX, -40); // pos += reclen
+        self.mem_rbp(&[0x03], RAX, -56);
+        self.mem_rbp(&[0x89], RAX, -40);
+        self.jmp_local("frd_parse_loop");
+        self.local("frd_done");
+        self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
+        if self.is_macos() {
+            self.mac_call("close");
+        } else {
+            self.mov_imm32_reg(RAX, 3); // SYS_close
+            self.syscall();
+        }
+        self.mem_rbp(&[0x8B], RDI, -16); // free(dentbuf)
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RDI, -24); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (tag 0 = Ok)
+        self.rr(&[0x89], RBX, RSI); // payload = vec
+        self.call_sym("ferra_enum_new");
+        self.pop_reg(RBX);
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("frd_open_err");
+        self.mem_rbp(&[0x8B], RDI, -24); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_readdir_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.pop_reg(RBX);
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("frd_read_err");
+        self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
+        if self.is_macos() {
+            self.mac_call("close");
+        } else {
+            self.mov_imm32_reg(RAX, 3); // SYS_close
+            self.syscall();
+        }
+        self.mem_rbp(&[0x8B], RDI, -16); // free(dentbuf)
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RDI, -24); // free(pathbuf)
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_readdir_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI); // Err payload
+        self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+        self.call_sym("ferra_enum_new");
+        self.pop_reg(RBX);
+        self.b(0xC9); // leave
+        self.ret();
+    }
+
+    /// v2.0 port (P0): `ferra_current_dir() -> %rax`: the
+    /// process working directory via SYS_getcwd (79) into a
+    /// 4096-byte buffer, returning a `Result<String, String>`
+    /// box. Frame slots (from %rbp): -8 buf. Windows/macOS:
+    /// returns `Err` (on macOS the `getcwd` libSystem call is
+    /// not in the v1 import list, see WINDOWS-MACOS.md §4.5.1).
+    fn emit_current_dir(&mut self) {
+        self.sym("ferra_current_dir");
+        if self.is_windows() || self.is_macos() {
+            self.lea_rip(RDI, ".Lferra_getcwd_err");
+            self.call_sym("ferra_string_from");
+            self.rr(&[0x89], RAX, RSI); // Err payload
+            self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+            self.call_sym("ferra_enum_new");
+            self.ret();
+            return;
+        }
+        self.b(0x55); // push %rbp
+        self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+        self.imm8_reg(5, RSP, 16); // sub $16, %rsp
+        self.mov_imm32_reg(RDI, 4096);
+        self.call_sym("ferra_alloc");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_rbp(&[0x89], RAX, -8); // buf
+        self.rr(&[0x89], RAX, RDI); // getcwd(buf, 4096)
+        self.mov_imm32_reg(RSI, 4096);
+        self.mov_imm32_reg(RAX, 79); // SYS_getcwd
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JS, "fcd_err"); // NULL on failure
+        self.mem_rbp(&[0x8B], RDI, -8); // string_from_cstr(buf)
+        self.call_sym("ferra_string_from_cstr");
+        self.push_reg(RAX); // save the String
+        self.mem_rbp(&[0x8B], RDI, -8); // free(buf)
+        self.call_sym("ferra_free");
+        self.pop_reg(RSI); // payload = String
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (tag 0 = Ok)
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("fcd_err");
+        self.mem_rbp(&[0x8B], RDI, -8); // free(buf)
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_getcwd_err");
         self.call_sym("ferra_string_from");
         self.rr(&[0x89], RAX, RSI); // Err payload
         self.mov_imm32_reg(RDI, 1); // tag 1 = Err
@@ -4376,6 +5997,27 @@ mod tests {
     fn ir_for(src: &str) -> IrProgram {
         let prog = parser::parse(src).unwrap();
         lower(&prog).unwrap()
+    }
+
+    #[test]
+    fn sha256_vectors() {
+        // FIPS 180-4 vectors: empty string and "abc" (the two
+        // vectors the Mach-O CodeDirectory hashes depend on).
+        let hex = |h: [u8; 32]| h.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            hex(sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // A multi-block input (56 bytes: exactly one block after
+        // padding pushes it to two blocks) — guards the padding.
+        assert_eq!(
+            hex(sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
     }
 
     #[test]

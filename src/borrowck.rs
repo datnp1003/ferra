@@ -779,15 +779,23 @@ impl<'a> BChecker<'a> {
                         "std::env::args" => {
                             return Ty::Vec(Box::new(Ty::String));
                         }
-                        "std::fs::read_to_string" => {
+                        "std::fs::read_to_string" | "std::env::current_dir" => {
                             return Ty::Named(
                                 "Result".to_string(),
                                 vec![Ty::String, Ty::String],
                             );
                         }
+                        // v2.0 port (P0): `read_dir` lists entry names.
+                        "std::fs::read_dir" => {
+                            return Ty::Named(
+                                "Result".to_string(),
+                                vec![Ty::Vec(Box::new(Ty::String)), Ty::String],
+                            );
+                        }
                         "std::fs::write"
                         | "std::fs::write_bytes"
-                        | "std::fs::set_executable" => {
+                        | "std::fs::set_executable"
+                        | "std::fs::create_dir_all" => {
                             return Ty::Named(
                                 "Result".to_string(),
                                 vec![Ty::Unit, Ty::String],
@@ -1686,7 +1694,10 @@ impl<'a> BChecker<'a> {
                         | "std::fs::read_to_string"
                         | "std::fs::write"
                         | "std::fs::write_bytes"
-                        | "std::fs::set_executable" => {
+                        | "std::fs::set_executable"
+                        | "std::fs::create_dir_all"
+                        | "std::fs::read_dir"
+                        | "std::env::current_dir" => {
                             // B0b: these return owned values (or
                             // `()`) that borrow from nothing local;
                             // their arguments are only read.
@@ -3177,7 +3188,10 @@ impl<'a> BChecker<'a> {
                 | "std::fs::read_to_string"
                 | "std::fs::write"
                 | "std::fs::write_bytes"
-                | "std::fs::set_executable" => {
+                | "std::fs::set_executable"
+                | "std::fs::create_dir_all"
+                | "std::fs::read_dir"
+                | "std::env::current_dir" => {
                     for arg in args {
                         self.check_expr(arg, Ctx::Read, Dest::Transient)?;
                     }

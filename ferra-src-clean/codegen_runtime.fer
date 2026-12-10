@@ -1441,6 +1441,289 @@ pub fn runtime_read_to_string(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut V
     x86_ret(&mut *code);
 }
 
+// v2.0 port (P0): `ferra_create_dir_all(path in %rdi) ->
+// %rax`: mkdir -p (mode 0o755, SYS_mkdir = 83),
+// returning a `Result<(), String>` box. An
+// already-existing directory (EEXIST) is Ok; an existing
+// file is Err (verified with SYS_newfstatat = 262,
+// `st_mode` at offset 24, S_ISDIR = (mode & 0xF000) ==
+// 0x4000). Frame slots (from %rbp): -8 pathbuf, -16 i,
+// -24 statbuf. Mirrors `emit_create_dir_all` in
+// `src/elf.rs` (Linux only; the Ferra compiler has no
+// Windows target).
+pub fn runtime_create_dir_all(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_create_dir_all");
+    x86_b(&mut *code, 85);
+    x86_rr(&mut *code, 137, -1, X86_RSP, X86_RBP);
+    x86_imm8_reg(&mut *code, 5, X86_RSP, 32);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_path_to_cstr");
+    x86_mem_rbp(&mut *code, 137, -1, X86_RAX, -8);
+    x86_mem_rbp(&mut *code, 199, -1, 0, -16);
+    x86_u32(&mut *code, 0);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fcda_loop");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RAX, -16);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RSI, -8);
+    let cda1 = vec![72, 15, 182, 12, 6];
+    x86_raw(&mut *code, &cda1);
+    x86_rr(&mut *code, 133, -1, X86_RCX, X86_RCX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "fcda_final");
+    let cda2 = vec![131, 249, 47];
+    x86_raw(&mut *code, &cda2);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "fcda_next");
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "fcda_next");
+    let cda3 = vec![198, 4, 6, 0];
+    x86_raw(&mut *code, &cda3);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 493);
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 83);
+    x86_syscall(&mut *code);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNS, "fcda_mkdir_ok");
+    let cda4 = vec![72, 131, 248, 239];
+    x86_raw(&mut *code, &cda4);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "fcda_mkdir_ok");
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "fcda_err");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fcda_mkdir_ok");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RAX, -16);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RSI, -8);
+    let cda5 = vec![198, 4, 6, 47];
+    x86_raw(&mut *code, &cda5);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fcda_next");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RAX, -16);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX);
+    x86_mem_rbp(&mut *code, 137, -1, X86_RAX, -16);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "fcda_loop");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fcda_final");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 493);
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 83);
+    x86_syscall(&mut *code);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNS, "fcda_done");
+    let cda6 = vec![72, 131, 248, 239];
+    x86_raw(&mut *code, &cda6);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "fcda_err");
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 144);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_oom");
+    x86_mem_rbp(&mut *code, 137, -1, X86_RAX, -24);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, -100);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RSI, -8);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDX, -24);
+    let cda7 = vec![69, 49, 210];
+    x86_raw(&mut *code, &cda7);
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 262);
+    x86_syscall(&mut *code);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "fcda_stat_err");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDX, -24);
+    let cda8 = vec![139, 66, 24];
+    x86_raw(&mut *code, &cda8);
+    let cda9 = vec![37, 0, 240, 0, 0];
+    x86_raw(&mut *code, &cda9);
+    let cda10 = vec![61, 0, 64, 0, 0];
+    x86_raw(&mut *code, &cda10);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "fcda_isdir");
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "fcda_stat_err");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fcda_isdir");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -24);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "fcda_done");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fcda_stat_err");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -24);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "fcda_err");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fcda_done");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    let cda11 = vec![49, 255];
+    x86_raw(&mut *code, &cda11);
+    let cda12 = vec![49, 246];
+    x86_raw(&mut *code, &cda12);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
+    x86_b(&mut *code, 201);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fcda_err");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDI, ".Lferra_mkdir_err");
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_string_from");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RSI);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 1);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
+    x86_b(&mut *code, 201);
+    x86_ret(&mut *code);
+}
+
+// v2.0 port (P0): `ferra_read_dir(path in %rdi) -> %rax`:
+// list a directory's entry names (not full paths, `.` and
+// `..` excluded, filesystem order) into a `Vec<String>`,
+// via SYS_getdents64 (217) — returning a
+// `Result<Vec<String>, String>` box. Frame slots (from
+// %rbp): -8 fd, -16 dentbuf, -24 pathbuf, -32 n, -40 pos,
+// -48 entry, -56 reclen. The Vec lives in callee-saved
+// %rbx (like `ferra_args`). Mirrors `emit_read_dir` in
+// `src/elf.rs` (Linux only).
+pub fn runtime_read_dir(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_read_dir");
+    x86_b(&mut *code, 85);
+    x86_rr(&mut *code, 137, -1, X86_RSP, X86_RBP);
+    x86_imm8_reg(&mut *code, 5, X86_RSP, 64);
+    x86_push_reg(&mut *code, X86_RBX);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_path_to_cstr");
+    x86_mem_rbp(&mut *code, 137, -1, X86_RAX, -24);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -24);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 65536);
+    let rd1 = vec![49, 210];
+    x86_raw(&mut *code, &rd1);
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 2);
+    x86_syscall(&mut *code);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "frd_open_err");
+    x86_mem_rbp(&mut *code, 137, -1, X86_RAX, -8);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 4096);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_oom");
+    x86_mem_rbp(&mut *code, 137, -1, X86_RAX, -16);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_vec_new");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RBX);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "frd_read_loop");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RSI, -16);
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 4096);
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 217);
+    x86_syscall(&mut *code);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "frd_read_err");
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "frd_done");
+    x86_mem_rbp(&mut *code, 137, -1, X86_RAX, -32);
+    x86_mem_rbp(&mut *code, 199, -1, 0, -40);
+    x86_u32(&mut *code, 0);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "frd_parse_loop");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RAX, -40);
+    x86_mem_rbp(&mut *code, 59, -1, X86_RAX, -32);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "frd_read_loop");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RSI, -16);
+    x86_rr(&mut *code, 1, -1, X86_RAX, X86_RSI);
+    let rd2 = vec![72, 15, 183, 70, 16];
+    x86_raw(&mut *code, &rd2);
+    x86_mem_rbp(&mut *code, 137, -1, X86_RSI, -48);
+    x86_mem_rbp(&mut *code, 137, -1, X86_RAX, -56);
+    x86_mem_base(&mut *code, 141, -1, X86_RDI, X86_RSI, 19);
+    let rd3 = vec![128, 63, 46];
+    x86_raw(&mut *code, &rd3);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "frd_push");
+    let rd4 = vec![128, 127, 1, 0];
+    x86_raw(&mut *code, &rd4);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "frd_skip");
+    let rd5 = vec![128, 127, 1, 46];
+    x86_raw(&mut *code, &rd5);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "frd_push");
+    let rd6 = vec![128, 127, 2, 0];
+    x86_raw(&mut *code, &rd6);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "frd_skip");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "frd_push");
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_string_from_cstr");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RSI);
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_vec_push");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RBX);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "frd_skip");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RAX, -40);
+    x86_mem_rbp(&mut *code, 3, -1, X86_RAX, -56);
+    x86_mem_rbp(&mut *code, 137, -1, X86_RAX, -40);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "frd_parse_loop");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "frd_done");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 3);
+    x86_syscall(&mut *code);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -16);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -24);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    let rd7 = vec![49, 255];
+    x86_raw(&mut *code, &rd7);
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RSI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_b(&mut *code, 201);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "frd_open_err");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -24);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDI, ".Lferra_readdir_err");
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_string_from");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RSI);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 1);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_b(&mut *code, 201);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "frd_read_err");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 3);
+    x86_syscall(&mut *code);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -16);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -24);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDI, ".Lferra_readdir_err");
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_string_from");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RSI);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 1);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_b(&mut *code, 201);
+    x86_ret(&mut *code);
+}
+
+// v2.0 port (P0): `ferra_current_dir() -> %rax`: the
+// process working directory via SYS_getcwd (79) into a
+// 4096-byte buffer, returning a `Result<String, String>`
+// box. Frame slots (from %rbp): -8 buf. Mirrors
+// `emit_current_dir` in `src/elf.rs` (Linux only).
+pub fn runtime_current_dir(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_current_dir");
+    x86_b(&mut *code, 85);
+    x86_rr(&mut *code, 137, -1, X86_RSP, X86_RBP);
+    x86_imm8_reg(&mut *code, 5, X86_RSP, 16);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 4096);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_oom");
+    x86_mem_rbp(&mut *code, 137, -1, X86_RAX, -8);
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RDI);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 4096);
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 79);
+    x86_syscall(&mut *code);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "fcd_err");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_string_from_cstr");
+    x86_push_reg(&mut *code, X86_RAX);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_pop_reg(&mut *code, X86_RSI);
+    let cd1 = vec![49, 255];
+    x86_raw(&mut *code, &cd1);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
+    x86_b(&mut *code, 201);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fcd_err");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDI, ".Lferra_getcwd_err");
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_string_from");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RSI);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 1);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
+    x86_b(&mut *code, 201);
+    x86_ret(&mut *code);
+}
+
 // Emit every runtime helper, in the same order as
 // `emit_runtime` in `src/elf.rs`.
 // v1.2/v1.3: `ferra_futex_wait(box in %rdi, offset in
@@ -2025,6 +2308,9 @@ pub fn runtime_emit(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, f
     runtime_set_executable(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_args(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_read_to_string(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_create_dir_all(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_read_dir(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_current_dir(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_futex_wait(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_futex_wake(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_mutex_new(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);

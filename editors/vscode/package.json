@@ -1,0 +1,99 @@
+{
+  "activationEvents": [
+    "onLanguage:ferra"
+  ],
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "ferra.formatFile",
+        "title": "Ferra: Format File"
+      },
+      {
+        "command": "ferra.runFile",
+        "title": "Ferra: Run File"
+      },
+      {
+        "command": "ferra.checkFile",
+        "title": "Ferra: Check File"
+      }
+    ],
+    "configuration": {
+      "properties": {
+        "ferra.serverPath": {
+          "default": "ferra",
+          "description": "Path to the Ferra compiler binary (used for the language server, formatting, running and checking). Use an absolute path if `ferra` is not on your PATH.",
+          "type": "string"
+        },
+        "ferra.trace": {
+          "default": "off",
+          "description": "Traces the communication between VS Code and the Ferra language server.",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "type": "string"
+        }
+      },
+      "title": "Ferra"
+    },
+    "grammars": [
+      {
+        "language": "ferra",
+        "path": "./syntaxes/ferra.tmLanguage.json",
+        "scopeName": "source.ferra"
+      }
+    ],
+    "languages": [
+      {
+        "aliases": [
+          "Ferra"
+        ],
+        "configuration": "./language-configuration.json",
+        "extensions": [
+          ".fer"
+        ],
+        "id": "ferra"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "ferra",
+        "path": "./snippets/ferra.json"
+      }
+    ]
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1",
+    "vscode-languageserver-protocol": "^3.17.5"
+  },
+  "description": "Language support for Ferra — a memory-safe, compiled programming language. Syntax highlighting, snippets, and LSP-powered diagnostics, hover, go-to-definition and completion via `ferra lsp`.",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.3.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.0"
+  },
+  "displayName": "Ferra",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./out/extension.js",
+  "name": "ferra",
+  "publisher": "datnp1003",
+  "scripts": {
+    "compile": "tsc --noEmit -p ./ && esbuild src/extension.ts --bundle --platform=node --target=node16 --external:vscode --outfile=out/extension.js --sourcemap",
+    "package": "vsce package",
+    "watch": "tsc -watch -p ./",
+    "typecheck": "tsc --noEmit -p ./"
+  },
+  "version": "2.0.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/datnp1003/ferra"
+  }
+}

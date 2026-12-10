@@ -1,0 +1,105 @@
+{
+  "enum": {
+    "body": [
+      "enum ${1:Name} {",
+      "\t${2:Variant},",
+      "}"
+    ],
+    "description": "Enum definition",
+    "prefix": "enum"
+  },
+  "eprintln!": {
+    "body": [
+      "eprintln!(${1:\"{}\"}${2:, args});"
+    ],
+    "description": "Print a line to stderr",
+    "prefix": "eprintln!"
+  },
+  "fn": {
+    "body": [
+      "fn ${1:name}(${2:args}) -> ${3:Ret} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Function definition",
+    "prefix": "fn"
+  },
+  "for": {
+    "body": [
+      "for ${1:item} in ${2:iter} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "For loop",
+    "prefix": "for"
+  },
+  "if": {
+    "body": [
+      "if (${1:cond}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "If expression",
+    "prefix": "if"
+  },
+  "impl": {
+    "body": [
+      "impl ${1:Type} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Impl block",
+    "prefix": "impl"
+  },
+  "let": {
+    "body": [
+      "let ${1:mut }${2:name} = ${3:expr};"
+    ],
+    "description": "Let binding",
+    "prefix": "let"
+  },
+  "match": {
+    "body": [
+      "match ${1:expr} {",
+      "\t${2:pattern} => ${3:expr},",
+      "\t_ => ${4:expr},",
+      "}"
+    ],
+    "description": "Match expression",
+    "prefix": "match"
+  },
+  "println!": {
+    "body": [
+      "println!(${1:\"{}\"}${2:, args});"
+    ],
+    "description": "Print a line to stdout",
+    "prefix": "println!"
+  },
+  "struct": {
+    "body": [
+      "struct ${1:Name} {",
+      "\t${2:field}: ${3:Type},",
+      "}"
+    ],
+    "description": "Struct definition",
+    "prefix": "struct"
+  },
+  "trait": {
+    "body": [
+      "trait ${1:Name} {",
+      "\tfn ${2:method}(&self) -> ${3:Ret};",
+      "}"
+    ],
+    "description": "Trait definition",
+    "prefix": "trait"
+  },
+  "while": {
+    "body": [
+      "while (${1:cond}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "While loop",
+    "prefix": "while"
+  }
+}

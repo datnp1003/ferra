@@ -1,0 +1,1478 @@
+// manifest_manifest.fer — Ferra `ferra.toml` manifest parser + model
+// (v2.0 package manager, V2.0.md §2).
+//
+// A faithful port of `src/manifest.rs` (Rust): the TOML-subset
+// parser (`parse_manifest_text` / `parse_sections`), the `Manifest`
+// model with validation, `Version` / `VersionReq` with caret/exact
+// ranges, and `check_compiler_compat`. Error strings are
+// byte-identical to the Rust implementation, including line numbers
+// (`error: invalid ferra.toml at <path>:<line>: <reason>`).
+//
+// Representation follows the flat-arena style of the rest of the
+// compiler (`Program` / `ProgramInfo`): the parser works on plain
+// local `Vec`s passed as `&mut` parameters, and the `Manifest`
+// struct is built once, at the end, from the finished vectors.
+// (Ferra cannot push to a `Vec` field of a struct — the push is
+// silently lost through `&mut`, and segfaults on a local — and
+// `String` methods (`push` / `push_str`) do NOT work through a
+// `&mut String` receiver: the Rust typechecker checks
+// `bt != Ty::String` without stripping refs, so string results
+// must be RETURNED by value, never passed out through `&mut`.)
+//
+// Two SILENT MISCOMPILES found while testing this module (the
+// compiler accepts the code and produces a binary that reads
+// garbage - no error, no panic - so the rules below are load
+// bearing for every later phase):
+//   * Never take `&` of a struct field (`&s.name`, whether `s`
+//     is owned or behind `&S`): the resulting `&str` has a garbage
+//     pointer AND length (observed len 140723708725776 - it
+//     dumped process memory). Copy the field to a local `String`
+//     first (via `format!("{}", s.name)`) and take `&` of that.
+//     (`format!("{}", s.name)` itself and `s.name.len()` are
+//     fine; `&` of a local `String`, a `Vec` element, or a
+//     temporary is fine.)
+//   * Never take `&` of a `&str`-typed binding: string literals
+//     bind as `&str` (`let v: String = "x"` is a type error), so
+//     `&lit_binding` is `&&str`, accepted but miscompiled the
+//     same way. Pass the binding directly instead.
+//   * Never destructure a tuple (`let (a, b) = call()` — or
+//     `let (a, b) = tuple_var`): the Ferra-written compiler
+//     mis-types the surrounding code when a module function does
+//     this (bogus "unknown variable" / "cannot index" errors at
+//     distant lines; the existing compiler modules never use the
+//     shape). Bind the call result and use field access instead:
+//     `let r = call(...); ... r.0 ... r.1 ...`. (Destructuring
+//     works in single-file mode and in the Rust compiler — it is
+//     the Ferra-written compiler's `mod` loading that breaks it.)
+//   * Formatting a `char` VARIABLE with `{}` prints its code
+//     point as a number (char x -> 120); only a char LITERAL in
+//     `format!` prints the character (`println!` always prints
+//     the code). Convert a char variable to a 1-char `String`
+//     with `push` before formatting it.
+//
+// Types: version components are `i32` (Rust uses `u64`; no
+// realistic version overflows `i32`, and a huge component wraps
+// instead of erroring — see `manifest_parse_u32`).
+//
+// Error reporting follows the `LexResult` / `ParseResult` /
+// `BorrowckResult` idiom of the rest of the compiler: codegen
+// v0.1 only allows single-slot `Result` payloads (`i32` / `bool`
+// / `f64` / `String` / `Box` / `Vec` / slice / `&T` / a user enum
+// / `()` — see `src/ir.rs` `check_enum_payload`), so a struct or
+// a tuple CANNOT be a `Result` payload. Fallible helpers therefore
+// return a plain `(ok, ...)` tuple — `(bool, ManifestVersion)`,
+// `(bool, i32, String)` where the `String` is the value on success
+// and the error message on failure — and `manifest_parse_text` /
+// `manifest_parse_file` return the `Manifest` itself, with
+// `ok == false` and `err` set on failure (like `LexResult.ok` /
+// `err_message`). Callers unwrap a `Result` with a `match` whose
+// `Err` arm diverges (`return manifest_failed(...)`).
+//
+// Limitations vs the Rust implementation:
+//   * `manifest_parse_file` cannot reproduce the OS error text in
+//     "error: cannot read <path>: <os error>" — the Ferra runtime
+//     only reports "cannot open file" / "cannot read file".
+//   * Path handling is string-based (no `PathBuf`): `dir` is the
+//     parent directory by string scan.
+
+// ---------- small helpers ----------
+
+fn manifest_substr(s: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end && i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn manifest_substr_from(s: &str, start: i32) -> String {
+    return manifest_substr(s, start, s.len());
+}
+
+fn manifest_is_digit(c: i32) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+fn manifest_is_lower(c: i32) -> bool {
+    return c >= 97 && c <= 122;
+}
+
+fn manifest_is_upper(c: i32) -> bool {
+    return c >= 65 && c <= 90;
+}
+
+fn manifest_is_alpha(c: i32) -> bool {
+    return manifest_is_lower(c) || manifest_is_upper(c);
+}
+
+fn manifest_is_alnum(c: i32) -> bool {
+    return manifest_is_alpha(c) || manifest_is_digit(c);
+}
+
+fn manifest_is_key_char(c: i32) -> bool {
+    return manifest_is_alnum(c) || c == 95 || c == 45;
+}
+
+fn manifest_is_key_str(s: &str) -> bool {
+    let mut i = 0;
+    while i < s.len() {
+        if !manifest_is_key_char(s[i] as i32) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Hand-rolled unsigned decimal parse (there is no `str::parse`).
+// Returns (ok, value); ok is false for "" or any non-digit.
+fn manifest_parse_u32(s: &str) -> (bool, i32) {
+    if s.is_empty() {
+        return (false, 0);
+    }
+    let mut v: i32 = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if !manifest_is_digit(c) {
+            return (false, 0);
+        }
+        v = v * 10 + (c - 48);
+        i += 1;
+    }
+    return (true, v);
+}
+
+fn manifest_err(path: &str, line: i32, reason: &str) -> String {
+    return format!("error: invalid ferra.toml at {}:{}: {}", path, line, reason);
+}
+
+// ---------- Version ----------
+
+pub struct ManifestVersion {
+    major: i32,
+    minor: i32,
+    patch: i32,
+}
+
+pub fn manifest_version_new(major: i32, minor: i32, patch: i32) -> ManifestVersion {
+    return ManifestVersion { major: major, minor: minor, patch: patch };
+}
+
+pub fn manifest_version_to_string(v: &ManifestVersion) -> String {
+    return format!("{}.{}.{}", v.major, v.minor, v.patch);
+}
+
+// -1 / 0 / 1 (Rust `Ord`).
+pub fn manifest_version_cmp(a: &ManifestVersion, b: &ManifestVersion) -> i32 {
+    if a.major != b.major {
+        if a.major < b.major {
+            return -1;
+        }
+        return 1;
+    }
+    if a.minor != b.minor {
+        if a.minor < b.minor {
+            return -1;
+        }
+        return 1;
+    }
+    if a.patch != b.patch {
+        if a.patch < b.patch {
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+// Parse a strict `MAJOR.MINOR.PATCH` version (no prerelease /
+// build metadata). Returns (ok, version); a plain tuple, since a
+// struct cannot be a `Result` payload in codegen v0.1 — the
+// caller builds the error message (which differs per call site:
+// the package `version` field reports a prerelease error, a
+// dependency requirement reports `unsupported version
+// requirement`).
+pub fn manifest_version_try_parse(s: &str) -> (bool, ManifestVersion) {
+    if s.contains("-") || s.contains("+") {
+        return (false, manifest_version_new(0, 0, 0));
+    }
+    let parts = s.split(".");
+    if parts.len() != 3 {
+        return (false, manifest_version_new(0, 0, 0));
+    }
+    let p0 = manifest_parse_u32(&parts[0]);
+    let p1 = manifest_parse_u32(&parts[1]);
+    let p2 = manifest_parse_u32(&parts[2]);
+    if !p0.0 || !p1.0 || !p2.0 {
+        return (false, manifest_version_new(0, 0, 0));
+    }
+    return (true, manifest_version_new(p0.1, p1.1, p2.1));
+}
+
+// Parse "1", "1.3", "1.3.2" (missing components default to 0).
+// Returns (ok, version); a plain tuple, since `Option<Struct>`
+// payloads are not supported in codegen v0.1.
+pub fn manifest_version_parse_partial(s: &str) -> (bool, ManifestVersion) {
+    if s.contains("-") || s.contains("+") {
+        return (false, manifest_version_new(0, 0, 0));
+    }
+    let parts = s.split(".");
+    if parts.len() == 0 || parts.len() > 3 {
+        return (false, manifest_version_new(0, 0, 0));
+    }
+    let p0 = manifest_parse_u32(&parts[0]);
+    if !p0.0 {
+        return (false, manifest_version_new(0, 0, 0));
+    }
+    let n0 = p0.1;
+    let mut n1 = 0;
+    let mut n2 = 0;
+    if parts.len() > 1 {
+        let p1 = manifest_parse_u32(&parts[1]);
+        if !p1.0 {
+            return (false, manifest_version_new(0, 0, 0));
+        }
+        n1 = p1.1;
+    }
+    if parts.len() > 2 {
+        let p2 = manifest_parse_u32(&parts[2]);
+        if !p2.0 {
+            return (false, manifest_version_new(0, 0, 0));
+        }
+        n2 = p2.1;
+    }
+    return (true, manifest_version_new(n0, n1, n2));
+}
+
+// ---------- VersionReq ----------
+
+pub const MANIFEST_REQ_CARET: i32 = 0;
+pub const MANIFEST_REQ_EXACT: i32 = 1;
+
+pub struct ManifestReq {
+    kind: i32,
+    major: i32,
+    minor: i32,
+    patch: i32,
+    text: String,
+}
+
+pub fn manifest_req_zero() -> ManifestReq {
+    return ManifestReq { kind: MANIFEST_REQ_CARET, major: 0, minor: 0, patch: 0, text: String::from("") };
+}
+
+pub fn manifest_req_text(r: &ManifestReq) -> String {
+    return format!("{}", r.text);
+}
+
+// Parse a version requirement (`=x.y.z` exact, `^x.y.z` caret,
+// bare `x.y.z` caret). Returns (ok, req); a plain tuple, since a
+// struct cannot be a `Result` payload in codegen v0.1 — the
+// caller builds the `unsupported version requirement` error (it
+// depends only on `s`, the dependency name, the path and the
+// line, all known to the caller).
+pub fn manifest_req_try_parse(s: &str) -> (bool, ManifestReq) {
+    if s.starts_with("=") {
+        let rest = manifest_substr_from(s, 1);
+        let pv = manifest_version_try_parse(&rest);
+        if !pv.0 {
+            return (false, manifest_req_zero());
+        }
+        let v = pv.1;
+        return (true, ManifestReq { kind: MANIFEST_REQ_EXACT, major: v.major, minor: v.minor, patch: v.patch, text: format!("{}", s) });
+    }
+    if s.starts_with("^") {
+        let rest = manifest_substr_from(s, 1);
+        let pv = manifest_version_try_parse(&rest);
+        if !pv.0 {
+            return (false, manifest_req_zero());
+        }
+        let v = pv.1;
+        return (true, ManifestReq { kind: MANIFEST_REQ_CARET, major: v.major, minor: v.minor, patch: v.patch, text: format!("{}", s) });
+    }
+    // Bare `x.y.z` means caret (Cargo-style default).
+    let pv = manifest_version_try_parse(s);
+    if !pv.0 {
+        return (false, manifest_req_zero());
+    }
+    let v = pv.1;
+    return (true, ManifestReq { kind: MANIFEST_REQ_CARET, major: v.major, minor: v.minor, patch: v.patch, text: format!("^{}", s) });
+}
+
+// The half-open range `[lo, hi)` this requirement accepts.
+// Caret rules (§4.3): the leftmost non-zero component is fixed.
+pub fn manifest_req_lo(req: &ManifestReq) -> ManifestVersion {
+    return manifest_version_new(req.major, req.minor, req.patch);
+}
+
+pub fn manifest_req_hi(req: &ManifestReq) -> ManifestVersion {
+    if req.kind == MANIFEST_REQ_EXACT {
+        return manifest_version_new(req.major, req.minor, req.patch + 1);
+    }
+    if req.major > 0 {
+        return manifest_version_new(req.major + 1, 0, 0);
+    }
+    if req.minor > 0 {
+        return manifest_version_new(0, req.minor + 1, 0);
+    }
+    return manifest_version_new(0, 0, req.patch + 1);
+}
+
+pub fn manifest_req_satisfies(req: &ManifestReq, v: &ManifestVersion) -> bool {
+    let lo = manifest_req_lo(req);
+    let hi = manifest_req_hi(req);
+    return manifest_version_cmp(v, &lo) >= 0 && manifest_version_cmp(v, &hi) < 0;
+}
+
+// Do two requirements admit any common version?
+pub fn manifest_req_overlaps(a: &ManifestReq, b: &ManifestReq) -> bool {
+    let lo1 = manifest_req_lo(a);
+    let hi1 = manifest_req_hi(a);
+    let lo2 = manifest_req_lo(b);
+    let hi2 = manifest_req_hi(b);
+    return manifest_version_cmp(&lo1, &hi2) < 0 && manifest_version_cmp(&lo2, &hi1) < 0;
+}
+
+// ---------- names ----------
+
+// Hyphens → underscores (§2.3, §5.1).
+pub fn manifest_normalize_name(name: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < name.len() {
+        if name[i] == '-' {
+            out.push('_');
+        } else {
+            out.push(name[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Validate a package name (§2.3). Returns the full `error: ...`
+// message on failure (the caller supplies the manifest path and
+// the line of the `name` key).
+pub fn manifest_validate_package_name(name: &str, path: &str, line: i32) -> Result<(), String> {
+    let mut ok = !name.is_empty() && name.len() <= 64;
+    if ok {
+        let first = name[0] as i32;
+        if !manifest_is_lower(first) {
+            ok = false;
+        }
+    }
+    if ok {
+        let mut i = 0;
+        while i < name.len() {
+            let c = name[i] as i32;
+            if !manifest_is_lower(c) && !manifest_is_digit(c) && c != 45 && c != 95 {
+                ok = false;
+            }
+            i += 1;
+        }
+    }
+    if !ok {
+        return Err(format!("error: invalid package name '{}' in ferra.toml at {}:{}: package names must start with a lowercase letter and contain only lowercase letters, digits, '-' and '_'", name, path, line));
+    }
+    if name == "std" {
+        return Err(format!("error: package name 'std' is reserved in ferra.toml at {}:{}", path, line));
+    }
+    return Ok(());
+}
+
+// Is `name` a valid Ferra identifier (used for `[lib] name`)?
+pub fn manifest_is_valid_ident(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let first = name[0] as i32;
+    if !manifest_is_alpha(first) && first != 95 {
+        return false;
+    }
+    let mut i = 1;
+    while i < name.len() {
+        let c = name[i] as i32;
+        if !manifest_is_alnum(c) && c != 95 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// ---------- Manifest model ----------
+
+// A parsed `ferra.toml` (§2). Flat parallel vectors (see the file
+// header): dependency rows live in `dep_*`, `[[bin]]` rows in
+// `bin_*`, and absent optionals are empty strings guarded by a
+// `has_*` flag — never `Option`, which cannot carry a struct
+// payload in codegen v0.1.
+pub struct Manifest {
+    // Parse status, `LexResult`-style: `ok == false` means the
+    // manifest failed to parse, and `err` holds the full
+    // `error: invalid ferra.toml at ...` message. All other fields
+    // are only meaningful when `ok` is true.
+    ok: bool,
+    err: String,
+    name: String,
+    version_major: i32,
+    version_minor: i32,
+    version_patch: i32,
+    edition: String,
+    ferra: String,
+    has_ferra: bool,
+    authors: Vec<String>,
+    description: String,
+    has_description: bool,
+    dep_names: Vec<String>,
+    dep_paths: Vec<String>,
+    dep_has_version: Vec<bool>,
+    dep_req_kind: Vec<i32>,
+    dep_req_major: Vec<i32>,
+    dep_req_minor: Vec<i32>,
+    dep_req_patch: Vec<i32>,
+    dep_req_text: Vec<String>,
+    dep_lines: Vec<i32>,
+    has_lib: bool,
+    lib_name: String,
+    has_lib_name: bool,
+    lib_path: String,
+    has_lib_path: bool,
+    lib_line: i32,
+    bin_names: Vec<String>,
+    bin_paths: Vec<String>,
+    bin_has_path: Vec<bool>,
+    bin_lines: Vec<i32>,
+    has_workspace: bool,
+    workspace_members: Vec<String>,
+    has_package: bool,
+    package_line: i32,
+    path: String,
+    dir: String,
+}
+
+// Parent directory by string scan (Rust `Path::parent`): "" for a
+// bare file name, "/" for "/ferra.toml", "." for an empty path.
+fn manifest_dir_of(path: &str) -> String {
+    if path.is_empty() {
+        return String::from(".");
+    }
+    let mut last = -1;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == '/' {
+            last = i;
+        }
+        i += 1;
+    }
+    if last < 0 {
+        return String::from("");
+    }
+    if last == 0 {
+        return String::from("/");
+    }
+    return manifest_substr(path, 0, last);
+}
+
+pub fn manifest_empty(path: &str) -> Manifest {
+    let authors: Vec<String> = Vec::new();
+    let dep_names: Vec<String> = Vec::new();
+    let dep_paths: Vec<String> = Vec::new();
+    let dep_has_version: Vec<bool> = Vec::new();
+    let dep_req_kind: Vec<i32> = Vec::new();
+    let dep_req_major: Vec<i32> = Vec::new();
+    let dep_req_minor: Vec<i32> = Vec::new();
+    let dep_req_patch: Vec<i32> = Vec::new();
+    let dep_req_text: Vec<String> = Vec::new();
+    let dep_lines: Vec<i32> = Vec::new();
+    let bin_names: Vec<String> = Vec::new();
+    let bin_paths: Vec<String> = Vec::new();
+    let bin_has_path: Vec<bool> = Vec::new();
+    let bin_lines: Vec<i32> = Vec::new();
+    let workspace_members: Vec<String> = Vec::new();
+    return Manifest {
+        ok: true,
+        err: String::from(""),
+        name: String::from(""),
+        version_major: 0,
+        version_minor: 0,
+        version_patch: 0,
+        edition: String::from("1"),
+        ferra: String::from(""),
+        has_ferra: false,
+        authors: authors,
+        description: String::from(""),
+        has_description: false,
+        dep_names: dep_names,
+        dep_paths: dep_paths,
+        dep_has_version: dep_has_version,
+        dep_req_kind: dep_req_kind,
+        dep_req_major: dep_req_major,
+        dep_req_minor: dep_req_minor,
+        dep_req_patch: dep_req_patch,
+        dep_req_text: dep_req_text,
+        dep_lines: dep_lines,
+        has_lib: false,
+        lib_name: String::from(""),
+        has_lib_name: false,
+        lib_path: String::from(""),
+        has_lib_path: false,
+        lib_line: 0,
+        bin_names: bin_names,
+        bin_paths: bin_paths,
+        bin_has_path: bin_has_path,
+        bin_lines: bin_lines,
+        has_workspace: false,
+        workspace_members: workspace_members,
+        has_package: false,
+        package_line: 0,
+        path: format!("{}", path),
+        dir: manifest_dir_of(path),
+    };
+}
+
+// A failed manifest: `ok == false` with the error message.
+// (The `Manifest` is returned directly instead of
+// `Result<Manifest, String>` — a struct cannot be a `Result`
+// payload in codegen v0.1.)
+pub fn manifest_failed(path: &str, err: String) -> Manifest {
+    let mut m = manifest_empty(path);
+    m.ok = false;
+    m.err = err;
+    return m;
+}
+
+pub fn manifest_version(m: &Manifest) -> ManifestVersion {
+    return manifest_version_new(m.version_major, m.version_minor, m.version_patch);
+}
+
+// Normalized package name: hyphens → underscores (§2.3).
+pub fn manifest_normalized_name(m: &Manifest) -> String {
+    // Copy the field to a local first: taking `&` of a struct
+    // field is miscompiled (the `&str` points at garbage).
+    let name = format!("{}", m.name);
+    return manifest_normalize_name(&name);
+}
+
+// Library target name after normalization (§2.5): the explicit
+// `[lib] name`, else the package name with `-` → `_`.
+pub fn manifest_lib_name(m: &Manifest) -> String {
+    if m.has_lib && m.has_lib_name {
+        let lib_name = format!("{}", m.lib_name);
+        return manifest_normalize_name(&lib_name);
+    }
+    return manifest_normalized_name(m);
+}
+
+// Library target path, relative to the package directory.
+pub fn manifest_lib_path(m: &Manifest) -> String {
+    if m.has_lib && m.has_lib_path {
+        return format!("{}", m.lib_path);
+    }
+    return String::from("src/lib.fer");
+}
+
+pub fn manifest_has_lib(m: &Manifest) -> bool {
+    return m.has_lib;
+}
+
+pub fn manifest_bin_count(m: &Manifest) -> i32 {
+    return m.bin_names.len();
+}
+
+pub fn manifest_bin_name(m: &Manifest, i: i32) -> String {
+    return format!("{}", m.bin_names[i]);
+}
+
+// Binary target path, relative to the package dir (§2.5):
+// explicit `path`, else `src/bin/<name>.fer`.
+pub fn manifest_bin_path(m: &Manifest, i: i32) -> String {
+    if m.bin_has_path[i] {
+        return format!("{}", m.bin_paths[i]);
+    }
+    return format!("src/bin/{}.fer", m.bin_names[i]);
+}
+
+// Binary targets as parallel (names, paths) (§2.5). A manifest
+// with neither `[lib]` nor any `[[bin]]` is a binary package with
+// one implicit bin; a lib-only package has no bins.
+pub fn manifest_bin_targets(m: &Manifest) -> (Vec<String>, Vec<String>) {
+    let mut names: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    if m.bin_names.len() > 0 {
+        let mut i = 0;
+        while i < m.bin_names.len() {
+            names.push(format!("{}", m.bin_names[i]));
+            paths.push(manifest_bin_path(m, i));
+            i += 1;
+        }
+    } else if !m.has_lib {
+        names.push(manifest_normalized_name(m));
+        paths.push(String::from("src/main.fer"));
+    }
+    return (names, paths);
+}
+
+pub fn manifest_dep_count(m: &Manifest) -> i32 {
+    return m.dep_names.len();
+}
+
+pub fn manifest_dep_name(m: &Manifest, i: i32) -> String {
+    return format!("{}", m.dep_names[i]);
+}
+
+pub fn manifest_dep_path(m: &Manifest, i: i32) -> String {
+    return format!("{}", m.dep_paths[i]);
+}
+
+pub fn manifest_dep_line(m: &Manifest, i: i32) -> i32 {
+    return m.dep_lines[i];
+}
+
+pub fn manifest_dep_has_version(m: &Manifest, i: i32) -> bool {
+    return m.dep_has_version[i];
+}
+
+pub fn manifest_dep_req(m: &Manifest, i: i32) -> ManifestReq {
+    return ManifestReq {
+        kind: m.dep_req_kind[i],
+        major: m.dep_req_major[i],
+        minor: m.dep_req_minor[i],
+        patch: m.dep_req_patch[i],
+        text: format!("{}", m.dep_req_text[i]),
+    };
+}
+
+// ---------- field accessors ----------
+// (Struct fields are private; the driver and later phases —
+// resolution, the loader, the CLI — read them through these.)
+
+pub fn manifest_name(m: &Manifest) -> String {
+    return format!("{}", m.name);
+}
+
+pub fn manifest_edition(m: &Manifest) -> String {
+    return format!("{}", m.edition);
+}
+
+pub fn manifest_has_ferra(m: &Manifest) -> bool {
+    return m.has_ferra;
+}
+
+pub fn manifest_ferra(m: &Manifest) -> String {
+    return format!("{}", m.ferra);
+}
+
+pub fn manifest_has_description(m: &Manifest) -> bool {
+    return m.has_description;
+}
+
+pub fn manifest_description(m: &Manifest) -> String {
+    return format!("{}", m.description);
+}
+
+pub fn manifest_author_count(m: &Manifest) -> i32 {
+    return m.authors.len();
+}
+
+pub fn manifest_author(m: &Manifest, i: i32) -> String {
+    return format!("{}", m.authors[i]);
+}
+
+pub fn manifest_has_package(m: &Manifest) -> bool {
+    return m.has_package;
+}
+
+pub fn manifest_has_workspace(m: &Manifest) -> bool {
+    return m.has_workspace;
+}
+
+pub fn manifest_workspace_member_count(m: &Manifest) -> i32 {
+    return m.workspace_members.len();
+}
+
+pub fn manifest_workspace_member(m: &Manifest, i: i32) -> String {
+    return format!("{}", m.workspace_members[i]);
+}
+
+pub fn manifest_dep_req_text(m: &Manifest, i: i32) -> String {
+    return format!("{}", m.dep_req_text[i]);
+}
+
+pub fn manifest_dir(m: &Manifest) -> String {
+    return format!("{}", m.dir);
+}
+
+pub fn manifest_path(m: &Manifest) -> String {
+    return format!("{}", m.path);
+}
+
+// Check a package's compiler/edition requirements against the
+// running compiler (§7). `compiler_version` is e.g. `"2.0.0"`.
+pub fn manifest_check_compiler_compat(m: &Manifest, compiler_version: &str) -> Result<(), String> {
+    if m.edition != "1" {
+        return Err(format!("error: package '{}' requires edition {}, but this compiler supports edition 1", m.name, m.edition));
+    }
+    if m.has_ferra {
+        let ferra = format!("{}", m.ferra);
+        let pmin = manifest_version_parse_partial(&ferra);
+        let min = pmin.1;
+        let req = ManifestReq { kind: MANIFEST_REQ_CARET, major: min.major, minor: min.minor, patch: min.patch, text: format!("{}", m.ferra) };
+        let lo = manifest_req_lo(&req);
+        let pcur = manifest_version_parse_partial(compiler_version);
+        let cur = pcur.1;
+        if manifest_version_cmp(&cur, &lo) < 0 {
+            let min_s = manifest_version_to_string(&min);
+            return Err(format!("error: package '{}' requires ferra >= {}, but this compiler is ferra {}", m.name, min_s, compiler_version));
+        }
+    }
+    return Ok(());
+}
+
+// ---------- TOML-subset parser ----------
+
+// Value kinds in the flat entry arenas below.
+const MANIFEST_VAL_STR: i32 = 0;
+const MANIFEST_VAL_ARRAY: i32 = 1;
+const MANIFEST_VAL_TABLE: i32 = 2;
+
+// Strip a `#` comment that is outside a double-quoted string.
+fn manifest_strip_comment(line: &str) -> String {
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < line.len() {
+        let c = line[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+        } else if c == '#' {
+            let head = manifest_substr(line, 0, i);
+            return head.trim_end();
+        }
+        i += 1;
+    }
+    return String::from(line);
+}
+
+// Parse a double-quoted string starting at `s[0]`. Returns
+// (ok, bytes used, value-or-error): on success the byte count
+// including the closing quote and the decoded value; on failure
+// `ok` is false and the `String` is the error message. (The value
+// is RETURNED, not passed out through `&mut String` —
+// `String::push` / `push_str` do not work through a `&mut String`
+// receiver; see the file header — and a tuple cannot be a
+// `Result` payload in codegen v0.1.)
+fn manifest_parse_quoted(s: &str, path: &str, line: i32) -> (bool, i32, String) {
+    let mut out = String::from("");
+    let mut i = 1;
+    let mut used: i32 = -1;
+    while i < s.len() {
+        let c = s[i];
+        if c == '"' {
+            used = i + 1;
+            break;
+        }
+        if c == '\\' {
+            if i + 1 >= s.len() {
+                return (false, 0, manifest_err(path, line, "unterminated string"));
+            }
+            let e = s[i + 1];
+            if e == 'n' {
+                out.push('\n');
+            } else if e == 't' {
+                out.push('\t');
+            } else if e == 'r' {
+                out.push('\r');
+            } else if e == '\\' {
+                out.push('\\');
+            } else if e == '"' {
+                out.push('"');
+            } else {
+                // `format!("{}", e)` would print the char code
+                // (120), not the character - push it into a
+                // 1-char String first.
+                let mut es = String::from("");
+                es.push(e);
+                let msg = format!("unsupported escape '\\{}' in string", es);
+                return (false, 0, manifest_err(path, line, &msg));
+            }
+            i += 2;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    if used < 0 {
+        return (false, 0, manifest_err(path, line, "unterminated string"));
+    }
+    return (true, used, out);
+}
+
+// Parse one value (`s` is already trimmed). Returns
+// (ok, kind, string-or-error, start, len): the string payload for
+// a plain string, and the (start, len) of the array/table payload
+// in `items` / `tab_*`; on failure `ok` is false and the `String`
+// is the error message. (A tuple cannot be a `Result` payload in
+// codegen v0.1, so the (ok, ...) tuple plays that role.)
+// `items` / `tab_*` are `&mut Vec` arenas (`Vec::push` DOES work
+// through `&mut Vec`); the string payload is returned by value.
+fn manifest_parse_value(s: &str, path: &str, line: i32, allow_table: bool, items: &mut Vec<String>, tab_keys: &mut Vec<String>, tab_vals: &mut Vec<String>, tab_lines: &mut Vec<i32>) -> (bool, i32, String, i32, i32) {
+    let t = s.trim();
+    if t.starts_with("\"") {
+        let q = manifest_parse_quoted(&t, path, line);
+        if q.0 {
+            let rest = manifest_substr_from(&t, q.1);
+            if !rest.trim().is_empty() {
+                return (false, 0, manifest_err(path, line, "unexpected text after string value"), 0, 0);
+            }
+            return (true, MANIFEST_VAL_STR, q.2, 0, 0);
+        } else {
+            return (false, 0, q.2, 0, 0);
+        }
+    }
+    if t.starts_with("[") {
+        // Array of double-quoted strings (single line here; the
+        // caller joins multi-line arrays before calling).
+        let after_bracket = manifest_substr_from(&t, 1);
+        let inner_trimmed = after_bracket.trim_end();
+        if !inner_trimmed.ends_with("]") {
+            return (false, 0, manifest_err(path, line, "unterminated array"), 0, 0);
+        }
+        let inner_raw = manifest_substr(&inner_trimmed, 0, inner_trimmed.len() - 1);
+        let inner = inner_raw.trim();
+        let start = items.len();
+        if inner.is_empty() {
+            return (true, MANIFEST_VAL_ARRAY, String::from(""), start, 0);
+        }
+        let mut rest = inner;
+        loop {
+            let rest_t = rest.trim_start();
+            if !rest_t.starts_with("\"") {
+                return (false, 0, manifest_err(path, line, "array items must be double-quoted strings"), 0, 0);
+            }
+            let q = manifest_parse_quoted(&rest_t, path, line);
+            let used = q.1;
+            if q.0 {
+                items.push(q.2);
+            } else {
+                return (false, 0, q.2, 0, 0);
+            }
+            let after_raw = manifest_substr_from(&rest_t, used);
+            let after = after_raw.trim_start();
+            if after.is_empty() {
+                break;
+            }
+            if after.starts_with(",") {
+                rest = manifest_substr_from(&after, 1);
+                if rest.trim().is_empty() {
+                    break; // trailing comma
+                }
+                continue;
+            }
+            return (false, 0, manifest_err(path, line, "expected ',' between array items"), 0, 0);
+        }
+        let len = items.len() - start;
+        return (true, MANIFEST_VAL_ARRAY, String::from(""), start, len);
+    }
+    if t.starts_with("{") {
+        if !allow_table {
+            return (false, 0, manifest_err(path, line, "inline tables are only allowed as dependency values in [dependencies]"), 0, 0);
+        }
+        if !t.ends_with("}") {
+            return (false, 0, manifest_err(path, line, "unterminated inline table"), 0, 0);
+        }
+        let inner_raw = manifest_substr(&t, 1, t.len() - 1);
+        let inner = inner_raw.trim();
+        let start = tab_keys.len();
+        if !inner.is_empty() {
+            let parts = inner.split(",");
+            let mut pi = 0;
+            while pi < parts.len() {
+                let part_raw = format!("{}", parts[pi]);
+                let part = part_raw.trim();
+                if !part.is_empty() {
+                    let eq = part.find("=");
+                    if eq < 0 {
+                        return (false, 0, manifest_err(path, line, "expected 'key = \"value\"' in inline table"), 0, 0);
+                    }
+                    let k_raw = manifest_substr(&part, 0, eq);
+                    let k = k_raw.trim();
+                    let v_raw = manifest_substr_from(&part, eq + 1);
+                    let v = v_raw.trim();
+                    if k.is_empty() || !manifest_is_key_str(&k) {
+                        return (false, 0, manifest_err(path, line, &format!("invalid key '{}' in inline table", k)), 0, 0);
+                    }
+                    if !v.starts_with("\"") {
+                        return (false, 0, manifest_err(path, line, "inline table values must be double-quoted strings"), 0, 0);
+                    }
+                    let q = manifest_parse_quoted(&v, path, line);
+                    if q.0 {
+                        let vrest = manifest_substr_from(&v, q.1);
+                        if !vrest.trim().is_empty() {
+                            return (false, 0, manifest_err(path, line, "unexpected text after string value"), 0, 0);
+                        }
+                        tab_keys.push(format!("{}", k));
+                        tab_vals.push(q.2);
+                        tab_lines.push(line);
+                    } else {
+                        return (false, 0, q.2, 0, 0);
+                    }
+                }
+                pi += 1;
+            }
+        }
+        let len = tab_keys.len() - start;
+        return (true, MANIFEST_VAL_TABLE, String::from(""), start, len);
+    }
+    return (false, 0, manifest_err(path, line, &format!("unsupported value '{}': only double-quoted strings, arrays of strings, and inline tables are supported", t)), 0, 0);
+}
+
+
+// Parse the raw sections of a manifest file into the flat arenas:
+// sections (`sec_*`, one row per header), entries (`ent_*`, one
+// row per key/value across all sections, in file order), string
+// array items (`items`), and inline-table pairs (`tab_*`).
+// `ent_start`/`ent_len` index `items` for arrays and `tab_*` for
+// inline tables; `sec_start`/`sec_len` index `ent_*`.
+fn manifest_parse_sections(text: &str, path: &str, sec_names: &mut Vec<String>, sec_is_array: &mut Vec<bool>, sec_lines: &mut Vec<i32>, sec_start: &mut Vec<i32>, sec_len: &mut Vec<i32>, ent_keys: &mut Vec<String>, ent_kind: &mut Vec<i32>, ent_str: &mut Vec<String>, ent_start: &mut Vec<i32>, ent_len: &mut Vec<i32>, ent_lines: &mut Vec<i32>, items: &mut Vec<String>, tab_keys: &mut Vec<String>, tab_vals: &mut Vec<String>, tab_lines: &mut Vec<i32>) -> Result<(), String> {
+    let lines = text.lines();
+    // The file starts in an implicit "no section" state; a key/value
+    // line before any section is an error.
+    let mut cur: i32 = -1;
+    let mut i = 0;
+    while i < lines.len() {
+        let lineno = i + 1;
+        let stripped = manifest_strip_comment(&lines[i]);
+        let line = stripped.trim();
+        i += 1;
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("[") {
+            let mut is_array: bool;
+            let mut name: String;
+            if line.starts_with("[[") {
+                if !line.ends_with("]]") {
+                    return Err(manifest_err(path, lineno, "malformed section header (expected '[[name]]')"));
+                }
+                is_array = true;
+                let raw = manifest_substr(&line, 2, line.len() - 2);
+                name = raw.trim();
+            } else {
+                if !line.ends_with("]") {
+                    return Err(manifest_err(path, lineno, "malformed section header (expected '[name]')"));
+                }
+                is_array = false;
+                let raw = manifest_substr(&line, 1, line.len() - 1);
+                name = raw.trim();
+            }
+            if name.is_empty() || !manifest_is_key_str(&name) {
+                return Err(manifest_err(path, lineno, &format!("invalid section name '[{}]'", name)));
+            }
+            if name != "package" && name != "dependencies" && name != "lib" && name != "bin" && name != "workspace" {
+                return Err(manifest_err(path, lineno, &format!("unknown section '[{}]'", name)));
+            }
+            if is_array && name != "bin" {
+                return Err(manifest_err(path, lineno, &format!("section '[[{}]]' is not supported; only '[[bin]]' may repeat", name)));
+            }
+            if !is_array {
+                let mut j = 0;
+                while j < sec_names.len() {
+                    if sec_names[j] == name && !sec_is_array[j] {
+                        return Err(manifest_err(path, lineno, &format!("duplicate section '[{}]'", name)));
+                    }
+                    j += 1;
+                }
+            }
+            sec_names.push(format!("{}", name));
+            sec_is_array.push(is_array);
+            sec_lines.push(lineno);
+            sec_start.push(ent_keys.len());
+            sec_len.push(0);
+            cur = sec_names.len() - 1;
+            continue;
+        }
+        // Key/value line.
+        if cur < 0 {
+            return Err(manifest_err(path, lineno, "key/value line before any section; expected a section header like '[package]'"));
+        }
+        let eq = line.find("=");
+        if eq < 0 {
+            return Err(manifest_err(path, lineno, &format!("expected 'key = value', found '{}'", line)));
+        }
+        let key_raw = manifest_substr(&line, 0, eq);
+        let key = key_raw.trim();
+        if key.is_empty() || !manifest_is_key_str(&key) {
+            if key.contains(".") {
+                return Err(manifest_err(path, lineno, "dotted keys (e.g. 'a.b = 1') are not supported"));
+            }
+            return Err(manifest_err(path, lineno, &format!("invalid key '{}'", key)));
+        }
+        let start = sec_start[cur];
+        let len = sec_len[cur];
+        let mut j = 0;
+        while j < len {
+            if ent_keys[start + j] == key {
+                return Err(manifest_err(path, lineno, &format!("duplicate key '{}'", key)));
+            }
+            j += 1;
+        }
+        // Join a multi-line array value.
+        let value_raw = manifest_substr_from(&line, eq + 1);
+        let mut value_text = value_raw.trim();
+        let mut value_line = lineno;
+        if value_text.starts_with("[") && !value_text.contains("]") {
+            let mut joined = value_text;
+            while i < lines.len() {
+                let next_stripped = manifest_strip_comment(&lines[i]);
+                let next = next_stripped.trim();
+                value_line = i + 1;
+                i += 1;
+                if next.is_empty() {
+                    continue;
+                }
+                joined.push_str(" ");
+                joined.push_str(&next);
+                if next.contains("]") {
+                    break;
+                }
+            }
+            value_text = joined;
+        }
+        let allow_table = sec_names[cur] == "dependencies";
+        let pv = manifest_parse_value(&value_text, path, value_line, allow_table, &mut *items, &mut *tab_keys, &mut *tab_vals, &mut *tab_lines);
+        if !pv.0 {
+            // Clone: `pv.2` is the error message here, but it is
+            // still needed below as the entry's string payload.
+            return Err(pv.2.clone());
+        }
+        // Copy fields first: moving `pv.2` (a String) out of the
+        // tuple forbids any later use of `pv` (no partial moves).
+        let kind = pv.1;
+        let vstart = pv.3;
+        let vlen = pv.4;
+        let str_out = pv.2;
+        ent_keys.push(format!("{}", key));
+        ent_kind.push(kind);
+        ent_str.push(str_out);
+        ent_start.push(vstart);
+        ent_len.push(vlen);
+        ent_lines.push(lineno);
+        let n = sec_len[cur] + 1;
+        sec_len[cur] = n;
+    }
+    return Ok(());
+}
+
+// First non-array section named `name`, or -1.
+fn manifest_find_section(sec_names: &Vec<String>, sec_is_array: &Vec<bool>, name: &str) -> i32 {
+    let mut i = 0;
+    while i < sec_names.len() {
+        if sec_names[i] == name && !sec_is_array[i] {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Flat entry index of `key` in section `sec`, or -1.
+fn manifest_find_entry(sec_start: &Vec<i32>, sec_len: &Vec<i32>, ent_keys: &Vec<String>, sec: i32, key: &str) -> i32 {
+    let start = sec_start[sec];
+    let len = sec_len[sec];
+    let mut j = 0;
+    while j < len {
+        if ent_keys[start + j] == key {
+            return start + j;
+        }
+        j += 1;
+    }
+    return -1;
+}
+
+// String-valued entry index, or -1 when the key is absent.
+// Errors when the key is present but not a string.
+fn manifest_opt_str_entry(sec_start: &Vec<i32>, sec_len: &Vec<i32>, ent_keys: &Vec<String>, ent_kind: &Vec<i32>, ent_lines: &Vec<i32>, sec: i32, key: &str, path: &str) -> Result<i32, String> {
+    let ent = manifest_find_entry(sec_start, sec_len, ent_keys, sec, key);
+    if ent < 0 {
+        return Ok(-1);
+    }
+    if ent_kind[ent] != MANIFEST_VAL_STR {
+        return Err(manifest_err(path, ent_lines[ent], &format!("key '{}' must be a double-quoted string", key)));
+    }
+    return Ok(ent);
+}
+
+// Required string key: the `missing required field` error when
+// absent (at the section header line, like Rust `req_str`).
+fn manifest_req_str_entry(sec_start: &Vec<i32>, sec_len: &Vec<i32>, ent_keys: &Vec<String>, ent_kind: &Vec<i32>, ent_lines: &Vec<i32>, sec_lines: &Vec<i32>, sec_names: &Vec<String>, sec: i32, key: &str, path: &str) -> Result<i32, String> {
+    let ent = manifest_opt_str_entry(sec_start, sec_len, ent_keys, ent_kind, ent_lines, sec, key, path)?;
+    if ent < 0 {
+        return Err(manifest_err(path, sec_lines[sec], &format!("missing required field '{}' in [{}]", key, sec_names[sec])));
+    }
+    return Ok(ent);
+}
+
+fn manifest_key_allowed(key: &str, allowed_csv: &str) -> bool {
+    let parts = allowed_csv.split(",");
+    let mut i = 0;
+    while i < parts.len() {
+        if parts[i] == key {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn manifest_check_keys(sec_start: &Vec<i32>, sec_len: &Vec<i32>, ent_keys: &Vec<String>, ent_lines: &Vec<i32>, sec_names: &Vec<String>, sec: i32, allowed_csv: &str, path: &str) -> Result<(), String> {
+    let start = sec_start[sec];
+    let len = sec_len[sec];
+    let mut j = 0;
+    while j < len {
+        let k = format!("{}", ent_keys[start + j]);
+        if !manifest_key_allowed(&k, allowed_csv) {
+            return Err(manifest_err(path, ent_lines[start + j], &format!("unknown key '{}' in [{}]", k, sec_names[sec])));
+        }
+        j += 1;
+    }
+    return Ok(());
+}
+
+// Parse a manifest from its text. `path` is used in error messages
+// and recorded on the manifest (it need not exist on disk).
+// Parse a manifest from its text. `path` is used in error messages
+// and recorded on the manifest (it need not exist on disk).
+// Returns the `Manifest` directly, `LexResult`-style: on failure
+// `ok` is false and `err` holds the full error message (a struct
+// cannot be a `Result` payload in codegen v0.1). Fallible
+// sub-calls are unwrapped with a `match` whose `Err` arm returns
+// `manifest_failed(...)` — the enclosing function cannot use `?`,
+// since it does not return a `Result`.
+pub fn manifest_parse_text(text: &str, path: &str) -> Manifest {
+    let mut sec_names: Vec<String> = Vec::new();
+    let mut sec_is_array: Vec<bool> = Vec::new();
+    let mut sec_lines: Vec<i32> = Vec::new();
+    let mut sec_start: Vec<i32> = Vec::new();
+    let mut sec_len: Vec<i32> = Vec::new();
+    let mut ent_keys: Vec<String> = Vec::new();
+    let mut ent_kind: Vec<i32> = Vec::new();
+    let mut ent_str: Vec<String> = Vec::new();
+    let mut ent_start: Vec<i32> = Vec::new();
+    let mut ent_len: Vec<i32> = Vec::new();
+    let mut ent_lines: Vec<i32> = Vec::new();
+    let mut items: Vec<String> = Vec::new();
+    let mut tab_keys: Vec<String> = Vec::new();
+    let mut tab_vals: Vec<String> = Vec::new();
+    let mut tab_lines: Vec<i32> = Vec::new();
+    match manifest_parse_sections(text, path, &mut sec_names, &mut sec_is_array, &mut sec_lines, &mut sec_start, &mut sec_len, &mut ent_keys, &mut ent_kind, &mut ent_str, &mut ent_start, &mut ent_len, &mut ent_lines, &mut items, &mut tab_keys, &mut tab_vals, &mut tab_lines) {
+        Ok(()) => {},
+        Err(e) => { return manifest_failed(path, e); },
+    }
+    let pkg = manifest_find_section(&sec_names, &sec_is_array, "package");
+    let ws = manifest_find_section(&sec_names, &sec_is_array, "workspace");
+    if pkg < 0 && ws < 0 {
+        return manifest_failed(path, manifest_err(path, 1, "missing [package] section"));
+    }
+    let mut m = manifest_empty(path);
+    if pkg >= 0 {
+        m.has_package = true;
+        m.package_line = sec_lines[pkg];
+    }
+    // Accumulated vectors (assigned to `m` at the end — a struct's
+    // `Vec` fields cannot be pushed to; see the file header).
+    let mut authors: Vec<String> = Vec::new();
+    let mut dep_names: Vec<String> = Vec::new();
+    let mut dep_paths: Vec<String> = Vec::new();
+    let mut dep_has_version: Vec<bool> = Vec::new();
+    let mut dep_req_kind: Vec<i32> = Vec::new();
+    let mut dep_req_major: Vec<i32> = Vec::new();
+    let mut dep_req_minor: Vec<i32> = Vec::new();
+    let mut dep_req_patch: Vec<i32> = Vec::new();
+    let mut dep_req_text: Vec<String> = Vec::new();
+    let mut dep_lines: Vec<i32> = Vec::new();
+    let mut bin_names: Vec<String> = Vec::new();
+    let mut bin_paths: Vec<String> = Vec::new();
+    let mut bin_has_path: Vec<bool> = Vec::new();
+    let mut bin_lines: Vec<i32> = Vec::new();
+    let mut workspace_members: Vec<String> = Vec::new();
+    if pkg >= 0 {
+        match manifest_check_keys(&sec_start, &sec_len, &ent_keys, &ent_lines, &sec_names, pkg, "name,version,edition,ferra,authors,description", path) {
+            Ok(()) => {},
+            Err(e) => { return manifest_failed(path, e); },
+        }
+        let mut name_ent: i32 = -1;
+         match manifest_req_str_entry(&sec_start, &sec_len, &ent_keys, &ent_kind, &ent_lines, &sec_lines, &sec_names, pkg, "name", path) {
+            Ok(e) => { name_ent = e; },
+            Err(e) => { return manifest_failed(path, e); },
+        }
+        let name_s = format!("{}", ent_str[name_ent]);
+        match manifest_validate_package_name(&name_s, path, ent_lines[name_ent]) {
+            Ok(()) => {},
+            Err(e) => { return manifest_failed(path, e); },
+        }
+        m.name = name_s;
+        let mut version_ent: i32 = -1;
+         match manifest_req_str_entry(&sec_start, &sec_len, &ent_keys, &ent_kind, &ent_lines, &sec_lines, &sec_names, pkg, "version", path) {
+            Ok(e) => { version_ent = e; },
+            Err(e) => { return manifest_failed(path, e); },
+        }
+        let version_s = format!("{}", ent_str[version_ent]);
+        let pv = manifest_version_try_parse(&version_s);
+        if !pv.0 {
+            if version_s.contains("-") || version_s.contains("+") {
+                return manifest_failed(path, format!("error: version '{}' in ferra.toml at {}:{}: prerelease versions are not supported in v2.0", version_s, path, ent_lines[version_ent]));
+            }
+            return manifest_failed(path, manifest_err(path, ent_lines[version_ent], &format!("version '{}' is not valid semver MAJOR.MINOR.PATCH", version_s)));
+        }
+        let v = pv.1;
+        m.version_major = v.major;
+        m.version_minor = v.minor;
+        m.version_patch = v.patch;
+        let mut edition_ent: i32 = -1;
+         match manifest_opt_str_entry(&sec_start, &sec_len, &ent_keys, &ent_kind, &ent_lines, pkg, "edition", path) {
+            Ok(e) => { edition_ent = e; },
+            Err(e) => { return manifest_failed(path, e); },
+        }
+        if edition_ent >= 0 {
+            let e = format!("{}", ent_str[edition_ent]);
+            if e.is_empty() {
+                return manifest_failed(path, manifest_err(path, sec_lines[pkg], "edition must not be empty"));
+            }
+            m.edition = e;
+        }
+        let mut ferra_ent: i32 = -1;
+         match manifest_opt_str_entry(&sec_start, &sec_len, &ent_keys, &ent_kind, &ent_lines, pkg, "ferra", path) {
+            Ok(e) => { ferra_ent = e; },
+            Err(e) => { return manifest_failed(path, e); },
+        }
+        if ferra_ent >= 0 {
+            let f = format!("{}", ent_str[ferra_ent]);
+            let pf = manifest_version_parse_partial(&f);
+            if !pf.0 {
+                return manifest_failed(path, manifest_err(path, ent_lines[ferra_ent], &format!("invalid minimum compiler version '{}': expected 'MAJOR', 'MAJOR.MINOR' or 'MAJOR.MINOR.PATCH'", f)));
+            }
+            m.ferra = f;
+            m.has_ferra = true;
+        }
+        let authors_ent = manifest_find_entry(&sec_start, &sec_len, &ent_keys, pkg, "authors");
+        if authors_ent >= 0 {
+            if ent_kind[authors_ent] != MANIFEST_VAL_ARRAY {
+                return manifest_failed(path, manifest_err(path, ent_lines[authors_ent], "key 'authors' must be an array of strings"));
+            }
+            let start = ent_start[authors_ent];
+            let len = ent_len[authors_ent];
+            let mut j = 0;
+            while j < len {
+                authors.push(format!("{}", items[start + j]));
+                j += 1;
+            }
+        }
+        let mut desc_ent: i32 = -1;
+         match manifest_opt_str_entry(&sec_start, &sec_len, &ent_keys, &ent_kind, &ent_lines, pkg, "description", path) {
+            Ok(e) => { desc_ent = e; },
+            Err(e) => { return manifest_failed(path, e); },
+        }
+        if desc_ent >= 0 {
+            m.description = format!("{}", ent_str[desc_ent]);
+            m.has_description = true;
+        }
+    }
+    let deps = manifest_find_section(&sec_names, &sec_is_array, "dependencies");
+    if deps >= 0 {
+        let start = sec_start[deps];
+        let len = sec_len[deps];
+        let mut j = 0;
+        while j < len {
+            let ent = start + j;
+            let dep_name = format!("{}", ent_keys[ent]);
+            let dep_line = ent_lines[ent];
+            match manifest_validate_package_name(&dep_name, path, dep_line) {
+                Ok(()) => {},
+                Err(e) => { return manifest_failed(path, e); },
+            }
+            if ent_kind[ent] != MANIFEST_VAL_TABLE {
+                return manifest_failed(path, manifest_err(path, dep_line, &format!("dependency '{}' must be an inline table, e.g. '{} = {{ path = \"../{}\" }}'", dep_name, dep_name, dep_name)));
+            }
+            let tstart = ent_start[ent];
+            let tlen = ent_len[ent];
+            let mut dep_path = String::from("");
+            let mut has_dep_path = false;
+            let mut dep_req = manifest_req_zero();
+            let mut has_dep_req = false;
+            let mut k = 0;
+            while k < tlen {
+                let tk = format!("{}", tab_keys[tstart + k]);
+                let tv = format!("{}", tab_vals[tstart + k]);
+                let tline = tab_lines[tstart + k];
+                if tk == "path" {
+                    dep_path = tv;
+                    has_dep_path = true;
+                } else if tk == "version" {
+                    let pr = manifest_req_try_parse(&tv);
+                    if !pr.0 {
+                        return manifest_failed(path, format!("error: unsupported version requirement '{}' for '{}' in ferra.toml at {}:{}: supported forms are '^x.y.z', '=x.y.z', 'x.y.z' (caret), or no version (any)", tv, dep_name, path, tline));
+                    }
+                    dep_req = pr.1;
+                    has_dep_req = true;
+                } else {
+                    return manifest_failed(path, format!("error: unsupported dependency key '{}' for '{}' in ferra.toml at {}:{}: only 'path' and 'version' are supported in v2.0", tk, dep_name, path, tline));
+                }
+                k += 1;
+            }
+            if !has_dep_path {
+                return manifest_failed(path, manifest_err(path, dep_line, &format!("dependency '{}' requires a 'path'", dep_name)));
+            }
+            dep_names.push(dep_name);
+            dep_paths.push(dep_path);
+            dep_has_version.push(has_dep_req);
+            if has_dep_req {
+                dep_req_kind.push(dep_req.kind);
+                dep_req_major.push(dep_req.major);
+                dep_req_minor.push(dep_req.minor);
+                dep_req_patch.push(dep_req.patch);
+                dep_req_text.push(dep_req.text);
+            } else {
+                dep_req_kind.push(MANIFEST_REQ_CARET);
+                dep_req_major.push(0);
+                dep_req_minor.push(0);
+                dep_req_patch.push(0);
+                dep_req_text.push(String::from(""));
+            }
+            dep_lines.push(dep_line);
+            j += 1;
+        }
+    }
+    let lib = manifest_find_section(&sec_names, &sec_is_array, "lib");
+    if lib >= 0 {
+        match manifest_check_keys(&sec_start, &sec_len, &ent_keys, &ent_lines, &sec_names, lib, "name,path", path) {
+            Ok(()) => {},
+            Err(e) => { return manifest_failed(path, e); },
+        }
+        m.has_lib = true;
+        m.lib_line = sec_lines[lib];
+        let mut name_ent: i32 = -1;
+         match manifest_opt_str_entry(&sec_start, &sec_len, &ent_keys, &ent_kind, &ent_lines, lib, "name", path) {
+            Ok(e) => { name_ent = e; },
+            Err(e) => { return manifest_failed(path, e); },
+        }
+        if name_ent >= 0 {
+            let n = format!("{}", ent_str[name_ent]);
+            let normalized = manifest_normalize_name(&n);
+            if !manifest_is_valid_ident(&normalized) {
+                return manifest_failed(path, manifest_err(path, ent_lines[name_ent], &format!("invalid library name '{}': after '-' -> '_' it must be a valid Ferra identifier", n)));
+            }
+            m.lib_name = n;
+            m.has_lib_name = true;
+        }
+        let mut path_ent: i32 = -1;
+         match manifest_opt_str_entry(&sec_start, &sec_len, &ent_keys, &ent_kind, &ent_lines, lib, "path", path) {
+            Ok(e) => { path_ent = e; },
+            Err(e) => { return manifest_failed(path, e); },
+        }
+        if path_ent >= 0 {
+            m.lib_path = format!("{}", ent_str[path_ent]);
+            m.has_lib_path = true;
+        }
+    }
+    let mut bi = 0;
+    while bi < sec_names.len() {
+        if sec_names[bi] == "bin" && sec_is_array[bi] {
+            match manifest_check_keys(&sec_start, &sec_len, &ent_keys, &ent_lines, &sec_names, bi, "name,path", path) {
+                Ok(()) => {},
+                Err(e) => { return manifest_failed(path, e); },
+            }
+            let name_ent = manifest_find_entry(&sec_start, &sec_len, &ent_keys, bi, "name");
+            if name_ent < 0 || ent_kind[name_ent] != MANIFEST_VAL_STR {
+                return manifest_failed(path, manifest_err(path, sec_lines[bi], "[[bin]] requires a 'name'"));
+            }
+            let n = format!("{}", ent_str[name_ent]);
+            let normalized = manifest_normalize_name(&n);
+            if !manifest_is_valid_ident(&normalized) {
+                return manifest_failed(path, manifest_err(path, sec_lines[bi], &format!("invalid binary name '{}': it must be a valid Ferra identifier after '-' -> '_'", n)));
+            }
+            let mut p = String::from("");
+            let mut has_p = false;
+            let mut path_ent: i32 = -1;
+             match manifest_opt_str_entry(&sec_start, &sec_len, &ent_keys, &ent_kind, &ent_lines, bi, "path", path) {
+                Ok(e) => { path_ent = e; },
+                Err(e) => { return manifest_failed(path, e); },
+            }
+            if path_ent >= 0 {
+                p = format!("{}", ent_str[path_ent]);
+                has_p = true;
+            }
+            bin_names.push(n);
+            bin_paths.push(p);
+            bin_has_path.push(has_p);
+            bin_lines.push(sec_lines[bi]);
+        }
+        bi += 1;
+    }
+    if ws >= 0 {
+        match manifest_check_keys(&sec_start, &sec_len, &ent_keys, &ent_lines, &sec_names, ws, "members", path) {
+            Ok(()) => {},
+            Err(e) => { return manifest_failed(path, e); },
+        }
+        let members_ent = manifest_find_entry(&sec_start, &sec_len, &ent_keys, ws, "members");
+        if members_ent < 0 {
+            return manifest_failed(path, manifest_err(path, sec_lines[ws], "[workspace] requires 'members'"));
+        }
+        if ent_kind[members_ent] != MANIFEST_VAL_ARRAY {
+            return manifest_failed(path, manifest_err(path, ent_lines[members_ent], "key 'members' must be an array of strings"));
+        }
+        let start = ent_start[members_ent];
+        let len = ent_len[members_ent];
+        let mut j = 0;
+        while j < len {
+            workspace_members.push(format!("{}", items[start + j]));
+            j += 1;
+        }
+        m.has_workspace = true;
+    }
+    m.authors = authors;
+    m.dep_names = dep_names;
+    m.dep_paths = dep_paths;
+    m.dep_has_version = dep_has_version;
+    m.dep_req_kind = dep_req_kind;
+    m.dep_req_major = dep_req_major;
+    m.dep_req_minor = dep_req_minor;
+    m.dep_req_patch = dep_req_patch;
+    m.dep_req_text = dep_req_text;
+    m.dep_lines = dep_lines;
+    m.bin_names = bin_names;
+    m.bin_paths = bin_paths;
+    m.bin_has_path = bin_has_path;
+    m.bin_lines = bin_lines;
+    m.workspace_members = workspace_members;
+    return m;
+}
+
+// Read and parse a manifest file. Returns the `Manifest`
+// directly, `LexResult`-style (`ok == false` + `err` on failure).
+pub fn manifest_parse_file(path: &str) -> Manifest {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            // Copy to a `let` first: taking `&` of a variable
+            // bound by a match pattern (`Ok(text)`) is miscompiled
+            // by the Ferra-written compiler (see the file header).
+            let t = format!("{}", text);
+            return manifest_parse_text(&t, path);
+        },
+        Err(e) => {
+            return manifest_failed(path, format!("error: cannot read {}: {}", path, e));
+        },
+    }
+}
+

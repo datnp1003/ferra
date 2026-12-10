@@ -1,0 +1,13 @@
+// fib30 — the runtime benchmark program. Naive recursive fib(30)
+// is ~2.7M calls, large enough to time reliably, small enough to
+// run in tens of milliseconds. Expected output: 832040.
+fn fib(n: i32) -> i32 {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    println!("{}", fib(30));
+}

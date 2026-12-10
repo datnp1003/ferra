@@ -1,0 +1,5 @@
+// hello — the tiny program used by the benchmark pack for the
+// "tiny build" measurement (ferra build on this file).
+fn main() {
+    println!("hello, ferra");
+}

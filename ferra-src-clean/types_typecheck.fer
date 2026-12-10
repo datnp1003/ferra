@@ -99,7 +99,12 @@ pub const TC_CK_ERR_TY: i32 = 11;
 // `tc_check_trait_call_sig` (the receiver type); restored
 // after each use. Everywhere else `Self` is an unknown type.
 pub const TC_CK_SELF_TY: i32 = 12;
-pub const TC_CK_NSLOTS: i32 = 13;
+// The package currently being checked, as an `ss` index of
+// the normalized package name ("" in single-file mode —
+// v2.0 packages, G30). Set per item by `tc_set_cur_item`,
+// alongside `TC_CK_CUR_MODULE`; read by `tc_cur_package`.
+pub const TC_CK_CUR_PACKAGE: i32 = 13;
+pub const TC_CK_NSLOTS: i32 = 14;
 
 // Scope variable entry stride in `vars`.
 pub const TC_VAR_STRIDE: i32 = 4;
@@ -1058,6 +1063,234 @@ fn tc_module_of(p: &Program, name: &str) -> String {
     return program_vis_module(p, vi);
 }
 
+// Package of the named item ("" when unknown / single-file).
+fn tc_package_of(p: &Program, name: &str) -> String {
+    let vi = program_vis_lookup(p, name);
+    if vi < 0 {
+        return String::from("");
+    }
+    return program_vis_package(p, vi);
+}
+
+// The package currently being checked ("" in single-file
+// mode), from the `TC_CK_CUR_PACKAGE` slot.
+fn tc_cur_package(ck: &Vec<i32>, ss: &Vec<String>) -> String {
+    return format!("{}", ss[ck[TC_CK_CUR_PACKAGE]]);
+}
+
+// Set `TC_CK_CUR_MODULE` and `TC_CK_CUR_PACKAGE` before
+// checking an item — the Ferra analogue of `set_cur_item` in
+// `src/typecheck.rs` (G30). Every item-check entry point in
+// `tc_check_program` / `tc_check_fn` goes through here.
+fn tc_set_cur_item(p: &Program, ck: &mut Vec<i32>, ss: &mut Vec<String>, name: &str) {
+    let m = tc_module_of(p, name);
+    let m_ss = ty_ss_intern(&mut *ss, &m);
+    ck[TC_CK_CUR_MODULE] = m_ss;
+    let pkg = tc_package_of(p, name);
+    let pkg_ss = ty_ss_intern(&mut *ss, &pkg);
+    ck[TC_CK_CUR_PACKAGE] = pkg_ss;
+}
+
+// The display name for an internal (mangled) name: the
+// qualified name in project mode, the name itself otherwise.
+// Diagnostics must show this, never a mangled name (§5.5,
+// G31) — mirrors `disp()` in `src/typecheck.rs`.
+fn tc_disp(p: &Program, name: &str) -> String {
+    let d = program_display_name(p, name);
+    if d == "" {
+        return format!("{}", name);
+    }
+    return d;
+}
+
+// Display form of a (possibly qualified) path: only the first
+// segment can be an internal name, so only it is mapped
+// (`__ferra__text_utils__Color::Red` ->
+// `text_utils::Color::Red`); an as-written path is unchanged.
+fn tc_disp_path(p: &Program, name: &str) -> String {
+    let first = tc_first_seg(name);
+    if first == name {
+        return tc_disp(p, name);
+    }
+    let d = tc_disp(p, &first);
+    if d == first {
+        return format!("{}", name);
+    }
+    let rest = exhaust_after_colon(name);
+    let mut out = format!("{}", d);
+    out.push_str("::");
+    out.push_str(&rest);
+    return out;
+}
+
+// First segment of a `::` path, or the whole string when
+// there is no `::` (unlike `exhaust_before_colon`, which
+// returns "" then).
+fn tc_first_seg(name: &str) -> String {
+    let mut i = 0;
+    while i + 1 < name.len() {
+        if name[i] == ':' && name[i + 1] == ':' {
+            let mut s = String::from("");
+            let mut j = 0;
+            while j < i {
+                s.push(name[j]);
+                j += 1;
+            }
+            return s;
+        }
+        i += 1;
+    }
+    return format!("{}", name);
+}
+
+// Last segment of a `::` path, or the whole string when there
+// is no `::`.
+fn tc_last_seg(name: &str) -> String {
+    let mut i = 0;
+    let mut last = -1;
+    while i + 1 < name.len() {
+        if name[i] == ':' && name[i + 1] == ':' {
+            last = i;
+        }
+        i += 1;
+    }
+    if last < 0 {
+        return format!("{}", name);
+    }
+    let mut s = String::from("");
+    let mut j = last + 2;
+    while j < name.len() {
+        s.push(name[j]);
+        j += 1;
+    }
+    return s;
+}
+
+// True when `s` starts with `prefix` (byte-wise).
+fn tc_starts_with(s: &str, prefix: &str) -> bool {
+    if prefix.len() > s.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if s[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Byte-wise string comparison (-1 / 0 / 1), for sorting
+// hint candidates the way the Rust checker sorts them
+// (G34). Ferra has no ordering operators on `String` and no
+// `Vec::sort`, so this is hand-written here (the same shape
+// as `resolve_str_cmp` in `resolve_resolve.fer`, kept local
+// so the typecheck driver needs no extra module).
+fn tc_str_cmp(a: &str, b: &str) -> i32 {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        let ca = a[i] as i32;
+        let cb = b[i] as i32;
+        if ca < cb {
+            return -1;
+        }
+        if ca > cb {
+            return 1;
+        }
+        i += 1;
+    }
+    if a.len() < b.len() {
+        return -1;
+    }
+    if a.len() > b.len() {
+        return 1;
+    }
+    return 0;
+}
+
+// Insertion sort of a `Vec<String>` in place (byte order).
+fn tc_sort_strings(v: &mut Vec<String>) {
+    let mut i = 1;
+    while i < v.len() {
+        let key = format!("{}", v[i]);
+        let mut j = i - 1;
+        while j >= 0 && tc_str_cmp(&v[j], &key) > 0 {
+            let moved = format!("{}", v[j]);
+            v[j + 1] = moved;
+            j -= 1;
+        }
+        v[j + 1] = key;
+        i += 1;
+    }
+}
+
+// Is `first` the first segment of a module path of the
+// current package? (Module paths are tried before package
+// names, §5.3 rule 4 — mirrors `is_module_first_seg` in
+// `src/typecheck.rs`.)
+fn tc_is_module_first_seg(p: &Program, ck: &Vec<i32>, ss: &Vec<String>, first: &str) -> bool {
+    let cur = tc_cur_package(ck, ss);
+    let mut i = 0;
+    while i < p.vis_names.len() {
+        if program_vis_package(p, i) == cur {
+            let m = program_vis_module(p, i);
+            if m != "" && tc_first_seg(&m) == first {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// The §5.3-rule-2 error for a qualified path whose first
+// segment names a package that is not a dependency of the
+// current package — or no package in the graph at all (G32).
+// Returns true when the error was recorded (at `node`);
+// false when the first segment is not a package-like name
+// (a module path, `std::...`, a type name, or single-file
+// mode), in which case the caller's generic error applies.
+// Mirrors `package_first_seg_error` in `src/typecheck.rs`
+// (note the Rust checker reports this at line 1 of the
+// current item; the Ferra checker locates it at the real
+// node, like every other Ferra diagnostic).
+fn tc_package_first_seg_error(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, ss: &Vec<String>, first: &str, node: i32) -> bool {
+    let cur = tc_cur_package(&*ck, ss);
+    if cur == "" {
+        return false;
+    }
+    if first == "std" || first == cur {
+        return false;
+    }
+    if first.len() == 0 {
+        return false;
+    }
+    let c0 = first[0] as i32;
+    if c0 < 97 || c0 > 122 {
+        return false;
+    }
+    if tc_is_module_first_seg(p, &*ck, ss, first) {
+        return false;
+    }
+    let mut cur_orig = program_pkg_orig(p, &cur);
+    if cur_orig == "" {
+        cur_orig = format!("{}", cur);
+    }
+    let orig = program_pkg_orig(p, first);
+    if orig != "" {
+        if program_pkg_is_dep(p, &cur, first) {
+            return false;
+        }
+        let msg = format!("package '{}' is not a dependency of '{}' (add it to [dependencies] in ferra.toml)", orig, cur_orig);
+        tc_fail(&mut *ck, &mut *em, p, node, msg);
+        return true;
+    }
+    let msg = format!("package '{}' is not a dependency of '{}' (no such package in the dependency graph)", first, cur_orig);
+    tc_fail(&mut *ck, &mut *em, p, node, msg);
+    return true;
+}
+
 // Error (at `node`) unless `name` is visible from the module
 // currently being checked: a non-`pub` item may only be used
 // inside its own module. Returns false when the error was
@@ -1067,10 +1300,30 @@ fn tc_check_visible(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, ss: &V
     if vi < 0 {
         return true;
     }
+    // v2.0 package boundary (§5.4, G33): an item of another
+    // package is visible only when `pub`. Prelude items
+    // (package "") are always visible.
+    let vpkg = program_vis_package(p, vi);
+    let cur_pkg = tc_cur_package(&*ck, ss);
+    if vpkg != "" && cur_pkg != "" && vpkg != cur_pkg && program_vis_public(p, vi) == 0 {
+        let display = tc_disp(p, name);
+        let mut orig = program_pkg_orig(p, &vpkg);
+        if orig == "" {
+            orig = format!("{}", vpkg);
+        }
+        let msg = format!("'{}' is private; it is defined in package '{}' but not marked 'pub'", display, orig);
+        tc_fail(&mut *ck, &mut *em, p, node, msg);
+        return false;
+    }
     let vmod = program_vis_module(p, vi);
     let cur_ss = ck[TC_CK_CUR_MODULE];
-    if vmod != ss[cur_ss] && program_vis_public(p, vi) == 0 {
-        let msg = format!("`{}` is private to module `{}`; mark it `pub` to use it from another module", name, vmod);
+    // Same-package module rule. Prelude items (package "")
+    // called from a project package skip the module rule:
+    // they are compiler builtins.
+    let skip_module_rule = vpkg == "" && cur_pkg != "";
+    if !skip_module_rule && vmod != ss[cur_ss] && program_vis_public(p, vi) == 0 {
+        let display = tc_disp(p, name);
+        let msg = format!("`{}` is private to module `{}`; mark it `pub` to use it from another module", display, vmod);
         tc_fail(&mut *ck, &mut *em, p, node, msg);
         return false;
     }
@@ -1089,9 +1342,15 @@ fn tc_is_visible(p: &Program, ss: &Vec<String>, ck: &Vec<i32>, name: &str) -> bo
     if vi < 0 {
         return true;
     }
+    let vpkg = program_vis_package(p, vi);
+    let cur_pkg = tc_cur_package(ck, ss);
+    if vpkg != "" && cur_pkg != "" && vpkg != cur_pkg && program_vis_public(p, vi) == 0 {
+        return false;
+    }
     let vmod = program_vis_module(p, vi);
     let cur_ss = ck[TC_CK_CUR_MODULE];
-    if vmod != ss[cur_ss] && program_vis_public(p, vi) == 0 {
+    let skip_module_rule = vpkg == "" && cur_pkg != "";
+    if !skip_module_rule && vmod != ss[cur_ss] && program_vis_public(p, vi) == 0 {
         return false;
     }
     return true;
@@ -1211,7 +1470,7 @@ fn tc_check_fn_bounds(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, ss: 
             let bname = format!("{}", p.strs[b_idx]);
             let bss = ty_ss_intern(&mut *ss, &bname);
             if !tc_is_trait_name(defs, bss) {
-                let msg = format!("unknown trait `{}` in bound of type parameter `{}`", bname, pname);
+                let msg = format!("unknown trait `{}` in bound of type parameter `{}`", tc_disp_path(p, &bname), pname);
                 tc_fail(&mut *ck, &mut *em, p, item, msg);
                 return false;
             }
@@ -1496,12 +1755,12 @@ fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         let tp_len = defs[sidx * TC_DEFS_STRIDE + 5];
         if tp_len > 0 {
             if llen == 0 {
-                let msg = format!("generic struct `{}` requires type arguments, e.g. `{}<i32>`", name, name);
+                let msg = format!("generic struct `{}` requires type arguments, e.g. `{}<i32>`", tc_disp(p, &name), tc_disp(p, &name));
                 tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
                 return tc_err_ty(&*ck);
             }
             if llen != tp_len {
-                let msg = format!("generic struct `{}` takes {} type argument(s), got {}", name, tp_len, llen);
+                let msg = format!("generic struct `{}` takes {} type argument(s), got {}", tc_disp(p, &name), tp_len, llen);
                 tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
                 return tc_err_ty(&*ck);
             }
@@ -1520,7 +1779,7 @@ fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         }
     }
     if llen > 0 {
-        let msg = format!("type `{}` does not take generic arguments", name);
+        let msg = format!("type `{}` does not take generic arguments", tc_disp(p, &name));
         tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
         return tc_err_ty(&*ck);
     }
@@ -1530,7 +1789,15 @@ fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         }
         return ty_named0(&mut *tys, &mut *ss, &name);
     }
-    let msg = format!("unknown type `{}`", name);
+    // v2.0 (§5.3 rule 2, G35): a qualified type path naming a
+    // non-dependency package.
+    if tc_first_seg(&name) != name {
+        let first = tc_first_seg(&name);
+        if tc_package_first_seg_error(p, &mut *ck, &mut *em, &*ss, &first, ty_node) {
+            return tc_err_ty(&*ck);
+        }
+    }
+    let msg = format!("unknown type `{}`", tc_disp(p, &name));
     tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
     return tc_err_ty(&*ck);
 }
@@ -1574,14 +1841,14 @@ fn tc_register_trait(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: 
         }
         if dup {
             ck[TC_CK_SELF_TY] = saved_self;
-            let msg = format!("duplicate method `{}` in trait `{}`", mname, name);
+            let msg = format!("duplicate method `{}` in trait `{}`", mname, tc_disp(p, &name));
             tc_fail(&mut *ck, &mut *em, p, item, msg);
             return false;
         }
         seen.push(mname_ss);
         if program_trait_method_self_kind(p, m) < 0 {
             ck[TC_CK_SELF_TY] = saved_self;
-            let msg = format!("trait method `{}` of trait `{}` must take `self`, `&self` or `&mut self` as its first parameter", mname, name);
+            let msg = format!("trait method `{}` of trait `{}` must take `self`, `&self` or `&mut self` as its first parameter", mname, tc_disp(p, &name));
             tc_fail(&mut *ck, &mut *em, p, item, msg);
             return false;
         }
@@ -1653,7 +1920,7 @@ fn tc_register_struct(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys:
             j += 1;
         }
         if dup {
-            let msg = format!("duplicate field `{}` in struct `{}`", fname, name);
+            let msg = format!("duplicate field `{}` in struct `{}`", fname, tc_disp(p, &name));
             tc_fail(&mut *ck, &mut *em, p, item, msg);
             return false;
         }
@@ -1664,12 +1931,12 @@ fn tc_register_struct(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys:
         }
         if ty_contains_bare_str(&*tys, &*tych, rt) {
             let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
-            let msg = format!("field `{}` of struct `{}` has unsized type `{}`; use `&str` instead of `str`", fname, name, rt_s);
+            let msg = format!("field `{}` of struct `{}` has unsized type `{}`; use `&str` instead of `str`", fname, tc_disp(p, &name), rt_s);
             tc_fail(&mut *ck, &mut *em, p, item, msg);
             return false;
         }
         if ty_contains_ref(&*tys, &*tych, rt) {
-            let msg = format!("struct `{}` cannot hold a reference in field `{}` (references in structs are forbidden in v1, SPEC §5.5)", name, fname);
+            let msg = format!("struct `{}` cannot hold a reference in field `{}` (references in structs are forbidden in v1, SPEC §5.5)", tc_disp(p, &name), fname);
             tc_fail(&mut *ck, &mut *em, p, item, msg);
             return false;
         }
@@ -1720,7 +1987,7 @@ fn tc_register_enum(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &
             j += 1;
         }
         if dup {
-            let msg = format!("duplicate variant `{}` in enum `{}`", vname, name);
+            let msg = format!("duplicate variant `{}` in enum `{}`", vname, tc_disp(p, &name));
             tc_fail(&mut *ck, &mut *em, p, item, msg);
             return false;
         }
@@ -1735,12 +2002,12 @@ fn tc_register_enum(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &
             }
             if ty_contains_bare_str(&*tys, &*tych, rt) {
                 let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
-                let msg = format!("variant `{}` of enum `{}` has unsized type `{}`; use `&str` instead of `str`", vname, name, rt_s);
+                let msg = format!("variant `{}` of enum `{}` has unsized type `{}`; use `&str` instead of `str`", vname, tc_disp(p, &name), rt_s);
                 tc_fail(&mut *ck, &mut *em, p, item, msg);
                 return false;
             }
             if ty_contains_ref(&*tys, &*tych, rt) {
-                let msg = format!("enum `{}` cannot hold a reference in variant `{}` (references in enums are forbidden in v1, SPEC §5.5)", name, vname);
+                let msg = format!("enum `{}` cannot hold a reference in variant `{}` (references in enums are forbidden in v1, SPEC §5.5)", tc_disp(p, &name), vname);
                 tc_fail(&mut *ck, &mut *em, p, item, msg);
                 return false;
             }
@@ -1810,7 +2077,7 @@ fn tc_register_fn(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mu
             j += 1;
         }
         if dup {
-            let msg = format!("duplicate parameter `{}` in function `{}`", pname, name);
+            let msg = format!("duplicate parameter `{}` in function `{}`", pname, tc_disp(p, &name));
             tc_fail(&mut *ck, &mut *em, p, item, msg);
             return false;
         }
@@ -1821,7 +2088,7 @@ fn tc_register_fn(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mu
         }
         if ty_contains_bare_str(&*tys, &*tych, rt) {
             let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
-            let msg = format!("parameter `{}` of function `{}` has unsized type `{}`; use `&str` instead of `str`", pname, name, rt_s);
+            let msg = format!("parameter `{}` of function `{}` has unsized type `{}`; use `&str` instead of `str`", pname, tc_disp(p, &name), rt_s);
             tc_fail(&mut *ck, &mut *em, p, item, msg);
             return false;
         }
@@ -1841,7 +2108,7 @@ fn tc_register_fn(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mu
         ret_ty = r;
         if ty_contains_bare_str(&*tys, &*tych, ret_ty) {
             let rt_s = ty_to_string(&*tys, &*tych, &*ss, ret_ty);
-            let msg = format!("function `{}` has unsized return type `{}`; use `&str` instead of `str`", name, rt_s);
+            let msg = format!("function `{}` has unsized return type `{}`; use `&str` instead of `str`", tc_disp(p, &name), rt_s);
             tc_fail(&mut *ck, &mut *em, p, item, msg);
             return false;
         }
@@ -1891,7 +2158,7 @@ fn tc_check_program(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &
             j += 1;
         }
         if dup {
-            let msg = format!("duplicate definition of `{}`", name);
+            let msg = format!("duplicate definition of `{}`", tc_disp(p, &name));
             tc_fail(&mut *ck, &mut *em, p, item, msg);
             return false;
         }
@@ -1908,9 +2175,7 @@ fn tc_check_program(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &
         let kind = ast_kind(&p.nodes, item);
         if kind == AST_ITEM_STRUCT || kind == AST_ITEM_ENUM {
             let name = program_node_text(p, item);
-            let m = tc_module_of(p, &name);
-            let m_ss = ty_ss_intern(&mut *ss, &m);
-            ck[TC_CK_CUR_MODULE] = m_ss;
+            tc_set_cur_item(p, &mut *ck, &mut *ss, &name);
             if kind == AST_ITEM_STRUCT {
                 if !tc_register_struct(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &*tnames, item) {
                     return false;
@@ -1931,9 +2196,7 @@ fn tc_check_program(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &
         let item = p.roots[e];
         if ast_kind(&p.nodes, item) == AST_ITEM_TRAIT {
             let name = program_node_text(p, item);
-            let m = tc_module_of(p, &name);
-            let m_ss = ty_ss_intern(&mut *ss, &m);
-            ck[TC_CK_CUR_MODULE] = m_ss;
+            tc_set_cur_item(p, &mut *ck, &mut *ss, &name);
             if !tc_register_trait(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &*tnames, item) {
                 return false;
             }
@@ -1946,9 +2209,7 @@ fn tc_check_program(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &
         let item = p.roots[b];
         if ast_kind(&p.nodes, item) == AST_ITEM_FN {
             let name = program_node_text(p, item);
-            let m = tc_module_of(p, &name);
-            let m_ss = ty_ss_intern(&mut *ss, &m);
-            ck[TC_CK_CUR_MODULE] = m_ss;
+            tc_set_cur_item(p, &mut *ck, &mut *ss, &name);
             if !tc_register_fn(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &*tnames, item) {
                 return false;
             }
@@ -1961,9 +2222,7 @@ fn tc_check_program(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &
         let item = p.roots[c];
         if ast_kind(&p.nodes, item) == AST_ITEM_CONST {
             let name = program_node_text(p, item);
-            let m = tc_module_of(p, &name);
-            let m_ss = ty_ss_intern(&mut *ss, &m);
-            ck[TC_CK_CUR_MODULE] = m_ss;
+            tc_set_cur_item(p, &mut *ck, &mut *ss, &name);
             if !tc_register_const(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, &*tnames, &mut *vars, &mut *vartypes, item) {
                 return false;
             }
@@ -2015,7 +2274,7 @@ fn tc_register_const(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: 
         if !ty_match(&*tys, &*tych, vt, ann) {
             let ann_s = ty_to_string(&*tys, &*tych, &*ss, ann);
             let vt_s = ty_to_string(&*tys, &*tych, &*ss, vt);
-            let msg = format!("mismatched types in const `{}`: expected `{}`, found `{}`", name, ann_s, vt_s);
+            let msg = format!("mismatched types in const `{}`: expected `{}`, found `{}`", tc_disp(p, &name), ann_s, vt_s);
             tc_fail(&mut *ck, &mut *em, p, item, msg);
             return false;
         }
@@ -2045,13 +2304,11 @@ fn tc_register_const(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: 
 fn tc_check_fn(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, item: i32) -> bool {
     let name = program_node_text(p, item);
     let name_ss = ty_ss_intern(&mut *ss, &name);
-    let m = tc_module_of(p, &name);
-    let m_ss = ty_ss_intern(&mut *ss, &m);
-    ck[TC_CK_CUR_MODULE] = m_ss;
+    tc_set_cur_item(p, &mut *ck, &mut *ss, &name);
     ck[TC_CK_CUR_FN] = name_ss;
     let fidx = tc_defs_find(&*defs, TC_DEF_FN, name_ss);
     if fidx < 0 {
-        let msg = format!("missing signature for `{}`", name);
+        let msg = format!("missing signature for `{}`", tc_disp(p, &name));
         tc_fail(&mut *ck, &mut *em, p, item, msg);
         return false;
     }
@@ -2082,7 +2339,7 @@ fn tc_check_fn(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut V
         if !tc_block_always_returns(p, bstart, blen) {
             let ret_s = ty_to_string(&*tys, &*tych, &*ss, ret_ty);
             let body_s = ty_to_string(&*tys, &*tych, &*ss, body_ty);
-            let msg = format!("function `{}` must return `{}`, but its body has type `{}`", name, ret_s, body_s);
+            let msg = format!("function `{}` must return `{}`, but its body has type `{}`", tc_disp(p, &name), ret_s, body_s);
             tc_fail(&mut *ck, &mut *em, p, item, msg);
             return false;
         }
@@ -2762,7 +3019,7 @@ fn tc_infer_ident(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mu
         return tc_err_ty(&*ck);
     }
     if name == "Some" || name == "Ok" || name == "Err" {
-        let msg = format!("enum variant `{}` takes arguments; call it like `{}(...)`", name, name);
+        let msg = format!("enum variant `{}` takes arguments; call it like `{}(...)`", tc_disp_path(p, name), tc_disp_path(p, name));
         tc_fail(&mut *ck, &mut *em, p, node, msg);
         return tc_err_ty(&*ck);
     }
@@ -2780,15 +3037,15 @@ fn tc_infer_ident(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mu
                 let mut args: Vec<i32> = Vec::new();
                 return ty_named(&mut *tys, &mut *tych, &mut *ss, &ename, &args);
             }
-            let msg = format!("enum variant `{}` takes {} argument(s); call it like `{}(...)`", name, nfields, name);
+            let msg = format!("enum variant `{}` takes {} argument(s); call it like `{}(...)`", tc_disp_path(p, name), nfields, tc_disp_path(p, name));
             tc_fail(&mut *ck, &mut *em, p, node, msg);
             return tc_err_ty(&*ck);
         }
-        let msg = format!("unknown value `{}`", name);
+        let msg = format!("unknown value `{}`", tc_disp_path(p, name));
         tc_fail(&mut *ck, &mut *em, p, node, msg);
         return tc_err_ty(&*ck);
     }
-    let msg = format!("unknown variable `{}`", name);
+    let msg = format!("unknown variable `{}`", tc_disp(p, name));
     tc_fail(&mut *ck, &mut *em, p, node, msg);
     return tc_err_ty(&*ck);
 }
@@ -3693,10 +3950,10 @@ fn tc_infer_struct(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
     let sidx = tc_defs_find(&*defs, TC_DEF_STRUCT, name_ss);
     if sidx < 0 {
         if tc_defs_find(&*defs, TC_DEF_ENUM, name_ss) >= 0 {
-            let msg = format!("`{}` is an enum, not a struct; construct variants like `{}::Variant(...)`", sname, sname);
+            let msg = format!("`{}` is an enum, not a struct; construct variants like `{}::Variant(...)`", tc_disp_path(p, &sname), tc_disp_path(p, &sname));
             tc_fail(&mut *ck, &mut *em, p, expr, msg);
         } else {
-            let msg = format!("unknown struct `{}`", sname);
+            let msg = format!("unknown struct `{}`", tc_disp(p, &sname));
             tc_fail(&mut *ck, &mut *em, p, expr, msg);
         }
         return tc_err_ty(&*ck);
@@ -4258,7 +4515,7 @@ fn tc_try_variant_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys
     }
     if v.status == 2 {
         let variant = exhaust_after_colon(name);
-        let msg = format!("enum `{}` has no variant `{}`", enum_name, variant);
+        let msg = format!("enum `{}` has no variant `{}`", tc_disp(p, &enum_name), variant);
         tc_fail(&mut *ck, &mut *em, p, node, msg);
         return tc_err_ty(&*ck);
     }
@@ -4267,7 +4524,7 @@ fn tc_try_variant_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys
     }
     let nfields = tc_variant_field_count(&*defs, &*ch, &v);
     if llen != nfields {
-        let msg = format!("variant `{}` takes {} argument(s), got {}", name, nfields, llen);
+        let msg = format!("variant `{}` takes {} argument(s), got {}", tc_disp_path(p, name), nfields, llen);
         tc_fail(&mut *ck, &mut *em, p, node, msg);
         return tc_err_ty(&*ck);
     }
@@ -4281,7 +4538,7 @@ fn tc_try_variant_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys
         if !ty_match(&*tys, &*tych, at, fty) {
             let fty_s = ty_to_string(&*tys, &*tych, &*ss, fty);
             let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
-            let msg = format!("argument to `{}` has wrong type: expected `{}`, found `{}`", name, fty_s, at_s);
+            let msg = format!("argument to `{}` has wrong type: expected `{}`, found `{}`", tc_disp_path(p, name), fty_s, at_s);
             tc_fail(&mut *ck, &mut *em, p, node, msg);
             return tc_err_ty(&*ck);
         }
@@ -4888,6 +5145,78 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             args.push(string_ty);
             return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
         }
+        // v2.0 port (P0): `std::fs::create_dir_all(path: &str)`
+        // creates a directory and all missing parents, returning
+        // `Result<(), String>`. An already-existing directory
+        // is `Ok`; an existing file is `Err`.
+        if name == "std::fs::create_dir_all" {
+            if llen != 1 {
+                let msg = format!("`std::fs::create_dir_all` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, at, str_ref) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`std::fs::create_dir_all` expects `&str`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            let unit_ty = ty_unit(&mut *tys);
+            let string_ty = ty_string(&mut *tys);
+            args.push(unit_ty);
+            args.push(string_ty);
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        // v2.0 port (P0): `std::fs::read_dir(path: &str)` lists
+        // a directory's entry names (not full paths, in
+        // filesystem order, `.` and `..` excluded) as
+        // `Result<Vec<String>, String>`.
+        if name == "std::fs::read_dir" {
+            if llen != 1 {
+                let msg = format!("`std::fs::read_dir` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, at, str_ref) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`std::fs::read_dir` expects `&str`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            let string_ty = ty_string(&mut *tys);
+            let vec_ty = ty_vec(&mut *tys, string_ty);
+            args.push(vec_ty);
+            args.push(string_ty);
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        // v2.0 port (P0): `std::env::current_dir()` returns the
+        // process working directory as `Result<String, String>`.
+        if name == "std::env::current_dir" {
+            if llen != 0 {
+                let msg = format!("`std::env::current_dir` takes 0 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            let string_ty = ty_string(&mut *tys);
+            args.push(string_ty);
+            args.push(string_ty);
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
         // v1.2: `Mutex::new(v)` moves `v` into a mutex box.
         // The protected type comes from the expected type
         // (like `Box::new`); with no annotation it is inferred
@@ -5046,13 +5375,14 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             if !tc_check_visible(p, &mut *ck, &mut *em, &*ss, &name, expr) {
                 return tc_err_ty(&*ck);
             }
+            let disp_name = tc_disp(p, &name);
             let pstart = defs[fidx * TC_DEFS_STRIDE + 2];
             let nparams = defs[fidx * TC_DEFS_STRIDE + 3];
             let ret_ty = defs[fidx * TC_DEFS_STRIDE + 4];
             let tp_start = defs[fidx * TC_DEFS_STRIDE + 5];
             let tp_len = defs[fidx * TC_DEFS_STRIDE + 6];
             if llen != nparams {
-                let msg = format!("function `{}` takes {} argument(s), got {}", name, nparams, llen);
+                let msg = format!("function `{}` takes {} argument(s), got {}", disp_name, nparams, llen);
                 tc_fail(&mut *ck, &mut *em, p, expr, msg);
                 return tc_err_ty(&*ck);
             }
@@ -5091,7 +5421,7 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
                     }
                     if !bound {
                         let tp_name = format!("{}", ss[tp_ss]);
-                        let msg = format!("cannot infer type parameter `{}` for function `{}`; every type parameter must appear in a parameter type (v1.0 has no turbofish syntax)", tp_name, name);
+                        let msg = format!("cannot infer type parameter `{}` for function `{}`; every type parameter must appear in a parameter type (v1.0 has no turbofish syntax)", tp_name, disp_name);
                         tc_fail(&mut *ck, &mut *em, p, expr, msg);
                         return tc_err_ty(&*ck);
                     }
@@ -5109,7 +5439,7 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
                 if !ty_match_or_coerce(&*tys, &*tych, at, pty) {
                     let pty_s = ty_to_string(&*tys, &*tych, &*ss, pty);
                     let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
-                    let msg = format!("argument to `{}` has wrong type: expected `{}`, found `{}`", name, pty_s, at_s);
+                    let msg = format!("argument to `{}` has wrong type: expected `{}`, found `{}`", disp_name, pty_s, at_s);
                     tc_fail(&mut *ck, &mut *em, p, expr, msg);
                     return tc_err_ty(&*ck);
                 }
@@ -5121,7 +5451,71 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
         if vt >= 0 {
             return vt;
         }
-        let msg = format!("unknown function `{}`", name);
+        // v2.0 (§5.3 rule 2, G32): a qualified path naming a
+        // package that is not a dependency of the current
+        // package (the loader deliberately left it unresolved).
+        if tc_first_seg(&name) != name {
+            let first = tc_first_seg(&name);
+            if tc_package_first_seg_error(p, &mut *ck, &mut *em, &*ss, &first, expr) {
+                return tc_err_ty(&*ck);
+            }
+        }
+        // v2.0 (§5.3 rule 1, G34): a bare name that exists only
+        // in another package gets a hint naming the qualified
+        // form. Candidates are display names whose last
+        // segment is the bare name, excluding the current
+        // package, sorted (as the Rust checker sorts them),
+        // deduplicated, at most 3 — mirroring
+        // `src/typecheck.rs` exactly.
+        if tc_first_seg(&name) == name {
+            let cur_pkg = tc_cur_package(&*ck, &*ss);
+            let mut prefix = format!("{}", cur_pkg);
+            prefix.push_str("::");
+            let mut cands: Vec<String> = Vec::new();
+            let mut ci = 0;
+            while ci < p.display_keys.len() {
+                let d = format!("{}", p.display_names[ci]);
+                if tc_last_seg(&d) == name && !tc_starts_with(&d, &prefix) {
+                    cands.push(d);
+                }
+                ci += 1;
+            }
+            tc_sort_strings(&mut cands);
+            let mut dedup: Vec<String> = Vec::new();
+            let mut di = 0;
+            while di < cands.len() {
+                if di == 0 || cands[di] != cands[di - 1] {
+                    dedup.push(format!("{}", cands[di]));
+                }
+                di += 1;
+            }
+            let mut ncands = dedup.len();
+            if ncands > 3 {
+                ncands = 3;
+            }
+            if ncands == 1 {
+                let msg = format!("unknown function `{}` (note: '{}' exists — qualify it with the package name)", tc_disp_path(p, &name), dedup[0]);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            if ncands > 1 {
+                let mut listed = String::from("");
+                let mut li = 0;
+                while li < ncands {
+                    if li > 0 {
+                        listed.push_str(", ");
+                    }
+                    listed.push_str("'");
+                    listed.push_str(&dedup[li]);
+                    listed.push_str("'");
+                    li += 1;
+                }
+                let msg = format!("unknown function `{}` (note: {} exist — qualify one with the package name)", tc_disp_path(p, &name), listed);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+        }
+        let msg = format!("unknown function `{}`", tc_disp_path(p, &name));
         tc_fail(&mut *ck, &mut *em, p, expr, msg);
         return tc_err_ty(&*ck);
     }
@@ -5761,7 +6155,7 @@ fn tc_bind_pattern(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
                 return;
             }
             let scrut_s = ty_to_string(&*tys, &*tych, &*ss, scrut);
-            let msg = format!("pattern `{}` is a variant of `{}`, but the matched value has type `{}`", name, enum_name, scrut_s);
+            let msg = format!("pattern `{}` is a variant of `{}`, but the matched value has type `{}`", tc_disp_path(p, &name), tc_disp(p, &enum_name), scrut_s);
             tc_fail(&mut *ck, &mut *em, p, pat, msg);
             return;
         }
@@ -5886,8 +6280,20 @@ fn tc_bind_pattern(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         }
         let v = tc_resolve_variant(p, &*ck, &*defs, &*ss, &*ch, &name);
         if v.status == 1 {
+            // v2.0 (§5.3 rule 2, G32): a qualified pattern
+            // naming a non-dependency package — the Rust
+            // checker propagates this error from
+            // `resolve_variant` (probe-verified), unlike the
+            // value position, which swallows it into
+            // "unknown value".
+            if tc_first_seg(&name) != name {
+                let first = tc_first_seg(&name);
+                if tc_package_first_seg_error(p, &mut *ck, &mut *em, &*ss, &first, pat) {
+                    return;
+                }
+            }
             let enum_name = exhaust_before_colon(&name);
-            let msg = format!("unknown enum `{}`", enum_name);
+            let msg = format!("unknown enum `{}`", tc_disp(p, &enum_name));
             tc_fail(&mut *ck, &mut *em, p, pat, msg);
             return;
         }
@@ -5899,12 +6305,12 @@ fn tc_bind_pattern(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         if v.status == 2 {
             let enum_name = exhaust_before_colon(&name);
             let variant = exhaust_after_colon(&name);
-            let msg = format!("enum `{}` has no variant `{}`", enum_name, variant);
+            let msg = format!("enum `{}` has no variant `{}`", tc_disp(p, &enum_name), variant);
             tc_fail(&mut *ck, &mut *em, p, pat, msg);
             return;
         }
         if v.status != 0 {
-            let msg = format!("unknown variant `{}`", name);
+            let msg = format!("unknown variant `{}`", tc_disp_path(p, &name));
             tc_fail(&mut *ck, &mut *em, p, pat, msg);
             return;
         }
@@ -5921,13 +6327,13 @@ fn tc_bind_pattern(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         }
         if !matches {
             let scrut_s = ty_to_string(&*tys, &*tych, &*ss, scrut);
-            let msg = format!("pattern `{}` is a variant of `{}`, but the matched value has type `{}`", name, enum_name, scrut_s);
+            let msg = format!("pattern `{}` is a variant of `{}`, but the matched value has type `{}`", tc_disp_path(p, &name), tc_disp(p, &enum_name), scrut_s);
             tc_fail(&mut *ck, &mut *em, p, pat, msg);
             return;
         }
         let nfields = tc_variant_field_count(&*defs, &*ch, &v);
         if llen != nfields {
-            let msg = format!("pattern `{}` takes {} argument(s), got {}", name, nfields, llen);
+            let msg = format!("pattern `{}` takes {} argument(s), got {}", tc_disp_path(p, &name), nfields, llen);
             tc_fail(&mut *ck, &mut *em, p, pat, msg);
             return;
         }
@@ -5985,6 +6391,7 @@ pub fn typecheck_check_with_info(p: &Program) -> ProgramInfo {
     ck[TC_CK_CUR_RET] = err_ty;
     let root_mod = ty_ss_intern(&mut ss, "");
     ck[TC_CK_CUR_MODULE] = root_mod;
+    ck[TC_CK_CUR_PACKAGE] = root_mod;
     let ok = tc_check_program(&expanded, &mut ck, &mut em, &mut tys, &mut tych, &mut ss, &mut ch, &mut defs, &mut tnames, &mut vars, &mut vartypes);
     let mut msg = String::from("");
     let mut file = String::from("");

@@ -7,14 +7,17 @@
 > it is the official logo.
 >
 > **Why v2.0.0:** this release is cut from the latest code (local HEAD
-> `3abeb66`) and numbered **2.0.0**. The crate version is already
+> `cd7ac61`) and numbered **2.0.0**. The crate version is already
 > `2.0.0` (bumped during the v2.0 implementation, verified here);
 > `SPEC.md` is v2.0 and `README.md` shows `ferra 2.0.0`. The v1.3.0
 > release was published by Dat on 2026-12-09
 > (https://github.com/datnp1003/ferra/releases/tag/v1.3.0); the
 > never-published v1.2.0 release is superseded and can be skipped.
-> LSP and formatter are **not** in this release — they are being built
-> separately and will land in a later v2.x release.
+> **LSP and formatter ARE in this release** — `ferra fmt` and
+> `ferra lsp` landed in commit `cd7ac61` (see §2) and this release
+> was re-prepared from that HEAD. An earlier v2.0.0 prep (commit
+> `658118f`, 274 tests, binary SHA-256 starting `b6663f7f…`) did
+> not include LSP and is superseded — do not use that binary.
 
 ## 1. What Ferra is
 
@@ -39,6 +42,10 @@ Rust: no lifetime annotations, no struct holding a reference.
 - **Packages (new in v2.0):** projects with `ferra.toml` manifests,
   path dependencies, a `ferra.lock` lockfile and workspaces — the
   foundation for grouping GUI / web / network / game libraries.
+- **Editor support (new in v2.0):** `ferra fmt` formats code
+  (idempotent, comment-preserving) and `ferra lsp` is a stdio
+  language server with diagnostics, hover, go-to-definition and
+  completion with 12 snippet templates.
 
 Repository: https://github.com/datnp1003/ferra
 
@@ -85,8 +92,31 @@ Repository: https://github.com/datnp1003/ferra
   beyond caret/exact, features, `ferra publish` / `ferra clean`,
   incremental builds, project loading in the Ferra-written
   compiler, cross-package inherent methods on builtin targets
-  (use a free function instead). LSP and formatter are **not** in
-  this release — a separate team is building them now.
+  (use a free function instead).
+
+### v2.0 — LSP + formatter (2026-12-09, `LSP-FMT.md`, commit `cd7ac61`)
+
+- **Formatter:** `ferra fmt [path...] [--check] [--diff]` —
+  token-stream based (so comments and literal spellings survive),
+  deterministic and idempotent (formatting twice gives the same
+  result), with 10 golden pairs in `tests/fmt/`; 31 `.fer` files
+  in `examples/` + `tests/` reformatted to canonical form.
+- **Language server:** `ferra lsp` — stdio JSON-RPC server
+  (hand-rolled JSON, no crates), reusing the Rust compiler's
+  lexer / parser / type checker. Diagnostics, hover,
+  go-to-definition, and completion: 12 snippet templates (`fn`,
+  `struct`, `enum`, `impl`, `trait`, `match`, `println!`,
+  `eprintln!`, `let`, `for`, `while`, `if`) plus symbol and method
+  completion after `.` when the receiver type is known.
+  Verified live over stdio; 9 scripted session tests in
+  `tests/lsp_sessions.rs`. Any LSP client works — point it at
+  `ferra lsp` (a dedicated VS Code extension does not exist yet;
+  a generic LSP client configured with command `ferra lsp` works).
+- **Not in v2.0:** completion `resolve`, references, rename,
+  formatting via LSP, document/workspace symbols, code actions,
+  signature help, semantic tokens, incremental sync.
+  Hover / definition / completion need a successful check; a file
+  that never checked clean has no analysis (snippets still work).
 
 ### Carried over from v1.3 (unchanged in this release)
 
@@ -102,9 +132,9 @@ gates, release binary for the release-binary rows):
 
 | Check | Command | Result |
 |---|---|---|
-| Test suite | `cargo test` | **274 passed, 0 failed** (220 v1.3 + 54 new v2.0) |
-| Release build | `cargo build --release` | `target/release/ferra`, 2,963,792 bytes, 50.70 s |
-| Release binary SHA-256 | `sha256sum release/ferra-2.0.0-linux-x86_64` | `b6663f7fb9f4c9ada12f3e3ae9e161703ae7994e167775b788d059e47e74f71e` |
+| Test suite | `cargo test` | **326 passed, 0 failed** (274 v2.0 package manager + 33 formatter + 19 LSP) |
+| Release build | `cargo build --release` | `target/release/ferra`, 3,493,152 bytes, 68 s |
+| Release binary SHA-256 | `sha256sum release/ferra-2.0.0-linux-x86_64` | `868692f82dec848566fb05e02fdd4c5adbc8476c813b286633bd64c7472d528f` |
 | Version | `./release/ferra-2.0.0-linux-x86_64 --version` | `ferra 2.0.0` |
 | fib | `ferra run tests/fib.fer` | `55` |
 | hello | `ferra run examples/hello.fer` | `hello, ferra` |
@@ -116,10 +146,12 @@ gates, release binary for the release-binary rows):
 | channels basic | `ferra run tests/channels_basic.fer` | `15` |
 | channels mpsc | `ferra run tests/channels_mpsc.fer` | `1000` (4 senders × 250) |
 | channels pipeline | `ferra run tests/channels_pipeline.fer` | `110` |
-| RAM | Rust compiler `check` of `ferra-src-clean/test_driver.fer` (1198 items, working tree) | **64.5 MB max RSS, 1.61 s** (< 1 GB) |
+| RAM | Rust compiler `check` of `ferra-src-clean/test_driver.fer` (1198 items) | **70.4 MB max RSS, 1.73 s** (< 1 GB) |
+| Formatter | `ferra fmt` on a messy file, twice | output canonical, second run unchanged (idempotent); `ferra fmt --check examples/hello.fer` clean |
+| LSP | `ferra lsp` over stdio (`initialize` + `completion`) | `initialize` returns capabilities (hover, definition, completion with trigger characters `.` `:`); completion returns snippet items (`fn`, `enum`, `eprintln!`, …) with `insertTextFormat: 2`; exit 1 on EOF without `shutdown` is per spec |
 | Package wc (project mode) | `ferra run` / `ferra build` in `packages/wc`, then `./target/wc ../../examples/wc_input.txt` | `4 13 75` (byte-identical to `examples/wc.fer`); `ferra check` ok |
 | ELF output | `file` on binaries built by the release binary | `ELF 64-bit LSB executable, x86-64, statically linked, no section header` |
-| Bootstrap | `cmp ferra-src-clean/clean-stage2 ferra-src-clean/clean-stage3` | exit 0 — **byte-identical**, 2,081,489 bytes each (binaries kept on disk from the v2.0 verification) |
+| Bootstrap | `cmp ferra-src-clean/clean-stage2 ferra-src-clean/clean-stage3` and `cmp ferra-src-clean/port-stage2 ferra-src-clean/port-stage3` | exit 0 — **byte-identical** both pairs, 2,081,489 and 2,236,272 bytes (re-checked with `cmp` in this run) |
 | Windows cross-compile | release binary builds `tests/fib.fer --target windows-x86_64` | **PE32+ executable (console) x86-64, 3 sections** |
 
 Notes:
@@ -130,31 +162,21 @@ Notes:
   Execution under Wine 9.0 (fib = 55 and the full gate list) was
   verified during the Windows step on 2026-12-09; see
   `WINDOWS-MACOS.md`. Real-Windows execution is still unverified.
-- **Bootstrap was not re-run from the working tree in this run** —
-  the working tree carries a parallel coordinator's uncommitted
-  `ferra-src-clean/` porting work (v1.2/v1.3 port, references an
-  as-yet undefined `AST_STMT_LET_TUPLE`), so a bootstrap from the
-  working tree would fail at that reference. The stage-2/stage-3
-  byte-identity above is the pair built from committed source
-  during the v2.0 verification and kept on disk; it was re-checked
-  with `cmp` in this run.
-- The Ferra-written compiler's driver still reports `ferra 1.2.0`
-  while the Rust compiler reports `ferra 2.0.0` (version strings
-  not yet synced; the `s1-version` harness check fails). The
-  Ferra-written compiler does not yet support v1.2 threads, v1.3
-  channels or v2.0 projects — a separate team is porting v1.2/v1.3
-  now. This does not affect the release binary.
+- The v1.2/v1.3 port to the Ferra-written compiler is complete and
+  committed (see `PORT-V1.2-V1.3.md`); the Ferra-written compiler
+  now reports `ferra 1.3.0` and supports threads and channels.
+  It does not yet support v2.0 projects — that port is deferred.
 - The release binary itself is a `cargo build --release` product
-  (dynamically linked Rust binary, 2,963,792 bytes); Ferra programs
+  (dynamically linked Rust binary, 3,493,152 bytes); Ferra programs
   it builds are static ELF executables, as the ELF row above shows.
 
 Known limits (all fail with a clear `error:` instead of
 miscompiling): no raw pointers even in `unsafe`, no `dyn`, no
 associated types/consts, no default trait bodies, no unbounded
 channels / `try_send` / `try_recv` / `select`, no async, no
-macOS, no registry/git dependencies, no LSP / formatter yet, no
-GUI / web / networking. See `README.md` and `SPEC.md` for the full
-lists.
+macOS, no registry/git dependencies, no GUI / web / networking.
+LSP has no references / rename / signature help (see §2).
+See `README.md` and `SPEC.md` for the full lists.
 
 ## 4. How to publish this release (for Dat)
 
@@ -167,22 +189,23 @@ web UI. Run these steps from the repo root
 (`workspace/work/ferra-lang`), with the GitHub account `datnp1003`
 already authenticated. The local commit hash for this release prep
 is filled in by Luna in the report that accompanies this file; the
-tag must point at that commit. The v2.0 code is already pushed to
-GitHub `main`
-(`1a78548c73d615100248565511de7712a698576c`); this release-prep
-commit only adds `RELEASE-v2.0.md` (and two small doc fixes), so
-push it first (step 2).
+tag must point at that commit. The v2.0 code **including LSP +
+formatter** is already pushed to GitHub `main`
+(`8a65679ffa41f188a3df6f39ad8f3540a30f7b22`); this release-prep
+commit only updates `RELEASE-v2.0.md` (and `.agents/plan.md`), so
+push it first (step 2). **Do not tag the old release-prep commit
+`658118f`** — its binary and notes do not include LSP.
 
 ```sh
 # 1. Make sure the working tree is clean and on the release commit
-git status --short          # expect empty output
+git status --short          # expect empty output (FEROS.md is untracked, ignore it)
 git log --oneline -1        # expect the v2.0.0 release-prep commit
 
 # 2. Push the release-prep commit to GitHub
 git push origin main
 
 # 3. Tag the release (annotated tag, pointing at the release commit)
-git tag -a v2.0.0 -m "Ferra v2.0.0 — package manager"
+git tag -a v2.0.0 -m "Ferra v2.0.0 — package manager, LSP + formatter"
 git push origin v2.0.0
 
 # 4. Create the GitHub release (tag v2.0.0, title "Ferra v2.0.0")
@@ -205,11 +228,13 @@ Notes:
 - The release binary is **not** committed to the repo
   (`release/` is git-ignored); it is a release asset only. It lives
   at `workspace/work/ferra-lang/release/ferra-2.0.0-linux-x86_64`
-  (2,963,792 bytes, SHA-256 in §3 above). **As with v1.3.0, a clone
+  (3,493,152 bytes, SHA-256 in §3 above). **As with v1.3.0, a clone
   of the repo will not contain this binary** — download it from
   Luna's link (ask Luna for a fresh upload link) and place it in
   `release/` before running `gh release create`, or upload it
-  through the web UI.
+  through the web UI. **Use this new binary, not the old one
+  (2,963,792 bytes, SHA-256 starting `b6663f7f…`)** — the old
+  binary was built before LSP + formatter landed.
 - The v1.2.0 release was prepared but never published and is now
   superseded — skip it.
 - Stage binaries (`ferra-src-clean/clean-stage1/2/3`,
@@ -219,42 +244,45 @@ Notes:
 - The logo PNG/ICO files are git-ignored (`*.png`, `*.ico`) and were
   **not** pushed to GitHub — upload `ferra-logo-final.png` manually
   if the release page should show it.
-- After publishing, the next steps are LSP + formatter (in
-  progress), then libraries (GUI/web/network/game), then the
-  long-term goal: freestanding mode so an OS can be written in Ferra.
+- After publishing, the next steps are libraries
+  (GUI/web/network/game), then the long-term goal: freestanding
+  mode so an OS can be written in Ferra.
 
 ## 5. Intro post — draft
 
 ### Vietnamese
 
-> **Ferra v2.0.0 — giờ đã có package manager.**
+> **Ferra v2.0.0 — giờ đã có package manager, formatter và LSP.**
 >
 > Ngôn ngữ lập trình biên dịch thẳng ra mã máy, nhanh như C, an
 > toàn như Rust: không VM, không GC, không LLVM. Từ v2.0, Ferra có
 > `ferra.toml`, dependency theo đường dẫn, file `ferra.lock` và
 > workspace — viết thư viện một lần, dùng lại ở mọi project, gọi
-> qua `tên_package::hàm`.
+> qua `tên_package::hàm`. Code thì `ferra fmt` format tự động,
+> còn `ferra lsp` gợi ý code với snippet ngay trong editor.
 >
 > Đã có sẵn trait thật, float, đa luồng với `Mutex` và channel có
 > giới hạn, target Windows `.exe`, biên dịch file lớn chỉ tốn
-> ~65 MB RAM. Compiler Ferra viết bằng chính Ferra, tự biên dịch
+> ~70 MB RAM. Compiler Ferra viết bằng chính Ferra, tự biên dịch
 > chính nó — stage-2 với stage-3 byte-identical. Mã nguồn mở tại
 > https://github.com/datnp1003/ferra — tải binary v2.0.0 về chạy
 > thử: `ferra run tests/fib.fer` → `55`.
 
 ### English
 
-> **Ferra v2.0.0 — now with a package manager.**
+> **Ferra v2.0.0 — now with a package manager, formatter and LSP.**
 >
 > A programming language that compiles straight to machine code —
 > fast like C, safe like Rust: no VM, no GC, no LLVM. Since v2.0,
 > Ferra has `ferra.toml`, path dependencies, a `ferra.lock`
 > lockfile and workspaces — write a library once, reuse it in
-> every project, call it as `package_name::function`.
+> every project, call it as `package_name::function`. `ferra fmt`
+> formats your code automatically, and `ferra lsp` brings
+> completion with snippets to your editor.
 >
 > Real traits, floats, multithreading with `Mutex` and bounded
 > channels, a Windows `.exe` target, and compiling large files
-> peaks at ~65 MB RAM. Best of all: the Ferra compiler is written
+> peaks at ~70 MB RAM. Best of all: the Ferra compiler is written
 > in Ferra itself and compiles itself — stage-2 and stage-3 are
 > byte-identical. Open source at
 > https://github.com/datnp1003/ferra — grab the v2.0.0 binary and

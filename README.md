@@ -13,9 +13,27 @@ escape hatch that actually works yet (see below).
 
 ## Install
 
-You need a Rust toolchain (stable) and a Linux x86-64 machine. No other
-dependencies: the default codegen path emits machine code + ELF directly
-and spawns no external tools.
+The easiest way is the installer: it downloads a prebuilt Ferra
+binary from a GitHub release, verifies it, and puts it on your
+`PATH`. No Rust toolchain or build tools are needed — the release
+binary is a static ELF that runs on its own. Linux x86-64 is
+supported now; Windows and macOS binaries are not published yet.
+
+```sh
+curl -fsSL -o install.sh \
+  https://raw.githubusercontent.com/datnp1003/ferra/main/tooling/install.sh
+sh install.sh                 # latest release, installs to ~/.local/bin
+sh install.sh --version v1.3.0
+```
+
+See `tooling/README.md` for options (`--version`, `--to`,
+`--sha256`, `--force`), the checksums convention, and the current
+limitation that releases need a published binary asset before the
+installer can download anything.
+
+Or build from source — you need a Rust toolchain (stable) and a
+Linux x86-64 machine. No other dependencies: the default codegen
+path emits machine code + ELF directly and spawns no external tools.
 
 ```sh
 git clone https://github.com/datnp1003/ferra

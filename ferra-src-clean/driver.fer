@@ -61,6 +61,30 @@
 //     errors (exit 2): direct ELF is the only backend
 //     (STRUCTURE.md §3.3, §5.3). `--emit-asm` names `--dump-ir`
 //     as the debugging replacement.
+//   * `--target` is an unknown-flag error (exit 2): the Ferra
+//     driver has no cross-compilation flag (PORT-V2.0.md G51,
+//     §0.2); project builds always target Linux x86-64.
+//   * `ferra fmt` / `ferra lsp` are unknown commands (exit 2):
+//     they have no Ferra-driver counterpart (PORT-V2.0.md G51)
+//     and are deliberately not listed in `--help`.
+//   * Project mode (`build` / `run` / `check` with no `.fer`
+//     argument): the manifest is found by walking up from the
+//     current directory (or `--manifest-path`); binaries go to
+//     `target/<name>` under the manifest's directory; `ferra.lock`
+//     is written/updated there (and printed as
+//     `ferra.lock updated` on stdout when it changes). Errors
+//     print on stdout like every other driver error (the Rust
+//     CLI prints them on stderr); `built target/<name>` prints
+//     on stderr, like the single-file `built` notice.
+//   * `run` in project mode also does not execute (same G-17
+//     deviation as single-file `run`): it builds and prints the
+//     shell command note. `ferra run --workspace` is an error
+//     (exit 2), like the Rust CLI.
+//   * Project errors are located at the error's own file, not
+//     relabelled with the target root the way the Rust CLI's
+//     `check_program` does (`error: <msg> at <label>:<line>:<col>`
+//     with label = target root). Messages match; the file in the
+//     location is the file the error is actually in.
 //   * `--dump-tokens` is new (no Rust equivalent): it prints
 //     the root file's token stream (one token per line, the
 //     `test_lexer.fer` dump format) after lexing, then the
@@ -91,15 +115,18 @@ mod ir_lower;
 mod ir_opt;
 mod ir_ir;
 mod codegen_codegen;
+mod manifest_manifest;
+mod resolve_resolve;
+mod lockfile_lockfile;
 
 // ---------- help / version ----------
 
 pub fn driver_version() -> String {
-    return String::from("ferra 1.3.0");
+    return String::from("ferra 2.0.0");
 }
 
 pub fn driver_help() -> String {
-    let mut s = String::from("Ferra 1.3.0 — a memory-safe language that compiles straight to machine code\n");
+    let mut s = String::from("Ferra 2.0.0 — a memory-safe language that compiles straight to machine code\n");
     s.push_str("\n");
     s.push_str("USAGE:\n");
     s.push_str("    ferra build <file.fer> [--dump-ir] [--dump-ast] [--output <path>]\n");
@@ -116,6 +143,41 @@ pub fn driver_help() -> String {
     s.push_str("    ferra check <file.fer> [--dump-ast] [--dump-ir] [--dump-tokens]\n");
     s.push_str("        Lex + parse + typecheck + borrowcheck, no codegen\n");
     s.push_str("        (--dump-ir also lowers to IR and prints it).\n");
+    s.push_str("    ferra new <name> [--lib]\n");
+    s.push_str("        Create a new package in ./<name>/ (a library with\n");
+    s.push_str("        --lib: src/lib.fer + a [lib] section instead of\n");
+    s.push_str("        src/main.fer). Creates ferra.toml, .gitignore\n");
+    s.push_str("        (/target) and the source file, and prints the\n");
+    s.push_str("        created files.\n");
+    s.push_str("    ferra init [--lib]\n");
+    s.push_str("        Create a package in the current directory (same\n");
+    s.push_str("        files as `ferra new`, named after the directory).\n");
+    s.push_str("        Refuses a non-empty directory (except one that\n");
+    s.push_str("        contains only a .git directory).\n");
+    s.push_str("    ferra add <name> --path <dir> [--version <req>]\n");
+    s.push_str("        Add a path dependency to this package's ferra.toml\n");
+    s.push_str("        (a targeted textual insertion: comments and\n");
+    s.push_str("        formatting survive). Verifies the target exists\n");
+    s.push_str("        and is a package before editing.\n");
+    s.push_str("    ferra build [--manifest-path <path>] [-p <pkg>] [--locked]\n");
+    s.push_str("            [--workspace] [--bin <name>] [--dump-ir]\n");
+    s.push_str("        Build the project found by walking up from the\n");
+    s.push_str("        current directory (or --manifest-path). Binaries\n");
+    s.push_str("        go to target/<bin-name>. With no -p, builds the\n");
+    s.push_str("        root package; a virtual workspace needs -p <package>\n");
+    s.push_str("        or --workspace (build every binary member).\n");
+    s.push_str("        --locked requires ferra.lock to match exactly.\n");
+    s.push_str("        A .fer file argument instead builds that one file\n");
+    s.push_str("        (single-file mode, unchanged from v1.3).\n");
+    s.push_str("    ferra run   <same flags> [--bin <name>] [-- <args...>]\n");
+    s.push_str("        Build and run the (single) binary, or the one\n");
+    s.push_str("        named by --bin. Arguments after `--` go to the\n");
+    s.push_str("        program itself. `ferra run --workspace` is not\n");
+    s.push_str("        supported; pass -p <package> to run one member.\n");
+    s.push_str("    ferra check [--manifest-path <path>] [-p <pkg>] [--locked]\n");
+    s.push_str("        Check the project: the library (if any) plus all\n");
+    s.push_str("        binary targets, no codegen. Still writes/updates\n");
+    s.push_str("        ferra.lock.\n");
     s.push_str("    ferra --help             Show this help\n");
     s.push_str("    ferra --version          Show version\n");
     s.push_str("\n");
@@ -129,7 +191,16 @@ pub fn driver_help() -> String {
     s.push_str("    --stop-after-expand      Stop after expansion (profiling aid)\n");
     s.push_str("    --stop-after-typecheck   Stop after typechecking (profiling aid)\n");
     s.push_str("    --stop-after-borrowck    Stop after borrow checking (profiling aid)\n");
-    s.push_str("    --output <path>          Output binary path (also --output=<path>)\n");
+    s.push_str("    --output <path>          Output binary path (also --output=<path>;\n");
+    s.push_str("                             single-file mode only)\n");
+    s.push_str("    --manifest-path <path>   Project manifest to build (default: walk\n");
+    s.push_str("                             up from the current directory)\n");
+    s.push_str("    -p / --package <pkg>     Workspace member to build (also --package=)\n");
+    s.push_str("    --workspace              Build/check every workspace member\n");
+    s.push_str("    --locked                 Require ferra.lock to match exactly\n");
+    s.push_str("    --bin <name>             Which binary to build/run (also --bin=)\n");
+    s.push_str("    --lib                    `ferra new` / `ferra init` only: library\n");
+    s.push_str("                             package instead of a binary\n");
     s.push_str("    -- <args...>             Arguments for the built program (shown in the\n");
     s.push_str("                             shell command printed by `run`)\n");
     s.push_str("\n");
@@ -237,6 +308,1430 @@ pub fn driver_dump_tokens(file: String, content: String) -> i32 {
     return 0;
 }
 
+// ---------- v2.0 project mode (PORT-V2.0.md §6, G41–G49) ----------
+
+// The compiler version the resolver checks `ferra = ...`
+// requirements against (V2.0.md §7): the driver version
+// without the `ferra ` prefix.
+fn driver_compiler_version() -> String {
+    return String::from("2.0.0");
+}
+
+// The process working directory, or "" when it cannot be
+// read (display paths then stay absolute).
+fn driver_current_dir() -> String {
+    match std::env::current_dir() {
+        Ok(d) => {
+            return format!("{}", d);
+        },
+        Err(_e) => {
+            return String::from("");
+        },
+    }
+}
+
+// Parent directory by string scan (`"a/b"` -> `"a"`,
+// `"a"` -> `""`, `"/a"` -> `"/"`, `"/"` -> `"/"`).
+fn driver_parent_dir(path: &str) -> String {
+    let mut last = -1;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == '/' {
+            last = i;
+        }
+        i += 1;
+    }
+    if last < 0 {
+        return String::from("");
+    }
+    if last == 0 {
+        return String::from("/");
+    }
+    let mut out = String::from("");
+    let mut j = 0;
+    while j < last {
+        out.push(path[j]);
+        j += 1;
+    }
+    return out;
+}
+
+// The last path segment (`"a/b/c"` -> `"c"`, `"/"` -> `""`).
+fn driver_last_segment(path: &str) -> String {
+    let mut last = -1;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == '/' {
+            last = i;
+        }
+        i += 1;
+    }
+    let mut out = String::from("");
+    let mut j = last + 1;
+    while j < path.len() {
+        out.push(path[j]);
+        j += 1;
+    }
+    return out;
+}
+
+// ---------- `ferra new` / `init` (G41) ----------
+
+// The `ferra.toml` text `ferra new` / `init` writes (§6.1
+// exact shape: `[package]` + `[dependencies]`; libraries add
+// `[lib]`). Mirrors Rust `new_manifest_text`.
+pub fn driver_new_manifest_text(name: &str, lib: i32) -> String {
+    if lib == 1 {
+        return format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"1\"\n\n[lib]\n\n[dependencies]\n", name);
+    }
+    return format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"1\"\n\n[dependencies]\n", name);
+}
+
+pub fn driver_new_main_src() -> String {
+    return String::from("fn main() {\n    println!(\"hello, ferra\");\n}\n");
+}
+
+pub fn driver_new_lib_src(name: &str) -> String {
+    return format!("pub fn hello() -> String {{\n    String::from(\"hello from {}\")\n}}\n", name);
+}
+
+// Write a new package tree into `dir` (already created /
+// empty). Returns (ok, err): the created files are the fixed
+// list `ferra.toml` + `src/main.fer` (or `src/lib.fer`);
+// `.gitignore` is written but not listed, like the Rust CLI.
+// Mirrors Rust `write_new_package`.
+pub fn driver_write_new_package(dir: &str, name: &str, lib: i32) -> (bool, String) {
+    let src_dir = resolve_join(dir, "src");
+    match std::fs::create_dir_all(&src_dir) {
+        Ok(()) => {},
+        Err(e) => {
+            return (false, format!("error: cannot create {}: {}", src_dir, e));
+        },
+    }
+    let manifest_path = resolve_join(dir, "ferra.toml");
+    let manifest_text = driver_new_manifest_text(name, lib);
+    match std::fs::write(&manifest_path, &manifest_text) {
+        Ok(()) => {},
+        Err(e) => {
+            return (false, format!("error: cannot write {}: {}", manifest_path, e));
+        },
+    }
+    let gitignore_path = resolve_join(dir, ".gitignore");
+    match std::fs::write(&gitignore_path, "/target\n") {
+        Ok(()) => {},
+        Err(e) => {
+            return (false, format!("error: cannot write {}: {}", gitignore_path, e));
+        },
+    }
+    if lib == 1 {
+        let lib_path = resolve_join(&src_dir, "lib.fer");
+        let lib_src = driver_new_lib_src(name);
+        match std::fs::write(&lib_path, &lib_src) {
+            Ok(()) => {},
+            Err(e) => {
+                return (false, format!("error: cannot write {}: {}", lib_path, e));
+            },
+        }
+    } else {
+        let main_path = resolve_join(&src_dir, "main.fer");
+        let main_src = driver_new_main_src();
+        match std::fs::write(&main_path, &main_src) {
+            Ok(()) => {},
+            Err(e) => {
+                return (false, format!("error: cannot write {}: {}", main_path, e));
+            },
+        }
+    }
+    return (true, String::from(""));
+}
+
+// `ferra new <name> [--lib]`. Mirrors Rust `cmd_new`.
+pub fn driver_cmd_new(name: &str, lib: i32) -> i32 {
+    let manifest_path = format!("{}/ferra.toml", name);
+    match manifest_validate_package_name(name, &manifest_path, 2) {
+        Ok(()) => {},
+        Err(e) => {
+            println!("{}", e);
+            return 2;
+        },
+    }
+    match std::fs::read_dir(name) {
+        Ok(names) => {
+            if names.len() > 0 {
+                println!("error: directory '{}' already exists and is not empty", name);
+                return 2;
+            }
+        },
+        Err(_e) => {},
+    }
+    let r = driver_write_new_package(name, name, lib);
+    if !r.0 {
+        println!("{}", r.1);
+        return 1;
+    }
+    println!("created package '{}' at ./{}", name, name);
+    println!("  ferra.toml");
+    if lib == 1 {
+        println!("  src/lib.fer");
+    } else {
+        println!("  src/main.fer");
+    }
+    return 0;
+}
+
+// `ferra init [--lib]`: a package in the current directory.
+// Mirrors Rust `cmd_init`.
+pub fn driver_cmd_init(lib: i32) -> i32 {
+    let cwd = driver_current_dir();
+    if cwd == "" {
+        println!("error: cannot read current directory");
+        return 1;
+    }
+    let name = driver_last_segment(&cwd);
+    match manifest_validate_package_name(&name, "ferra.toml", 2) {
+        Ok(()) => {},
+        Err(e) => {
+            println!("{}", e);
+            return 2;
+        },
+    }
+    let mut bad = false;
+    match std::fs::read_dir(&cwd) {
+        Ok(names) => {
+            let mut i = 0;
+            while i < names.len() {
+                if names[i] != ".git" {
+                    bad = true;
+                }
+                i += 1;
+            }
+        },
+        Err(_e) => {},
+    }
+    if bad {
+        println!("error: current directory is not empty; use 'ferra new <name>' instead");
+        return 2;
+    }
+    let r = driver_write_new_package(&cwd, &name, lib);
+    if !r.0 {
+        println!("{}", r.1);
+        return 1;
+    }
+    println!("created package '{}' at .", name);
+    println!("  ferra.toml");
+    if lib == 1 {
+        println!("  src/lib.fer");
+    } else {
+        println!("  src/main.fer");
+    }
+    return 0;
+}
+
+// ---------- `ferra add` (G41) ----------
+
+// Insert a dependency line into manifest text: after the last
+// entry of the existing `[dependencies]` section, or append a
+// new section at the end of the file. Returns (ok, text);
+// `ok == false` only on unexpected input (the caller already
+// parsed the file). Mirrors Rust `insert_dependency_line`
+// exactly, including the trailing-newline handling: the lines
+// are rejoined with `\n` and a final `\n` is ensured, so a
+// file without a trailing newline gains one (Rust behaviour).
+// `String::lines()` strips a trailing `\r` per line, like Rust.
+pub fn driver_insert_dependency_line(text: &str, entry: &str) -> (bool, String) {
+    let lines = text.lines();
+    let mut dep_start = -1;
+    let mut dep_end = lines.len();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t == "[dependencies]" {
+            dep_start = i;
+        } else if dep_start >= 0 && t.starts_with("[") {
+            dep_end = i;
+            break;
+        }
+        i += 1;
+    }
+    if dep_start >= 0 {
+        let mut insert_at = dep_start + 1;
+        let mut j = dep_start + 1;
+        while j < dep_end {
+            let t = lines[j].trim();
+            if !t.is_empty() && !t.starts_with("#") {
+                insert_at = j + 1;
+            }
+            j += 1;
+        }
+        let mut out = String::from("");
+        let mut k = 0;
+        while k < insert_at {
+            out.push_str(&lines[k]);
+            out.push_str("\n");
+            k += 1;
+        }
+        out.push_str(entry);
+        out.push_str("\n");
+        let mut m = insert_at;
+        while m < lines.len() {
+            out.push_str(&lines[m]);
+            out.push_str("\n");
+            m += 1;
+        }
+        return (true, out);
+    }
+    let mut out = format!("{}", text);
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push_str("\n");
+    }
+    out.push_str("\n");
+    out.push_str("[dependencies]\n");
+    out.push_str(entry);
+    out.push_str("\n");
+    return (true, out);
+}
+
+// `ferra add <name> --path <dir> [--version <req>]`.
+// Mirrors Rust `cmd_add`.
+pub fn driver_cmd_add(args: &Vec<String>) -> i32 {
+    let mut name = String::from("");
+    let mut has_name = false;
+    let mut path = String::from("");
+    let mut has_path = false;
+    let mut version = String::from("");
+    let mut has_version = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = format!("{}", args[i]);
+        if a == "--path" {
+            if i + 1 >= args.len() {
+                println!("error: usage: ferra add <name> --path <dir> [--version <req>]");
+                return 2;
+            }
+            i += 1;
+            path = format!("{}", args[i]);
+            has_path = true;
+        } else if a.starts_with("--path=") {
+            path = driver_tail(&a, 7);
+            has_path = true;
+        } else if a == "--version" {
+            if i + 1 >= args.len() {
+                println!("error: usage: ferra add <name> --path <dir> [--version <req>]");
+                return 2;
+            }
+            i += 1;
+            version = format!("{}", args[i]);
+            has_version = true;
+        } else if a.starts_with("--version=") {
+            version = driver_tail(&a, 10);
+            has_version = true;
+        } else if a.starts_with("-") {
+            println!("error: unknown flag for 'ferra add': {}", a);
+            return 2;
+        } else {
+            if has_name {
+                println!("error: 'ferra add' takes exactly one package name");
+                return 2;
+            }
+            name = format!("{}", a);
+            has_name = true;
+        }
+        i += 1;
+    }
+    if !has_name || !has_path {
+        println!("error: usage: ferra add <name> --path <dir> [--version <req>]");
+        return 2;
+    }
+    let disc = driver_discover_manifest(String::from(""), 0);
+    if !disc.0 {
+        println!("{}", disc.1);
+        return 1;
+    }
+    let manifest_path = format!("{}", disc.1);
+    match manifest_validate_package_name(&name, &manifest_path, 1) {
+        Ok(()) => {},
+        Err(e) => {
+            println!("{}", e);
+            return 2;
+        },
+    }
+    if has_version {
+        let pv = manifest_req_try_parse(&version);
+        if !pv.0 {
+            println!("error: unsupported version requirement '{}' for '{}' in ferra.toml at {}:1: supported forms are '^x.y.z', '=x.y.z', 'x.y.z' (caret), or no version (any)", version, name, manifest_path);
+            return 2;
+        }
+    }
+    // Verify the target before editing (§6.1).
+    if !resolve_dir_exists(&path) && !resolve_file_exists(&path) {
+        println!("error: cannot find '{}'", path);
+        return 1;
+    }
+    let target_manifest_path = resolve_join(&path, "ferra.toml");
+    if !resolve_file_exists(&target_manifest_path) {
+        println!("error: '{}' has no ferra.toml; a dependency must be a package", path);
+        return 1;
+    }
+    let target_manifest = manifest_parse_file(&target_manifest_path);
+    if !target_manifest.ok {
+        println!("{}", target_manifest.err);
+        return 1;
+    }
+    let target_name = manifest_name(&target_manifest);
+    if target_name != name {
+        println!("error: package at '{}' is named '{}', not '{}'", path, target_name, name);
+        return 1;
+    }
+    // Statement form, not `let text = match ...`: stage-1's
+    // typechecker rejects a value-position `match` whose Err
+    // arm diverges (`return`) — "arms have different types:
+    // `String` vs `()`" (PORT-V2.0.md §2 pitfall 5).
+    let mut text = String::from("");
+    match std::fs::read_to_string(&manifest_path) {
+        Ok(t) => {
+            text = format!("{}", t);
+        },
+        Err(e) => {
+            println!("error: cannot read {}: {}", manifest_path, e);
+            return 1;
+        },
+    }
+    // The dependency must not already exist.
+    let existing = manifest_parse_text(&text, &manifest_path);
+    if existing.ok {
+        let mut di = 0;
+        let mut dup = false;
+        while di < manifest_dep_count(&existing) {
+            if manifest_dep_name(&existing, di) == name {
+                dup = true;
+            }
+            di += 1;
+        }
+        if dup {
+            println!("error: dependency '{}' already exists in ferra.toml; edit the file directly to change it", name);
+            return 1;
+        }
+    }
+    let mut entry = String::from("");
+    if has_version {
+        entry = format!("{} = {{ path = \"{}\", version = \"{}\" }}", name, path, version);
+    } else {
+        entry = format!("{} = {{ path = \"{}\" }}", name, path);
+    }
+    let ins = driver_insert_dependency_line(&text, &entry);
+    if !ins.0 {
+        println!("error: could not edit {}", manifest_path);
+        return 1;
+    }
+    let new_text = format!("{}", ins.1);
+    match std::fs::write(&manifest_path, &new_text) {
+        Ok(()) => {},
+        Err(e) => {
+            println!("error: cannot write {}: {}", manifest_path, e);
+            return 1;
+        },
+    }
+    if has_version {
+        let pv = manifest_req_try_parse(&version);
+        let req = pv.1;
+        let tv = manifest_version(&target_manifest);
+        if !manifest_req_satisfies(&req, &tv) {
+            let req_text = manifest_req_text(&req);
+            let ver_text = manifest_version_to_string(&tv);
+            eprintln!("warning: '{}' is version {}, which does not satisfy {}; 'ferra build' will fail until this is fixed", name, ver_text, req_text);
+        }
+    }
+    println!("added dependency '{}' to ferra.toml", name);
+    return 0;
+}
+
+// ---------- manifest discovery + package selection (G42, G43, G45) ----------
+
+// The result of package selection: either one package
+// (`is_workspace == 0`, `manifest_path` set) or a whole
+// workspace (`is_workspace == 1`, `member_dirs` set). The
+// selected manifest is returned by PATH and re-parsed by the
+// caller: a `Manifest` cannot be moved out of one branch and
+// borrowed in another (the borrow checker is flow-insensitive
+// about moves), and re-parsing a just-validated file is cheap
+// and deterministic. The members' manifests are likewise
+// re-parsed from `member_dirs` when needed, so no
+// `Vec<Manifest>` is ever moved around.
+pub struct DriverSelection {
+    ok: bool,
+    err: String,
+    manifest_path: String,
+    is_workspace: i32,
+    member_dirs: Vec<String>,
+    member_names: Vec<String>,
+    lockfile_dir: String,
+}
+
+fn driver_selection_failed(err: String) -> DriverSelection {
+    let member_dirs: Vec<String> = Vec::new();
+    let member_names: Vec<String> = Vec::new();
+    return DriverSelection { ok: false, err: err, manifest_path: String::from(""), is_workspace: 0, member_dirs: member_dirs, member_names: member_names, lockfile_dir: String::from("") };
+}
+
+// Find the manifest to build from: `--manifest-path`, or the
+// walk-up from the current directory (§6.2). Returns
+// (ok, path-or-error). Mirrors Rust `discover_manifest`.
+pub fn driver_discover_manifest(manifest_path: String, has_path: i32) -> (bool, String) {
+    if has_path == 1 {
+        match std::fs::read_dir(&manifest_path) {
+            Ok(_names) => {
+                return (false, format!("error: --manifest-path '{}' is a directory; pass a ferra.toml file", manifest_path));
+            },
+            Err(_e) => {},
+        }
+        if !resolve_file_exists(&manifest_path) {
+            return (false, format!("error: file not found: {}", manifest_path));
+        }
+        return (true, manifest_path);
+    }
+    let mut dir = driver_current_dir();
+    if dir == "" {
+        return (false, String::from("error: cannot read current directory"));
+    }
+    loop {
+        let candidate = resolve_join(&dir, "ferra.toml");
+        if resolve_file_exists(&candidate) {
+            return (true, candidate);
+        }
+        if dir == "/" || dir == "" {
+            break;
+        }
+        dir = driver_parent_dir(&dir);
+    }
+    return (false, String::from("error: could not find ferra.toml in this directory or any parent directory; run 'ferra new' to create a project, or pass a .fer file to build it directly"));
+}
+
+// Choose the package(s) to build from a manifest (§6.2):
+// `-p` picks a workspace member, `--workspace` picks all of
+// them, otherwise the root package (or the virtual-workspace
+// error). Mirrors Rust `select_package`.
+pub fn driver_select_package(manifest_path: &str, package: &str, has_package: i32, workspace: i32) -> DriverSelection {
+    // Single-exit style: the borrow checker is flow-insensitive
+    // about moves, so the result struct is built exactly once
+    // at the end and every branch only assigns fresh values to
+    // the locals (never moves a shared binding).
+    let cwd = driver_current_dir();
+    let manifest = manifest_parse_file(manifest_path);
+    let mut sel_ok = true;
+    let mut sel_err = String::from("");
+    let mut sel_path = String::from("");
+    let mut sel_ws = 0;
+    let mut member_dirs: Vec<String> = Vec::new();
+    let mut member_names: Vec<String> = Vec::new();
+    let mut lockfile_dir = String::from("");
+    if !manifest.ok {
+        sel_ok = false;
+        sel_err = format!("{}", manifest.err);
+    } else {
+        let dir = manifest_dir(&manifest);
+        lockfile_dir = format!("{}", dir);
+        if workspace == 1 && has_package == 1 {
+            sel_ok = false;
+            sel_err = String::from("error: cannot combine -p and --workspace");
+        } else if !manifest_has_workspace(&manifest) {
+            if workspace == 1 {
+                sel_ok = false;
+                sel_err = String::from("error: --workspace requires a workspace manifest (no [workspace] section in this ferra.toml)");
+            } else if has_package == 1 {
+                let norm = manifest_normalize_name(package);
+                let m_norm = manifest_normalized_name(&manifest);
+                let m_name = manifest_name(&manifest);
+                if norm != m_norm && package != m_name {
+                    sel_ok = false;
+                    sel_err = format!("error: unknown package '{}'; this manifest defines package '{}'", package, m_name);
+                } else {
+                    sel_path = format!("{}", manifest_path);
+                }
+            } else {
+                sel_path = format!("{}", manifest_path);
+            }
+        } else {
+            let mut members: Vec<String> = Vec::new();
+            let mut mi = 0;
+            while mi < manifest_workspace_member_count(&manifest) {
+                members.push(format!("{}", manifest_workspace_member(&manifest, mi)));
+                mi += 1;
+            }
+            let expanded = resolve_expand_workspace_members(&dir, &members);
+            if !expanded.ok {
+                sel_ok = false;
+                sel_err = format!("{}", expanded.err);
+            } else {
+                let mut ei = 0;
+                while ei < expanded.dirs.len() && sel_ok {
+                    let md = format!("{}", expanded.dirs[ei]);
+                    let mp = resolve_join(&md, "ferra.toml");
+                    let mm = manifest_parse_file(&mp);
+                    if !mm.ok {
+                        sel_ok = false;
+                        sel_err = format!("{}", mm.err);
+                    } else if manifest_has_workspace(&mm) {
+                        let disp = resolve_display_path(&mp, &cwd);
+                        let mm_name = manifest_name(&mm);
+                        sel_ok = false;
+                        sel_err = format!("error: package '{}' at {} declares [workspace]; nested workspaces are not supported in v2.0", mm_name, disp);
+                    } else if !manifest_has_package(&mm) {
+                        let disp = resolve_display_path(&mp, &cwd);
+                        sel_ok = false;
+                        sel_err = format!("error: workspace member at {} has no [package] section", disp);
+                    } else {
+                        member_dirs.push(format!("{}", md));
+                        member_names.push(manifest_name(&mm));
+                    }
+                    ei += 1;
+                }
+            }
+            if sel_ok && workspace == 1 {
+                sel_ws = 1;
+            } else if sel_ok && has_package == 1 {
+                let norm = manifest_normalize_name(package);
+                let mut found = false;
+                let mut pi = 0;
+                while pi < member_dirs.len() && !found {
+                    let md = format!("{}", member_dirs[pi]);
+                    let mp = resolve_join(&md, "ferra.toml");
+                    let mm = manifest_parse_file(&mp);
+                    if mm.ok {
+                        let mm_norm = manifest_normalized_name(&mm);
+                        let mm_name = manifest_name(&mm);
+                        if mm_norm == norm || package == mm_name {
+                            sel_path = format!("{}", mp);
+                            found = true;
+                        }
+                    }
+                    pi += 1;
+                }
+                if !found {
+                    let mut joined = String::from("");
+                    let mut ni = 0;
+                    while ni < member_names.len() {
+                        if ni > 0 {
+                            joined.push_str(", ");
+                        }
+                        joined.push_str(&member_names[ni]);
+                        ni += 1;
+                    }
+                    sel_ok = false;
+                    sel_err = format!("error: unknown package '{}' in workspace; members are: {}", package, joined);
+                }
+            } else if sel_ok && manifest_has_package(&manifest) {
+                sel_path = format!("{}", manifest_path);
+            } else if sel_ok {
+                sel_ok = false;
+                sel_err = String::from("error: 'ferra.toml' is a virtual workspace; pass -p <package> or cd into a member package");
+            }
+        }
+    }
+    return DriverSelection { ok: sel_ok, err: sel_err, manifest_path: sel_path, is_workspace: sel_ws, member_dirs: member_dirs, member_names: member_names, lockfile_dir: lockfile_dir };
+}
+
+// ---------- resolve + lock (G48) ----------
+
+// The result of resolution: the graph, or an error.
+pub struct DriverResolved {
+    ok: bool,
+    err: String,
+    graph: ResolveGraph,
+}
+
+fn driver_resolved_failed(err: String) -> DriverResolved {
+    let empty_names: Vec<String> = Vec::new();
+    let empty_norms: Vec<String> = Vec::new();
+    let empty_i32a: Vec<i32> = Vec::new();
+    let empty_i32b: Vec<i32> = Vec::new();
+    let empty_i32c: Vec<i32> = Vec::new();
+    let empty_s1: Vec<String> = Vec::new();
+    let empty_s2: Vec<String> = Vec::new();
+    let empty_i32d: Vec<i32> = Vec::new();
+    let empty_s3: Vec<String> = Vec::new();
+    let empty_i32e: Vec<i32> = Vec::new();
+    let empty_s4: Vec<String> = Vec::new();
+    let empty_s5: Vec<String> = Vec::new();
+    let empty_s6: Vec<String> = Vec::new();
+    let empty_i32f: Vec<i32> = Vec::new();
+    let empty_s7: Vec<String> = Vec::new();
+    let empty_s8: Vec<String> = Vec::new();
+    let graph = ResolveGraph { ok: false, err: format!("{}", err), root_norm: String::from(""), lockfile_dir: String::from(""), pkg_name: empty_names, pkg_norm: empty_norms, pkg_major: empty_i32a, pkg_minor: empty_i32b, pkg_patch: empty_i32c, pkg_dir: empty_s1, pkg_source: empty_s2, dep_pkg: empty_i32d, dep_norm: empty_s3, dep_has_req: empty_i32e, dep_req_text: empty_s4, dep_path: empty_s5, req_dir: empty_s6, req_requirer: empty_s7, req_has: empty_i32f, req_text: empty_s8 };
+    return DriverResolved { ok: false, err: err, graph: graph };
+}
+
+// Resolve the graph and write or verify the lockfile (§4.4).
+// Prints `ferra.lock updated` on stdout when the lockfile
+// changes. Mirrors Rust `resolve_and_lock`.
+pub fn driver_resolve_and_lock(manifest_path: &str, lockfile_dir: &str, locked: i32) -> DriverResolved {
+    let cwd = driver_current_dir();
+    let ver = driver_compiler_version();
+    let graph = resolve_resolve(manifest_path, lockfile_dir, &cwd, &ver);
+    if !resolve_graph_ok(&graph) {
+        let e = resolve_graph_err(&graph);
+        return driver_resolved_failed(format!("{}", e));
+    }
+    let lock_path = resolve_join(lockfile_dir, "ferra.lock");
+    if locked == 1 {
+        let v = lockfile_verify(&graph, &lock_path);
+        if !v.0 {
+            return driver_resolved_failed(format!("{}", v.1));
+        }
+    } else {
+        let w = lockfile_write_if_changed(&graph, &lock_path);
+        if w.1 != "" {
+            return driver_resolved_failed(format!("{}", w.1));
+        }
+        if w.0 {
+            println!("ferra.lock updated");
+        }
+    }
+    return DriverResolved { ok: true, err: String::from(""), graph: graph };
+}
+
+// Resolve every workspace member and merge the graphs into one
+// lockfile graph (§6.2, `--workspace`). Mirrors Rust
+// `resolve_workspace_union`. The merged graph keeps
+// member-graph order (members in order, packages in each
+// graph's order); dependency edges are remapped to merged
+// indices; requirer edges are directory-keyed, so they are
+// appended as-is. A package present in two members with a
+// different version or source is the version-conflict error.
+pub fn driver_resolve_workspace_union(member_dirs: &Vec<String>, lockfile_dir: &str, locked: i32) -> DriverResolved {
+    let cwd = driver_current_dir();
+    let ver = driver_compiler_version();
+    if member_dirs.len() == 0 {
+        // Rust panics (members[0]) on an empty workspace; the
+        // Ferra driver reports a clean error instead.
+        return driver_resolved_failed(String::from("error: workspace has no members"));
+    }
+    let mut m_names: Vec<String> = Vec::new();
+    let mut m_norms: Vec<String> = Vec::new();
+    let mut m_major: Vec<i32> = Vec::new();
+    let mut m_minor: Vec<i32> = Vec::new();
+    let mut m_patch: Vec<i32> = Vec::new();
+    let mut m_dirs: Vec<String> = Vec::new();
+    let mut m_sources: Vec<String> = Vec::new();
+    let mut m_dep_pkg: Vec<i32> = Vec::new();
+    let mut m_dep_norm: Vec<String> = Vec::new();
+    let mut m_dep_has_req: Vec<i32> = Vec::new();
+    let mut m_dep_req_text: Vec<String> = Vec::new();
+    let mut m_dep_path: Vec<String> = Vec::new();
+    let mut m_req_dir: Vec<String> = Vec::new();
+    let mut m_req_requirer: Vec<String> = Vec::new();
+    let mut m_req_has: Vec<i32> = Vec::new();
+    let mut m_req_text: Vec<String> = Vec::new();
+    let mut root_norm = String::from("");
+    let mut mi = 0;
+    while mi < member_dirs.len() {
+        let md = format!("{}", member_dirs[mi]);
+        let mp = resolve_join(&md, "ferra.toml");
+        let g = resolve_resolve(&mp, lockfile_dir, &cwd, &ver);
+        if !resolve_graph_ok(&g) {
+            let e = resolve_graph_err(&g);
+            return driver_resolved_failed(format!("{}", e));
+        }
+        if mi == 0 {
+            root_norm = resolve_graph_root(&g);
+        }
+        let mut pi = 0;
+        while pi < resolve_graph_count(&g) {
+            let norm = resolve_graph_pkg_norm(&g, pi);
+            let mut existing = -1;
+            let mut ei = 0;
+            while ei < m_norms.len() {
+                if m_norms[ei] == norm {
+                    existing = ei;
+                }
+                ei += 1;
+            }
+            if existing >= 0 {
+                let ever = resolve_graph_pkg_version(&g, pi);
+                let mver = format!("{}.{}.{}", m_major[existing], m_minor[existing], m_patch[existing]);
+                let esrc = resolve_graph_pkg_source(&g, pi);
+                let msrc = format!("{}", m_sources[existing]);
+                if ever != mver || esrc != msrc {
+                    let pname = resolve_graph_pkg_name(&g, pi);
+                    return driver_resolved_failed(format!("error: version conflict for package '{}' across workspace members: {} vs {}", pname, mver, ever));
+                }
+            } else {
+                m_names.push(resolve_graph_pkg_name(&g, pi));
+                m_norms.push(format!("{}", norm));
+                let vtext = resolve_graph_pkg_version(&g, pi);
+                let parts = vtext.split(".");
+                let mut maj = 0;
+                let mut min = 0;
+                let mut pat = 0;
+                if parts.len() > 0 {
+                    maj = driver_parse_u32(&parts[0]);
+                }
+                if parts.len() > 1 {
+                    min = driver_parse_u32(&parts[1]);
+                }
+                if parts.len() > 2 {
+                    pat = driver_parse_u32(&parts[2]);
+                }
+                m_major.push(maj);
+                m_minor.push(min);
+                m_patch.push(pat);
+                m_dirs.push(resolve_graph_pkg_dir(&g, pi));
+                m_sources.push(resolve_graph_pkg_source(&g, pi));
+            }
+            pi += 1;
+        }
+        // Dependency edges, remapped to merged indices.
+        let mut oi = 0;
+        while oi < resolve_graph_count(&g) {
+            let owner_norm = resolve_graph_pkg_norm(&g, oi);
+            let mut owner_merged = -1;
+            let mut fi = 0;
+            while fi < m_norms.len() {
+                if m_norms[fi] == owner_norm {
+                    owner_merged = fi;
+                }
+                fi += 1;
+            }
+            let mut dj = 0;
+            while dj < resolve_graph_pkg_dep_count(&g, oi) {
+                m_dep_pkg.push(owner_merged);
+                m_dep_norm.push(resolve_graph_pkg_dep_norm(&g, oi, dj));
+                m_dep_has_req.push(resolve_graph_pkg_dep_has_req(&g, oi, dj));
+                m_dep_req_text.push(resolve_graph_pkg_dep_req_text(&g, oi, dj));
+                m_dep_path.push(resolve_graph_pkg_dep_path(&g, oi, dj));
+                dj += 1;
+            }
+            oi += 1;
+        }
+        // Requirer edges are directory-keyed: append as-is.
+        let mut ri = 0;
+        while ri < g.req_dir.len() {
+            m_req_dir.push(format!("{}", g.req_dir[ri]));
+            m_req_requirer.push(format!("{}", g.req_requirer[ri]));
+            m_req_has.push(g.req_has[ri]);
+            m_req_text.push(format!("{}", g.req_text[ri]));
+            ri += 1;
+        }
+        mi += 1;
+    }
+    let lock_norm = resolve_normalize_path(lockfile_dir);
+    let graph = ResolveGraph { ok: true, err: String::from(""), root_norm: root_norm, lockfile_dir: lock_norm, pkg_name: m_names, pkg_norm: m_norms, pkg_major: m_major, pkg_minor: m_minor, pkg_patch: m_patch, pkg_dir: m_dirs, pkg_source: m_sources, dep_pkg: m_dep_pkg, dep_norm: m_dep_norm, dep_has_req: m_dep_has_req, dep_req_text: m_dep_req_text, dep_path: m_dep_path, req_dir: m_req_dir, req_requirer: m_req_requirer, req_has: m_req_has, req_text: m_req_text };
+    let lock_path = resolve_join(lockfile_dir, "ferra.lock");
+    if locked == 1 {
+        let v = lockfile_verify(&graph, &lock_path);
+        if !v.0 {
+            return driver_resolved_failed(format!("{}", v.1));
+        }
+    } else {
+        let w = lockfile_write_if_changed(&graph, &lock_path);
+        if w.1 != "" {
+            return driver_resolved_failed(format!("{}", w.1));
+        }
+        if w.0 {
+            println!("ferra.lock updated");
+        }
+    }
+    return DriverResolved { ok: true, err: String::from(""), graph: graph };
+}
+
+// Parse a non-negative decimal integer; -1 when the text is
+// not all digits (versions in a resolved graph are always
+// well-formed, so this is defensive only).
+fn driver_parse_u32(s: &str) -> i32 {
+    if s.len() == 0 {
+        return -1;
+    }
+    let mut v = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        v = v * 10 + (c - 48);
+        i += 1;
+    }
+    return v;
+}
+
+// ---------- project roots + target checking (G46, G47) ----------
+
+// The `load_project` roots for one target: one entry per graph
+// package (in graph order), "" for packages that are not roots
+// — the `loader_load_project` convention (see
+// `test_loader_project.fer` `t_roots_init` / `t_place`).
+pub struct DriverRoots {
+    ok: bool,
+    err: String,
+    roots: Vec<String>,
+    pkgs: Vec<i32>,
+    is_lib: Vec<i32>,
+    is_main: Vec<i32>,
+}
+
+fn driver_roots_failed(err: String) -> DriverRoots {
+    let roots: Vec<String> = Vec::new();
+    let pkgs: Vec<i32> = Vec::new();
+    let is_lib: Vec<i32> = Vec::new();
+    let is_main: Vec<i32> = Vec::new();
+    return DriverRoots { ok: false, err: err, roots: roots, pkgs: pkgs, is_lib: is_lib, is_main: is_main };
+}
+
+// The `load_project` roots for one target: every dependency's
+// library (topological order), then the package's own library
+// (for a binary target), then the target root itself (§6.3).
+// Mirrors Rust `project_roots`.
+pub fn driver_project_roots(graph: &ResolveGraph, selected_norm: &str, spec_name: &str, spec_root: &str, spec_is_lib: i32) -> DriverRoots {
+    // Flat root list (one entry per root; a package may
+    // contribute two — its lib and a binary target), in Rust
+    // `project_roots` order: dependencies first, then the
+    // package's own lib, then the target root itself.
+    let mut roots: Vec<String> = Vec::new();
+    let mut pkgs: Vec<i32> = Vec::new();
+    let mut is_lib: Vec<i32> = Vec::new();
+    let mut is_main: Vec<i32> = Vec::new();
+    let sel_idx = resolve_graph_pkg_index(graph, selected_norm);
+    if sel_idx < 0 {
+        return driver_roots_failed(format!("error: package '{}' is not in the resolved graph", selected_norm));
+    }
+    // Transitive-dependency closure (graph order is topological:
+    // dependencies first), restricted to the selected package's
+    // transitive dependencies — not every package in the graph
+    // (a workspace union may hold unrelated members).
+    let mut wanted: Vec<i32> = Vec::new();
+    // A stack without `Vec::pop` (which Ferra v1.0 does not
+    // have): `sp` is the top; entries past it are stale tail,
+    // reused by later pushes, never scanned.
+    let mut stack: Vec<String> = Vec::new();
+    let mut sp = 0;
+    let mut d0 = 0;
+    while d0 < resolve_graph_pkg_dep_count(graph, sel_idx) {
+        let dep = resolve_graph_pkg_dep_norm(graph, sel_idx, d0);
+        if stack.len() > sp {
+            stack[sp] = format!("{}", dep);
+        } else {
+            stack.push(dep);
+        }
+        sp += 1;
+        d0 += 1;
+    }
+    while sp > 0 {
+        sp -= 1;
+        let name = format!("{}", stack[sp]);
+        let mut seen = false;
+        let mut wi = 0;
+        while wi < wanted.len() {
+            if resolve_graph_pkg_norm(graph, wanted[wi]) == name {
+                seen = true;
+            }
+            wi += 1;
+        }
+        if !seen {
+            let idx = resolve_graph_pkg_index(graph, &name);
+            if idx >= 0 {
+                let mut d1 = 0;
+                while d1 < resolve_graph_pkg_dep_count(graph, idx) {
+                    let dep = resolve_graph_pkg_dep_norm(graph, idx, d1);
+                    if stack.len() > sp {
+                        stack[sp] = format!("{}", dep);
+                    } else {
+                        stack.push(dep);
+                    }
+                    sp += 1;
+                    d1 += 1;
+                }
+                wanted.push(idx);
+            }
+        }
+    }
+    // Sort wanted by graph position (insertion sort; graphs are
+    // small).
+    let mut a = 1;
+    while a < wanted.len() {
+        let key = wanted[a];
+        let mut j = a - 1;
+        while j >= 0 && wanted[j] > key {
+            wanted[j + 1] = wanted[j];
+            j -= 1;
+        }
+        wanted[j + 1] = key;
+        a += 1;
+    }
+    let mut w = 0;
+    while w < wanted.len() {
+        let idx = wanted[w];
+        let pname = resolve_graph_pkg_name(graph, idx);
+        let pdir = resolve_graph_pkg_dir(graph, idx);
+        let mpath = resolve_join(&pdir, "ferra.toml");
+        let m = manifest_parse_file(&mpath);
+        if !m.ok {
+            return driver_roots_failed(format!("{}", m.err));
+        }
+        if !manifest_has_lib(&m) {
+            return driver_roots_failed(format!("error: package '{}' has no library target and cannot be used as a dependency", pname));
+        }
+        let lib_rel = manifest_lib_path(&m);
+        let lib_root = resolve_join(&pdir, &lib_rel);
+        if !resolve_file_exists(&lib_root) {
+            let lib_name = manifest_lib_name(&m);
+            return driver_roots_failed(format!("error: cannot find library target '{}' (looked for {}) in package '{}'", lib_name, lib_rel, pname));
+        }
+        roots.push(format!("{}", lib_root));
+        pkgs.push(idx);
+        is_lib.push(1);
+        is_main.push(0);
+        w += 1;
+    }
+    // The package's own library (for a binary target; the lib
+    // target itself is the root below).
+    let sel_dir = resolve_graph_pkg_dir(graph, sel_idx);
+    let sel_name = resolve_graph_pkg_name(graph, sel_idx);
+    let sel_manifest_path = resolve_join(&sel_dir, "ferra.toml");
+    let sel_manifest = manifest_parse_file(&sel_manifest_path);
+    if !sel_manifest.ok {
+        return driver_roots_failed(format!("{}", sel_manifest.err));
+    }
+    if spec_is_lib == 0 && manifest_has_lib(&sel_manifest) {
+        let lib_rel = manifest_lib_path(&sel_manifest);
+        let lib_root = resolve_join(&sel_dir, &lib_rel);
+        if !resolve_file_exists(&lib_root) {
+            let lib_name = manifest_lib_name(&sel_manifest);
+            return driver_roots_failed(format!("error: cannot find library target '{}' (looked for {}) in package '{}'", lib_name, lib_rel, sel_name));
+        }
+        roots.push(format!("{}", lib_root));
+        pkgs.push(sel_idx);
+        is_lib.push(1);
+        is_main.push(0);
+    }
+    if !resolve_file_exists(spec_root) {
+        let looked = driver_strip_prefix(spec_root, &sel_dir);
+        if spec_is_lib == 1 {
+            let lib_name = manifest_lib_name(&sel_manifest);
+            return driver_roots_failed(format!("error: cannot find library target '{}' (looked for {}) in package '{}'", lib_name, looked, sel_name));
+        }
+        return driver_roots_failed(format!("error: cannot find binary target '{}' (looked for {}) in package '{}'", spec_name, looked, sel_name));
+    }
+    roots.push(format!("{}", spec_root));
+    pkgs.push(sel_idx);
+    is_lib.push(spec_is_lib);
+    if spec_is_lib == 1 {
+        is_main.push(0);
+    } else {
+        is_main.push(1);
+    }
+    return DriverRoots { ok: true, err: String::from(""), roots: roots, pkgs: pkgs, is_lib: is_lib, is_main: is_main };
+}
+
+// The path with the `dir/` prefix stripped when present
+// (`"a/b/src/main.fer"`, `"a/b"` -> `"src/main.fer"`);
+// otherwise the path unchanged.
+fn driver_strip_prefix(path: &str, dir: &str) -> String {
+    let mut prefix = format!("{}", dir);
+    prefix.push_str("/");
+    if path.starts_with(&prefix) {
+        let mut out = String::from("");
+        let mut i = prefix.len();
+        while i < path.len() {
+            out.push(path[i]);
+            i += 1;
+        }
+        return out;
+    }
+    return format!("{}", path);
+}
+
+// The result of loading + checking one target: the merged
+// program (unexpanded), the expanded program and the typecheck
+// info on success; the rendered error line on failure.
+pub struct DriverChecked {
+    ok: bool,
+    err: String,
+    prog: Program,
+    expanded: Program,
+    info: ProgramInfo,
+}
+
+// Load one target's merged program and run the checks on it.
+// Mirrors Rust `load_and_check_target` + `check_program`:
+// load -> expand -> typecheck -> borrowck. The lib-`check`
+// carve-out (G47) lives in the caller: it never lowers a lib
+// target, and never dumps IR for one.
+pub fn driver_check_target(graph: &ResolveGraph, selected_norm: &str, spec_name: &str, spec_root: &str, spec_is_lib: i32) -> DriverChecked {
+    let r = driver_project_roots(graph, selected_norm, spec_name, spec_root, spec_is_lib);
+    if !r.ok {
+        return driver_checked_failed(format!("{}", r.err));
+    }
+    // Borrow, never move, the roots vecs out of `r`: moving one
+    // field out of a struct consumes the whole struct for
+    // further field moves (flow-insensitive borrowck). Borrowing
+    // fields of an owned local is fine (BUG-2 is about fields of
+    // a *borrowed* struct, which must be copied out with
+    // `format!` instead).
+    let prog = loader_load_project(graph, &r.roots, &r.pkgs, &r.is_lib, &r.is_main);
+    if !prog.ok {
+        let e = program_to_error(&prog, "load".to_string());
+        return driver_checked_failed(diag_render(e));
+    }
+    let expanded = expand_program(&prog);
+    if !expanded.ok {
+        let e = program_to_error(&expanded, "expand".to_string());
+        return driver_checked_failed(diag_render(e));
+    }
+    let info = typecheck_check_with_info(&prog);
+    if !info.ok {
+        let e = tc_info_to_error(&info);
+        return driver_checked_failed(diag_render(e));
+    }
+    let bc = borrowck_check(&expanded, &info);
+    if !bc.ok {
+        let e = borrowck_to_error(&bc);
+        return driver_checked_failed(diag_render(e));
+    }
+    return DriverChecked { ok: true, err: String::from(""), prog: prog, expanded: expanded, info: info };
+}
+
+fn driver_checked_failed(err: String) -> DriverChecked {
+    let prog = loader_program_failed(String::from(""), String::from(""), 0, 0);
+    let expanded = loader_program_failed(String::from(""), String::from(""), 0, 0);
+    let tys: Vec<i32> = Vec::new();
+    let tych: Vec<i32> = Vec::new();
+    let ss: Vec<String> = Vec::new();
+    let ch: Vec<i32> = Vec::new();
+    let defs: Vec<i32> = Vec::new();
+    let vartypes: Vec<i32> = Vec::new();
+    let info = tc_info_new(false, String::from(""), String::from(""), 0, 0, tys, tych, ss, ch, defs, vartypes);
+    return DriverChecked { ok: false, err: err, prog: prog, expanded: expanded, info: info };
+}
+
+// Lower + optimise + codegen a checked program and write the
+// binary to `out_path`. Returns (ok, err). Mirrors the
+// single-file build tail in `driver_run`.
+pub fn driver_build_program(prog: &Program, info: &ProgramInfo, out_path: &str) -> (bool, String) {
+    let lr = ir_lower(prog, info);
+    if !lr.ok {
+        if lr.err_line > 0 {
+            return (false, format!("error: codegen: {} at {}:{}:{}", lr.err_message, lr.err_file, lr.err_line, lr.err_col));
+        }
+        return (false, format!("error: codegen: {}", lr.err_message));
+    }
+    let opt = ir_optimise(&lr.prog);
+    let cg = codegen_emit(&opt);
+    if !cg.ok {
+        if cg.err_line > 0 {
+            return (false, format!("error: codegen: {} at {}:{}:{}", cg.err_message, cg.err_file, cg.err_line, cg.err_col));
+        }
+        return (false, format!("error: codegen: {}", cg.err_message));
+    }
+    let mut b8: Vec<u8> = Vec::new();
+    let mut bi = 0;
+    while bi < cg.bytes.len() {
+        b8.push(cg.bytes[bi] as u8);
+        bi += 1;
+    }
+    let out_a = format!("{}", out_path);
+    let out_b = format!("{}", out_path);
+    match std::fs::write_bytes(&out_a, &b8) {
+        Ok(()) => {},
+        Err(e) => {
+            return (false, format!("error: cannot write {}: {}", out_path, e));
+        },
+    }
+    match std::fs::set_executable(&out_b) {
+        Ok(()) => {},
+        Err(e) => {
+            return (false, format!("error: cannot set executable {}: {}", out_path, e));
+        },
+    }
+    return (true, String::from(""));
+}
+
+// ---------- project build / run / check execution (G46, G47) ----------
+
+// Targets of a package as parallel vecs (names, roots,
+// is_lib): `ferra check` covers the library (if any) plus all
+// binaries; `build` / `run` cover binaries only. Mirrors Rust
+// `targets_for`.
+fn driver_targets_for(manifest: &Manifest, for_check: i32, names: &mut Vec<String>, roots: &mut Vec<String>, is_lib: &mut Vec<i32>) {
+    let dir = manifest_dir(manifest);
+    if for_check == 1 && manifest_has_lib(manifest) {
+        names.push(manifest_lib_name(manifest));
+        let lib_rel = manifest_lib_path(manifest);
+        roots.push(resolve_join(&dir, &lib_rel));
+        is_lib.push(1);
+    }
+    // `manifest_bin_targets` (not `manifest_bin_count`): a
+    // manifest with neither `[lib]` nor any `[[bin]]` is a
+    // binary package with one implicit bin
+    // (`<normalized-name>` at `src/main.fer`). The tuple's
+    // fields are only borrowed, never moved out.
+    let bins = manifest_bin_targets(manifest);
+    let mut i = 0;
+    while i < bins.0.len() {
+        names.push(format!("{}", bins.0[i]));
+        let rel = format!("{}", bins.1[i]);
+        roots.push(resolve_join(&dir, &rel));
+        is_lib.push(0);
+        i += 1;
+    }
+}
+
+// The `ok: <name>: parsed <N> items, ...` line for a checked
+// target, plus `--dump-ast` / `--dump-ir` handling. `dump_ir`
+// is skipped for libs (G47). Returns 0 on success, 1 on a
+// dump-ir lowering failure (the error is printed).
+fn driver_report_checked(checked: &DriverChecked, spec_name: &str, spec_is_lib: i32, dump_ast: i32, dump_ir: i32) -> i32 {
+    if dump_ast == 1 {
+        let pr = program_to_parse_result(&checked.expanded);
+        let text = ast_print(&pr);
+        println!("{}", text);
+    }
+    if dump_ir == 1 && spec_is_lib == 0 {
+        let lr = ir_lower(&checked.prog, &checked.info);
+        if !lr.ok {
+            driver_print_codegen_error(format!("{}", lr.err_message), format!("{}", lr.err_file), lr.err_line, lr.err_col);
+            return 1;
+        }
+        let opt = ir_optimise(&lr.prog);
+        let text = ir_print(&opt);
+        println!("{}", text);
+    }
+    let n = program_item_count(&checked.expanded);
+    println!("ok: {}: parsed {} items, typechecked ok, borrowchecked ok", spec_name, n);
+    return 0;
+}
+
+// Build / run / check one package with an already-resolved
+// graph (the `--workspace` path reuses the union graph
+// instead of resolving again). Mirrors Rust
+// `run_one_package`.
+fn driver_run_one_package_g(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, manifest: &Manifest, lockfile_dir: &str, graph: &ResolveGraph) -> i32 {
+    let selected_norm = manifest_normalized_name(manifest);
+    let sel_name = manifest_name(manifest);
+    let for_check = 0;
+    let mut spec_names: Vec<String> = Vec::new();
+    let mut spec_roots: Vec<String> = Vec::new();
+    let mut spec_is_lib: Vec<i32> = Vec::new();
+    if action == "check" {
+        driver_targets_for(manifest, 1, &mut spec_names, &mut spec_roots, &mut spec_is_lib);
+        let mut ti = 0;
+        while ti < spec_names.len() {
+            let sname = format!("{}", spec_names[ti]);
+            let sroot = format!("{}", spec_roots[ti]);
+            let slib = spec_is_lib[ti];
+            let checked = driver_check_target(graph, &selected_norm, &sname, &sroot, slib);
+            if !checked.ok {
+                println!("{}", checked.err);
+                return 1;
+            }
+            let rc = driver_report_checked(&checked, &sname, slib, dump_ast, dump_ir);
+            if rc != 0 {
+                return 1;
+            }
+            ti += 1;
+        }
+        return 0;
+    }
+    driver_targets_for(manifest, 0, &mut spec_names, &mut spec_roots, &mut spec_is_lib);
+    // Binary targets only (the lib, if any, is index 0 when
+    // for_check is 0 there is no lib spec at all).
+    let mut bin_count = 0;
+    let mut bi = 0;
+    while bi < spec_names.len() {
+        if spec_is_lib[bi] == 0 {
+            bin_count += 1;
+        }
+        bi += 1;
+    }
+    if bin_count == 0 {
+        println!("error: package '{}' has no binary targets to build; use 'ferra check' to check it", sel_name);
+        return 1;
+    }
+    // `ferra run`: one binary (the only one, or `--bin`).
+    // `ferra build --bin <name>`: build only that binary.
+    let mut only_bin = String::from("");
+    let mut has_only = false;
+    if has_bin == 1 {
+        let mut found = false;
+        let mut fi = 0;
+        while fi < spec_names.len() {
+            if spec_is_lib[fi] == 0 && spec_names[fi] == bin {
+                found = true;
+            }
+            fi += 1;
+        }
+        if !found {
+            println!("error: package '{}' has no binary target '{}'", sel_name, bin);
+            return 1;
+        }
+        only_bin = format!("{}", bin);
+        has_only = true;
+    } else if action == "run" && bin_count > 1 {
+        let mut joined = String::from("");
+        let mut ji = 0;
+        let mut first = true;
+        while ji < spec_names.len() {
+            if spec_is_lib[ji] == 0 {
+                if !first {
+                    joined.push_str(", ");
+                }
+                joined.push_str(&spec_names[ji]);
+                first = false;
+            }
+            ji += 1;
+        }
+        println!("error: package '{}' has multiple binary targets ({}); pass --bin <name> to choose one", sel_name, joined);
+        return 1;
+    }
+    let target_dir = resolve_join(lockfile_dir, "target");
+    match std::fs::create_dir_all(&target_dir) {
+        Ok(()) => {},
+        Err(e) => {
+            println!("error: cannot create {}: {}", target_dir, e);
+            return 1;
+        },
+    }
+    let cwd = driver_current_dir();
+    let mut built_first = String::from("");
+    let mut ti = 0;
+    while ti < spec_names.len() {
+        if spec_is_lib[ti] == 0 && (!has_only || spec_names[ti] == only_bin) {
+            let sname = format!("{}", spec_names[ti]);
+            let sroot = format!("{}", spec_roots[ti]);
+            let checked = driver_check_target(graph, &selected_norm, &sname, &sroot, 0);
+            if !checked.ok {
+                println!("{}", checked.err);
+                return 1;
+            }
+            if dump_ast == 1 {
+                let pr = program_to_parse_result(&checked.expanded);
+                let text = ast_print(&pr);
+                println!("{}", text);
+            }
+            let out_path = resolve_join(&target_dir, &sname);
+            let b = driver_build_program(&checked.prog, &checked.info, &out_path);
+            if !b.0 {
+                println!("{}", b.1);
+                return 1;
+            }
+            let disp = resolve_display_path(&out_path, &cwd);
+            eprintln!("built {}", disp);
+            if built_first == "" {
+                built_first = format!("{}", disp);
+            }
+        }
+        ti += 1;
+    }
+    if action == "run" {
+        // G50: the Ferra driver cannot execute (no process
+        // spawning) — print the shell command note, exit 0.
+        let mut sugg = format!("{}", built_first);
+        if !driver_has_slash(&built_first) {
+            let mut s2 = String::from("./");
+            s2.push_str(&built_first);
+            sugg = s2;
+        }
+        let mut argstr = String::from("");
+        let mut ai = 0;
+        while ai < prog_args.len() {
+            argstr.push_str(" ");
+            let a = format!("{}", prog_args[ai]);
+            argstr.push_str(&a);
+            ai += 1;
+        }
+        println!("note: the Ferra driver cannot execute the built program (Ferra v1.0 has no process spawning); run it from the shell: {}{}", sugg, argstr);
+    }
+    return 0;
+}
+
+// Build / run / check one package: resolve (and lock) first,
+// then run with the resolved graph. Mirrors Rust
+// `run_one_package` with `graph: None`.
+fn driver_run_one_package(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, manifest: &Manifest, lockfile_dir: &str, locked: i32) -> i32 {
+    let mpath = manifest_path(manifest);
+    let res = driver_resolve_and_lock(&mpath, lockfile_dir, locked);
+    if !res.ok {
+        println!("{}", res.err);
+        return 1;
+    }
+    return driver_run_one_package_g(action, dump_ast, dump_ir, bin, has_bin, prog_args, manifest, lockfile_dir, &res.graph);
+}
+
+// Build / run / check a whole workspace (`--workspace`).
+// Mirrors Rust `run_workspace`.
+fn driver_run_workspace(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, member_dirs: &Vec<String>, lockfile_dir: &str, locked: i32) -> i32 {
+    if action == "run" {
+        println!("error: 'ferra run --workspace' is not supported; pass -p <package> to run one member");
+        return 2;
+    }
+    let res = driver_resolve_workspace_union(member_dirs, lockfile_dir, locked);
+    if !res.ok {
+        println!("{}", res.err);
+        return 1;
+    }
+    let mut mi = 0;
+    while mi < member_dirs.len() {
+        let md = format!("{}", member_dirs[mi]);
+        let mp = resolve_join(&md, "ferra.toml");
+        let m = manifest_parse_file(&mp);
+        if !m.ok {
+            println!("{}", m.err);
+            return 1;
+        }
+        // A pure library member has nothing to build; it is
+        // checked as part of its dependents (and, for `check
+        // --workspace`, standalone below). (`manifest_bin_targets`
+        // counts the implicit bin, so a plain binary package is
+        // never skipped.)
+        let m_bins = manifest_bin_targets(&m);
+        if action == "build" && m_bins.0.len() == 0 {
+            mi += 1;
+            continue;
+        }
+        let code = driver_run_one_package_g(action, dump_ast, dump_ir, bin, has_bin, prog_args, &m, lockfile_dir, &res.graph);
+        if code != 0 {
+            return code;
+        }
+        mi += 1;
+    }
+    return 0;
+}
+
+// Project-mode `build` / `run` / `check` (§6.2). Mirrors Rust
+// `run_project`.
+fn driver_run_project(action: &str, manifest_path: &str, has_manifest_path: i32, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, package: &str, has_package: i32, workspace: i32, locked: i32, has_output: i32, prog_args: &Vec<String>) -> i32 {
+    let disc = driver_discover_manifest(format!("{}", manifest_path), has_manifest_path);
+    if !disc.0 {
+        println!("{}", disc.1);
+        return 1;
+    }
+    if has_output == 1 {
+        println!("error: --output is only valid in single-file mode; project builds write to target/");
+        return 2;
+    }
+    let mpath = format!("{}", disc.1);
+    let sel = driver_select_package(&mpath, package, has_package, workspace);
+    if !sel.ok {
+        println!("{}", sel.err);
+        return 1;
+    }
+    if sel.is_workspace == 1 {
+        // Copy the lockfile dir out first: `&sel.lockfile_dir`
+        // (a `&` of a String struct field) miscompiles to a
+        // garbage slice — the workspace build wrote ferra.lock
+        // and target/ into the cwd instead of the workspace
+        // root. `&sel.member_dirs` (a Vec field) is fine.
+        let ws_lockfile_dir = format!("{}", sel.lockfile_dir);
+        return driver_run_workspace(action, dump_ast, dump_ir, bin, has_bin, prog_args, &sel.member_dirs, &ws_lockfile_dir, locked);
+    }
+    let lockfile_dir = format!("{}", sel.lockfile_dir);
+    let sel_path = format!("{}", sel.manifest_path);
+    let m = manifest_parse_file(&sel_path);
+    if !m.ok {
+        println!("{}", m.err);
+        return 1;
+    }
+    return driver_run_one_package(action, dump_ast, dump_ir, bin, has_bin, prog_args, &m, &lockfile_dir, locked);
+}
+
 // ---------- the driver ----------
 
 // Parse `args` (argv[0] is the program name, argv[1] the
@@ -256,38 +1751,83 @@ pub fn driver_run(args: Vec<String>) -> i32 {
         println!("{}", driver_version());
         return 0;
     }
+    // v2.0 `new` / `init` / `add` (G41). Argument parsing
+    // mirrors Rust `main()`: `new` takes exactly one name plus
+    // `--lib`; `init` takes only `--lib`; `add` parses its own
+    // flags in `driver_cmd_add`.
+    if cmd == "new" {
+        let mut name = String::from("");
+        let mut has_name = false;
+        let mut lib = 0;
+        let mut i = 2;
+        while i < args.len() {
+            let a = format!("{}", args[i]);
+            if a == "--lib" {
+                lib = 1;
+            } else if a.starts_with("-") {
+                println!("error: unknown flag for 'ferra new': {}", a);
+                return 2;
+            } else {
+                if has_name {
+                    println!("error: 'ferra new' takes exactly one package name");
+                    return 2;
+                }
+                name = format!("{}", a);
+                has_name = true;
+            }
+            i += 1;
+        }
+        if !has_name {
+            println!("error: usage: ferra new <name> [--lib]");
+            return 2;
+        }
+        return driver_cmd_new(&name, lib);
+    }
+    if cmd == "init" {
+        let mut lib = 0;
+        let mut i = 2;
+        while i < args.len() {
+            let a = format!("{}", args[i]);
+            if a == "--lib" {
+                lib = 1;
+            } else {
+                println!("error: unknown flag for 'ferra init': {}", a);
+                return 2;
+            }
+            i += 1;
+        }
+        return driver_cmd_init(lib);
+    }
+    if cmd == "add" {
+        let mut rest: Vec<String> = Vec::new();
+        let mut i = 2;
+        while i < args.len() {
+            rest.push(format!("{}", args[i]));
+            i += 1;
+        }
+        return driver_cmd_add(&rest);
+    }
     if cmd != "build" && cmd != "run" && cmd != "check" {
         println!("error: unknown command: {}", cmd);
         println!("Run `ferra --help` for usage.");
         return 2;
     }
-    if args.len() < 3 {
-        println!("error: ferra {} needs a file, e.g. ferra {} main.fer", cmd, cmd);
-        return 2;
+    // `build` / `run` / `check`: a `.fer` file argument means
+    // single-file mode (§6.2); no file argument means project
+    // mode. Everything after a `--` separator is passed to the
+    // program itself (only meaningful for `run`).
+    let mut has_file_arg = false;
+    if args.len() > 2 {
+        let a2 = format!("{}", args[2]);
+        if !a2.starts_with("-") {
+            has_file_arg = true;
+        }
     }
-    let file = format!("{}", args[2]);
-    // Existence check first (mirroring `src/main.rs`): a
-    // missing file is a usage error, exit 2. The content is
-    // kept for `--dump-tokens`, which lexes the root file
-    // directly; the loader re-reads the file itself.
-    let mut content = String::from("");
-    match std::fs::read_to_string(&file) {
-        Ok(c) => {
-            content = format!("{}", c);
-        },
-        Err(_e) => {
-            println!("error: file not found: {}", file);
-            return 2;
-        },
-    }
-    if !file.ends_with(".fer") {
-        println!("error: expected a .fer file, got: {}", file);
-        return 2;
-    }
+    let rest_start = if has_file_arg { 3 } else { 2 };
     // Split the remaining arguments at the first `--`: flags
     // before it, program arguments after it.
     let mut dashdash = -1;
-    let mut j = 3;
+    let mut j = rest_start;
     while j < args.len() && dashdash < 0 {
         let a = format!("{}", args[j]);
         if a == "--" {
@@ -305,7 +1845,16 @@ pub fn driver_run(args: Vec<String>) -> i32 {
     let mut stop_after = 0;
     let mut output = String::from("");
     let mut has_output = 0;
-    let mut i = 3;
+    let mut manifest_path = String::from("");
+    let mut has_manifest_path = 0;
+    let mut package = String::from("");
+    let mut has_package = 0;
+    let mut workspace = 0;
+    let mut locked = 0;
+    let mut bin = String::from("");
+    let mut has_bin = 0;
+    let mut lib = 0;
+    let mut i = rest_start;
     while i < flag_end {
         let f = format!("{}", args[i]);
         if f == "--dump-ast" {
@@ -333,6 +1882,45 @@ pub fn driver_run(args: Vec<String>) -> i32 {
         } else if f.starts_with("--output=") {
             output = driver_tail(&f, 9);
             has_output = 1;
+        } else if f == "--manifest-path" {
+            if i + 1 >= flag_end {
+                println!("error: --manifest-path needs a value");
+                return 2;
+            }
+            i += 1;
+            manifest_path = format!("{}", args[i]);
+            has_manifest_path = 1;
+        } else if f.starts_with("--manifest-path=") {
+            manifest_path = driver_tail(&f, 16);
+            has_manifest_path = 1;
+        } else if f == "-p" || f == "--package" {
+            if i + 1 >= flag_end {
+                println!("error: -p needs a package name");
+                return 2;
+            }
+            i += 1;
+            package = format!("{}", args[i]);
+            has_package = 1;
+        } else if f.starts_with("--package=") {
+            package = driver_tail(&f, 10);
+            has_package = 1;
+        } else if f == "--workspace" {
+            workspace = 1;
+        } else if f == "--locked" {
+            locked = 1;
+        } else if f == "--bin" {
+            if i + 1 >= flag_end {
+                println!("error: --bin needs a value");
+                return 2;
+            }
+            i += 1;
+            bin = format!("{}", args[i]);
+            has_bin = 1;
+        } else if f.starts_with("--bin=") {
+            bin = driver_tail(&f, 6);
+            has_bin = 1;
+        } else if f == "--lib" {
+            lib = 1;
         } else if f == "--emit-asm" {
             println!("error: unknown flag: --emit-asm (removed: direct ELF is the only backend; use --dump-ir to inspect codegen)");
             return 2;
@@ -352,6 +1940,39 @@ pub fn driver_run(args: Vec<String>) -> i32 {
             prog_args.push(format!("{}", args[k]));
             k += 1;
         }
+    }
+    if !has_file_arg {
+        // Project mode. `--lib` is only valid with `new` /
+        // `init` (Rust `main()`); with a `.fer` file argument
+        // it is silently ignored (it is not a project flag).
+        if lib == 1 {
+            println!("error: --lib is only valid with 'ferra new' / 'ferra init'");
+            return 2;
+        }
+        return driver_run_project(&cmd, &manifest_path, has_manifest_path, dump_ast, dump_ir, &bin, has_bin, &package, has_package, workspace, locked, has_output, &prog_args);
+    }
+    let file = format!("{}", args[2]);
+    if has_manifest_path == 1 || has_package == 1 || workspace == 1 || locked == 1 || has_bin == 1 {
+        println!("error: cannot combine a .fer file argument with project flags (-p, --manifest-path, --locked)");
+        return 2;
+    }
+    // Existence check first (mirroring `src/main.rs`): a
+    // missing file is a usage error, exit 2. The content is
+    // kept for `--dump-tokens`, which lexes the root file
+    // directly; the loader re-reads the file itself.
+    let mut content = String::from("");
+    match std::fs::read_to_string(&file) {
+        Ok(c) => {
+            content = format!("{}", c);
+        },
+        Err(_e) => {
+            println!("error: file not found: {}", file);
+            return 2;
+        },
+    }
+    if !file.ends_with(".fer") {
+        println!("error: expected a .fer file, got: {}", file);
+        return 2;
     }
     // --dump-tokens prints after lexing, before the pipeline.
     if dump_tokens == 1 {

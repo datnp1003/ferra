@@ -1,0 +1,409 @@
+// ferra-src-clean/test_manifest.fer — test driver for the Ferra
+// `ferra.toml` manifest parser + model (v2.0 package manager,
+// `manifest_manifest.fer`, P1).
+//
+// The driver lives flat next to the module it tests, like
+// `test_parser.fer` (`mod` resolves relative to the declaring
+// file's directory). Unit programs print PASS/FAIL per case plus
+// a "<n> passed, <n> failed" summary, and exit 0 when all pass,
+// 1 otherwise.
+//
+// Usage (run from the repo root, `workspace/work/ferra-lang`):
+//   ferra run ferra-src-clean/test_manifest.fer
+//   (With the Rust-built compiler: prefix with
+//   `cargo run -q -- run`.)
+//
+// Test cases: the 17 unit tests of Rust `src/manifest.rs`
+// (parses_full_example, parses_lib_and_bins, lib_only_has_no_bins,
+// virtual_workspace_parses, unknown_section_is_error_with_line,
+// unknown_key_is_error, duplicate_key_is_error,
+// bad_package_name_is_error, std_name_is_reserved,
+// prerelease_version_is_error, bad_version_string_is_error,
+// unsupported_requirement_is_error,
+// unsupported_dependency_key_is_error, missing_required_field_is_error,
+// caret_rules, compiler_compat_checks,
+// normalize_name_replaces_hyphens) — with byte-identical error
+// strings where the Rust test asserts them exactly — plus Ferra-side
+// extras: version_req text rewriting, parse_partial, multi-line
+// arrays, comments inside strings, escapes, duplicate sections,
+// dotted keys, keys before any section, missing [package],
+// inline-table/array shape errors, [[bin]]/lib name validation,
+// dependency shape errors, workspace shape errors, edition/ferra
+// validation, dir computation, and parse_file (real file on disk).
+
+mod manifest_manifest;
+
+fn report(passed: bool, name: &str) -> bool {
+    if passed {
+        println!("PASS {}", name);
+    } else {
+        println!("FAIL {}", name);
+    }
+    return passed;
+}
+
+// Parse helpers for the caret/compat cases (inputs are valid, so
+// a failed parse falls back to a zero value and the assertion
+// fails loudly instead of panicking).
+fn ver(s: &str) -> ManifestVersion {
+    let r = manifest_version_try_parse(s);
+    if !r.0 {
+        return manifest_version_new(0, 0, 0);
+    }
+    return r.1;
+}
+
+fn req(s: &str) -> ManifestReq {
+    let r = manifest_req_try_parse(s);
+    if !r.0 {
+        return manifest_req_zero();
+    }
+    return r.1;
+}
+
+fn satisfies(req_s: &str, ver_s: &str) -> bool {
+    let r = req(req_s);
+    let v = ver(ver_s);
+    return manifest_req_satisfies(&r, &v);
+}
+
+fn overlaps(a: &str, b: &str) -> bool {
+    let ra = req(a);
+    let rb = req(b);
+    return manifest_req_overlaps(&ra, &rb);
+}
+
+fn compat_ok(text: &str, compiler: &str) -> bool {
+    let m = manifest_parse_text(text, "ferra.toml");
+    if !m.ok {
+        return false;
+    }
+    match manifest_check_compiler_compat(&m, compiler) {
+        Ok(()) => {
+            return true;
+        },
+        Err(_e) => {
+            return false;
+        },
+    }
+}
+
+fn compat_err(text: &str, compiler: &str) -> String {
+    let m = manifest_parse_text(text, "ferra.toml");
+    if !m.ok {
+        return String::from("<parse failed>");
+    }
+    match manifest_check_compiler_compat(&m, compiler) {
+        Ok(()) => {
+            return String::from("<ok>");
+        },
+        Err(e) => {
+            return e;
+        },
+    }
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+    let mut failed = 0;
+
+    // 1. parses_full_example (Rust src/manifest.rs).
+    let full = "# comment\n[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"1\"\nferra = \"1.3\"\nauthors = [\"Dat Nguyen\"]\ndescription = \"A CLI tool\"\n\n[dependencies]\ntext-utils = { path = \"../text-utils\", version = \"^0.1.0\" }\nmath-extra = { path = \"../math-extra\" }\n";
+    let m = manifest_parse_text(full, "ferra.toml");
+    let mut ok = m.ok;
+    ok = ok && manifest_name(&m) == "app";
+    let mv = manifest_version(&m);
+    ok = ok && manifest_version_to_string(&mv) == "0.1.0";
+    ok = ok && manifest_edition(&m) == "1";
+    ok = ok && manifest_has_ferra(&m) && manifest_ferra(&m) == "1.3";
+    ok = ok && manifest_author_count(&m) == 1 && manifest_author(&m, 0) == "Dat Nguyen";
+    ok = ok && manifest_has_description(&m) && manifest_description(&m) == "A CLI tool";
+    ok = ok && manifest_dep_count(&m) == 2;
+    ok = ok && manifest_dep_name(&m, 0) == "text-utils" && manifest_dep_path(&m, 0) == "../text-utils";
+    ok = ok && manifest_dep_has_version(&m, 0) && manifest_dep_req_text(&m, 0) == "^0.1.0";
+    ok = ok && manifest_dep_name(&m, 1) == "math-extra" && !manifest_dep_has_version(&m, 1);
+    let bt = manifest_bin_targets(&m);
+    ok = ok && bt.0.len() == 1 && bt.0[0] == "app" && bt.1[0] == "src/main.fer";
+    if report(ok, "parses-full-example") { passed += 1; } else { failed += 1; }
+
+    // 2. parses_lib_and_bins.
+    let m2 = manifest_parse_text("[package]\nname = \"tool\"\nversion = \"1.0.0\"\n[lib]\nname = \"tool_lib\"\npath = \"src/lib.fer\"\n[[bin]]\nname = \"tool-a\"\n[[bin]]\nname = \"tool-b\"\npath = \"src/tool_b.fer\"\n", "ferra.toml");
+    let mut ok2 = m2.ok;
+    ok2 = ok2 && manifest_lib_name(&m2) == "tool_lib" && manifest_lib_path(&m2) == "src/lib.fer";
+    let bt2 = manifest_bin_targets(&m2);
+    ok2 = ok2 && bt2.0.len() == 2 && bt2.0[0] == "tool-a" && bt2.1[0] == "src/bin/tool-a.fer";
+    ok2 = ok2 && bt2.0[1] == "tool-b" && bt2.1[1] == "src/tool_b.fer";
+    if report(ok2, "parses-lib-and-bins") { passed += 1; } else { failed += 1; }
+
+    // 3. lib_only_has_no_bins.
+    let m3 = manifest_parse_text("[package]\nname = \"text-utils\"\nversion = \"0.1.0\"\n[lib]\n", "ferra.toml");
+    let mut ok3 = m3.ok;
+    let bt3 = manifest_bin_targets(&m3);
+    ok3 = ok3 && bt3.0.len() == 0 && manifest_lib_name(&m3) == "text_utils";
+    if report(ok3, "lib-only-has-no-bins") { passed += 1; } else { failed += 1; }
+
+    // 4. virtual_workspace_parses.
+    let m4 = manifest_parse_text("[workspace]\nmembers = [\"app\", \"text-utils\"]\n", "ferra.toml");
+    let mut ok4 = m4.ok;
+    ok4 = ok4 && !manifest_has_package(&m4) && manifest_has_workspace(&m4);
+    ok4 = ok4 && manifest_workspace_member_count(&m4) == 2;
+    ok4 = ok4 && manifest_workspace_member(&m4, 0) == "app" && manifest_workspace_member(&m4, 1) == "text-utils";
+    if report(ok4, "virtual-workspace-parses") { passed += 1; } else { failed += 1; }
+
+    // 5. unknown_section_is_error_with_line (exact string).
+    let m5 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[registry]\nurl = \"x\"\n", "ferra.toml");
+    let ok5 = !m5.ok && m5.err == "error: invalid ferra.toml at ferra.toml:4: unknown section '[registry]'";
+    if report(ok5, "unknown-section-is-error-with-line") { passed += 1; } else { failed += 1; }
+
+    // 6. unknown_key_is_error.
+    let m6 = manifest_parse_text("[package]\nname = \"app\"\nversoin = \"0.1.0\"\n", "ferra.toml");
+    let ok6 = !m6.ok && m6.err.contains("unknown key 'versoin'");
+    if report(ok6, "unknown-key-is-error") { passed += 1; } else { failed += 1; }
+
+    // 7. duplicate_key_is_error.
+    let m7 = manifest_parse_text("[package]\nname = \"app\"\nname = \"app\"\nversion = \"0.1.0\"\n", "ferra.toml");
+    let ok7 = !m7.ok && m7.err.contains("duplicate key 'name'");
+    if report(ok7, "duplicate-key-is-error") { passed += 1; } else { failed += 1; }
+
+    // 8. bad_package_name_is_error (exact string).
+    let m8 = manifest_parse_text("[package]\nname = \"Text_Utils\"\nversion = \"0.1.0\"\n", "../text-utils/ferra.toml");
+    let ok8 = !m8.ok && m8.err == "error: invalid package name 'Text_Utils' in ferra.toml at ../text-utils/ferra.toml:2: package names must start with a lowercase letter and contain only lowercase letters, digits, '-' and '_'";
+    if report(ok8, "bad-package-name-is-error") { passed += 1; } else { failed += 1; }
+
+    // 9. std_name_is_reserved.
+    let m9 = manifest_parse_text("[package]\nname = \"std\"\nversion = \"0.1.0\"\n", "ferra.toml");
+    let ok9 = !m9.ok && m9.err.contains("package name 'std' is reserved");
+    if report(ok9, "std-name-is-reserved") { passed += 1; } else { failed += 1; }
+
+    // 10. prerelease_version_is_error (exact string).
+    let m10 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"1.0.0-alpha\"\n", "ferra.toml");
+    let ok10 = !m10.ok && m10.err == "error: version '1.0.0-alpha' in ferra.toml at ferra.toml:3: prerelease versions are not supported in v2.0";
+    if report(ok10, "prerelease-version-is-error") { passed += 1; } else { failed += 1; }
+
+    // 11. bad_version_string_is_error.
+    let m11 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"1.2\"\n", "ferra.toml");
+    let ok11 = !m11.ok && m11.err.contains("not valid semver");
+    if report(ok11, "bad-version-string-is-error") { passed += 1; } else { failed += 1; }
+
+    // 12. unsupported_requirement_is_error.
+    let m12 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = { path = \"../text-utils\", version = \"~1.2.3\" }\n", "ferra.toml");
+    let ok12 = !m12.ok && m12.err.contains("unsupported version requirement '~1.2.3' for 'text-utils'") && m12.err.contains("supported forms are");
+    if report(ok12, "unsupported-requirement-is-error") { passed += 1; } else { failed += 1; }
+
+    // 13. unsupported_dependency_key_is_error (exact string).
+    let m13 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = { path = \"../text-utils\", git = \"https://example.com\" }\n", "ferra.toml");
+    let ok13 = !m13.ok && m13.err == "error: unsupported dependency key 'git' for 'text-utils' in ferra.toml at ferra.toml:5: only 'path' and 'version' are supported in v2.0";
+    if report(ok13, "unsupported-dependency-key-is-error") { passed += 1; } else { failed += 1; }
+
+    // 14. missing_required_field_is_error.
+    let m14 = manifest_parse_text("[package]\nname = \"app\"\n", "ferra.toml");
+    let ok14 = !m14.ok && m14.err.contains("missing required field 'version'");
+    if report(ok14, "missing-required-field-is-error") { passed += 1; } else { failed += 1; }
+
+    // 15. caret_rules.
+    let mut ok15 = satisfies("^1.2.3", "1.9.9");
+    ok15 = ok15 && !satisfies("^1.2.3", "2.0.0");
+    ok15 = ok15 && !satisfies("^1.2.3", "1.2.2");
+    ok15 = ok15 && satisfies("^0.2.3", "0.2.9");
+    ok15 = ok15 && !satisfies("^0.2.3", "0.3.0");
+    ok15 = ok15 && satisfies("^0.0.3", "0.0.3");
+    ok15 = ok15 && !satisfies("^0.0.3", "0.0.4");
+    ok15 = ok15 && satisfies("=1.2.3", "1.2.3");
+    ok15 = ok15 && !satisfies("=1.2.3", "1.2.4");
+    ok15 = ok15 && satisfies("1.2.3", "1.5.0");
+    ok15 = ok15 && !satisfies("1.2.3", "2.0.0");
+    ok15 = ok15 && !overlaps("^0.1.0", "^0.2.0");
+    ok15 = ok15 && overlaps("^0.1.0", "^0.1.5");
+    ok15 = ok15 && overlaps("^1.0.0", "=1.5.0");
+    if report(ok15, "caret-rules") { passed += 1; } else { failed += 1; }
+
+    // 16. compiler_compat_checks.
+    let compat_text = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nferra = \"1.3\"\n";
+    let mut ok16 = compat_ok(compat_text, "2.0.0") && compat_ok(compat_text, "1.3.0");
+    ok16 = ok16 && compat_err(compat_text, "1.2.0") == "error: package 'app' requires ferra >= 1.3.0, but this compiler is ferra 1.2.0";
+    let compat_ed2 = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2\"\n";
+    ok16 = ok16 && compat_err(compat_ed2, "2.0.0") == "error: package 'app' requires edition 2, but this compiler supports edition 1";
+    let compat_none = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+    ok16 = ok16 && compat_ok(compat_none, "0.1.0");
+    if report(ok16, "compiler-compat-checks") { passed += 1; } else { failed += 1; }
+
+    // 17. normalize_name_replaces_hyphens.
+    let ok17 = manifest_normalize_name("text-utils") == "text_utils" && manifest_normalize_name("app") == "app";
+    if report(ok17, "normalize-name-replaces-hyphens") { passed += 1; } else { failed += 1; }
+
+    // 18. version_req_text: bare means caret (text rewritten),
+    // exact keeps its `=` prefix.
+    let rb0 = manifest_req_try_parse("1.2.3");
+    let rb = rb0.1;
+    let re0 = manifest_req_try_parse("=1.2.3");
+    let re = re0.1;
+    let ok18 = manifest_req_text(&rb) == "^1.2.3" && manifest_req_text(&re) == "=1.2.3";
+    if report(ok18, "version-req-text") { passed += 1; } else { failed += 1; }
+
+    // 19. version_parse_partial.
+    let pp1 = manifest_version_parse_partial("1");
+    let ok_p1 = pp1.0;
+    let v_p1 = pp1.1;
+    let pp2 = manifest_version_parse_partial("1.3");
+    let ok_p2 = pp2.0;
+    let v_p2 = pp2.1;
+    let pp3 = manifest_version_parse_partial("1.3.2");
+    let ok_p3 = pp3.0;
+    let v_p3 = pp3.1;
+    let pp4 = manifest_version_parse_partial("1.2.3.4");
+    let pp5 = manifest_version_parse_partial("1.x");
+    let pp6 = manifest_version_parse_partial("1.0.0-alpha");
+    let mut ok19 = ok_p1 && manifest_version_to_string(&v_p1) == "1.0.0";
+    ok19 = ok19 && ok_p2 && manifest_version_to_string(&v_p2) == "1.3.0";
+    ok19 = ok19 && ok_p3 && manifest_version_to_string(&v_p3) == "1.3.2";
+    ok19 = ok19 && !pp4.0 && !pp5.0 && !pp6.0;
+    if report(ok19, "version-parse-partial") { passed += 1; } else { failed += 1; }
+
+    // 20. multi_line_array: authors split across lines, with a
+    // trailing comma and a `#` comment inside the array.
+    let m20 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\nauthors = [\n  \"Ann\", # first\n  \"Bob\",\n]\n", "ferra.toml");
+    let mut ok20 = m20.ok;
+    ok20 = ok20 && manifest_author_count(&m20) == 2;
+    ok20 = ok20 && manifest_author(&m20, 0) == "Ann" && manifest_author(&m20, 1) == "Bob";
+    if report(ok20, "multi-line-array") { passed += 1; } else { failed += 1; }
+
+    // 21. comments: `#` inside a quoted value is kept, a trailing
+    // comment after a value is stripped.
+    let m21 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\ndescription = \"a # b\" # trailing\n", "ferra.toml");
+    let ok21 = m21.ok && manifest_description(&m21) == "a # b";
+    if report(ok21, "comment-in-string") { passed += 1; } else { failed += 1; }
+
+    // 22. escapes in strings: \n \t \" \\ decode.
+    let m22 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\ndescription = \"a\\nb\\t\\\"q\\\"\\\\\"\n", "ferra.toml");
+    let ok22 = m22.ok && manifest_description(&m22) == "a\nb\t\"q\"\\";
+    if report(ok22, "string-escapes") { passed += 1; } else { failed += 1; }
+
+    // 23. duplicate_section_is_error.
+    let m23 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[package]\nname = \"app\"\n", "ferra.toml");
+    let ok23 = !m23.ok && m23.err.contains("duplicate section '[package]'");
+    if report(ok23, "duplicate-section-is-error") { passed += 1; } else { failed += 1; }
+
+    // 24. dotted_key_is_error.
+    let m24 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\na.b = 1\n", "ferra.toml");
+    let ok24 = !m24.ok && m24.err.contains("dotted keys");
+    if report(ok24, "dotted-key-is-error") { passed += 1; } else { failed += 1; }
+
+    // 25. key_before_section_is_error.
+    let m25 = manifest_parse_text("name = \"app\"\n[package]\nversion = \"0.1.0\"\n", "ferra.toml");
+    let ok25 = !m25.ok && m25.err.contains("before any section");
+    if report(ok25, "key-before-section-is-error") { passed += 1; } else { failed += 1; }
+
+    // 26. missing_package_section_is_error.
+    let m26 = manifest_parse_text("[dependencies]\ntext-utils = { path = \"../text-utils\" }\n", "ferra.toml");
+    let ok26 = !m26.ok && m26.err.contains("missing [package] section");
+    if report(ok26, "missing-package-section-is-error") { passed += 1; } else { failed += 1; }
+
+    // 27. inline_table_only_in_dependencies.
+    let m27 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\nx = { a = \"b\" }\n", "ferra.toml");
+    let ok27 = !m27.ok && m27.err.contains("inline tables are only allowed as dependency values");
+    if report(ok27, "inline-table-only-in-dependencies") { passed += 1; } else { failed += 1; }
+
+    // 28. array_items_must_be_strings.
+    let m28 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\nauthors = [1]\n", "ferra.toml");
+    let ok28 = !m28.ok && m28.err.contains("array items must be double-quoted strings");
+    if report(ok28, "array-items-must-be-strings") { passed += 1; } else { failed += 1; }
+
+    // 29. unterminated_string_is_error.
+    let m29 = manifest_parse_text("[package]\nname = \"app\nversion = \"0.1.0\"\n", "ferra.toml");
+    let ok29 = !m29.ok && m29.err.contains("unterminated string");
+    if report(ok29, "unterminated-string-is-error") { passed += 1; } else { failed += 1; }
+
+    // 30. unterminated_array_is_error.
+    let m30 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\nauthors = [\"a\",\n", "ferra.toml");
+    let ok30 = !m30.ok && m30.err.contains("unterminated array");
+    if report(ok30, "unterminated-array-is-error") { passed += 1; } else { failed += 1; }
+
+    // 31. unsupported_escape_is_error.
+    let m31 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\ndescription = \"a\\xb\"\n", "ferra.toml");
+    let want31 = format!("unsupported escape '\\{}' in string", 'x');
+    let ok31 = !m31.ok && m31.err.contains(&want31);
+    if report(ok31, "unsupported-escape-is-error") { passed += 1; } else { failed += 1; }
+
+    // 32. bin_requires_name (missing and non-string both).
+    let m32a = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[[bin]]\npath = \"src/x.fer\"\n", "ferra.toml");
+    let m32b = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[[bin]]\nname = [\"x\"]\n", "ferra.toml");
+    let ok32 = !m32a.ok && m32a.err.contains("[[bin]] requires a 'name'") && !m32b.ok && m32b.err.contains("[[bin]] requires a 'name'");
+    if report(ok32, "bin-requires-name") { passed += 1; } else { failed += 1; }
+
+    // 33. invalid_bin_name_is_error.
+    let m33 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[[bin]]\nname = \"1bad\"\n", "ferra.toml");
+    let ok33 = !m33.ok && m33.err.contains("invalid binary name '1bad'");
+    if report(ok33, "invalid-bin-name-is-error") { passed += 1; } else { failed += 1; }
+
+    // 34. lib_name_hyphen_normalizes.
+    let m34 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[lib]\nname = \"my-lib\"\n", "ferra.toml");
+    let ok34 = m34.ok && manifest_lib_name(&m34) == "my_lib" && manifest_lib_path(&m34) == "src/lib.fer";
+    if report(ok34, "lib-name-hyphen-normalizes") { passed += 1; } else { failed += 1; }
+
+    // 35. dependency_requires_path.
+    let m35 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = { version = \"^1.0.0\" }\n", "ferra.toml");
+    let ok35 = !m35.ok && m35.err.contains("dependency 'text-utils' requires a 'path'");
+    if report(ok35, "dependency-requires-path") { passed += 1; } else { failed += 1; }
+
+    // 36. dependency_must_be_inline_table.
+    let m36 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = \"../text-utils\"\n", "ferra.toml");
+    let ok36 = !m36.ok && m36.err.contains("must be an inline table");
+    if report(ok36, "dependency-must-be-inline-table") { passed += 1; } else { failed += 1; }
+
+    // 37. workspace_members_must_be_array.
+    let m37 = manifest_parse_text("[workspace]\nmembers = \"app\"\n", "ferra.toml");
+    let ok37 = !m37.ok && m37.err.contains("key 'members' must be an array of strings");
+    if report(ok37, "workspace-members-must-be-array") { passed += 1; } else { failed += 1; }
+
+    // 38. workspace_requires_members.
+    let m38 = manifest_parse_text("[workspace]\n", "ferra.toml");
+    let ok38 = !m38.ok && m38.err.contains("[workspace] requires 'members'");
+    if report(ok38, "workspace-requires-members") { passed += 1; } else { failed += 1; }
+
+    // 39. edition_must_not_be_empty.
+    let m39 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"\"\n", "ferra.toml");
+    let ok39 = !m39.ok && m39.err.contains("edition must not be empty");
+    if report(ok39, "edition-must-not-be-empty") { passed += 1; } else { failed += 1; }
+
+    // 40. invalid_ferra_minimum_is_error.
+    let m40 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\nferra = \"x\"\n", "ferra.toml");
+    let ok40 = !m40.ok && m40.err.contains("invalid minimum compiler version 'x'");
+    if report(ok40, "invalid-ferra-minimum-is-error") { passed += 1; } else { failed += 1; }
+
+    // 41. name_must_be_string (get_str type error).
+    let m41 = manifest_parse_text("[package]\nname = [\"app\"]\nversion = \"0.1.0\"\n", "ferra.toml");
+    let ok41 = !m41.ok && m41.err.contains("key 'name' must be a double-quoted string");
+    if report(ok41, "name-must-be-string") { passed += 1; } else { failed += 1; }
+
+    // 42. dir_of: parent directory by string scan.
+    let md1 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n", "a/b/ferra.toml");
+    let md2 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n", "ferra.toml");
+    let md3 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n", "/ferra.toml");
+    let md4 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n", "");
+    let ok42 = md1.ok && manifest_dir(&md1) == "a/b" && md2.ok && manifest_dir(&md2) == "" && md3.ok && manifest_dir(&md3) == "/" && md4.ok && manifest_dir(&md4) == ".";
+    if report(ok42, "dir-of") { passed += 1; } else { failed += 1; }
+
+    // 43. parse_file: real file on disk (written by this driver),
+    // plus a missing file.
+    match std::fs::create_dir_all("/tmp/ferra-manifest-test") {
+        Ok(()) => {},
+        Err(_e) => {},
+    }
+    match std::fs::write("/tmp/ferra-manifest-test/ferra.toml", "[package]\nname = \"file-pkg\"\nversion = \"2.3.4\"\n") {
+        Ok(()) => {},
+        Err(_e) => {},
+    }
+    let mf = manifest_parse_file("/tmp/ferra-manifest-test/ferra.toml");
+    let mf_missing = manifest_parse_file("/tmp/ferra-manifest-test/nope/ferra.toml");
+    let mvf = manifest_version(&mf);
+    let mut ok43 = mf.ok && manifest_name(&mf) == "file-pkg" && manifest_version_to_string(&mvf) == "2.3.4";
+    ok43 = ok43 && manifest_dir(&mf) == "/tmp/ferra-manifest-test";
+    ok43 = ok43 && !mf_missing.ok && mf_missing.err.contains("cannot read /tmp/ferra-manifest-test/nope/ferra.toml");
+    if report(ok43, "parse-file") { passed += 1; } else { failed += 1; }
+
+    println!("{} passed, {} failed", passed, failed);
+    if failed > 0 {
+        return 1;
+    }
+    return 0;
+}

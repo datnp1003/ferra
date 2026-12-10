@@ -9104,6 +9104,93 @@ impl FnLower {
                     IrTy::Result(Box::new(IrTy::Unit), Box::new(IrTy::String)),
                 ))
             }
+            "std::fs::create_dir_all" => {
+                // v2.0 port (P0): `std::fs::create_dir_all(path)` ->
+                // the `ferra_create_dir_all` helper (mkdir -p),
+                // returning a `Result<(), String>` box.
+                if args.len() != 1 {
+                    return err(format!(
+                        "`std::fs::create_dir_all` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (pt, pty) = self.lower_expr(&args[0])?;
+                match pty {
+                    IrTy::Str | IrTy::String => {}
+                    _ => {
+                        return err(format!(
+                            "`std::fs::create_dir_all` expects `&str`, found `{pty}`"
+                        ))
+                    }
+                }
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_create_dir_all".to_string(),
+                    args: vec![pt],
+                });
+                Ok((
+                    dest,
+                    IrTy::Result(Box::new(IrTy::Unit), Box::new(IrTy::String)),
+                ))
+            }
+            "std::fs::read_dir" => {
+                // v2.0 port (P0): `std::fs::read_dir(path)` -> the
+                // `ferra_read_dir` helper, returning a
+                // `Result<Vec<String>, String>` box.
+                if args.len() != 1 {
+                    return err(format!(
+                        "`std::fs::read_dir` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (pt, pty) = self.lower_expr(&args[0])?;
+                match pty {
+                    IrTy::Str | IrTy::String => {}
+                    _ => {
+                        return err(format!(
+                            "`std::fs::read_dir` expects `&str`, found `{pty}`"
+                        ))
+                    }
+                }
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_read_dir".to_string(),
+                    args: vec![pt],
+                });
+                Ok((
+                    dest,
+                    IrTy::Result(
+                        Box::new(IrTy::Vec(Box::new(IrTy::String))),
+                        Box::new(IrTy::String),
+                    ),
+                ))
+            }
+            "std::env::current_dir" => {
+                // v2.0 port (P0): `std::env::current_dir()` -> the
+                // `ferra_current_dir` helper, returning a
+                // `Result<String, String>` box.
+                if !args.is_empty() {
+                    return err(format!(
+                        "`std::env::current_dir` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_current_dir".to_string(),
+                    args: vec![],
+                });
+                Ok((
+                    dest,
+                    IrTy::Result(
+                        Box::new(IrTy::String),
+                        Box::new(IrTy::String),
+                    ),
+                ))
+            }
             "std::fs::read_to_string" => {
                 // Phase 7: `std::fs::read_to_string(path: &str)` ->
                 // `Result<String, String>` via the

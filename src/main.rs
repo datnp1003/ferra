@@ -50,6 +50,13 @@ fn print_help() {
     println!("        output: <stem>.exe). --emit-asm is not supported for");
     println!("        this target, and `ferra run` cannot execute a Windows");
     println!("        binary on a Linux host — run it on Windows or under Wine.");
+    println!("    ferra build <file.fer> --target macos-x86_64");
+    println!("        Cross-compile to a macOS Mach-O 64-bit executable");
+    println!("        (Intel only, default output: <stem>, no extension).");
+    println!("        --emit-asm is not supported for this target, and");
+    println!("        `ferra run` cannot execute a macOS binary on a Linux");
+    println!("        host — run it on an Intel Mac. Execution on macOS is");
+    println!("        not verified (structural only; see WINDOWS-MACOS.md §7.5).");
     println!("    ferra run <file.fer> [--emit-asm] [--dump-ir] [--output <path>] [-- <args...>]");
     println!("        Build and run, forwarding the program's stdout/stderr and");
     println!("        exit code. Arguments after `--` are passed to the program");
@@ -78,7 +85,8 @@ fn print_help() {
     println!("        Build the project found by walking up from the");
     println!("        current directory (or --manifest-path). Binaries");
     println!("        go to target/<bin-name> (target/<bin-name>.exe");
-    println!("        for windows-x86_64). With no -p, builds the root");
+    println!("        for windows-x86_64; bare <bin-name> for macos-x86_64).");
+    println!("        With no -p, builds the root");
     println!("        package; a virtual workspace needs -p <package>");
     println!("        or --workspace (build every binary member).");
     println!("        --locked requires ferra.lock to match exactly.");
@@ -196,6 +204,7 @@ enum Target {
     #[default]
     LinuxX86_64,
     WindowsX86_64,
+    MacOSX86_64,
 }
 
 impl Target {
@@ -203,14 +212,19 @@ impl Target {
         match s {
             "linux-x86_64" => Ok(Target::LinuxX86_64),
             "windows-x86_64" => Ok(Target::WindowsX86_64),
+            "macos-x86_64" => Ok(Target::MacOSX86_64),
             other => Err(format!(
-                "error: unknown target '{other}' (valid targets: linux-x86_64, windows-x86_64)"
+                "error: unknown target '{other}' (valid targets: linux-x86_64, windows-x86_64, macos-x86_64)"
             )),
         }
     }
 
     fn is_windows(self) -> bool {
         self == Target::WindowsX86_64
+    }
+
+    fn is_macos(self) -> bool {
+        self == Target::MacOSX86_64
     }
 }
 
@@ -419,8 +433,17 @@ fn build_program(
         // spawns no subprocess at all — no `as`, no `ld`, no libc
         // link. Windows cross-compiles from Linux: the same IR, a
         // PE32+ file instead of ELF (see WINDOWS-MACOS.md).
+        // macOS cross-compiles the same way: the same IR, a Mach-O
+        // file instead of ELF (see WINDOWS-MACOS.md §2.5/§4.5).
+        // The CodeDirectory identifier is the output file's stem.
         let bytes = if flags.target.is_windows() {
             elf::emit_windows(&ir_prog).map_err(|e| format!("error: codegen: {e}"))?
+        } else if flags.target.is_macos() {
+            let ident = output
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "ferra".to_string());
+            elf::emit_macos(&ir_prog, &ident).map_err(|e| format!("error: codegen: {e}"))?
         } else {
             elf::emit(&ir_prog).map_err(|e| format!("error: codegen: {e}"))?
         };
@@ -433,9 +456,9 @@ fn build_program(
         }
         return Ok(BuildResult { output });
     }
-    if flags.target.is_windows() {
+    if flags.target.is_windows() || flags.target.is_macos() {
         // The v0.1 assembly emitter is GNU `as` syntax for Linux
-        // only; there is no Windows assembly path.
+        // only; there is no Windows or macOS assembly path.
         return Err(
             "error: --emit-asm is only supported for the linux-x86_64 target".to_string(),
         );
@@ -899,6 +922,10 @@ fn run_one_package(
 ) -> ExitCode {
     if action == "run" && flags.target.is_windows() {
         eprintln!("error: cannot run a windows-x86_64 binary on this host; build it with `ferra build` and run it on Windows or under Wine");
+        return ExitCode::from(2);
+    }
+    if action == "run" && flags.target.is_macos() {
+        eprintln!("error: cannot run a macos-x86_64 binary on this host; build it and run it on an Intel Mac");
         return ExitCode::from(2);
     }
     let graph = match graph {
@@ -1659,6 +1686,11 @@ fn main() -> ExitCode {
             if action == "run" && flags.target.is_windows() {
                 // A Windows .exe cannot execute on this Linux host.
                 eprintln!("error: cannot run a windows-x86_64 binary on this host; build it with `ferra build` and run it on Windows or under Wine");
+                return ExitCode::from(2);
+            }
+            if action == "run" && flags.target.is_macos() {
+                // A macOS Mach-O binary cannot execute on this Linux host.
+                eprintln!("error: cannot run a macos-x86_64 binary on this host; build it and run it on an Intel Mac");
                 return ExitCode::from(2);
             }
             let prog = match parse_and_check(file) {
@@ -2623,6 +2655,45 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // v2.0 port (P0): `std::fs::create_dir_all` /
+    // `std::fs::read_dir` / `std::env::current_dir` work at
+    // runtime; the test runs the fixture with a temp dir as
+    // `args[1]` and checks the created tree afterwards. The
+    // cwd printed by the fixture must match this process's
+    // cwd (the test binary inherits cargo's cwd).
+    #[test]
+    fn e2e_fs_dirs() {
+        let dir = env::temp_dir().join(format!(
+            "ferra-e2e-{}-fs-dirs",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let prog = parse_and_check("tests/fs_dirs.fer").unwrap();
+        let flags = Flags {
+            output: Some(dir.join("prog").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let built = build_program(&prog, "tests/fs_dirs.fer", &flags).unwrap();
+        let output = run_built_args(
+            &built.output,
+            &[&dir.to_string_lossy()],
+        );
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let cwd = env::current_dir().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            stdout,
+            format!(
+                "mkdir ok\nmkdir again ok\nentries: 2\nhas hello.txt: true\nhas c: true\nmissing err: cannot read directory\nmkdir file err: cannot create directory\ncwd: {cwd}\n"
+            )
+        );
+        assert!(stderr.is_empty());
+        assert!(dir.join("a/b/c").is_dir());
+        assert_eq!(fs::read(dir.join("a/b/hello.txt")).unwrap(), b"hi".as_slice());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn e2e_fs_write() {
         // B0b: `std::fs::write` / `write_bytes` /
@@ -3155,8 +3226,11 @@ mod tests {
         let err = Target::parse("windows-arm64").unwrap_err();
         assert!(err.contains("unknown target"), "{err}");
         assert!(err.contains("windows-x86_64"), "{err}");
-        let err = Target::parse("macos-x86_64").unwrap_err();
+        // macOS parses now (see the macOS tests below); an
+        // unknown macOS triple still errors.
+        let err = Target::parse("macos-arm64").unwrap_err();
         assert!(err.contains("unknown target"), "{err}");
+        assert!(err.contains("macos-x86_64"), "{err}");
     }
 
     #[test]
@@ -3172,6 +3246,892 @@ mod tests {
         let err = build_program(&prog, "tests/fib.fer", &flags).unwrap_err();
         assert!(err.contains("--emit-asm"), "{err}");
         assert!(err.contains("linux-x86_64"), "{err}");
+    }
+
+    // macOS target (WINDOWS-MACOS.md §2.5/§4.5): structural
+    // Mach-O tests in Rust (no `otool` on the Linux host, and
+    // GNU objdump does not recognise Mach-O). No execution
+    // tests: there is no macOS runner on this host, so the
+    // fixtures below are structural only — never faked.
+
+    /// Build a fixture for `--target macos-x86_64`, returning
+    /// the temp dir (owned by the caller) and the emitted binary
+    /// (bare stem, no extension).
+    fn build_macos_fixture(fer_file: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        static MAC_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = MAC_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = env::temp_dir().join(format!(
+            "ferra-mac-{}-{}-{n}",
+            std::process::id(),
+            fer_file.replace(['/', '.'], "_")
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let prog = parse_and_check(fer_file).unwrap();
+        let out_path = dir.join("prog");
+        let flags = Flags {
+            output: Some(out_path.to_string_lossy().into_owned()),
+            target: Target::MacOSX86_64,
+            ..Default::default()
+        };
+        let built = build_program(&prog, fer_file, &flags).unwrap();
+        (dir, built.output)
+    }
+
+    /// The 21 libSystem imports WINDOWS-MACOS.md §4.5.1
+    /// promises, in the emitter's order (underscored, as they
+    /// appear in the lazy-bind stream and the symbol table).
+    const MAC_IMPORTS: [&str; 21] = [
+        "_chmod", "_close", "_exit", "_mmap", "_munmap", "_open",
+        "_pthread_attr_destroy", "_pthread_attr_init",
+        "_pthread_attr_setstacksize", "_pthread_cond_broadcast",
+        "_pthread_cond_init", "_pthread_cond_signal",
+        "_pthread_cond_wait", "_pthread_create", "_pthread_exit",
+        "_pthread_join", "_pthread_mutex_init",
+        "_pthread_mutex_lock", "_pthread_mutex_unlock", "_read",
+        "_write",
+    ];
+
+    #[derive(Debug)]
+    struct MachoSection {
+        name: String,
+        seg: String,
+        addr: u64,
+        size: u64,
+        offset: u64,
+        align: u32,
+        flags: u32,
+        reserved1: u32,
+        reserved2: u32,
+    }
+
+    #[derive(Debug)]
+    struct MachoSegment {
+        name: String,
+        vmaddr: u64,
+        vmsize: u64,
+        fileoff: u64,
+        filesize: u64,
+        maxprot: u32,
+        initprot: u32,
+        sections: Vec<MachoSection>,
+    }
+
+    /// A parsed Mach-O 64-bit file: header, load commands,
+    /// segments/sections, dyld info, symtab and code signature.
+    /// Enough of the format to check the emitter's contract
+    /// (WINDOWS-MACOS.md §2.5) without external tools.
+    #[derive(Debug)]
+    struct Macho {
+        bytes: Vec<u8>,
+        cputype: u32,
+        cpusubtype: u32,
+        filetype: u32,
+        ncmds: u32,
+        sizeofcmds: u32,
+        flags: u32,
+        /// Load commands in file order: (cmd, file offset).
+        cmds: Vec<(u32, usize)>,
+        segments: Vec<MachoSegment>,
+        rebase_off: u32,
+        rebase_size: u32,
+        bind_off: u32,
+        bind_size: u32,
+        weak_off: u32,
+        weak_size: u32,
+        lazy_off: u32,
+        lazy_size: u32,
+        export_off: u32,
+        export_size: u32,
+        symoff: u32,
+        nsyms: u32,
+        stroff: u32,
+        strsize: u32,
+        iextdefsym: u32,
+        nextdefsym: u32,
+        iundefsym: u32,
+        nundefsym: u32,
+        indirect_off: u32,
+        nindirect: u32,
+        entryoff: u64,
+        stacksize: u64,
+        min_version: u32,
+        sdk: u32,
+        sig_off: u32,
+        sig_size: u32,
+        dylinker: String,
+        dylib: String,
+    }
+
+    fn le32(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+    }
+
+    fn le64(b: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+    }
+
+    fn read_uleb(b: &[u8], pos: &mut usize) -> u64 {
+        let mut v = 0u64;
+        let mut shift = 0;
+        loop {
+            let byte = b[*pos];
+            *pos += 1;
+            v |= ((byte & 0x7F) as u64) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        v
+    }
+
+    fn read_sleb(b: &[u8], pos: &mut usize) -> i64 {
+        let mut v = 0i64;
+        let mut shift = 0;
+        loop {
+            let byte = b[*pos];
+            *pos += 1;
+            v |= ((byte & 0x7F) as i64) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                if byte & 0x40 != 0 {
+                    v |= -1i64 << shift;
+                }
+                break;
+            }
+        }
+        v
+    }
+
+    /// Decode a dyld bind/lazy-bind stream into one entry per
+    /// `DO_BIND`: (segment, offset, dylib ordinal, symbol name,
+    /// block start offset in the stream). A DONE opcode ends
+    /// one block; the lazy-bind stream has one block per import,
+    /// so decoding continues to the end of the slice.
+    fn decode_bind_stream(b: &[u8]) -> Vec<(u32, u64, u32, String, usize)> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        let (mut seg, mut off, mut ord, mut sym) = (0u32, 0u64, 0u32, String::new());
+        let mut block_start = 0usize;
+        let mut at_block_start = true;
+        while pos < b.len() {
+            if at_block_start {
+                block_start = pos;
+                at_block_start = false;
+            }
+            let op = b[pos];
+            pos += 1;
+            let imm = op & 0x0F;
+            match op & 0xF0 {
+                0x00 => at_block_start = true, // DONE: end of this block
+                0x10 => ord = imm as u32, // SET_DYLIB_ORDINAL_IMM
+                0x20 => ord = read_uleb(b, &mut pos) as u32,
+                0x30 => ord = imm as u32, // SET_DYLIB_SPECIAL_IMM
+                0x40 => {
+                    // SET_SYMBOL_TRAILING_FLAGS_IMM
+                    let end = b[pos..].iter().position(|&c| c == 0).unwrap();
+                    sym = String::from_utf8(b[pos..pos + end].to_vec()).unwrap();
+                    pos += end + 1;
+                }
+                0x50 => {} // SET_TYPE_IMM
+                0x60 => {
+                    let _ = read_sleb(b, &mut pos);
+                } // SET_ADDEND_SLEB
+                0x70 => {
+                    // SET_SEGMENT_AND_OFFSET_ULEB
+                    seg = read_uleb(b, &mut pos) as u32;
+                    off = read_uleb(b, &mut pos);
+                }
+                0x80 => off += read_uleb(b, &mut pos), // ADD_ADDR_ULEB
+                0x90 => {
+                    out.push((seg, off, ord, sym.clone(), block_start));
+                    off += 8;
+                } // DO_BIND
+                0xA0 => {
+                    out.push((seg, off, ord, sym.clone(), block_start));
+                    off += read_uleb(b, &mut pos) + 8;
+                } // DO_BIND_ADD_ADDR_ULEB
+                0xB0 => {
+                    out.push((seg, off, ord, sym.clone(), block_start));
+                    off += (imm as u64) * 8 + 8;
+                } // DO_BIND_ADD_ADDR_IMM_SCALED
+                0xC0 => {
+                    let count = read_uleb(b, &mut pos);
+                    let skip = read_uleb(b, &mut pos);
+                    for _ in 0..count {
+                        out.push((seg, off, ord, sym.clone(), block_start));
+                        off += skip + 8;
+                    }
+                } // DO_BIND_ULEB_TIMES_SKIPPING_ULEB
+                _ => panic!("unknown bind opcode {op:#x}"),
+            }
+        }
+        out
+    }
+
+    /// Decode a dyld rebase stream into one (segment, offset)
+    /// per rebased slot, in stream order.
+    fn decode_rebase_stream(b: &[u8]) -> Vec<(u32, u64)> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        let (mut seg, mut off) = (0u32, 0u64);
+        while pos < b.len() {
+            let op = b[pos];
+            pos += 1;
+            let imm = op & 0x0F;
+            match op & 0xF0 {
+                0x00 => {} // DONE
+                0x10 => {} // SET_TYPE_IMM
+                0x20 => {
+                    // SET_SEGMENT_AND_OFFSET_ULEB
+                    seg = read_uleb(b, &mut pos) as u32;
+                    off = read_uleb(b, &mut pos);
+                }
+                0x30 => off += read_uleb(b, &mut pos), // ADD_ADDR_ULEB
+                0x40 => off += (imm as u64) * 8,       // ADD_ADDR_IMM_SCALED
+                0x50 => {
+                    for _ in 0..imm {
+                        out.push((seg, off));
+                        off += 8;
+                    }
+                } // DO_REBASE_IMM_TIMES
+                0x60 => {
+                    let n = read_uleb(b, &mut pos);
+                    for _ in 0..n {
+                        out.push((seg, off));
+                        off += 8;
+                    }
+                } // DO_REBASE_ULEB_TIMES
+                0x70 => {
+                    out.push((seg, off));
+                    off += read_uleb(b, &mut pos) + 8;
+                } // DO_REBASE_ADD_ADDR_ULEB
+                0x80 => {
+                    let n = read_uleb(b, &mut pos);
+                    let skip = read_uleb(b, &mut pos);
+                    for _ in 0..n {
+                        out.push((seg, off));
+                        off += skip + 8;
+                    }
+                } // DO_REBASE_ULEB_TIMES_SKIPPING_ULEB
+                _ => panic!("unknown rebase opcode {op:#x}"),
+            }
+        }
+        out
+    }
+
+    /// Decode an export trie into (name, flags, address) per
+    /// exported symbol.
+    fn decode_export_trie(b: &[u8]) -> Vec<(String, u64, u64)> {
+        fn walk(b: &[u8], off: usize, prefix: &str, out: &mut Vec<(String, u64, u64)>) {
+            let mut pos = off;
+            let term_size = read_uleb(b, &mut pos) as usize;
+            if term_size > 0 {
+                let flags = read_uleb(b, &mut pos);
+                let addr = read_uleb(b, &mut pos);
+                out.push((prefix.to_string(), flags, addr));
+            }
+            let nchildren = b[pos] as usize;
+            pos += 1;
+            for _ in 0..nchildren {
+                let end = b[pos..].iter().position(|&c| c == 0).unwrap();
+                let edge = std::str::from_utf8(&b[pos..pos + end]).unwrap();
+                pos += end + 1;
+                let child_off = read_uleb(b, &mut pos) as usize;
+                let mut name = prefix.to_string();
+                name.push_str(edge);
+                walk(b, child_off, &name, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(b, 0, "", &mut out);
+        out
+    }
+
+    impl Macho {
+        fn u32_at(&self, off: usize) -> u32 {
+            u32::from_le_bytes(self.bytes[off..off + 4].try_into().unwrap())
+        }
+
+        fn u64_at(&self, off: usize) -> u64 {
+            u64::from_le_bytes(self.bytes[off..off + 8].try_into().unwrap())
+        }
+
+        fn cstr_at(&self, off: usize) -> String {
+            let end = self.bytes[off..]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap();
+            String::from_utf8(self.bytes[off..off + end].to_vec()).unwrap()
+        }
+
+        fn segment(&self, name: &str) -> &MachoSegment {
+            self.segments
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("segment {name} missing"))
+        }
+
+        fn section(&self, name: &str) -> &MachoSection {
+            self.segments
+                .iter()
+                .flat_map(|s| &s.sections)
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("section {name} missing"))
+        }
+
+        /// The dyld-info stream slices, in file order.
+        fn rebase_bytes(&self) -> &[u8] {
+            &self.bytes[self.rebase_off as usize..(self.rebase_off + self.rebase_size) as usize]
+        }
+
+        fn bind_bytes(&self) -> &[u8] {
+            &self.bytes[self.bind_off as usize..(self.bind_off + self.bind_size) as usize]
+        }
+
+        fn weak_bytes(&self) -> &[u8] {
+            &self.bytes[self.weak_off as usize..(self.weak_off + self.weak_size) as usize]
+        }
+
+        fn lazy_bytes(&self) -> &[u8] {
+            &self.bytes[self.lazy_off as usize..(self.lazy_off + self.lazy_size) as usize]
+        }
+
+        fn export_bytes(&self) -> &[u8] {
+            &self.bytes[self.export_off as usize..(self.export_off + self.export_size) as usize]
+        }
+
+        /// Symbol table entries: (name, n_type, n_sect, n_desc,
+        /// n_value).
+        fn symtab(&self) -> Vec<(String, u8, u8, u16, u64)> {
+            let mut out = Vec::new();
+            for i in 0..self.nsyms as usize {
+                let at = self.symoff as usize + i * 16;
+                let strx = self.u32_at(at);
+                let n_type = self.bytes[at + 4];
+                let n_sect = self.bytes[at + 5];
+                let n_desc = u16::from_le_bytes(
+                    self.bytes[at + 6..at + 8].try_into().unwrap(),
+                );
+                let n_value = self.u64_at(at + 8);
+                let name = if strx == 0 {
+                    String::new()
+                } else {
+                    self.cstr_at((self.stroff + strx) as usize)
+                };
+                out.push((name, n_type, n_sect, n_desc, n_value));
+            }
+            out
+        }
+
+        fn indirect(&self) -> Vec<u32> {
+            (0..self.nindirect as usize)
+                .map(|i| self.u32_at(self.indirect_off as usize + i * 4))
+                .collect()
+        }
+
+        /// Code signature: (superblob magic, superblob length,
+        /// count, index type, index offset, CodeDirectory magic,
+        /// length, version, flags, hash offset, ident offset,
+        /// nSpecialSlots, nCodeSlots, codeLimit, hashSize,
+        /// hashType, pageSize, identifier). All signature fields
+        /// are big-endian; the page hashes are recomputed with
+        /// the emitter's SHA-256 and compared by the caller.
+        fn signature(&self) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, String) {
+            let be = |off: usize| u32::from_be_bytes(self.bytes[off..off + 4].try_into().unwrap());
+            let sig = self.sig_off as usize;
+            let super_magic = be(sig);
+            let super_len = be(sig + 4);
+            let count = be(sig + 8);
+            let idx_type = be(sig + 12);
+            let idx_off = be(sig + 16);
+            let cd = sig + idx_off as usize;
+            let cd_magic = be(cd);
+            let cd_len = be(cd + 4);
+            let cd_version = be(cd + 8);
+            let cd_flags = be(cd + 12);
+            let hash_off = be(cd + 16);
+            let ident_off = be(cd + 20);
+            let n_special = be(cd + 24);
+            let n_slots = be(cd + 28);
+            let code_limit = be(cd + 32);
+            let hash_size = self.bytes[cd + 36] as u32;
+            let hash_type = self.bytes[cd + 37] as u32;
+            let page_size = self.bytes[cd + 39] as u32;
+            let ident = self.cstr_at(cd + ident_off as usize);
+            (
+                super_magic, super_len, count, idx_type, idx_off, cd_magic, cd_len, cd_version,
+                cd_flags, hash_off, ident_off, n_special, n_slots, code_limit, hash_size,
+                hash_type, page_size, ident,
+            )
+        }
+
+        /// Recompute every CodeDirectory page hash and compare
+        /// it with the stored hash (SHA-256 over each 4096-byte
+        /// page of `[0..codeLimit)`).
+        fn verify_code_hashes(&self) {
+            let (_, _, _, _, idx_off, _, _, _, _, hash_off, _, _, n_slots, code_limit, _, _, _, _) =
+                self.signature();
+            let sig = self.sig_off as usize;
+            let cd = sig + idx_off as usize; // the single CodeDirectory
+            for p in 0..n_slots as usize {
+                let start = p * 4096;
+                let end = (start + 4096).min(code_limit as usize);
+                let want = crate::elf::sha256(&self.bytes[start..end]);
+                let got = &self.bytes[cd + hash_off as usize + p * 32..cd + hash_off as usize + (p + 1) * 32];
+                assert_eq!(got, want.as_slice(), "CodeDirectory hash mismatch on page {p}");
+            }
+        }
+    }
+
+    /// Parse a Mach-O 64-bit file in Rust (no `otool`): header
+    /// + load commands + segments/sections + dyld info + symtab.
+    /// Asserts the fixed header the emitter promises — MH_MAGIC_64,
+    /// x86-64, MH_EXECUTE, 12 load commands.
+    fn parse_macho(path: &Path) -> Macho {
+        let b = fs::read(path).unwrap();
+        assert!(b.len() > 32, "Mach-O file too small");
+        assert_eq!(le32(&b, 0), 0xFEEDFACF, "magic is not MH_MAGIC_64");
+        let cputype = le32(&b, 4);
+        assert_eq!(cputype, 0x01000007, "cputype is not CPU_TYPE_X86_64");
+        let cpusubtype = le32(&b, 8);
+        let filetype = le32(&b, 12);
+        assert_eq!(filetype, 2, "filetype is not MH_EXECUTE");
+        let ncmds = le32(&b, 16);
+        let sizeofcmds = le32(&b, 20);
+        let flags = le32(&b, 24);
+        let mut m = Macho {
+            bytes: b,
+            cputype,
+            cpusubtype,
+            filetype,
+            ncmds,
+            sizeofcmds,
+            flags,
+            cmds: Vec::new(),
+            segments: Vec::new(),
+            rebase_off: 0,
+            rebase_size: 0,
+            bind_off: 0,
+            bind_size: 0,
+            weak_off: 0,
+            weak_size: 0,
+            lazy_off: 0,
+            lazy_size: 0,
+            export_off: 0,
+            export_size: 0,
+            symoff: 0,
+            nsyms: 0,
+            stroff: 0,
+            strsize: 0,
+            iextdefsym: 0,
+            nextdefsym: 0,
+            iundefsym: 0,
+            nundefsym: 0,
+            indirect_off: 0,
+            nindirect: 0,
+            entryoff: 0,
+            stacksize: 0,
+            min_version: 0,
+            sdk: 0,
+            sig_off: 0,
+            sig_size: 0,
+            dylinker: String::new(),
+            dylib: String::new(),
+        };
+        let mut off = 32usize;
+        for _ in 0..ncmds as usize {
+            let cmd = m.u32_at(off);
+            let size = m.u32_at(off + 4) as usize;
+            m.cmds.push((cmd, off));
+            match cmd {
+                0x19 => {
+                    // LC_SEGMENT_64
+                    let name = m.cstr_at(off + 8);
+                    let vmaddr = m.u64_at(off + 24);
+                    let vmsize = m.u64_at(off + 32);
+                    let fileoff = m.u64_at(off + 40);
+                    let filesize = m.u64_at(off + 48);
+                    let maxprot = m.u32_at(off + 56);
+                    let initprot = m.u32_at(off + 60);
+                    let nsects = m.u32_at(off + 64) as usize;
+                    let mut sections = Vec::new();
+                    for j in 0..nsects {
+                        let s = off + 72 + j * 80;
+                        let sectname = m.cstr_at(s);
+                        let segname = m.cstr_at(s + 16);
+                        sections.push(MachoSection {
+                            name: sectname,
+                            seg: segname,
+                            addr: m.u64_at(s + 32),
+                            size: m.u64_at(s + 40),
+                            // `offset` is a u32 in section_64 (the
+                            // next u32 is `align`, which a u64
+                            // read would fold into the high bits).
+                            offset: m.u32_at(s + 48) as u64,
+                            align: m.u32_at(s + 52),
+                            flags: m.u32_at(s + 64),
+                            reserved1: m.u32_at(s + 68),
+                            reserved2: m.u32_at(s + 72),
+                        });
+                    }
+                    m.segments.push(MachoSegment {
+                        name,
+                        vmaddr,
+                        vmsize,
+                        fileoff,
+                        filesize,
+                        maxprot,
+                        initprot,
+                        sections,
+                    });
+                }
+                0x80000022 => {
+                    // LC_DYLD_INFO_ONLY
+                    m.rebase_off = m.u32_at(off + 8);
+                    m.rebase_size = m.u32_at(off + 12);
+                    m.bind_off = m.u32_at(off + 16);
+                    m.bind_size = m.u32_at(off + 20);
+                    m.weak_off = m.u32_at(off + 24);
+                    m.weak_size = m.u32_at(off + 28);
+                    m.lazy_off = m.u32_at(off + 32);
+                    m.lazy_size = m.u32_at(off + 36);
+                    m.export_off = m.u32_at(off + 40);
+                    m.export_size = m.u32_at(off + 44);
+                }
+                0x2 => {
+                    // LC_SYMTAB
+                    m.symoff = m.u32_at(off + 8);
+                    m.nsyms = m.u32_at(off + 12);
+                    m.stroff = m.u32_at(off + 16);
+                    m.strsize = m.u32_at(off + 20);
+                }
+                0xb => {
+                    // LC_DYSYMTAB
+                    m.iextdefsym = m.u32_at(off + 16);
+                    m.nextdefsym = m.u32_at(off + 20);
+                    m.iundefsym = m.u32_at(off + 24);
+                    m.nundefsym = m.u32_at(off + 28);
+                    m.indirect_off = m.u32_at(off + 56);
+                    m.nindirect = m.u32_at(off + 60);
+                }
+                0xe => {
+                    // LC_LOAD_DYLINKER
+                    let name_off = m.u32_at(off + 8) as usize;
+                    m.dylinker = m.cstr_at(off + name_off);
+                }
+                0xc => {
+                    // LC_LOAD_DYLIB
+                    let name_off = m.u32_at(off + 8) as usize;
+                    m.dylib = m.cstr_at(off + name_off);
+                }
+                0x24 => {
+                    // LC_VERSION_MIN_MACOSX
+                    m.min_version = m.u32_at(off + 8);
+                    m.sdk = m.u32_at(off + 12);
+                }
+                0x80000028 => {
+                    // LC_MAIN
+                    m.entryoff = m.u64_at(off + 8);
+                    m.stacksize = m.u64_at(off + 16);
+                }
+                0x1d => {
+                    // LC_CODE_SIGNATURE
+                    m.sig_off = m.u32_at(off + 8);
+                    m.sig_size = m.u32_at(off + 12);
+                }
+                _ => {}
+            }
+            off += size;
+        }
+        m
+    }
+
+    #[test]
+    fn mac_macho_headers_parse() {
+        // Structural gate: the fib Mach-O must be a valid
+        // MH_EXECUTE with the load commands WINDOWS-MACOS.md
+        // §2.5.2 promises, in order.
+        let (dir, bin) = build_macos_fixture("tests/fib.fer");
+        let m = parse_macho(&bin);
+        assert_eq!(m.cpusubtype, 3, "cpusubtype is not CPU_SUBTYPE_X86_64_ALL");
+        assert_eq!(m.ncmds, 12, "expected 12 load commands");
+        assert_eq!(m.sizeofcmds, 1144, "sizeofcmds");
+        assert_eq!(m.flags, 0x200085, "MH_NOUNDEFS|MH_DYLDLINK|MH_TWOLEVEL|MH_PIE");
+        let cmds: Vec<u32> = m.cmds.iter().map(|(c, _)| *c).collect();
+        assert_eq!(
+            cmds,
+            [
+                0x19, 0x19, 0x19, 0x19, // __PAGEZERO __TEXT __DATA __LINKEDIT
+                0x80000022, // LC_DYLD_INFO_ONLY
+                0x2,        // LC_SYMTAB
+                0xb,        // LC_DYSYMTAB
+                0xe,        // LC_LOAD_DYLINKER
+                0xc,        // LC_LOAD_DYLIB
+                0x24,       // LC_VERSION_MIN_MACOSX
+                0x80000028, // LC_MAIN
+                0x1d,       // LC_CODE_SIGNATURE
+            ],
+            "load command set/order: {cmds:#x?}"
+        );
+        // No chained fixups, no build version, no UUID.
+        assert!(!cmds.contains(&0x34), "unexpected LC_DYLD_CHAINED_FIXUPS");
+        assert!(!cmds.contains(&0x32), "unexpected LC_BUILD_VERSION");
+        assert!(!cmds.contains(&0x1B), "unexpected LC_UUID");
+        // Segments.
+        let text = m.segment("__TEXT");
+        assert_eq!(text.vmaddr, 0x100000000, "__TEXT vmaddr");
+        assert_eq!(text.maxprot, 5, "__TEXT maxprot");
+        assert_eq!(text.initprot, 5, "__TEXT initprot");
+        let data = m.segment("__DATA");
+        assert_eq!(data.maxprot, 3, "__DATA maxprot");
+        assert_eq!(data.initprot, 3, "__DATA initprot");
+        assert_eq!(data.filesize, 0x1000, "__DATA filesize");
+        let linkedit = m.segment("__LINKEDIT");
+        assert_eq!(linkedit.maxprot, 7, "__LINKEDIT maxprot");
+        assert_eq!(linkedit.initprot, 1, "__LINKEDIT initprot");
+        let pagezero = m.segment("__PAGEZERO");
+        assert_eq!(pagezero.vmsize, 0x100000000, "__PAGEZERO size");
+        // Sections.
+        let text_sect = m.section("__text");
+        assert_eq!(text_sect.addr, 0x100000000 + 0x1000, "__text addr");
+        assert_eq!(text_sect.offset, 0x1000, "__text file offset");
+        let stubs = m.section("__stubs");
+        assert_eq!(stubs.size, 21 * 6, "__stubs size");
+        assert_eq!(stubs.reserved1, 6, "__stubs reserved1 (stub size)");
+        assert_eq!(stubs.reserved2, 21, "__stubs reserved2 (stub count)");
+        let helper = m.section("__stub_helper");
+        assert_eq!(helper.size, 15 + 21 * 10, "__stub_helper size");
+        let la = m.section("__la_symbol_ptr");
+        assert_eq!(la.size, 21 * 8, "__la_symbol_ptr size");
+        assert_eq!(la.reserved1, 21, "__la_symbol_ptr reserved1");
+        let got = m.section("__got");
+        assert_eq!(got.size, 8, "__got size");
+        assert_eq!(got.reserved1, 42, "__got reserved1 (indirect index)");
+        let data_sect = m.section("__data");
+        assert_eq!(data_sect.size, 56, "__data size (cache word + 6 quads)");
+        // LC_MAIN: entry is the first byte of __text.
+        assert_eq!(m.entryoff, 0x1000, "LC_MAIN entryoff");
+        assert_eq!(m.stacksize, 0, "LC_MAIN stacksize");
+        assert!(
+            m.entryoff >= text_sect.offset
+                && m.entryoff < text_sect.offset + text_sect.size,
+            "entryoff is not inside __text"
+        );
+        // The entry shim starts with `push %rbp` (the rsp%16==8
+        // fix, WINDOWS-MACOS.md §4.6), then `mov %rdi, %rax`.
+        assert_eq!(&m.bytes[0x1000..0x1004], &[0x55, 0x48, 0x89, 0xF8]);
+        // Minimum OS + loader.
+        assert_eq!(m.min_version, 0x000A0D00, "LC_VERSION_MIN_MACOSX 10.13");
+        assert_eq!(m.sdk, 0, "LC_VERSION_MIN_MACOSX sdk");
+        assert_eq!(m.dylinker, "/usr/lib/dyld", "LC_LOAD_DYLINKER");
+        assert_eq!(m.dylib, "/usr/lib/libSystem.B.dylib", "LC_LOAD_DYLIB");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mac_imports_exact() {
+        // The dyld-info streams must list exactly the §4.5
+        // imports — no more, no fewer, in the emitter's order.
+        let (dir, bin) = build_macos_fixture("tests/fib.fer");
+        let m = parse_macho(&bin);
+        // Lazy bind: one block per import, in order.
+        let lazy = decode_bind_stream(m.lazy_bytes());
+        assert_eq!(lazy.len(), 21, "lazy-bind entries: {lazy:?}");
+        for (i, (seg, off, ord, name, _)) in lazy.iter().enumerate() {
+            assert_eq!(*seg, 2, "lazy-bind segment for {name}");
+            assert_eq!(*off, 56 + (i * 8) as u64, "lazy-bind offset for {name}");
+            assert_eq!(*ord, 1, "lazy-bind ordinal for {name}");
+            assert_eq!(*name, MAC_IMPORTS[i], "lazy-bind name at {i}");
+        }
+        // Bind: exactly one entry — `dyld_stub_binder` (no
+        // underscore) into the `__got` slot, ordinal 1.
+        let bind = decode_bind_stream(m.bind_bytes());
+        assert_eq!(bind, [(2, 224, 1, "dyld_stub_binder".to_string(), 0)], "bind stream: {bind:?}");
+        // Weak bind: empty (DONE only).
+        assert_eq!(m.weak_bytes(), &[0x00], "weak-bind stream");
+        // Rebase: exactly the 21 lazy-pointer slots.
+        let rebase = decode_rebase_stream(m.rebase_bytes());
+        assert_eq!(rebase.len(), 21, "rebase entries: {rebase:?}");
+        for (i, (seg, off)) in rebase.iter().enumerate() {
+            assert_eq!((*seg, *off), (2, 56 + (i * 8) as u64), "rebase slot {i}");
+        }
+        // Export trie: exactly `_main`.
+        let exports = decode_export_trie(m.export_bytes());
+        assert_eq!(exports.len(), 1, "export trie: {exports:?}");
+        assert_eq!(exports[0].0, "_main");
+        assert_eq!(exports[0].1, 0, "export flags (KIND_REGULAR)");
+        // Symtab: 1 defined + 22 undefined.
+        let syms = m.symtab();
+        assert_eq!(syms.len(), 23, "symtab entries: {syms:?}");
+        assert_eq!(m.iextdefsym, 0, "iextdefsym");
+        assert_eq!(m.nextdefsym, 1, "nextdefsym");
+        assert_eq!(m.iundefsym, 1, "iundefsym");
+        assert_eq!(m.nundefsym, 22, "nundefsym");
+        let (name, n_type, n_sect, n_desc, n_value) = &syms[0];
+        assert_eq!(name, "_main");
+        assert_eq!(*n_type, 0x0F, "_main n_type (N_SECT|N_EXT)");
+        assert_eq!(*n_sect, 1, "_main n_sect (__text)");
+        assert_eq!(*n_desc, 0, "_main n_desc");
+        assert_eq!(*n_value, exports[0].2, "_main address matches the export trie");
+        for (i, (name, n_type, n_sect, n_desc, n_value)) in syms[1..22].iter().enumerate() {
+            assert_eq!(*name, MAC_IMPORTS[i], "undefined symbol {i}");
+            assert_eq!(*n_type, 0x01, "{name} n_type (N_UNDF|N_EXT)");
+            assert_eq!(*n_sect, 0, "{name} n_sect");
+            assert_eq!(*n_desc, (1 << 8) | 0x01, "{name} n_desc (ordinal 1, UNDEFINED_LAZY)");
+            assert_eq!(*n_value, 0, "{name} n_value");
+        }
+        let (name, n_type, _, n_desc, _) = &syms[22];
+        assert_eq!(name, "dyld_stub_binder");
+        assert_eq!(*n_type, 0x01, "dyld_stub_binder n_type");
+        assert_eq!(*n_desc, (1 << 8) | 0x00, "dyld_stub_binder n_desc (ordinal 1, UNDEFINED_NON_LAZY)");
+        // Indirect symbol table: stubs, then lazy pointers, then __got.
+        let mut want: Vec<u32> = (1..=21).collect();
+        want.extend(1..=21);
+        want.push(22);
+        assert_eq!(m.indirect(), want, "indirect symbol table");
+        assert_eq!(m.nindirect, 43, "nindirect");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mac_code_signature_hashes() {
+        // The ad-hoc signature (WINDOWS-MACOS.md §2.5.6): a
+        // SuperBlob with one CodeDirectory, SHA-256 page hashes
+        // recomputed over [0..codeLimit), identifier = the
+        // output file's stem ("prog" for the fixture).
+        let (dir, bin) = build_macos_fixture("tests/fib.fer");
+        let m = parse_macho(&bin);
+        let (
+            super_magic, super_len, count, idx_type, idx_off, cd_magic, cd_len, cd_version,
+            cd_flags, _hash_off, _ident_off, n_special, n_slots, code_limit, hash_size,
+            hash_type, page_size, ident,
+        ) = m.signature();
+        assert_eq!(super_magic, 0xFADE0CC0, "SuperBlob magic");
+        assert_eq!(super_len, m.sig_size, "SuperBlob length");
+        assert_eq!(count, 1, "SuperBlob count");
+        assert_eq!(idx_type, 0, "SuperBlob index type (CSSLOT_CODEDIRECTORY)");
+        assert_eq!(idx_off, 20, "SuperBlob index offset");
+        assert_eq!(cd_magic, 0xFADE0C02, "CodeDirectory magic");
+        assert_eq!(cd_len as usize, 52 + 32 * n_slots as usize + ident.len() + 1, "CodeDirectory length");
+        assert_eq!(cd_version, 0x20200, "CodeDirectory version");
+        assert_eq!(cd_flags, 0x2, "CodeDirectory flags (CS_ADHOC)");
+        assert_eq!(n_special, 0, "nSpecialSlots");
+        assert_eq!(code_limit, m.sig_off, "codeLimit == signature offset");
+        assert_eq!(hash_size, 32, "hashSize");
+        assert_eq!(hash_type, 2, "hashType (SHA-256)");
+        assert_eq!(page_size, 12, "pageSize (4096)");
+        assert_eq!(ident, "prog", "CodeDirectory identifier (output stem)");
+        assert!(n_slots > 0, "nCodeSlots");
+        m.verify_code_hashes();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mac_stub_helper_bytes() {
+        // The lazy-binding machinery (§2.5.4): 6-byte stubs
+        // jumping through the lazy pointers, the 15-byte shared
+        // stub-helper header, 10-byte entries pushing the
+        // lazy-bind offset and jumping back to the header, the
+        // lazy pointers initialised to the helper entries, and
+        // the `__got` slot zero (dyld binds it at load time).
+        let (dir, bin) = build_macos_fixture("tests/fib.fer");
+        let m = parse_macho(&bin);
+        let stubs = m.section("__stubs");
+        let helper = m.section("__stub_helper");
+        let la = m.section("__la_symbol_ptr");
+        let got = m.section("__got");
+        let data = m.section("__data");
+        // The lazy-bind blocks, in import order: each entry's
+        // block-start offset is the value its stub-helper entry
+        // must push.
+        let lazy = decode_bind_stream(m.lazy_bytes());
+        assert_eq!(lazy.len(), 21, "lazy-bind entries");
+        for i in 0..21 {
+            // Stub: `jmp *slot(%rip)`; the target is the slot.
+            let sat = stubs.offset as usize + i * 6;
+            assert_eq!(&m.bytes[sat..sat + 2], &[0xFF, 0x25], "stub {i} opcode");
+            let rel = i32::from_le_bytes(m.bytes[sat + 2..sat + 6].try_into().unwrap()) as i64;
+            let target = stubs.addr as i64 + (i * 6) as i64 + 6 + rel;
+            assert_eq!(target, la.addr as i64 + (i * 8) as i64, "stub {i} target");
+            // Helper entry: `push $lazy_bind_offset; jmp header`.
+            let hat = helper.offset as usize + 15 + i * 10;
+            assert_eq!(m.bytes[hat], 0x68, "helper entry {i} push opcode");
+            let pushed = u32::from_le_bytes(m.bytes[hat + 1..hat + 5].try_into().unwrap());
+            assert_eq!(pushed as usize, lazy[i].4, "helper entry {i} pushed offset");
+            assert_eq!(m.bytes[hat + 5], 0xE9, "helper entry {i} jmp opcode");
+            let rel = i32::from_le_bytes(m.bytes[hat + 6..hat + 10].try_into().unwrap()) as i64;
+            let target = helper.addr as i64 + 15 + (i * 10) as i64 + 10 + rel;
+            assert_eq!(target, helper.addr as i64, "helper entry {i} jmp target");
+            // Lazy pointer: initialised to its helper entry.
+            let slot = m.u64_at(la.offset as usize + i * 8);
+            assert_eq!(slot, helper.addr + 15 + (i * 10) as u64, "la_ptr slot {i}");
+        }
+        // Header: `lea imageLoaderCache(%rip), %r11` (the cache
+        // word is the first quad of __data), `push %r11`,
+        // `jmp *__got_slot(%rip)`.
+        let h = helper.offset as usize;
+        assert_eq!(&m.bytes[h..h + 3], &[0x4C, 0x8D, 0x1D], "header lea opcode");
+        let rel = i32::from_le_bytes(m.bytes[h + 3..h + 7].try_into().unwrap()) as i64;
+        assert_eq!(helper.addr as i64 + 7 + rel, data.addr as i64, "header lea target (cache word)");
+        assert_eq!(&m.bytes[h + 7..h + 9], &[0x41, 0x53], "header push %r11");
+        assert_eq!(&m.bytes[h + 9..h + 11], &[0xFF, 0x25], "header jmp opcode");
+        let rel = i32::from_le_bytes(m.bytes[h + 11..h + 15].try_into().unwrap()) as i64;
+        assert_eq!(helper.addr as i64 + 15 + rel, got.addr as i64, "header jmp target (__got)");
+        // The __got slot is zero (dyld binds dyld_stub_binder
+        // there at load time) and the cache word is zero.
+        assert_eq!(m.u64_at(got.offset as usize), 0, "__got slot");
+        assert_eq!(m.u64_at(data.offset as usize), 0, "image-loader-cache word");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mac_structural_fixtures() {
+        // Every runtime feature cross-compiles to a valid
+        // Mach-O: hello, wc, threads (spawn + mutex) and
+        // channels (mpsc + pipeline). Structural only — no
+        // execution on this host.
+        for f in [
+            "examples/hello.fer",
+            "examples/wc.fer",
+            "tests/threads_spawn.fer",
+            "tests/threads_mutex.fer",
+            "tests/channels_mpsc.fer",
+            "tests/channels_pipeline.fer",
+        ] {
+            let (dir, bin) = build_macos_fixture(f);
+            let m = parse_macho(&bin);
+            assert_eq!(m.filetype, 2, "{f}: filetype is not MH_EXECUTE");
+            assert_eq!(m.ncmds, 12, "{f}: load commands");
+            assert_eq!(m.min_version, 0x000A0D00, "{f}: minimum OS");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn mac_emit_asm_rejected() {
+        // `--emit-asm` is Linux-only: the macOS build must fail
+        // with the exact message, not silently emit Linux asm.
+        let prog = parse_and_check("tests/fib.fer").unwrap();
+        let flags = Flags {
+            emit_asm: true,
+            target: Target::MacOSX86_64,
+            ..Default::default()
+        };
+        let err = build_program(&prog, "tests/fib.fer", &flags).unwrap_err();
+        assert!(err.contains("--emit-asm"), "{err}");
+        assert!(err.contains("linux-x86_64"), "{err}");
+    }
+
+    #[test]
+    fn mac_run_rejected() {
+        // `ferra run --target macos-x86_64` on this Linux host
+        // must fail with the exact message (checked here via the
+        // same guard the CLI uses: the target cannot run here).
+        assert!(Target::parse("macos-x86_64").is_ok());
+        assert!(Target::MacOSX86_64.is_macos());
+        assert!(!Target::MacOSX86_64.is_windows());
+        assert!(!Target::LinuxX86_64.is_macos());
     }
 }
 
@@ -3539,6 +4499,33 @@ mod project_tests {
             .expect("run the .exe under wine");
         assert_eq!(out.status.code(), Some(0), "wine stderr: {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(stdout_of(&out), "42\n");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn e2e_proj_t8_macos() {
+        // Project mode, macOS target (structural only — no
+        // macOS runner on this host): `target/<bin-name>` with
+        // a bare name (no `.exe`) and Mach-O magic.
+        let base = proj_tmp("t8-mac");
+        write_tree(&base, T1);
+        let app_dir = base.join("app");
+        let manifest = manifest_at(&app_dir);
+        let flags = Flags {
+            target: Target::MacOSX86_64,
+            ..Default::default()
+        };
+        assert_eq!(run_pkg("build", &manifest, &app_dir, flags), ExitCode::SUCCESS);
+        let bin = app_dir.join("target/app");
+        assert!(bin.exists(), "target/app missing");
+        assert!(!app_dir.join("target/app.exe").exists(), "unexpected .exe");
+        let bytes = fs::read(&bin).unwrap();
+        assert_eq!(&bytes[0..4], &[0xCF, 0xFA, 0xED, 0xFE], "Mach-O magic");
+        assert_eq!(
+            u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            2,
+            "filetype is not MH_EXECUTE"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

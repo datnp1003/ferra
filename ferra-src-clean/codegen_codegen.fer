@@ -211,6 +211,27 @@ pub fn codegen_build_rodata(strs: &Vec<String>, rodata: &mut Vec<i32>, data_name
     codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l4);
     let idx4 = data_off.len() - 1;
     data_off[idx4] = data_off[idx4] - e4.len();
+    // v2.0 port (P0): the `Err` payloads of the three new
+    // std functions `create_dir_all` / `read_dir` /
+    // `current_dir`.
+    let e5 = "cannot create directory".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e5);
+    let l5 = format!(".Lferra_mkdir_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l5);
+    let idx5 = data_off.len() - 1;
+    data_off[idx5] = data_off[idx5] - e5.len();
+    let e6 = "cannot read directory".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e6);
+    let l6 = format!(".Lferra_readdir_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l6);
+    let idx6 = data_off.len() - 1;
+    data_off[idx6] = data_off[idx6] - e6.len();
+    let e7 = "cannot get current directory".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e7);
+    let l7 = format!(".Lferra_getcwd_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l7);
+    let idx7 = data_off.len() - 1;
+    data_off[idx7] = data_off[idx7] - e7.len();
     // Two writable quads for argc/argv, written by
     // `_start` and read by `ferra_args`.
     while rodata.len() % 8 != 0 {

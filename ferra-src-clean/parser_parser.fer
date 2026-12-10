@@ -631,7 +631,12 @@ fn parse_fn_header(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut
             if parse_peek_code(t, &mut *st) == 70 {
                 parse_advance(t, &mut *st);
                 loop {
-                    let b = parse_expect_ident(t, &mut *st, &mut *ss);
+                    // v2.0 (G37): a bound may be a qualified path
+                    // (`fn f<T: text_utils::Printable>`), read with
+                    // `parse_path` like the Rust Phase 5 fix — the
+                    // bounds are stored as `strs` indices in `ch`
+                    // either way, so the layout is unchanged.
+                    let b = parse_path(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
                     if b < 0 {
                         return parse_fn_header_bad(line, col);
                     }
@@ -813,7 +818,7 @@ fn parse_impl(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<
         let first_kind = parse_nd_kind(&mut *nd, first);
         let first_llen = parse_nd_llen(&mut *nd, first);
         if first_kind != AST_TYPE_NAMED || first_llen > 0 {
-            parse_err(t, &mut *st, &mut *ss, "a trait name in `impl Trait for Type` must be a plain identifier".to_string());
+            parse_err(t, &mut *st, &mut *ss, "a trait name in `impl Trait for Type` must be a plain identifier or qualified path".to_string());
             return -1;
         }
         trait_name = parse_nd_text(&mut *nd, first);

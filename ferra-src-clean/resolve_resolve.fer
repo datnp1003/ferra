@@ -1,0 +1,1133 @@
+// resolve/resolve.fer — dependency resolution + workspace expansion
+// (V2.0.md §4, §2.6; mirrors src/resolve.rs).
+//
+// The Ferra-written compiler's graph walk. Path-only dependencies,
+// so resolution is checking, not searching: one candidate version
+// per package, requirements checked after the walk (conflict first,
+// then per-edge satisfaction, exactly like the Rust walker).
+//
+// REPRESENTATION: flat parallel Vecs, Manifest-style (no struct
+// holds the walker state — the walker recurses, threading its
+// state as `&mut Vec` params, the loader pattern). A resolved
+// graph is a `ResolveGraph` struct built once at the end.
+//
+// PATHS ARE LEXICAL (G04): there is no `fs::canonicalize` in
+// Ferra, so identity is the LEXICALLY NORMALIZED path string
+// (`resolve_normalize_path`: collapse `.`, resolve `..` against
+// the preceding segment, drop trailing `/`). Two spellings of one
+// directory that the normalizer collapses load once; symlinks are
+// NOT resolved — a symlinked dependency directory, or two symlink
+// spellings of one directory, load twice, and a symlinked module
+// escaping its package is not detected. Do not claim canonical
+// identity for this port.
+//
+// DETERMINISM (G14): no ordering ever comes from a HashMap.
+// The walk visits dependencies in manifest order, packages are
+// recorded post-order (dependencies first), and the lockfile is
+// sorted by name with a hand-written sort (see
+// `lockfile_lockfile.fer`). `HashMap.keys()` is hash order and
+// must never feed an ordering.
+//
+// FERRA PITFALLS (see PORT-V2.0.md §2): never destructure a tuple
+// in module code (bind the result, use `.0`/`.1`); never take `&`
+// of a struct field, a match-bound variable, or a `&str`-typed
+// binding (copy with `format!` first); `String` methods do not
+// work through `&mut String` (return strings by value); a
+// value-position `match` with a diverging `Err` arm is rejected
+// by stage-1's typechecker (use the statement form).
+
+mod manifest_manifest;
+
+// ---------- string / path helpers ----------
+
+fn resolve_substr(s: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end && i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn resolve_substr_from(s: &str, start: i32) -> String {
+    return resolve_substr(s, start, s.len());
+}
+
+// Split a path into segments, dropping empty segments (so a
+// leading `/` and doubled `//` vanish); `..` segments are kept
+// verbatim — callers work on already-normalized paths.
+fn resolve_split_segments(path: &str) -> Vec<String> {
+    let mut segs: Vec<String> = Vec::new();
+    let mut cur = String::from("");
+    let mut i = 0;
+    while i < path.len() {
+        let c = path[i];
+        if c == '/' {
+            if cur.len() > 0 {
+                segs.push(format!("{}", cur));
+                cur = String::from("");
+            }
+        } else {
+            cur.push(c);
+        }
+        i += 1;
+    }
+    if cur.len() > 0 {
+        segs.push(format!("{}", cur));
+    }
+    return segs;
+}
+
+// Lexically normalize a path: collapse `.` segments, resolve `..`
+// against the preceding segment, drop empty segments and any
+// trailing `/`. Absolute paths stay absolute (`/a/../b` ->
+// `/b`); a relative path keeps leading `..` segments (`a/../../b`
+// -> `../b`). Empty input and `.` both normalize to `.`; `/`
+// normalizes to `/`.
+pub fn resolve_normalize_path(path: &str) -> String {
+    let absolute = path.starts_with("/");
+    let mut segs: Vec<String> = Vec::new();
+    let mut n = 0;
+    let mut cur = String::from("");
+    let mut i = 0;
+    while i <= path.len() {
+        let mut at_sep = false;
+        let mut c = '/';
+        if i < path.len() {
+            c = path[i];
+            if c == '/' {
+                at_sep = true;
+            }
+        } else {
+            at_sep = true;
+        }
+        if at_sep {
+            if cur.len() > 0 {
+                if cur == "." {
+                    // Drop.
+                } else if cur == ".." {
+                    if n > 0 {
+                        let last = format!("{}", segs[n - 1]);
+                        if last != ".." {
+                            n = n - 1;
+                        } else if !absolute {
+                            if segs.len() > n {
+                                segs[n] = format!("{}", cur);
+                            } else {
+                                segs.push(format!("{}", cur));
+                            }
+                            n = n + 1;
+                        }
+                    } else if !absolute {
+                        if segs.len() > n {
+                            segs[n] = format!("{}", cur);
+                        } else {
+                            segs.push(format!("{}", cur));
+                        }
+                        n = n + 1;
+                    }
+                } else {
+                    if segs.len() > n {
+                        segs[n] = format!("{}", cur);
+                    } else {
+                        segs.push(format!("{}", cur));
+                    }
+                    n = n + 1;
+                }
+                cur = String::from("");
+            }
+        } else {
+            cur.push(c);
+        }
+        i += 1;
+    }
+    let mut out = String::from("");
+    if absolute {
+        out.push('/');
+    }
+    let mut j = 0;
+    while j < n {
+        if j > 0 {
+            out.push('/');
+        }
+        let s = format!("{}", segs[j]);
+        out.push_str(&s);
+        j += 1;
+    }
+    if out.len() == 0 {
+        if absolute {
+            return String::from("/");
+        }
+        return String::from(".");
+    }
+    return out;
+}
+
+// Join `dir` and `path` (Rust `Path::join`), then normalize.
+// An absolute `path` replaces `dir`.
+pub fn resolve_join(dir: &str, path: &str) -> String {
+    if path.starts_with("/") {
+        return resolve_normalize_path(path);
+    }
+    if dir == "" || dir == "." {
+        return resolve_normalize_path(path);
+    }
+    let joined = format!("{}/{}", dir, path);
+    return resolve_normalize_path(&joined);
+}
+
+// Directory part of a path (`"a/b/c.fer"` -> `"a/b"`, `"c.fer"`
+// -> `""`).
+pub fn resolve_dir_of(path: &str) -> String {
+    let mut last = -1;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == '/' {
+            last = i;
+        }
+        i += 1;
+    }
+    if last < 0 {
+        return String::from("");
+    }
+    return resolve_substr(path, 0, last);
+}
+
+// Relative path from `from_dir` to `to` (both normalized first),
+// with `/` separators. `"."` when they are the same directory.
+// (Rust `relative_path` in src/resolve.rs, lexical here.)
+pub fn resolve_relative_path(from_dir: &str, to: &str) -> String {
+    let from = resolve_normalize_path(from_dir);
+    let target = resolve_normalize_path(to);
+    let from_segs = resolve_split_segments(&from);
+    let to_segs = resolve_split_segments(&target);
+    let mut common = 0;
+    while common < from_segs.len() && common < to_segs.len() {
+        let a = format!("{}", from_segs[common]);
+        let b = format!("{}", to_segs[common]);
+        if a != b {
+            break;
+        }
+        common += 1;
+    }
+    let mut out = String::from("");
+    let mut ups = from_segs.len() - common;
+    let mut first = true;
+    while ups > 0 {
+        if !first {
+            out.push('/');
+        }
+        out.push_str("..");
+        first = false;
+        ups -= 1;
+    }
+    let mut k = common;
+    while k < to_segs.len() {
+        if !first {
+            out.push('/');
+        }
+        let s = format!("{}", to_segs[k]);
+        out.push_str(&s);
+        first = false;
+        k += 1;
+    }
+    if out.len() == 0 {
+        return String::from(".");
+    }
+    return out;
+}
+
+// Display a path relative to the current directory when possible
+// (Rust `display_path` in src/resolve.rs). `cwd` is `""` when
+// unknown (no stripping).
+pub fn resolve_display_path(path: &str, cwd: &str) -> String {
+    if cwd != "" {
+        let prefix = format!("{}/", cwd);
+        if path.starts_with(&prefix) {
+            return resolve_substr_from(path, prefix.len());
+        }
+    }
+    return format!("{}", path);
+}
+
+// True when `path` names an existing file (a successful read).
+// A directory read fails the same way, so this is file-only.
+pub fn resolve_file_exists(path: &str) -> bool {
+    let mut exists = false;
+    match std::fs::read_to_string(path) {
+        Ok(_c) => {
+            exists = true;
+        },
+        Err(_e) => {
+            exists = false;
+        },
+    }
+    return exists;
+}
+
+// True when `path` names an existing directory (a successful
+// directory listing).
+pub fn resolve_dir_exists(path: &str) -> bool {
+    let mut exists = false;
+    match std::fs::read_dir(path) {
+        Ok(_names) => {
+            exists = true;
+        },
+        Err(_e) => {
+            exists = false;
+        },
+    }
+    return exists;
+}
+
+// Read a file: (ok, content); content is "" on failure.
+pub fn resolve_read_file(path: &str) -> (bool, String) {
+    let mut ok = false;
+    let mut content = String::from("");
+    match std::fs::read_to_string(path) {
+        Ok(c) => {
+            ok = true;
+            content = format!("{}", c);
+        },
+        Err(_e) => {
+            ok = false;
+        },
+    }
+    return (ok, content);
+}
+
+// Lexicographic comparison of two strings (-1 / 0 / 1),
+// byte by byte (Ferra has no ordering operators on String).
+pub fn resolve_str_cmp(a: &str, b: &str) -> i32 {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        let ca = a[i] as i32;
+        let cb = b[i] as i32;
+        if ca < cb {
+            return -1;
+        }
+        if ca > cb {
+            return 1;
+        }
+        i += 1;
+    }
+    if a.len() < b.len() {
+        return -1;
+    }
+    if a.len() > b.len() {
+        return 1;
+    }
+    return 0;
+}
+
+// Insertion sort of a `Vec<String>` in place (Ferra has no
+// `Vec::sort`; G14). Used for workspace glob results.
+pub fn resolve_sort_strings(v: &mut Vec<String>) {
+    let mut i = 1;
+    while i < v.len() {
+        let key = format!("{}", v[i]);
+        let mut j = i - 1;
+        while j >= 0 {
+            let cur = format!("{}", v[j]);
+            if resolve_str_cmp(&cur, &key) <= 0 {
+                break;
+            }
+            v[j + 1] = format!("{}", cur);
+            j -= 1;
+        }
+        v[j + 1] = format!("{}", key);
+        i += 1;
+    }
+}
+
+// True when `s` contains `needle` as a substring.
+pub fn resolve_contains(s: &str, needle: &str) -> bool {
+    return s.contains(needle);
+}
+
+// Count occurrences of `c` in `s`.
+fn resolve_count_char(s: &str, c: char) -> i32 {
+    let mut n = 0;
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == c {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+// ---------- the resolved graph ----------
+
+// One package in the resolved graph, in topological order
+// (dependencies before dependents). Flat parallel Vecs:
+// `pkg_*` per package; `dep_*` per dependency edge (dep_pkg is
+// the owning package's index); `req_*` per requirer edge,
+// keyed by the required package's normalized directory
+// (req_dir) because the package index is unknown while walking.
+pub struct ResolveGraph {
+    ok: bool,
+    err: String,
+    root_norm: String,
+    lockfile_dir: String,
+    pkg_name: Vec<String>,
+    pkg_norm: Vec<String>,
+    pkg_major: Vec<i32>,
+    pkg_minor: Vec<i32>,
+    pkg_patch: Vec<i32>,
+    pkg_dir: Vec<String>,
+    pkg_source: Vec<String>,
+    dep_pkg: Vec<i32>,
+    dep_norm: Vec<String>,
+    dep_has_req: Vec<i32>,
+    dep_req_text: Vec<String>,
+    dep_path: Vec<String>,
+    req_dir: Vec<String>,
+    req_requirer: Vec<String>,
+    req_has: Vec<i32>,
+    req_text: Vec<String>,
+}
+
+fn resolve_graph_failed(err: String) -> ResolveGraph {
+    // Each Vec::new() needs a typed local: an inline Vec::new()
+    // in the literal defaults to Vec<i32> and fails codegen for
+    // the Vec<String> fields.
+    let e_s1: Vec<String> = Vec::new();
+    let e_s2: Vec<String> = Vec::new();
+    let e_s3: Vec<String> = Vec::new();
+    let e_s4: Vec<String> = Vec::new();
+    let e_s5: Vec<String> = Vec::new();
+    let e_s6: Vec<String> = Vec::new();
+    let e_s7: Vec<String> = Vec::new();
+    let e_s8: Vec<String> = Vec::new();
+    let e_s9: Vec<String> = Vec::new();
+    let e_s10: Vec<String> = Vec::new();
+    let e_i1: Vec<i32> = Vec::new();
+    let e_i2: Vec<i32> = Vec::new();
+    let e_i3: Vec<i32> = Vec::new();
+    let e_i4: Vec<i32> = Vec::new();
+    let e_i5: Vec<i32> = Vec::new();
+    let e_i6: Vec<i32> = Vec::new();
+    return ResolveGraph { ok: false, err: err, root_norm: String::from(""), lockfile_dir: String::from(""), pkg_name: e_s1, pkg_norm: e_s2, pkg_major: e_i1, pkg_minor: e_i2, pkg_patch: e_i3, pkg_dir: e_s3, pkg_source: e_s4, dep_pkg: e_i4, dep_norm: e_s5, dep_has_req: e_i5, dep_req_text: e_s6, dep_path: e_s7, req_dir: e_s8, req_requirer: e_s9, req_has: e_i6, req_text: e_s10 };
+}
+
+pub fn resolve_graph_ok(g: &ResolveGraph) -> bool {
+    return g.ok;
+}
+
+pub fn resolve_graph_err(g: &ResolveGraph) -> String {
+    return format!("{}", g.err);
+}
+
+pub fn resolve_graph_root(g: &ResolveGraph) -> String {
+    return format!("{}", g.root_norm);
+}
+
+pub fn resolve_graph_lockfile_dir(g: &ResolveGraph) -> String {
+    return format!("{}", g.lockfile_dir);
+}
+
+pub fn resolve_graph_count(g: &ResolveGraph) -> i32 {
+    return g.pkg_name.len();
+}
+
+pub fn resolve_graph_pkg_index(g: &ResolveGraph, norm: &str) -> i32 {
+    let mut i = 0;
+    while i < g.pkg_norm.len() {
+        let n = format!("{}", g.pkg_norm[i]);
+        if n == norm {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn resolve_graph_pkg_name(g: &ResolveGraph, i: i32) -> String {
+    return format!("{}", g.pkg_name[i]);
+}
+
+pub fn resolve_graph_pkg_norm(g: &ResolveGraph, i: i32) -> String {
+    return format!("{}", g.pkg_norm[i]);
+}
+
+pub fn resolve_graph_pkg_dir(g: &ResolveGraph, i: i32) -> String {
+    return format!("{}", g.pkg_dir[i]);
+}
+
+pub fn resolve_graph_pkg_source(g: &ResolveGraph, i: i32) -> String {
+    return format!("{}", g.pkg_source[i]);
+}
+
+pub fn resolve_graph_pkg_version(g: &ResolveGraph, i: i32) -> String {
+    let v = manifest_version_new(g.pkg_major[i], g.pkg_minor[i], g.pkg_patch[i]);
+    return manifest_version_to_string(&v);
+}
+
+pub fn resolve_graph_pkg_dep_count(g: &ResolveGraph, i: i32) -> i32 {
+    let mut n = 0;
+    let mut j = 0;
+    while j < g.dep_pkg.len() {
+        if g.dep_pkg[j] == i {
+            n += 1;
+        }
+        j += 1;
+    }
+    return n;
+}
+
+// The j-th dependency edge of package i (in manifest order).
+// Scalar accessors (a 4-tuple return would force callers to
+// move several owned fields out of one tuple, which Ferra
+// forbids — see the header note).
+pub fn resolve_graph_pkg_dep_norm(g: &ResolveGraph, i: i32, j: i32) -> String {
+    let mut seen = -1;
+    let mut k = 0;
+    while k < g.dep_pkg.len() {
+        if g.dep_pkg[k] == i {
+            seen += 1;
+            if seen == j {
+                return format!("{}", g.dep_norm[k]);
+            }
+        }
+        k += 1;
+    }
+    return String::from("");
+}
+
+pub fn resolve_graph_pkg_dep_has_req(g: &ResolveGraph, i: i32, j: i32) -> i32 {
+    let mut seen = -1;
+    let mut k = 0;
+    while k < g.dep_pkg.len() {
+        if g.dep_pkg[k] == i {
+            seen += 1;
+            if seen == j {
+                return g.dep_has_req[k];
+            }
+        }
+        k += 1;
+    }
+    return 0;
+}
+
+pub fn resolve_graph_pkg_dep_req_text(g: &ResolveGraph, i: i32, j: i32) -> String {
+    let mut seen = -1;
+    let mut k = 0;
+    while k < g.dep_pkg.len() {
+        if g.dep_pkg[k] == i {
+            seen += 1;
+            if seen == j {
+                return format!("{}", g.dep_req_text[k]);
+            }
+        }
+        k += 1;
+    }
+    return String::from("");
+}
+
+pub fn resolve_graph_pkg_dep_path(g: &ResolveGraph, i: i32, j: i32) -> String {
+    let mut seen = -1;
+    let mut k = 0;
+    while k < g.dep_pkg.len() {
+        if g.dep_pkg[k] == i {
+            seen += 1;
+            if seen == j {
+                return format!("{}", g.dep_path[k]);
+            }
+        }
+        k += 1;
+    }
+    return String::from("");
+}
+
+// Requirer edges of package i (in discovery order).
+pub fn resolve_graph_pkg_requirer_count(g: &ResolveGraph, i: i32) -> i32 {
+    let dir = format!("{}", g.pkg_dir[i]);
+    let mut n = 0;
+    let mut j = 0;
+    while j < g.req_dir.len() {
+        let d = format!("{}", g.req_dir[j]);
+        if d == dir {
+            n += 1;
+        }
+        j += 1;
+    }
+    return n;
+}
+
+// The j-th requirer of package i: (requirer original name,
+// has_req 0/1, req text) — scalar accessors, as above.
+pub fn resolve_graph_pkg_requirer_name(g: &ResolveGraph, i: i32, j: i32) -> String {
+    let dir = format!("{}", g.pkg_dir[i]);
+    let mut seen = -1;
+    let mut k = 0;
+    while k < g.req_dir.len() {
+        let d = format!("{}", g.req_dir[k]);
+        if d == dir {
+            seen += 1;
+            if seen == j {
+                return format!("{}", g.req_requirer[k]);
+            }
+        }
+        k += 1;
+    }
+    return String::from("");
+}
+
+pub fn resolve_graph_pkg_requirer_has_req(g: &ResolveGraph, i: i32, j: i32) -> i32 {
+    let dir = format!("{}", g.pkg_dir[i]);
+    let mut seen = -1;
+    let mut k = 0;
+    while k < g.req_dir.len() {
+        let d = format!("{}", g.req_dir[k]);
+        if d == dir {
+            seen += 1;
+            if seen == j {
+                return g.req_has[k];
+            }
+        }
+        k += 1;
+    }
+    return 0;
+}
+
+pub fn resolve_graph_pkg_requirer_req_text(g: &ResolveGraph, i: i32, j: i32) -> String {
+    let dir = format!("{}", g.pkg_dir[i]);
+    let mut seen = -1;
+    let mut k = 0;
+    while k < g.req_dir.len() {
+        let d = format!("{}", g.req_dir[k]);
+        if d == dir {
+            seen += 1;
+            if seen == j {
+                return format!("{}", g.req_text[k]);
+            }
+        }
+        k += 1;
+    }
+    return String::from("");
+}
+
+// ---------- walker helpers ----------
+
+fn resolve_find_str(v: &mut Vec<String>, needle: &str) -> i32 {
+    let mut i = 0;
+    while i < v.len() {
+        let s = format!("{}", v[i]);
+        if s == needle {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// The graph walk (Rust `Walker::visit` in src/resolve.rs).
+// `st[0]` is the DFS stack depth (stack vecs carry stale tails
+// past the depth, the loader pattern — `Vec::pop` does not
+// exist). Returns (ok, err); err is the full `error: ...`
+// string on failure.
+fn resolve_visit(
+    manifest_path: &str,
+    has_requirer: i32,
+    requirer_name: &str,
+    requirer_req_text: &str,
+    requirer_path: &str,
+    lockfile_dir: &str,
+    cwd: &str,
+    compiler_version: &str,
+    st: &mut Vec<i32>,
+    visited_dirs: &mut Vec<String>,
+    visited_idx: &mut Vec<i32>,
+    by_name: &mut Vec<String>,
+    by_name_dir: &mut Vec<String>,
+    by_norm: &mut Vec<String>,
+    by_norm_orig: &mut Vec<String>,
+    as_written_dir: &mut Vec<String>,
+    as_written_path: &mut Vec<String>,
+    stack_names: &mut Vec<String>,
+    stack_dirs: &mut Vec<String>,
+    req_dir: &mut Vec<String>,
+    req_requirer: &mut Vec<String>,
+    req_has: &mut Vec<i32>,
+    req_text: &mut Vec<String>,
+    pkg_name: &mut Vec<String>,
+    pkg_norm: &mut Vec<String>,
+    pkg_major: &mut Vec<i32>,
+    pkg_minor: &mut Vec<i32>,
+    pkg_patch: &mut Vec<i32>,
+    pkg_dir: &mut Vec<String>,
+    pkg_source: &mut Vec<String>,
+    dep_pkg: &mut Vec<i32>,
+    dep_norm: &mut Vec<String>,
+    dep_has_req: &mut Vec<i32>,
+    dep_req_text: &mut Vec<String>,
+    dep_path: &mut Vec<String>,
+) -> (bool, String) {
+    let mp = format!("{}", manifest_path);
+    let m = manifest_parse_file(&mp);
+    if !m.ok {
+        return (false, manifest_err_of(&m));
+    }
+    if !manifest_has_package(&m) {
+        let disp = resolve_display_path(&mp, cwd);
+        return (false, format!("error: invalid ferra.toml at {}: manifest has no [package] section; a dependency must be a package", disp));
+    }
+    let mdir_raw = manifest_dir(&m);
+    let own_dir = resolve_normalize_path(&mdir_raw);
+    let mname = manifest_name(&m);
+    let mnorm = manifest_normalized_name(&m);
+    // Record the requirer edge (also for already-visited dirs:
+    // requirements are checked after the whole walk).
+    if has_requirer == 1 {
+        req_dir.push(format!("{}", own_dir));
+        req_requirer.push(format!("{}", requirer_name));
+        if requirer_req_text == "" {
+            req_has.push(0);
+        } else {
+            req_has.push(1);
+        }
+        req_text.push(format!("{}", requirer_req_text));
+        if resolve_find_str(&mut *as_written_dir, &own_dir) < 0 {
+            as_written_dir.push(format!("{}", own_dir));
+            as_written_path.push(format!("{}", requirer_path));
+        }
+    } else if resolve_find_str(&mut *as_written_dir, &own_dir) < 0 {
+        as_written_dir.push(format!("{}", own_dir));
+        as_written_path.push(String::from("."));
+    }
+    // Already resolved: nothing more to do.
+    if resolve_find_str(&mut *visited_dirs, &own_dir) >= 0 {
+        return (true, String::from(""));
+    }
+    // Cycle: this directory is on the DFS stack.
+    let depth = st[0];
+    let mut pos = -1;
+    let mut si = 0;
+    while si < depth {
+        let d = format!("{}", stack_dirs[si]);
+        if d == own_dir {
+            pos = si;
+        }
+        si += 1;
+    }
+    if pos >= 0 {
+        let mut chain = String::from("");
+        let mut k = pos;
+        while k < depth {
+            if k > pos {
+                chain.push_str(" -> ");
+            }
+            let nm = format!("{}", stack_names[k]);
+            chain.push_str(&nm);
+            k += 1;
+        }
+        chain.push_str(" -> ");
+        chain.push_str(&mname);
+        return (false, format!("error: circular package dependency: {}", chain));
+    }
+    // Same name, different paths.
+    let prev_at = resolve_find_str(&mut *by_name, &mname);
+    if prev_at >= 0 {
+        let prev_dir = format!("{}", by_name_dir[prev_at]);
+        if prev_dir != own_dir {
+            let mut prev_written = format!("{}", prev_dir);
+            let aw = resolve_find_str(&mut *as_written_dir, &prev_dir);
+            if aw >= 0 {
+                prev_written = format!("{}", as_written_path[aw]);
+            }
+            let mut this_written = format!("{}", own_dir);
+            if has_requirer == 1 {
+                this_written = format!("{}", requirer_path);
+            }
+            return (false, format!("error: package '{}' is provided by two different paths: {} and {}; rename one of them", mname, prev_written, this_written));
+        }
+    }
+    // Normalized-name collision.
+    let norm_at = resolve_find_str(&mut *by_norm, &mnorm);
+    if norm_at >= 0 {
+        let prev_name = format!("{}", by_norm_orig[norm_at]);
+        if prev_name != mname {
+            return (false, format!("error: duplicate package name '{}': packages '{}' and '{}' normalize to the same name; rename one of them", mnorm, prev_name, mname));
+        }
+    }
+    // Compiler compatibility (edition / `ferra` minimum).
+    match manifest_check_compiler_compat(&m, compiler_version) {
+        Ok(()) => {},
+        Err(e) => {
+            return (false, format!("{}", e));
+        },
+    }
+    by_name.push(format!("{}", mname));
+    by_name_dir.push(format!("{}", own_dir));
+    by_norm.push(format!("{}", mnorm));
+    by_norm_orig.push(format!("{}", mname));
+    // Push onto the DFS stack.
+    if stack_names.len() > depth {
+        stack_names[depth] = format!("{}", mname);
+    } else {
+        stack_names.push(format!("{}", mname));
+    }
+    if stack_dirs.len() > depth {
+        stack_dirs[depth] = format!("{}", own_dir);
+    } else {
+        stack_dirs.push(format!("{}", own_dir));
+    }
+    st[0] = depth + 1;
+    // Dependencies, in manifest order. Edges are collected
+    // locally (the package index is only known at push time).
+    let mut dep_norm_l: Vec<String> = Vec::new();
+    let mut dep_has_l: Vec<i32> = Vec::new();
+    let mut dep_text_l: Vec<String> = Vec::new();
+    let mut dep_path_l: Vec<String> = Vec::new();
+    let ndeps = manifest_dep_count(&m);
+    let mut di = 0;
+    while di < ndeps {
+        let dep_name = manifest_dep_name(&m, di);
+        let dep_path_w = manifest_dep_path(&m, di);
+        let dep_line = manifest_dep_line(&m, di);
+        let dep_has = manifest_dep_has_version(&m, di);
+        let dep_req_t = manifest_dep_req_text(&m, di);
+        let dep_dir_raw = resolve_join(&own_dir, &dep_path_w);
+        if !resolve_dir_exists(&dep_dir_raw) {
+            let disp = resolve_display_path(&mp, cwd);
+            return (false, format!("error: cannot find dependency '{}' (looked for {}) declared in ferra.toml at {}:{}", dep_name, dep_path_w, disp, dep_line));
+        }
+        let dep_manifest_path = resolve_join(&dep_dir_raw, "ferra.toml");
+        if !resolve_file_exists(&dep_manifest_path) {
+            return (false, format!("error: dependency '{}' at {} has no ferra.toml; a dependency must be a package (see V2.0.md §2.1)", dep_name, dep_path_w));
+        }
+        let dep_dir_norm = resolve_normalize_path(&dep_dir_raw);
+        if dep_dir_norm == own_dir {
+            return (false, format!("error: package '{}' depends on itself", mname));
+        }
+        let dep_norm_s = manifest_normalize_name(&dep_name);
+        dep_norm_l.push(format!("{}", dep_norm_s));
+        if dep_has {
+            dep_has_l.push(1);
+        } else {
+            dep_has_l.push(0);
+        }
+        dep_text_l.push(format!("{}", dep_req_t));
+        dep_path_l.push(format!("{}", dep_path_w));
+        let req_t = format!("{}", dep_req_t);
+        let dp = format!("{}", dep_path_w);
+        let dm = format!("{}", dep_manifest_path);
+        let r = resolve_visit(&dm, 1, &mname, &req_t, &dp, lockfile_dir, cwd, compiler_version, &mut *st, &mut *visited_dirs, &mut *visited_idx, &mut *by_name, &mut *by_name_dir, &mut *by_norm, &mut *by_norm_orig, &mut *as_written_dir, &mut *as_written_path, &mut *stack_names, &mut *stack_dirs, &mut *req_dir, &mut *req_requirer, &mut *req_has, &mut *req_text, &mut *pkg_name, &mut *pkg_norm, &mut *pkg_major, &mut *pkg_minor, &mut *pkg_patch, &mut *pkg_dir, &mut *pkg_source, &mut *dep_pkg, &mut *dep_norm, &mut *dep_has_req, &mut *dep_req_text, &mut *dep_path);
+        if !r.0 {
+            return r;
+        }
+        di += 1;
+    }
+    st[0] = depth;
+    let idx = pkg_name.len();
+    visited_dirs.push(format!("{}", own_dir));
+    visited_idx.push(idx);
+    let ver = manifest_version(&m);
+    pkg_name.push(format!("{}", mname));
+    pkg_norm.push(format!("{}", mnorm));
+    pkg_major.push(ver.major);
+    pkg_minor.push(ver.minor);
+    pkg_patch.push(ver.patch);
+    pkg_dir.push(format!("{}", own_dir));
+    let src = format!("path+{}", resolve_relative_path(lockfile_dir, &own_dir));
+    pkg_source.push(src);
+    let mut j = 0;
+    while j < dep_norm_l.len() {
+        dep_pkg.push(idx);
+        let dn2 = format!("{}", dep_norm_l[j]);
+        dep_norm.push(dn2);
+        dep_has_req.push(dep_has_l[j]);
+        let dt = format!("{}", dep_text_l[j]);
+        dep_req_text.push(dt);
+        let dp2 = format!("{}", dep_path_l[j]);
+        dep_path.push(dp2);
+        j += 1;
+    }
+    return (true, String::from(""));
+}
+
+// The manifest's own error string (the `err` field of a failed
+// `Manifest`), copied out through `format!`.
+fn manifest_err_of(m: &Manifest) -> String {
+    return format!("{}", m.err);
+}
+
+// Post-walk requirement checks (Rust `check_requirements` in
+// src/resolve.rs): conflict first (pairwise `overlaps` over each
+// package's requirers), then per-edge satisfaction in requirer
+// order. Returns (ok, err).
+fn resolve_check_requirements(
+    pkg_name: &Vec<String>,
+    pkg_norm: &Vec<String>,
+    pkg_major: &Vec<i32>,
+    pkg_minor: &Vec<i32>,
+    pkg_patch: &Vec<i32>,
+    pkg_dir: &Vec<String>,
+    req_dir: &Vec<String>,
+    req_requirer: &Vec<String>,
+    req_has: &Vec<i32>,
+    req_text: &Vec<String>,
+    dep_pkg: &Vec<i32>,
+    dep_norm: &Vec<String>,
+    dep_path: &Vec<String>,
+) -> (bool, String) {
+    let mut i = 0;
+    while i < pkg_name.len() {
+        let pname = format!("{}", pkg_name[i]);
+        let pnorm = format!("{}", pkg_norm[i]);
+        let pdir = format!("{}", pkg_dir[i]);
+        let ver = manifest_version_new(pkg_major[i], pkg_minor[i], pkg_patch[i]);
+        let ver_s = manifest_version_to_string(&ver);
+        // Requirer positions for this package, in discovery order.
+        let mut req_pos: Vec<i32> = Vec::new();
+        let mut r = 0;
+        while r < req_dir.len() {
+            let d = format!("{}", req_dir[r]);
+            if d == pdir {
+                req_pos.push(r);
+            }
+            r += 1;
+        }
+        // Conflict: any two requirements with no common version.
+        let mut a = 0;
+        while a < req_pos.len() {
+            let mut b = a + 1;
+            while b < req_pos.len() {
+                let pa = req_pos[a];
+                let pb = req_pos[b];
+                if req_has[pa] == 1 && req_has[pb] == 1 {
+                    let ta = format!("{}", req_text[pa]);
+                    let tb = format!("{}", req_text[pb]);
+                    let ra = manifest_req_try_parse(&ta);
+                    let rb = manifest_req_try_parse(&tb);
+                    if ra.0 && rb.0 {
+                        let req_a = ra.1;
+                        let req_b = rb.1;
+                        if !manifest_req_overlaps(&req_a, &req_b) {
+                            let rna = format!("{}", req_requirer[pa]);
+                            let rnb = format!("{}", req_requirer[pb]);
+                            let mut msg = format!("error: version conflict for package '{}': '{}' requires {} {}, but '{}' requires {} {}", pname, rna, pname, ta, rnb, pname, tb);
+                            msg.push_str("\n  (no single version of '");
+                            msg.push_str(&pname);
+                            msg.push_str("' can satisfy both requirements; v2.0 allows only one version of a package per build)");
+                            return (false, msg);
+                        }
+                    }
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+        // Per-edge satisfaction, in requirer order.
+        let mut c = 0;
+        while c < req_pos.len() {
+            let pc = req_pos[c];
+            if req_has[pc] == 1 {
+                let t = format!("{}", req_text[pc]);
+                let rr = manifest_req_try_parse(&t);
+                let mut mismatch = false;
+                if rr.0 {
+                    let req_c = rr.1;
+                    if !manifest_req_satisfies(&req_c, &ver) {
+                        mismatch = true;
+                    }
+                }
+                if mismatch {
+                    let requirer = format!("{}", req_requirer[pc]);
+                    // Path as written by the requirer.
+                    let mut path_written = format!("{}", pdir);
+                    let rq_norm = manifest_normalize_name(&requirer);
+                    let mut qi = 0;
+                    let mut rq_idx = -1;
+                    while qi < pkg_norm.len() {
+                        let n = format!("{}", pkg_norm[qi]);
+                        if n == rq_norm {
+                            rq_idx = qi;
+                        }
+                        qi += 1;
+                    }
+                    if rq_idx >= 0 {
+                        let mut d = 0;
+                        while d < dep_pkg.len() {
+                            if dep_pkg[d] == rq_idx {
+                                let dn = format!("{}", dep_norm[d]);
+                                if dn == pnorm {
+                                    path_written = format!("{}", dep_path[d]);
+                                }
+                            }
+                            d += 1;
+                        }
+                    }
+                    return (false, format!("error: package '{}' requires '{}' {}, but {} is version {}", requirer, pname, t, path_written, ver_s));
+                }
+            }
+            c += 1;
+        }
+        i += 1;
+    }
+    return (true, String::from(""));
+}
+
+// Resolve the dependency graph rooted at `root_manifest_path`
+// (Rust `resolve` in src/resolve.rs). `lockfile_dir` is the
+// directory the lockfile lives in; sources are recorded relative
+// to it. `cwd` is the process working directory ("" when
+// unknown) for display paths in errors; `compiler_version` is
+// e.g. "2.0.0" for the compat check.
+pub fn resolve_resolve(root_manifest_path: &str, lockfile_dir: &str, cwd: &str, compiler_version: &str) -> ResolveGraph {
+    let lock_norm = resolve_normalize_path(lockfile_dir);
+    let mut st: Vec<i32> = Vec::new();
+    st.push(0);
+    let mut visited_dirs: Vec<String> = Vec::new();
+    let mut visited_idx: Vec<i32> = Vec::new();
+    let mut by_name: Vec<String> = Vec::new();
+    let mut by_name_dir: Vec<String> = Vec::new();
+    let mut by_norm: Vec<String> = Vec::new();
+    let mut by_norm_orig: Vec<String> = Vec::new();
+    let mut as_written_dir: Vec<String> = Vec::new();
+    let mut as_written_path: Vec<String> = Vec::new();
+    let mut stack_names: Vec<String> = Vec::new();
+    let mut stack_dirs: Vec<String> = Vec::new();
+    let mut req_dir: Vec<String> = Vec::new();
+    let mut req_requirer: Vec<String> = Vec::new();
+    let mut req_has: Vec<i32> = Vec::new();
+    let mut req_text: Vec<String> = Vec::new();
+    let mut pkg_name: Vec<String> = Vec::new();
+    let mut pkg_norm: Vec<String> = Vec::new();
+    let mut pkg_major: Vec<i32> = Vec::new();
+    let mut pkg_minor: Vec<i32> = Vec::new();
+    let mut pkg_patch: Vec<i32> = Vec::new();
+    let mut pkg_dir: Vec<String> = Vec::new();
+    let mut pkg_source: Vec<String> = Vec::new();
+    let mut dep_pkg: Vec<i32> = Vec::new();
+    let mut dep_norm: Vec<String> = Vec::new();
+    let mut dep_has_req: Vec<i32> = Vec::new();
+    let mut dep_req_text: Vec<String> = Vec::new();
+    let mut dep_path: Vec<String> = Vec::new();
+    let rmp = format!("{}", root_manifest_path);
+    let r = resolve_visit(&rmp, 0, "", "", "", &lock_norm, cwd, compiler_version, &mut st, &mut visited_dirs, &mut visited_idx, &mut by_name, &mut by_name_dir, &mut by_norm, &mut by_norm_orig, &mut as_written_dir, &mut as_written_path, &mut stack_names, &mut stack_dirs, &mut req_dir, &mut req_requirer, &mut req_has, &mut req_text, &mut pkg_name, &mut pkg_norm, &mut pkg_major, &mut pkg_minor, &mut pkg_patch, &mut pkg_dir, &mut pkg_source, &mut dep_pkg, &mut dep_norm, &mut dep_has_req, &mut dep_req_text, &mut dep_path);
+    if !r.0 {
+        return resolve_graph_failed(format!("{}", r.1));
+    }
+    // The root is the package whose directory holds the root
+    // manifest (Rust `resolve`); fall back to the last package.
+    let mut root_dir = resolve_dir_of(&rmp);
+    if root_dir == "" {
+        root_dir = String::from(".");
+    }
+    let root_dir_n = resolve_normalize_path(&root_dir);
+    let mut root_norm = String::from("");
+    let mut ri = 0;
+    while ri < pkg_dir.len() {
+        let d = format!("{}", pkg_dir[ri]);
+        if d == root_dir_n {
+            root_norm = format!("{}", pkg_norm[ri]);
+        }
+        ri += 1;
+    }
+    if root_norm == "" && pkg_norm.len() > 0 {
+        root_norm = format!("{}", pkg_norm[pkg_norm.len() - 1]);
+    }
+    let cr = resolve_check_requirements(&pkg_name, &pkg_norm, &pkg_major, &pkg_minor, &pkg_patch, &pkg_dir, &req_dir, &req_requirer, &req_has, &req_text, &dep_pkg, &dep_norm, &dep_path);
+    if !cr.0 {
+        return resolve_graph_failed(format!("{}", cr.1));
+    }
+    return ResolveGraph { ok: true, err: String::from(""), root_norm: root_norm, lockfile_dir: lock_norm, pkg_name: pkg_name, pkg_norm: pkg_norm, pkg_major: pkg_major, pkg_minor: pkg_minor, pkg_patch: pkg_patch, pkg_dir: pkg_dir, pkg_source: pkg_source, dep_pkg: dep_pkg, dep_norm: dep_norm, dep_has_req: dep_has_req, dep_req_text: dep_req_text, dep_path: dep_path, req_dir: req_dir, req_requirer: req_requirer, req_has: req_has, req_text: req_text };
+}
+
+// ---------- workspace member expansion ----------
+
+// The result of workspace expansion: a struct, not a tuple,
+// so callers can read `ok`, `dirs` and `err` independently
+// (tuples forbid moving more than one owned field out).
+pub struct ExpandMembers {
+    ok: bool,
+    dirs: Vec<String>,
+    err: String,
+}
+
+// Workspace member expansion (Rust `expand_workspace_members`
+// in src/resolve.rs): each entry is a literal path or a
+// single-segment glob `base/*`. Dirs are normalized, in
+// manifest order, deduplicated.
+pub fn resolve_expand_workspace_members(workspace_dir: &str, members: &Vec<String>) -> ExpandMembers {
+    // Single exit: the borrow checker is flow-insensitive, so
+    // `out` may only be moved once (in the final return).
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut ok = true;
+    let mut err = String::from("");
+    let mut mi = 0;
+    while mi < members.len() && ok {
+        let member = format!("{}", members[mi]);
+        if resolve_contains(&member, "**") || resolve_count_char(&member, '?') > 0 {
+            err = format!("error: unsupported workspace member pattern '{}': only a single-segment '*' glob is supported in v2.0", member);
+            ok = false;
+        } else if resolve_contains(&member, "/*") {
+            if resolve_count_char(&member, '*') != 1 || !member.ends_with("/*") {
+                err = format!("error: unsupported workspace member pattern '{}': only a single-segment '*' glob is supported in v2.0", member);
+                ok = false;
+            } else {
+                let base = resolve_substr(&member, 0, member.len() - 2);
+                let base_dir = resolve_join(workspace_dir, &base);
+                let mut read_ok = false;
+                let mut dirs: Vec<String> = Vec::new();
+                match std::fs::read_dir(&base_dir) {
+                    Ok(names) => {
+                        read_ok = true;
+                        let mut k = 0;
+                        while k < names.len() {
+                            let nm = format!("{}", names[k]);
+                            let full = resolve_join(&base_dir, &nm);
+                            if resolve_dir_exists(&full) {
+                                dirs.push(format!("{}", full));
+                            }
+                            k += 1;
+                        }
+                    },
+                    Err(_e) => {
+                        read_ok = false;
+                    },
+                }
+                if !read_ok {
+                    err = format!("error: workspace member '{}' does not exist (looked for {})", member, base_dir);
+                    ok = false;
+                } else {
+                    resolve_sort_strings(&mut dirs);
+                    let mut d = 0;
+                    while d < dirs.len() && ok {
+                        let dir = format!("{}", dirs[d]);
+                        let toml = resolve_join(&dir, "ferra.toml");
+                        if !resolve_file_exists(&toml) {
+                            err = format!("error: workspace member '{}' is not a package (no ferra.toml in {})", dir, dir);
+                            ok = false;
+                        } else {
+                            if resolve_find_str(&mut seen, &dir) < 0 {
+                                seen.push(format!("{}", dir));
+                                out.push(format!("{}", dir));
+                            }
+                            d += 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            let dir = resolve_join(workspace_dir, &member);
+            let toml = resolve_join(&dir, "ferra.toml");
+            if !resolve_file_exists(&toml) {
+                err = format!("error: workspace member '{}' is not a package (no ferra.toml in {})", member, dir);
+                ok = false;
+            } else {
+                if resolve_find_str(&mut seen, &dir) < 0 {
+                    seen.push(format!("{}", dir));
+                    out.push(format!("{}", dir));
+                }
+            }
+        }
+        mi += 1;
+    }
+    return ExpandMembers { ok: ok, dirs: out, err: err };
+}

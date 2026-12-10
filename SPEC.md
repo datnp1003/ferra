@@ -16,7 +16,7 @@
 
 **Non-goals (v1):**
 - No VM, JIT, or interpreter as the main runtime.
-- No Windows/macOS support in v1 — Linux x86-64 only.
+- No Windows/macOS support in v1 — Linux x86-64 only. Windows x86-64 arrived in v1.3, macOS x86-64 (structurally, execution unverified) in v2.0 — see §9 and WINDOWS-MACOS.md.
 - No package manager, LSP, or formatter in v1 — the package manager, LSP, and formatter arrived in v2.0 (§8.1, LSP-FMT.md).
 - No multithreading in v1 — added in v1.2 (threads, `Mutex<T>`, `Send`/`Sync` — see §8 and V1.2.md).
 
@@ -286,7 +286,7 @@ fn main() {
 
 Full design: `V2.0.md`. A **package** is a directory with a `ferra.toml` manifest and `src/` sources: a binary package has `src/main.fer` (or `src/bin/<name>.fer` for `[[bin]]` targets), a library package has a `[lib]` section and `src/lib.fer`. A **workspace** is a root manifest with `[workspace] members = [...]` (globs with single-segment `*`), optionally also a root package.
 
-**Manifest (`ferra.toml`).** Hand-written TOML subset; sections `[package]` (`name`, `version` semver `MAJOR.MINOR.PATCH`, `edition`), `[dependencies]` (path dependencies: `name = { path = "../text-utils", version = "^0.1.0" }`), `[lib]`, `[[bin]]`, `[workspace]`. Package names are lowercase `a-z0-9` with `-`/`_` separators (`text-utils` and `text_utils` normalize to the same package); `std` is reserved. A version requirement is `^x.y.z` (caret), `=x.y.z` (exact), or absent (means caret). Only path dependencies exist in v2.0 — no registry, no git dependencies. `ferra` (compiler version) and `edition` compatibility are checked at resolution time.
+**Manifest (`ferra.toml`).** Hand-written TOML subset; sections `[package]` (`name`, `version` semver `MAJOR.MINOR.PATCH`, `edition`), `[dependencies]` (path dependencies: `name = { path = "../text-utils", version = "^0.1.0" }`), `[lib]`, `[[bin]]`, `[workspace]`. Package names are lowercase `a-z0-9` with `-`/`_` separators (`text-utils` and `text_utils` normalize to the same package); `std` is reserved. A version requirement is `^x.y.z` (caret), `=x.y.z` (exact), or absent (any version). Only path dependencies exist in v2.0 — no registry, no git dependencies. `ferra` (compiler version) and `edition` compatibility are checked at resolution time.
 
 **Resolution and lockfile.** Dependencies resolve to exactly one version per package (single-version rule); conflicting requirements, cycles, same-name-different-paths, duplicate normalized names, and self-dependencies are errors. The resolved graph is recorded in `ferra.lock` (format version 1, sorted, one entry per package with `source = "path+..."` relative to the lockfile directory). `ferra build --locked` fails instead of updating a missing or out-of-date lockfile.
 
@@ -294,7 +294,7 @@ Full design: `V2.0.md`. A **package** is a directory with a `ferra.toml` manifes
 
 **CLI.** `ferra new <name> [--lib]` / `ferra init [--lib]` scaffold a package (`ferra.toml`, `src/main.fer` or `src/lib.fer`, `.gitignore` with `/target`); `ferra add <name> --path <dir> [--version <req>]` adds a path dependency (textual insertion, rest of the file byte-preserved). Project mode: `ferra build` / `run` / `check` with no `.fer` argument walk up from the current directory looking for `ferra.toml`; `--manifest-path` points at a manifest file, `-p <package>` selects a workspace member, `--workspace` builds/checks every member, `--locked` verifies the lockfile, `--bin <name>` selects one binary, `--target windows-x86_64` cross-compiles. Binaries go to `target/<name>` (`.exe` on Windows) next to the discovered manifest. Every build recompiles from source — no caching in v2.0. `ferra build foo.fer` remains single-file mode: unchanged v1.3 behaviour, no manifest lookup, no mangling.
 
-**Not in v2.0:** registry or git dependencies, version ranges beyond caret/exact, `[dev-dependencies]` / `[build-dependencies]`, features, `ferra publish`, `ferra clean`, incremental compilation, or loading projects in the Ferra-written compiler (it accepts single files only; the bootstrap gate keeps it building).
+**Not in v2.0:** registry or git dependencies, version ranges beyond caret/exact, `[dev-dependencies]` / `[build-dependencies]`, features, `ferra publish`, `ferra clean`, incremental compilation, or loading projects in the Ferra-written compiler — that port is done (P0–P8, verified 2026-12-09: the Ferra-written compiler loads v2.0 projects, port-stage2 vs port-stage3 byte-identical; see PORT-V2.0.md).
 - v1 stdlib (implemented as compiler builtins / runtime helpers, not Ferra source):
   - `println!`, `print!`, `eprintln!`, `eprint!` (v1.1: the `e` variants print to stderr), `panic!`
   - `format!` (B0b, see below)
@@ -439,7 +439,20 @@ Full design: `V2.0.md`. A **package** is a directory with a `ferra.toml` manifes
   (arguments in `rcx, rdx, r8, r9`, 32-byte shadow space). Linux
   stays the primary target: the `--emit-asm` emitter and the
   Ferra-written compiler are Linux-only. See WINDOWS-MACOS.md.
-  macOS is not a target yet (see WINDOWS-MACOS.md §2.5).
+- Third target (2026-12-09): **macOS x86-64, Mach-O**
+  (`--target macos-x86_64`; default output bare `<stem>`, Intel
+  only). The internal ABI stays System V; OS calls go through
+  dyld lazy-bind stubs to libSystem (`_mmap`, `_write`,
+  `_pthread_*`, …). **Structural verification only:** the
+  Mach-O writer, runtime helpers (allocator, file IO, threads,
+  mutexes/channels) and Rust structural tests pass on the Linux
+  host (`cargo test` 338/338), but no binary has been executed
+  on a real Mac — execution is unverified and is Dat's manual
+  step (WINDOWS-MACOS.md §7.5). Known v1 limits: no
+  `macos-aarch64`, no `__unwind_info`, `create_dir_all` /
+  `read_dir` / `current_dir` return `Err` on macOS, ad-hoc
+  code signature not yet validated with `codesign --verify`.
+  See WINDOWS-MACOS.md §2.5.
 - Calling convention: arguments in `rdi, rsi, rdx, rcx, r8, r9`, the rest on the stack; return value in `rax`.
 - Small structs (<= 16 bytes) may be passed in registers under System V; larger structs are passed by pointer.
 - `main` is the entry point; the compiler generates `_start` itself, calls `main`, then exits via syscall.

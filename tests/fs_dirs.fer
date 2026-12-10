@@ -1,0 +1,67 @@
+// v2.0 port (P0): the three new std functions —
+// `std::fs::create_dir_all`, `std::fs::read_dir` and
+// `std::env::current_dir`. Takes the output directory as
+// `args[1]` so the test stays hermetic.
+fn main() {
+    let args = std::env::args();
+    let base = &args[1];
+    // Nested creation, twice (the second is EEXIST -> Ok).
+    let nested = format!("{}/a/b/c", base);
+    match std::fs::create_dir_all(&nested) {
+        Ok(()) => println!("mkdir ok"),
+        Err(e) => println!("mkdir err: {}", e),
+    }
+    match std::fs::create_dir_all(&nested) {
+        Ok(()) => println!("mkdir again ok"),
+        Err(e) => println!("mkdir again err: {}", e),
+    }
+    // A file inside, so the listing has two entries.
+    let f = format!("{}/a/b/hello.txt", base);
+    match std::fs::write(&f, "hi") {
+        Ok(()) => {},
+        Err(e) => println!("write err: {}", e),
+    }
+    // Listing: order is filesystem order, so report the
+    // count and membership, never the order. Iterating by
+    // index: `for n in &names` is rejected by design (the
+    // loop variable holds the element by value, so iterating
+    // a `Vec<String>` by reference would move each element
+    // out of borrowed content — see `check_for_iter`).
+    let ab = format!("{}/a/b", base);
+    match std::fs::read_dir(&ab) {
+        Ok(names) => {
+            println!("entries: {}", names.len());
+            let mut found_txt = false;
+            let mut found_c = false;
+            let mut i = 0;
+            while i < names.len() {
+                if names[i] == "hello.txt" {
+                    found_txt = true;
+                }
+                if names[i] == "c" {
+                    found_c = true;
+                }
+                i += 1;
+            }
+            println!("has hello.txt: {}", found_txt);
+            println!("has c: {}", found_c);
+        },
+        Err(e) => println!("read_dir err: {}", e),
+    }
+    // A missing directory is Err, not a panic.
+    let nope = format!("{}/nope", base);
+    match std::fs::read_dir(&nope) {
+        Ok(_) => println!("missing unexpectedly ok"),
+        Err(e) => println!("missing err: {}", e),
+    }
+    // mkdir on an existing file is Err.
+    match std::fs::create_dir_all(&f) {
+        Ok(()) => println!("mkdir file unexpectedly ok"),
+        Err(e) => println!("mkdir file err: {}", e),
+    }
+    // The working directory.
+    match std::env::current_dir() {
+        Ok(d) => println!("cwd: {}", d),
+        Err(e) => println!("cwd err: {}", e),
+    }
+}

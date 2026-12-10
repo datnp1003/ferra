@@ -1,0 +1,82 @@
+{
+  "tool": "ferra benchmark pack v1",
+  "date_utc": "2026-12-09T15:05:49+00:00",
+  "commit": "f79a0757ca65958ef6702accc982a4b8a66e1606",
+  "binary": "/home/hatch/workspace/work/ferra-lang/release/ferra-2.0.0-linux-x86_64",
+  "binary_sha256": "868692f82dec848566fb05e02fdd4c5adbc8476c813b286633bd64c7472d528f",
+  "machine": {
+    "os": "Linux 7.0.0-56-generic",
+    "arch": "x86_64",
+    "cpu": "AMD EPYC 9D25 126-Core Processor",
+    "cpus": 4,
+    "mem_total_mb": 7997
+  },
+  "measurements": [
+    {
+      "name": "cli_startup_version",
+      "samples": 20,
+      "unit": "ms",
+      "p50": 1.557,
+      "min": 1.305,
+      "max": 2.952,
+      "mean": 1.612
+    },
+    {
+      "name": "tiny_build_hello",
+      "samples": 8,
+      "unit": "ms",
+      "p50": 4.079,
+      "min": 3.232,
+      "max": 4.81,
+      "mean": 4.038
+    },
+    {
+      "name": "runtime_fib30",
+      "samples": 12,
+      "unit": "ms",
+      "p50": 12.372,
+      "min": 12.001,
+      "max": 15.266,
+      "mean": 12.854,
+      "expected_output": "832040"
+    },
+    {
+      "name": "runtime_wc_1mb",
+      "samples": 12,
+      "unit": "ms",
+      "p50": 11.131,
+      "min": 10.376,
+      "max": 16.28,
+      "mean": 11.861,
+      "fixture_bytes": 968000,
+      "expected_output": "22000 198000 968000"
+    },
+    {
+      "name": "test_driver_check",
+      "samples": 1,
+      "unit": "s",
+      "p50": 0.37,
+      "min": 0.37,
+      "max": 0.37,
+      "mean": 0.37,
+      "max_rss_mb": 69.2,
+      "items": 1201
+    },
+    {
+      "name": "cargo_test",
+      "samples": 1,
+      "unit": "s",
+      "p50": 34.87,
+      "min": 34.87,
+      "max": 34.87,
+      "mean": 34.87,
+      "tests_passed": 326,
+      "dir": "/home/hatch/workspace/tmp-ferra-bench-clean"
+    }
+  ],
+  "gates": {
+    "fib_55": true,
+    "wc_4_13_75": true
+  },
+  "failures": []
+}

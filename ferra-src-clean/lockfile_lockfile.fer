@@ -1,0 +1,405 @@
+// lockfile/lockfile.fer — `ferra.lock` render / parse / verify
+// (V2.0.md §4.4; mirrors src/lockfile.rs).
+//
+// Format version 1, byte-exact (see `lockfile_text`): a 3-line
+// header comment, a blank line, `version = 1`, then per package
+// sorted by name a blank line + `[[package]]` + name/version/
+// source lines. `source` is `path+<relative path>` from the
+// lockfile directory.
+//
+// The same Ferra pitfalls as `resolve_resolve.fer` apply (see its
+// header): no tuple destructuring in module code, no `&` of
+// struct fields / match-bound variables / `&str` bindings,
+// string results returned by value, statement-form `match`.
+
+mod manifest_manifest;
+mod resolve_resolve;
+
+// ---------- small helpers ----------
+
+fn lockfile_substr(s: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end && i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn lockfile_is_digit_char(c: char) -> bool {
+    let n = c as i32;
+    return n >= 48 && n <= 57;
+}
+
+fn lockfile_all_digits(s: &str) -> bool {
+    if s.len() == 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < s.len() {
+        if !lockfile_is_digit_char(s[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Parse a non-negative integer ("12" -> 12); (ok, value).
+fn lockfile_parse_u64(s: &str) -> (bool, i32) {
+    if !lockfile_all_digits(s) {
+        return (false, 0);
+    }
+    let mut v = 0;
+    let mut i = 0;
+    while i < s.len() {
+        v = v * 10 + (s[i] as i32 - 48);
+        i += 1;
+    }
+    return (true, v);
+}
+
+// Reproduce the Rust `Version::parse` error text for a bad
+// version string (used when a lockfile entry's version does not
+// parse); "" when the version is valid. The Rust lockfile reader
+// wraps this text in its own `invalid ferra.lock` error, so the
+// double `error:` prefix is faithful, not a bug.
+fn lockfile_version_err_text(s: &str, path: &str, line: i32) -> String {
+    let mut i = 0;
+    let mut bad_char = false;
+    while i < s.len() {
+        if s[i] == '-' || s[i] == '+' {
+            bad_char = true;
+        }
+        i += 1;
+    }
+    if bad_char {
+        return format!("error: version '{}' in ferra.toml at {}:{}: prerelease versions are not supported in v2.0", s, path, line);
+    }
+    let parts = s.split(".");
+    let mut ok = true;
+    if parts.len() != 3 {
+        ok = false;
+    } else {
+        let mut j = 0;
+        while j < 3 {
+            let p = format!("{}", parts[j]);
+            if !lockfile_all_digits(&p) {
+                ok = false;
+            }
+            j += 1;
+        }
+    }
+    if !ok {
+        return format!("error: invalid ferra.toml at {}:{}: version '{}' is not valid semver MAJOR.MINOR.PATCH", path, line, s);
+    }
+    return String::from("");
+}
+
+// ---------- lockfile entries ----------
+
+pub struct LockEntries {
+    ok: bool,
+    err: String,
+    names: Vec<String>,
+    major: Vec<i32>,
+    minor: Vec<i32>,
+    patch: Vec<i32>,
+    sources: Vec<String>,
+}
+
+fn lockfile_entries_failed(err: String) -> LockEntries {
+    let e_n: Vec<String> = Vec::new();
+    let e_maj: Vec<i32> = Vec::new();
+    let e_min: Vec<i32> = Vec::new();
+    let e_pat: Vec<i32> = Vec::new();
+    let e_src: Vec<String> = Vec::new();
+    return LockEntries { ok: false, err: err, names: e_n, major: e_maj, minor: e_min, patch: e_pat, sources: e_src };
+}
+
+pub fn lockfile_entries_ok(e: &LockEntries) -> bool {
+    return e.ok;
+}
+
+pub fn lockfile_entries_err(e: &LockEntries) -> String {
+    return format!("{}", e.err);
+}
+
+pub fn lockfile_entries_count(e: &LockEntries) -> i32 {
+    return e.names.len();
+}
+
+pub fn lockfile_entries_name(e: &LockEntries, i: i32) -> String {
+    return format!("{}", e.names[i]);
+}
+
+pub fn lockfile_entries_version(e: &LockEntries, i: i32) -> String {
+    let v = manifest_version_new(e.major[i], e.minor[i], e.patch[i]);
+    return manifest_version_to_string(&v);
+}
+
+pub fn lockfile_entries_source(e: &LockEntries, i: i32) -> String {
+    return format!("{}", e.sources[i]);
+}
+
+// ---------- render ----------
+
+// Render the lockfile text for a resolved graph (exact format:
+// header comment, `version = 1`, `[[package]]` blocks sorted by
+// name). The sort is a hand-written insertion sort over package
+// indices (G14: never order by `HashMap.keys()`).
+pub fn lockfile_text(g: &ResolveGraph) -> String {
+    let n = resolve_graph_count(g);
+    let mut idx: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        idx.push(i);
+        i += 1;
+    }
+    let mut a = 1;
+    while a < idx.len() {
+        let key = idx[a];
+        let key_name = resolve_graph_pkg_name(g, key);
+        let mut j = a - 1;
+        while j >= 0 {
+            let cur_name = resolve_graph_pkg_name(g, idx[j]);
+            if resolve_str_cmp(&cur_name, &key_name) <= 0 {
+                break;
+            }
+            idx[j + 1] = idx[j];
+            j -= 1;
+        }
+        idx[j + 1] = key;
+        a += 1;
+    }
+    let mut out = String::from("# This file is automatically generated by ferra. Do not edit it by hand.\n");
+    out.push_str("# Format version 1. It records the exact resolved dependency graph\n");
+    out.push_str("# (name, version, and source path) for reproducible builds.\n");
+    out.push_str("\n");
+    out.push_str("version = 1\n");
+    let mut k = 0;
+    while k < idx.len() {
+        let p = idx[k];
+        let name = resolve_graph_pkg_name(g, p);
+        let ver = resolve_graph_pkg_version(g, p);
+        let src = resolve_graph_pkg_source(g, p);
+        out.push_str("\n");
+        out.push_str("[[package]]\n");
+        out.push_str("name = \"");
+        out.push_str(&name);
+        out.push_str("\"\n");
+        out.push_str("version = \"");
+        out.push_str(&ver);
+        out.push_str("\"\n");
+        out.push_str("source = \"");
+        out.push_str(&src);
+        out.push_str("\"\n");
+        k += 1;
+    }
+    return out;
+}
+
+// Write the lockfile when the resolved graph differs from the
+// existing one. Returns (wrote, err): (true, "") when written,
+// (false, "") when already up to date (mtime untouched),
+// (false, err) on write failure. The caller prints
+// `ferra.lock updated` on stdout when it wrote.
+pub fn lockfile_write_if_changed(g: &ResolveGraph, path: &str) -> (bool, String) {
+    let text = lockfile_text(g);
+    let mut existing = String::from("");
+    let mut have_existing = false;
+    match std::fs::read_to_string(path) {
+        Ok(c) => {
+            have_existing = true;
+            existing = format!("{}", c);
+        },
+        Err(_e) => {
+            have_existing = false;
+        },
+    }
+    if have_existing && existing == text {
+        return (false, String::from(""));
+    }
+    let p = format!("{}", path);
+    match std::fs::write(&p, &text) {
+        Ok(()) => {
+            return (true, String::from(""));
+        },
+        Err(_e) => {
+            return (false, format!("error: cannot write {}: cannot write file", path));
+        },
+    }
+}
+
+// ---------- parse ----------
+
+// Parse a lockfile. The format version must be 1.
+pub fn lockfile_read(path: &str) -> LockEntries {
+    let p = format!("{}", path);
+    let mut text = String::from("");
+    let mut read_ok = false;
+    match std::fs::read_to_string(&p) {
+        Ok(c) => {
+            read_ok = true;
+            text = format!("{}", c);
+        },
+        Err(_e) => {
+            read_ok = false;
+        },
+    }
+    if !read_ok {
+        return lockfile_entries_failed(format!("error: cannot read {}: cannot read file", path));
+    }
+    let mut version: i32 = -1;
+    let mut names: Vec<String> = Vec::new();
+    let mut major: Vec<i32> = Vec::new();
+    let mut minor: Vec<i32> = Vec::new();
+    let mut patch: Vec<i32> = Vec::new();
+    let mut sources: Vec<String> = Vec::new();
+    let mut cur_name = String::from("");
+    let mut cur_major = 0;
+    let mut cur_minor = 0;
+    let mut cur_patch = 0;
+    let mut cur_source = String::from("");
+    let mut in_block = false;
+    let lines = text.lines();
+    let mut li = 0;
+    while li < lines.len() {
+        let line_no = li + 1;
+        let raw = format!("{}", lines[li]);
+        let trimmed = raw.trim();
+        let line = format!("{}", trimmed);
+        if line.len() == 0 || line.starts_with("#") {
+            li += 1;
+            continue;
+        }
+        if line == "[[package]]" {
+            if in_block {
+                names.push(format!("{}", cur_name));
+                major.push(cur_major);
+                minor.push(cur_minor);
+                patch.push(cur_patch);
+                sources.push(format!("{}", cur_source));
+            }
+            cur_name = String::from("");
+            cur_major = 0;
+            cur_minor = 0;
+            cur_patch = 0;
+            cur_source = String::from("");
+            in_block = true;
+            li += 1;
+            continue;
+        }
+        let eq = line.find("=");
+        if eq < 0 {
+            return lockfile_entries_failed(format!("error: invalid ferra.lock at {}:{}: expected 'key = value'", path, line_no));
+        }
+        let key_raw = lockfile_substr(&line, 0, eq);
+        let key_t = key_raw.trim();
+        let key = format!("{}", key_t);
+        let val_raw = lockfile_substr(&line, eq + 1, line.len());
+        let val_t = val_raw.trim();
+        let value = format!("{}", val_t);
+        if key == "version" && !in_block {
+            let pv = lockfile_parse_u64(&value);
+            if !pv.0 {
+                return lockfile_entries_failed(format!("error: invalid ferra.lock at {}:{}: 'version' must be an integer", path, line_no));
+            }
+            version = pv.1;
+            li += 1;
+            continue;
+        }
+        if !in_block {
+            return lockfile_entries_failed(format!("error: invalid ferra.lock at {}:{}: key '{}' outside a [[package]] block", path, line_no, key));
+        }
+        if value.len() < 2 || !value.starts_with("\"") || !value.ends_with("\"") {
+            return lockfile_entries_failed(format!("error: invalid ferra.lock at {}:{}: value for '{}' must be a double-quoted string", path, line_no, key));
+        }
+        let inner = lockfile_substr(&value, 1, value.len() - 1);
+        if key == "name" {
+            cur_name = format!("{}", inner);
+        } else if key == "version" {
+            let verr = lockfile_version_err_text(&inner, path, line_no);
+            if verr != "" {
+                return lockfile_entries_failed(format!("error: invalid ferra.lock at {}:{}: {}", path, line_no, verr));
+            }
+            let vv = manifest_version_try_parse(&inner);
+            let v = vv.1;
+            cur_major = v.major;
+            cur_minor = v.minor;
+            cur_patch = v.patch;
+        } else if key == "source" {
+            cur_source = format!("{}", inner);
+        } else {
+            return lockfile_entries_failed(format!("error: invalid ferra.lock at {}:{}: unknown key '{}'", path, line_no, key));
+        }
+        li += 1;
+    }
+    if in_block {
+        names.push(format!("{}", cur_name));
+        major.push(cur_major);
+        minor.push(cur_minor);
+        patch.push(cur_patch);
+        sources.push(format!("{}", cur_source));
+    }
+    if version < 0 {
+        return lockfile_entries_failed(format!("error: invalid ferra.lock at {}: missing 'version'", path));
+    }
+    if version != 1 {
+        return lockfile_entries_failed(format!("error: unsupported ferra.lock format version {} (this compiler supports version 1); delete ferra.lock and rebuild", version));
+    }
+    return LockEntries { ok: true, err: String::from(""), names: names, major: major, minor: minor, patch: patch, sources: sources };
+}
+
+// ---------- --locked verification ----------
+
+// `--locked` verification (V2.0.md §4.4): the lockfile must
+// exist and match the resolution exactly. Returns (ok, err).
+pub fn lockfile_verify(g: &ResolveGraph, path: &str) -> (bool, String) {
+    if !resolve_file_exists(path) {
+        return (false, String::from("error: ferra.lock not found; run `ferra build` to generate it (or remove --locked)"));
+    }
+    let entries = lockfile_read(path);
+    if !lockfile_entries_ok(&entries) {
+        return (false, lockfile_entries_err(&entries));
+    }
+    let n = resolve_graph_count(g);
+    let mut i = 0;
+    while i < n {
+        let name = resolve_graph_pkg_name(g, i);
+        let ver = resolve_graph_pkg_version(g, i);
+        let src = resolve_graph_pkg_source(g, i);
+        let mut found = -1;
+        let mut j = 0;
+        while j < lockfile_entries_count(&entries) {
+            let en = lockfile_entries_name(&entries, j);
+            if en == name {
+                found = j;
+            }
+            j += 1;
+        }
+        if found < 0 {
+            return (false, format!("error: ferra.lock is out of date: '{}' is not in the lockfile but resolves to {}; run `ferra build` to update it", name, ver));
+        }
+        let ever = lockfile_entries_version(&entries, found);
+        if ever != ver {
+            return (false, format!("error: ferra.lock is out of date: '{}' is {} in the lockfile but resolves to {}; run `ferra build` to update it", name, ever, ver));
+        }
+        let esrc = lockfile_entries_source(&entries, found);
+        if esrc != src {
+            return (false, format!("error: ferra.lock is out of date: '{}' source in the lockfile is '{}' but resolves to '{}'; run `ferra build` to update it", name, esrc, src));
+        }
+        i += 1;
+    }
+    let mut k = 0;
+    while k < lockfile_entries_count(&entries) {
+        let en = lockfile_entries_name(&entries, k);
+        let en_norm = manifest_normalize_name(&en);
+        if resolve_graph_pkg_index(g, &en_norm) < 0 {
+            return (false, format!("error: ferra.lock is out of date: '{}' is in the lockfile but not in the resolved graph; run `ferra build` to update it", en));
+        }
+        k += 1;
+    }
+    return (true, String::from(""));
+}

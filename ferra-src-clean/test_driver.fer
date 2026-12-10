@@ -390,6 +390,67 @@ fn check_codegen_header(path: &str, name: &str) -> bool {
 
 // ---------- main ----------
 
+// Write a whole file; false on failure.
+fn t_write(path: &str, text: &str) -> bool {
+    match std::fs::write(path, text) {
+        Ok(()) => { return true; },
+        Err(_e) => { return false; },
+    }
+}
+
+// Create a directory tree; false on failure.
+fn t_mkdir_all(path: &str) -> bool {
+    match std::fs::create_dir_all(path) {
+        Ok(()) => { return true; },
+        Err(_e) => { return false; },
+    }
+}
+
+// True when `dir` contains an entry named `name`.
+fn t_dir_has(dir: &str, name: &str) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(names) => {
+            let mut i = 0;
+            while i < names.len() {
+                if names[i] == name { return true; }
+                i += 1;
+            }
+            return false;
+        },
+        Err(_e) => { return false; },
+    }
+}
+
+// Project fixtures under /tmp/ferra-driver-test (T1-like,
+// T5 multibin, T3 workspace, lib-only). The built binaries
+// are NOT executed here (no process spawning) — execution
+// comparison lives in the shell harness / P7 e2e.
+fn t_setup_projects() -> bool {
+    let mut ok = true;
+    ok = ok && t_mkdir_all("/tmp/ferra-driver-test/t1/app/src");
+    ok = ok && t_mkdir_all("/tmp/ferra-driver-test/t1/text-utils/src");
+    ok = ok && t_write("/tmp/ferra-driver-test/t1/text-utils/ferra.toml", "[package]\nname = \"text-utils\"\nversion = \"0.1.0\"\n\n[lib]\n");
+    ok = ok && t_write("/tmp/ferra-driver-test/t1/text-utils/src/lib.fer", "pub fn double(x: i32) -> i32 { x * 2 }\n");
+    ok = ok && t_write("/tmp/ferra-driver-test/t1/app/ferra.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ntext-utils = { path = \"../text-utils\" }\n");
+    ok = ok && t_write("/tmp/ferra-driver-test/t1/app/src/main.fer", "fn main() { println!(\"{}\", text_utils::double(21)); }\n");
+    ok = ok && t_mkdir_all("/tmp/ferra-driver-test/t5/tool/src/bin");
+    ok = ok && t_write("/tmp/ferra-driver-test/t5/tool/ferra.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n\n[lib]\n\n[[bin]]\nname = \"tool-a\"\n\n[[bin]]\nname = \"tool-b\"\n");
+    ok = ok && t_write("/tmp/ferra-driver-test/t5/tool/src/lib.fer", "pub fn greet() -> i32 { 1 }\n");
+    ok = ok && t_write("/tmp/ferra-driver-test/t5/tool/src/bin/tool-a.fer", "fn main() { println!(\"a {}\", greet()); }\n");
+    ok = ok && t_write("/tmp/ferra-driver-test/t5/tool/src/bin/tool-b.fer", "fn main() { println!(\"b {}\", greet()); }\n");
+    ok = ok && t_mkdir_all("/tmp/ferra-driver-test/t3/wc/src");
+    ok = ok && t_mkdir_all("/tmp/ferra-driver-test/t3/text-utils/src");
+    ok = ok && t_write("/tmp/ferra-driver-test/t3/ferra.toml", "[workspace]\nmembers = [\"wc\", \"text-utils\"]\n");
+    ok = ok && t_write("/tmp/ferra-driver-test/t3/text-utils/ferra.toml", "[package]\nname = \"text-utils\"\nversion = \"0.1.0\"\n\n[lib]\n");
+    ok = ok && t_write("/tmp/ferra-driver-test/t3/text-utils/src/lib.fer", "pub fn double(x: i32) -> i32 { x * 2 }\n");
+    ok = ok && t_write("/tmp/ferra-driver-test/t3/wc/ferra.toml", "[package]\nname = \"wc\"\nversion = \"0.1.0\"\n\n[dependencies]\ntext-utils = { path = \"../text-utils\" }\n");
+    ok = ok && t_write("/tmp/ferra-driver-test/t3/wc/src/main.fer", "fn main() { println!(\"{}\", text_utils::double(21)); }\n");
+    ok = ok && t_mkdir_all("/tmp/ferra-driver-test/mylib/src");
+    ok = ok && t_write("/tmp/ferra-driver-test/mylib/ferra.toml", "[package]\nname = \"my-lib\"\nversion = \"0.1.0\"\n\n[lib]\n");
+    ok = ok && t_write("/tmp/ferra-driver-test/mylib/src/lib.fer", "pub fn hello() -> String {\n    String::from(\"hello from my-lib\")\n}\n");
+    return ok;
+}
+
 fn main() -> i32 {
     let mut pass = 0;
     let mut fail = 0;
@@ -399,9 +460,23 @@ fn main() -> i32 {
     if expect_code("ferra --help", 0, "cli-help") { pass += 1; } else { fail += 1; }
     if expect_code("ferra --version", 0, "cli-version") { pass += 1; } else { fail += 1; }
     if expect_code("ferra frobnicate", 2, "cli-unknown-command") { pass += 1; } else { fail += 1; }
-    if expect_code("ferra build", 2, "cli-build-no-file") { pass += 1; } else { fail += 1; }
-    if expect_code("ferra run", 2, "cli-run-no-file") { pass += 1; } else { fail += 1; }
-    if expect_code("ferra check", 2, "cli-check-no-file") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra build", 1, "cli-build-no-manifest") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra run", 1, "cli-run-no-manifest") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra check", 1, "cli-check-no-manifest") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra build examples/hello.fer -p x", 2, "cli-combine-file-and-project-flag") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra build examples/hello.fer --locked", 2, "cli-combine-file-and-locked") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra build --manifest-path .", 1, "cli-manifest-path-is-dir") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra new BadName", 2, "cli-new-bad-name") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra new std", 2, "cli-new-reserved-name") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra new", 2, "cli-new-no-name") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra new a b", 2, "cli-new-two-names") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra new --bogus x", 2, "cli-new-unknown-flag") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra new ferra-src-clean", 2, "cli-new-dir-exists") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra init", 2, "cli-init-nonempty") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra add", 2, "cli-add-no-args") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra add x", 2, "cli-add-no-path") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra add x y --path z", 2, "cli-add-two-names") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra add x --bogus", 2, "cli-add-unknown-flag") { pass += 1; } else { fail += 1; }
     if expect_code("ferra check nope.fer", 2, "cli-check-missing-file") { pass += 1; } else { fail += 1; }
     if expect_code("ferra check Cargo.toml", 2, "cli-check-not-fer") { pass += 1; } else { fail += 1; }
     if expect_code("ferra check examples/hello.fer --bogus", 2, "cli-unknown-flag") { pass += 1; } else { fail += 1; }
@@ -411,12 +486,12 @@ fn main() -> i32 {
     // --- help / version text ---
     let help = driver_help();
     let mut ok_help = 1;
-    if !help.contains("ferra build") || !help.contains("ferra check") || !help.contains("--dump-tokens") || !help.contains("Ferra 1.3.0") {
+    if !help.contains("ferra build") || !help.contains("ferra check") || !help.contains("ferra new") || !help.contains("--dump-tokens") || !help.contains("Ferra 2.0.0") {
         println!("FAIL cli-help-text: missing expected help content");
         ok_help = 0;
     }
     if report(ok_help == 1, "cli-help-text") { pass += 1; } else { fail += 1; }
-    if report(driver_version() == "ferra 1.3.0", "cli-version-text") { pass += 1; } else { fail += 1; }
+    if report(driver_version() == "ferra 2.0.0", "cli-version-text") { pass += 1; } else { fail += 1; }
 
     // --- default output (pure function) ---
     let mut ok_out = 1;
@@ -424,6 +499,28 @@ fn main() -> i32 {
     if driver_default_output("fib.fer") != "fib" { ok_out = 0; }
     if driver_default_output("examples/wc.fer") != "examples/wc" { ok_out = 0; }
     if report(ok_out == 1, "cli-default-output") { pass += 1; } else { fail += 1; }
+
+    // --- project helpers: `new` text + dependency insertion (pure functions) ---
+    let mut ok_new = 1;
+    if driver_new_manifest_text("hello", 0) != "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"1\"\n\n[dependencies]\n" { ok_new = 0; }
+    if driver_new_manifest_text("my-lib", 1) != "[package]\nname = \"my-lib\"\nversion = \"0.1.0\"\nedition = \"1\"\n\n[lib]\n\n[dependencies]\n" { ok_new = 0; }
+    if driver_new_main_src() != "fn main() {\n    println!(\"hello, ferra\");\n}\n" { ok_new = 0; }
+    if driver_new_lib_src("my-lib") != "pub fn hello() -> String {\n    String::from(\"hello from my-lib\")\n}\n" { ok_new = 0; }
+    if report(ok_new == 1, "proj-new-text") { pass += 1; } else { fail += 1; }
+    let mut ok_ins = 1;
+    let ins1 = driver_insert_dependency_line("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ntext-utils = { path = \"../text-utils\" }\n", "my-lib = { path = \"../my-lib\" }");
+    if !ins1.0 || ins1.1 != "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ntext-utils = { path = \"../text-utils\" }\nmy-lib = { path = \"../my-lib\" }\n" { ok_ins = 0; }
+    let ins2 = driver_insert_dependency_line("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n", "my-lib = { path = \"../my-lib\" }");
+    if !ins2.0 || ins2.1 != "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmy-lib = { path = \"../my-lib\" }\n" { ok_ins = 0; }
+    let ins3 = driver_insert_dependency_line("[package]\nname = \"app\"\nversion = \"0.1.0\"\n", "dep = { path = \"../dep\" }");
+    if !ins3.0 || ins3.1 != "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n" { ok_ins = 0; }
+    if report(ok_ins == 1, "proj-insert-dependency-line") { pass += 1; } else { fail += 1; }
+    // `discover_manifest` errors (walk-up success is covered
+    // by the project build cases below, via --manifest-path).
+    let d1 = driver_discover_manifest(String::from("."), 1);
+    if report(!d1.0 && d1.1.contains("is a directory"), "proj-discover-dir") { pass += 1; } else { fail += 1; }
+    let d2 = driver_discover_manifest(String::from("/tmp/ferra-driver-test/nope.toml"), 1);
+    if report(!d2.0 && d2.1.contains("file not found"), "proj-discover-missing") { pass += 1; } else { fail += 1; }
 
     // --- check mode: valid fixtures ---
     if expect_code("ferra check examples/hello.fer", 0, "check-hello") { pass += 1; } else { fail += 1; }
@@ -548,6 +645,36 @@ fn main() -> i32 {
     if expect_code("ferra run examples/wc.fer --output ferra-src/driver_out/wc_run -- examples/wc_input.txt", 0, "run-wc-with-args") { pass += 1; } else { fail += 1; }
     if expect_code("ferra build tests/type_errors/mismatch.fer --output ferra-src/driver_out/bad", 1, "build-type-error-fails") { pass += 1; } else { fail += 1; }
     if expect_code("ferra build tests/codegen_error_loc.fer --output ferra-src/driver_out/bad2", 1, "build-codegen-error-fails") { pass += 1; } else { fail += 1; }
+
+    // --- project mode: build / check / run on fixtures ---
+    if report(t_setup_projects(), "proj-setup") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra build --manifest-path /tmp/ferra-driver-test/t1/app/ferra.toml", 0, "proj-t1-build") { pass += 1; } else { fail += 1; }
+    let mut ok_t1 = 1;
+    let lock1 = read_file("/tmp/ferra-driver-test/t1/app/ferra.lock");
+    if !lock1.contains("name = \"text-utils\"") || !lock1.contains("source = \"path+../text-utils\"") { ok_t1 = 0; }
+    if !t_dir_has("/tmp/ferra-driver-test/t1/app/target", "app") { ok_t1 = 0; }
+    if report(ok_t1 == 1, "proj-t1-lockfile-and-target") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra build --manifest-path /tmp/ferra-driver-test/t1/app/ferra.toml", 0, "proj-t1-rebuild") { pass += 1; } else { fail += 1; }
+    let lock2 = read_file("/tmp/ferra-driver-test/t1/app/ferra.lock");
+    if report(lock1 == lock2, "proj-t1-lockfile-stable") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra build --locked --manifest-path /tmp/ferra-driver-test/t1/app/ferra.toml", 0, "proj-t1-locked") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra check --manifest-path /tmp/ferra-driver-test/t1/app/ferra.toml", 0, "proj-t1-check") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra build --manifest-path /tmp/ferra-driver-test/t5/tool/ferra.toml", 0, "proj-t5-build") { pass += 1; } else { fail += 1; }
+    if report(t_dir_has("/tmp/ferra-driver-test/t5/tool/target", "tool-a") && t_dir_has("/tmp/ferra-driver-test/t5/tool/target", "tool-b"), "proj-t5-both-bins") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra run --manifest-path /tmp/ferra-driver-test/t5/tool/ferra.toml", 1, "proj-t5-run-no-bin") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra run --bin tool-b --manifest-path /tmp/ferra-driver-test/t5/tool/ferra.toml", 0, "proj-t5-run-bin") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra check --manifest-path /tmp/ferra-driver-test/mylib/ferra.toml", 0, "proj-lib-check") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra build --manifest-path /tmp/ferra-driver-test/mylib/ferra.toml", 1, "proj-lib-build-fails") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra build --manifest-path /tmp/ferra-driver-test/t3/ferra.toml", 1, "proj-t3-virtual-no-p") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra build -p wc --manifest-path /tmp/ferra-driver-test/t3/ferra.toml", 0, "proj-t3-p-wc") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra build --workspace --manifest-path /tmp/ferra-driver-test/t3/ferra.toml", 0, "proj-t3-workspace") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra build -p nope --manifest-path /tmp/ferra-driver-test/t3/ferra.toml", 1, "proj-t3-unknown-p") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra check --workspace --manifest-path /tmp/ferra-driver-test/t3/ferra.toml", 0, "proj-t3-check-workspace") { pass += 1; } else { fail += 1; }
+    // `new` writes a real package tree (into /tmp, never the
+    // repo root — Ferra has no remove-dir).
+    let w = driver_write_new_package("/tmp/ferra-driver-test/newpkg", "newpkg", 0);
+    if report(w.0 && read_file("/tmp/ferra-driver-test/newpkg/ferra.toml") == driver_new_manifest_text("newpkg", 0) && read_file("/tmp/ferra-driver-test/newpkg/src/main.fer") == driver_new_main_src(), "proj-write-new") { pass += 1; } else { fail += 1; }
+    if expect_code("ferra build --manifest-path /tmp/ferra-driver-test/newpkg/ferra.toml", 0, "proj-newpkg-build") { pass += 1; } else { fail += 1; }
 
     println!("DRIVER: {} passed, {} failed", pass, fail);
     println!("Binaries written to ferra-src/driver_out/ — run ferra-src/check_driver_outputs.sh to execute them and compare stage-1 vs Rust CLI output.");

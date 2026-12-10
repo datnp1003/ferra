@@ -1,0 +1,631 @@
+// ferra-src-clean/test_loader_project.fer — test driver for
+// project loading (v2.0 package manager, `modules_loader.fer`
+// `loader_load_project`, P4: collect + index + rewrite +
+// merge).
+//
+// The driver lives flat next to the module it tests, like
+// `test_manifest.fer` / `test_resolve.fer`. Unit programs print
+// PASS/FAIL per case plus a "<n> passed, <n> failed" summary,
+// and exit 0 when all pass, 1 otherwise. Fixture trees are
+// written under `/tmp/ferra-project-test/<case>/` (overwritten
+// on every run).
+//
+// Usage (run from the repo root, `workspace/work/ferra-lang`):
+//   ferra run ferra-src-clean/test_loader_project.fer
+//   (With the Rust-built compiler: prefix with
+//   `cargo run -q -- run`.)
+//
+// Test cases mirror the Rust tests in `src/modules.rs`
+// (T1/T2 loads, internal collision, library `fn main`,
+// module-vs-dependency clash, module cycle, missing module)
+// plus Ferra-side extras (module display names, enum display
+// names, the lexical containment predicate).
+
+mod resolve_resolve;
+mod modules_loader;
+mod types_typecheck;
+
+// Typecheck a loaded project program (expand + typecheck,
+// like the driver pipeline). P5 cases use these helpers.
+fn tc_expect_ok(p: &Program, name: &str) -> bool {
+    let info = typecheck_check_with_info(p);
+    if info.ok {
+        return true;
+    }
+    println!("{} tc err: {} at {}:{}", name, info.err_message, info.err_file, info.err_line);
+    return false;
+}
+
+fn tc_expect_err(p: &Program, msg: &str, line: i32, name: &str) -> bool {
+    let info = typecheck_check_with_info(p);
+    if info.ok {
+        println!("{} tc err: expected error, got ok", name);
+        return false;
+    }
+    if info.err_message != msg || info.err_line != line {
+        println!("{} tc err: \"{}\" at line {} (want \"{}\" at line {})", name, info.err_message, info.err_line, msg, line);
+        return false;
+    }
+    return true;
+}
+
+fn report(passed: bool, name: &str) -> bool {
+    if passed {
+        println!("PASS {}", name);
+    } else {
+        println!("FAIL {}", name);
+    }
+    return passed;
+}
+
+fn t_mkdir(dir: &str) {
+    match std::fs::create_dir_all(dir) {
+        Ok(()) => {},
+        Err(_e) => {},
+    }
+}
+
+fn t_write(path: &str, content: &str) {
+    match std::fs::write(path, content) {
+        Ok(()) => {},
+        Err(_e) => {},
+    }
+}
+
+// Write a package dir: `ferra.toml` + `src/lib.fer` when
+// `lib_body` != "" and/or `src/main.fer` when `bin_body` != "".
+// `deps` is the full `[dependencies]` section text ("" when
+// none).
+fn t_pkg_full(dir: &str, name: &str, version: &str, lib_body: &str, bin_body: &str, deps: &str) {
+    let src_dir = format!("{}/src", dir);
+    t_mkdir(&src_dir);
+    let mut toml = format!("[package]\nname = \"{}\"\nversion = \"{}\"\n", name, version);
+    if deps != "" {
+        toml.push_str("\n");
+        toml.push_str(deps);
+    }
+    if lib_body != "" {
+        toml.push_str("\n[lib]\n");
+        let lib_path = format!("{}/src/lib.fer", dir);
+        t_write(&lib_path, lib_body);
+    }
+    if bin_body != "" {
+        let main_path = format!("{}/src/main.fer", dir);
+        t_write(&main_path, bin_body);
+    }
+    let toml_path = format!("{}/ferra.toml", dir);
+    t_write(&toml_path, &toml);
+}
+
+fn t_resolve(manifest_path: &str, lock_dir: &str) -> ResolveGraph {
+    return resolve_resolve(manifest_path, lock_dir, "", "2.0.0");
+}
+
+// Target-root vecs as a FLAT list (one entry per root, in
+// Rust `project_roots` order: dependencies first, then the
+// package's own lib, then the target root), filled by
+// reference (a tuple return would force the caller to
+// destructure, which miscompiles under the Ferra-written
+// compiler — see PORT-V2.0.md §2). `pkgs` carries the graph
+// package index of each root.
+fn t_place(roots: &mut Vec<String>, pkgs: &mut Vec<i32>, is_lib: &mut Vec<i32>, is_main: &mut Vec<i32>, g: &ResolveGraph, norm: &str, rel: &str, lib: i32, main: i32) {
+    let idx = resolve_graph_pkg_index(g, norm);
+    let dir = resolve_graph_pkg_dir(g, idx);
+    roots.push(format!("{}/{}", dir, rel));
+    pkgs.push(idx);
+    is_lib.push(lib);
+    is_main.push(main);
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+    let mut failed = 0;
+    let base = String::from("/tmp/ferra-project-test");
+    t_mkdir(&base);
+
+    // 1. t1-load: app + text-utils, display map + vis packages
+    // + pkg deps + package originals.
+    let t1 = format!("{}/t1", base);
+    t_pkg_full(&format!("{}/text-utils", t1), "text-utils", "0.1.0", "pub fn double(x: i32) -> i32 { x * 2 }\n", "", "");
+    t_pkg_full(&format!("{}/app", t1), "app", "0.1.0", "", "fn main() { println!(\"{}\", text_utils::double(21)); }\n", "[dependencies]\ntext-utils = { path = \"../text-utils\" }\n");
+    let g1 = t_resolve(&format!("{}/app/ferra.toml", t1), &format!("{}/app", t1));
+    let mut ok1 = resolve_graph_ok(&g1);
+    let mut r1: Vec<String> = Vec::new();
+    let mut l1: Vec<i32> = Vec::new();
+    let mut m1: Vec<i32> = Vec::new();
+    let mut p1: Vec<i32> = Vec::new();
+    t_place(&mut r1, &mut p1, &mut l1, &mut m1, &g1, "text_utils", "src/lib.fer", 1, 0);
+    t_place(&mut r1, &mut p1, &mut l1, &mut m1, &g1, "app", "src/main.fer", 0, 1);
+    let p1 = loader_load_project(&g1, &r1, &p1, &l1, &m1);
+    ok1 = ok1 && p1.ok;
+    ok1 = ok1 && program_item_count(&p1) == 2;
+    ok1 = ok1 && program_display_name(&p1, "__ferra__text_utils__double") == "text_utils::double";
+    ok1 = ok1 && program_display_name(&p1, "main") == "app::main";
+    let v1 = program_vis_lookup(&p1, "__ferra__text_utils__double");
+    ok1 = ok1 && v1 >= 0 && program_vis_package(&p1, v1) == "text_utils" && program_vis_public(&p1, v1) == 1;
+    let v1m = program_vis_lookup(&p1, "main");
+    ok1 = ok1 && v1m >= 0 && program_vis_package(&p1, v1m) == "app";
+    // P4: the rewritten program names the item and its call
+    // site by the internal name; no node text still carries
+    // the source name or the qualified source path.
+    ok1 = ok1 && program_node_text_has(&p1, "__ferra__text_utils__double");
+    ok1 = ok1 && !program_node_text_has(&p1, "double");
+    ok1 = ok1 && !program_node_text_has(&p1, "text_utils::double");
+    let d1 = program_pkg_deps(&p1, "app");
+    ok1 = ok1 && d1.len() == 1 && format!("{}", d1[0]) == "text_utils";
+    ok1 = ok1 && program_pkg_orig(&p1, "text_utils") == "text-utils";
+    ok1 = ok1 && program_pkg_orig(&p1, "app") == "app";
+    if !ok1 && !p1.ok {
+        println!("t1 err: {}", p1.err_message);
+    }
+    if report(ok1, "t1-load") { passed += 1; } else { failed += 1; }
+
+    // 2. module-load: app with `mod cli;`, module display name.
+    let t2 = format!("{}/module", base);
+    t_pkg_full(&format!("{}/app", t2), "app", "0.1.0", "", "mod cli;\nfn main() { println!(\"{}\", cli::helper()); }\n", "");
+    t_write(&format!("{}/app/src/cli.fer", t2), "pub fn helper() -> i32 { 7 }\n");
+    let g2 = t_resolve(&format!("{}/app/ferra.toml", t2), &format!("{}/app", t2));
+    let mut ok2 = resolve_graph_ok(&g2);
+    let mut r2: Vec<String> = Vec::new();
+    let mut l2: Vec<i32> = Vec::new();
+    let mut m2: Vec<i32> = Vec::new();
+    let mut p2: Vec<i32> = Vec::new();
+    t_place(&mut r2, &mut p2, &mut l2, &mut m2, &g2, "app", "src/main.fer", 0, 1);
+    let p2 = loader_load_project(&g2, &r2, &p2, &l2, &m2);
+    ok2 = ok2 && p2.ok;
+    ok2 = ok2 && program_item_count(&p2) == 2;
+    ok2 = ok2 && program_display_name(&p2, "__ferra__app__cli__helper") == "app::cli::helper";
+    ok2 = ok2 && program_display_name(&p2, "main") == "app::main";
+    let v2 = program_vis_lookup(&p2, "__ferra__app__cli__helper");
+    ok2 = ok2 && v2 >= 0 && program_vis_module(&p2, v2) == "cli" && program_vis_package(&p2, v2) == "app";
+    // P4: the call site `cli::helper()` is rewritten to the
+    // internal name, and no node text still says `helper` or
+    // `cli::helper`.
+    ok2 = ok2 && program_node_text_has(&p2, "__ferra__app__cli__helper");
+    ok2 = ok2 && !program_node_text_has(&p2, "helper");
+    ok2 = ok2 && !program_node_text_has(&p2, "cli::helper");
+    if !ok2 && !p2.ok {
+        println!("module err: {}", p2.err_message);
+    }
+    if report(ok2, "module-load") { passed += 1; } else { failed += 1; }
+
+    // 3. diamond-load (T2): d, b, c, a.
+    let t3 = format!("{}/diamond", base);
+    t_pkg_full(&format!("{}/d", t3), "d", "0.1.0", "pub fn seven() -> i32 { 7 }\n", "", "");
+    t_pkg_full(&format!("{}/b", t3), "b", "0.1.0", "pub fn get() -> i32 { d::seven() }\n", "", "[dependencies]\nd = { path = \"../d\" }\n");
+    t_pkg_full(&format!("{}/c", t3), "c", "0.1.0", "pub fn get() -> i32 { d::seven() }\n", "", "[dependencies]\nd = { path = \"../d\" }\n");
+    t_pkg_full(&format!("{}/a", t3), "a", "0.1.0", "", "fn main() { println!(\"{} {}\", b::get(), c::get()); }\n", "[dependencies]\nb = { path = \"../b\" }\nc = { path = \"../c\" }\n");
+    let g3 = t_resolve(&format!("{}/a/ferra.toml", t3), &format!("{}/a", t3));
+    let mut ok3 = resolve_graph_ok(&g3);
+    let mut r3: Vec<String> = Vec::new();
+    let mut l3: Vec<i32> = Vec::new();
+    let mut m3: Vec<i32> = Vec::new();
+    let mut p3: Vec<i32> = Vec::new();
+    t_place(&mut r3, &mut p3, &mut l3, &mut m3, &g3, "d", "src/lib.fer", 1, 0);
+    t_place(&mut r3, &mut p3, &mut l3, &mut m3, &g3, "b", "src/lib.fer", 1, 0);
+    t_place(&mut r3, &mut p3, &mut l3, &mut m3, &g3, "c", "src/lib.fer", 1, 0);
+    t_place(&mut r3, &mut p3, &mut l3, &mut m3, &g3, "a", "src/main.fer", 0, 1);
+    let p3 = loader_load_project(&g3, &r3, &p3, &l3, &m3);
+    ok3 = ok3 && p3.ok;
+    ok3 = ok3 && program_item_count(&p3) == 4;
+    ok3 = ok3 && program_display_name(&p3, "__ferra__d__seven") == "d::seven";
+    ok3 = ok3 && program_display_name(&p3, "__ferra__b__get") == "b::get";
+    ok3 = ok3 && program_display_name(&p3, "__ferra__c__get") == "c::get";
+    let d3a = program_pkg_deps(&p3, "a");
+    ok3 = ok3 && d3a.len() == 2 && format!("{}", d3a[0]) == "b" && format!("{}", d3a[1]) == "c";
+    let d3b = program_pkg_deps(&p3, "b");
+    ok3 = ok3 && d3b.len() == 1 && format!("{}", d3b[0]) == "d";
+    ok3 = ok3 && program_pkg_is_dep(&p3, "a", "b") && !program_pkg_is_dep(&p3, "a", "d");
+    if !ok3 && !p3.ok {
+        println!("diamond err: {}", p3.err_message);
+    }
+    if report(ok3, "diamond-load") { passed += 1; } else { failed += 1; }
+
+    // 4. collision-exact (Rust `project_internal_collision_is_error`).
+    let t4 = format!("{}/collision", base);
+    t_pkg_full(&format!("{}/text-utils", t4), "text-utils", "0.1.0", "mod __ferra__text_utils;\npub fn __ferra__text_utils__double(x: i32) -> i32 { x }\n", "", "");
+    t_write(&format!("{}/text-utils/src/__ferra__text_utils.fer", t4), "pub fn double(x: i32) -> i32 { x }\n");
+    let g4 = t_resolve(&format!("{}/text-utils/ferra.toml", t4), &format!("{}/text-utils", t4));
+    let mut r4: Vec<String> = Vec::new();
+    let mut l4: Vec<i32> = Vec::new();
+    let mut m4: Vec<i32> = Vec::new();
+    let mut p4: Vec<i32> = Vec::new();
+    t_place(&mut r4, &mut p4, &mut l4, &mut m4, &g4, "text_utils", "src/lib.fer", 1, 0);
+    let p4 = loader_load_project(&g4, &r4, &p4, &l4, &m4);
+    let e4 = format!("{}", p4.err_message);
+    let ok4 = !p4.ok && e4 == "error: internal name collision: '__ferra__text_utils____ferra__text_utils__double' is defined by both text_utils::__ferra__text_utils__double (src/lib.fer:2:1) and text_utils::__ferra__text_utils::double (src/__ferra__text_utils.fer:1:1); do not name items starting with '__ferra__'";
+    if !ok4 {
+        println!("collision err: {}", e4);
+    }
+    if report(ok4, "collision-exact") { passed += 1; } else { failed += 1; }
+
+    // 5. lib-main-exact (Rust `project_library_main_is_error`).
+    let t5 = format!("{}/libmain", base);
+    t_pkg_full(&format!("{}/text-utils", t5), "text-utils", "0.1.0", "fn main() {}\npub fn f() -> i32 { 1 }\n", "", "");
+    let g5 = t_resolve(&format!("{}/text-utils/ferra.toml", t5), &format!("{}/text-utils", t5));
+    let mut r5: Vec<String> = Vec::new();
+    let mut l5: Vec<i32> = Vec::new();
+    let mut m5: Vec<i32> = Vec::new();
+    let mut p5: Vec<i32> = Vec::new();
+    t_place(&mut r5, &mut p5, &mut l5, &mut m5, &g5, "text_utils", "src/lib.fer", 1, 0);
+    let p5 = loader_load_project(&g5, &r5, &p5, &l5, &m5);
+    let e5 = format!("{}", p5.err_message);
+    let ok5 = !p5.ok && e5 == "error: library package 'text-utils' defines fn main in src/lib.fer:1:1; only binary targets may define fn main";
+    if !ok5 {
+        println!("lib-main err: {}", e5);
+    }
+    if report(ok5, "lib-main-exact") { passed += 1; } else { failed += 1; }
+
+    // 6. module-vs-dep clash (§5.3 rule 4).
+    let t6 = format!("{}/clash", base);
+    t_pkg_full(&format!("{}/text-utils", t6), "text-utils", "0.1.0", "pub fn f() -> i32 { 1 }\n", "", "");
+    t_pkg_full(&format!("{}/app", t6), "app", "0.1.0", "", "mod text_utils;\nfn main() {}\n", "[dependencies]\ntext-utils = { path = \"../text-utils\" }\n");
+    t_write(&format!("{}/app/src/text_utils.fer", t6), "pub fn g() -> i32 { 2 }\n");
+    let g6 = t_resolve(&format!("{}/app/ferra.toml", t6), &format!("{}/app", t6));
+    let mut r6: Vec<String> = Vec::new();
+    let mut l6: Vec<i32> = Vec::new();
+    let mut m6: Vec<i32> = Vec::new();
+    let mut p6: Vec<i32> = Vec::new();
+    t_place(&mut r6, &mut p6, &mut l6, &mut m6, &g6, "text_utils", "src/lib.fer", 1, 0);
+    t_place(&mut r6, &mut p6, &mut l6, &mut m6, &g6, "app", "src/main.fer", 0, 1);
+    let p6 = loader_load_project(&g6, &r6, &p6, &l6, &m6);
+    let e6 = format!("{}", p6.err_message);
+    let ok6 = !p6.ok && e6 == "error: name 'text_utils' is both a module of package 'app' and a dependency; rename the module";
+    if !ok6 {
+        println!("clash err: {}", e6);
+    }
+    if report(ok6, "module-clash") { passed += 1; } else { failed += 1; }
+
+    // 7. module cycle within one package.
+    let t7 = format!("{}/cycle", base);
+    t_pkg_full(&format!("{}/app", t7), "app", "0.1.0", "", "mod a;\nfn main() {}\n", "");
+    t_write(&format!("{}/app/src/a.fer", t7), "mod main;\npub fn f() -> i32 { 1 }\n");
+    let g7 = t_resolve(&format!("{}/app/ferra.toml", t7), &format!("{}/app", t7));
+    let mut r7: Vec<String> = Vec::new();
+    let mut l7: Vec<i32> = Vec::new();
+    let mut m7: Vec<i32> = Vec::new();
+    let mut p7: Vec<i32> = Vec::new();
+    t_place(&mut r7, &mut p7, &mut l7, &mut m7, &g7, "app", "src/main.fer", 0, 1);
+    let p7 = loader_load_project(&g7, &r7, &p7, &l7, &m7);
+    let e7 = format!("{}", p7.err_message);
+    let ok7 = !p7.ok && e7.contains("circular module dependency: main.fer -> a.fer -> main.fer");
+    if !ok7 {
+        println!("cycle err: {}", e7);
+    }
+    if report(ok7, "module-cycle") { passed += 1; } else { failed += 1; }
+
+    // 8. missing module.
+    let t8 = format!("{}/missingmod", base);
+    t_pkg_full(&format!("{}/app", t8), "app", "0.1.0", "", "mod nope;\nfn main() {}\n", "");
+    let g8 = t_resolve(&format!("{}/app/ferra.toml", t8), &format!("{}/app", t8));
+    let mut r8: Vec<String> = Vec::new();
+    let mut l8: Vec<i32> = Vec::new();
+    let mut m8: Vec<i32> = Vec::new();
+    let mut p8: Vec<i32> = Vec::new();
+    t_place(&mut r8, &mut p8, &mut l8, &mut m8, &g8, "app", "src/main.fer", 0, 1);
+    let p8 = loader_load_project(&g8, &r8, &p8, &l8, &m8);
+    let e8 = format!("{}", p8.err_message);
+    let ok8 = !p8.ok && e8.contains("cannot find module `nope` (looked for ") && e8.contains("/src/nope.fer)");
+    if !ok8 {
+        println!("missing-mod err: {}", e8);
+    }
+    if report(ok8, "missing-module") { passed += 1; } else { failed += 1; }
+
+    // 9. containment predicate (lexical §3.4; G22).
+    let mut ok9 = loader_path_inside_pkg("app/src/x.fer", "app");
+    ok9 = ok9 && loader_path_inside_pkg("a/b/../c.fer", "a");
+    ok9 = ok9 && !loader_path_inside_pkg("../other.fer", "app");
+    ok9 = ok9 && !loader_path_inside_pkg("/abs/x.fer", "app");
+    ok9 = ok9 && !loader_path_inside_pkg("app2/x.fer", "app");
+    ok9 = ok9 && loader_path_inside_pkg("a/b/c.fer", "a/b");
+    ok9 = ok9 && !loader_path_inside_pkg("a/x.fer", "a/b");
+    if report(ok9, "containment-predicate") { passed += 1; } else { failed += 1; }
+
+    // 10. enum display name.
+    let t10 = format!("{}/enumdisp", base);
+    t_pkg_full(&format!("{}/text-utils", t10), "text-utils", "0.1.0", "pub enum Color { Red, Green }\npub fn f() -> i32 { 1 }\n", "", "");
+    let g10 = t_resolve(&format!("{}/text-utils/ferra.toml", t10), &format!("{}/text-utils", t10));
+    let mut r10: Vec<String> = Vec::new();
+    let mut l10: Vec<i32> = Vec::new();
+    let mut m10: Vec<i32> = Vec::new();
+    let mut p10: Vec<i32> = Vec::new();
+    t_place(&mut r10, &mut p10, &mut l10, &mut m10, &g10, "text_utils", "src/lib.fer", 1, 0);
+    let p10 = loader_load_project(&g10, &r10, &p10, &l10, &m10);
+    let mut ok10 = p10.ok;
+    ok10 = ok10 && program_display_name(&p10, "__ferra__text_utils__Color") == "text_utils::Color";
+    ok10 = ok10 && program_item_count(&p10) == 2;
+    if !ok10 && !p10.ok {
+        println!("enum err: {}", p10.err_message);
+    }
+    if report(ok10, "enum-display") { passed += 1; } else { failed += 1; }
+
+    // 11. lib `fn main` in a SUBMODULE is caught too.
+    let t11 = format!("{}/libmainsub", base);
+    t_pkg_full(&format!("{}/text-utils", t11), "text-utils", "0.1.0", "mod inner;\npub fn f() -> i32 { 1 }\n", "", "");
+    t_write(&format!("{}/text-utils/src/inner.fer", t11), "fn main() {}\n");
+    let g11 = t_resolve(&format!("{}/text-utils/ferra.toml", t11), &format!("{}/text-utils", t11));
+    let mut r11: Vec<String> = Vec::new();
+    let mut l11: Vec<i32> = Vec::new();
+    let mut m11: Vec<i32> = Vec::new();
+    let mut p11: Vec<i32> = Vec::new();
+    t_place(&mut r11, &mut p11, &mut l11, &mut m11, &g11, "text_utils", "src/lib.fer", 1, 0);
+    let p11 = loader_load_project(&g11, &r11, &p11, &l11, &m11);
+    let e11 = format!("{}", p11.err_message);
+    let ok11 = !p11.ok && e11 == "error: library package 'text-utils' defines fn main in src/inner.fer:1:1; only binary targets may define fn main";
+    if !ok11 {
+        println!("lib-main-sub err: {}", e11);
+    }
+    if report(ok11, "lib-main-submodule") { passed += 1; } else { failed += 1; }
+
+    // 12. P4 ambiguity (Rust
+    // `project_ambiguous_bare_name_is_error`): two modules of
+    // the same package define `helper`; a bare `helper()` call
+    // in `main` is an error naming both candidates.
+    let t12 = format!("{}/ambig", base);
+    t_pkg_full(&format!("{}/app", t12), "app", "0.1.0", "", "mod cli;\nmod net;\nfn main() { println!(\"{}\", helper()); }\n", "");
+    t_write(&format!("{}/app/src/cli.fer", t12), "pub fn helper() -> i32 { 1 }\n");
+    t_write(&format!("{}/app/src/net.fer", t12), "pub fn helper() -> i32 { 2 }\n");
+    let g12 = t_resolve(&format!("{}/app/ferra.toml", t12), &format!("{}/app", t12));
+    let mut r12: Vec<String> = Vec::new();
+    let mut l12: Vec<i32> = Vec::new();
+    let mut m12: Vec<i32> = Vec::new();
+    let mut p12: Vec<i32> = Vec::new();
+    t_place(&mut r12, &mut p12, &mut l12, &mut m12, &g12, "app", "src/main.fer", 0, 1);
+    let p12 = loader_load_project(&g12, &r12, &p12, &l12, &m12);
+    let e12 = format!("{}", p12.err_message);
+    let ok12 = !p12.ok && e12 == "error: ambiguous name 'helper': candidates are app::cli::helper and app::net::helper; qualify it with the module path";
+    if !ok12 {
+        println!("ambig err: {}", e12);
+    }
+    if report(ok12, "ambiguity-exact") { passed += 1; } else { failed += 1; }
+
+    // 13. P4 builtin-impl rename: an inherent method on a
+    // builtin target (`impl i32`) is renamed per package, and
+    // call sites in the same package are renamed the same way;
+    // a method on a user type keeps its name. (Cross-package
+    // calls to another package's builtin-impl method do NOT
+    // resolve in Rust either — the rename is package-local by
+    // design — so the call site here lives in text-utils.)
+    let t13 = format!("{}/bim", base);
+    t_pkg_full(&format!("{}/text-utils", t13), "text-utils", "0.1.0", "pub struct Box2 { v: i32 }\nimpl Box2 {\n    pub fn getv(&self) -> i32 { self.v }\n}\nimpl i32 {\n    pub fn doubled(self) -> i32 { self * 2 }\n}\npub fn use_it() -> i32 { let v: i32 = 21; v.doubled() }\npub fn mk() -> Box2 { let b = Box2 { v: 7 }; b.getv(); b }\n", "", "");
+    t_pkg_full(&format!("{}/app", t13), "app", "0.1.0", "", "fn main() { println!(\"{}\", text_utils::use_it()); }\n", "[dependencies]\ntext-utils = { path = \"../text-utils\" }\n");
+    let g13 = t_resolve(&format!("{}/app/ferra.toml", t13), &format!("{}/app", t13));
+    let mut r13: Vec<String> = Vec::new();
+    let mut l13: Vec<i32> = Vec::new();
+    let mut m13: Vec<i32> = Vec::new();
+    let mut p13: Vec<i32> = Vec::new();
+    t_place(&mut r13, &mut p13, &mut l13, &mut m13, &g13, "text_utils", "src/lib.fer", 1, 0);
+    t_place(&mut r13, &mut p13, &mut l13, &mut m13, &g13, "app", "src/main.fer", 0, 1);
+    let p13 = loader_load_project(&g13, &r13, &p13, &l13, &m13);
+    let mut ok13 = p13.ok;
+    ok13 = ok13 && program_node_text_has(&p13, "doubled__ferra_pkg_text_utils");
+    ok13 = ok13 && !program_node_text_has(&p13, "doubled");
+    ok13 = ok13 && program_node_text_has(&p13, "getv");
+    ok13 = ok13 && !program_node_text_has(&p13, "getv__ferra_pkg_text_utils");
+    if !ok13 && !p13.ok {
+        println!("bim err: {}", p13.err_message);
+    }
+    if report(ok13, "builtin-impl-rename") { passed += 1; } else { failed += 1; }
+
+    // 14. P5 t1-typecheck: the T1 program typechecks, and the
+    // cross-package call resolves.
+    let t14 = format!("{}/t1tc", base);
+    t_pkg_full(&format!("{}/text-utils", t14), "text-utils", "0.1.0", "pub fn double(x: i32) -> i32 { x * 2 }\npub fn shout(s: String) -> String { s }\nfn helper() -> i32 { 1 }\n", "", "");
+    t_pkg_full(&format!("{}/app", t14), "app", "0.1.0", "", "fn main() { println!(\"{}\", text_utils::double(21)); }\n", "[dependencies]\ntext-utils = { path = \"../text-utils\" }\n");
+    let g14 = t_resolve(&format!("{}/app/ferra.toml", t14), &format!("{}/app", t14));
+    let mut r14: Vec<String> = Vec::new();
+    let mut l14: Vec<i32> = Vec::new();
+    let mut m14: Vec<i32> = Vec::new();
+    let mut p14: Vec<i32> = Vec::new();
+    t_place(&mut r14, &mut p14, &mut l14, &mut m14, &g14, "text_utils", "src/lib.fer", 1, 0);
+    t_place(&mut r14, &mut p14, &mut l14, &mut m14, &g14, "app", "src/main.fer", 0, 1);
+    let p14 = loader_load_project(&g14, &r14, &p14, &l14, &m14);
+    let mut ok14 = p14.ok && tc_expect_ok(&p14, "t1-typecheck");
+    if report(ok14, "t1-typecheck") { passed += 1; } else { failed += 1; }
+
+    // 15. P5 private cross-package access (§8.2 case 7):
+    // `text_utils::secret` is not `pub`.
+    let t15 = format!("{}/priv", base);
+    t_pkg_full(&format!("{}/text-utils", t15), "text-utils", "0.1.0", "pub fn double(x: i32) -> i32 { x * 2 }\nfn secret() -> i32 { 1 }\n", "", "");
+    t_pkg_full(&format!("{}/app", t15), "app", "0.1.0", "", "fn main() { println!(\"{}\", text_utils::secret()); }\n", "[dependencies]\ntext-utils = { path = \"../text-utils\" }\n");
+    let g15 = t_resolve(&format!("{}/app/ferra.toml", t15), &format!("{}/app", t15));
+    let mut r15: Vec<String> = Vec::new();
+    let mut l15: Vec<i32> = Vec::new();
+    let mut m15: Vec<i32> = Vec::new();
+    let mut p15: Vec<i32> = Vec::new();
+    t_place(&mut r15, &mut p15, &mut l15, &mut m15, &g15, "text_utils", "src/lib.fer", 1, 0);
+    t_place(&mut r15, &mut p15, &mut l15, &mut m15, &g15, "app", "src/main.fer", 0, 1);
+    let p15 = loader_load_project(&g15, &r15, &p15, &l15, &m15);
+    let ok15 = p15.ok && tc_expect_err(&p15, "'text_utils::secret' is private; it is defined in package 'text-utils' but not marked 'pub'", 1, "private-cross-package");
+    if report(ok15, "private-cross-package") { passed += 1; } else { failed += 1; }
+
+    // 16. P5 not-a-dependency, call position (§8.2 case 8):
+    // app depends on b, b depends on d; app may not call d.
+    let t16 = format!("{}/notdep", base);
+    t_pkg_full(&format!("{}/d", t16), "d", "0.1.0", "pub fn value() -> i32 { 7 }\n", "", "");
+    t_pkg_full(&format!("{}/b", t16), "b", "0.1.0", "pub fn get() -> i32 { d::value() }\n", "", "[dependencies]\nd = { path = \"../d\" }\n");
+    t_pkg_full(&format!("{}/app", t16), "app", "0.1.0", "", "fn main() { println!(\"{}\", d::value()); }\n", "[dependencies]\nb = { path = \"../b\" }\n");
+    let g16 = t_resolve(&format!("{}/app/ferra.toml", t16), &format!("{}/app", t16));
+    let mut r16: Vec<String> = Vec::new();
+    let mut l16: Vec<i32> = Vec::new();
+    let mut m16: Vec<i32> = Vec::new();
+    let mut p16: Vec<i32> = Vec::new();
+    t_place(&mut r16, &mut p16, &mut l16, &mut m16, &g16, "d", "src/lib.fer", 1, 0);
+    t_place(&mut r16, &mut p16, &mut l16, &mut m16, &g16, "b", "src/lib.fer", 1, 0);
+    t_place(&mut r16, &mut p16, &mut l16, &mut m16, &g16, "app", "src/main.fer", 0, 1);
+    let p16 = loader_load_project(&g16, &r16, &p16, &l16, &m16);
+    let ok16 = p16.ok && tc_expect_err(&p16, "package 'd' is not a dependency of 'app' (add it to [dependencies] in ferra.toml)", 1, "not-a-dependency-call");
+    if report(ok16, "not-a-dependency-call") { passed += 1; } else { failed += 1; }
+
+    // 17. P5 not-a-dependency, no such package in the graph.
+    let t17 = format!("{}/notdep2", base);
+    t_pkg_full(&format!("{}/text-utils", t17), "text-utils", "0.1.0", "pub fn double(x: i32) -> i32 { x * 2 }\n", "", "");
+    t_pkg_full(&format!("{}/app", t17), "app", "0.1.0", "", "fn main() { println!(\"{}\", zz::value()); }\n", "[dependencies]\ntext-utils = { path = \"../text-utils\" }\n");
+    let g17 = t_resolve(&format!("{}/app/ferra.toml", t17), &format!("{}/app", t17));
+    let mut r17: Vec<String> = Vec::new();
+    let mut l17: Vec<i32> = Vec::new();
+    let mut m17: Vec<i32> = Vec::new();
+    let mut p17: Vec<i32> = Vec::new();
+    t_place(&mut r17, &mut p17, &mut l17, &mut m17, &g17, "text_utils", "src/lib.fer", 1, 0);
+    t_place(&mut r17, &mut p17, &mut l17, &mut m17, &g17, "app", "src/main.fer", 0, 1);
+    let p17 = loader_load_project(&g17, &r17, &p17, &l17, &m17);
+    let ok17 = p17.ok && tc_expect_err(&p17, "package 'zz' is not a dependency of 'app' (no such package in the dependency graph)", 1, "not-a-dependency-unknown");
+    if report(ok17, "not-a-dependency-unknown") { passed += 1; } else { failed += 1; }
+
+    // 18. P5 not-a-dependency, type position (§8.2 case 8
+    // via a type): `d::Config` where d is only transitive.
+    let t18 = format!("{}/notdeptype", base);
+    t_pkg_full(&format!("{}/d", t18), "d", "0.1.0", "pub struct Config { v: i32 }\npub fn value() -> i32 { 7 }\n", "", "");
+    t_pkg_full(&format!("{}/b", t18), "b", "0.1.0", "pub fn get() -> i32 { d::value() }\n", "", "[dependencies]\nd = { path = \"../d\" }\n");
+    t_pkg_full(&format!("{}/app", t18), "app", "0.1.0", "", "fn main() { let c: d::Config = d::Config { v: 1 }; println!(\"{}\", c.v); }\n", "[dependencies]\nb = { path = \"../b\" }\n");
+    let g18 = t_resolve(&format!("{}/app/ferra.toml", t18), &format!("{}/app", t18));
+    let mut r18: Vec<String> = Vec::new();
+    let mut l18: Vec<i32> = Vec::new();
+    let mut m18: Vec<i32> = Vec::new();
+    let mut p18: Vec<i32> = Vec::new();
+    t_place(&mut r18, &mut p18, &mut l18, &mut m18, &g18, "d", "src/lib.fer", 1, 0);
+    t_place(&mut r18, &mut p18, &mut l18, &mut m18, &g18, "b", "src/lib.fer", 1, 0);
+    t_place(&mut r18, &mut p18, &mut l18, &mut m18, &g18, "app", "src/main.fer", 0, 1);
+    let p18 = loader_load_project(&g18, &r18, &p18, &l18, &m18);
+    let ok18 = p18.ok && tc_expect_err(&p18, "package 'd' is not a dependency of 'app' (add it to [dependencies] in ferra.toml)", 1, "not-a-dependency-type");
+    if report(ok18, "not-a-dependency-type") { passed += 1; } else { failed += 1; }
+
+    // 19. P5 bare-name hint, one candidate (§8.2 case 9).
+    let t19 = format!("{}/hint1", base);
+    t_pkg_full(&format!("{}/text-utils", t19), "text-utils", "0.1.0", "pub fn double(x: i32) -> i32 { x * 2 }\n", "", "");
+    t_pkg_full(&format!("{}/app", t19), "app", "0.1.0", "", "fn main() { println!(\"{}\", double(21)); }\n", "[dependencies]\ntext-utils = { path = \"../text-utils\" }\n");
+    let g19 = t_resolve(&format!("{}/app/ferra.toml", t19), &format!("{}/app", t19));
+    let mut r19: Vec<String> = Vec::new();
+    let mut l19: Vec<i32> = Vec::new();
+    let mut m19: Vec<i32> = Vec::new();
+    let mut p19: Vec<i32> = Vec::new();
+    t_place(&mut r19, &mut p19, &mut l19, &mut m19, &g19, "text_utils", "src/lib.fer", 1, 0);
+    t_place(&mut r19, &mut p19, &mut l19, &mut m19, &g19, "app", "src/main.fer", 0, 1);
+    let p19 = loader_load_project(&g19, &r19, &p19, &l19, &m19);
+    let ok19 = p19.ok && tc_expect_err(&p19, "unknown function `double` (note: 'text_utils::double' exists — qualify it with the package name)", 1, "hint-one-candidate");
+    if report(ok19, "hint-one-candidate") { passed += 1; } else { failed += 1; }
+
+    // 20. P5 bare-name hint, two candidates (sorted).
+    let t20 = format!("{}/hint2", base);
+    t_pkg_full(&format!("{}/text-utils", t20), "text-utils", "0.1.0", "pub fn double(x: i32) -> i32 { x * 2 }\n", "", "");
+    t_pkg_full(&format!("{}/math-extra", t20), "math-extra", "0.1.0", "pub fn double(x: i32) -> i32 { x * 2 + 1 }\n", "", "");
+    t_pkg_full(&format!("{}/app", t20), "app", "0.1.0", "", "fn main() { println!(\"{}\", double(21)); }\n", "[dependencies]\ntext-utils = { path = \"../text-utils\" }\nmath-extra = { path = \"../math-extra\" }\n");
+    let g20 = t_resolve(&format!("{}/app/ferra.toml", t20), &format!("{}/app", t20));
+    let mut r20: Vec<String> = Vec::new();
+    let mut l20: Vec<i32> = Vec::new();
+    let mut m20: Vec<i32> = Vec::new();
+    let mut p20: Vec<i32> = Vec::new();
+    t_place(&mut r20, &mut p20, &mut l20, &mut m20, &g20, "text_utils", "src/lib.fer", 1, 0);
+    t_place(&mut r20, &mut p20, &mut l20, &mut m20, &g20, "math_extra", "src/lib.fer", 1, 0);
+    t_place(&mut r20, &mut p20, &mut l20, &mut m20, &g20, "app", "src/main.fer", 0, 1);
+    let p20 = loader_load_project(&g20, &r20, &p20, &l20, &m20);
+    let ok20 = p20.ok && tc_expect_err(&p20, "unknown function `double` (note: 'math_extra::double', 'text_utils::double' exist — qualify one with the package name)", 1, "hint-two-candidates");
+    if report(ok20, "hint-two-candidates") { passed += 1; } else { failed += 1; }
+
+    // 21. P5 collisions typecheck (T4): both qualified
+    // `double` calls resolve and typecheck.
+    let t21 = format!("{}/t4tc", base);
+    t_pkg_full(&format!("{}/text-utils", t21), "text-utils", "0.1.0", "pub fn double(x: i32) -> i32 { x * 2 }\n", "", "");
+    t_pkg_full(&format!("{}/math-extra", t21), "math-extra", "0.1.0", "pub fn double(x: i32) -> i32 { x * 2 + 1 }\n", "", "");
+    t_pkg_full(&format!("{}/app", t21), "app", "0.1.0", "", "fn main() { println!(\"{}\", text_utils::double(21)); println!(\"{}\", math_extra::double(21)); }\n", "[dependencies]\ntext-utils = { path = \"../text-utils\" }\nmath-extra = { path = \"../math-extra\" }\n");
+    let g21 = t_resolve(&format!("{}/app/ferra.toml", t21), &format!("{}/app", t21));
+    let mut r21: Vec<String> = Vec::new();
+    let mut l21: Vec<i32> = Vec::new();
+    let mut m21: Vec<i32> = Vec::new();
+    let mut p21: Vec<i32> = Vec::new();
+    t_place(&mut r21, &mut p21, &mut l21, &mut m21, &g21, "text_utils", "src/lib.fer", 1, 0);
+    t_place(&mut r21, &mut p21, &mut l21, &mut m21, &g21, "math_extra", "src/lib.fer", 1, 0);
+    t_place(&mut r21, &mut p21, &mut l21, &mut m21, &g21, "app", "src/main.fer", 0, 1);
+    let p21 = loader_load_project(&g21, &r21, &p21, &l21, &m21);
+    let ok21 = p21.ok && tc_expect_ok(&p21, "t4-typecheck");
+    if report(ok21, "t4-typecheck") { passed += 1; } else { failed += 1; }
+
+    // 22. P5 qualified trait bound (G37): `T:
+    // text_utils::Printable` parses and the bound call
+    // typechecks.
+    let t22 = format!("{}/bound", base);
+    t_pkg_full(&format!("{}/text-utils", t22), "text-utils", "0.1.0", "pub trait Printable { fn show(&self) -> i32; }\nimpl Printable for i32 { fn show(&self) -> i32 { 42 } }\n", "", "");
+    t_pkg_full(&format!("{}/app", t22), "app", "0.1.0", "", "fn show_it<T: text_utils::Printable>(x: T) -> i32 { x.show() }\nfn main() { println!(\"{}\", show_it(21)); }\n", "[dependencies]\ntext-utils = { path = \"../text-utils\" }\n");
+    let g22 = t_resolve(&format!("{}/app/ferra.toml", t22), &format!("{}/app", t22));
+    let mut r22: Vec<String> = Vec::new();
+    let mut l22: Vec<i32> = Vec::new();
+    let mut m22: Vec<i32> = Vec::new();
+    let mut p22: Vec<i32> = Vec::new();
+    t_place(&mut r22, &mut p22, &mut l22, &mut m22, &g22, "text_utils", "src/lib.fer", 1, 0);
+    t_place(&mut r22, &mut p22, &mut l22, &mut m22, &g22, "app", "src/main.fer", 0, 1);
+    let p22 = loader_load_project(&g22, &r22, &p22, &l22, &m22);
+    let ok22 = p22.ok && tc_expect_ok(&p22, "qualified-trait-bound");
+    if report(ok22, "qualified-trait-bound") { passed += 1; } else { failed += 1; }
+
+    // 23. P5 cross-package struct + enum typecheck ok.
+    let t23 = format!("{}/types", base);
+    t_pkg_full(&format!("{}/text-utils", t23), "text-utils", "0.1.0", "pub struct Config { v: i32 }\npub enum Color { Red, Green }\npub fn double(x: i32) -> i32 { x * 2 }\n", "", "");
+    t_pkg_full(&format!("{}/app", t23), "app", "0.1.0", "", "fn main() { let c: text_utils::Config = text_utils::Config { v: 1 }; let col = text_utils::Color::Red; println!(\"{} {}\", c.v, text_utils::double(21)); }\n", "[dependencies]\ntext-utils = { path = \"../text-utils\" }\n");
+    let g23 = t_resolve(&format!("{}/app/ferra.toml", t23), &format!("{}/app", t23));
+    let mut r23: Vec<String> = Vec::new();
+    let mut l23: Vec<i32> = Vec::new();
+    let mut m23: Vec<i32> = Vec::new();
+    let mut p23: Vec<i32> = Vec::new();
+    t_place(&mut r23, &mut p23, &mut l23, &mut m23, &g23, "text_utils", "src/lib.fer", 1, 0);
+    t_place(&mut r23, &mut p23, &mut l23, &mut m23, &g23, "app", "src/main.fer", 0, 1);
+    let p23 = loader_load_project(&g23, &r23, &p23, &l23, &m23);
+    let ok23 = p23.ok && tc_expect_ok(&p23, "cross-package-types");
+    if report(ok23, "cross-package-types") { passed += 1; } else { failed += 1; }
+
+    // 24. P5 unknown type in a dependency shows the display
+    // name, not the internal name.
+    let t24 = format!("{}/unktype", base);
+    t_pkg_full(&format!("{}/text-utils", t24), "text-utils", "0.1.0", "pub fn double(x: i32) -> i32 { x * 2 }\n", "", "");
+    t_pkg_full(&format!("{}/app", t24), "app", "0.1.0", "", "fn main() { let c: text_utils::Nope = 1; println!(\"{}\", c); }\n", "[dependencies]\ntext-utils = { path = \"../text-utils\" }\n");
+    let g24 = t_resolve(&format!("{}/app/ferra.toml", t24), &format!("{}/app", t24));
+    let mut r24: Vec<String> = Vec::new();
+    let mut l24: Vec<i32> = Vec::new();
+    let mut m24: Vec<i32> = Vec::new();
+    let mut p24: Vec<i32> = Vec::new();
+    t_place(&mut r24, &mut p24, &mut l24, &mut m24, &g24, "text_utils", "src/lib.fer", 1, 0);
+    t_place(&mut r24, &mut p24, &mut l24, &mut m24, &g24, "app", "src/main.fer", 0, 1);
+    let p24 = loader_load_project(&g24, &r24, &p24, &l24, &m24);
+    let ok24 = p24.ok && tc_expect_err(&p24, "unknown type `text_utils::Nope`", 1, "unknown-type-display");
+    if report(ok24, "unknown-type-display") { passed += 1; } else { failed += 1; }
+
+    // 25. P5 wrong argument count shows the display name.
+    let t25 = format!("{}/argc", base);
+    t_pkg_full(&format!("{}/text-utils", t25), "text-utils", "0.1.0", "pub fn double(x: i32) -> i32 { x * 2 }\n", "", "");
+    t_pkg_full(&format!("{}/app", t25), "app", "0.1.0", "", "fn main() { println!(\"{}\", text_utils::double(1, 2)); }\n", "[dependencies]\ntext-utils = { path = \"../text-utils\" }\n");
+    let g25 = t_resolve(&format!("{}/app/ferra.toml", t25), &format!("{}/app", t25));
+    let mut r25: Vec<String> = Vec::new();
+    let mut l25: Vec<i32> = Vec::new();
+    let mut m25: Vec<i32> = Vec::new();
+    let mut p25: Vec<i32> = Vec::new();
+    t_place(&mut r25, &mut p25, &mut l25, &mut m25, &g25, "text_utils", "src/lib.fer", 1, 0);
+    t_place(&mut r25, &mut p25, &mut l25, &mut m25, &g25, "app", "src/main.fer", 0, 1);
+    let p25 = loader_load_project(&g25, &r25, &p25, &l25, &m25);
+    let ok25 = p25.ok && tc_expect_err(&p25, "function `text_utils::double` takes 1 argument(s), got 2", 1, "arg-count-display");
+    if report(ok25, "arg-count-display") { passed += 1; } else { failed += 1; }
+
+    // 26. P5 not-a-dependency in a pattern (§5.3 rule 2 via
+    // `resolve_variant`, probe-verified against the Rust
+    // compiler): app matches on `d::Color::Red` where d is
+    // only a transitive dependency.
+    let t26 = format!("{}/notdeppat", base);
+    t_pkg_full(&format!("{}/d", t26), "d", "0.1.0", "pub enum Color { Red, Green }\n", "", "");
+    t_pkg_full(&format!("{}/b", t26), "b", "0.1.0", "pub fn get_color() -> d::Color { d::Color::Red }\n", "", "[dependencies]\nd = { path = \"../d\" }\n");
+    t_pkg_full(&format!("{}/app", t26), "app", "0.1.0", "", "fn main() {\n    let c = b::get_color();\n    match c {\n        d::Color::Red => { println!(\"red\"); },\n        _ => { println!(\"other\"); },\n    }\n}\n", "[dependencies]\nb = { path = \"../b\" }\n");
+    let g26 = t_resolve(&format!("{}/app/ferra.toml", t26), &format!("{}/app", t26));
+    let mut r26: Vec<String> = Vec::new();
+    let mut l26: Vec<i32> = Vec::new();
+    let mut m26: Vec<i32> = Vec::new();
+    let mut p26: Vec<i32> = Vec::new();
+    t_place(&mut r26, &mut p26, &mut l26, &mut m26, &g26, "d", "src/lib.fer", 1, 0);
+    t_place(&mut r26, &mut p26, &mut l26, &mut m26, &g26, "b", "src/lib.fer", 1, 0);
+    t_place(&mut r26, &mut p26, &mut l26, &mut m26, &g26, "app", "src/main.fer", 0, 1);
+    let p26 = loader_load_project(&g26, &r26, &p26, &l26, &m26);
+    let ok26 = p26.ok && tc_expect_err(&p26, "package 'd' is not a dependency of 'app' (add it to [dependencies] in ferra.toml)", 4, "not-a-dependency-pattern");
+    if report(ok26, "not-a-dependency-pattern") { passed += 1; } else { failed += 1; }
+
+    println!("{} passed, {} failed", passed, failed);
+    if failed > 0 {
+        return 1;
+    }
+    return 0;
+}

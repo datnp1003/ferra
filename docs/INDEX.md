@@ -8,6 +8,8 @@ All Ferra documentation is in English. Files live at the repo root
 - `SPEC.md` — language specification (current: v2.0)
 - `PLAN.md` — original build plan (9 phases, Phase 0–8)
 - `README.md` — project README, quick start
+- `docs/FAQ.md` — frequently asked questions, Thagore style: every
+  answer from verified state only, with shipped / not-yet tables
 - `.agents/plan.md` — living project plan: verified state, done / in progress /
   roadmap, known limits (start here for project status)
 
@@ -18,21 +20,36 @@ All Ferra documentation is in English. Files live at the repo root
 - `V1.3.md` — v1.3 design (channels)
 - `V2.0.md` — v2.0 design (package manager) + implementation notes (§11)
 - `LSP-FMT.md` — v2.0 design (formatter + LSP, incl. completion/snippets) + implementation notes
+- `editors/vscode/README.md` — VS Code extension: install, settings, usage (not published to the marketplace)
+- `tooling/README.md` — automatic installer (`tooling/install.sh` for
+  Linux/macOS, `tooling/install.ps1` for Windows): downloads a release
+  binary, verifies SHA-256, installs to `~/.local/bin`
 - `PORT-V1.1.md` — porting v1.1 to the Ferra-written compiler
 - `PORT-V1.2-V1.3.md` — porting v1.2 threads + v1.3 channels to the
   Ferra-written compiler (55 gaps, re-bootstrap stage-1→2→3)
+- `PORT-V2.0.md` — porting v2.0 package manager to the Ferra-written
+  compiler (55 gaps G01–G55, phases P0–P8; all done and verified
+  2026-12-09: port-stage2 vs port-stage3 byte-identical, driver
+  suite 94/94, e2e harness 59/59)
 - `BOOTSTRAP.md` — self-hosting gap assessment (38 verified gaps)
 - `RELEASE-v1.0.md` — v1.0.0 release notes (prepared, not published)
 - `RELEASE-v1.2.md` — v1.2.0 release notes (prepared, not published)
 
 ## Compiler internals
 
-- `WINDOWS-MACOS.md` — Windows/macOS port design (PE32+ first, Mach-O second): target flag, calling convention, syscall → Win32 API mapping, runtime changes, test plan, measured Wine results
+- `WINDOWS-MACOS.md` — Windows/macOS port design + implementation record (PE32+ first, Mach-O second): target flag, calling convention, syscall → Win32 API mapping, runtime changes, test plan, measured Wine results; macOS implemented structurally 2026-12-09 (execution on a real Mac unverified)
+- `BENCHMARK.md` — formal benchmark pack: measured p50 table, machine/commit/binary, run-to-run variance, re-run rules; raw record `bench/results.json`, runner `bench/run.sh`
 - `ferra-src/STRUCTURE.md` — canonical compiler structure (25 Ferra files)
 - `ferra-src/STAGE1.md` — bootstrap profiling, RAM / freelist notes
 - `RAM-OPT.md` — RAM optimisation: slab/arena allocator design + measured numbers (213 MB)
 - `ferra-src-clean/REBUILD.md` — clean-rebuild audit
 - `ferra-src-clean/CLEAN_BOOTSTRAP.md` — clean bootstrap gates
+
+## FerOS
+
+- `FEROS.md` — official design for FerOS, the OS to be written in
+  Ferra (server first, monolithic kernel, QEMU virtio drivers,
+  ELF64 only, v3.0 prerequisites). Design only, nothing implemented.
 
 ## Dogfood / limitations
 

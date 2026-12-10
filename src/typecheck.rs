@@ -3641,6 +3641,79 @@ impl Checker {
                     vec![Ty::Unit, Ty::String],
                 ));
             }
+            // v2.0 port (P0): `std::fs::create_dir_all(path: &str)`
+            // creates a directory and all missing parents (mode
+            // 0o755), returning `Ok(())` or `Err` with a message.
+            // An already-existing directory is `Ok`, like Rust's
+            // `fs::create_dir_all`. Needed by the Ferra-written
+            // compiler's project mode (`ferra new`, `target/`).
+            if name == "std::fs::create_dir_all" {
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`std::fs::create_dir_all` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let str_ref = Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(Ty::Str),
+                };
+                let at = self.infer(&args[0], Some(&str_ref))?;
+                if !types_match(&at, &str_ref) {
+                    return self.err(format!(
+                        "`std::fs::create_dir_all` expects `&str`, found `{at}`"
+                    ));
+                }
+                return Ok(Ty::Named(
+                    "Result".to_string(),
+                    vec![Ty::Unit, Ty::String],
+                ));
+            }
+            // v2.0 port (P0): `std::fs::read_dir(path: &str)` lists
+            // a directory's entry names (not full paths, in
+            // filesystem order, `.` and `..` excluded) as
+            // `Vec<String>`, or `Err` with a message. The caller
+            // sorts when it needs a stable order (workspace glob
+            // expansion does). Needed by the Ferra-written
+            // compiler's resolver.
+            if name == "std::fs::read_dir" {
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`std::fs::read_dir` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let str_ref = Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(Ty::Str),
+                };
+                let at = self.infer(&args[0], Some(&str_ref))?;
+                if !types_match(&at, &str_ref) {
+                    return self.err(format!(
+                        "`std::fs::read_dir` expects `&str`, found `{at}`"
+                    ));
+                }
+                return Ok(Ty::Named(
+                    "Result".to_string(),
+                    vec![Ty::Vec(Box::new(Ty::String)), Ty::String],
+                ));
+            }
+            // v2.0 port (P0): `std::env::current_dir()` returns
+            // the process working directory as `String`, or `Err`
+            // with a message. Needed by the Ferra-written
+            // compiler's manifest walk-up.
+            if name == "std::env::current_dir" {
+                if !args.is_empty() {
+                    return self.err(format!(
+                        "`std::env::current_dir` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                return Ok(Ty::Named(
+                    "Result".to_string(),
+                    vec![Ty::String, Ty::String],
+                ));
+            }
             // v1.3: `std::sync::mpsc::channel(cap)` creates a
             // bounded channel, returning the `(Sender<T>,
             // Receiver<T>)` tuple (see V1.3.md §1–§2). `T` comes
@@ -5056,6 +5129,43 @@ mod tests {
         assert_err(
             "fn main() { std::fs::write_bytes(\"x\", vec![\"a\"]); }",
             "expects `Vec<u8>`",
+        );
+    }
+
+    // v2.0 port (P0): the three new std functions typecheck.
+    #[test]
+    fn fs_dirs_typecheck() {
+        assert_ok(
+            r#"fn main() {
+                match std::fs::create_dir_all("a/b") {
+                    Ok(()) => {},
+                    Err(e) => println!("{}", e),
+                }
+                match std::fs::read_dir(".") {
+                    Ok(names) => println!("{}", names.len()),
+                    Err(e) => println!("{}", e),
+                }
+                match std::env::current_dir() {
+                    Ok(d) => println!("{}", d),
+                    Err(e) => println!("{}", e),
+                }
+            }"#,
+        );
+        assert_err(
+            "fn main() { std::fs::create_dir_all(\"a\", \"b\"); }",
+            "`std::fs::create_dir_all` takes 1 argument, got 2",
+        );
+        assert_err(
+            "fn main() { std::fs::create_dir_all(1); }",
+            "`std::fs::create_dir_all` expects `&str`, found `i32`",
+        );
+        assert_err(
+            "fn main() { std::fs::read_dir(1); }",
+            "`std::fs::read_dir` expects `&str`, found `i32`",
+        );
+        assert_err(
+            "fn main() { std::env::current_dir(1); }",
+            "`std::env::current_dir` takes 0 arguments, got 1",
         );
     }
 
