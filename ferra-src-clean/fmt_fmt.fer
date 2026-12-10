@@ -1,5 +1,5 @@
 // fmt/fmt.fer — the Ferra formatter, ported from Rust `src/fmt.rs`
-// (LSP-FMT.md §1, §3.1, §3.5).
+// (docs/design/LSP-FMT.md §1, §3.1, §3.5).
 //
 // A token-stream formatter, not an AST pretty-printer: it
 // normalizes whitespace, indentation and blank lines between
@@ -7,7 +7,7 @@
 // parses expressions into a tree and never re-prints one, so
 // formatting cannot change what a program means.
 //
-// Rules (LSP-FMT.md §1): 4-space indent, K&R braces, the §1.4
+// Rules (docs/design/LSP-FMT.md §1): 4-space indent, K&R braces, the §1.4
 // spacing table, max 100 columns with all-or-nothing breaking
 // of parameter/argument lists (§1.5), trailing commas (§1.6),
 // blank-line rules (§1.7), byte-identical comments (§1.8).
@@ -38,7 +38,7 @@
 //     held in a struct field would not — see the P1 notes).
 //     Completed lines are the elements before it.
 //
-// COMPILER-BUG DISCIPLINE (PORT-V2.0.md §2, P1/P2 findings):
+// COMPILER-BUG DISCIPLINE (docs/self-hosting/PORT-V2.0.md §2, P1/P2 findings):
 //   - Never take `&` of a struct field / match-bound variable /
 //     `&str`-typed binding. Token text is copied with
 //     `format!("{}", r.texts[i])` before it is borrowed.
@@ -63,7 +63,7 @@
 //
 // Entry point: `fmt_format_source(src, file) -> FmtResult`.
 // Diff: `fmt_unified_diff(path, old, new) -> String` (the
-// formatter's own line differ, LSP-FMT.md §4.1; no external
+// formatter's own line differ, docs/design/LSP-FMT.md §4.1; no external
 // `diff`, the compiler spawns no tools).
 
 mod lexer_lexer;

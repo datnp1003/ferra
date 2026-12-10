@@ -66,6 +66,18 @@ pub enum IrTy {
     /// f64 printing in v1.1 — see docs/SPEC.md.
     Float,
     Ptr(Box<IrTy>),
+    /// v3.1.0: a raw pointer `*const T` / `*mut T` — a single
+    /// 64-bit slot like `Ptr`, but carrying the pointee's byte
+    /// size so `offset` / volatile / deref widths are known at
+    /// codegen (all plain integers share `IrTy::Int`, so the
+    /// size cannot be recovered from the inner type alone).
+    RawPtr {
+        inner: Box<IrTy>,
+        size: usize,
+        /// Whether the pointee is a signed integer type (for
+        /// sign- vs zero-extension on narrow loads).
+        signed: bool,
+    },
     /// Heap pointer to one `T` (Phase 5a: `T` is `i32`/`bool` only).
     Box(Box<IrTy>),
     /// Stack array: `len` consecutive 8-byte slots, first element in
@@ -169,6 +181,9 @@ impl fmt::Display for IrTy {
             IrTy::Str => write!(f, "&str"),
             IrTy::String => write!(f, "String"),
             IrTy::Ptr(inner) => write!(f, "&{inner}"),
+            IrTy::RawPtr { inner, size, .. } => {
+                write!(f, "*raw({inner}, {size})")
+            }
             IrTy::Box(inner) => write!(f, "Box<{inner}>"),
             IrTy::Array(inner, n) => write!(f, "[{inner}; {n}]"),
             IrTy::Vec(inner) => write!(f, "Vec<{inner}>"),
@@ -214,6 +229,84 @@ pub fn slot_count(ty: &IrTy) -> usize {
         IrTy::Struct { fields, .. } => fields.iter().map(slot_count).sum(),
         IrTy::Tuple(elems) => elems.iter().map(slot_count).sum(),
         _ => 1,
+    }
+}
+
+/// v3.1.0: whether an AST integer type is signed (for
+/// sign-extension on narrow raw-pointer loads).
+fn ast_int_is_signed(t: &Type) -> bool {
+    matches!(
+        t,
+        Type::Named(name, args)
+            if args.is_empty()
+                && matches!(
+                    name.as_str(),
+                    "i8" | "i16" | "i32" | "i64" | "isize"
+                )
+    )
+}
+
+/// v3.1.0: byte size of one element of a raw pointer to this IR
+/// type (scalar `Int` counts as 8 — the true width is only known
+/// from the AST type, see `raw_ptr_elem_size`).
+fn raw_ptr_elem_size_ast(ir_ty: &IrTy) -> usize {
+    ir_ty_byte_size(ir_ty)
+}
+
+/// v3.1.0: byte size of one element of a raw pointer to this type.
+/// Scalar integers/floats/`bool`/`char` use their true width
+/// (a `*mut u8` advances 1 byte per `offset(1)`); composites use
+/// the IR slot layout (8 bytes per slot).
+fn raw_ptr_elem_size(ir_ty: &IrTy, ast_ty: &Type) -> usize {
+    if let Type::Named(name, args) = ast_ty {
+        if args.is_empty() {
+            return match name.as_str() {
+                "i8" | "u8" | "bool" | "char" => 1,
+                "i16" | "u16" => 2,
+                "i32" | "u32" | "f32" => 4,
+                "i64" | "u64" | "isize" | "usize" | "f64" => 8,
+                _ => ir_ty_byte_size(ir_ty),
+            };
+        }
+    }
+    ir_ty_byte_size(ir_ty)
+}
+
+/// v3.1.0: one `asm!` operand after lowering (a temp holding the
+/// value, or the address of the place, plus a constant value).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AsmIrOperand {
+    pub kind: AsmIrOpKind,
+    /// The register name for a named operand (`Some("rax")`),
+    /// or `None` for a compiler-chosen `reg` operand.
+    pub reg: Option<String>,
+    /// For `in`: the temp holding the value. For `out`/`inout`:
+    /// the temp holding the *address* of the place. Unused for
+    /// `const` (see `const_val`).
+    pub temp: Temp,
+    /// For `const`: the integer constant value.
+    pub const_val: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsmIrOpKind {
+    In,
+    Out,
+    InOut,
+    Const,
+}
+
+/// v3.1.0: byte size of a value of this IR type, for raw-pointer
+/// element sizes (`offset` scaling, volatile widths, struct
+/// deref copies). Scalars and pointers are 8 bytes in the slot
+/// model; composites sum their parts.
+pub fn ir_ty_byte_size(ty: &IrTy) -> usize {
+    match ty {
+        IrTy::Unit => 0,
+        IrTy::Array(elem, n) => ir_ty_byte_size(elem) * n,
+        IrTy::Struct { fields, .. } => fields.iter().map(ir_ty_byte_size).sum(),
+        IrTy::Tuple(elems) => elems.iter().map(ir_ty_byte_size).sum(),
+        _ => 8,
     }
 }
 
@@ -518,6 +611,45 @@ pub enum IrInstr {
     Return { src: Option<Temp> },
     /// Exit the process with this code (used by `panic!`).
     Exit { code: i64 },
+    /// v3.1.0: dest = a `size`-byte load through `addr`, with
+    /// sign-extension when `signed` (narrow raw-pointer deref /
+    /// `p.read()`). `size` is 1, 2, 4 or 8.
+    LoadSized {
+        dest: Temp,
+        addr: Temp,
+        size: u8,
+        signed: bool,
+    },
+    /// v3.1.0: a `size`-byte store of `src` through `addr`
+    /// (narrow raw-pointer store / `p.write(v)`).
+    StoreSized {
+        addr: Temp,
+        src: Temp,
+        size: u8,
+    },
+    /// v3.1.0: dest = a volatile `size`-byte load through `src`
+    /// (see docs/design/V3.1.md §4.2: emitted exactly once, never folded).
+    VolatileLoad {
+        dest: Temp,
+        src: Temp,
+        size: u8,
+        signed: bool,
+    },
+    /// v3.1.0: a volatile `size`-byte store of `val` through `src`.
+    VolatileStore {
+        src: Temp,
+        val: Temp,
+        size: u8,
+    },
+    /// v3.1.0: an inline-asm block (see docs/design/V3.1.md §5). The emitters
+    /// substitute `{n}` placeholders with the operand registers
+    /// (direct emitter: whitelist encoder; `--emit-asm`:
+    /// passthrough to GNU `as`).
+    Asm {
+        template: String,
+        operands: Vec<AsmIrOperand>,
+        options: Vec<String>,
+    },
 }
 
 impl fmt::Display for IrInstr {
@@ -676,6 +808,41 @@ impl fmt::Display for IrInstr {
                 None => write!(f, "return"),
             },
             IrInstr::Exit { code } => write!(f, "exit {code}"),
+            IrInstr::LoadSized {
+                dest,
+                addr,
+                size,
+                signed,
+            } => write!(
+                f,
+                "t{dest} = *t{addr} (sized {size}, signed {signed})"
+            ),
+            IrInstr::StoreSized { addr, src, size } => {
+                write!(f, "*t{addr} = t{src} (sized {size})")
+            }
+            IrInstr::VolatileLoad {
+                dest,
+                src,
+                size,
+                signed,
+            } => write!(
+                f,
+                "t{dest} = volatile_load t{src} (size {size}, signed {signed})"
+            ),
+            IrInstr::VolatileStore { src, val, size } => {
+                write!(f, "volatile_store t{src} = t{val} (size {size})")
+            }
+            IrInstr::Asm {
+                template,
+                operands,
+                options,
+            } => write!(
+                f,
+                "asm! {:?} ({} operands, options {:?})",
+                template,
+                operands.len(),
+                options
+            ),
         }
     }
 }
@@ -907,6 +1074,22 @@ impl fmt::Display for IrError {
 /// any construct codegen v0.1 does not support (the program still
 /// typechecked — this is a codegen limitation, not a type error).
 pub fn lower(prog: &Program) -> Result<IrProgram, IrError> {
+    lower_with_opts(prog, LowerOpts::default())
+}
+
+/// v3.1.0 options for lowering.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LowerOpts {
+    /// `--target freestanding-x86_64`: `kernel_main` is a valid
+    /// entry point and `main() -> i32` is rejected.
+    pub freestanding: bool,
+}
+
+/// v3.1.0: lowering with options (freestanding entry rules).
+pub fn lower_with_opts(
+    prog: &Program,
+    opts: LowerOpts,
+) -> Result<IrProgram, IrError> {
     // Phase 8: expand `impl`/`trait` items first (idempotent — the
     // CLI already expanded once in `parse_and_check`).
     let prog = crate::expand::expand_program(prog)
@@ -914,7 +1097,7 @@ pub fn lower(prog: &Program) -> Result<IrProgram, IrError> {
     let prog = &prog;
     // B0a: collect the user-defined types first — signatures below
     // resolve struct/enum parameter and return types through them.
-    let mut builder = FnLower::new(HashMap::new());
+    let mut builder = FnLower::new_opts(HashMap::new(), opts.freestanding);
     builder.collect_type_defs(prog);
     builder.collect_traits(prog);
     // Function signatures first (needed for calls). Generic
@@ -948,9 +1131,37 @@ pub fn lower(prog: &Program) -> Result<IrProgram, IrError> {
         }
     }
     if !sigs.contains_key("main") && !generic_fns.contains_key("main") {
-        return Err(IrError::unlocated(
-            "no `fn main` found; every Ferra program needs `fn main()`".to_string(),
-        ));
+        if opts.freestanding
+            && (sigs.contains_key("kernel_main")
+                || generic_fns.contains_key("kernel_main"))
+        {
+            // `kernel_main` is the freestanding entry point; the
+            // rest of lowering proceeds with it as `main`'s
+            // stand-in (the emitters look for it by name).
+        } else {
+            return Err(IrError::unlocated(
+                "no `fn main` found; every Ferra program needs `fn main()`".to_string(),
+            ));
+        }
+    }
+    if opts.freestanding {
+        if let Some(main_sig) = sigs.get("main") {
+            if !matches!(main_sig.ret, IrTy::Unit) {
+                return Err(IrError::unlocated(format!(
+                    "freestanding main must return (), not {}: there is no exit code to return to",
+                    main_sig.ret
+                )));
+            }
+        }
+        if let Some(km_sig) = sigs.get("kernel_main") {
+            if !km_sig.params.is_empty()
+                || !matches!(km_sig.ret, IrTy::Unit)
+            {
+                return Err(IrError::unlocated(
+                    "`fn kernel_main` must take no parameters and return ()".to_string(),
+                ));
+            }
+        }
     }
     if let Some(main_sig) = sigs.get("main") {
         if !main_sig.params.is_empty() {
@@ -1373,6 +1584,17 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
         // `&[T]` (a `[ptr, len]` box), never a `&Vec<T>` / `&[T; N]`
         // value; `&mut` borrows of Vecs/arrays/slices are not
         // supported (index the Vec or array directly instead).
+        Type::RawPtr { mutable, inner } => {
+            let _ = mutable;
+            let signed = ast_int_is_signed(inner);
+            let inner_ty = resolve_ty(inner, tables)?;
+            let size = raw_ptr_elem_size(&inner_ty, inner);
+            Ok(IrTy::RawPtr {
+                inner: Box::new(inner_ty),
+                size,
+                signed,
+            })
+        }
         Type::Ref { mutable, inner } => match inner.as_ref() {
             // Phase 7: `&str` is a first-class parameter/return type
             // (a pointer to length-prefixed data, `IrTy::Str`).
@@ -1633,6 +1855,10 @@ fn ir_ty_to_ast(ty: &IrTy) -> Type {
             mutable: false,
             inner: Box::new(ir_ty_to_ast(inner)),
         },
+        IrTy::RawPtr { inner, .. } => Type::RawPtr {
+            mutable: false,
+            inner: Box::new(ir_ty_to_ast(inner)),
+        },
         IrTy::Box(inner) => Type::Named("Box".to_string(), vec![ir_ty_to_ast(inner)]),
         IrTy::Array(inner, n) => Type::Array {
             inner: Box::new(ir_ty_to_ast(inner)),
@@ -1772,6 +1998,10 @@ fn subst_ast_ty(ty: &Type, subst: &HashMap<String, Type>) -> Type {
             mutable: *mutable,
             inner: Box::new(subst_ast_ty(inner, subst)),
         },
+        Type::RawPtr { mutable, inner } => Type::RawPtr {
+            mutable: *mutable,
+            inner: Box::new(subst_ast_ty(inner, subst)),
+        },
         Type::Array { inner, size } => Type::Array {
             inner: Box::new(subst_ast_ty(inner, subst)),
             size: *size,
@@ -1790,6 +2020,7 @@ fn subst_ast_ty(ty: &Type, subst: &HashMap<String, Type>) -> Type {
 /// are substituted directly.
 fn subst_in_fn(f: &FnItem, subst: &HashMap<String, Type>) -> FnItem {
     let mut out = FnItem {
+        is_unsafe: f.is_unsafe,
         name: f.name.clone(),
         type_params: Vec::new(),
         params: f
@@ -1882,7 +2113,19 @@ fn subst_in_expr(e: &mut Expr, subst: &HashMap<String, Type>) {
                 subst_in_expr(eb, subst);
             }
         }
-        Expr::Block(stmts) => subst_in_stmts(stmts, subst),
+        Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => subst_in_stmts(stmts, subst),
+        Expr::RawAddr { place, .. } => subst_in_expr(place, subst),
+        Expr::Asm { operands, .. } => {
+            for op in operands {
+                match op {
+                    AsmOperand::In { expr, .. } => subst_in_expr(expr, subst),
+                    AsmOperand::Out { place, .. } | AsmOperand::InOut { place, .. } => {
+                        subst_in_expr(place, subst)
+                    }
+                    AsmOperand::Const(e) => subst_in_expr(e, subst),
+                }
+            }
+        }
         Expr::Loop(stmts) => subst_in_stmts(stmts, subst),
         Expr::While { cond, body } => {
             subst_in_expr(cond, subst);
@@ -2000,6 +2243,9 @@ struct FnLower {
     consts: HashMap<String, ConstVal>,
     strings: Vec<StrLit>,
     string_ids: HashMap<Vec<u8>, String>,
+    /// v3.1.0: `--target freestanding-x86_64` — `panic!` lowers to
+    /// a halt instead of printing + exiting (see `lower_panic`).
+    freestanding: bool,
     /// Generic function definitions (`fn id<T>(...)`), keyed by name
     /// (Phase 8): never lowered as-is — each call site instantiates
     /// one concrete copy (monomorphization, see
@@ -2056,7 +2302,12 @@ struct FnLower {
 
 impl FnLower {
     fn new(sigs: HashMap<String, FnSig>) -> Self {
+        Self::new_opts(sigs, false)
+    }
+
+    fn new_opts(sigs: HashMap<String, FnSig>, freestanding: bool) -> Self {
         FnLower {
+            freestanding,
             sigs,
             tables: TypeTables::new(),
             consts: HashMap::new(),
@@ -2963,6 +3214,13 @@ impl FnLower {
                             (Some(ann @ IrTy::Result(_, _)), IrTy::Result(_, _)) => {
                                 ann.clone()
                             }
+                            // v3.1.0: a raw-pointer annotation is
+                            // authoritative for the element size
+                            // (`let p: *mut u16 = ...` stores 2-byte
+                            // elements, not 8-byte slots).
+                            (Some(ann @ IrTy::RawPtr { .. }), IrTy::RawPtr { .. }) => {
+                                ann.clone()
+                            }
                             _ => vty,
                         };
                         let owned = Self::is_heap_ty(&vty);
@@ -3463,6 +3721,14 @@ impl FnLower {
                     });
                     return Ok(());
                 }
+                if let IrTy::RawPtr {
+                    inner,
+                    size,
+                    ..
+                } = &aty
+                {
+                    return self.store_through_raw(at, src, inner, *size);
+                }
                 self.emit(IrInstr::Store { addr: at, src });
                 Ok(())
             }
@@ -3905,6 +4171,14 @@ impl FnLower {
                             self.emit(IrInstr::Load { dest, addr: t });
                             Ok((dest, *inner))
                         }
+                        // v3.1.0: raw-pointer deref — a sized load for
+                        // narrow scalars, a plain load for 8-byte
+                        // scalars, a slot-by-slot copy for composites.
+                        IrTy::RawPtr {
+                            inner,
+                            size,
+                            signed,
+                        } => self.load_through_raw(t, &inner, size, signed),
                         // v1.2: `*guard` reads the protected value
                         // at box offset 8 (offset 0 is the lock word).
                         IrTy::Guard(inner) => {
@@ -3921,7 +4195,21 @@ impl FnLower {
                         )),
                     }
                 }
-                UnOp::Ref | UnOp::RefMut => self.lower_ref(expr, *op == UnOp::RefMut),
+                UnOp::Ref | UnOp::RefMut => {
+                    // v3.1.0: `&*p` / `&mut *p` — reborrowing a raw
+                    // pointer is the pointer value itself.
+                    if let Expr::Unary {
+                        op: UnOp::Deref,
+                        expr: inner,
+                    } = expr.as_ref()
+                    {
+                        let (t, ty) = self.lower_expr(inner)?;
+                        if let IrTy::RawPtr { inner: pinner, .. } = ty {
+                            return Ok((t, IrTy::Ptr(pinner)));
+                        }
+                    }
+                    self.lower_ref(expr, *op == UnOp::RefMut)
+                }
             },
             Expr::Call { callee, args } => self.lower_call(callee, args),
             Expr::Index { base, index } => {
@@ -4172,6 +4460,43 @@ impl FnLower {
                     }
                 }
             }
+            // v3.1.0: an `unsafe` block lowers exactly like a
+            // plain block; the safety boundary is enforced by the
+            // type checker, not by codegen.
+            Expr::UnsafeBlock(stmts) => {
+                let tail = self.lower_block(stmts, ctx)?;
+                match tail {
+                    Some(v) => Ok(v),
+                    None => {
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::Const { dest: t, val: 0 });
+                        Ok((t, IrTy::Unit))
+                    }
+                }
+            }
+            // v3.1.0: `&raw const/mut place` — the address of the
+            // place, as a raw pointer (no borrow is recorded).
+            Expr::RawAddr { mutable, place } => {
+                self.lower_raw_addr(place, *mutable)
+            }
+            // v3.1.0: `asm!` — lower the operands, emit one IR asm
+            // instruction; the value is `()`.
+            Expr::Asm {
+                template,
+                operands,
+                options,
+                ..
+            } => {
+                let lowered = self.lower_asm_operands(operands)?;
+                self.emit(IrInstr::Asm {
+                    template: template.clone(),
+                    operands: lowered,
+                    options: options.clone(),
+                });
+                let t = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: t, val: 0 });
+                Ok((t, IrTy::Unit))
+            }
             Expr::Loop(body) => {
                 let head = self.fresh_label();
                 let done = self.fresh_label();
@@ -4278,6 +4603,13 @@ impl FnLower {
                 let tty = resolve_ty(ty, &mut self.tables)?;
                 match (&sty, &tty) {
                     (IrTy::Int, IrTy::Int) => Ok((t, IrTy::Int)),
+                    // v3.1.0: raw pointers and integers are both
+                    // 64-bit values; the casts are no-ops.
+                    (IrTy::RawPtr { .. }, IrTy::Int) => Ok((t, IrTy::Int)),
+                    (IrTy::Int, IrTy::RawPtr { .. }) => Ok((t, tty)),
+                    (IrTy::RawPtr { .. }, IrTy::RawPtr { .. }) => {
+                        Ok((t, tty))
+                    }
                     // `char as i32` / `bool as i32`: same representation.
                     (IrTy::Int, IrTy::Bool) => Ok((t, IrTy::Bool)),
                     (IrTy::Bool, IrTy::Int) => Ok((t, IrTy::Int)),
@@ -4565,6 +4897,316 @@ impl FnLower {
     /// — Phase 5b — slices: `&v` / `&arr` borrow the whole Vec/array
     /// as a `&[T]`, and `&v[a..b]` / `&arr[a..b]` / `&s[a..b]` borrow
     /// a sub-range. `&mut` of a Vec/array/slice is not supported.
+    /// v3.1.0: load a value through a raw pointer. Narrow scalars
+    /// use a sized load (sign- or zero-extended); 8-byte scalars a
+    /// plain load; composites copy slot by slot into fresh
+    /// consecutive temps (the value's base temp is returned).
+    fn load_through_raw(
+        &mut self,
+        addr: Temp,
+        inner: &IrTy,
+        size: usize,
+        signed: bool,
+    ) -> Result<(Temp, IrTy), String> {
+        match slot_count(inner) {
+            1 => {
+                let dest = self.fresh_temp();
+                if size == 8 {
+                    self.emit(IrInstr::Load { dest, addr });
+                } else {
+                    self.emit(IrInstr::LoadSized {
+                        dest,
+                        addr,
+                        size: size as u8,
+                        signed,
+                    });
+                }
+                Ok((dest, inner.clone()))
+            }
+            n => {
+                let base = self.fresh_temp();
+                for _ in 1..n {
+                    // Reserve consecutive temps for the slots.
+                    self.fresh_temp();
+                }
+                for i in 0..n {
+                    self.emit(IrInstr::LoadOff {
+                        dest: base + i as u32,
+                        base: addr,
+                        offset: (i * 8) as i64,
+                    });
+                }
+                Ok((base, inner.clone()))
+            }
+        }
+    }
+
+    /// v3.1.0: store a value through a raw pointer (the inverse of
+    /// `load_through_raw`).
+    fn store_through_raw(
+        &mut self,
+        addr: Temp,
+        src: Temp,
+        inner: &IrTy,
+        size: usize,
+    ) -> Result<(), String> {
+        match slot_count(inner) {
+            1 => {
+                if size == 8 {
+                    self.emit(IrInstr::Store { addr, src });
+                } else {
+                    self.emit(IrInstr::StoreSized {
+                        addr,
+                        src,
+                        size: size as u8,
+                    });
+                }
+                Ok(())
+            }
+            n => {
+                for i in 0..n {
+                    self.emit(IrInstr::StoreOff {
+                        base: addr,
+                        offset: (i * 8) as i64,
+                        src: src + i as u32,
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// v3.1.0: lower `&raw const/mut place` to a raw-pointer value.
+    /// Array/Vec idents give the address of the first slot (not a
+    /// slice view); other places go through `lower_ref`.
+    fn lower_raw_addr(
+        &mut self,
+        place: &Expr,
+        mutable: bool,
+    ) -> Result<(Temp, IrTy), String> {
+        match place {
+            Expr::Ident(name) => {
+                let slot = self.lookup_var(name).ok_or_else(|| {
+                    format!("internal error: unknown variable `{name}` reached codegen")
+                })?;
+                if matches!(slot.ty, IrTy::Array(..) | IrTy::Vec(_)) {
+                    let dest = self.fresh_temp();
+                    self.emit(IrInstr::AddrOf {
+                        dest,
+                        src: slot.temp,
+                    });
+                    let (inner, size) = match &slot.ty {
+                        IrTy::Array(elem, _) => {
+                            ((**elem).clone(), raw_ptr_elem_size_ast(elem))
+                        }
+                        IrTy::Vec(elem) => {
+                            ((**elem).clone(), raw_ptr_elem_size_ast(elem))
+                        }
+                        _ => unreachable!(),
+                    };
+                    return Ok((
+                        dest,
+                        IrTy::RawPtr {
+                            inner: Box::new(inner),
+                            size,
+                            signed: false,
+                        },
+                    ));
+                }
+                let (t, ty) = self.lower_ref(place, mutable)?;
+                let (inner, size, signed) = match ty {
+                    IrTy::Ptr(inner) => {
+                        // The expected type (a `let` annotation)
+                        // carries the true element size; otherwise
+                        // the slot size (8) is the best guess.
+                        let (size, signed) = match &self.expected {
+                            Some(IrTy::RawPtr {
+                                size, signed, ..
+                            }) => (*size, *signed),
+                            _ => (ir_ty_byte_size(&inner), matches!(*inner, IrTy::Int)),
+                        };
+                        (*inner, size, signed)
+                    }
+                    IrTy::Slice(elem) => {
+                        let size = ir_ty_byte_size(&elem);
+                        (*elem, size, false)
+                    }
+                    t => {
+                        return err(format!(
+                            "cannot take `&raw` of a value of type `{t}` in codegen v0.1"
+                        ))
+                    }
+                };
+                Ok((
+                    t,
+                    IrTy::RawPtr {
+                        inner: Box::new(inner),
+                        size,
+                        signed,
+                    },
+                ))
+            }
+            // `&raw mut *p` is just `p` itself.
+            Expr::Unary {
+                op: UnOp::Deref,
+                expr,
+            } => {
+                let (t, ty) = self.lower_expr(expr)?;
+                match ty {
+                    IrTy::RawPtr { .. } => Ok((t, ty)),
+                    IrTy::Ptr(inner) => {
+                        let size = ir_ty_byte_size(&inner);
+                        Ok((
+                            t,
+                            IrTy::RawPtr {
+                                inner,
+                                size,
+                                signed: false,
+                            },
+                        ))
+                    }
+                    _ => err(format!(
+                        "cannot take `&raw` of a value of type `{ty}` in codegen v0.1"
+                    )),
+                }
+            }
+            // `&raw mut arr[i]` / `&raw mut v[i]` — the element
+            // address directly (lower_ref refuses `&mut` indexing
+            // of arrays/Vecs in Phase 5b, but a raw address is not
+            // a borrow).
+            Expr::Index { base, index } => {
+                let (bt, bty) = self.lower_expr(base)?;
+                let (it, _) = self.lower_expr(index)?;
+                match bty {
+                    IrTy::Array(elem, n) => {
+                        let addr = self.fresh_temp();
+                        self.emit(IrInstr::IndexAddr {
+                            dest: addr,
+                            base: bt,
+                            index: it,
+                            len: n,
+                        });
+                        let size = raw_ptr_elem_size_ast(&elem);
+                        Ok((
+                            addr,
+                            IrTy::RawPtr {
+                                inner: elem,
+                                size,
+                                signed: false,
+                            },
+                        ))
+                    }
+                    IrTy::Vec(elem) => {
+                        let addr = self.fresh_temp();
+                        self.emit(IrInstr::VecIndexAddr {
+                            dest: addr,
+                            base: bt,
+                            index: it,
+                        });
+                        let size = raw_ptr_elem_size_ast(&elem);
+                        Ok((
+                            addr,
+                            IrTy::RawPtr {
+                                inner: elem,
+                                size,
+                                signed: false,
+                            },
+                        ))
+                    }
+                    _ => err(format!(
+                        "cannot take `&raw` of an element of `{bty}` in codegen v0.1"
+                    )),
+                }
+            }
+            _ => {
+                let (t, ty) = self.lower_ref(place, mutable)?;
+                match ty {
+                    IrTy::Ptr(inner) => {
+                        let size = ir_ty_byte_size(&inner);
+                        Ok((
+                            t,
+                            IrTy::RawPtr {
+                                inner,
+                                size,
+                                signed: false,
+                            },
+                        ))
+                    }
+                    IrTy::Slice(elem) => {
+                        let size = ir_ty_byte_size(&elem);
+                        Ok((
+                            t,
+                            IrTy::RawPtr {
+                                inner: Box::new(*elem),
+                                size,
+                                signed: false,
+                            },
+                        ))
+                    }
+                    t => err(format!(
+                        "cannot take `&raw` of a value of type `{t}` in codegen v0.1"
+                    )),
+                }
+            }
+        }
+    }
+
+    /// v3.1.0: lower the operands of an `asm!` expression to IR
+    /// operands. `in` lowers the value expression; `out`/`inout`
+    /// lower the place to its address; `const` evaluates the
+    /// constant integer.
+    fn lower_asm_operands(
+        &mut self,
+        operands: &[AsmOperand],
+    ) -> Result<Vec<AsmIrOperand>, String> {
+        let mut out = Vec::with_capacity(operands.len());
+        for op in operands {
+            match op {
+                AsmOperand::In { reg, expr } => {
+                    let (t, _) = self.lower_expr(expr)?;
+                    out.push(AsmIrOperand {
+                        kind: AsmIrOpKind::In,
+                        reg: reg.clone(),
+                        temp: t,
+                        const_val: 0,
+                    });
+                }
+                AsmOperand::Out { reg, place } => {
+                    let (t, _) = self.lower_raw_addr(place, true)?;
+                    out.push(AsmIrOperand {
+                        kind: AsmIrOpKind::Out,
+                        reg: reg.clone(),
+                        temp: t,
+                        const_val: 0,
+                    });
+                }
+                AsmOperand::InOut { reg, place } => {
+                    let (t, _) = self.lower_raw_addr(place, true)?;
+                    out.push(AsmIrOperand {
+                        kind: AsmIrOpKind::InOut,
+                        reg: reg.clone(),
+                        temp: t,
+                        const_val: 0,
+                    });
+                }
+                AsmOperand::Const(expr) => {
+                    let v = const_int(expr).ok_or_else(|| {
+                        "`asm!` const operands must be compile-time integer constants".to_string()
+                    })?;
+                    let t = self.fresh_temp();
+                    self.emit(IrInstr::Const { dest: t, val: v });
+                    out.push(AsmIrOperand {
+                        kind: AsmIrOpKind::Const,
+                        reg: None,
+                        temp: t,
+                        const_val: v,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn lower_ref(&mut self, expr: &Expr, mutable: bool) -> Result<(Temp, IrTy), String> {
         match expr {
             Expr::Ident(name) => {
@@ -8186,6 +8828,136 @@ impl FnLower {
         }
     }
 
+    /// v3.1.0: lower a method call on a raw-pointer receiver.
+    fn lower_raw_ptr_method(
+        &mut self,
+        base: &Expr,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<(Temp, IrTy), String> {
+        let (bt, bty) = self.lower_expr(base)?;
+        let IrTy::RawPtr {
+            inner,
+            size,
+            signed,
+        } = bty
+        else {
+            return err(format!(
+                "type `{bty}` has no method `{name}()`"
+            ));
+        };
+        match name {
+            "is_null" => {
+                if !args.is_empty() {
+                    return err("`is_null` takes 0 arguments".to_string());
+                }
+                let zero = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: zero, val: 0 });
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Bin {
+                    dest,
+                    op: IrBinOp::Eq,
+                    lhs: bt,
+                    rhs: zero,
+                });
+                Ok((dest, IrTy::Bool))
+            }
+            "offset" | "add" | "sub" => {
+                if args.len() != 1 {
+                    return err(format!(
+                        "`{name}` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (nt, _) = self.lower_expr(&args[0])?;
+                let scaled = if size == 1 {
+                    nt
+                } else {
+                    let ct = self.fresh_temp();
+                    self.emit(IrInstr::Const {
+                        dest: ct,
+                        val: size as i64,
+                    });
+                    let mt = self.fresh_temp();
+                    self.emit(IrInstr::Bin {
+                        dest: mt,
+                        op: IrBinOp::Mul,
+                        lhs: nt,
+                        rhs: ct,
+                    });
+                    mt
+                };
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Bin {
+                    dest,
+                    op: if name == "sub" {
+                        IrBinOp::Sub
+                    } else {
+                        IrBinOp::Add
+                    },
+                    lhs: bt,
+                    rhs: scaled,
+                });
+                Ok((
+                    dest,
+                    IrTy::RawPtr {
+                        inner,
+                        size,
+                        signed,
+                    },
+                ))
+            }
+            "read" => {
+                if !args.is_empty() {
+                    return err("`read` takes 0 arguments".to_string());
+                }
+                self.load_through_raw(bt, &inner, size, signed)
+            }
+            "write" => {
+                if args.len() != 1 {
+                    return err("`write` takes 1 argument".to_string());
+                }
+                let (vt, _) = self.lower_expr(&args[0])?;
+                self.store_through_raw(bt, vt, &inner, size)?;
+                let t = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: t, val: 0 });
+                Ok((t, IrTy::Unit))
+            }
+            "read_volatile" => {
+                if !args.is_empty() {
+                    return err(
+                        "`read_volatile` takes 0 arguments".to_string(),
+                    );
+                }
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::VolatileLoad {
+                    dest,
+                    src: bt,
+                    size: size as u8,
+                    signed,
+                });
+                Ok((dest, *inner))
+            }
+            "write_volatile" => {
+                if args.len() != 1 {
+                    return err(
+                        "`write_volatile` takes 1 argument".to_string(),
+                    );
+                }
+                let (vt, _) = self.lower_expr(&args[0])?;
+                self.emit(IrInstr::VolatileStore {
+                    src: bt,
+                    val: vt,
+                    size: size as u8,
+                });
+                let t = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: t, val: 0 });
+                Ok((t, IrTy::Unit))
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn lower_call(
         &mut self,
         callee: &Expr,
@@ -8195,6 +8967,31 @@ impl FnLower {
         // and slices. The base is only borrowed, so a heap value is
         // not moved. `.push(x)` mutates a Vec in place.
         if let Expr::Field { base, name } = callee {
+            // v3.1.0: raw-pointer methods (see docs/design/V3.1.md §2/§4).
+            if matches!(
+                name.as_str(),
+                "is_null" | "offset" | "add" | "sub" | "read" | "write"
+                    | "read_volatile" | "write_volatile"
+            ) {
+                return self.lower_raw_ptr_method(base, name, args);
+            }
+            if name == "into_raw" && args.is_empty() {
+                let (bt, bty) = self.lower_expr_ctx(base, UseCtx::Move)?;
+                if let IrTy::Box(inner) = bty {
+                    let size = raw_ptr_elem_size_ast(&inner);
+                    return Ok((
+                        bt,
+                        IrTy::RawPtr {
+                            inner,
+                            size,
+                            signed: false,
+                        },
+                    ));
+                }
+                return err(format!(
+                    "type `{bty}` has no method `into_raw()`"
+                ));
+            }
             // v1.2: `m.lock()` spins until the mutex is free and
             // returns a guard holding the box pointer;
             // `h.join()` consumes the handle, blocks until the
@@ -9212,6 +10009,39 @@ impl FnLower {
                     )),
                 }
             }
+            // v3.1.0: `Box::from_raw(p)` is a no-op type change
+            // (the pointer temp becomes the box temp).
+            "Box::from_raw" => {
+                if args.len() != 1 {
+                    return err("`Box::from_raw` takes 1 argument".to_string());
+                }
+                let (t, ty) = self.lower_expr(&args[0])?;
+                match ty {
+                    IrTy::RawPtr { inner, .. } => {
+                        Ok((t, IrTy::Box(inner)))
+                    }
+                    _ => err(format!(
+                        "`Box::from_raw` expects a `*mut T`, found `{ty}`"
+                    )),
+                }
+            }
+            // v3.1.0: `ferra_boot_info()` reads the saved boot-info
+            // pointer (freestanding only; the type checker rejects
+            // it in hosted mode).
+            "ferra_boot_info" => {
+                if !args.is_empty() {
+                    return err(
+                        "`ferra_boot_info` takes 0 arguments".to_string(),
+                    );
+                }
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_boot_info".to_string(),
+                    args: vec![],
+                });
+                Ok((dest, IrTy::Int))
+            }
             "Box::new" => {
                 if args.len() != 1 {
                     return err("`Box::new` takes 1 argument".to_string());
@@ -10052,6 +10882,7 @@ impl FnLower {
                     Some(IrTy::Ptr(inner)) | Some(IrTy::Box(inner)) => {
                         Some(*inner)
                     }
+                    Some(IrTy::RawPtr { inner, .. }) => Some(*inner),
                     _ => None,
                 },
                 UnOp::Ref | UnOp::RefMut => match self.base_ir_ty(expr)? {
@@ -10164,6 +10995,21 @@ impl FnLower {
                 None => Some(IrTy::Unit),
             },
             Expr::Block(stmts) => self.block_ir_ty(stmts)?,
+            Expr::UnsafeBlock(stmts) => self.block_ir_ty(stmts)?,
+            Expr::RawAddr { mutable, place } => {
+                match self.base_ir_ty(place)? {
+                    Some(inner) => {
+                        let _ = mutable;
+                        Some(IrTy::RawPtr {
+                            size: ir_ty_byte_size(&inner),
+                            signed: false,
+                            inner: Box::new(inner),
+                        })
+                    }
+                    None => None,
+                }
+            }
+            Expr::Asm { .. } => Some(IrTy::Unit),
             Expr::Loop(_) | Expr::While { .. } | Expr::For { .. } => {
                 Some(IrTy::Unit)
             }
@@ -10199,6 +11045,16 @@ impl FnLower {
                         },
                         None => Some(IrTy::Vec(Box::new(IrTy::Int))),
                     },
+                    "Box::from_raw" => match args.first() {
+                        Some(first) => match self.base_ir_ty(first)? {
+                            Some(IrTy::RawPtr { inner, .. }) => {
+                                Some(IrTy::Box(inner))
+                            }
+                            _ => None,
+                        },
+                        None => None,
+                    },
+                    "ferra_boot_info" => Some(IrTy::Int),
                     "Box::new" => match args.first() {
                         Some(first) => match self.base_ir_ty(first)? {
                             Some(t) => Some(IrTy::Box(Box::new(t))),
@@ -10292,6 +11148,34 @@ impl FnLower {
             }
             Expr::Field { base, name } => {
                 match name.as_str() {
+                    // v3.1.0: raw-pointer methods.
+                    "is_null" => Some(IrTy::Bool),
+                    "offset" | "add" | "sub" => {
+                        match self.base_ir_ty(base)? {
+                            Some(t) => Some(t),
+                            None => None,
+                        }
+                    }
+                    "read" | "read_volatile" => {
+                        match self.base_ir_ty(base)? {
+                            Some(IrTy::RawPtr { inner, .. }) => {
+                                Some(*inner)
+                            }
+                            _ => None,
+                        }
+                    }
+                    "write" | "write_volatile" => Some(IrTy::Unit),
+                    "into_raw" => match self.base_ir_ty(base)? {
+                        Some(IrTy::Box(inner)) => {
+                            let size = raw_ptr_elem_size_ast(&inner);
+                            Some(IrTy::RawPtr {
+                                inner,
+                                size,
+                                signed: false,
+                            })
+                        }
+                        _ => None,
+                    },
                     "len" | "find" => Some(IrTy::Int),
                     "to_string"
                     | "to_lowercase"
@@ -10645,7 +11529,7 @@ impl FnLower {
                         IrTy::Int => PrintKind::Int,
                         IrTy::Bool => PrintKind::Bool,
                         IrTy::Str | IrTy::String => PrintKind::Str,
-                        IrTy::Ptr(_) => {
+                        IrTy::Ptr(_) | IrTy::RawPtr { .. } => {
                             return err(format!(
                                 "cannot print a value of type `{ty}` with `{{}}` in codegen v0.1"
                             ))
@@ -10699,6 +11583,40 @@ impl FnLower {
     /// Lower `panic!`: like `println!` but to stderr, then exit(101).
     /// With no arguments, prints a default message.
     fn lower_panic(&mut self, args: &[Expr]) -> Result<(), String> {
+        // v3.1.0: in freestanding mode a panic records the message
+        // into `__ferra_panic_info` and halts (docs/design/V3.1.md §6.5) —
+        // there is no stderr to print to and no exit code to
+        // return. The literal template is recorded (format
+        // arguments are still evaluated for their side effects).
+        if self.freestanding {
+            let fmt = match args.first() {
+                Some(Expr::Str(s)) => s.clone(),
+                None => "panic".to_string(),
+                _ => {
+                    return err(
+                        "first argument to `panic!` must be a string literal in codegen v0.1"
+                            .to_string(),
+                    )
+                }
+            };
+            for arg in args.iter().skip(1) {
+                let _ = self.lower_expr(arg)?;
+            }
+            let label = self.intern_str(&fmt);
+            let msg = self.fresh_temp();
+            self.emit(IrInstr::StrConst { dest: msg, label });
+            let len = self.fresh_temp();
+            self.emit(IrInstr::Const {
+                dest: len,
+                val: fmt.len() as i64,
+            });
+            self.emit(IrInstr::Call {
+                dest: None,
+                name: "ferra_panic_halt".to_string(),
+                args: vec![msg, len],
+            });
+            return Ok(());
+        }
         if args.is_empty() {
             let label = self.intern_str("panic");
             self.emit(IrInstr::PrintLit {

@@ -136,6 +136,8 @@ enum OsTarget {
     Linux,
     Windows,
     MacOS,
+    /// v3.1.0: freestanding x86-64 (no OS underneath).
+    Freestanding,
 }
 
 /// Windows imports (fixed list, always emitted whole — see
@@ -248,6 +250,18 @@ struct Emitter {
     rodata: Vec<u8>,
     /// `.rodata` symbol name -> offset in `rodata`.
     data: HashMap<String, usize>,
+    /// v3.1.0: freestanding `.data` buffer (mutable runtime state).
+    data_buf: Vec<u8>,
+    /// v3.1.0: `.data` symbol name -> offset in `data_buf`.
+    data2: HashMap<String, usize>,
+    /// v3.1.0: (offset of an imm64 field in `code`, absolute symbol).
+    abs_fixups: Vec<(usize, String)>,
+    /// v3.1.0: absolute symbol name -> value (freestanding layout).
+    abs_syms: HashMap<String, u64>,
+    /// v3.1.0: first error recorded by an instruction emitter that
+    /// cannot return one (`emit_instr` returns `()`); checked by
+    /// `finish` / `finish_macos` / the freestanding writer.
+    err: Option<String>,
 }
 
 impl Emitter {
@@ -265,6 +279,11 @@ impl Emitter {
             fixups: Vec::new(),
             rodata: Vec::new(),
             data: HashMap::new(),
+            err: None,
+            data_buf: Vec::new(),
+            data2: HashMap::new(),
+            abs_fixups: Vec::new(),
+            abs_syms: HashMap::new(),
         }
     }
 
@@ -695,6 +714,54 @@ impl Emitter {
         self.mem_rbp(&[0x8B], reg, Self::slot_disp(t));
     }
 
+    /// v3.1.0: load `size` bytes from the address in `reg` back into
+    /// `reg` (sign-extended when `signed`). `reg` must be a low
+    /// register (RAX here). Encodings: `movzbq`/`movsbq` (0F B6/BE),
+    /// `movzwq`/`movswq` (0F B7/BF), `movl` (8B, zero-extends) /
+    /// `movslq` (48 63), `movq` (48 8B).
+    fn load_sized_reg(&mut self, reg: u8, size: u8, signed: bool) {
+        match (size, signed) {
+            (1, false) => self.mem_base(&[0x0F, 0xB6], reg, reg, 0),
+            (1, true) => self.mem_base(&[0x0F, 0xBE], reg, reg, 0),
+            (2, false) => self.mem_base(&[0x0F, 0xB7], reg, reg, 0),
+            (2, true) => self.mem_base(&[0x0F, 0xBF], reg, reg, 0),
+            (4, false) => {
+                self.b(0x8B);
+                self.b(modrm(0, reg, reg));
+            }
+            (4, true) => self.mem_base(&[0x63], reg, reg, 0),
+            (8, _) => self.mem_base(&[0x8B], reg, reg, 0),
+            _ => unreachable!("bad sized-load width {size}"),
+        }
+    }
+
+    /// v3.1.0: store the low `size` bytes of `src` to the address in
+    /// `addr` (`movb`/`movw`/`movl`/`movq`). Both must be low
+    /// registers (RAX/RCX here).
+    fn store_sized_reg(&mut self, addr: u8, src: u8, size: u8) {
+        match size {
+            1 => {
+                self.b(0x88);
+                self.b(modrm(0, src, addr));
+            }
+            2 => {
+                self.b(0x66);
+                self.b(0x89);
+                self.b(modrm(0, src, addr));
+            }
+            4 => {
+                self.b(0x89);
+                self.b(modrm(0, src, addr));
+            }
+            8 => {
+                self.b(0x48);
+                self.b(0x89);
+                self.b(modrm(0, src, addr));
+            }
+            _ => unreachable!("bad sized-store width {size}"),
+        }
+    }
+
     // ---------- SSE (v1.1 floats) ----------
 
     /// `movsd [rbp+disp], %xmmN` (load) or `movsd %xmmN,
@@ -878,6 +945,9 @@ impl Emitter {
     /// Resolve all fixups against the final layout and write the
     /// object file (ELF for Linux, PE for Windows).
     fn finish(mut self, prog: &IrProgram) -> Result<Vec<u8>, String> {
+        if let Some(e) = self.err.take() {
+            return Err(e);
+        }
         self.build_rodata(prog);
         if self.is_windows() {
             let text_rva = PE_TEXT_RVA;
@@ -906,6 +976,9 @@ impl Emitter {
     /// (`macho_layout`) and write the Mach-O file. `ident` is
     /// the CodeDirectory identifier (the output file's stem).
     fn finish_macos(mut self, prog: &IrProgram, ident: &str) -> Result<Vec<u8>, String> {
+        if let Some(e) = self.err.take() {
+            return Err(e);
+        }
         self.build_rodata(prog);
         let layout = macho_layout(self.code.len(), self.rodata.len());
         let main_off = *self
@@ -983,7 +1056,7 @@ impl Emitter {
                             "internal error: unresolved macOS import `{name}`"
                         ))
                     }
-                },
+                }
             };
             // rel32 is relative to the address just past the field.
             let rel = target as i64 - (layout.text_vaddr + fx.pos as u64 + 4) as i64;
@@ -1053,7 +1126,7 @@ impl Emitter {
                             "internal error: import `{name}` used on a non-Windows target"
                         ))
                     }
-                },
+                }
             };
             // rel32 is relative to the address just past the field.
             let rel = target as i64 - (text_vaddr + fx.pos as u64 + 4) as i64;
@@ -2226,6 +2299,55 @@ impl Emitter {
                 self.mem_base(&[0x8B], RAX, RAX, 0); // mov (%rax), %rax
                 self.mov_reg_to_slot(RAX, *dest);
             }
+            // v3.1.0: sized load through a raw pointer
+            // (`*p` / `p.read()` on a narrow scalar).
+            IrInstr::LoadSized {
+                dest,
+                addr,
+                size,
+                signed,
+            } => {
+                self.mov_slot_to_reg(*addr, RAX);
+                self.load_sized_reg(RAX, *size, *signed);
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::StoreSized { addr, src, size } => {
+                self.mov_slot_to_reg(*src, RCX);
+                self.mov_slot_to_reg(*addr, RAX);
+                self.store_sized_reg(RAX, RCX, *size);
+            }
+            // v3.1.0: volatile load/store — exactly one `mov` of the
+            // right width at this program point, never folded, no
+            // `lock` prefix, no fence (see docs/design/V3.1.md §4.2/§4.4).
+            IrInstr::VolatileLoad {
+                dest,
+                src,
+                size,
+                signed,
+            } => {
+                self.mov_slot_to_reg(*src, RAX);
+                self.load_sized_reg(RAX, *size, *signed);
+                self.mov_reg_to_slot(RAX, *dest);
+            }
+            IrInstr::VolatileStore { src, val, size } => {
+                self.mov_slot_to_reg(*val, RCX);
+                self.mov_slot_to_reg(*src, RAX);
+                self.store_sized_reg(RAX, RCX, *size);
+            }
+            // v3.1.0: inline asm — the whitelist encoder below.
+            IrInstr::Asm {
+                template,
+                operands,
+                options,
+            } => {
+                if let Err(e) =
+                    self.emit_asm_block(template, operands, options)
+                {
+                    if self.err.is_none() {
+                        self.err = Some(e);
+                    }
+                }
+            }
             IrInstr::Store { addr, src } => {
                 self.mov_slot_to_reg(*addr, RAX);
                 self.mov_slot_to_reg(*src, RCX);
@@ -2479,6 +2601,12 @@ impl Emitter {
                 }
             }
             IrInstr::Print { kind, src, stderr } => {
+                // v3.1.0: no stdout exists in freestanding mode —
+                // halt rather than emit a write syscall.
+                if self.is_freestanding() {
+                    self.emit_halt();
+                    return;
+                }
                 let fd = if *stderr { 2 } else { 1 };
                 let helper = match kind {
                     PrintKind::Int => "ferra_write_i64",
@@ -2490,6 +2618,10 @@ impl Emitter {
                 self.call_sym(helper);
             }
             IrInstr::PrintLit { label, stderr } => {
+                if self.is_freestanding() {
+                    self.emit_halt();
+                    return;
+                }
                 let fd = if *stderr { 2 } else { 1 };
                 let len = prog
                     .str_len(label)
@@ -2503,6 +2635,10 @@ impl Emitter {
                 self.call_sym("ferra_write_fd");
             }
             IrInstr::PrintNewline { stderr } => {
+                if self.is_freestanding() {
+                    self.emit_halt();
+                    return;
+                }
                 let fd = if *stderr { 2 } else { 1 };
                 self.mov_imm32_reg(RDI, fd);
                 self.lea_rip(RSI, ".Lferra_nl");
@@ -2534,6 +2670,15 @@ impl Emitter {
                 self.b(0xC3); // ret
             }
             IrInstr::Exit { code } => {
+                // v3.1.0: in freestanding mode there is no exit
+                // syscall — halt instead (a panic in freestanding
+                // code lowers to `ferra_panic_halt`, so reaching
+                // this arm means a compiler bug, not a program
+                // error; halting is the safe failure mode).
+                if self.is_freestanding() {
+                    self.emit_halt();
+                    return;
+                }
                 // `ferra_exit(code)`: a panic in any thread ends
                 // the whole process (exit 101) instead of hanging
                 // a joiner. `exit_group` on Linux, `ExitProcess`
@@ -7556,6 +7701,2714 @@ impl Emitter {
         self.b(0xC9); // leave
         self.ret();
     }
+}
+
+// ---------- v3.1.0 inline asm (docs/design/V3.1.md §5) ----------
+//
+// The direct emitter encodes `asm!` templates with a whitelist
+// encoder (docs/design/V3.1.md §5.5). Templates are Intel syntax (the design's
+// examples are `in al, dx` / `out dx, al`); `--emit-asm` passes the
+// template through to GNU `as` instead (see `codegen.rs`).
+//
+// Spill rule (§5.4): locals always live in stack slots in this
+// emitter — every IR instruction loads its operands from slots and
+// stores its result back — so nothing live needs spilling around an
+// `asm!` block; the rule is satisfied by construction.
+
+// One parsed operand of an `asm!` template line.
+#[derive(Debug, Clone, PartialEq)]
+enum AsmOp {
+    Reg { code: u8, width: u8 },
+    Cr(u8),
+    Imm(i64),
+    Mem {
+        base: Option<u8>,
+        index: Option<u8>,
+        scale: u8,
+        disp: i64,
+    },
+    Label { num: u32, forward: bool },
+}
+
+#[derive(Debug, Clone)]
+struct AsmLine {
+    label_def: Option<u32>,
+    mnemonic: String,
+    ops: Vec<AsmOp>,
+    lock: bool,
+}
+
+/// Parse a register name to `(code, width)`, or `None`.
+fn asm_reg_name(name: &str) -> Option<(u8, u8)> {
+    const R64: [&str; 8] =
+        ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"];
+    const R32: [&str; 8] =
+        ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+    const R16: [&str; 8] =
+        ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"];
+    const R8: [&str; 8] =
+        ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil"];
+    for (i, n) in R64.iter().enumerate() {
+        if *n == name {
+            return Some((i as u8, 64));
+        }
+    }
+    for (i, n) in R32.iter().enumerate() {
+        if *n == name {
+            return Some((i as u8, 32));
+        }
+    }
+    for (i, n) in R16.iter().enumerate() {
+        if *n == name {
+            return Some((i as u8, 16));
+        }
+    }
+    for (i, n) in R8.iter().enumerate() {
+        if *n == name {
+            return Some((i as u8, 8));
+        }
+    }
+    // r8..r15 with width suffixes.
+    if let Some(rest) = name.strip_prefix('r') {
+        let (num, width) = if let Some(n) = rest.strip_suffix('b') {
+            (n, 8)
+        } else if let Some(n) = rest.strip_suffix('w') {
+            (n, 16)
+        } else if let Some(n) = rest.strip_suffix('d') {
+            (n, 32)
+        } else {
+            (rest, 64)
+        };
+        if let Ok(n) = num.parse::<u8>() {
+            if (8..=15).contains(&n) {
+                return Some((n, width));
+            }
+        }
+    }
+    None
+}
+
+/// The 64-bit name of a register code (for placeholder substitution).
+fn asm_reg64_name(code: u8) -> &'static str {
+    const NAMES: [&str; 16] = [
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8",
+        "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    ];
+    NAMES[code as usize]
+}
+
+fn parse_asm_imm(s: &str) -> Option<i64> {
+    let s = s.strip_prefix('$').unwrap_or(s);
+    if let Some(hex) = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+    {
+        i64::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<i64>().ok()
+    }
+}
+
+/// Parse one operand string (after placeholder substitution).
+fn parse_asm_op(s: &str) -> Result<AsmOp, String> {
+    let s = s.trim();
+    let lower = s.to_ascii_lowercase();
+    // Local label reference: `1f` / `1b`.
+    if lower.len() >= 2 {
+        let (num, dir) = lower.split_at(lower.len() - 1);
+        if (dir == "f" || dir == "b")
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            if let Ok(n) = num.parse::<u32>() {
+                return Ok(AsmOp::Label {
+                    num: n,
+                    forward: dir == "f",
+                });
+            }
+        }
+    }
+    // Control registers.
+    if let Some(n) = lower.strip_prefix("cr") {
+        if let Ok(v) = n.parse::<u8>() {
+            if matches!(v, 0 | 2 | 3 | 4) {
+                return Ok(AsmOp::Cr(v));
+            }
+        }
+        return Err(format!("unsupported control register '{s}'"));
+    }
+    if let Some((code, width)) = asm_reg_name(&lower) {
+        return Ok(AsmOp::Reg { code, width });
+    }
+    // AT&T memory operand: `(%rax)`, `8(%rbp)`, `(%rax,%rcx,8)`.
+    if s.contains('(') {
+        return parse_asm_mem_att(s);
+    }
+    // Intel memory operand: `[base]`, `[base+disp]`,
+    // `[base+index*scale+disp]`, `[disp]`.
+    if s.starts_with('[') && s.ends_with(']') {
+        return parse_asm_mem_intel(&s[1..s.len() - 1]);
+    }
+    if let Some(v) = parse_asm_imm(s) {
+        return Ok(AsmOp::Imm(v));
+    }
+    Err(format!("cannot parse asm! operand '{s}'"))
+}
+
+fn parse_asm_mem_intel(inner: &str) -> Result<AsmOp, String> {
+    let inner = inner.replace(' ', "");
+    let mut base: Option<u8> = None;
+    let mut index: Option<u8> = None;
+    let mut scale: u8 = 1;
+    let mut disp: i64 = 0;
+    // Split into signed terms.
+    let mut terms: Vec<(i64, String)> = Vec::new();
+    let mut cur = String::new();
+    let mut sign: i64 = 1;
+    for ch in inner.chars() {
+        match ch {
+            '+' => {
+                if !cur.is_empty() {
+                    terms.push((sign, std::mem::take(&mut cur)));
+                }
+                sign = 1;
+            }
+            '-' => {
+                if !cur.is_empty() {
+                    terms.push((sign, std::mem::take(&mut cur)));
+                }
+                sign = -1;
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        terms.push((sign, cur));
+    }
+    for (sign, term) in terms {
+        if let Some((idx, sc)) = term.split_once('*') {
+            let (code, _) = asm_reg_name(&idx.to_ascii_lowercase())
+                .ok_or_else(|| {
+                    format!("bad index register '{idx}' in asm! memory operand")
+                })?;
+            if index.is_some() {
+                return Err(
+                    "asm! memory operand has two index registers".to_string()
+                );
+            }
+            index = Some(code);
+            scale = sc.parse::<u8>().map_err(|_| {
+                format!("bad scale '{sc}' in asm! memory operand")
+            })?;
+            if !matches!(scale, 1 | 2 | 4 | 8) {
+                return Err(format!(
+                    "asm! scale must be 1, 2, 4 or 8, not {scale}"
+                ));
+            }
+        } else if let Some((code, _)) =
+            asm_reg_name(&term.to_ascii_lowercase())
+        {
+            if base.is_none() {
+                base = Some(code);
+            } else if index.is_none() {
+                index = Some(code);
+                scale = 1;
+            } else {
+                return Err(
+                    "asm! memory operand has too many registers".to_string()
+                );
+            }
+        } else if let Some(v) = parse_asm_imm(&term) {
+            disp += sign * v;
+        } else {
+            return Err(format!(
+                "cannot parse asm! memory term '{term}'"
+            ));
+        }
+    }
+    Ok(AsmOp::Mem {
+        base,
+        index,
+        scale,
+        disp,
+    })
+}
+
+fn parse_asm_mem_att(s: &str) -> Result<AsmOp, String> {
+    // `disp(base)`, `disp(base,index,scale)`, `(base)`.
+    let open = s.find('(').unwrap();
+    let close = s.rfind(')').ok_or_else(|| {
+        format!("unbalanced '(' in asm! operand '{s}'")
+    })?;
+    let disp_s = s[..open].trim();
+    let disp = if disp_s.is_empty() {
+        0
+    } else {
+        parse_asm_imm(disp_s)
+            .ok_or_else(|| format!("bad displacement '{disp_s}'"))?
+    };
+    let inner = &s[open + 1..close];
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    let mut base: Option<u8> = None;
+    let mut index: Option<u8> = None;
+    let mut scale: u8 = 1;
+    if !parts.is_empty() && !parts[0].is_empty() {
+        let name = parts[0].trim_start_matches('%').to_ascii_lowercase();
+        base = Some(
+            asm_reg_name(&name)
+                .ok_or_else(|| format!("bad register '{name}'"))?
+                .0,
+        );
+    }
+    if parts.len() > 1 && !parts[1].is_empty() {
+        let name = parts[1].trim_start_matches('%').to_ascii_lowercase();
+        index = Some(
+            asm_reg_name(&name)
+                .ok_or_else(|| format!("bad register '{name}'"))?
+                .0,
+        );
+    }
+    if parts.len() > 2 && !parts[2].is_empty() {
+        scale = parts[2].parse::<u8>().map_err(|_| {
+            format!("bad scale '{}'", parts[2])
+        })?;
+        if !matches!(scale, 1 | 2 | 4 | 8) {
+            return Err(format!(
+                "asm! scale must be 1, 2, 4 or 8, not {scale}"
+            ));
+        }
+    }
+    Ok(AsmOp::Mem {
+        base,
+        index,
+        scale,
+        disp,
+    })
+}
+
+/// Split a template line's operand list on top-level commas
+/// (commas inside `[...]` / `(...)` do not split).
+fn split_asm_operands(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for ch in s.chars() {
+        match ch {
+            '[' | '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ']' | ')' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                out.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Parse one template line (after placeholder substitution).
+fn parse_asm_line(line: &str) -> Result<Option<AsmLine>, String> {
+    let mut line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return Ok(None);
+    }
+    // A `//` comment ends the line.
+    if let Some(idx) = line.find("//") {
+        line = line[..idx].trim();
+        if line.is_empty() {
+            return Ok(None);
+        }
+    }
+    let mut label_def = None;
+    // Local label definition: `1:`.
+    if let Some(colon) = line.find(':') {
+        let head = line[..colon].trim();
+        if !head.is_empty()
+            && head.bytes().all(|b| b.is_ascii_digit())
+            && (colon + 1 == line.len()
+                || line[colon + 1..].starts_with(|c: char| {
+                    c.is_whitespace()
+                }))
+        {
+            label_def = Some(head.parse::<u32>().map_err(|_| {
+                format!("bad label '{head}' in asm! template")
+            })?);
+            line = line[colon + 1..].trim();
+            if line.is_empty() {
+                return Ok(Some(AsmLine {
+                    label_def,
+                    mnemonic: String::new(),
+                    ops: Vec::new(),
+                    lock: false,
+                }));
+            }
+        }
+    }
+    let mut lock = false;
+    if line.to_ascii_lowercase().starts_with("lock ")
+        || line.to_ascii_lowercase().starts_with("lock\t")
+    {
+        lock = true;
+        line = line[4..].trim_start();
+    }
+    let (mnemonic, rest) = match line.find(|c: char| {
+        c.is_whitespace()
+    }) {
+        Some(i) => (&line[..i], line[i..].trim()),
+        None => (line, ""),
+    };
+    let mnemonic = mnemonic.to_ascii_lowercase();
+    let mut ops = Vec::new();
+    if !rest.is_empty() {
+        for part in split_asm_operands(rest) {
+            ops.push(parse_asm_op(&part)?);
+        }
+    }
+    Ok(Some(AsmLine {
+        label_def,
+        mnemonic,
+        ops,
+        lock,
+    }))
+}
+
+/// Substitute `{n}` placeholders (already validated by the type
+/// checker) with the operand register names / constant values;
+/// `{{` / `}}` are literal braces.
+fn substitute_asm_placeholders(
+    template: &str,
+    subst: &[String],
+) -> Result<String, String> {
+    let bytes = template.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    out.push('{');
+                    i += 2;
+                    continue;
+                }
+                let mut j = i + 1;
+                let mut num = String::new();
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    num.push(bytes[j] as char);
+                    j += 1;
+                }
+                if num.is_empty()
+                    || j >= bytes.len()
+                    || bytes[j] != b'}'
+                {
+                    return Err(
+                        "asm! placeholders must be numbered, e.g. {0}"
+                            .to_string(),
+                    );
+                }
+                let idx: usize = num.parse().unwrap_or(usize::MAX);
+                let Some(rep) = subst.get(idx) else {
+                    return Err(format!(
+                        "asm! template refers to operand {{{idx}}} but there are only {} operand(s)",
+                        subst.len()
+                    ));
+                };
+                out.push_str(rep);
+                i = j + 1;
+            }
+            b'}' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                    out.push('}');
+                    i += 2;
+                    continue;
+                }
+                return Err(
+                    "unmatched `}` in asm! template; write `}}` for a literal `}`"
+                        .to_string(),
+                );
+            }
+            c => {
+                out.push(c as char);
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------- encoder ----------
+
+/// One pending local-label fixup: the rel32 field at `pos` in the
+/// block's bytes must point at label `label` (`forward` picks the
+/// next definition after the jump, else the previous one).
+struct AsmFixup {
+    pos: usize,
+    label: u32,
+    forward: bool,
+}
+
+struct AsmEncoder {
+    out: Vec<u8>,
+    /// label number -> offsets of its definitions, in order.
+    labels: HashMap<u32, Vec<usize>>,
+    fixups: Vec<AsmFixup>,
+}
+
+fn asm_whitelist_err(mnemonic: &str) -> String {
+    format!(
+        "instruction '{mnemonic}' is not supported by the direct emitter in asm!; use --emit-asm or a whitelisted instruction (docs/design/V3.1.md §5.5)"
+    )
+}
+
+impl AsmEncoder {
+    fn new() -> Self {
+        AsmEncoder {
+            out: Vec::new(),
+            labels: HashMap::new(),
+            fixups: Vec::new(),
+        }
+    }
+
+    fn b(&mut self, byte: u8) {
+        self.out.push(byte);
+    }
+
+    fn bytes(&mut self, bs: &[u8]) {
+        self.out.extend_from_slice(bs);
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// REX byte: W + R (reg field) + X (SIB index) + B (rm/base).
+    fn rex(&mut self, w: bool, r: bool, x: bool, b: bool) {
+        self.b(
+            0x40 | if w { 8 } else { 0 } | if r { 4 } else { 0 }
+                | if x { 2 } else { 0 } | if b { 1 } else { 0 },
+        );
+    }
+
+    /// `opcode /r` with two registers (reg field, rm field).
+    fn rr(&mut self, opcode: &[u8], w: bool, p66: bool, reg: u8, rm: u8) {
+        if p66 {
+            self.b(0x66);
+        }
+        self.rex(w, reg >= 8, false, rm >= 8);
+        self.bytes(opcode);
+        self.b(modrm(3, reg, rm));
+    }
+
+    /// Register/memory form: `prefix? REX opcode modrm`.
+    fn rm_op(&mut self, opcode: &[u8], w: bool, p66: bool, reg: u8, mem: &AsmOp) {
+        if p66 {
+            self.b(0x66);
+        }
+        // Emit REX + opcode, then the modrm bytes (modrm_mem
+        // would emit REX first, so inline the modrm part here by
+        // emitting REX/opcode and calling a modrm-only variant).
+        let AsmOp::Mem {
+            base,
+            index,
+            scale,
+            disp,
+        } = mem
+        else {
+            unreachable!()
+        };
+        let r = reg >= 8;
+        let x = index.map(|c| c >= 8).unwrap_or(false);
+        let b = base.map(|c| c >= 8).unwrap_or(false);
+        self.rex(w, r, x, b);
+        self.bytes(opcode);
+        let need_sib =
+            index.is_some() || matches!(base, Some(4) | Some(12));
+        match (base, *disp) {
+            (None, _) => {
+                if need_sib {
+                    self.b(modrm(0, reg, 4));
+                    let sc = match scale {
+                        1 => 0,
+                        2 => 1,
+                        4 => 2,
+                        8 => 3,
+                        _ => 0,
+                    };
+                    let idx = index.map(|c| c & 7).unwrap_or(4);
+                    self.b((sc << 6) | (idx << 3) | 5);
+                } else {
+                    self.b(modrm(0, reg, 5));
+                }
+                self.u32(*disp as u32);
+            }
+            (Some(base), disp) => {
+                let base7 = base & 7;
+                if disp == 0 && base7 != 5 {
+                    self.b(modrm(0, reg, if need_sib { 4 } else { base7 }));
+                } else if (-128..128).contains(&disp) {
+                    self.b(modrm(1, reg, if need_sib { 4 } else { base7 }));
+                    self.b(disp as u8);
+                } else {
+                    self.b(modrm(2, reg, if need_sib { 4 } else { base7 }));
+                    self.u32(disp as u32);
+                }
+                if need_sib {
+                    let sc = match scale {
+                        1 => 0,
+                        2 => 1,
+                        4 => 2,
+                        8 => 3,
+                        _ => 0,
+                    };
+                    let idx = index.map(|c| c & 7).unwrap_or(4);
+                    self.b((sc << 6) | (idx << 3) | base7);
+                }
+            }
+        }
+    }
+
+    /// `opcode /ext` with a register operand (group: F7/FF/F6/FE).
+    fn group_reg(
+        &mut self,
+        opcode: &[u8],
+        w: bool,
+        p66: bool,
+        ext: u8,
+        reg: u8,
+    ) {
+        if p66 {
+            self.b(0x66);
+        }
+        self.rex(w, false, false, reg >= 8);
+        self.bytes(opcode);
+        self.b(modrm(3, ext, reg));
+    }
+
+    /// `opcode /ext` with a memory operand.
+    fn group_mem(
+        &mut self,
+        opcode: &[u8],
+        w: bool,
+        p66: bool,
+        ext: u8,
+        mem: &AsmOp,
+    ) {
+        if p66 {
+            self.b(0x66);
+        }
+        let AsmOp::Mem {
+            base,
+            index,
+            scale,
+            disp,
+        } = mem
+        else {
+            unreachable!()
+        };
+        let x = index.map(|c| c >= 8).unwrap_or(false);
+        let b = base.map(|c| c >= 8).unwrap_or(false);
+        self.rex(w, false, x, b);
+        self.bytes(opcode);
+        let need_sib =
+            index.is_some() || matches!(base, Some(4) | Some(12));
+        match (base, *disp) {
+            (None, _) => {
+                if need_sib {
+                    self.b(modrm(0, ext, 4));
+                    let sc = match scale {
+                        1 => 0,
+                        2 => 1,
+                        4 => 2,
+                        8 => 3,
+                        _ => 0,
+                    };
+                    let idx = index.map(|c| c & 7).unwrap_or(4);
+                    self.b((sc << 6) | (idx << 3) | 5);
+                } else {
+                    self.b(modrm(0, ext, 5));
+                }
+                self.u32(*disp as u32);
+            }
+            (Some(base), disp) => {
+                let base7 = base & 7;
+                if disp == 0 && base7 != 5 {
+                    self.b(modrm(0, ext, if need_sib { 4 } else { base7 }));
+                } else if (-128..128).contains(&disp) {
+                    self.b(modrm(1, ext, if need_sib { 4 } else { base7 }));
+                    self.b(disp as u8);
+                } else {
+                    self.b(modrm(2, ext, if need_sib { 4 } else { base7 }));
+                    self.u32(disp as u32);
+                }
+                if need_sib {
+                    let sc = match scale {
+                        1 => 0,
+                        2 => 1,
+                        4 => 2,
+                        8 => 3,
+                        _ => 0,
+                    };
+                    let idx = index.map(|c| c & 7).unwrap_or(4);
+                    self.b((sc << 6) | (idx << 3) | base7);
+                }
+            }
+        }
+    }
+
+    /// Encode one parsed line. `lock` prefixes are only allowed on
+    /// the ALU / inc / dec / xchg instructions.
+    fn encode_line(&mut self, line: &AsmLine) -> Result<(), String> {
+        if let Some(n) = line.label_def {
+            self.labels.entry(n).or_default().push(self.out.len());
+        }
+        if line.mnemonic.is_empty() {
+            return Ok(());
+        }
+        if line.lock {
+            match line.mnemonic.as_str() {
+                "add" | "sub" | "adc" | "sbb" | "and" | "or" | "xor"
+                | "inc" | "dec" | "xchg" => self.b(0xF0),
+                _ => {
+                    return Err(format!(
+                        "instruction '{}' does not accept a `lock` prefix in asm!",
+                        line.mnemonic
+                    ))
+                }
+            }
+        }
+        let m = line.mnemonic.as_str();
+        let ops = &line.ops;
+        match m {
+            "nop" => {
+                check_nops(ops, 0)?;
+                self.b(0x90);
+            }
+            "ret" => {
+                check_nops(ops, 0)?;
+                self.b(0xC3);
+            }
+            "int3" => {
+                check_nops(ops, 0)?;
+                self.b(0xCC);
+            }
+            "hlt" => {
+                check_nops(ops, 0)?;
+                self.b(0xF4);
+            }
+            "cli" => {
+                check_nops(ops, 0)?;
+                self.b(0xFA);
+            }
+            "sti" => {
+                check_nops(ops, 0)?;
+                self.b(0xFB);
+            }
+            "cld" => {
+                check_nops(ops, 0)?;
+                self.b(0xFC);
+            }
+            "std" => {
+                check_nops(ops, 0)?;
+                self.b(0xFD);
+            }
+            "pause" => {
+                check_nops(ops, 0)?;
+                self.bytes(&[0xF3, 0x90]);
+            }
+            "ud2" => {
+                check_nops(ops, 0)?;
+                self.bytes(&[0x0F, 0x0B]);
+            }
+            "mfence" => {
+                check_nops(ops, 0)?;
+                self.bytes(&[0x0F, 0xAE, 0xF0]);
+            }
+            "lfence" => {
+                check_nops(ops, 0)?;
+                self.bytes(&[0x0F, 0xAE, 0xE8]);
+            }
+            "sfence" => {
+                check_nops(ops, 0)?;
+                self.bytes(&[0x0F, 0xAE, 0xF8]);
+            }
+            "rdtsc" => {
+                check_nops(ops, 0)?;
+                self.bytes(&[0x0F, 0x31]);
+            }
+            "rdmsr" => {
+                check_nops(ops, 0)?;
+                self.bytes(&[0x0F, 0x32]);
+            }
+            "wrmsr" => {
+                check_nops(ops, 0)?;
+                self.bytes(&[0x0F, 0x30]);
+            }
+            "syscall" => {
+                check_nops(ops, 0)?;
+                self.bytes(&[0x0F, 0x05]);
+            }
+            "sysret" => {
+                check_nops(ops, 0)?;
+                self.bytes(&[0x0F, 0x07]);
+            }
+            "iretq" => {
+                check_nops(ops, 0)?;
+                self.bytes(&[0x48, 0xCF]);
+            }
+            "mov" | "movzbq" | "movsbq" | "movzwq" | "movswq" | "lea"
+            | "xchg" => self.encode_mov_family(line)?,
+            "add" | "sub" | "adc" | "sbb" | "and" | "or" | "xor"
+            | "cmp" | "test" => self.encode_alu(line)?,
+            "inc" | "dec" | "neg" | "not" => self.encode_unary(line)?,
+            "imul" | "mul" | "div" | "idiv" => self.encode_muldiv(line)?,
+            "shl" | "shr" | "sar" | "rol" | "ror" => {
+                self.encode_shift(line)?
+            }
+            "jmp" => self.encode_jmp(line, None)?,
+            "je" | "jz" | "jne" | "jnz" | "ja" | "jae" | "jb" | "jbe"
+            | "jg" | "jge" | "jl" | "jle" | "jo" | "jno" | "js"
+            | "jns" => self.encode_jmp(line, Some(m))?,
+            "call" => self.encode_call(line)?,
+            "push" | "pop" => self.encode_push_pop(line)?,
+            "in" | "out" => self.encode_in_out(line)?,
+            "invlpg" => {
+                check_nops(ops, 1)?;
+                let mem = require_mem(&ops[0], m)?;
+                self.group_mem(&[0x0F, 0x01], false, false, 7, mem);
+            }
+            "lgdt" => {
+                check_nops(ops, 1)?;
+                let mem = require_mem(&ops[0], m)?;
+                self.group_mem(&[0x0F, 0x01], false, false, 2, mem);
+            }
+            "lidt" => {
+                check_nops(ops, 1)?;
+                let mem = require_mem(&ops[0], m)?;
+                self.group_mem(&[0x0F, 0x01], false, false, 3, mem);
+            }
+            "ltr" => {
+                check_nops(ops, 1)?;
+                match &ops[0] {
+                    AsmOp::Reg { code, width } => {
+                        let w = *width == 64;
+                        self.group_reg(
+                            &[0x0F, 0x00], w, false, 3, *code,
+                        );
+                    }
+                    AsmOp::Mem { .. } => {
+                        self.group_mem(&[0x0F, 0x00], false, false, 3, &ops[0]);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "instruction '{m}' needs a register or memory operand"
+                        ))
+                    }
+                }
+            }
+            _ => return Err(asm_whitelist_err(m)),
+        }
+        Ok(())
+    }
+
+    fn encode_mov_family(&mut self, line: &AsmLine) -> Result<(), String> {
+        let m = line.mnemonic.as_str();
+        let ops = &line.ops;
+        check_nops(ops, 2)?;
+        let (dst, src) = (&ops[0], &ops[1]);
+        match m {
+            "movzbq" | "movsbq" | "movzwq" | "movswq" => {
+                let (dcode, dwidth) = require_reg(dst, m)?;
+                if dwidth != 64 {
+                    return Err(format!(
+                        "instruction '{m}' needs a 64-bit destination register"
+                    ));
+                }
+                let opcode: &[u8] = match m {
+                    "movzbq" => &[0x0F, 0xB6],
+                    "movsbq" => &[0x0F, 0xBE],
+                    "movzwq" => &[0x0F, 0xB7],
+                    _ => &[0x0F, 0xBF],
+                };
+                match src {
+                    AsmOp::Reg { code, width } => {
+                        let want = if m.ends_with("bq") { 8 } else { 16 };
+                        if *width != want {
+                            return Err(format!(
+                                "instruction '{m}' needs a {want}-bit source register"
+                            ));
+                        }
+                        self.rr(opcode, true, false, dcode, *code);
+                    }
+                    AsmOp::Mem { .. } => {
+                        self.rm_op(opcode, true, false, dcode, src);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "instruction '{m}' needs a register or memory source"
+                        ))
+                    }
+                }
+                return Ok(());
+            }
+            "lea" => {
+                let (dcode, dwidth) = require_reg(dst, m)?;
+                let mem = require_mem(src, m)?;
+                let w = dwidth == 64;
+                let p66 = dwidth == 16;
+                self.rm_op(&[0x8D], w, p66, dcode, mem);
+                return Ok(());
+            }
+            "xchg" => {
+                match (dst, src) {
+                    (
+                        AsmOp::Reg { code: d, width: dw },
+                        AsmOp::Reg { code: s, width: _ },
+                    ) => {
+                        if *dw == 8 {
+                            self.rr(&[0x86], false, false, *d, *s);
+                        } else {
+                            let w = *dw == 64;
+                            let p66 = *dw == 16;
+                            self.rr(&[0x87], w, p66, *d, *s);
+                        }
+                    }
+                    (
+                        AsmOp::Reg { code: d, width: dw },
+                        AsmOp::Mem { .. },
+                    ) => {
+                        if *dw == 8 {
+                            self.rm_op(&[0x86], false, false, *d, src);
+                        } else {
+                            let w = *dw == 64;
+                            let p66 = *dw == 16;
+                            self.rm_op(&[0x87], w, p66, *d, src);
+                        }
+                    }
+                    (
+                        AsmOp::Mem { .. },
+                        AsmOp::Reg { code: s, width: sw },
+                    ) => {
+                        if *sw == 8 {
+                            self.rm_op(&[0x86], false, false, *s, dst);
+                        } else {
+                            let w = *sw == 64;
+                            let p66 = *sw == 16;
+                            self.rm_op(&[0x87], w, p66, *s, dst);
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "instruction 'xchg' needs register or memory operands"
+                                .to_string(),
+                        )
+                    }
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        // Plain `mov`.
+        match (dst, src) {
+            // mov reg, reg
+            (
+                AsmOp::Reg { code: d, width: dw },
+                AsmOp::Reg { code: s, width: _ },
+            ) => {
+                if *dw == 8 {
+                    self.rr(&[0x88], false, false, *s, *d);
+                } else {
+                    let w = *dw == 64;
+                    let p66 = *dw == 16;
+                    self.rr(&[0x89], w, p66, *s, *d);
+                }
+            }
+            // mov reg, imm
+            (AsmOp::Reg { code: d, width: dw }, AsmOp::Imm(v)) => {
+                let v = *v;
+                match *dw {
+                    8 => {
+                        self.rex(false, false, false, *d >= 8);
+                        self.b(0xB0 + (d & 7));
+                        self.b(v as u8);
+                    }
+                    16 => {
+                        self.b(0x66);
+                        self.rex(false, false, false, *d >= 8);
+                        self.b(0xB8 + (d & 7));
+                        self.b(v as u8);
+                        self.b((v >> 8) as u8);
+                    }
+                    32 => {
+                        self.rex(false, false, false, *d >= 8);
+                        self.b(0xB8 + (d & 7));
+                        self.u32(v as u32);
+                    }
+                    _ => {
+                        if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
+                            // C7 /0 imm32 (sign-extended).
+                            self.rex(true, false, false, *d >= 8);
+                            self.b(0xC7);
+                            self.b(modrm(3, 0, *d));
+                            self.u32(v as u32);
+                        } else {
+                            self.rex(true, false, false, *d >= 8);
+                            self.b(0xB8 + (d & 7));
+                            self.u64(v as u64);
+                        }
+                    }
+                }
+            }
+            // mov reg, mem
+            (AsmOp::Reg { code: d, width: dw }, AsmOp::Mem { .. }) => {
+                if *dw == 8 {
+                    self.rm_op(&[0x8A], false, false, *d, src);
+                } else {
+                    let w = *dw == 64;
+                    let p66 = *dw == 16;
+                    self.rm_op(&[0x8B], w, p66, *d, src);
+                }
+            }
+            // mov mem, reg
+            (AsmOp::Mem { .. }, AsmOp::Reg { code: s, width: sw }) => {
+                if *sw == 8 {
+                    self.rm_op(&[0x88], false, false, *s, dst);
+                } else {
+                    let w = *sw == 64;
+                    let p66 = *sw == 16;
+                    self.rm_op(&[0x89], w, p66, *s, dst);
+                }
+            }
+            // mov reg, cr / mov cr, reg
+            (AsmOp::Reg { code: d, width: dw }, AsmOp::Cr(c)) => {
+                if *dw != 64 {
+                    return Err(
+                        "mov to/from a control register needs a 64-bit register"
+                            .to_string(),
+                    );
+                }
+                self.rex(true, false, false, *d >= 8);
+                self.bytes(&[0x0F, 0x20]);
+                self.b(modrm(3, *c, *d));
+            }
+            (AsmOp::Cr(c), AsmOp::Reg { code: s, width: sw }) => {
+                if *sw != 64 {
+                    return Err(
+                        "mov to/from a control register needs a 64-bit register"
+                            .to_string(),
+                    );
+                }
+                self.rex(true, false, false, *s >= 8);
+                self.bytes(&[0x0F, 0x22]);
+                self.b(modrm(3, *c, *s));
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported operand form for instruction 'mov'"
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_alu(&mut self, line: &AsmLine) -> Result<(), String> {
+        let m = line.mnemonic.as_str();
+        let ops = &line.ops;
+        check_nops(ops, 2)?;
+        let (dst, src) = (&ops[0], &ops[1]);
+        // (opcode32 reg/reg, opcode8, /ext, is_test)
+        let (op32, op8, ext, is_test) = match m {
+            "add" => (0x01u8, 0x00u8, 0u8, false),
+            "sub" => (0x29, 0x28, 5, false),
+            "adc" => (0x11, 0x10, 2, false),
+            "sbb" => (0x19, 0x18, 3, false),
+            "and" => (0x21, 0x20, 4, false),
+            "or" => (0x09, 0x08, 1, false),
+            "xor" => (0x31, 0x30, 6, false),
+            "cmp" => (0x39, 0x38, 7, false),
+            "test" => (0x85, 0x84, 0, true),
+            _ => unreachable!(),
+        };
+        match (dst, src) {
+            // reg, reg
+            (
+                AsmOp::Reg { code: d, width: dw },
+                AsmOp::Reg { code: s, width: _ },
+            ) => {
+                if *dw == 8 {
+                    self.rr(&[op8], false, false, *s, *d);
+                } else {
+                    let w = *dw == 64;
+                    let p66 = *dw == 16;
+                    self.rr(&[op32], w, p66, *s, *d);
+                }
+            }
+            // reg, mem  (add rax, [mem] = 03 /r)
+            (AsmOp::Reg { code: d, width: dw }, AsmOp::Mem { .. }) => {
+                let load_op: u8 = match m {
+                    "add" => 0x03,
+                    "sub" => 0x2B,
+                    "adc" => 0x13,
+                    "sbb" => 0x1B,
+                    "and" => 0x23,
+                    "or" => 0x0B,
+                    "xor" => 0x33,
+                    "cmp" => 0x3B,
+                    "test" => 0x85,
+                    _ => unreachable!(),
+                };
+                if *dw == 8 {
+                    let load_op8: u8 = match m {
+                        "add" => 0x02,
+                        "sub" => 0x2A,
+                        "adc" => 0x12,
+                        "sbb" => 0x1A,
+                        "and" => 0x22,
+                        "or" => 0x0A,
+                        "xor" => 0x32,
+                        "cmp" => 0x3A,
+                        "test" => 0x84,
+                        _ => unreachable!(),
+                    };
+                    self.rm_op(&[load_op8], false, false, *d, src);
+                } else {
+                    let w = *dw == 64;
+                    let p66 = *dw == 16;
+                    self.rm_op(&[load_op], w, p66, *d, src);
+                }
+            }
+            // mem, reg
+            (AsmOp::Mem { .. }, AsmOp::Reg { code: s, width: sw }) => {
+                if *sw == 8 {
+                    self.rm_op(&[op8], false, false, *s, dst);
+                } else {
+                    let w = *sw == 64;
+                    let p66 = *sw == 16;
+                    self.rm_op(&[op32], w, p66, *s, dst);
+                }
+            }
+            // reg, imm
+            (AsmOp::Reg { code: d, width: dw }, AsmOp::Imm(v)) => {
+                let v = *v;
+                if is_test {
+                    if *dw == 8 {
+                        self.group_reg(&[0xF6], false, false, 0, *d);
+                        self.b(v as u8);
+                    } else {
+                        let w = *dw == 64;
+                        let p66 = *dw == 16;
+                        if *dw == 64 {
+                            self.group_reg(&[0xF7], w, p66, 0, *d);
+                            self.u32(v as u32);
+                        } else if *dw == 32 {
+                            self.group_reg(&[0xF7], false, false, 0, *d);
+                            self.u32(v as u32);
+                        } else {
+                            self.group_reg(&[0xF7], false, true, 0, *d);
+                            self.b(v as u8);
+                            self.b((v >> 8) as u8);
+                        }
+                    }
+                    return Ok(());
+                }
+                if *dw == 8 {
+                    self.group_reg(&[0x80], false, false, ext, *d);
+                    self.b(v as u8);
+                } else if (-128..128).contains(&v) {
+                    let w = *dw == 64;
+                    let p66 = *dw == 16;
+                    self.group_reg(&[0x83], w, p66, ext, *d);
+                    self.b(v as u8);
+                } else {
+                    let w = *dw == 64;
+                    let p66 = *dw == 16;
+                    self.group_reg(&[0x81], w, p66, ext, *d);
+                    if *dw == 16 {
+                        self.b(v as u8);
+                        self.b((v >> 8) as u8);
+                    } else {
+                        self.u32(v as u32);
+                    }
+                }
+            }
+            // mem, imm
+            (AsmOp::Mem { .. }, AsmOp::Imm(v)) => {
+                // The width is ambiguous for a bare memory
+                // destination; default to 32-bit.
+                let v = *v;
+                if is_test {
+                    self.group_mem(&[0xF7], false, false, 0, dst);
+                    self.u32(v as u32);
+                    return Ok(());
+                }
+                if (-128..128).contains(&v) {
+                    self.group_mem(&[0x83], false, false, ext, dst);
+                    self.b(v as u8);
+                } else {
+                    self.group_mem(&[0x81], false, false, ext, dst);
+                    self.u32(v as u32);
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported operand form for instruction '{m}'"
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_unary(&mut self, line: &AsmLine) -> Result<(), String> {
+        let m = line.mnemonic.as_str();
+        let ops = &line.ops;
+        check_nops(ops, 1)?;
+        let ext = match m {
+            "inc" => 0u8,
+            "dec" => 1,
+            "neg" => 3,
+            "not" => 2,
+            _ => unreachable!(),
+        };
+        let (opcode, opcode8): (&[u8], &[u8]) = match m {
+            "inc" | "dec" => (&[0xFF], &[0xFE]),
+            _ => (&[0xF7], &[0xF6]),
+        };
+        match &ops[0] {
+            AsmOp::Reg { code, width } => {
+                if *width == 8 {
+                    self.group_reg(opcode8, false, false, ext, *code);
+                } else {
+                    let w = *width == 64;
+                    let p66 = *width == 16;
+                    self.group_reg(opcode, w, p66, ext, *code);
+                }
+            }
+            AsmOp::Mem { .. } => {
+                // Default to 64-bit for a bare memory operand.
+                self.group_mem(opcode, true, false, ext, &ops[0]);
+            }
+            _ => {
+                return Err(format!(
+                    "instruction '{m}' needs a register or memory operand"
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_muldiv(&mut self, line: &AsmLine) -> Result<(), String> {
+        let m = line.mnemonic.as_str();
+        let ops = &line.ops;
+        match m {
+            "imul" => {
+                match ops.len() {
+                    2 => {
+                        let (dst, src) = (&ops[0], &ops[1]);
+                        // `imul reg, imm` is the 3-operand form
+                        // with the destination as its own source.
+                        if let (
+                            AsmOp::Reg { code: d, width: dw },
+                            AsmOp::Imm(v),
+                        ) = (dst, src)
+                        {
+                            let w = *dw == 64;
+                            let p66 = *dw == 16;
+                            if (-128..128).contains(v) {
+                                self.rr(&[0x6B], w, p66, *d, *d);
+                                self.b(*v as u8);
+                            } else {
+                                self.rr(&[0x69], w, p66, *d, *d);
+                                self.u32(*v as u32);
+                            }
+                            return Ok(());
+                        }
+                        match (dst, src) {
+                            (
+                                AsmOp::Reg { code: d, width: dw },
+                                AsmOp::Reg { code: s, width: _ },
+                            ) => {
+                                let w = *dw == 64;
+                                let p66 = *dw == 16;
+                                self.rr(&[0x0F, 0xAF], w, p66, *d, *s);
+                            }
+                            (
+                                AsmOp::Reg { code: d, width: dw },
+                                AsmOp::Mem { .. },
+                            ) => {
+                                let w = *dw == 64;
+                                let p66 = *dw == 16;
+                                self.rm_op(
+                                    &[0x0F, 0xAF], w, p66, *d, src,
+                                );
+                            }
+                            _ => {
+                                return Err(
+                                    "instruction 'imul' needs two registers or a register and memory"
+                                        .to_string(),
+                                )
+                            }
+                        }
+                    }
+                    3 => {
+                        let (dst, src, imm) = (&ops[0], &ops[1], &ops[2]);
+                        let (dcode, dwidth) = require_reg(dst, m)?;
+                        let AsmOp::Imm(v) = imm else {
+                            return Err(
+                                "the third operand of 'imul' must be an immediate"
+                                    .to_string(),
+                            );
+                        };
+                        let v = *v;
+                        match src {
+                            AsmOp::Reg { code: s, .. } => {
+                                let w = dwidth == 64;
+                                let p66 = dwidth == 16;
+                                if (-128..128).contains(&v) {
+                                    self.rr(
+                                        &[0x6B], w, p66, dcode, *s,
+                                    );
+                                    self.b(v as u8);
+                                } else {
+                                    self.rr(
+                                        &[0x69], w, p66, dcode, *s,
+                                    );
+                                    self.u32(v as u32);
+                                }
+                            }
+                            AsmOp::Mem { .. } => {
+                                let w = dwidth == 64;
+                                let p66 = dwidth == 16;
+                                if (-128..128).contains(&v) {
+                                    self.rm_op(
+                                        &[0x6B], w, p66, dcode, src,
+                                    );
+                                    self.b(v as u8);
+                                } else {
+                                    self.rm_op(
+                                        &[0x69], w, p66, dcode, src,
+                                    );
+                                    self.u32(v as u32);
+                                }
+                            }
+                            _ => {
+                                return Err(
+                                    "instruction 'imul' needs a register or memory second operand"
+                                        .to_string(),
+                                )
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "instruction 'imul' takes 2 or 3 operands"
+                                .to_string(),
+                        )
+                    }
+                }
+            }
+            "mul" | "div" | "idiv" => {
+                check_nops(ops, 1)?;
+                let ext = match m {
+                    "mul" => 4u8,
+                    "div" => 6,
+                    _ => 7,
+                };
+                match &ops[0] {
+                    AsmOp::Reg { code, width } => {
+                        if *width == 8 {
+                            self.group_reg(&[0xF6], false, false, ext, *code);
+                        } else {
+                            let w = *width == 64;
+                            let p66 = *width == 16;
+                            self.group_reg(&[0xF7], w, p66, ext, *code);
+                        }
+                    }
+                    AsmOp::Mem { .. } => {
+                        self.group_mem(&[0xF7], true, false, ext, &ops[0]);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "instruction '{m}' needs a register or memory operand"
+                        ))
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn encode_shift(&mut self, line: &AsmLine) -> Result<(), String> {
+        let m = line.mnemonic.as_str();
+        let ops = &line.ops;
+        check_nops(ops, 2)?;
+        let ext = match m {
+            "rol" => 0u8,
+            "ror" => 1,
+            "shl" => 4,
+            "shr" => 5,
+            "sar" => 7,
+            _ => unreachable!(),
+        };
+        let (dst, cnt) = (&ops[0], &ops[1]);
+        let by_cl = matches!(cnt, AsmOp::Reg { code: 1, width: 8 });
+        match dst {
+            AsmOp::Reg { code, width } => {
+                if *width == 8 {
+                    if by_cl {
+                        self.group_reg(&[0xD2], false, false, ext, *code);
+                    } else if let AsmOp::Imm(v) = cnt {
+                        self.group_reg(&[0xC0], false, false, ext, *code);
+                        self.b(*v as u8);
+                    } else {
+                        return Err(format!(
+                            "instruction '{m}' takes an immediate or `cl` as its second operand"
+                        ));
+                    }
+                } else {
+                    let w = *width == 64;
+                    let p66 = *width == 16;
+                    if by_cl {
+                        self.group_reg(&[0xD3], w, p66, ext, *code);
+                    } else if let AsmOp::Imm(v) = cnt {
+                        self.group_reg(&[0xC1], w, p66, ext, *code);
+                        self.b(*v as u8);
+                    } else {
+                        return Err(format!(
+                            "instruction '{m}' takes an immediate or `cl` as its second operand"
+                        ));
+                    }
+                }
+            }
+            AsmOp::Mem { .. } => {
+                if by_cl {
+                    self.group_mem(&[0xD3], true, false, ext, dst);
+                } else if let AsmOp::Imm(v) = cnt {
+                    self.group_mem(&[0xC1], true, false, ext, dst);
+                    self.b(*v as u8);
+                } else {
+                    return Err(format!(
+                        "instruction '{m}' takes an immediate or `cl` as its second operand"
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "instruction '{m}' needs a register or memory destination"
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_jmp(
+        &mut self,
+        line: &AsmLine,
+        cc: Option<&str>,
+    ) -> Result<(), String> {
+        let ops = &line.ops;
+        check_nops(ops, 1)?;
+        match &ops[0] {
+            AsmOp::Label { num, forward } => {
+                let cc_byte = match cc {
+                    None => None,
+                    Some("je") | Some("jz") => Some(0x84u8),
+                    Some("jne") | Some("jnz") => Some(0x85),
+                    Some("ja") => Some(0x87),
+                    Some("jae") => Some(0x83),
+                    Some("jb") => Some(0x82),
+                    Some("jbe") => Some(0x86),
+                    Some("jg") => Some(0x8F),
+                    Some("jge") => Some(0x8D),
+                    Some("jl") => Some(0x8C),
+                    Some("jle") => Some(0x8E),
+                    Some("jo") => Some(0x80),
+                    Some("jno") => Some(0x81),
+                    Some("js") => Some(0x88),
+                    Some("jns") => Some(0x89),
+                    _ => unreachable!(),
+                };
+                match cc_byte {
+                    None => {
+                        self.b(0xE9);
+                    }
+                    Some(c) => {
+                        self.bytes(&[0x0F, c]);
+                    }
+                }
+                self.fixups.push(AsmFixup {
+                    pos: self.out.len(),
+                    label: *num,
+                    forward: *forward,
+                });
+                self.u32(0);
+            }
+            AsmOp::Reg { code, .. } => {
+                if cc.is_some() {
+                    return Err(
+                        "a conditional jump needs a label, not a register"
+                            .to_string(),
+                    );
+                }
+                // jmp reg: FF /4.
+                self.group_reg(&[0xFF], false, false, 4, *code);
+            }
+            AsmOp::Mem { .. } => {
+                if cc.is_some() {
+                    return Err(
+                        "a conditional jump needs a label, not a memory operand"
+                            .to_string(),
+                    );
+                }
+                self.group_mem(&[0xFF], false, false, 4, &ops[0]);
+            }
+            _ => {
+                return Err(
+                    "a jump needs a local label (`1f`/`1b`), a register or a memory operand"
+                        .to_string(),
+                )
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_call(&mut self, line: &AsmLine) -> Result<(), String> {
+        let ops = &line.ops;
+        check_nops(ops, 1)?;
+        match &ops[0] {
+            AsmOp::Label { num, forward } => {
+                self.b(0xE8);
+                self.fixups.push(AsmFixup {
+                    pos: self.out.len(),
+                    label: *num,
+                    forward: *forward,
+                });
+                self.u32(0);
+            }
+            AsmOp::Reg { code, .. } => {
+                self.group_reg(&[0xFF], false, false, 2, *code);
+            }
+            AsmOp::Mem { .. } => {
+                self.group_mem(&[0xFF], false, false, 2, &ops[0]);
+            }
+            _ => {
+                return Err(
+                    "a call needs a local label (`1f`/`1b`), a register or a memory operand"
+                        .to_string(),
+                )
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_push_pop(&mut self, line: &AsmLine) -> Result<(), String> {
+        let m = line.mnemonic.as_str();
+        let ops = &line.ops;
+        check_nops(ops, 1)?;
+        let is_push = m == "push";
+        match &ops[0] {
+            AsmOp::Reg { code, width } => {
+                if *width != 64 {
+                    return Err(format!(
+                        "instruction '{m}' needs a 64-bit register"
+                    ));
+                }
+                if *code >= 8 {
+                    self.b(0x41);
+                }
+                self.b(if is_push { 0x50 } else { 0x58 } + (code & 7));
+            }
+            AsmOp::Mem { .. } => {
+                // push/pop mem: FF /6 /0 (64-bit operand).
+                self.group_mem(
+                    &[0xFF],
+                    true,
+                    false,
+                    if is_push { 6 } else { 0 },
+                    &ops[0],
+                );
+            }
+            AsmOp::Imm(v) => {
+                if !is_push {
+                    return Err(
+                        "instruction 'pop' does not take an immediate".to_string(),
+                    );
+                }
+                if (-128..128).contains(v) {
+                    self.b(0x6A);
+                    self.b(*v as u8);
+                } else {
+                    self.b(0x68);
+                    self.u32(*v as u32);
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "instruction '{m}' needs a register, memory or (push) immediate operand"
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_in_out(&mut self, line: &AsmLine) -> Result<(), String> {
+        let m = line.mnemonic.as_str();
+        let ops = &line.ops;
+        check_nops(ops, 2)?;
+        let (a, b) = (&ops[0], &ops[1]);
+        // `in al, dx` / `in ax, dx` / `in eax, dx` and immediates;
+        // `out dx, al` / `out dx, ax` / `out dx, eax` and immediates.
+        let reg_is_dx = |op: &AsmOp| {
+            matches!(op, AsmOp::Reg { code: 2, width: 16 })
+        };
+        if m == "in" {
+            let width = match a {
+                AsmOp::Reg { code: 0, width } => *width,
+                _ => {
+                    return Err(
+                        "instruction 'in' needs `al`, `ax` or `eax` as its first operand"
+                            .to_string(),
+                    )
+                }
+            };
+            if reg_is_dx(b) {
+                match width {
+                    8 => self.b(0xEC),
+                    16 => {
+                        self.bytes(&[0x66, 0xED]);
+                    }
+                    _ => self.b(0xED),
+                }
+            } else if let AsmOp::Imm(v) = b {
+                if !(0..=255).contains(v) {
+                    return Err(
+                        "the port of 'in' must fit in 8 bits".to_string()
+                    );
+                }
+                match width {
+                    8 => {
+                        self.b(0xE4);
+                        self.b(*v as u8);
+                    }
+                    16 => {
+                        self.bytes(&[0x66, 0xE5]);
+                        self.b(*v as u8);
+                    }
+                    _ => {
+                        self.b(0xE5);
+                        self.b(*v as u8);
+                    }
+                }
+            } else {
+                return Err(
+                    "instruction 'in' needs `dx` or an 8-bit port as its second operand"
+                        .to_string(),
+                );
+            }
+        } else {
+            let width = match b {
+                AsmOp::Reg { code: 0, width } => *width,
+                _ => {
+                    return Err(
+                        "instruction 'out' needs `al`, `ax` or `eax` as its second operand"
+                            .to_string(),
+                    )
+                }
+            };
+            if reg_is_dx(a) {
+                match width {
+                    8 => self.b(0xEE),
+                    16 => {
+                        self.bytes(&[0x66, 0xEF]);
+                    }
+                    _ => self.b(0xEF),
+                }
+            } else if let AsmOp::Imm(v) = a {
+                if !(0..=255).contains(v) {
+                    return Err(
+                        "the port of 'out' must fit in 8 bits".to_string()
+                    );
+                }
+                match width {
+                    8 => {
+                        self.b(0xE6);
+                        self.b(*v as u8);
+                    }
+                    16 => {
+                        self.bytes(&[0x66, 0xE7]);
+                        self.b(*v as u8);
+                    }
+                    _ => {
+                        self.b(0xE7);
+                        self.b(*v as u8);
+                    }
+                }
+            } else {
+                return Err(
+                    "instruction 'out' needs `dx` or an 8-bit port as its first operand"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Encode a whole template (lines separated by `;` or newlines)
+    /// and resolve its local labels. Returns the encoded bytes.
+    fn encode_template(&mut self, template: &str) -> Result<Vec<u8>, String> {
+        let text = template.replace('\n', ";");
+        // A template may itself contain `;` inside a string? No —
+        // templates are instruction lines only.
+        for chunk in text.split(';') {
+            let Some(line) = parse_asm_line(chunk)? else {
+                continue;
+            };
+            self.encode_line(&line)?;
+        }
+        // Resolve local-label fixups.
+        for fix in &self.fixups {
+            let defs = self.labels.get(&fix.label).ok_or_else(|| {
+                format!(
+                    "asm! jumps to label {} which is never defined",
+                    fix.label
+                )
+            })?;
+            let target = if fix.forward {
+                // The next definition after the fixup.
+                defs.iter()
+                    .copied()
+                    .find(|d| *d > fix.pos)
+                    .ok_or_else(|| {
+                        format!(
+                            "asm! jumps to label {}f which is never defined after the jump",
+                            fix.label
+                        )
+                    })?
+            } else {
+                defs.iter()
+                    .copied()
+                    .rev()
+                    .find(|d| *d < fix.pos)
+                    .ok_or_else(|| {
+                        format!(
+                            "asm! jumps to label {}b which is never defined before the jump",
+                            fix.label
+                        )
+                    })?
+            };
+            let rel = target as i64 - (fix.pos as i64 + 4);
+            if !(-2_147_483_648..2_147_483_648).contains(&rel) {
+                return Err("asm! jump target is out of range".to_string());
+            }
+            let rel = rel as i32 as u32;
+            self.out[fix.pos..fix.pos + 4]
+                .copy_from_slice(&rel.to_le_bytes());
+        }
+        Ok(std::mem::take(&mut self.out))
+    }
+}
+
+fn check_nops(ops: &[AsmOp], n: usize) -> Result<(), String> {
+    if ops.len() != n {
+        return Err(format!(
+            "this asm! instruction takes {n} operand(s), got {}",
+            ops.len()
+        ));
+    }
+    Ok(())
+}
+
+fn require_reg(op: &AsmOp, m: &str) -> Result<(u8, u8), String> {
+    match op {
+        AsmOp::Reg { code, width } => Ok((*code, *width)),
+        _ => Err(format!("instruction '{m}' needs a register operand")),
+    }
+}
+
+fn require_mem<'a>(op: &'a AsmOp, m: &str) -> Result<&'a AsmOp, String> {
+    match op {
+        AsmOp::Mem { .. } => Ok(op),
+        _ => Err(format!("instruction '{m}' needs a memory operand")),
+    }
+}
+
+impl Emitter {
+    /// v3.1.0: load `width` bits from the memory at the address in
+    /// `addr_reg` into `dest_reg`.
+    fn load_mem_to_reg(
+        &mut self,
+        addr_reg: u8,
+        dest_reg: u8,
+        width: u8,
+    ) {
+        match width {
+            8 => self.mem_base(&[0x8A], dest_reg, addr_reg, 0),
+            16 => {
+                self.b(0x66);
+                self.mem_base(&[0x8B], dest_reg, addr_reg, 0);
+            }
+            32 => {
+                self.b(rex(false, dest_reg >= 8, addr_reg >= 8));
+                self.b(0x8B);
+                self.b(modrm(0, dest_reg, addr_reg));
+            }
+            _ => self.mem_base(&[0x8B], dest_reg, addr_reg, 0),
+        }
+    }
+
+    /// v3.1.0: store the low `width` bits of `src_reg` to the memory
+    /// at the address in `addr_reg` (extended registers allowed).
+    fn store_reg_to_mem(
+        &mut self,
+        addr_reg: u8,
+        src_reg: u8,
+        width: u8,
+    ) {
+        match width {
+            8 => {
+                self.b(rex(false, src_reg >= 8, addr_reg >= 8));
+                self.b(0x88);
+                self.b(modrm(0, src_reg, addr_reg));
+            }
+            16 => {
+                self.b(0x66);
+                self.b(rex(false, src_reg >= 8, addr_reg >= 8));
+                self.b(0x89);
+                self.b(modrm(0, src_reg, addr_reg));
+            }
+            32 => {
+                self.b(rex(false, src_reg >= 8, addr_reg >= 8));
+                self.b(0x89);
+                self.b(modrm(0, src_reg, addr_reg));
+            }
+            _ => {
+                self.b(rex(true, src_reg >= 8, addr_reg >= 8));
+                self.b(0x89);
+                self.b(modrm(0, src_reg, addr_reg));
+            }
+        }
+    }
+
+    /// v3.1.0: move a register value into another register
+    /// (`mov dst, src`, Intel order).
+    fn mov_reg_to_reg(&mut self, dst: u8, src: u8, width: u8) {
+        // `mov dst, src` (opcode 88/89, reg field = src).
+        match width {
+            8 => {
+                self.b(rex(false, src >= 8, dst >= 8));
+                self.b(0x88);
+                self.b(modrm(3, src, dst));
+            }
+            16 => {
+                self.b(0x66);
+                self.b(rex(false, src >= 8, dst >= 8));
+                self.b(0x89);
+                self.b(modrm(3, src, dst));
+            }
+            32 => {
+                self.b(rex(false, src >= 8, dst >= 8));
+                self.b(0x89);
+                self.b(modrm(3, src, dst));
+            }
+            _ => {
+                self.b(rex(true, src >= 8, dst >= 8));
+                self.b(0x89);
+                self.b(modrm(3, src, dst));
+            }
+        }
+    }
+
+    /// v3.1.0: emit one `asm!` block (docs/design/V3.1.md §5). Operand values are
+    /// moved into their registers first, the template is encoded
+    /// with the whitelist encoder, then `out`/`inout` values are
+    /// stored back through their place addresses.
+    ///
+    /// Spill rule (§5.4): locals always live in stack slots in this
+    /// emitter, so no spill is needed around the block.
+    fn emit_asm_block(
+        &mut self,
+        template: &str,
+        operands: &[AsmIrOperand],
+        _options: &[String],
+    ) -> Result<(), String> {
+        // Resolve each operand to a register (name, code, width).
+        struct OpReg {
+            code: u8,
+            width: u8,
+            subst: String,
+        }
+        let pool: [u8; 8] = [RAX, RCX, RDX, RBX, RSI, RDI, R8, R9];
+        let mut used_codes: Vec<u8> = Vec::new();
+        let mut regs: Vec<Option<OpReg>> = Vec::with_capacity(operands.len());
+        for op in operands {
+            match op.kind {
+                AsmIrOpKind::Const => regs.push(None),
+                _ => {
+                    if let Some(name) = &op.reg {
+                        let (code, width) =
+                            asm_reg_name(&name.to_ascii_lowercase())
+                                .ok_or_else(|| {
+                                    format!(
+                                        "asm! uses unknown register '{name}'"
+                                    )
+                                })?;
+                        if code == RSP {
+                            // `rsp`/`rip` are rejected by the type
+                            // checker; this is defence in depth.
+                            return Err(
+                                "asm! may not use rsp or rip as an operand register"
+                                    .to_string(),
+                            );
+                        }
+                        used_codes.push(code);
+                        regs.push(Some(OpReg {
+                            code,
+                            width,
+                            subst: name.clone(),
+                        }));
+                    } else {
+                        let code = pool
+                            .iter()
+                            .copied()
+                            .find(|c| !used_codes.contains(c))
+                            .ok_or_else(|| {
+                                "asm! needs more registers than are available"
+                                    .to_string()
+                            })?;
+                        used_codes.push(code);
+                        regs.push(Some(OpReg {
+                            code,
+                            width: 64,
+                            subst: asm_reg64_name(code).to_string(),
+                        }));
+                    }
+                }
+            }
+        }
+        // Scratch registers for the out-stores: two registers no
+        // operand uses (never rsp/rbp).
+        let scratch: Vec<u8> = [R10, 11, 12, 13, 14, 15, RAX, RCX, RDX, RBX, RSI, RDI, R8, R9]
+            .iter()
+            .copied()
+            .filter(|c| !used_codes.contains(c))
+            .take(2)
+            .collect();
+        let (scratch_addr, scratch_val) = match scratch.as_slice() {
+            [a, v, ..] => (*a, *v),
+            _ => {
+                return Err(
+                    "asm! needs more registers than are available".to_string()
+                )
+            }
+        };
+        // Move `in` / `inout` values into their registers.
+        for (op, reg) in operands.iter().zip(regs.iter()) {
+            let Some(reg) = reg else { continue };
+            match op.kind {
+                AsmIrOpKind::In => {
+                    self.mov_slot_to_reg(op.temp, reg.code);
+                }
+                AsmIrOpKind::InOut => {
+                    self.mov_slot_to_reg(op.temp, scratch_addr);
+                    self.load_mem_to_reg(
+                        scratch_addr,
+                        reg.code,
+                        reg.width,
+                    );
+                }
+                _ => {}
+            }
+        }
+        // Substitute placeholders and encode the template.
+        let mut subst: Vec<String> = Vec::with_capacity(operands.len());
+        for (op, reg) in operands.iter().zip(regs.iter()) {
+            match op.kind {
+                AsmIrOpKind::Const => {
+                    subst.push(op.const_val.to_string());
+                }
+                _ => {
+                    subst.push(reg.as_ref().unwrap().subst.clone());
+                }
+            }
+        }
+        let text = substitute_asm_placeholders(template, &subst)?;
+        let mut enc = AsmEncoder::new();
+        let bytes = enc.encode_template(&text)?;
+        self.code.extend_from_slice(&bytes);
+        // Store `out` / `inout` values back through their places.
+        for (op, reg) in operands.iter().zip(regs.iter()) {
+            let Some(reg) = reg else { continue };
+            if !matches!(
+                op.kind,
+                AsmIrOpKind::Out | AsmIrOpKind::InOut
+            ) {
+                continue;
+            }
+            // Copy the register value aside first (the address
+            // load must not clobber it).
+            self.mov_reg_to_reg(scratch_val, reg.code, reg.width);
+            self.mov_slot_to_reg(op.temp, scratch_addr);
+            self.store_reg_to_mem(scratch_addr, scratch_val, reg.width);
+        }
+        Ok(())
+    }
+}
+
+// ---------- v3.1.0 freestanding mode (docs/design/V3.1.md §1, §6) ----------
+//
+// A freestanding ELF64: one PT_LOAD segment (RWE), sections
+// `.text` / `.rodata` / `.data` / `.bss` (NOBITS) plus `.symtab`,
+// `.strtab`, `.shstrtab`; no INTERP, no dynamic section. The
+// runtime is the OS-free subset: a bump allocator, panic-to-halt,
+// a generated `_start` (or `kernel_main` as the entry point), and
+// the `__ferra_boot_info` / `__ferra_panic_info` slots in `.data`.
+
+/// v3.1.0: options for a freestanding build.
+#[derive(Debug, Clone)]
+pub struct FreestandingOpts {
+    /// `.text` load address (default `0x100000`; a linker script
+    /// may override it).
+    pub text_base: u64,
+    /// `--boot multiboot2`: emit the Multiboot2 header.
+    pub multiboot: bool,
+    /// Heap size in bytes (default 16 MiB).
+    pub heap_size: u64,
+    /// Stack reservation in `.bss`, in bytes (default 64 KiB).
+    pub stack_size: u64,
+    /// `ENTRY(...)` from a linker script, if any.
+    pub entry: Option<String>,
+    /// `__ferra_heap_start = <addr>` from a linker script, if any
+    /// (default: the end of the `.bss` stack reservation).
+    pub heap_start: Option<u64>,
+}
+
+impl Default for FreestandingOpts {
+    fn default() -> Self {
+        FreestandingOpts {
+            text_base: 0x100000,
+            multiboot: false,
+            heap_size: 16 * 1024 * 1024,
+            stack_size: 64 * 1024,
+            entry: None,
+            heap_start: None,
+        }
+    }
+}
+
+/// v3.1.0: emit a freestanding ELF64 for a lowered program.
+pub fn emit_freestanding(
+    prog: &IrProgram,
+    opts: &FreestandingOpts,
+) -> Result<Vec<u8>, String> {
+    let mut e = Emitter::new_for(OsTarget::Freestanding);
+    let entry = e.emit_program_freestanding(prog, opts)?;
+    e.finish_freestanding(prog, opts, &entry)
+}
+
+impl Emitter {
+    fn is_freestanding(&self) -> bool {
+        self.target == OsTarget::Freestanding
+    }
+
+    /// v3.1.0: `movabs $symbol, %reg` — the 8-byte immediate is an
+    /// absolute-symbol fixup, patched in `finish_freestanding`
+    /// from `abs_syms`.
+    fn movabs_sym(&mut self, reg: u8, symbol: &str) {
+        if reg >= 8 {
+            self.b(0x49);
+        } else {
+            self.b(0x48);
+        }
+        self.b(0xB8 + (reg & 7));
+        self.abs_fixups.push((self.code.len(), symbol.to_string()));
+        self.u64(0);
+    }
+
+    /// v3.1.0: the halt loop (`hlt; jmp .` — docs/design/V3.1.md §6.5).
+    fn emit_halt(&mut self) {
+        self.bytes(&[0xF4, 0xEB, 0xFE]);
+    }
+
+    /// v3.1.0: record the panic message (msg ptr in `%rdi`, len in
+    /// `%rsi`) into `__ferra_panic_info` and halt. Layout
+    /// (docs/design/V3.1.md §6.5): `msg_ptr: u64, msg_len: u64, file_ptr: u64,
+    /// line: u32, col: u32` — 32 bytes in `.data`.
+    fn emit_panic_halt(&mut self) {
+        self.sym("ferra_panic_halt");
+        self.lea_rip(RAX, "__ferra_panic_info");
+        self.mem_base(&[0x89], RDI, RAX, 0); // mov %rdi, (%rax)
+        self.mem_base(&[0x89], RSI, RAX, 8); // mov %rsi, 8(%rax)
+        // file_ptr/line/col stay zero (the `.data` slot is
+        // zero-initialised; only msg_ptr/msg_len are written).
+        self.emit_halt();
+    }
+
+    /// v3.1.0: a named panic that records a fixed `.rodata` message
+    /// and halts (the freestanding replacement for `emit_panic`).
+    fn emit_panic_halt_msg(
+        &mut self,
+        sym: &'static str,
+        data: &'static str,
+        len: usize,
+    ) {
+        self.sym(sym);
+        self.lea_rip(RDI, data);
+        self.mov_imm32_reg(RSI, len as u32);
+        self.jmp_code("ferra_panic_halt");
+    }
+
+    /// v3.1.0: `ferra_oom` — out of memory: record the fixed marker
+    /// and halt (the §9.2 test-exit port is NOT written on OOM).
+    fn emit_oom(&mut self) {
+        self.sym("ferra_oom");
+        self.lea_rip(RDI, ".Lferra_oom");
+        // "out of memory" without the trailing newline.
+        self.mov_imm32_reg(RSI, 13);
+        self.jmp_code("ferra_panic_halt");
+    }
+
+    /// v3.1.0: `ferra_boot_info() -> usize` — the saved Multiboot2
+    /// info pointer, or 0 with no boot method (docs/design/V3.1.md §6.2).
+    fn emit_boot_info(&mut self) {
+        self.sym("ferra_boot_info");
+        self.load_rip(RAX, "__ferra_boot_info");
+        self.ret();
+    }
+
+    /// v3.1.0: the bump allocator (docs/design/V3.1.md §6.4). Heap
+    /// `[__ferra_heap_start, __ferra_heap_end)`; `ferra_heap_cur`
+    /// in `.data`, initialised to `__ferra_heap_start`.
+    /// `ferra_alloc(size)`: `size = align_up(size + 8, 8)`; if
+    /// `ferra_heap_cur + size > __ferra_heap_end` -> `ferra_oom()`;
+    /// store the size at `[ptr]`, return `ptr + 8` (the same
+    /// `[ptr - 8]` header convention as hosted).
+    fn emit_alloc_bump(&mut self) {
+        self.sym("ferra_alloc");
+        self.load_rip(RAX, "ferra_heap_cur"); // cur
+        self.imm8_reg(0, RDI, 8); // add $8, %rdi (size + 8)
+        self.imm8_reg(0, RDI, 7); // add $7, %rdi
+        self.imm8_reg(4, RDI, 0xF8); // and $-8, %rdi (align 8)
+        // lea (%rax,%rdi), %rcx — new cur (raw bytes: 48 8D 0C 38).
+        self.bytes(&[0x48, 0x8D, 0x0C, 0x38]);
+        self.movabs_sym(RDX, "__ferra_heap_end");
+        self.rr(&[0x39], RDX, RCX); // cmp %rdx, %rcx
+        self.jcc_code(CC_JA, "ferra_oom");
+        self.store_rip(RCX, "ferra_heap_cur");
+        self.mem_base(&[0x89], RDI, RAX, 0); // mov %rdi, (%rax) (size header)
+        self.mem_base(&[0x8D], RAX, RAX, 8); // lea 8(%rax), %rax
+        self.ret();
+    }
+
+    /// v3.1.0: `ferra_free` is always a no-op (docs/design/V3.1.md §6.4).
+    fn emit_free_noop(&mut self) {
+        self.sym("ferra_free");
+        self.ret();
+    }
+
+    /// v3.1.0: `ferra_realloc(ptr, new_size)` — bump-allocate fresh,
+    /// copy `min(old_size, new_size)`, leak the old block.
+    fn emit_realloc_bump(&mut self) {
+        self.sym("ferra_realloc");
+        self.push_reg(RDI); // old ptr
+        self.push_reg(RSI); // new size
+        self.rr(&[0x89], RSI, RDI); // mov %rsi, %rdi (new size)
+        self.call_sym("ferra_alloc"); // rax = new ptr
+        self.pop_reg(RCX); // new size
+        self.pop_reg(RSI); // old ptr
+        self.rr(&[0x85], RSI, RSI); // test %rsi, %rsi
+        self.jcc_local(CC_JE, "re_done");
+        self.mem_base(&[0x8B], RDX, RSI, -8); // mov -8(%rsi), %rdx (old size)
+        self.rr(&[0x39], RCX, RDX); // cmp %rcx, %rdx
+        self.jcc_local(CC_JBE, "re_copy");
+        self.rr(&[0x89], RCX, RDX); // mov %rcx, %rdx (copy new size)
+        self.local("re_copy");
+        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi (dst)
+        self.bytes(&[0xF3, 0xA4]); // rep movsb
+        self.local("re_done");
+        self.ret();
+    }
+
+    /// v3.1.0: the freestanding runtime subset (docs/design/V3.1.md §6). Only
+    /// helpers that never emit a Linux syscall: the bump
+    /// allocator, the pure string/Vec/Box/slice/enum helpers, and
+    /// the halt panics. Everything that prints, reads, writes,
+    /// spawns, locks, or sockets is omitted — the type checker
+    /// rejects those in freestanding mode, so no IR references
+    /// them (an unresolved code symbol at link time would be a
+    /// compiler bug, not a missing feature).
+    fn emit_runtime_freestanding(&mut self) {
+        self.emit_alloc_bump();
+        self.emit_free_noop();
+        self.emit_realloc_bump();
+        self.emit_str_eq();
+        self.emit_str_cmp();
+        self.emit_str_case(true);
+        self.emit_str_case(false);
+        self.emit_char_case(true);
+        self.emit_char_case(false);
+        self.emit_panic_halt_msg(
+            "ferra_panic_divzero",
+            ".Lferra_divzero",
+            b"attempt to divide by zero\n".len(),
+        );
+        self.emit_string_from();
+        self.emit_box_new();
+        self.emit_drop_string();
+        self.emit_drop("ferra_drop_box", "db_done");
+        self.emit_vec_new();
+        self.emit_vec_push();
+        self.emit_slice_new();
+        self.emit_slice_of_array();
+        self.emit_drop("ferra_drop_vec", "dv_done");
+        self.emit_drop("ferra_drop_slice", "dslice_done");
+        self.emit_enum_new();
+        self.emit_drop_vec_string();
+        self.emit_string_from_cstr();
+        self.emit_string_from_bytes();
+        self.emit_str_concat();
+        self.emit_str_slice();
+        self.emit_string_from_char();
+        self.emit_int_to_string();
+        self.emit_bool_to_string();
+        self.emit_str_contains();
+        self.emit_str_find();
+        self.emit_path_to_cstr();
+        self.emit_string_from_utf8();
+        self.emit_net_utf8_validate();
+        self.emit_panic_halt_msg(
+            "ferra_panic_chan_closed",
+            ".Lferra_chan_closed",
+            b"send on closed channel\n".len(),
+        );
+        self.emit_panic_halt_msg(
+            "ferra_panic_chan_cap",
+            ".Lferra_chan_cap",
+            b"channel capacity must be positive\n".len(),
+        );
+        self.emit_panic_halt_msg(
+            "ferra_panic_index",
+            ".Lferra_index",
+            b"index out of bounds\n".len(),
+        );
+        // `ferra_panic_oom` is what the IR calls on an
+        // allocation failure (e.g. Vec growth); the bump
+        // allocator itself jumps to `ferra_oom`. Both record
+        // the same message and halt.
+        self.emit_panic_halt_msg(
+            "ferra_panic_oom",
+            ".Lferra_oom",
+            b"out of memory\n".len(),
+        );
+        self.emit_panic_halt();
+        self.emit_oom();
+        self.emit_boot_info();
+    }
+
+    /// v3.1.0: emit the freestanding program. Returns the entry
+    /// symbol name (`_start` or `kernel_main`).
+    fn emit_program_freestanding(
+        &mut self,
+        prog: &IrProgram,
+        opts: &FreestandingOpts,
+    ) -> Result<String, String> {
+        let has_main = prog.fns.iter().any(|f| f.name == "main");
+        let has_kernel_main =
+            prog.fns.iter().any(|f| f.name == "kernel_main");
+        let entry = match &opts.entry {
+            Some(e) if e == "_start" => {
+                if !has_main {
+                    return Err(
+                        "linker script sets ENTRY(_start) but the program defines no fn main()".to_string(),
+                    );
+                }
+                "_start".to_string()
+            }
+            Some(e) if e == "kernel_main" => {
+                if !has_kernel_main {
+                    return Err(
+                        "linker script sets ENTRY(kernel_main) but the program defines no fn kernel_main()".to_string(),
+                    );
+                }
+                "kernel_main".to_string()
+            }
+            Some(e) => {
+                return Err(format!(
+                    "linker script: ENTRY must be _start or kernel_main, not '{e}'"
+                ));
+            }
+            None => {
+                if has_main {
+                    "_start".to_string()
+                } else if has_kernel_main {
+                    "kernel_main".to_string()
+                } else {
+                    return Err(
+                        "freestanding program has no entry point: define fn main() or fn kernel_main()".to_string(),
+                    );
+                }
+            }
+        };
+        // Multiboot2 header placeholder (patched in
+        // `finish_freestanding` once the layout is known).
+        if opts.multiboot {
+            self.code.extend_from_slice(&[0u8; 60]);
+        }
+        if entry == "_start" {
+            self.sym("_start");
+            if opts.multiboot {
+                // Save the Multiboot2 info pointer (`%rbx` per
+                // the F0 stub contract — docs/design/V3.1.md §6.2 / §10 Q1).
+                self.store_rip(RBX, "__ferra_boot_info");
+            } else {
+                self.mov_imm64_reg(RAX, 0);
+                self.store_rip(RAX, "__ferra_boot_info");
+            }
+            self.movabs_sym(RSP, "__ferra_stack_top");
+            self.b(0xFC); // cld
+            self.call_sym("main");
+            // main returns: halt (there is no exit code to return
+            // to — docs/design/V3.1.md §1.3).
+            self.emit_halt();
+        }
+        for (i, f) in prog.fns.iter().enumerate() {
+            self.emit_fn(prog, i, f);
+        }
+        self.emit_runtime_freestanding();
+        Ok(entry)
+    }
+
+    /// v3.1.0: `.rodata` for a freestanding program — the interned
+    /// strings plus the fixed panic messages. No argc/argv, no
+    /// arena/freelist/lock quads (those are hosted-only).
+    fn build_rodata_freestanding(&mut self, prog: &IrProgram) {
+        for s in &prog.strings {
+            while self.rodata.len() % 8 != 0 {
+                self.rodata.push(0);
+            }
+            self.rodata
+                .extend_from_slice(&(s.bytes.len() as u64).to_le_bytes());
+            self.data.insert(s.label.clone(), self.rodata.len());
+            self.rodata.extend_from_slice(&s.bytes);
+        }
+        // `true` / `false` / newline literals: reachable from
+        // freestanding code through `bool_to_string` and the
+        // format machinery, even though `println!` is rejected.
+        for (label, bytes) in [
+            (".Lferra_true", b"true".as_slice()),
+            (".Lferra_false", b"false".as_slice()),
+            (".Lferra_nl", b"\n".as_slice()),
+            (".Lferra_divzero", b"attempt to divide by zero\n".as_slice()),
+            (".Lferra_index", b"index out of bounds\n".as_slice()),
+            (".Lferra_oom", b"out of memory\n".as_slice()),
+            (
+                ".Lferra_chan_closed",
+                b"send on closed channel\n".as_slice(),
+            ),
+            (
+                ".Lferra_chan_cap",
+                b"channel capacity must be positive\n".as_slice(),
+            ),
+            // Referenced by `ferra_string_from_utf8` (kept in the
+            // freestanding runtime for `String::from_utf8`).
+            (".Lferra_net_utf8_err", b"invalid utf-8".as_slice()),
+        ] {
+            self.data.insert(label.to_string(), self.rodata.len());
+            self.rodata.extend_from_slice(bytes);
+        }
+        // `.data` (mutable runtime state — see
+        // `finish_freestanding`): `ferra_heap_cur` (8, initialised
+        // to `__ferra_heap_start` after layout), `__ferra_boot_info`
+        // (8), `__ferra_panic_info` (32).
+        self.data_buf.extend_from_slice(&[0u8; 48]);
+        self.data2.insert("ferra_heap_cur".to_string(), 0);
+        self.data2.insert("__ferra_boot_info".to_string(), 8);
+        self.data2.insert("__ferra_panic_info".to_string(), 16);
+    }
+
+    /// v3.1.0: resolve fixups against the freestanding layout and
+    /// write the ELF with section headers + symtab.
+    fn finish_freestanding(
+        mut self,
+        prog: &IrProgram,
+        opts: &FreestandingOpts,
+        entry: &str,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(e) = self.err.take() {
+            return Err(e);
+        }
+        self.build_rodata_freestanding(prog);
+        // Layout: `.text` at `text_base` (file offset 0x80, as in
+        // the hosted writer), then `.rodata`, then `.data`, then
+        // `.bss` (the stack reservation, NOBITS), then the heap.
+        let text_vaddr = opts.text_base;
+        let rodata_vaddr = text_vaddr + self.code.len() as u64;
+        while self.rodata.len() % 8 != 0 {
+            self.rodata.push(0);
+        }
+        let data_vaddr = rodata_vaddr + self.rodata.len() as u64;
+        let bss_vaddr = data_vaddr + self.data_buf.len() as u64;
+        let stack_top = bss_vaddr + opts.stack_size;
+        let heap_start = opts.heap_start.unwrap_or(stack_top);
+        let heap_end = heap_start + opts.heap_size;
+        // `ferra_heap_cur` starts at `__ferra_heap_start`.
+        self.data_buf[0..8]
+            .copy_from_slice(&heap_start.to_le_bytes());
+        // Absolute symbols (link-time constants, docs/design/V3.1.md §6.3).
+        self.abs_syms.insert("__ferra_heap_start".to_string(), heap_start);
+        self.abs_syms.insert("__ferra_heap_end".to_string(), heap_end);
+        self.abs_syms.insert("__ferra_stack_top".to_string(), stack_top);
+        // Entry address.
+        let entry_off = *self
+            .syms
+            .get(entry)
+            .ok_or_else(|| format!("internal error: unresolved entry symbol `{entry}`"))?;
+        let entry_vaddr = text_vaddr + entry_off as u64;
+        // Resolve fixups.
+        for fx in &self.fixups {
+            let target = match &fx.target {
+                Target::Code(name) => match self.syms.get(name) {
+                    Some(&off) => text_vaddr + off as u64,
+                    None => {
+                        return Err(format!(
+                            "internal error: unresolved code symbol `{name}`"
+                        ))
+                    }
+                },
+                Target::Data(name) => {
+                    if let Some(&off) = self.data.get(name) {
+                        rodata_vaddr + off as u64
+                    } else if let Some(&off) = self.data2.get(name) {
+                        data_vaddr + off as u64
+                    } else {
+                        return Err(format!(
+                            "internal error: unresolved data symbol `{name}`"
+                        ));
+                    }
+                }
+                Target::Label(f, l) => match self.labels.get(&(*f, *l)) {
+                    Some(&off) => text_vaddr + off as u64,
+                    None => {
+                        return Err(format!(
+                            "internal error: unresolved label L{l} in function {f}"
+                        ))
+                    }
+                },
+                Target::Local(name) => match self.locals.get(name) {
+                    Some(&off) => text_vaddr + off as u64,
+                    None => {
+                        return Err(format!(
+                            "internal error: unresolved local label `{name}`"
+                        ))
+                    }
+                },
+                Target::Import(name) => {
+                    return Err(format!(
+                        "internal error: import `{name}` used in a freestanding program"
+                    ))
+                }
+            };
+            let rel = target as i64
+                - (text_vaddr + fx.pos as u64 + 4) as i64;
+            let rel32 = i32::try_from(rel).map_err(|_| {
+                "internal error: jump/call target out of range".to_string()
+            })?;
+            self.code[fx.pos..fx.pos + 4]
+                .copy_from_slice(&rel32.to_le_bytes());
+        }
+        // Absolute-symbol (imm64) fixups.
+        for (pos, name) in &self.abs_fixups {
+            let v = *self.abs_syms.get(name).ok_or_else(|| {
+                format!("internal error: unresolved absolute symbol `{name}`")
+            })?;
+            self.code[*pos..*pos + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        // Multiboot2 header (docs/design/V3.1.md §1.6): 60 bytes at the start
+        // of `.text` — magic, arch, length, checksum, address tag,
+        // entry-address tag, end tag.
+        if opts.multiboot {
+            let load_end = data_vaddr + self.data_buf.len() as u64;
+            let bss_end = bss_vaddr + opts.stack_size;
+            let magic: u32 = 0xE85250D6;
+            let length: u32 = 60;
+            let checksum: u32 =
+                (0u32).wrapping_sub(magic.wrapping_add(0).wrapping_add(length));
+            let mut h = [0u8; 60];
+            put_u32(&mut h, 0, magic);
+            put_u32(&mut h, 4, 0); // arch: i386
+            put_u32(&mut h, 8, length);
+            put_u32(&mut h, 12, checksum);
+            // Address tag (type 2, flags 0, size 24): the
+            // `type` u32 at 16 covers type (u16) + flags (u16),
+            // then size, header_addr, load_addr, load_end,
+            // bss_end — 24 bytes total (16..40).
+            put_u32(&mut h, 16, 2);
+            put_u32(&mut h, 20, 24);
+            put_u32(&mut h, 24, text_vaddr as u32); // header_addr
+            put_u32(&mut h, 28, (text_vaddr - TEXT_OFF) as u32); // load_addr
+            put_u32(&mut h, 32, load_end as u32);
+            put_u32(&mut h, 36, bss_end as u32);
+            // Entry-address tag (type 3, flags 0, size 12):
+            // `type` u32 at 40 covers type + flags, then size
+            // (44) and the entry address (48). The end tag
+            // (52..60) stays zero.
+            put_u32(&mut h, 40, 3);
+            put_u32(&mut h, 44, 12);
+            put_u32(&mut h, 48, entry_vaddr as u32);
+            // End tag (type 0, flags 0, size 8): type/flags
+            // are zero already; the size must be written.
+            put_u32(&mut h, 56, 8);
+            self.code[0..60].copy_from_slice(&h);
+        }
+        Ok(write_elf_freestanding(
+            &self.code,
+            &self.rodata,
+            &self.data_buf,
+            opts,
+            text_vaddr,
+            rodata_vaddr,
+            data_vaddr,
+            bss_vaddr,
+            entry_vaddr,
+            entry,
+            &self.syms,
+        ))
+    }
+}
+
+/// v3.1.0: write a freestanding ELF64 with section headers and a
+/// symbol table (docs/design/V3.1.md §6). One PT_LOAD segment (RWE) covers the
+/// headers + `.text` + `.rodata` + `.data`; `.bss` is NOBITS.
+#[allow(clippy::too_many_arguments)]
+fn write_elf_freestanding(
+    code: &[u8],
+    rodata: &[u8],
+    data: &[u8],
+    opts: &FreestandingOpts,
+    text_vaddr: u64,
+    rodata_vaddr: u64,
+    data_vaddr: u64,
+    bss_vaddr: u64,
+    entry_vaddr: u64,
+    entry: &str,
+    syms: &HashMap<String, usize>,
+) -> Vec<u8> {
+    let text_off = TEXT_OFF as usize;
+    let rodata_off = text_off + code.len();
+    let data_off = rodata_off + rodata.len();
+    let bss_size = opts.stack_size as usize;
+    // Section header table (8 sections), then symtab/strtab/shstrtab.
+    let shoff = align_up((data_off + data.len()) as u64, 8) as usize;
+    let shstrtab: Vec<u8> = {
+        let mut s = vec![0u8];
+        s.extend_from_slice(b".text\0");
+        s.extend_from_slice(b".rodata\0");
+        s.extend_from_slice(b".data\0");
+        s.extend_from_slice(b".bss\0");
+        s.extend_from_slice(b".symtab\0");
+        s.extend_from_slice(b".strtab\0");
+        s.extend_from_slice(b".shstrtab\0");
+        s
+    };
+    let sh_name = |name: &str| -> u32 {
+        shstrtab
+            .windows(name.len())
+            .position(|w| w == name.as_bytes())
+            .map(|p| p as u32)
+            .unwrap_or(0)
+    };
+    // Symbol table: null, ferra_heap_cur (local), then globals.
+    // (name, info, shndx, value, size)
+    let stack_top = bss_vaddr + bss_size as u64;
+    let heap_start = opts.heap_start.unwrap_or(stack_top);
+    let heap_end = heap_start + opts.heap_size;
+    let mut symbols: Vec<(String, u8, u16, u64, u64)> = Vec::new();
+    symbols.push((
+        "ferra_heap_cur".to_string(),
+        0x10, // STB_LOCAL(0) | STT_OBJECT(1)
+        3,    // .data
+        data_vaddr,
+        8,
+    ));
+    symbols.push((
+        entry.to_string(),
+        0x12, // STB_GLOBAL(1) | STT_FUNC(2)
+        1,    // .text
+        entry_vaddr,
+        0,
+    ));
+    if entry != "main" {
+        if let Some(&off) = syms.get("main") {
+            symbols.push((
+                "main".to_string(),
+                0x12,
+                1,
+                text_vaddr + off as u64,
+                0,
+            ));
+        }
+    }
+    symbols.push((
+        "__ferra_heap_start".to_string(),
+        0x10, // STB_GLOBAL(1) | STT_NOTYPE(0)
+        0xFFF1, // SHN_ABS
+        heap_start,
+        0,
+    ));
+    symbols.push((
+        "__ferra_heap_end".to_string(),
+        0x10,
+        0xFFF1,
+        heap_end,
+        0,
+    ));
+    symbols.push((
+        "__ferra_stack_top".to_string(),
+        0x10,
+        0xFFF1,
+        stack_top,
+        0,
+    ));
+    symbols.push((
+        "__ferra_boot_info".to_string(),
+        0x11, // STB_GLOBAL(1) | STT_OBJECT(1)
+        3,
+        data_vaddr + 8,
+        8,
+    ));
+    symbols.push((
+        "__ferra_panic_info".to_string(),
+        0x11,
+        3,
+        data_vaddr + 16,
+        32,
+    ));
+    let nsyms = symbols.len() + 1; // + null symbol
+    let symtab_off = shoff + 8 * 64;
+    let strtab_off = symtab_off + nsyms * 24;
+    let shstrtab_off = strtab_off + {
+        let mut n = 1usize;
+        for (name, _, _, _, _) in &symbols {
+            n += name.len() + 1;
+        }
+        n
+    };
+    let total = shstrtab_off + shstrtab.len();
+    let mut out = vec![0u8; total];
+    // ELF header.
+    out[0] = 0x7F;
+    out[1] = b'E';
+    out[2] = b'L';
+    out[3] = b'F';
+    out[4] = 2; // ELFCLASS64
+    out[5] = 1; // little-endian
+    out[6] = 1; // version
+    put_u16(&mut out, 16, 2); // ET_EXEC
+    put_u16(&mut out, 18, 62); // x86-64
+    put_u32(&mut out, 20, 1); // version
+    put_u64(&mut out, 24, entry_vaddr);
+    put_u64(&mut out, 32, 64); // e_phoff
+    put_u64(&mut out, 40, shoff as u64);
+    put_u32(&mut out, 48, 0); // flags
+    put_u16(&mut out, 52, 64); // ehsize
+    put_u16(&mut out, 54, 56); // phentsize
+    put_u16(&mut out, 56, 1); // phnum
+    put_u16(&mut out, 58, 64); // shentsize
+    put_u16(&mut out, 60, 8); // shnum
+    put_u16(&mut out, 62, 7); // shstrndx
+    // Program header: one PT_LOAD (RWE), file offset 0.
+    let ph = 64usize;
+    put_u32(&mut out, ph, 1); // PT_LOAD
+    put_u32(&mut out, ph + 4, 7); // R+W+X
+    put_u64(&mut out, ph + 8, 0); // offset
+    put_u64(&mut out, ph + 16, text_vaddr - TEXT_OFF); // vaddr
+    put_u64(&mut out, ph + 24, text_vaddr - TEXT_OFF); // paddr
+    put_u64(&mut out, ph + 32, (data_off + data.len()) as u64); // filesz
+    put_u64(
+        &mut out,
+        ph + 40,
+        (data_off + data.len() + bss_size) as u64,
+    ); // memsz
+    put_u64(&mut out, ph + 48, 0x1000); // align
+    // File contents.
+    out[text_off..text_off + code.len()].copy_from_slice(code);
+    out[rodata_off..rodata_off + rodata.len()].copy_from_slice(rodata);
+    out[data_off..data_off + data.len()].copy_from_slice(data);
+    // Section headers.
+    let mut sh = |idx: usize,
+                  name: u32,
+                  ty: u32,
+                  flags: u64,
+                  addr: u64,
+                  off: u64,
+                  size: u64,
+                  link: u32,
+                  info: u32,
+                  align: u64,
+                  entsize: u64| {
+        let o = shoff + idx * 64;
+        put_u32(&mut out, o, name);
+        put_u32(&mut out, o + 4, ty);
+        put_u64(&mut out, o + 8, flags);
+        put_u64(&mut out, o + 16, addr);
+        put_u64(&mut out, o + 24, off);
+        put_u64(&mut out, o + 32, size);
+        put_u32(&mut out, o + 40, link);
+        put_u32(&mut out, o + 44, info);
+        put_u64(&mut out, o + 48, align);
+        put_u64(&mut out, o + 56, entsize);
+    };
+    sh(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    sh(1, sh_name(".text"), 1, 6, text_vaddr, text_off as u64, code.len() as u64, 0, 0, 16, 0);
+    sh(2, sh_name(".rodata"), 1, 2, rodata_vaddr, rodata_off as u64, rodata.len() as u64, 0, 0, 8, 0);
+    sh(3, sh_name(".data"), 1, 3, data_vaddr, data_off as u64, data.len() as u64, 0, 0, 8, 0);
+    sh(4, sh_name(".bss"), 8, 3, bss_vaddr, (data_off + data.len()) as u64, bss_size as u64, 0, 0, 16, 0);
+    sh(5, sh_name(".symtab"), 2, 0, 0, symtab_off as u64, (nsyms * 24) as u64, 6, 2, 8, 24);
+    sh(6, sh_name(".strtab"), 3, 0, 0, strtab_off as u64, 0, 0, 0, 1, 0); // size patched below
+    sh(7, sh_name(".shstrtab"), 3, 0, 0, shstrtab_off as u64, shstrtab.len() as u64, 0, 0, 1, 0);
+    // Symbol table.
+    let mut strtab: Vec<u8> = vec![0];
+    let str_off = |strtab: &mut Vec<u8>, name: &str| -> u32 {
+        let off = strtab.len() as u32;
+        strtab.extend_from_slice(name.as_bytes());
+        strtab.push(0);
+        off
+    };
+    let mut sym_off = symtab_off;
+    let write_sym = |out: &mut Vec<u8>,
+                         off: &mut usize,
+                         name: u32,
+                         info: u8,
+                         shndx: u16,
+                         value: u64,
+                         size: u64| {
+        put_u32(out, *off, name);
+        out[*off + 4] = info;
+        out[*off + 5] = 0;
+        put_u16(out, *off + 6, shndx);
+        put_u64(out, *off + 8, value);
+        put_u64(out, *off + 16, size);
+        *off += 24;
+    };
+    write_sym(&mut out, &mut sym_off, 0, 0, 0, 0, 0);
+    for (name, info, shndx, value, size) in &symbols {
+        let name_off = str_off(&mut strtab, name);
+        write_sym(&mut out, &mut sym_off, name_off, *info, *shndx, *value, *size);
+    }
+    // .strtab contents + its section size.
+    out[strtab_off..strtab_off + strtab.len()].copy_from_slice(&strtab);
+    put_u64(&mut out, shoff + 6 * 64 + 32, strtab.len() as u64);
+    out[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(&shstrtab);
+    out
 }
 
 #[cfg(test)]

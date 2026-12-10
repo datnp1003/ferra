@@ -1,5 +1,5 @@
 // ferra-src-clean/test_json.fer — test driver for the JSON
-// layer (`json_json.fer`, LSP-FMT.md §2/§3, PORT-LSP-FMT.md
+// layer (`json_json.fer`, docs/design/LSP-FMT.md §2/§3, docs/self-hosting/PORT-LSP-FMT.md
 // G07–G09).
 //
 // Unit programs print PASS/FAIL per case plus a

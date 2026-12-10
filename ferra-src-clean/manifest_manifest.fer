@@ -1,5 +1,5 @@
 // manifest_manifest.fer — Ferra `ferra.toml` manifest parser + model
-// (v2.0 package manager, V2.0.md §2).
+// (v2.0 package manager, docs/design/V2.0.md §2).
 //
 // A faithful port of `src/manifest.rs` (Rust): the TOML-subset
 // parser (`parse_manifest_text` / `parse_sections`), the `Manifest`
@@ -449,6 +449,8 @@ pub struct Manifest {
     has_workspace: bool,
     workspace_members: Vec<String>,
     has_package: bool,
+    // v3.1.0: `freestanding = true` in `[package]`.
+    freestanding: bool,
     package_line: i32,
     path: String,
     dir: String,
@@ -528,6 +530,7 @@ pub fn manifest_empty(path: &str) -> Manifest {
         has_workspace: false,
         workspace_members: workspace_members,
         has_package: false,
+        freestanding: false,
         package_line: 0,
         path: format!("{}", path),
         dir: manifest_dir_of(path),
@@ -686,6 +689,11 @@ pub fn manifest_has_package(m: &Manifest) -> bool {
     return m.has_package;
 }
 
+// v3.1.0: `freestanding = true` in `[package]`.
+pub fn manifest_freestanding(m: &Manifest) -> bool {
+    return m.freestanding;
+}
+
 pub fn manifest_has_workspace(m: &Manifest) -> bool {
     return m.has_workspace;
 }
@@ -738,6 +746,8 @@ pub fn manifest_check_compiler_compat(m: &Manifest, compiler_version: &str) -> R
 const MANIFEST_VAL_STR: i32 = 0;
 const MANIFEST_VAL_ARRAY: i32 = 1;
 const MANIFEST_VAL_TABLE: i32 = 2;
+// v3.1.0: a bare `true` / `false` value (`freestanding`).
+const MANIFEST_VAL_BOOL: i32 = 3;
 
 // Strip a `#` comment that is outside a double-quoted string.
 fn manifest_strip_comment(line: &str) -> String {
@@ -885,6 +895,10 @@ fn manifest_parse_value(s: &str, path: &str, line: i32, allow_table: bool, items
         let len = items.len() - start;
         return (true, MANIFEST_VAL_ARRAY, String::from(""), start, len);
     }
+    // v3.1.0: a bare `true` / `false` value (`freestanding`).
+    if t == "true" || t == "false" {
+        return (true, MANIFEST_VAL_BOOL, format!("{}", t), 0, 0);
+    }
     if t.starts_with("{") {
         if !allow_table {
             return (false, 0, manifest_err(path, line, "inline tables are only allowed as dependency values in [dependencies]"), 0, 0);
@@ -935,7 +949,7 @@ fn manifest_parse_value(s: &str, path: &str, line: i32, allow_table: bool, items
         let len = tab_keys.len() - start;
         return (true, MANIFEST_VAL_TABLE, String::from(""), start, len);
     }
-    return (false, 0, manifest_err(path, line, &format!("unsupported value '{}': only double-quoted strings, arrays of strings, and inline tables are supported", t)), 0, 0);
+    return (false, 0, manifest_err(path, line, &format!("unsupported value '{}': only double-quoted strings, booleans, arrays of strings, and inline tables are supported", t)), 0, 0);
 }
 
 
@@ -1208,7 +1222,7 @@ pub fn manifest_parse_text(text: &str, path: &str) -> Manifest {
     let mut bin_lines: Vec<i32> = Vec::new();
     let mut workspace_members: Vec<String> = Vec::new();
     if pkg >= 0 {
-        match manifest_check_keys(&sec_start, &sec_len, &ent_keys, &ent_lines, &sec_names, pkg, "name,version,edition,ferra,authors,description", path) {
+        match manifest_check_keys(&sec_start, &sec_len, &ent_keys, &ent_lines, &sec_names, pkg, "name,version,edition,ferra,authors,description,freestanding", path) {
             Ok(()) => {},
             Err(e) => { return manifest_failed(path, e); },
         }
@@ -1287,6 +1301,15 @@ pub fn manifest_parse_text(text: &str, path: &str) -> Manifest {
         if desc_ent >= 0 {
             m.description = format!("{}", ent_str[desc_ent]);
             m.has_description = true;
+        }
+        // v3.1.0: `freestanding = true` in `[package]` — the
+        // package builds for `--target freestanding-x86_64`.
+        let fs_ent = manifest_find_entry(&sec_start, &sec_len, &ent_keys, pkg, "freestanding");
+        if fs_ent >= 0 {
+            if ent_kind[fs_ent] != MANIFEST_VAL_BOOL {
+                return manifest_failed(path, manifest_err(path, ent_lines[fs_ent], "key 'freestanding' must be 'true' or 'false'"));
+            }
+            m.freestanding = ent_str[fs_ent] == "true";
         }
     }
     let deps = manifest_find_section(&sec_names, &sec_is_array, "dependencies");

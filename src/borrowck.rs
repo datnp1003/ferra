@@ -1198,7 +1198,14 @@ impl<'a> BChecker<'a> {
                     None => Ty::Unit,
                 },
             },
-            Expr::Block(stmts) => self.block_tail_ty(stmts).unwrap_or(Ty::Unit),
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => {
+                self.block_tail_ty(stmts).unwrap_or(Ty::Unit)
+            }
+            Expr::RawAddr { mutable, place } => Ty::RawPtr {
+                mutable: *mutable,
+                inner: Box::new(self.expr_ty(place)),
+            },
+            Expr::Asm { .. } => Ty::Unit,
             Expr::Loop(_) | Expr::While { .. } | Expr::For { .. } => Ty::Unit,
             Expr::Match { arms, .. } => arms
                 .first()
@@ -1268,6 +1275,10 @@ impl<'a> BChecker<'a> {
         match t {
             Type::Unit => Ty::Unit,
             Type::Ref { mutable, inner } => Ty::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.resolve_ast_ty(inner)),
+            },
+            Type::RawPtr { mutable, inner } => Ty::RawPtr {
                 mutable: *mutable,
                 inner: Box::new(self.resolve_ast_ty(inner)),
             },
@@ -1921,7 +1932,15 @@ impl<'a> BChecker<'a> {
                 }
                 origins
             }
-            Expr::Block(stmts) => self.block_tail_origins(stmts).unwrap_or_default(),
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => {
+                self.block_tail_origins(stmts).unwrap_or_default()
+            }
+            Expr::RawAddr { .. } => vec![],
+            Expr::Asm { operands, .. } => union_origins(operands.iter().map(|o| match o {
+                AsmOperand::In { expr, .. } => self.expr_borrow_of(expr),
+                AsmOperand::InOut { place, .. } => self.expr_borrow_of(place),
+                _ => vec![],
+            })),
             Expr::Loop(_) | Expr::While { .. } | Expr::For { .. } => vec![],
             Expr::Match { arms, .. } => union_origins(
                 arms.iter().map(|a| self.expr_borrow_of(&a.body)),
@@ -2103,12 +2122,13 @@ impl<'a> BChecker<'a> {
                 }
                 Ok(())
             }
-            Expr::Block(stmts) => {
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => {
                 if let Some(Stmt::Expr(e, false, _)) = stmts.last() {
                     self.check_escaped_value(e, max_depth, ctx)?;
                 }
                 Ok(())
             }
+            Expr::RawAddr { .. } | Expr::Asm { .. } => Ok(()),
             Expr::Match { arms, .. } => {
                 for arm in arms {
                     self.check_escaped_value(&arm.body, max_depth, ctx)?;
@@ -2853,6 +2873,27 @@ impl<'a> BChecker<'a> {
                 self.check_expr(left, Ctx::Read, Dest::Transient)?;
                 self.check_expr(right, Ctx::Read, Dest::Transient)
             }
+            Expr::RawAddr { place, .. } => {
+                // `&raw` creates no borrow: just check the place reads.
+                self.check_expr(place, Ctx::Read, Dest::Transient)
+            }
+            Expr::Asm { operands, .. } => {
+                for op in operands {
+                    match op {
+                        AsmOperand::In { expr, .. } => {
+                            self.check_expr(expr, Ctx::Read, Dest::Transient)?
+                        }
+                        AsmOperand::Out { place, .. }
+                        | AsmOperand::InOut { place, .. } => {
+                            self.check_expr(place, Ctx::Read, Dest::Transient)?
+                        }
+                        AsmOperand::Const(e) => {
+                            self.check_expr(e, Ctx::Read, Dest::Transient)?
+                        }
+                    }
+                }
+                Ok(())
+            }
             Expr::Call { callee, args } => self.check_call(callee, args, dest),
             Expr::Index { base, index } => self.check_index(base, index, ctx, dest),
             Expr::Struct { fields, .. } => {
@@ -2896,7 +2937,7 @@ impl<'a> BChecker<'a> {
                 self.join_moved(&before, &branches);
                 Ok(())
             }
-            Expr::Block(stmts) => {
+            Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => {
                 if ctx == Ctx::Drop {
                     // The block's value is discarded inside the block.
                     self.check_block(stmts, Dest::Transient, None)
@@ -3140,10 +3181,10 @@ impl<'a> BChecker<'a> {
             Ctx::Move | Ctx::Drop => {
                 if matches!(op_ty, Ty::Box(_)) {
                     self.check_expr(operand, Ctx::Move, dest)
-                } else if matches!(op_ty, Ty::Ref { .. }) {
+                } else if matches!(op_ty, Ty::Ref { .. } | Ty::RawPtr { .. }) {
                     self.check_expr(operand, Ctx::Read, Dest::Transient)?;
                     let inner = match op_ty {
-                        Ty::Ref { inner, .. } => *inner,
+                        Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => *inner,
                         _ => Ty::Error,
                     };
                     if !is_copy(&inner) {

@@ -16,6 +16,7 @@ mod fmt;
 mod ir;
 mod json;
 mod lexer;
+mod linkerscript;
 mod lockfile;
 mod lsp;
 mod manifest;
@@ -59,7 +60,21 @@ fn print_help() {
     println!("        --emit-asm is not supported for this target, and");
     println!("        `ferra run` cannot execute a macOS binary on a Linux");
     println!("        host — run it on an Intel Mac. Execution on macOS is");
-    println!("        not verified (structural only; see WINDOWS-MACOS.md §7.5).");
+    println!("        not verified (structural only; see docs/design/WINDOWS-MACOS.md §7.5).");
+    println!("    ferra build <file.fer> --target freestanding-x86_64 [--boot multiboot2] [--linker-script <file>]");
+    println!("        Build a freestanding kernel: no OS underneath, one");
+    println!("        PT_LOAD ELF with .text at 0x100000 (or the linker");
+    println!("        script's address), .rodata, .data, .bss (64 KiB");
+    println!("        stack), a 16 MiB bump-allocator heap, a generated");
+    println!("        `_start` (or `kernel_main` as the entry), and no");
+    println!("        Linux syscall anywhere. `println!`, `std::fs`,");
+    println!("        `std::thread`/`Mutex`, `std::net` and `std::env`");
+    println!("        are compile errors in this mode. `ferra run`");
+    println!("        cannot execute the result — boot it under QEMU");
+    println!("        (see docs/design/V3.1.md §9). --emit-asm is supported for");
+    println!("        this target. `ferra new <name> --freestanding`");
+    println!("        scaffolds a kernel project (serial-hello main,");
+    println!("        linker.ld, freestanding = true in ferra.toml).");
     println!("    ferra build <file.fer> --target macos-aarch64");
     println!("        Cross-compile to a macOS Mach-O 64-bit executable");
     println!("        (Apple Silicon only, default output: <stem>, no extension).");
@@ -67,7 +82,7 @@ fn print_help() {
     println!("        `ferra run` cannot execute a macOS binary on a Linux");
     println!("        host — run it on an Apple Silicon Mac. Execution on");
     println!("        macOS is not verified (structural only; see");
-    println!("        WINDOWS-MACOS.md §7.7).");
+    println!("        docs/design/WINDOWS-MACOS.md §7.7).");
     println!("    ferra run <file.fer> [--emit-asm] [--dump-ir] [--output <path>] [-- <args...>]");
     println!("        Build and run, forwarding the program's stdout/stderr and");
     println!("        exit code. Arguments after `--` are passed to the program");
@@ -128,8 +143,7 @@ fn print_help() {
     println!("    ferra --version          Show version");
     println!();
     println!("Phase 8 (v1.0): `unsafe {{ ... }}` blocks run as ordinary");
-    println!("blocks (raw pointers are still unsupported, even inside");
-    println!("`unsafe`), `impl` methods on i32/bool/String/Vec<T>/Box<T>");
+    println!("blocks, `impl` methods on i32/bool/String/Vec<T>/Box<T>");
     println!("(by value, `&self`, `&mut self`, with autoref), simple");
     println!("generic functions (monomorphized per call site, for i32,");
     println!("bool, String, Vec<T> and other concrete types), and");
@@ -171,11 +185,16 @@ fn print_help() {
     println!("and case conversion, `HashMap::keys()`, `String::lines()` /");
     println!("`.clone()`, `eprintln!`/`eprint!`, flow-sensitive moves across");
     println!("branches, and `return` as a match-arm body.");
-    println!("NOT supported yet: raw pointers, `dyn` trait objects,");
+    println!("v3.1.0 adds: freestanding mode (--target freestanding-x86_64,");
+    println!("--boot multiboot2, --linker-script), raw pointers (`*const T`");
+    println!("`/`*mut T`, `&raw`, `Box::into_raw`/`from_raw`, `unsafe fn`),");
+    println!("inline `asm!`, `volatile` raw-pointer access, and an OS-free");
+    println!("runtime (bump allocator, panic-to-halt). See docs/design/V3.1.md.");
+    println!("NOT supported yet: `dyn` trait objects,");
     println!("`impl Trait` types, associated types/consts, default method");
     println!("bodies, generic trait methods, `Vec<Vec<_>>`, `&mut` slices,");
     println!("regex — these fail with a clear \"not supported\" error");
-    println!("instead of miscompiling. See V1.1.md for the full list.");
+    println!("instead of miscompiling. See docs/design/V1.1.md for the full list.");
     println!("Method names must be unique across all `impl` blocks, and a");
     println!("generic function body may only use operations valid for every");
     println!("type parameter (return it, pass it on); arithmetic on a type");
@@ -186,12 +205,22 @@ fn print_help() {
 /// merged program. On failure returns a located error message,
 /// never a panic. `label` is the file the errors are attributed to.
 fn check_program(prog: &ast::Program, label: &str) -> Result<ast::Program, String> {
+    check_program_opts(prog, label, false)
+}
+
+/// v3.1.0: like `check_program`, with freestanding mode enabled
+/// (`--target freestanding-x86_64` or `freestanding = true`).
+fn check_program_opts(
+    prog: &ast::Program,
+    label: &str,
+    freestanding: bool,
+) -> Result<ast::Program, String> {
     // Phase 8: desugar `impl` blocks / drop `trait` declarations
     // (idempotent, so the later passes re-running it is a no-op).
     let prog = expand::expand_program(prog).map_err(|e| {
         format!("error: {} at {}:{}:{}", e.message, label, e.line, e.col)
     })?;
-    let info = typecheck::check_with_info(&prog).map_err(|e| {
+    let info = typecheck::check_with_info_opts(&prog, freestanding).map_err(|e| {
         format!("error: {} at {}:{}:{}", e.message, label, e.line, e.col)
     })?;
     borrowck::check(&prog, &info).map_err(|e| {
@@ -204,8 +233,36 @@ fn check_program(prog: &ast::Program, label: &str) -> Result<ast::Program, Strin
 /// parser, type checker and borrow checker on the merged program.
 /// On failure returns a located error message, never a panic.
 fn parse_and_check(file: &str) -> Result<ast::Program, String> {
+    parse_and_check_opts(file, false)
+}
+
+/// v3.1.0: like `parse_and_check`, with freestanding mode.
+fn parse_and_check_opts(file: &str, freestanding: bool) -> Result<ast::Program, String> {
     let prog = modules::load_program(Path::new(file))?;
-    check_program(&prog, file)
+    check_program_opts(&prog, file, freestanding)
+}
+
+/// v3.1.0: the program's entry point, if it defines one.
+/// `main` wins when both are defined (the type checker rejects
+/// that combination before codegen, so this is only reached with
+/// exactly one of them).
+fn program_has_fn(prog: &ast::Program, name: &str) -> bool {
+    prog.items.iter().any(|it| match it {
+        ast::Item::Fn(f) => f.name == name,
+        _ => false,
+    })
+}
+
+/// v3.1.0: warn once when a freestanding program defines
+/// `kernel_main` — it runs on the bootloader's stack, so locals
+/// are unsafe until the program sets one up with `asm!`
+/// (docs/design/V3.1.md §1.2).
+fn warn_kernel_main(prog: &ast::Program, freestanding: bool) {
+    if freestanding && program_has_fn(prog, "kernel_main") {
+        eprintln!(
+            "warning: kernel_main runs with the bootloader's stack; set up a stack with asm! before using locals (docs/design/V3.1.md §1.2)"
+        );
+    }
 }
 
 /// Compile target: the object format + OS runtime the direct
@@ -218,6 +275,8 @@ enum Target {
     WindowsX86_64,
     MacOSX86_64,
     MacOSAarch64,
+    /// v3.1.0: freestanding x86-64 — no OS underneath (docs/design/V3.1.md §1).
+    FreestandingX86_64,
 }
 
 impl Target {
@@ -227,8 +286,9 @@ impl Target {
             "windows-x86_64" => Ok(Target::WindowsX86_64),
             "macos-x86_64" => Ok(Target::MacOSX86_64),
             "macos-aarch64" => Ok(Target::MacOSAarch64),
+            "freestanding-x86_64" => Ok(Target::FreestandingX86_64),
             other => Err(format!(
-                "error: unknown target '{other}' (valid targets: linux-x86_64, windows-x86_64, macos-x86_64, macos-aarch64)"
+                "error: unknown target '{other}' (valid targets: linux-x86_64, windows-x86_64, macos-x86_64, macos-aarch64, freestanding-x86_64)"
             )),
         }
     }
@@ -244,6 +304,22 @@ impl Target {
     fn is_macos_arm64(self) -> bool {
         self == Target::MacOSAarch64
     }
+
+    /// v3.1.0: freestanding x86-64 (no OS underneath).
+    fn is_freestanding(self) -> bool {
+        self == Target::FreestandingX86_64
+    }
+
+    /// The `--target` spelling (used in the manifest-mismatch error).
+    fn name(self) -> &'static str {
+        match self {
+            Target::LinuxX86_64 => "linux-x86_64",
+            Target::WindowsX86_64 => "windows-x86_64",
+            Target::MacOSX86_64 => "macos-x86_64",
+            Target::MacOSAarch64 => "macos-aarch64",
+            Target::FreestandingX86_64 => "freestanding-x86_64",
+        }
+    }
 }
 
 /// Flags that may follow the file argument, in any order.
@@ -256,6 +332,14 @@ struct Flags {
     dump_ast: bool,
     output: Option<String>,
     target: Target,
+    /// v3.1.0: true when `--target` was given explicitly (a manifest
+    /// `freestanding = true` only implies the target when it was
+    /// not given — docs/design/V3.1.md §1.1).
+    target_explicit: bool,
+    /// v3.1.0: `--boot multiboot2` (freestanding only).
+    boot: Option<String>,
+    /// v3.1.0: `--linker-script <file>` (freestanding only).
+    linker_script: Option<String>,
     /// v2.0 project mode: path to a `ferra.toml` file.
     manifest_path: Option<String>,
     /// v2.0 project mode: `-p <package>` (workspace member).
@@ -296,12 +380,36 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             "--target" => {
                 i += 1;
                 match args.get(i) {
-                    Some(t) => flags.target = Target::parse(t)?,
+                    Some(t) => {
+                        flags.target = Target::parse(t)?;
+                        flags.target_explicit = true;
+                    }
                     None => return Err("error: --target needs a value".to_string()),
                 }
             }
             other if other.starts_with("--target=") => {
                 flags.target = Target::parse(&other["--target=".len()..])?;
+                flags.target_explicit = true;
+            }
+            "--boot" => {
+                i += 1;
+                match args.get(i) {
+                    Some(b) => flags.boot = Some(b.clone()),
+                    None => return Err("error: --boot needs a value".to_string()),
+                }
+            }
+            other if other.starts_with("--boot=") => {
+                flags.boot = Some(other["--boot=".len()..].to_string());
+            }
+            "--linker-script" => {
+                i += 1;
+                match args.get(i) {
+                    Some(p) => flags.linker_script = Some(p.clone()),
+                    None => return Err("error: --linker-script needs a value".to_string()),
+                }
+            }
+            other if other.starts_with("--linker-script=") => {
+                flags.linker_script = Some(other["--linker-script=".len()..].to_string());
             }
             "--output" => {
                 i += 1;
@@ -384,8 +492,36 @@ fn codegen_error(file: &str, e: &ir::IrError) -> String {
 
 /// Lower a checked program to IR + assembly text.
 fn compile_to_asm(prog: &ast::Program, file: &str) -> Result<(ir::IrProgram, String), String> {
-    let ir_prog = ir::lower(prog).map_err(|e| codegen_error(file, &e))?;
-    let asm = codegen::emit(&ir_prog);
+    compile_to_asm_opts(prog, file, false)
+}
+
+/// v3.1.0: like `compile_to_asm`, with freestanding lowering.
+fn compile_to_asm_opts(
+    prog: &ast::Program,
+    file: &str,
+    freestanding: bool,
+) -> Result<(ir::IrProgram, String), String> {
+    let ir_prog = ir::lower_with_opts(prog, ir::LowerOpts { freestanding })
+        .map_err(|e| codegen_error(file, &e))?;
+    let asm = if freestanding {
+        codegen::emit_freestanding(
+            &ir_prog,
+            &codegen::AsmFreestandingOpts {
+                text_base: 0x100000,
+                multiboot: false,
+                heap_size: 16 * 1024 * 1024,
+                stack_size: 64 * 1024,
+                entry: if program_has_fn(prog, "main") {
+                    "_start".to_string()
+                } else {
+                    "kernel_main".to_string()
+                },
+                heap_start: None,
+            },
+        )
+    } else {
+        codegen::emit(&ir_prog)
+    };
     Ok((ir_prog, asm))
 }
 
@@ -441,6 +577,56 @@ fn ir_uses_net(prog: &ir::IrProgram) -> bool {
     })
 }
 
+/// v3.1.0: resolve the freestanding layout from `--boot` and an
+/// optional `--linker-script` (docs/design/V3.1.md §1.6). Defaults: `.text` at
+/// 0x100000, 16 MiB heap after the image, 64 KiB stack in `.bss`.
+struct FreestandingOpts {
+    text_base: u64,
+    multiboot: bool,
+    heap_size: u64,
+    stack_size: u64,
+    heap_start: Option<u64>,
+    script_entry: Option<String>,
+}
+
+fn freestanding_opts(flags: &Flags) -> Result<FreestandingOpts, String> {
+    let multiboot = match flags.boot.as_deref() {
+        None | Some("none") => false,
+        Some("multiboot2") => true,
+        Some(other) => {
+            return Err(format!(
+                "error: unknown boot method '{other}' (valid: multiboot2, none)"
+            ));
+        }
+    };
+    let mut opts = FreestandingOpts {
+        text_base: 0x100000,
+        multiboot,
+        heap_size: 16 * 1024 * 1024,
+        stack_size: 64 * 1024,
+        heap_start: None,
+        script_entry: None,
+    };
+    if let Some(path) = &flags.linker_script {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("error: cannot read linker script {path}: {e}"))?;
+        let script = linkerscript::parse_linker_script(&text)
+            .map_err(|e| format!("error: {e}"))?;
+        if let Some(addr) = script.text_addr {
+            opts.text_base = addr;
+        }
+        if let Some(size) = script.heap_size {
+            opts.heap_size = size;
+        }
+        if let Some(size) = script.stack_size {
+            opts.stack_size = size;
+        }
+        opts.heap_start = script.heap_start;
+        opts.script_entry = script.entry;
+    }
+    Ok(opts)
+}
+
 /// Build a .fer file into an executable. `file` must already have
 /// passed parsing and typechecking (see parse_and_check).
 ///
@@ -455,7 +641,28 @@ fn build_program(
     file: &str,
     flags: &Flags,
 ) -> Result<BuildResult, String> {
-    let ir_prog = ir::lower(prog).map_err(|e| codegen_error(file, &e))?;
+    // v3.1.0: freestanding-only flags are errors on hosted targets.
+    let freestanding = flags.target.is_freestanding();
+    if !freestanding {
+        if flags.boot.is_some() {
+            return Err(
+                "error: --boot is only supported for --target freestanding-x86_64".to_string(),
+            );
+        }
+        if flags.linker_script.is_some() {
+            return Err(
+                "error: --linker-script is only supported for --target freestanding-x86_64"
+                    .to_string(),
+            );
+        }
+    }
+    let fs_opts = if freestanding {
+        Some(freestanding_opts(flags)?)
+    } else {
+        None
+    };
+    let ir_prog = ir::lower_with_opts(prog, ir::LowerOpts { freestanding })
+        .map_err(|e| codegen_error(file, &e))?;
     // `std::net` (docs/design/NET.md §1) is Linux-only in v1: a program
     // that uses it must not cross-compile to Windows or macOS.
     if flags.target.is_windows() && ir_uses_net(&ir_prog) {
@@ -487,7 +694,24 @@ fn build_program(
         // file instead of ELF (see docs/design/WINDOWS-MACOS.md §2.5/§4.5 for
         // Intel, §2.6 for Apple Silicon).
         // The CodeDirectory identifier is the output file's stem.
-        let bytes = if flags.target.is_windows() {
+        let bytes = if flags.target.is_freestanding() {
+            // v3.1.0: single PT_LOAD ELF, `.bss`, generated `_start`
+            // (or `kernel_main` as the entry), bump allocator —
+            // no Linux syscall anywhere (docs/design/V3.1.md §6).
+            let o = fs_opts.as_ref().expect("freestanding opts");
+            elf::emit_freestanding(
+                &ir_prog,
+                &elf::FreestandingOpts {
+                    text_base: o.text_base,
+                    multiboot: o.multiboot,
+                    heap_size: o.heap_size,
+                    stack_size: o.stack_size,
+                    entry: o.script_entry.clone(),
+                    heap_start: o.heap_start,
+                },
+            )
+            .map_err(|e| format!("error: codegen: {e}"))?
+        } else if flags.target.is_windows() {
             elf::emit_windows(&ir_prog).map_err(|e| format!("error: codegen: {e}"))?
         } else if flags.target.is_macos_arm64() {
             let ident = output
@@ -517,11 +741,51 @@ fn build_program(
     if flags.target.is_windows() || flags.target.is_macos() {
         // The v0.1 assembly emitter is GNU `as` syntax for Linux
         // only; there is no Windows or macOS assembly path.
+        // (Freestanding IS supported: v3.1.0, see below.)
         return Err(
-            "error: --emit-asm is only supported for the linux-x86_64 target".to_string(),
+            "error: --emit-asm is only supported for the linux-x86_64 and freestanding-x86_64 targets".to_string(),
         );
     }
-    let asm = codegen::emit(&ir_prog);
+    let asm = if freestanding {
+        // v3.1.0: freestanding asm text — same runtime subset as the
+        // direct emitter, `.bss` stack, absolute `__ferra_*`
+        // symbols, optional Multiboot2 header.
+        let o = fs_opts.as_ref().expect("freestanding opts");
+        let entry = match o.script_entry.as_deref() {
+            Some("_start") => "_start".to_string(),
+            Some("kernel_main") => "kernel_main".to_string(),
+            Some(e) => {
+                return Err(format!(
+                    "error: linker script: ENTRY must be _start or kernel_main, not '{e}'"
+                ));
+            }
+            None => {
+                if program_has_fn(prog, "main") {
+                    "_start".to_string()
+                } else if program_has_fn(prog, "kernel_main") {
+                    "kernel_main".to_string()
+                } else {
+                    return Err(
+                        "error: freestanding program has no entry point: define fn main() or fn kernel_main()"
+                            .to_string(),
+                    );
+                }
+            }
+        };
+        codegen::emit_freestanding(
+            &ir_prog,
+            &codegen::AsmFreestandingOpts {
+                text_base: o.text_base,
+                multiboot: o.multiboot,
+                heap_size: o.heap_size,
+                stack_size: o.stack_size,
+                entry,
+                heap_start: o.heap_start,
+            },
+        )
+    } else {
+        codegen::emit(&ir_prog)
+    };
     // Assembly: next to the output when --emit-asm, else a temp file
     // that is removed after a successful link (kept + reported on
     // failure, for debugging).
@@ -547,6 +811,32 @@ fn build_program(
             &["-o", &obj_str, &asm_str],
             "assembling",
         )?;
+        if freestanding {
+            // v3.1.0: static link at the freestanding `.text` base
+            // with the entry symbol — no dynamic linker, no libc
+            // (there is no OS underneath).
+            let o = fs_opts.as_ref().expect("freestanding opts");
+            let entry = if program_has_fn(prog, "main")
+                && o.script_entry.as_deref() != Some("kernel_main")
+            {
+                "_start"
+            } else {
+                "kernel_main"
+            };
+            run_tool(
+                "ld",
+                &[
+                    &format!("-Ttext=0x{:x}", o.text_base),
+                    "-e",
+                    entry,
+                    "-o",
+                    &out_str,
+                    &obj_str,
+                ],
+                "linking",
+            )?;
+            return Ok(());
+        }
         // Dynamic link: `-lc` is kept for now but unused — the
         // heap runtime is the compiler's own `ferra_alloc` /
         // `ferra_free`, not libc `malloc`/`free`. The explicit
@@ -936,11 +1226,32 @@ fn load_and_check_target(
     graph: &resolve::ResolvedGraph,
     selected_norm: &str,
     spec: &TargetSpec,
+    freestanding: bool,
 ) -> Result<ast::Program, String> {
     let roots = project_roots(graph, selected_norm, spec)?;
     let prog = modules::load_project(&roots)?;
     let label = spec.root.display().to_string();
-    check_program(&prog, &label)
+    check_program_opts(&prog, &label, freestanding)
+}
+
+/// v3.1.0: apply a package's `freestanding = true` to the effective
+/// target (docs/design/V3.1.md §1.1): it implies `--target freestanding-x86_64`
+/// unless an explicit `--target` was given, in which case a
+/// mismatch is an error.
+fn effective_target(flags: &Flags, manifest: &manifest::Manifest) -> Result<Target, String> {
+    if !manifest.freestanding {
+        return Ok(flags.target);
+    }
+    if flags.target_explicit {
+        if flags.target.is_freestanding() {
+            return Ok(flags.target);
+        }
+        return Err(format!(
+            "error: ferra.toml sets freestanding = true but --target {} was given",
+            flags.target.name()
+        ));
+    }
+    Ok(Target::FreestandingX86_64)
 }
 
 /// Run a built binary, forwarding the exit code (shared with the
@@ -980,6 +1291,21 @@ fn run_one_package(
     lockfile_dir: &Path,
     graph: Option<resolve::ResolvedGraph>,
 ) -> ExitCode {
+    // v3.1.0: a freestanding package implies the freestanding
+    // target (unless `--target` was given explicitly).
+    let mut eff_flags = flags.clone();
+    match effective_target(flags, manifest) {
+        Ok(t) => eff_flags.target = t,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    }
+    let flags = &eff_flags;
+    if action == "run" && flags.target.is_freestanding() {
+        eprintln!("error: cannot run a freestanding-x86_64 binary on this host; boot it under QEMU or load it with your bootloader (see docs/design/V3.1.md §9)");
+        return ExitCode::from(2);
+    }
     if action == "run" && flags.target.is_windows() {
         eprintln!("error: cannot run a windows-x86_64 binary on this host; build it with `ferra build` and run it on Windows or under Wine");
         return ExitCode::from(2);
@@ -1007,7 +1333,7 @@ fn run_one_package(
     let specs = targets_for(manifest, for_check);
     if action == "check" {
         for spec in &specs {
-            match load_and_check_target(&graph, &selected_norm, spec) {
+            match load_and_check_target(&graph, &selected_norm, spec, flags.target.is_freestanding()) {
                 Ok(prog) => {
                     if flags.dump_ast {
                         println!("{prog:#?}");
@@ -1086,13 +1412,14 @@ fn run_one_package(
     }
     let mut built: Vec<PathBuf> = Vec::new();
     for spec in to_build {
-        let prog = match load_and_check_target(&graph, &selected_norm, spec) {
+        let prog = match load_and_check_target(&graph, &selected_norm, spec, flags.target.is_freestanding()) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("{e}");
                 return ExitCode::from(1);
             }
         };
+        warn_kernel_main(&prog, flags.target.is_freestanding());
         if flags.dump_ast {
             println!("{prog:#?}");
         }
@@ -1187,19 +1514,46 @@ fn run_project(action: &str, flags: &Flags, prog_args: &[String]) -> ExitCode {
 /// The `ferra.toml` text `ferra new` / `init` writes (§6.1 exact
 /// shape: `[package]` + `[dependencies]`; libraries add `[lib]`).
 fn new_manifest_text(name: &str, lib: bool) -> String {
+    new_manifest_text_opts(name, lib, false)
+}
+
+/// v3.1.0: `ferra new --freestanding` adds `freestanding = true` to
+/// `[package]` (docs/design/V3.1.md §1.1).
+fn new_manifest_text_opts(name: &str, lib: bool, freestanding: bool) -> String {
+    let fs = if freestanding {
+        "freestanding = true\n"
+    } else {
+        ""
+    };
     if lib {
         format!(
-            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"1\"\n\n[lib]\n\n[dependencies]\n"
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"1\"\n{fs}\n[lib]\n\n[dependencies]\n"
         )
     } else {
         format!(
-            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"1\"\n\n[dependencies]\n"
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"1\"\n{fs}\n[dependencies]\n"
         )
     }
 }
 
 fn new_main_src() -> &'static str {
     "fn main() {\n    println!(\"hello, ferra\");\n}\n"
+}
+
+/// v3.1.0: the `ferra new --freestanding` skeleton (docs/design/V3.1.md §1.7):
+/// write "hello, feros" to the COM1 serial port (0x3F8 = 1016,
+/// LSR 0x3FD = 1021, LSR bit 5 = 32 means the transmitter is
+/// empty). Ferra has no hex literals, so ports are decimal.
+/// The gated QEMU variant (tests/freestanding_hello.fer) also
+/// writes the exit code to the isa-debug-exit port (244).
+fn new_freestanding_main_src() -> &'static str {
+    "fn serial_putc(b: u8) {\n    loop {\n        let mut status: u8 = 0;\n        unsafe {\n            asm!(\"in al, dx\", in(\"dx\") 1021u16, out(\"al\") status);\n        }\n        if status & 32u8 != 0u8 {\n            break;\n        }\n    }\n    unsafe {\n        asm!(\"out dx, al\", in(\"dx\") 1016u16, in(\"al\") b);\n    }\n}\n\nfn main() {\n    let msg = \"hello, feros\";\n    let mut i = 0;\n    while i < msg.len() {\n        serial_putc(msg[i] as u8);\n        i += 1;\n    }\n    loop {}\n}\n"
+}
+
+/// v3.1.0: the default linker script, checked in as `linker.ld`
+/// next to a freestanding package (docs/design/V3.1.md §1.6).
+fn new_linker_script_text() -> &'static str {
+    "/* Default freestanding layout (docs/design/V3.1.md §1.6). */\nENTRY(_start)\n\nSECTIONS {\n  .text 0x100000 : { *(.text) }\n  .rodata : { *(.rodata) }\n  .data : { *(.data) }\n  .bss : { *(.bss) }\n}\n\n__ferra_heap_start = .;\n__ferra_heap_end = . + 16M;\n__ferra_stack_top = .;\n"
 }
 
 fn new_lib_src(name: &str) -> String {
@@ -1211,11 +1565,28 @@ fn new_lib_src(name: &str) -> String {
 /// Write a new package tree into `dir` (already created / empty).
 /// Returns the file list printed after `created package ...`.
 fn write_new_package(dir: &Path, name: &str, lib: bool) -> Result<Vec<&'static str>, String> {
+    write_new_package_opts(dir, name, lib, false)
+}
+
+/// v3.1.0: `ferra new --freestanding` scaffolds a kernel project:
+/// `freestanding = true` in the manifest, the §1.7 serial-hello
+/// `src/main.fer`, and a `linker.ld` documenting the default
+/// script. No `src/lib.fer` (a freestanding package has no lib
+/// target in v3.1.0).
+fn write_new_package_opts(
+    dir: &Path,
+    name: &str,
+    lib: bool,
+    freestanding: bool,
+) -> Result<Vec<&'static str>, String> {
     let src_dir = dir.join("src");
     fs::create_dir_all(&src_dir)
         .map_err(|e| format!("error: cannot create {}: {e}", src_dir.display()))?;
-    fs::write(dir.join("ferra.toml"), new_manifest_text(name, lib))
-        .map_err(|e| format!("error: cannot write {}: {e}", dir.join("ferra.toml").display()))?;
+    fs::write(
+        dir.join("ferra.toml"),
+        new_manifest_text_opts(name, lib, freestanding),
+    )
+    .map_err(|e| format!("error: cannot write {}: {e}", dir.join("ferra.toml").display()))?;
     fs::write(dir.join(".gitignore"), "/target
 ").map_err(|e| {
         format!("error: cannot write {}: {e}", dir.join(".gitignore").display())
@@ -1225,6 +1596,14 @@ fn write_new_package(dir: &Path, name: &str, lib: bool) -> Result<Vec<&'static s
             format!("error: cannot write {}: {e}", src_dir.join("lib.fer").display())
         })?;
         Ok(vec!["ferra.toml", "src/lib.fer"])
+    } else if freestanding {
+        fs::write(src_dir.join("main.fer"), new_freestanding_main_src()).map_err(|e| {
+            format!("error: cannot write {}: {e}", src_dir.join("main.fer").display())
+        })?;
+        fs::write(dir.join("linker.ld"), new_linker_script_text()).map_err(|e| {
+            format!("error: cannot write {}: {e}", dir.join("linker.ld").display())
+        })?;
+        Ok(vec!["ferra.toml", "src/main.fer", "linker.ld"])
     } else {
         fs::write(src_dir.join("main.fer"), new_main_src()).map_err(|e| {
             format!("error: cannot write {}: {e}", src_dir.join("main.fer").display())
@@ -1233,8 +1612,13 @@ fn write_new_package(dir: &Path, name: &str, lib: bool) -> Result<Vec<&'static s
     }
 }
 
-/// `ferra new <name> [--lib]`.
+/// `ferra new <name> [--lib] [--freestanding]`.
 fn cmd_new(name: &str, lib: bool) -> ExitCode {
+    cmd_new_opts(name, lib, false)
+}
+
+/// v3.1.0: `ferra new <name> --freestanding`.
+fn cmd_new_opts(name: &str, lib: bool, freestanding: bool) -> ExitCode {
     let manifest_path = PathBuf::from(format!("{name}/ferra.toml"));
     if let Err(e) = manifest::validate_package_name(name, &manifest_path, 2) {
         eprintln!("{e}");
@@ -1250,7 +1634,11 @@ fn cmd_new(name: &str, lib: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    match write_new_package(&dir, name, lib) {
+    if freestanding && lib {
+        eprintln!("error: --freestanding cannot be combined with --lib; a freestanding package is a kernel, not a library");
+        return ExitCode::from(2);
+    }
+    match write_new_package_opts(&dir, name, lib, freestanding) {
         Ok(files) => {
             println!("created package '{name}' at ./{name}");
             for f in files {
@@ -1652,12 +2040,14 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("new") => {
-            // `ferra new <name> [--lib]`.
+            // `ferra new <name> [--lib] [--freestanding]`.
             let mut name: Option<String> = None;
             let mut lib = false;
+            let mut freestanding = false;
             for a in &args[2..] {
                 match a.as_str() {
                     "--lib" => lib = true,
+                    "--freestanding" => freestanding = true,
                     other if other.starts_with('-') => {
                         eprintln!("error: unknown flag for 'ferra new': {other}");
                         return ExitCode::from(2);
@@ -1672,10 +2062,10 @@ fn main() -> ExitCode {
                 }
             }
             let Some(name) = name else {
-                eprintln!("error: usage: ferra new <name> [--lib]");
+                eprintln!("error: usage: ferra new <name> [--lib] [--freestanding]");
                 return ExitCode::from(2);
             };
-            return cmd_new(&name, lib);
+            return cmd_new_opts(&name, lib, freestanding);
         }
         Some("init") => {
             // `ferra init [--lib]`.
@@ -1747,6 +2137,11 @@ fn main() -> ExitCode {
                 eprintln!("error: expected a .fer file, got: {file}");
                 return ExitCode::from(2);
             }
+            if action == "run" && flags.target.is_freestanding() {
+                // A freestanding binary has no OS to run under.
+                eprintln!("error: cannot run a freestanding-x86_64 binary on this host; boot it under QEMU or load it with your bootloader (see docs/design/V3.1.md §9)");
+                return ExitCode::from(2);
+            }
             if action == "run" && flags.target.is_windows() {
                 // A Windows .exe cannot execute on this Linux host.
                 eprintln!("error: cannot run a windows-x86_64 binary on this host; build it with `ferra build` and run it on Windows or under Wine");
@@ -1762,13 +2157,14 @@ fn main() -> ExitCode {
                 eprintln!("error: cannot run a macos-x86_64 binary on this host; build it and run it on an Intel Mac");
                 return ExitCode::from(2);
             }
-            let prog = match parse_and_check(file) {
+            let prog = match parse_and_check_opts(file, flags.target.is_freestanding()) {
                 Ok(p) => p,
                 Err(msg) => {
                     eprintln!("{msg}");
                     return ExitCode::from(1);
                 }
             };
+            warn_kernel_main(&prog, flags.target.is_freestanding());
             if flags.dump_ast {
                 println!("{prog:#?}");
             }
@@ -3247,9 +3643,12 @@ mod tests {
 
     #[test]
     fn e2e_phase8_unsupported_features_fail_check() {
+        // v3.1.0: raw pointers ARE supported now (see
+        // v30_rawptr_basic_hosted); `dyn` trait objects still
+        // are not.
         check_fails_with(
-            "fn main() { let p: *const i32 = 0 as *const i32; }",
-            "raw pointers (`*const T` / `*mut T`) are not supported in v1.0",
+            "fn main() { let m: Mutex<Vec<i32>> = Mutex::new(Vec::new()); }",
+            "is not supported in v1.2",
         );
         // v1.1: `impl Trait for Type` now works (see
         // `e2e_traits`); a trait impl that omits a method still
@@ -5065,6 +5464,722 @@ mod tests {
         assert!(Target::parse("macos-aarch64").is_ok());
         assert!(Target::MacOSAarch64.is_macos_arm64());
     }
+    // ---------- v3.1.0: freestanding mode, raw pointers, inline asm,
+    // volatile, OS-free runtime (docs/design/V3.1.md §9) ----------
+
+    /// Minimal ELF64 reader for the §9.2 structural checks: entry,
+    /// program-header types, section headers (name/type/addr/size),
+    /// and the symbol table.
+    struct ElfInfo {
+        e_entry: u64,
+        e_machine: u16,
+        ph_types: Vec<u32>,
+        sections: Vec<(String, u32, u64, u64)>, // (name, type, addr, size)
+        symbols: Vec<(String, u64, u16)>,       // (name, value, shndx)
+        text_bytes: Vec<u8>,
+    }
+
+    fn parse_elf(bytes: &[u8]) -> ElfInfo {
+        let u16le = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
+        let u32le = |o: usize| {
+            u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+        };
+        let u64le = |o: usize| {
+            u64::from_le_bytes([
+                bytes[o],
+                bytes[o + 1],
+                bytes[o + 2],
+                bytes[o + 3],
+                bytes[o + 4],
+                bytes[o + 5],
+                bytes[o + 6],
+                bytes[o + 7],
+            ])
+        };
+        assert_eq!(&bytes[0..4], b"\x7fELF", "not an ELF file");
+        assert_eq!(bytes[4], 2, "not ELF64");
+        assert_eq!(bytes[5], 1, "not little-endian");
+        let e_entry = u64le(24);
+        let e_machine = u16le(18);
+        let e_phoff = u64le(32) as usize;
+        let e_shoff = u64le(40) as usize;
+        let e_phentsize = u16le(54) as usize;
+        let e_phnum = u16le(56) as usize;
+        let e_shentsize = u16le(58) as usize;
+        let e_shnum = u16le(60) as usize;
+        let e_shstrndx = u16le(62) as usize;
+        let mut ph_types = Vec::new();
+        for i in 0..e_phnum {
+            ph_types.push(u32le(e_phoff + i * e_phentsize));
+        }
+        // Section headers.
+        let mut raw_sections = Vec::new();
+        for i in 0..e_shnum {
+            let o = e_shoff + i * e_shentsize;
+            raw_sections.push((
+                u32le(o),
+                u32le(o + 4),
+                u64le(o + 16),
+                u64le(o + 32),
+                u64le(o + 24),
+                u64le(o + 40),
+            ));
+        }
+        // raw_sections entries are (name, type, addr, size, off, link).
+        let shstr_off = raw_sections[e_shstrndx].4 as usize;
+        let shstr_size = raw_sections[e_shstrndx].3 as usize;
+        let shstr = &bytes[shstr_off..shstr_off + shstr_size];
+        let name_at = |off: u32| -> String {
+            let off = off as usize;
+            let end = shstr[off..]
+                .iter()
+                .position(|b| *b == 0)
+                .unwrap_or(shstr.len() - off);
+            String::from_utf8_lossy(&shstr[off..off + end]).into_owned()
+        };
+        let mut sections = Vec::new();
+        for (name_off, ty, addr, size, _off, _link) in &raw_sections {
+            sections.push((name_at(*name_off), *ty, *addr, *size));
+        }
+        // Symbol table.
+        let mut symbols = Vec::new();
+        let mut text_bytes = Vec::new();
+        for (idx, (name, ty, _, addr)) in sections.iter().enumerate() {
+            let _ = addr;
+            if *name == ".text" {
+                let off = raw_sections[idx].4;
+                let size = raw_sections[idx].3;
+                text_bytes = bytes[off as usize..(off + size) as usize].to_vec();
+            }
+            if *ty == 2 {
+                // SHT_SYMTAB: entries are 24 bytes; the linked
+                // strtab is the section named in sh_link.
+                let link = u32le(e_shoff + idx * e_shentsize + 40) as usize;
+                let str_off = raw_sections[link].4 as usize;
+                let str_size = raw_sections[link].3 as usize;
+                let strtab = &bytes[str_off..str_off + str_size];
+                let off = raw_sections[idx].4;
+                let size = raw_sections[idx].3;
+                let count = (size / 24) as usize;
+                for i in 0..count {
+                    let o = off as usize + i * 24;
+                    let name_off = u32le(o) as usize;
+                    let end = strtab[name_off..]
+                        .iter()
+                        .position(|b| *b == 0)
+                        .unwrap_or(strtab.len() - name_off);
+                    let sym_name =
+                        String::from_utf8_lossy(&strtab[name_off..name_off + end])
+                            .into_owned();
+                    symbols.push((sym_name, u64le(o + 8), u16le(o + 6)));
+                }
+            }
+        }
+        ElfInfo {
+            e_entry,
+            e_machine,
+            ph_types,
+            sections,
+            symbols,
+            text_bytes,
+        }
+    }
+
+    impl ElfInfo {
+        fn section(&self, name: &str) -> &(String, u32, u64, u64) {
+            self.sections
+                .iter()
+                .find(|(n, _, _, _)| n == name)
+                .unwrap_or_else(|| panic!("missing section {name}"))
+        }
+
+        fn symbol(&self, name: &str) -> u64 {
+            self.symbols
+                .iter()
+                .find(|(n, _, _)| n == name)
+                .map(|(_, v, _)| *v)
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+        }
+    }
+
+    /// Build a freestanding fixture and return the ELF bytes.
+    /// `emit_asm` selects the `--emit-asm` emitter; `boot` selects
+    /// `--boot multiboot2` (None = no boot method).
+    fn build_freestanding(fer_file: &str, emit_asm: bool, boot: bool) -> Vec<u8> {
+        let prog = parse_and_check_opts(fer_file, true).unwrap();
+        let mut flags = Flags::default();
+        flags.target = Target::FreestandingX86_64;
+        flags.emit_asm = emit_asm;
+        if boot {
+            flags.boot = Some("multiboot2".to_string());
+        }
+        static FS_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = FS_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = env::temp_dir().join(format!("ferra-fs-{}-{n}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let out_path = dir.join("prog.elf");
+        flags.output = Some(out_path.to_string_lossy().into_owned());
+        let built = build_program(&prog, fer_file, &flags).unwrap();
+        let bytes = fs::read(&built.output).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        bytes
+    }
+
+    /// The §9.2 structural checks shared by both emitters.
+    fn assert_freestanding_elf(bytes: &[u8], entry_name: &str, multiboot: bool) {
+        let elf = parse_elf(bytes);
+        assert_eq!(elf.e_machine, 62, "e_machine must be x86-64");
+        // One PT_LOAD, no INTERP (2), no dynamic segment (2 is
+        // PT_DYNAMIC; PT_INTERP is 3).
+        assert!(
+            elf.ph_types.iter().all(|t| *t != 2 && *t != 3),
+            "freestanding ELF must have no dynamic section or INTERP: {:?}",
+            elf.ph_types
+        );
+        assert!(
+            elf.ph_types.contains(&1),
+            "freestanding ELF must have a PT_LOAD segment"
+        );
+        let entry = elf.symbol(entry_name);
+        assert_eq!(elf.e_entry, entry, "e_entry must equal {entry_name}");
+        assert_eq!(elf.section(".text").2, 0x100000, ".text at 0x100000");
+        assert_eq!(elf.section(".bss").1, 8, ".bss must be SHT_NOBITS");
+        assert!(elf.section(".bss").3 >= 64 * 1024, ".bss holds the 64 KiB stack");
+        for sym in [
+            "__ferra_heap_start",
+            "__ferra_heap_end",
+            "__ferra_stack_top",
+            "__ferra_boot_info",
+            "__ferra_panic_info",
+        ] {
+            elf.symbol(sym);
+        }
+        let heap_start = elf.symbol("__ferra_heap_start");
+        let heap_end = elf.symbol("__ferra_heap_end");
+        assert_eq!(
+            heap_end - heap_start,
+            16 * 1024 * 1024,
+            "default heap is 16 MiB"
+        );
+        assert_eq!(
+            elf.symbol("__ferra_stack_top"),
+            heap_start,
+            "stack top == heap start (default layout)"
+        );
+        // No Linux syscall anywhere in .text.
+        assert!(
+            !elf.text_bytes
+                .windows(2)
+                .any(|w| w == [0x0f, 0x05]),
+            ".text contains a `syscall` opcode"
+        );
+        assert!(
+            !elf.text_bytes.windows(2).any(|w| w == [0xcd, 0x80]),
+            ".text contains `int 0x80`"
+        );
+        if multiboot {
+            // The Multiboot2 header is the first 60 bytes of .text.
+            let h = &elf.text_bytes[..60];
+            let u32le = |o: usize| {
+                u32::from_le_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]])
+            };
+            assert_eq!(u32le(0), 0xE85250D6, "multiboot magic");
+            assert_eq!(u32le(4), 0, "multiboot arch");
+            assert_eq!(u32le(8), 60, "multiboot header length");
+            let sum = u32le(0)
+                .wrapping_add(u32le(4))
+                .wrapping_add(u32le(8))
+                .wrapping_add(u32le(12));
+            assert_eq!(sum, 0, "multiboot checksum must sum to zero");
+            assert_eq!(u32le(16), 2, "address tag type");
+            assert_eq!(u32le(20), 24, "address tag size");
+            assert_eq!(u32le(24), 0x100000, "header_addr");
+            assert_eq!(u32le(40), 3, "entry tag type");
+            assert_eq!(u32le(44), 12, "entry tag size");
+            assert_eq!(u32le(48), entry as u32, "entry tag points at the entry");
+            assert_eq!(u32le(52), 0, "end tag type");
+            assert_eq!(u32le(56), 8, "end tag size");
+        }
+    }
+
+    /// `ferra check` on a source string, expecting an error
+    /// containing `needle` (hosted mode unless `freestanding`).
+    fn check_src_err(src: &str, needle: &str, freestanding: bool) {
+        let prog = parser::parse(src).unwrap();
+        let prog = expand::expand_program(&prog).unwrap();
+        match typecheck::check_with_info_opts(&prog, freestanding) {
+            Ok(_) => panic!("expected an error containing {needle:?}, got Ok"),
+            Err(e) => assert!(
+                e.message.contains(needle),
+                "expected error containing {needle:?}, got {:?}",
+                e.message
+            ),
+        }
+    }
+
+    #[test]
+    fn v30_target_parses() {
+        assert_eq!(
+            Target::parse("freestanding-x86_64").unwrap(),
+            Target::FreestandingX86_64
+        );
+        assert!(Target::FreestandingX86_64.is_freestanding());
+        assert!(!Target::LinuxX86_64.is_freestanding());
+        assert!(Target::parse("bogus").unwrap_err().contains("freestanding-x86_64"));
+    }
+
+    #[test]
+    fn v30_linker_script_parses_and_rejects() {
+        let s = linkerscript::parse_linker_script(
+            "ENTRY(kernel_main)\nSECTIONS {\n  .text 0x200000 : { *(.text) }\n  .rodata : { *(.rodata) }\n  .data : { *(.data) }\n  .bss : { *(.bss) }\n}\n__ferra_heap_start = .;\n__ferra_heap_end = . + 8M;\n__ferra_stack_top = . + 32K;\n",
+        )
+        .unwrap();
+        assert_eq!(s.entry.as_deref(), Some("kernel_main"));
+        assert_eq!(s.text_addr, Some(0x200000));
+        assert_eq!(s.heap_size, Some(8 * 1024 * 1024));
+        assert_eq!(s.stack_size, Some(32 * 1024));
+        assert!(linkerscript::parse_linker_script("MEMORY { }").is_err());
+        assert!(linkerscript::parse_linker_script("KEEP(*)").is_err());
+        assert!(linkerscript::parse_linker_script("__foo = .;").is_err());
+    }
+
+    #[test]
+    fn v30_freestanding_hello_direct() {
+        let bytes = build_freestanding("tests/freestanding_hello.fer", false, true);
+        assert_freestanding_elf(&bytes, "_start", true);
+        // The bytes after `call main` in `_start` are the halt
+        // loop `hlt; jmp .` (F4 EB FE), and `_start` itself starts
+        // at .text + 60 (after the Multiboot2 header).
+        let elf = parse_elf(&bytes);
+        // `_start` is at .text + 60 (after the Multiboot2 header):
+        // it saves %rbx to `__ferra_boot_info` (`mov %rbx,
+        // disp32(%rip)` = 48 89 1d), and the bytes after `call
+        // main` are the halt loop `hlt; jmp .` (F4 EB FE).
+        let start = &elf.text_bytes[60..];
+        assert_eq!(&start[..3], &[0x48, 0x89, 0x1d], "_start saves %rbx first");
+        assert!(
+            elf.text_bytes
+                .windows(3)
+                .any(|w| w == [0xF4, 0xEB, 0xFE]),
+            "_start must end in the hlt loop (F4 EB FE)"
+        );
+    }
+
+    #[test]
+    fn v30_freestanding_hello_asm() {
+        let bytes = build_freestanding("tests/freestanding_hello.fer", true, true);
+        assert_freestanding_elf(&bytes, "_start", true);
+    }
+
+    #[test]
+    fn v30_freestanding_vga_direct() {
+        let bytes = build_freestanding("tests/freestanding_vga.fer", false, true);
+        assert_freestanding_elf(&bytes, "_start", true);
+    }
+
+    #[test]
+    fn v30_freestanding_heap_direct() {
+        let bytes = build_freestanding("tests/freestanding_heap.fer", false, false);
+        assert_freestanding_elf(&bytes, "_start", false);
+        // The bump allocator's bounds compare: `ferra_alloc`
+        // loads `__ferra_heap_end` with `movabs` (48 B8 <le64>)
+        // and compares against the new cursor.
+        let elf = parse_elf(&bytes);
+        let heap_end = elf.symbol("__ferra_heap_end");
+        let mut pat = vec![0x48, 0xBA];
+        pat.extend_from_slice(&heap_end.to_le_bytes());
+        assert!(
+            elf.text_bytes
+                .windows(pat.len())
+                .any(|w| w == pat.as_slice()),
+            "bump allocator must compare against __ferra_heap_end (0x{heap_end:x})"
+        );
+    }
+
+    #[test]
+    fn v30_freestanding_heap_asm() {
+        let bytes = build_freestanding("tests/freestanding_heap.fer", true, false);
+        assert_freestanding_elf(&bytes, "_start", false);
+    }
+
+    #[test]
+    fn v30_freestanding_kernel_main_entry() {
+        let src = "fn kernel_main() {\n    loop {}\n}\n";
+        let prog = parser::parse(src).unwrap();
+        let prog = expand::expand_program(&prog).unwrap();
+        let prog = typecheck::check_with_info_opts(&prog, true).unwrap();
+        let _ = prog;
+        // Build it through the fixture path (temp file).
+        let dir = env::temp_dir().join(format!("ferra-km-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("km.fer");
+        fs::write(&path, src).unwrap();
+        let bytes = build_freestanding(&path.to_string_lossy(), false, false);
+        let elf = parse_elf(&bytes);
+        assert_eq!(elf.e_entry, elf.symbol("kernel_main"));
+        // No `_start` symbol at all for a kernel_main program.
+        assert!(elf.symbols.iter().all(|(n, _, _)| n != "_start"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v30_rawptr_basic_hosted() {
+        let (stdout, stderr, code) = build_and_run_fixture("tests/rawptr_basic.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "7\n7\nfalse\ntrue\n7\n99\n0\n20\n22136\n",
+            "rawptr_basic output"
+        );
+    }
+
+    #[test]
+    fn v30_volatile_basic_hosted() {
+        let (stdout, stderr, code) = build_and_run_fixture("tests/volatile_basic.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "22136\n22136\n");
+        // §4.2 rule 1: two `write_volatile` calls with the same
+        // value lower to two distinct volatile stores (IR level;
+        // the emitters turn each into exactly one `mov`).
+        let prog = parse_and_check("tests/volatile_basic.fer").unwrap();
+        let ir_prog = ir::lower(&prog).unwrap();
+        let volatile_stores = ir_prog
+            .fns
+            .iter()
+            .flat_map(|f| f.instrs.iter())
+            .filter(|i| matches!(i, ir::IrInstr::VolatileStore { .. }))
+            .count();
+        assert_eq!(volatile_stores, 2, "two volatile stores must survive lowering");
+    }
+
+    #[test]
+    fn v30_asm_basic_hosted() {
+        for emit_asm in [false, true] {
+            let mut flags = Flags::default();
+            flags.emit_asm = emit_asm;
+            let (stdout, stderr, code) =
+                build_and_run_fixture_flags("tests/asm_basic.fer", flags);
+            assert_eq!(code, 0, "emit_asm={emit_asm} stderr: {stderr}");
+            assert_eq!(stdout, "42\n5\n30\ndone\n", "emit_asm={emit_asm}");
+        }
+    }
+
+    #[test]
+    fn v30_heap_dual_build_hosted() {
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/freestanding_heap_hosted.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "619500\n");
+    }
+
+    #[test]
+    fn v30_negative_fixtures() {
+        // (fixture, freestanding?, expected error substring)
+        let cases: &[(&str, bool, &str)] = &[
+            ("tests/rawptr_neg_deref.fer", false, "dereferencing a raw pointer requires an unsafe block"),
+            ("tests/rawptr_neg_cast.fer", false, "cannot cast `&T` to a raw pointer; use `&raw const x`"),
+            ("tests/rawptr_neg_safe_return.fer", false, "safe function returns a borrow derived from a raw pointer; mark the function unsafe fn"),
+            ("tests/rawptr_neg_spawn.fer", false, "is not Send"),
+            ("tests/rawptr_neg_moveout.fer", false, "cannot move out of a raw pointer"),
+            ("tests/volatile_neg_mix.fer", false, "accessed both volatile and non-volatile"),
+            ("tests/asm_neg_outside_unsafe.fer", false, "inline asm requires an unsafe block"),
+            ("tests/asm_neg_option.fer", false, "unknown asm! option 'fast'"),
+            ("tests/asm_neg_dupreg.fer", false, "uses register 'rax' for two operands"),
+            ("tests/asm_neg_rsp.fer", false, "may not use rsp or rip as an operand register"),
+            ("tests/freestanding_neg_println.fer", true, "println! is not available in freestanding mode"),
+            ("tests/freestanding_neg_fs.fer", true, "std::fs is not available in freestanding mode"),
+            ("tests/freestanding_neg_net.fer", true, "std::net is not available in freestanding mode"),
+            ("tests/freestanding_neg_spawn.fer", true, "std::thread / Mutex is not available in freestanding mode"),
+            ("tests/freestanding_neg_main_i32.fer", true, "freestanding main must return ()"),
+            ("tests/freestanding_neg_both_entries.fer", true, "defines both main and kernel_main"),
+        ];
+        for (file, freestanding, needle) in cases {
+            let err = parse_and_check_opts(file, *freestanding)
+                .map(|_| String::new())
+                .unwrap_err();
+            assert!(
+                err.contains(needle),
+                "{file}: expected error containing {needle:?}, got {err:?}"
+            );
+        }
+        // The unknown-instruction case only fails at codegen
+        // (the direct emitter's whitelist).
+        let prog = parse_and_check("tests/asm_neg_instr.fer").unwrap();
+        let mut flags = Flags::default();
+        flags.output = Some(
+            env::temp_dir()
+                .join("ferra-asm-neg-instr")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let err = build_program(&prog, "tests/asm_neg_instr.fer", &flags).unwrap_err();
+        assert!(
+            err.contains("instruction 'vmovdqa' is not supported by the direct emitter"),
+            "asm_neg_instr: got {err:?}"
+        );
+    }
+
+    #[test]
+    fn v30_unsafe_fn_rules() {
+        // Calling an `unsafe fn` outside `unsafe` is an error.
+        check_src_err(
+            "unsafe fn poke(p: *mut i32) { unsafe { *p = 1; } }\nfn main() {\n    let mut x: i32 = 0;\n    let p: *mut i32 = unsafe { &raw mut x };\n    poke(p);\n}\n",
+            "call to unsafe function 'poke' requires an unsafe block",
+            false,
+        );
+        // Inside `unsafe` it typechecks.
+        let src = "unsafe fn poke(p: *mut i32) { unsafe { *p = 1; } }\nfn main() {\n    let mut x: i32 = 0;\n    let p: *mut i32 = unsafe { &raw mut x };\n    unsafe { poke(p); }\n    println!(\"{}\", x);\n}\n";
+        let prog = parser::parse(src).unwrap();
+        let prog = expand::expand_program(&prog).unwrap();
+        typecheck::check_with_info_opts(&prog, false).unwrap();
+        // An `unsafe fn` trait method needs `unsafe` too.
+        check_src_err(
+            "trait Poke { unsafe fn poke(&mut self); }\nstruct S { x: i32 }\nimpl Poke for S { unsafe fn poke(&mut self) { self.x = 1; } }\nfn main() {\n    let mut s = S { x: 0 };\n    s.poke();\n}\n",
+            "call to unsafe function 'poke' requires an unsafe block",
+            false,
+        );
+    }
+
+    #[test]
+    fn v30_ferra_boot_info_hosted_is_error() {
+        check_src_err(
+            "fn main() {\n    let b = ferra_boot_info();\n    println!(\"{}\", b);\n}\n",
+            "ferra_boot_info is only available in freestanding mode",
+            false,
+        );
+        // Freestanding: it typechecks and builds.
+        let src = "fn main() {\n    let b = ferra_boot_info();\n    let _ = b;\n    loop {}\n}\n";
+        let prog = parser::parse(src).unwrap();
+        let prog = expand::expand_program(&prog).unwrap();
+        typecheck::check_with_info_opts(&prog, true).unwrap();
+    }
+
+    #[test]
+    fn v30_bump_allocator_simulation() {
+        // §9.2: a hosted simulation of the freestanding bump
+        // algorithm — the same arithmetic the emitters emit
+        // (`align_up(size + 8, 8)`, bounds compare, `[ptr]` size
+        // header, `ptr + 8` returned).
+        struct Bump {
+            cur: usize,
+            end: usize,
+            heap: Vec<u8>,
+        }
+        impl Bump {
+            fn alloc(&mut self, size: usize) -> Option<usize> {
+                let total = (size + 8 + 7) & !7;
+                if self.cur + total > self.end {
+                    return None;
+                }
+                let base = self.cur;
+                self.cur += total;
+                self.heap[base..base + 8]
+                    .copy_from_slice(&(total as u64).to_le_bytes());
+                Some(base + 8)
+            }
+        }
+        let mut b = Bump {
+            cur: 0,
+            end: 16 * 1024 * 1024,
+            heap: vec![0; 16 * 1024 * 1024],
+        };
+        let mut ptrs = Vec::new();
+        for _ in 0..10_000 {
+            ptrs.push(b.alloc(12 + 8).unwrap());
+        }
+        assert_eq!(ptrs[0], 8);
+        // 10,000 strings of 20 payload bytes: each block is
+        // align_up(20 + 8, 8) = 32 bytes.
+        assert_eq!(b.cur, 10_000 * 32);
+        assert!(b.alloc(16 * 1024 * 1024).is_none(), "OOM past the heap end");
+        assert!(b.alloc(8).is_some(), "a small alloc still fits");
+    }
+
+    #[test]
+    fn v30_manifest_freestanding_target() {
+        let dir = env::temp_dir().join(format!("ferra-man-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(
+            dir.join("ferra.toml"),
+            "[package]\nname = \"kern\"\nversion = \"0.1.0\"\nedition = \"1\"\nfreestanding = true\n\n[dependencies]\n",
+        )
+        .unwrap();
+        let mut m = manifest::parse_manifest_file(&dir.join("ferra.toml")).unwrap();
+        let mut flags = Flags::default();
+        // Implied when no explicit --target was given.
+        assert_eq!(
+            effective_target(&flags, &m).unwrap(),
+            Target::FreestandingX86_64
+        );
+        // Mismatch with an explicit hosted target is an error.
+        flags.target = Target::LinuxX86_64;
+        flags.target_explicit = true;
+        let err = effective_target(&flags, &m).unwrap_err();
+        assert!(
+            err.contains("ferra.toml sets freestanding = true but --target linux-x86_64 was given"),
+            "got {err:?}"
+        );
+        // Explicit freestanding is fine.
+        flags.target = Target::FreestandingX86_64;
+        assert_eq!(
+            effective_target(&flags, &m).unwrap(),
+            Target::FreestandingX86_64
+        );
+        // Hosted packages are unaffected.
+        m.freestanding = false;
+        flags.target = Target::LinuxX86_64;
+        assert_eq!(effective_target(&flags, &m).unwrap(), Target::LinuxX86_64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v30_freestanding_cannot_depend_on_hosted() {
+        let base = env::temp_dir().join(format!("ferra-v30-dep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for (rel, src) in &[
+                (
+                    "kern/ferra.toml",
+                    "[package]\nname = \"kern\"\nversion = \"0.1.0\"\nedition = \"1\"\nfreestanding = true\n\n[dependencies]\ntext-utils = { path = \"../text-utils\", version = \"^0.1.0\" }\n",
+                ),
+                ("kern/src/main.fer", "fn main() {\n    loop {}\n}\n"),
+                (
+                    "text-utils/ferra.toml",
+                    "[package]\nname = \"text-utils\"\nversion = \"0.1.0\"\nedition = \"1\"\n\n[lib]\n\n[dependencies]\n",
+                ),
+                (
+                    "text-utils/src/lib.fer",
+                    "pub fn double(x: i32) -> i32 { x * 2 }\n",
+                ),
+            ] {
+                let p = base.join(rel);
+                let _ = fs::create_dir_all(p.parent().unwrap());
+                fs::write(p, src).unwrap();
+            }
+        let manifest =
+            manifest::parse_manifest_file(&base.join("kern/ferra.toml")).unwrap();
+        let err = resolve_and_lock(&manifest.path, &base.join("kern"), false).unwrap_err();
+        assert!(
+            err.contains("freestanding package 'kern' cannot depend on hosted package 'text-utils'"),
+            "got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v30_new_freestanding_scaffold() {
+        let base = env::temp_dir().join(format!("ferra-v30-new-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::create_dir_all(&base);
+        let dir = base.join("kern");
+        let files = write_new_package_opts(&dir, "kern", false, true).unwrap();
+        assert_eq!(files, vec!["ferra.toml", "src/main.fer", "linker.ld"]);
+        let manifest = fs::read_to_string(dir.join("ferra.toml")).unwrap();
+        assert!(manifest.contains("freestanding = true"), "{manifest}");
+        let main_src = fs::read_to_string(dir.join("src/main.fer")).unwrap();
+        assert!(main_src.contains("hello, feros"), "{main_src}");
+        assert!(main_src.contains("asm!"), "{main_src}");
+        // The scaffolded kernel checks as a freestanding program.
+        let prog = parse_and_check_opts(&dir.join("src/main.fer").to_string_lossy(), true)
+            .unwrap();
+        assert!(program_has_fn(&prog, "main"));
+        // And the checked-in linker script parses.
+        let script = fs::read_to_string(dir.join("linker.ld")).unwrap();
+        let parsed = linkerscript::parse_linker_script(&script).unwrap();
+        assert_eq!(parsed.entry.as_deref(), Some("_start"));
+        assert_eq!(parsed.text_addr, Some(0x100000));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v30_linker_script_text_base() {
+        // A script placing .text at 0x200000 is honoured.
+        let dir = env::temp_dir().join(format!("ferra-ld-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let script_path = dir.join("linker.ld");
+        fs::write(
+            &script_path,
+            "ENTRY(_start)\nSECTIONS {\n  .text 0x200000 : { *(.text) }\n  .rodata : { *(.rodata) }\n  .data : { *(.data) }\n  .bss : { *(.bss) }\n}\n__ferra_heap_start = .;\n__ferra_heap_end = . + 16M;\n__ferra_stack_top = .;\n",
+        )
+        .unwrap();
+        let prog = parse_and_check_opts("tests/freestanding_hello.fer", true).unwrap();
+        let mut flags = Flags::default();
+        flags.target = Target::FreestandingX86_64;
+        flags.boot = Some("multiboot2".to_string());
+        flags.linker_script = Some(script_path.to_string_lossy().into_owned());
+        flags.output = Some(dir.join("prog.elf").to_string_lossy().into_owned());
+        let built = build_program(&prog, "tests/freestanding_hello.fer", &flags).unwrap();
+        let elf = parse_elf(&fs::read(&built.output).unwrap());
+        assert_eq!(elf.section(".text").2, 0x200000);
+        assert_eq!(elf.e_entry, elf.symbol("_start"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v30_asm_whitelist_encoders() {
+        // One test per instruction family in the §5.5 whitelist
+        // (direct emitter): each of these must assemble into a
+        // hosted binary that runs and prints the expected value.
+        let cases: &[(&str, &str)] = &[
+            ("mov", "42"),
+            ("add", "47"),
+            ("sub", "37"),
+            ("imul", "84"),
+            ("and", "40"),
+            ("or", "43"),
+            ("xor", "0"),
+            ("shl", "84"),
+            ("shr", "10"),
+            ("not", "-43"),
+            ("neg", "-42"),
+            ("inc", "43"),
+            ("dec", "41"),
+            ("test", "7"),
+            ("cmp", "9"),
+            ("lea", "42"),
+            ("xchg", "0"),
+            ("push", "42"),
+            ("movzbq", "42"),
+            ("movsbq", "-1"),
+        ];
+        for (mnemonic, expected) in cases {
+            let src = match *mnemonic {
+                "mov" => "fn main() { let mut x: i32 = 0; unsafe { asm!(\"mov {0}, {1}\", out(reg) x, in(reg) 42); } println!(\"{}\", x); }\n",
+                "add" => "fn main() { let mut x: i32 = 42; unsafe { asm!(\"add {0}, {1}\", inout(reg) x, in(reg) 5); } println!(\"{}\", x); }\n",
+                "sub" => "fn main() { let mut x: i32 = 42; unsafe { asm!(\"sub {0}, {1}\", inout(reg) x, in(reg) 5); } println!(\"{}\", x); }\n",
+                "imul" => "fn main() { let mut x: i32 = 42; unsafe { asm!(\"imul {0}, {1}\", inout(reg) x, in(reg) 2); } println!(\"{}\", x); }\n",
+                "and" => "fn main() { let mut x: i32 = 42; unsafe { asm!(\"and {0}, {1}\", inout(reg) x, in(reg) 40); } println!(\"{}\", x); }\n",
+                "or" => "fn main() { let mut x: i32 = 42; unsafe { asm!(\"or {0}, {1}\", inout(reg) x, in(reg) 1); } println!(\"{}\", x); }\n",
+                "xor" => "fn main() { let mut x: i32 = 42; unsafe { asm!(\"xor {0}, {1}\", inout(reg) x, in(reg) 42); } println!(\"{}\", x); }\n",
+                "shl" => "fn main() { let mut x: i32 = 42; unsafe { asm!(\"shl {0}, {1}\", inout(reg) x, const(1)); } println!(\"{}\", x); }\n",
+                "shr" => "fn main() { let mut x: i32 = 42; unsafe { asm!(\"shr {0}, {1}\", inout(reg) x, const(2)); } println!(\"{}\", x); }\n",
+                "not" => "fn main() { let mut x: i32 = 42; unsafe { asm!(\"not {0}\", inout(reg) x); } println!(\"{}\", x); }\n",
+                "neg" => "fn main() { let mut x: i32 = 42; unsafe { asm!(\"neg {0}\", inout(reg) x); } println!(\"{}\", x); }\n",
+                "inc" => "fn main() { let mut x: i32 = 42; unsafe { asm!(\"inc {0}\", inout(reg) x); } println!(\"{}\", x); }\n",
+                "dec" => "fn main() { let mut x: i32 = 42; unsafe { asm!(\"dec {0}\", inout(reg) x); } println!(\"{}\", x); }\n",
+                "test" => "fn main() { let mut x: i32 = 0; let a: i32 = 42; unsafe { asm!(\"test {0}, {0}\\njz 1f\\nmov {1}, {2}\\njmp 2f\\n1:\\nmov {1}, {3}\\n2:\", in(reg) a, out(reg) x, in(reg) 7, in(reg) 9); } println!(\"{}\", x); }\n",
+                "cmp" => "fn main() { let mut x: i32 = 0; let a: i32 = 42; let b: i32 = 42; unsafe { asm!(\"cmp {0}, {1}\\nje 1f\\nmov {2}, {3}\\njmp 2f\\n1:\\nmov {2}, {4}\\n2:\", in(reg) a, in(reg) b, out(reg) x, in(reg) 7, in(reg) 9); } println!(\"{}\", x); }\n",
+                "lea" => "fn main() { let mut x: i32 = 0; unsafe { asm!(\"lea {0}, [{1}]\", out(reg) x, in(reg) 42); } println!(\"{}\", x); }\n",
+                "xchg" => "fn main() { let mut x: i32 = 42; let mut y: i32 = 0; unsafe { asm!(\"xchg {0}, {1}\", inout(reg) x, inout(reg) y); } println!(\"{}\", x); }\n",
+                "push" => "fn main() { let mut x: i32 = 0; unsafe { asm!(\"push {0}\", in(reg) 42); asm!(\"pop {0}\", out(reg) x); } println!(\"{}\", x); }\n",
+                // `movzbq`/`movsbq` need an 8-bit source register:
+                // the input arrives in %rax (named operand), and the
+                // template names its low byte `al` directly.
+                "movzbq" => "fn main() { let mut x: i32 = 0; let a: u8 = 42u8; unsafe { asm!(\"movzbq {0}, al\", out(reg) x, in(\"rax\") a); } println!(\"{}\", x); }\n",
+                "movsbq" => "fn main() { let mut x: i32 = 0; let a: i8 = -1i8; unsafe { asm!(\"movsbq {0}, al\", out(reg) x, in(\"rax\") a); } println!(\"{}\", x); }\n",
+                _ => unreachable!(),
+            };
+            let dir = env::temp_dir().join(format!("ferra-asm-{mnemonic}-{}", std::process::id()));
+            let _ = fs::create_dir_all(&dir);
+            let path = dir.join("t.fer");
+            fs::write(&path, src).unwrap();
+            let (stdout, stderr, code) =
+                build_and_run_fixture(&path.to_string_lossy());
+            assert_eq!(code, 0, "{mnemonic}: stderr: {stderr}");
+            assert_eq!(stdout, format!("{expected}\n"), "{mnemonic}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
 }
 
 #[cfg(test)]
@@ -5130,7 +6245,12 @@ mod project_tests {
             .iter()
             .find(|s| s.name == target_name)
             .unwrap_or_else(|| panic!("no target {target_name}"));
-        load_and_check_target(&graph, &manifest.normalized_name(), spec)
+        load_and_check_target(
+            &graph,
+            &manifest.normalized_name(),
+            spec,
+            manifest.freestanding,
+        )
     }
 
     const T1: &[(&str, &str)] = &[

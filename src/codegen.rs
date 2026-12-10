@@ -90,10 +90,10 @@ pub fn emit(prog: &IrProgram) -> String {
     writeln!(out).unwrap();
 
     for f in &prog.fns {
-        emit_fn(&mut out, prog, f);
+        emit_fn(&mut out, prog, f, false);
     }
 
-    emit_runtime(&mut out);
+    emit_runtime(&mut out, false);
 
     // Read-only data: interned strings, then small constants.
     writeln!(out, "    .section .rodata").unwrap();
@@ -239,6 +239,165 @@ pub fn emit(prog: &IrProgram) -> String {
     out
 }
 
+/// v3.1.0: freestanding `--emit-asm` output (docs/design/V3.1.md §6, §9.2).
+///
+/// The same program as `emit`, but with no Linux underneath: the
+/// generated `_start` sets the stack and halts after `main` returns,
+/// the runtime is the freestanding subset (`emit_runtime(out, true)` —
+/// bump allocator, halt panics, no `syscall` text anywhere except
+/// inside a programmer-written `asm!` block), and the file carries
+/// the `.data` runtime state, a `.bss` stack reservation, and the
+/// absolute `__ferra_*` symbols. Link with e.g.
+/// `ld -Ttext=0x100000 -e _start -o out.elf out.s`.
+/// `main.rs` assembles and links this output; the structural checks
+/// of §9.2 then run against the produced ELF.
+pub struct AsmFreestandingOpts {
+    pub text_base: u64,
+    pub multiboot: bool,
+    pub heap_size: u64,
+    pub stack_size: u64,
+    /// `"_start"` (program defines `main`) or `"kernel_main"`.
+    pub entry: String,
+    /// `__ferra_heap_start = <addr>` from a linker script, if any
+    /// (default: the end of the `.bss` stack reservation).
+    pub heap_start: Option<u64>,
+}
+
+pub fn emit_freestanding(prog: &IrProgram, opts: &AsmFreestandingOpts) -> String {
+    let mut out = String::new();
+    writeln!(out, "    # Ferra v3.1.0 codegen (freestanding) — x86-64, GNU as").unwrap();
+    writeln!(out, "    .text").unwrap();
+    if opts.multiboot {
+        // Multiboot2 header: 60 bytes at the start of `.text`
+        // (docs/design/V3.1.md §1.6 — the design says "first 32 bytes" for the
+        // fixed part; the full header with the address, entry and
+        // end tags is 60 bytes).
+        writeln!(out, "__ferra_mb_header:").unwrap();
+        writeln!(out, "    .long 0xE85250D6").unwrap();
+        writeln!(out, "    .long 0").unwrap();
+        writeln!(out, "    .long 60").unwrap();
+        writeln!(out, "    .long -(0xE85250D6 + 60)").unwrap();
+        writeln!(out, "    .word 2").unwrap();
+        writeln!(out, "    .word 0").unwrap();
+        writeln!(out, "    .long 24").unwrap();
+        writeln!(out, "    .long __ferra_mb_header").unwrap();
+        writeln!(out, "    .long __ferra_mb_header").unwrap();
+        writeln!(out, "    .long __ferra_load_end").unwrap();
+        writeln!(out, "    .long __ferra_bss_end").unwrap();
+        writeln!(out, "    .word 3").unwrap();
+        writeln!(out, "    .word 0").unwrap();
+        writeln!(out, "    .long 12").unwrap();
+        writeln!(out, "    .long {}", opts.entry).unwrap();
+        writeln!(out, "    .word 0").unwrap();
+        writeln!(out, "    .word 0").unwrap();
+        writeln!(out, "    .long 8").unwrap();
+    }
+    if opts.entry == "_start" {
+        writeln!(out, "    .globl _start").unwrap();
+        writeln!(out, "_start:").unwrap();
+        if opts.multiboot {
+            // F0 stub contract (docs/design/V3.1.md §6.2): the Multiboot2
+            // info pointer arrives in %rbx.
+            writeln!(out, "    mov %rbx, __ferra_boot_info(%rip)").unwrap();
+        } else {
+            writeln!(out, "    movq $0, __ferra_boot_info(%rip)").unwrap();
+        }
+        writeln!(out, "    mov $__ferra_stack_top, %rsp").unwrap();
+        writeln!(out, "    cld").unwrap();
+        writeln!(out, "    call main").unwrap();
+        writeln!(out, ".Lferra_halt_start:").unwrap();
+        writeln!(out, "    hlt").unwrap();
+        writeln!(out, "    jmp .Lferra_halt_start").unwrap();
+        writeln!(out).unwrap();
+    }
+    // (kernel_main programs get no generated `_start` — the
+    // bootloader jumps straight to `kernel_main`.)
+
+    for f in &prog.fns {
+        emit_fn(&mut out, prog, f, true);
+    }
+
+    emit_runtime(&mut out, true);
+
+    // Read-only data: interned strings, then the panic-message
+    // literals the freestanding panic helpers reference. (The
+    // hosted-only `Err` payloads are omitted — their helpers are
+    // not emitted in freestanding mode.)
+    writeln!(out, "    .section .rodata").unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    for s in &prog.strings {
+        writeln!(out, "    .balign 8").unwrap();
+        writeln!(out, "    .quad {}", s.bytes.len()).unwrap();
+        writeln!(out, "{}:", s.label).unwrap();
+        writeln!(out, "    {}", byte_list(&s.bytes)).unwrap();
+    }
+    writeln!(out, ".Lferra_true:").unwrap();
+    writeln!(out, "    {}", byte_list(b"true")).unwrap();
+    writeln!(out, ".Lferra_false:").unwrap();
+    writeln!(out, "    {}", byte_list(b"false")).unwrap();
+    writeln!(out, ".Lferra_nl:").unwrap();
+    writeln!(out, "    .byte 10").unwrap();
+    writeln!(out, ".Lferra_divzero:").unwrap();
+    writeln!(out, "    {}", byte_list(b"attempt to divide by zero\n")).unwrap();
+    writeln!(out, ".Lferra_index:").unwrap();
+    writeln!(out, "    {}", byte_list(b"index out of bounds\n")).unwrap();
+    writeln!(out, ".Lferra_oom:").unwrap();
+    writeln!(out, "    {}", byte_list(b"out of memory\n")).unwrap();
+    writeln!(out, ".Lferra_chan_closed:").unwrap();
+    writeln!(out, "    {}", byte_list(b"send on closed channel\n")).unwrap();
+    writeln!(out, ".Lferra_chan_cap:").unwrap();
+    writeln!(out, "    {}", byte_list(b"channel capacity must be positive\n")).unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .quad 13").unwrap();
+    writeln!(out, ".Lferra_net_utf8_err:").unwrap();
+    writeln!(out, "    {}", byte_list(b"invalid utf-8")).unwrap();
+
+    // Mutable runtime state. `ferra_heap_cur` is initialised to
+    // `__ferra_heap_start` at link time, so `kernel_main`
+    // programs (which get no generated `_start`) can allocate
+    // too.
+    writeln!(out, "    .section .data").unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .globl ferra_heap_cur").unwrap();
+    writeln!(out, "ferra_heap_cur:").unwrap();
+    writeln!(out, "    .quad __ferra_heap_start").unwrap();
+    writeln!(out, "    .globl __ferra_boot_info").unwrap();
+    writeln!(out, "__ferra_boot_info:").unwrap();
+    writeln!(out, "    .quad 0").unwrap();
+    writeln!(out, "    .globl __ferra_panic_info").unwrap();
+    writeln!(out, "__ferra_panic_info:").unwrap();
+    writeln!(out, "    .space 32").unwrap();
+    writeln!(out, "__ferra_load_end:").unwrap();
+
+    // `.bss`: the stack reservation (NOBITS, zero-filled).
+    writeln!(out, "    .section .bss").unwrap();
+    writeln!(out, "    .balign 8").unwrap();
+    writeln!(out, "    .globl __ferra_stack").unwrap();
+    writeln!(out, "__ferra_stack:").unwrap();
+    writeln!(out, "    .space {}", opts.stack_size).unwrap();
+    writeln!(out, "    .globl __ferra_bss_end").unwrap();
+    writeln!(out, "__ferra_bss_end:").unwrap();
+
+    // Absolute layout symbols (docs/design/V3.1.md §6): the stack top and
+    // the heap bounds. Defined after the sections so the
+    // assembler sees the labels they depend on.
+    writeln!(out, "    .globl __ferra_stack_top").unwrap();
+    writeln!(out, "__ferra_stack_top = __ferra_bss_end").unwrap();
+    writeln!(out, "    .globl __ferra_heap_start").unwrap();
+    match opts.heap_start {
+        Some(addr) => {
+            writeln!(out, "__ferra_heap_start = {addr}").unwrap();
+        }
+        None => {
+            writeln!(out, "__ferra_heap_start = __ferra_bss_end").unwrap();
+        }
+    }
+    writeln!(out, "    .globl __ferra_heap_end").unwrap();
+    writeln!(out, "__ferra_heap_end = __ferra_heap_start + {}", opts.heap_size).unwrap();
+    let _ = opts.text_base;
+    out
+}
+
 /// `.byte 104, 101, ...` for arbitrary bytes — no escaping worries,
 /// embedded NULs included.
 fn byte_list(bytes: &[u8]) -> String {
@@ -262,7 +421,7 @@ fn slot(t: Temp) -> String {
 
 const ARG_REGS: [&str; 6] = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];
 
-fn emit_fn(out: &mut String, prog: &IrProgram, f: &IrFn) {
+fn emit_fn(out: &mut String, prog: &IrProgram, f: &IrFn, freestanding: bool) {
     // Frame: one 8-byte slot per temp, rounded up to a multiple of 16
     // so %rsp stays 16-byte aligned at every call (after `push %rbp`
     // it is 0 mod 16, and the frame keeps it there).
@@ -299,11 +458,227 @@ fn emit_fn(out: &mut String, prog: &IrProgram, f: &IrFn) {
         }
     }
     for ins in &f.instrs {
-        emit_instr(out, prog, ins);
+        emit_instr(out, prog, ins, freestanding);
     }
 }
 
-fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
+/// v3.1.0: the AT&T `mov` text for a sized load into `%rax`
+/// from the address already in `%rax`.
+fn emit_sized_load(out: &mut String, size: u8, signed: bool) {
+    let line = match (size, signed) {
+        (1, false) => "    movzbq (%rax), %rax",
+        (1, true) => "    movsbq (%rax), %rax",
+        (2, false) => "    movzwq (%rax), %rax",
+        (2, true) => "    movswq (%rax), %rax",
+        (4, false) => "    movl (%rax), %eax",
+        (4, true) => "    movslq (%rax), %rax",
+        (8, _) => "    movq (%rax), %rax",
+        _ => unreachable!("bad sized-load width {size}"),
+    };
+    writeln!(out, "{line}").unwrap();
+}
+
+/// v3.1.0: the AT&T `mov` text for a sized store of `%rcx` to the
+/// address already in `%rax`.
+fn emit_sized_store(out: &mut String, size: u8) {
+    let line = match size {
+        1 => "    movb %cl, (%rax)",
+        2 => "    movw %cx, (%rax)",
+        4 => "    movl %ecx, (%rax)",
+        8 => "    movq %rcx, (%rax)",
+        _ => unreachable!("bad sized-store width {size}"),
+    };
+    writeln!(out, "{line}").unwrap();
+}
+
+/// v3.1.0: the bit width of an asm register name (`al` -> 8,
+/// `ax` -> 16, `eax` -> 32, `rax`/`r8` -> 64).
+fn asm_reg_width(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with('b') && lower.len() > 1 && lower.as_bytes()[1].is_ascii_digit()
+        || matches!(
+            lower.as_str(),
+            "al" | "cl" | "dl" | "bl" | "spl" | "bpl" | "sil" | "dil"
+        )
+    {
+        return 8;
+    }
+    if lower.ends_with('w') && lower.len() > 1 && lower.as_bytes()[1].is_ascii_digit()
+        || matches!(
+            lower.as_str(),
+            "ax" | "cx" | "dx" | "bx" | "sp" | "bp" | "si" | "di"
+        )
+    {
+        return 16;
+    }
+    if lower.ends_with('d') && lower.len() > 1 && lower.as_bytes()[1].is_ascii_digit()
+        || matches!(
+            lower.as_str(),
+            "eax" | "ecx" | "edx" | "ebx" | "esp" | "ebp" | "esi" | "edi"
+        )
+    {
+        return 32;
+    }
+    64
+}
+
+/// v3.1.0: emit an `asm!` block as GNU `as` text. Placeholders are
+/// substituted with register names (compiler-chosen `reg`
+/// operands are allocated from the same pool as the direct
+/// emitter); `const` operands become immediates. The template is
+/// Intel syntax, so it is wrapped in `.intel_syntax noprefix` /
+/// `.att_syntax` and annotated with its source position.
+fn emit_asm_text(
+    out: &mut String,
+    template: &str,
+    operands: &[crate::ir::AsmIrOperand],
+    _options: &[String],
+) {
+    // Allocate registers for `reg` operands, excluding named ones.
+    let pool = [
+        "rax", "rcx", "rdx", "rbx", "rsi", "rdi", "r8", "r9",
+    ];
+    let mut used: Vec<&str> = Vec::new();
+    let mut subst: Vec<String> = Vec::with_capacity(operands.len());
+    for op in operands {
+        match op.kind {
+            crate::ir::AsmIrOpKind::Const => {
+                subst.push(op.const_val.to_string());
+            }
+            _ => {
+                if let Some(name) = &op.reg {
+                    used.push(name.as_str());
+                    subst.push(name.clone());
+                } else {
+                    let name = pool
+                        .iter()
+                        .copied()
+                        .find(|c| !used.contains(c))
+                        .unwrap_or("rax");
+                    used.push(name);
+                    subst.push(name.to_string());
+                }
+            }
+        }
+    }
+    let text = substitute_asm_placeholders(template, &subst);
+    // Move `in` values into their registers; `out`/`inout`
+    // values are moved back afterwards. (The direct emitter does
+    // the same with machine code; here it is asm text.)
+    for (op, reg) in operands.iter().zip(subst.iter()) {
+        match op.kind {
+            crate::ir::AsmIrOpKind::In => {
+                writeln!(out, "    mov {}, %{reg}", slot(op.temp))
+                    .unwrap();
+            }
+            crate::ir::AsmIrOpKind::InOut => {
+                writeln!(out, "    mov {}, %rax", slot(op.temp)).unwrap();
+                writeln!(out, "    mov (%rax), %{reg}").unwrap();
+            }
+            _ => {}
+        }
+    }
+    writeln!(out, "    # asm! block").unwrap();
+    writeln!(out, "    .intel_syntax noprefix").unwrap();
+    for line in text.split([';', '\n']) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        writeln!(out, "    {line}").unwrap();
+    }
+    writeln!(out, "    .att_syntax").unwrap();
+    for (op, reg) in operands.iter().zip(subst.iter()) {
+        if matches!(
+            op.kind,
+            crate::ir::AsmIrOpKind::Out
+                | crate::ir::AsmIrOpKind::InOut
+        ) {
+            // Store the register back through the place address.
+            // `%rax` holds the address; the value moves via the
+            // matching `%rcx` register so the address survives,
+            // with the operand's width (`movb`/`movw`/`movl`/
+            // `movq` — a bare `mov %al, %rcx` is invalid).
+            let width = asm_reg_width(reg);
+            let rcx = match width {
+                8 => "cl",
+                16 => "cx",
+                32 => "ecx",
+                _ => "rcx",
+            };
+            let store = match width {
+                8 => "movb",
+                16 => "movw",
+                32 => "movl",
+                _ => "movq",
+            };
+            writeln!(out, "    mov %{reg}, %{rcx}").unwrap();
+            writeln!(out, "    mov {}, %rax", slot(op.temp)).unwrap();
+            writeln!(out, "    {store} %{rcx}, (%rax)").unwrap();
+        }
+    }
+}
+
+/// v3.1.0: placeholder substitution for `--emit-asm` (same rules as
+/// the direct emitter: `{n}` is positional, `{{`/`}}` escape).
+/// Invalid placeholders were already rejected by the type
+/// checker, so an unknown index falls back to leaving the text
+/// untouched.
+fn substitute_asm_placeholders(
+    template: &str,
+    subst: &[String],
+) -> String {
+    let bytes = template.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    out.push('{');
+                    i += 2;
+                    continue;
+                }
+                let mut j = i + 1;
+                let mut num = String::new();
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    num.push(bytes[j] as char);
+                    j += 1;
+                }
+                if num.is_empty()
+                    || j >= bytes.len()
+                    || bytes[j] != b'}'
+                {
+                    out.push('{');
+                    i += 1;
+                    continue;
+                }
+                let idx: usize = num.parse().unwrap_or(usize::MAX);
+                match subst.get(idx) {
+                    Some(rep) => out.push_str(rep),
+                    None => out.push_str(&template[i..=j]),
+                }
+                i = j + 1;
+            }
+            b'}' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                    out.push('}');
+                    i += 2;
+                    continue;
+                }
+                out.push('}');
+                i += 1;
+            }
+            c => {
+                out.push(c as char);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr, freestanding: bool) {
     match ins {
         IrInstr::Const { dest, val } => {
             writeln!(out, "    mov ${val}, %rax").unwrap();
@@ -377,6 +752,51 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
             writeln!(out, "    mov {}, %rax", slot(*addr)).unwrap();
             writeln!(out, "    mov (%rax), %rax").unwrap();
             writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        // v3.1.0: sized load/store through a raw pointer.
+        IrInstr::LoadSized {
+            dest,
+            addr,
+            size,
+            signed,
+        } => {
+            writeln!(out, "    mov {}, %rax", slot(*addr)).unwrap();
+            emit_sized_load(out, *size, *signed);
+            writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::StoreSized { addr, src, size } => {
+            writeln!(out, "    mov {}, %rcx", slot(*src)).unwrap();
+            writeln!(out, "    mov {}, %rax", slot(*addr)).unwrap();
+            emit_sized_store(out, *size);
+        }
+        // v3.1.0: volatile load/store — one `mov` of the right
+        // width, annotated `/* volatile */` (docs/design/V3.1.md §4.4).
+        IrInstr::VolatileLoad {
+            dest,
+            src,
+            size,
+            signed,
+        } => {
+            writeln!(out, "    mov {}, %rax", slot(*src)).unwrap();
+            emit_sized_load(out, *size, *signed);
+            writeln!(out, "    mov %rax, {}  /* volatile */", slot(*dest))
+                .unwrap();
+        }
+        IrInstr::VolatileStore { src, val, size } => {
+            writeln!(out, "    mov {}, %rcx", slot(*val)).unwrap();
+            writeln!(out, "    mov {}, %rax", slot(*src)).unwrap();
+            writeln!(out, "    /* volatile */").unwrap();
+            emit_sized_store(out, *size);
+        }
+        // v3.1.0: inline asm — passthrough to GNU `as` (docs/design/V3.1.md
+        // §5.5): the template is Intel syntax, so it is wrapped
+        // in `.intel_syntax noprefix` / `.att_syntax`.
+        IrInstr::Asm {
+            template,
+            operands,
+            options,
+        } => {
+            emit_asm_text(out, template, operands, options);
         }
         IrInstr::Store { addr, src } => {
             writeln!(out, "    mov {}, %rax", slot(*addr)).unwrap();
@@ -633,6 +1053,13 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
             }
         }
         IrInstr::Print { kind, src, stderr } => {
+            // v3.1.0: no stdout exists in freestanding mode —
+            // halt rather than emit a write syscall.
+            if freestanding {
+                writeln!(out, "    hlt").unwrap();
+                writeln!(out, "    jmp .Lferra_halt").unwrap();
+                return;
+            }
             let fd = if *stderr { 2 } else { 1 };
             let helper = match kind {
                 PrintKind::Int => "ferra_write_i64",
@@ -644,6 +1071,11 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
             writeln!(out, "    call {helper}").unwrap();
         }
         IrInstr::PrintLit { label, stderr } => {
+            if freestanding {
+                writeln!(out, "    hlt").unwrap();
+                writeln!(out, "    jmp .Lferra_halt").unwrap();
+                return;
+            }
             let fd = if *stderr { 2 } else { 1 };
             let len = prog
                 .str_len(label)
@@ -656,6 +1088,11 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
             writeln!(out, "    syscall").unwrap();
         }
         IrInstr::PrintNewline { stderr } => {
+            if freestanding {
+                writeln!(out, "    hlt").unwrap();
+                writeln!(out, "    jmp .Lferra_halt").unwrap();
+                return;
+            }
             let fd = if *stderr { 2 } else { 1 };
             writeln!(out, "    mov $1, %rax").unwrap();
             writeln!(out, "    mov ${fd}, %rdi").unwrap();
@@ -688,6 +1125,11 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr) {
             writeln!(out, "    ret").unwrap();
         }
         IrInstr::Exit { code } => {
+            if freestanding {
+                writeln!(out, "    hlt").unwrap();
+                writeln!(out, "    jmp .Lferra_halt").unwrap();
+                return;
+            }
             writeln!(out, "    mov $231, %rax").unwrap();
             writeln!(out, "    mov ${code}, %rdi").unwrap();
             writeln!(out, "    syscall").unwrap();
@@ -894,9 +1336,26 @@ fn emit_char_case(out: &mut String, lower: bool) {
 /// The minimal runtime: printing helpers, string equality, and the
 /// divide-by-zero panic. All helpers take their arguments in registers
 /// and may clobber caller-saved registers only.
-fn emit_runtime(out: &mut String) {
+fn emit_runtime(out: &mut String, freestanding: bool) {
     writeln!(out, "    # ---- Ferra runtime (v0.1) ----").unwrap();
 
+    if freestanding {
+    writeln!(out, "ferra_alloc:").unwrap();
+    writeln!(out, "    mov %rdi, %rax").unwrap();
+    writeln!(out, "    add $8, %rax").unwrap();
+    writeln!(out, "    add $7, %rax").unwrap();
+    writeln!(out, "    and $-8, %rax                  # block total, 8-aligned").unwrap();
+    writeln!(out, "    mov ferra_heap_cur(%rip), %rcx").unwrap();
+    writeln!(out, "    mov %rcx, %rsi                 # block base").unwrap();
+    writeln!(out, "    add %rax, %rcx                 # new cur").unwrap();
+    writeln!(out, "    mov $__ferra_heap_end, %r8").unwrap();
+    writeln!(out, "    cmp %r8, %rcx").unwrap();
+    writeln!(out, "    ja ferra_panic_oom").unwrap();
+    writeln!(out, "    mov %rax, (%rsi)               # size header").unwrap();
+    writeln!(out, "    mov %rcx, ferra_heap_cur(%rip)").unwrap();
+    writeln!(out, "    lea 8(%rsi), %rax").unwrap();
+    writeln!(out, "    ret").unwrap();
+    } else {
     // `ferra_alloc` / `ferra_free` / `ferra_realloc`: the
     // program's own allocator — the same design as the direct
     // emitter's (`src/elf.rs`, `emit_alloc`), so the two
@@ -1033,7 +1492,12 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, ".Lal_rel_done:").unwrap();
     writeln!(out, "    pop %rax").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if freestanding {
+    writeln!(out, "ferra_free:").unwrap();
+    writeln!(out, "    ret").unwrap();
+    } else {
     // ferra_free(ptr in %rdi): return the region `ptr` came
     // from. A null pointer is a no-op (and takes no lock).
     // Arena blocks are never returned; exactly-4096-byte
@@ -1108,7 +1572,34 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    ret").unwrap();
     writeln!(out, ".Lf_done:").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if freestanding {
+    writeln!(out, "ferra_realloc:").unwrap();
+    writeln!(out, "    test %rdi, %rdi").unwrap();
+    writeln!(out, "    jne .Lre_grow").unwrap();
+    writeln!(out, "    mov %rsi, %rdi").unwrap();
+    writeln!(out, "    jmp ferra_alloc").unwrap();
+    writeln!(out, ".Lre_grow:").unwrap();
+    writeln!(out, "    push %rdi                      # save old ptr").unwrap();
+    writeln!(out, "    push %rsi                      # save new size").unwrap();
+    writeln!(out, "    mov %rsi, %rdi").unwrap();
+    writeln!(out, "    call ferra_alloc").unwrap();
+    writeln!(out, "    mov %rax, %r8                  # new ptr").unwrap();
+    writeln!(out, "    pop %rsi                       # new size").unwrap();
+    writeln!(out, "    pop %r9                        # old ptr").unwrap();
+    writeln!(out, "    mov -8(%r9), %rcx              # stored size").unwrap();
+    writeln!(out, "    sub $8, %rcx                   # old usable size").unwrap();
+    writeln!(out, "    cmp %rsi, %rcx").unwrap();
+    writeln!(out, "    jbe .Lre_copy                  # old usable <= new size").unwrap();
+    writeln!(out, "    mov %rsi, %rcx                 # copy new size").unwrap();
+    writeln!(out, ".Lre_copy:").unwrap();
+    writeln!(out, "    mov %r9, %rsi                  # src").unwrap();
+    writeln!(out, "    mov %r8, %rdi                  # dst").unwrap();
+    writeln!(out, "    rep movsb").unwrap();
+    writeln!(out, "    mov %r8, %rax").unwrap();
+    writeln!(out, "    ret").unwrap();
+    } else {
     // ferra_realloc(ptr in %rdi, size in %rsi) -> %rax:
     // like libc realloc, but over `ferra_alloc` /
     // `ferra_free`. Copies min(old usable size, new size)
@@ -1139,7 +1630,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_free").unwrap();
     writeln!(out, "    mov %r8, %rax").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_write_i64(value in %rdi, fd in %rsi): print as decimal.
     // Works on the unsigned magnitude, so INT64_MIN prints correctly.
     writeln!(out, "ferra_write_i64:").unwrap();
@@ -1172,7 +1665,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov $1, %rax").unwrap();
     writeln!(out, "    syscall").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_write_bool(value in %rdi, fd in %rsi): print "true"/"false".
     writeln!(out, "ferra_write_bool:").unwrap();
     writeln!(out, "    mov %rsi, %r8").unwrap();
@@ -1189,7 +1684,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov $1, %rax").unwrap();
     writeln!(out, "    syscall").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_write_str(ptr in %rdi, fd in %rsi): length is *(ptr - 8).
     writeln!(out, "ferra_write_str:").unwrap();
     writeln!(out, "    mov %rsi, %r8").unwrap();
@@ -1199,6 +1696,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov $1, %rax").unwrap();
     writeln!(out, "    syscall").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
     // ferra_str_eq(ptr1 in %rdi, ptr2 in %rsi): 1 if the contents are
     // equal, 0 otherwise.
@@ -1274,6 +1772,12 @@ fn emit_runtime(out: &mut String) {
     emit_char_case(out, true);
     emit_char_case(out, false);
 
+    if freestanding {
+    writeln!(out, "ferra_panic_divzero:").unwrap();
+    writeln!(out, "    lea .Lferra_divzero(%rip), %rdi").unwrap();
+    writeln!(out, "    mov $26, %rsi").unwrap();
+    writeln!(out, "    jmp ferra_panic_halt").unwrap();
+    } else {
     // Divide-by-zero panic: message to stderr, exit 101.
     writeln!(out, "ferra_panic_divzero:").unwrap();
     writeln!(out, "    mov $1, %rax").unwrap();
@@ -1284,6 +1788,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov $231, %rax").unwrap();
     writeln!(out, "    mov $101, %rdi").unwrap();
     writeln!(out, "    syscall").unwrap();
+    }
 
     // Heap helpers (Phase 5a). All of them keep %rsp 16-byte aligned
     // at the `ferra_alloc` call: at a helper's entry %rsp is 8 mod 16, so an
@@ -1813,6 +2318,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    movb $0, (%rdi)                # NUL terminator").unwrap();
     writeln!(out, "    ret").unwrap();
 
+    if !freestanding {
     // ferra_write_to_string(path in %rdi, content in %rsi): create
     // or truncate the file and write the whole content (looping
     // over partial writes). Frame slots (from %rbp): -8 fd,
@@ -1884,7 +2390,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_write_bytes(path in %rdi, data in %rsi, len in %rdx):
     // like `ferra_write_to_string`, but `data` points at `len`
     // 8-byte slots (a `Vec<u8>`'s elements, or a `&[u8]` slice's
@@ -1958,7 +2466,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_set_executable(path in %rdi): chmod the file to 0o755
     // (SYS_chmod = 90). Frame slots (from %rbp): -8 pathbuf,
     // -16 chmod result.
@@ -1991,7 +2501,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_args(): build a `Vec<String>` from the argc/argv saved by
     // `_start`. Uses callee-saved registers throughout (the loop
     // counter lives in %r14, which the helpers preserve).
@@ -2025,7 +2537,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    pop %r12").unwrap();
     writeln!(out, "    pop %rbx").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_read_to_string(path: &str in %rdi): read a whole file
     // into a `Result<String, String>` box — `Ok` (tag 0) with the
     // contents, `Err` (tag 1) with "cannot open file" /
@@ -2133,7 +2647,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // v2.0 port (P0): `ferra_create_dir_all(path in %rdi)`:
     // mkdir -p (SYS_mkdir = 83, mode 0o755), returning a
     // `Result<(), String>` box. Intermediate prefixes are
@@ -2231,7 +2747,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // v2.0 port (P0): `ferra_read_dir(path in %rdi) -> %rax`:
     // list a directory's entry names (not full paths, `.` and
     // `..` excluded, filesystem order) into a `Vec<String>`,
@@ -2350,7 +2868,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    pop %rbx").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // v2.0 port (P0): `ferra_current_dir() -> %rax`: the
     // process working directory via SYS_getcwd (79) into a
     // 4096-byte buffer, returning a `Result<String, String>`
@@ -2390,7 +2910,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // LSP port (P0): `ferra_read_stdin_line() -> %rax`: read
     // one line from stdin (fd 0), one byte per `read` syscall,
     // returning a `Result<String, String>` box. Frame slots
@@ -2483,7 +3005,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // LSP port (P0): `ferra_read_stdin_bytes(n: i32 in %rdi)
     // -> %rax`: read exactly `n` bytes from stdin (fd 0),
     // looping over short reads, returning a
@@ -2559,7 +3083,14 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if freestanding {
+    writeln!(out, "ferra_panic_index:").unwrap();
+    writeln!(out, "    lea .Lferra_index(%rip), %rdi").unwrap();
+    writeln!(out, "    mov $20, %rsi").unwrap();
+    writeln!(out, "    jmp ferra_panic_halt").unwrap();
+    } else {
     // Index-out-of-bounds panic: message to stderr, exit 101.
     writeln!(out, "ferra_panic_index:").unwrap();
     writeln!(out, "    mov $1, %rax").unwrap();
@@ -2570,7 +3101,14 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov $231, %rax").unwrap();
     writeln!(out, "    mov $101, %rdi").unwrap();
     writeln!(out, "    syscall").unwrap();
+    }
 
+    if freestanding {
+    writeln!(out, "ferra_panic_oom:").unwrap();
+    writeln!(out, "    lea .Lferra_oom(%rip), %rdi").unwrap();
+    writeln!(out, "    mov $14, %rsi").unwrap();
+    writeln!(out, "    jmp ferra_panic_halt").unwrap();
+    } else {
     // Out-of-memory panic: message to stderr, exit 101.
     writeln!(out, "ferra_panic_oom:").unwrap();
     writeln!(out, "    mov $1, %rax").unwrap();
@@ -2581,7 +3119,14 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov $231, %rax").unwrap();
     writeln!(out, "    mov $101, %rdi").unwrap();
     writeln!(out, "    syscall").unwrap();
+    }
 
+    if freestanding {
+    writeln!(out, "ferra_panic_chan_closed:").unwrap();
+    writeln!(out, "    lea .Lferra_chan_closed(%rip), %rdi").unwrap();
+    writeln!(out, "    mov $23, %rsi").unwrap();
+    writeln!(out, "    jmp ferra_panic_halt").unwrap();
+    } else {
     // v1.3: channel panics: message to stderr, exit 101.
     writeln!(out, "ferra_panic_chan_closed:").unwrap();
     writeln!(out, "    mov $1, %rax").unwrap();
@@ -2592,7 +3137,14 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov $231, %rax").unwrap();
     writeln!(out, "    mov $101, %rdi").unwrap();
     writeln!(out, "    syscall").unwrap();
+    }
 
+    if freestanding {
+    writeln!(out, "ferra_panic_chan_cap:").unwrap();
+    writeln!(out, "    lea .Lferra_chan_cap(%rip), %rdi").unwrap();
+    writeln!(out, "    mov $34, %rsi").unwrap();
+    writeln!(out, "    jmp ferra_panic_halt").unwrap();
+    } else {
     writeln!(out, "ferra_panic_chan_cap:").unwrap();
     writeln!(out, "    mov $1, %rax").unwrap();
     writeln!(out, "    mov $2, %rdi").unwrap();
@@ -2602,7 +3154,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov $231, %rax").unwrap();
     writeln!(out, "    mov $101, %rdi").unwrap();
     writeln!(out, "    syscall").unwrap();
+    }
 
+    if !freestanding {
     // v1.2: `ferra_mutex_new(value in %rdi) -> %rax`: ferra_alloc a
     // 16-byte box `[lock:8][value:8]`, lock word 0. Mirrors
     // `ferra_box_new` (the push aligns the stack for `ferra_alloc`).
@@ -2616,7 +3170,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    movq $0, (%rax)               # lock = 0").unwrap();
     writeln!(out, "    mov %rcx, 8(%rax)              # value").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // v1.2: `ferra_mutex_lock(box in %rdi) -> %rax`: spin on the
     // lock word with a locked `xchg` of 1; `pause` while contended.
     // Returns the box pointer — the guard IS the box pointer, so
@@ -2632,7 +3188,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, ".Lml_done:").unwrap();
     writeln!(out, "    mov %rdi, %rax                # return the box").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // v1.2: `ferra_mutex_unlock(box in %rdi)`: release with a
     // locked exchange of 0 (a full barrier). A null pointer is a
     // no-op (a moved-from guard slot is zeroed by its `Drop`).
@@ -2643,7 +3201,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    xchg %eax, (%rdi)").unwrap();
     writeln!(out, ".Lmu_done:").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // v1.2: `ferra_thread_spawn(fn_ptr in %rdi, arg in %rsi) ->
     // %rax`: clone a thread with a fresh 8 MiB ferra_alloc'd stack,
     // returning a handle box `[done:8][stack_ptr:8][result:8]`
@@ -2718,7 +3278,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov $60, %rax                 # exit (this thread only)").unwrap();
     writeln!(out, "    xor %edi, %edi").unwrap();
     writeln!(out, "    syscall").unwrap();
+    }
 
+    if !freestanding {
     // v1.2: `ferra_thread_join(handle in %rdi) -> %rax`:
     // FUTEX_WAIT on the handle's `done` word until the child sets
     // it, then read the result, free the stack and the handle.
@@ -2748,7 +3310,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    pop %r13").unwrap();
     writeln!(out, "    pop %rbx").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // v1.3: channels (see docs/design/V1.3.md §5). Mirrors the direct-ELF
     // helpers in elf.rs exactly — including the explicit
     // header initialisation (`ferra_alloc` memory is not
@@ -2788,7 +3352,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    jnz .Lcn_zero").unwrap();
     writeln!(out, "    pop %rbx").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_channel_send(box in %rdi, value in %rsi): enqueue
     // (blocking while the queue is full). Check order is
     // load-bearing: `closed == 1` panics first, then `len < cap`
@@ -2854,7 +3420,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov %r13, %rdi").unwrap();
     writeln!(out, "    call ferra_mutex_unlock").unwrap();
     writeln!(out, "    jmp ferra_panic_chan_closed   # exits the process").unwrap();
+    }
 
+    if !freestanding {
     // ferra_channel_recv(box in %rdi) -> %rax: dequeue (blocking
     // while the queue is empty) and return the `Option<T>` box
     // itself (`[tag:8][payload:8]`, tag 1 = `Some`, tag 0 =
@@ -2929,7 +3497,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    pop %r13").unwrap();
     writeln!(out, "    pop %rbx").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_channel_clone_sender(box in %rdi) -> %rax: increment
     // the sender count under the box lock and return the box. No
     // closed check: cloning after the receiver dropped is harmless.
@@ -2941,7 +3511,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_mutex_unlock").unwrap();
     writeln!(out, "    mov %rdi, %rax                # return the box").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_channel_sender_drop(box in %rdi): decrement the sender
     // count; when the last sender drops, bump `empty_seq` and wake
     // a blocked receiver; free the box when it also observes
@@ -2993,7 +3565,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    ret").unwrap();
     writeln!(out, ".Lcsd_done:").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_channel_receiver_drop(box in %rdi): set `closed`,
     // bump `full_seq`, wake ALL blocked senders, and free the box
     // when it also observes `senders == 0`. A null pointer is a
@@ -3047,7 +3621,9 @@ fn emit_runtime(out: &mut String) {
     // `ferra_alloc`/`ferra_free` are used (with a null check
     // into `ferra_panic_oom`), and frame-based helpers are
     // already 16-byte aligned for the `ferra_alloc` calls.
+    }
 
+    if !freestanding {
     // ferra_net_parse_addr(str in %rdi) -> %rax = IPv4 address
     // (memory order), %rdx = port (host order), %rcx = 1 on
     // success, 0 on failure. Accepts `"a.b.c.d:port"` and
@@ -3175,7 +3751,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, ".Lpa_fail:").unwrap();
     writeln!(out, "    xor %ecx, %ecx                # ok = 0").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_net_sockaddr(ip in %rdi, port in %rsi, dst in %rdx):
     // fill a 16-byte `sockaddr_in` at `dst` (family AF_INET,
     // port in network order, address bytes, `sin_zero`
@@ -3189,7 +3767,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov %ecx, 4(%rdx)             # sin_addr").unwrap();
     writeln!(out, "    movq $0, 8(%rdx)              # sin_zero").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_net_put_u32(dst in %rdi, value in %rsi) -> %rax:
     // write `value` as decimal ASCII at `dst`, return the end
     // pointer (one past the last digit). Leaf, no calls; digits
@@ -3225,7 +3805,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    jmp .Lpu_out").unwrap();
     writeln!(out, ".Lpu_done:").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_net_tcp_bind(addr in %rdi) -> Result<TcpListener,
     // String>: `socket` + `bind` + `listen(fd, 128)`, with
     // `SO_REUSEADDR` set so repeated test runs rebind promptly
@@ -3302,7 +3884,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_net_udp_bind(addr in %rdi) -> Result<UdpSocket,
     // String>: like `ferra_net_tcp_bind` but `SOCK_DGRAM` and no
     // `listen`. Same frame layout.
@@ -3370,7 +3954,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_net_tcp_accept(listener box in %rdi) ->
     // Result<TcpStream, String>: one blocking `accept` (no peer
     // address requested). Leaf, no frame.
@@ -3395,7 +3981,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    mov $1, %rdi                   # tag = 1 (Err)").unwrap();
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_net_tcp_connect(addr in %rdi) -> Result<TcpStream,
     // String>: `socket` + `connect`. Same frame layout as the
     // bind helpers.
@@ -3455,7 +4043,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_net_tcp_read(stream box in %rdi, max in %rsi) ->
     // Result<Vec<u8>, String>: ONE `read` syscall into a `Vec`
     // of capacity `max`; the packed bytes are then expanded
@@ -3536,7 +4126,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_net_tcp_write_all(stream box in %rdi, slots in %rsi,
     // len in %rdx) -> Result<(), String>: pack the `Vec<u8>`
     // slots into a temp buffer, then loop `write` until
@@ -3611,7 +4203,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_net_tcp_write_str(stream box in %rdi, str in %rsi)
     // -> Result<(), String>: like `ferra_net_tcp_write_all`,
     // but the string's bytes are already packed, so no temp
@@ -3661,7 +4255,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_net_udp_send_to(socket box in %rdi, slots in %rsi,
     // len in %rdx, addr in %rcx) -> Result<i32, String>: pack
     // the `Vec<u8>` slots, then loop `sendto` until everything
@@ -3774,7 +4370,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_net_udp_recv_from(socket box in %rdi, max in %rsi)
     // -> Result<(Vec<u8>, String), String>: one `recvfrom`;
     // the payload `Vec` is built like `ferra_net_tcp_read`
@@ -3920,7 +4518,9 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
+    if !freestanding {
     // ferra_net_close(box in %rdi): the `DropKind::NetSocket`
     // finaliser: close the fd inside the box (never free the box
     // itself — the slot drop does that like `Mutex` boxes). A
@@ -3936,6 +4536,7 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    syscall").unwrap();
     writeln!(out, ".Lnc_done:").unwrap();
     writeln!(out, "    ret").unwrap();
+    }
 
     // ferra_utf8_validate(ptr in %rdi, len in %rsi) -> %rax
     // (1 = valid UTF-8, 0 = invalid). Full validation:
@@ -4107,6 +4708,18 @@ fn emit_runtime(out: &mut String) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+    if freestanding {
+    writeln!(out, "ferra_panic_halt:").unwrap();
+    writeln!(out, "    mov %rdi, __ferra_panic_info(%rip)").unwrap();
+    writeln!(out, "    mov %rsi, __ferra_panic_info+8(%rip)").unwrap();
+    writeln!(out, "    # file/line/col stay zero (the .data slot starts zeroed)").unwrap();
+    writeln!(out, ".Lferra_halt:").unwrap();
+    writeln!(out, "    hlt").unwrap();
+    writeln!(out, "    jmp .Lferra_halt").unwrap();
+    writeln!(out, "ferra_boot_info:").unwrap();
+    writeln!(out, "    mov __ferra_boot_info(%rip), %rax").unwrap();
+    writeln!(out, "    ret").unwrap();
+    }
 }
 
 // (String lengths for PrintLit are resolved through

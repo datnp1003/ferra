@@ -105,6 +105,14 @@ pub const IR_TY_GUARD: i32 = 18;
 pub const IR_TY_HANDLE: i32 = 19;
 pub const IR_TY_SENDER: i32 = 20;
 pub const IR_TY_RECEIVER: i32 = 21;
+// v3.1.0 (raw pointers): a single 64-bit slot like `Ptr`, but
+// carrying the pointee's byte size (`a` = inner type index,
+// `b` = element size in bytes, `c` = signed 0/1 for
+// sign-extension on narrow loads) so `offset` / volatile /
+// deref widths are known at codegen (all plain integers share
+// `IR_TY_INT`, so the size cannot be recovered from the inner
+// type alone). Mirrors `IrTy::RawPtr` in `src/ir.rs`.
+pub const IR_TY_RAWPTR: i32 = 22;
 
 // ---------- IrBinOp codes ----------
 
@@ -286,6 +294,28 @@ pub const IR_FLOATTOFLOAT: i32 = 43;
 // is an index into the `call_names` table, exactly like
 // `IR_CALL`.
 pub const IR_FNADDR: i32 = 44;
+// v3.1.0 (raw pointers / asm): sized and volatile memory
+// access through a raw pointer, and one inline-asm block.
+//   LOADSIZED: dest = a `b`-byte load through `a`, with
+//     sign-extension when `c` == 1 (narrow raw-pointer deref
+//     / `p.read()`). `b` is 1, 2, 4 or 8.
+//   STORESIZED: a `c`-byte store of `b` through `a`
+//     (narrow raw-pointer store / `p.write(v)`).
+//   VOLATILELOAD: dest = a volatile `b`-byte load through
+//     `a`, sign-extended when `c` == 1 (emitted exactly
+//     once, never folded — see docs/design/V3.1.md §4.2).
+//   VOLATILESTORE: a volatile `c`-byte store of `b`
+//     through `a`.
+//   ASM: `a` = template index into the program `strs`
+//     table; `b` = operand count, `c` = option count;
+//     `lst`/`llen` index `ich`, which holds the operands as
+//     quads `(kind, reg strs idx or -1, temp, const_val)`
+//     followed by the option strs indices.
+pub const IR_LOADSIZED: i32 = 45;
+pub const IR_STORESIZED: i32 = 46;
+pub const IR_VOLATILELOAD: i32 = 47;
+pub const IR_VOLATILESTORE: i32 = 48;
+pub const IR_ASM: i32 = 49;
 
 // ---------- IrFn meta ----------
 //
@@ -392,6 +422,12 @@ pub fn ir_ty_sender(irt: &mut Vec<i32>, inner: i32) -> i32 {
 
 pub fn ir_ty_receiver(irt: &mut Vec<i32>, inner: i32) -> i32 {
     return ir_ty_new(&mut *irt, IR_TY_RECEIVER, inner, -1, -1, -1);
+}
+
+// v3.1.0: a raw pointer — `size` is the pointee's byte size,
+// `signed` is 1 when the pointee is a signed integer type.
+pub fn ir_ty_rawptr(irt: &mut Vec<i32>, inner: i32, size: i32, signed: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_RAWPTR, inner, size, signed, -1);
 }
 
 pub fn ir_ty_option(irt: &mut Vec<i32>, inner: i32) -> i32 {
@@ -549,6 +585,33 @@ pub fn ir_ty_name(irt: &Vec<i32>, iss: &Vec<String>, t: i32) -> String {
 }
 
 // ---------- IrTy predicates (mirror `src/ir.rs`) ----------
+
+// Byte size of a value of this IR type, for raw-pointer
+// element sizes (`offset` scaling, volatile widths, struct
+// deref copies). Scalars and pointers are 8 bytes in the
+// slot model; composites sum their parts.
+pub fn ir_ty_byte_size(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> i32 {
+    let k = ir_ty_kind(irt, t);
+    if k == IR_TY_UNIT {
+        return 0;
+    }
+    if k == IR_TY_ARRAY {
+        let elem = ir_ty_a(irt, t);
+        let n = ir_ty_b(irt, t);
+        return ir_ty_byte_size(irt, irch, elem) * n;
+    }
+    if k == IR_TY_STRUCT || k == IR_TY_TUPLE {
+        let n = ir_ty_nfields(irt, t);
+        let mut total = 0;
+        let mut i = 0;
+        while i < n {
+            total += ir_ty_byte_size(irt, irch, ir_ty_field(irt, irch, t, i));
+            i += 1;
+        }
+        return total;
+    }
+    return 8;
+}
 
 // Number of consecutive 64-bit stack slots a value of this
 // type occupies (B0a ABI). Every scalar type is 1; arrays,
@@ -762,6 +825,13 @@ pub fn ir_ty_to_string(irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, t: i3
     if k == IR_TY_PTR {
         let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
         return format!("&{}", inner);
+    }
+    // v3.1.0: `*raw(u8, 1)`-style (Rust `IrTy::RawPtr`
+    // `Display`).
+    if k == IR_TY_RAWPTR {
+        let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        let size = ir_ty_b(irt, t);
+        return format!("*raw({}, {})", inner, size);
     }
     if k == IR_TY_BOX {
         let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
@@ -1396,6 +1466,26 @@ pub fn ir_instr_to_string(ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<Strin
         let name = format!("{}", call_names[a]);
         return format!("t{} = fnaddr {}", dest, name);
     }
+    // v3.1.0: sized / volatile raw-pointer access and `asm!`
+    // (Rust `IrInstr` `Display` formats).
+    if kind == IR_LOADSIZED {
+        return format!("t{} = *t{} (sized {}, signed {})", dest, a, b, c);
+    }
+    if kind == IR_STORESIZED {
+        return format!("*t{} = t{} (sized {})", a, b, c);
+    }
+    if kind == IR_VOLATILELOAD {
+        return format!("t{} = volatile_load t{} (size {}, signed {})", dest, a, b, c);
+    }
+    if kind == IR_VOLATILESTORE {
+        return format!("volatile_store t{} = t{} (size {})", a, b, c);
+    }
+    if kind == IR_ASM {
+        // `a` is the template's index in the `asm_strs`
+        // table; `b` is the operand count (Rust prints the
+        // template and options, which are not in scope here).
+        return format!("asm! str{} ({} operands)", a, b);
+    }
     if kind == IR_PRINT {
         let mut fd = "stdout".to_string();
         if c == 1 {
@@ -1459,10 +1549,148 @@ pub struct IrProgram {
     irch: Vec<i32>,
     iss: Vec<String>,
     strs: Vec<String>,
+    // v3.1.0: the `asm!` strings (templates, register names,
+    // option names). Rust's `IrInstr::Asm` carries them
+    // inline, so they never reach `prog.strings` — and the
+    // freestanding `.rodata` must not contain them. Split
+    // out of `strs` by `ir_split_asm_strs` at the end of
+    // lowering; the emitters read templates/registers here.
+    asm_strs: Vec<String>,
 }
 
-pub fn ir_program_new(fn_names: Vec<String>, fn_meta: Vec<i32>, fnch: Vec<i32>, fn_strs: Vec<String>, ins: Vec<i32>, ich: Vec<i32>, call_names: Vec<String>, irt: Vec<i32>, irch: Vec<i32>, iss: Vec<String>, strs: Vec<String>) -> IrProgram {
-    return IrProgram { fn_names: fn_names, fn_meta: fn_meta, fnch: fnch, fn_strs: fn_strs, ins: ins, ich: ich, call_names: call_names, irt: irt, irch: irch, iss: iss, strs: strs };
+pub fn ir_program_new(fn_names: Vec<String>, fn_meta: Vec<i32>, fnch: Vec<i32>, fn_strs: Vec<String>, ins: Vec<i32>, ich: Vec<i32>, call_names: Vec<String>, irt: Vec<i32>, irch: Vec<i32>, iss: Vec<String>, strs: Vec<String>, asm_strs: Vec<String>) -> IrProgram {
+    return IrProgram { fn_names: fn_names, fn_meta: fn_meta, fnch: fnch, fn_strs: fn_strs, ins: ins, ich: ich, call_names: call_names, irt: irt, irch: irch, iss: iss, strs: strs, asm_strs: asm_strs };
+}
+
+// v3.1.0: split the asm strings (templates, register names,
+// option names) out of the program string table. The split
+// runs once, at the end of lowering: asm-only entries move
+// to `asm_strs` (and every IR_ASM reference is remapped to
+// it); an entry shared with a program string literal stays
+// in `strs` as well (a copy goes to `asm_strs`), so
+// literals keep their bytes. `asm_strs` is filled in place;
+// the program string table is returned.
+pub fn ir_split_asm_strs(ins: &mut Vec<i32>, ich: &mut Vec<i32>, strs: Vec<String>, asm_strs: &mut Vec<String>) -> Vec<String> {
+    let n = strs.len();
+    let mut is_asm: Vec<i32> = Vec::new();
+    let mut is_prog: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        is_asm.push(0);
+        is_prog.push(0);
+        i += 1;
+    }
+    // Pass 1: mark asm-referenced and program-referenced
+    // string indices.
+    let mut r = 0;
+    while r < ir_ins_count(&*ins) {
+        let kind = ir_ins_kind(&*ins, r);
+        if kind == IR_ASM {
+            let a = ir_ins_a(&*ins, r);
+            if a >= 0 && a < n {
+                is_asm[a] = 1;
+            }
+            let lst = ir_ins_lst(&*ins, r);
+            let nops = ir_ins_b(&*ins, r);
+            let olen = ir_ins_c(&*ins, r);
+            let mut q = 0;
+            while q < nops {
+                let reg = ich[lst + q * 4 + 1];
+                if reg >= 0 && reg < n {
+                    is_asm[reg] = 1;
+                }
+                q += 1;
+            }
+            let mut o = 0;
+            while o < olen {
+                let oi = ich[lst + nops * 4 + o];
+                if oi >= 0 && oi < n {
+                    is_asm[oi] = 1;
+                }
+                o += 1;
+            }
+        } else if kind == IR_STRCONST {
+            let a = ir_ins_a(&*ins, r);
+            if a >= 0 && a < n {
+                is_prog[a] = 1;
+            }
+        } else if kind == IR_PRINTLIT {
+            // v3.1.0 fix: a print literal holds its string
+            // index in `a` too (like IR_STRCONST). Without
+            // this, splitting an asm template out of `strs`
+            // shifts every later literal by one and a
+            // println! after an asm! prints the wrong string.
+            let a = ir_ins_a(&*ins, r);
+            if a >= 0 && a < n {
+                is_prog[a] = 1;
+            }
+        }
+        r += 1;
+    }
+    // Pass 2: build the two tables and the remaps.
+    let mut asm_remap: Vec<i32> = Vec::new();
+    let mut prog_remap: Vec<i32> = Vec::new();
+    let mut strs2: Vec<String> = Vec::new();
+    let mut j = 0;
+    while j < n {
+        asm_remap.push(-1);
+        prog_remap.push(-1);
+        j += 1;
+    }
+    let mut k = 0;
+    while k < n {
+        if is_asm[k] == 1 {
+            asm_remap[k] = asm_strs.len();
+            asm_strs.push(format!("{}", strs[k]));
+        }
+        if is_asm[k] == 0 || is_prog[k] == 1 {
+            prog_remap[k] = strs2.len();
+            strs2.push(format!("{}", strs[k]));
+        }
+        k += 1;
+    }
+    // Pass 3: remap the references.
+    let mut r2 = 0;
+    while r2 < ir_ins_count(&*ins) {
+        let kind = ir_ins_kind(&*ins, r2);
+        if kind == IR_ASM {
+            let a = ir_ins_a(&*ins, r2);
+            if a >= 0 && a < n {
+                ir_ins_set(&mut *ins, r2, 2, asm_remap[a]);
+            }
+            let lst = ir_ins_lst(&*ins, r2);
+            let nops = ir_ins_b(&*ins, r2);
+            let olen = ir_ins_c(&*ins, r2);
+            let mut q = 0;
+            while q < nops {
+                let reg = ich[lst + q * 4 + 1];
+                if reg >= 0 && reg < n {
+                    ich[lst + q * 4 + 1] = asm_remap[reg];
+                }
+                q += 1;
+            }
+            let mut o = 0;
+            while o < olen {
+                let oi = ich[lst + nops * 4 + o];
+                if oi >= 0 && oi < n {
+                    ich[lst + nops * 4 + o] = asm_remap[oi];
+                }
+                o += 1;
+            }
+        } else if kind == IR_STRCONST {
+            let a = ir_ins_a(&*ins, r2);
+            if a >= 0 && a < n {
+                ir_ins_set(&mut *ins, r2, 2, prog_remap[a]);
+            }
+        } else if kind == IR_PRINTLIT {
+            let a = ir_ins_a(&*ins, r2);
+            if a >= 0 && a < n {
+                ir_ins_set(&mut *ins, r2, 2, prog_remap[a]);
+            }
+        }
+        r2 += 1;
+    }
+    return strs2;
 }
 
 pub fn ir_program_fn_count(prog: &IrProgram) -> i32 {

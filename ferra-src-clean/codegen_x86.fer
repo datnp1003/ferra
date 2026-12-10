@@ -121,6 +121,97 @@ pub fn x86_modrm(mode: i32, reg: i32, rm: i32) -> i32 {
     return (mode * 64) + ((reg & 7) * 8) + (rm & 7);
 }
 
+// v3.1.0: load `width` bits from the memory at the address
+// in `addr_reg` into `dest_reg` (used by `emit_asm_block`
+// for `inout` operands). Mirrors `load_mem_to_reg` in
+// `src/elf.rs`.
+pub fn x86_load_mem_to_reg(code: &mut Vec<i32>, addr_reg: i32, dest_reg: i32, width: i32) {
+    if width == 8 {
+        x86_mem_base(&mut *code, 138, -1, dest_reg, addr_reg, 0);
+    } else if width == 16 {
+        x86_b(&mut *code, 102);
+        x86_mem_base(&mut *code, 139, -1, dest_reg, addr_reg, 0);
+    } else if width == 32 {
+        let mut r = 0;
+        if dest_reg >= 8 {
+            r = 1;
+        }
+        let mut b = 0;
+        if addr_reg >= 8 {
+            b = 1;
+        }
+        x86_b(&mut *code, x86_rex(0, r, b));
+        x86_b(&mut *code, 139);
+        x86_b(&mut *code, x86_modrm(0, dest_reg, addr_reg));
+    } else {
+        x86_mem_base(&mut *code, 139, -1, dest_reg, addr_reg, 0);
+    }
+}
+
+// v3.1.0: store the low `width` bits of `src_reg` to the
+// memory at the address in `addr_reg` (extended registers
+// allowed). Mirrors `store_reg_to_mem` in `src/elf.rs`.
+pub fn x86_store_reg_to_mem(code: &mut Vec<i32>, addr_reg: i32, src_reg: i32, width: i32) {
+    let mut r = 0;
+    if src_reg >= 8 {
+        r = 1;
+    }
+    let mut b = 0;
+    if addr_reg >= 8 {
+        b = 1;
+    }
+    if width == 8 {
+        x86_b(&mut *code, x86_rex(0, r, b));
+        x86_b(&mut *code, 136);
+        x86_b(&mut *code, x86_modrm(0, src_reg, addr_reg));
+    } else if width == 16 {
+        x86_b(&mut *code, 102);
+        x86_b(&mut *code, x86_rex(0, r, b));
+        x86_b(&mut *code, 137);
+        x86_b(&mut *code, x86_modrm(0, src_reg, addr_reg));
+    } else if width == 32 {
+        x86_b(&mut *code, x86_rex(0, r, b));
+        x86_b(&mut *code, 137);
+        x86_b(&mut *code, x86_modrm(0, src_reg, addr_reg));
+    } else {
+        x86_b(&mut *code, x86_rex(1, r, b));
+        x86_b(&mut *code, 137);
+        x86_b(&mut *code, x86_modrm(0, src_reg, addr_reg));
+    }
+}
+
+// v3.1.0: move a register value into another register
+// (`mov dst, src`, Intel order). Mirrors `mov_reg_to_reg`
+// in `src/elf.rs`.
+pub fn x86_mov_reg_to_reg(code: &mut Vec<i32>, dst: i32, src: i32, width: i32) {
+    let mut r = 0;
+    if src >= 8 {
+        r = 1;
+    }
+    let mut b = 0;
+    if dst >= 8 {
+        b = 1;
+    }
+    if width == 8 {
+        x86_b(&mut *code, x86_rex(0, r, b));
+        x86_b(&mut *code, 136);
+        x86_b(&mut *code, x86_modrm(3, src, dst));
+    } else if width == 16 {
+        x86_b(&mut *code, 102);
+        x86_b(&mut *code, x86_rex(0, r, b));
+        x86_b(&mut *code, 137);
+        x86_b(&mut *code, x86_modrm(3, src, dst));
+    } else if width == 32 {
+        x86_b(&mut *code, x86_rex(0, r, b));
+        x86_b(&mut *code, 137);
+        x86_b(&mut *code, x86_modrm(3, src, dst));
+    } else {
+        x86_b(&mut *code, x86_rex(1, r, b));
+        x86_b(&mut *code, 137);
+        x86_b(&mut *code, x86_modrm(3, src, dst));
+    }
+}
+
 // Stack slot of a temp: temp `t` lives at `-8*(t+1)(%rbp)`
 // (B0a ABI).
 pub fn x86_slot_disp(t: i32) -> i32 {
@@ -163,6 +254,15 @@ pub fn x86_u64(code: &mut Vec<i32>, v: i32) {
 pub fn x86_put_u32_at(code: &mut Vec<i32>, pos: i32, v: i32) {
     let mut i = 0;
     while i < 4 {
+        code[pos + i] = (v >> (i * 8)) & 255;
+        i += 1;
+    }
+}
+
+// Write one little-endian 64-bit value into `code` at `pos`.
+pub fn x86_put_u64_at(code: &mut Vec<i32>, pos: i32, v: i32) {
+    let mut i = 0;
+    while i < 8 {
         code[pos + i] = (v >> (i * 8)) & 255;
         i += 1;
     }
@@ -296,6 +396,27 @@ pub fn x86_mov_imm64_reg(code: &mut Vec<i32>, reg: i32, imm: i32) {
     }
     x86_b(&mut *code, 184 + (reg & 7));
     x86_u64(&mut *code, imm);
+}
+
+// v3.1.0: `movabs $symbol, %reg` — the 8-byte immediate is
+// an absolute-symbol fixup, patched in the freestanding
+// finish pass from the absolute-symbol values. Records
+// (immediate position, symbol) in `abs_pos` / `abs_name`.
+// Mirrors `movabs_sym` in `src/elf.rs`.
+pub fn x86_movabs_sym(code: &mut Vec<i32>, abs_pos: &mut Vec<i32>, abs_name: &mut Vec<String>, reg: i32, symbol: &str) {
+    if reg >= 8 {
+        x86_b(&mut *code, 73);
+    } else {
+        x86_b(&mut *code, 72);
+    }
+    x86_b(&mut *code, 184 + (reg & 7));
+    abs_pos.push(code.len());
+    abs_name.push(format!("{}", symbol));
+    let mut i = 0;
+    while i < 8 {
+        x86_b(&mut *code, 0);
+        i += 1;
+    }
 }
 
 // `opcode /r %reg, %rm` with mod=11 (both operands
@@ -448,6 +569,59 @@ pub fn x86_movzbq_base(code: &mut Vec<i32>, dst: i32, base: i32) {
     x86_b(&mut *code, 15);
     x86_b(&mut *code, 182);
     x86_b(&mut *code, x86_modrm(0, dst, base));
+}
+
+// v3.1.0: load `size` bytes from the address in `reg` back
+// into `reg` (sign-extended when `signed`). `reg` must be a
+// low register (RAX here). Encodings: `movzbq`/`movsbq`
+// (0F B6/BE), `movzwq`/`movswq` (0F B7/BF), `movl` (8B,
+// zero-extends) / `movslq` (48 63), `movq` (48 8B).
+// Mirrors `load_sized_reg` in `src/elf.rs`.
+pub fn x86_load_sized_reg(code: &mut Vec<i32>, reg: i32, size: i32, signed: i32) {
+    if size == 1 {
+        if signed == 1 {
+            x86_mem_base(&mut *code, 15, 190, reg, reg, 0);
+        } else {
+            x86_mem_base(&mut *code, 15, 182, reg, reg, 0);
+        }
+    } else if size == 2 {
+        if signed == 1 {
+            x86_mem_base(&mut *code, 15, 191, reg, reg, 0);
+        } else {
+            x86_mem_base(&mut *code, 15, 183, reg, reg, 0);
+        }
+    } else if size == 4 {
+        if signed == 1 {
+            x86_mem_base(&mut *code, 99, -1, reg, reg, 0);
+        } else {
+            // `movl (%reg), %reg` — no REX, so the 32-bit
+            // load zero-extends instead of reading 8 bytes.
+            x86_b(&mut *code, 139);
+            x86_b(&mut *code, x86_modrm(0, reg, reg));
+        }
+    } else {
+        x86_mem_base(&mut *code, 139, -1, reg, reg, 0);
+    }
+}
+
+// v3.1.0: store the low `size` bytes of `src` to the address
+// in `addr` (`movb`/`movw`/`movl`/`movq`). Both must be low
+// registers (RAX/RCX here). Mirrors `store_sized_reg` in
+// `src/elf.rs`.
+pub fn x86_store_sized_reg(code: &mut Vec<i32>, addr: i32, src: i32, size: i32) {
+    if size == 1 {
+        x86_b(&mut *code, 136);
+        x86_b(&mut *code, x86_modrm(0, src, addr));
+    } else if size == 2 {
+        x86_b(&mut *code, 102);
+        x86_b(&mut *code, 137);
+        x86_b(&mut *code, x86_modrm(0, src, addr));
+    } else if size == 4 {
+        x86_b(&mut *code, 137);
+        x86_b(&mut *code, x86_modrm(0, src, addr));
+    } else {
+        x86_mem_base(&mut *code, 137, -1, src, addr, 0);
+    }
 }
 
 // `lea <data symbol>(%rip), %reg`.

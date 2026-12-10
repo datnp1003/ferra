@@ -251,7 +251,7 @@ fn loader_strip_error_prefix(msg: &str) -> String {
 pub fn program_to_error(p: &Program, stage: String) -> CompileError {
     // Copy the message out first: `&p.err_message` (a `&` of a
     // String struct field) miscompiles to a garbage slice
-    // (PORT-V2.0.md §2 pitfall 3); `&` of the local is fine.
+    // (docs/self-hosting/PORT-V2.0.md §2 pitfall 3); `&` of the local is fine.
     let raw = format!("{}", p.err_message);
     let msg = loader_strip_error_prefix(&raw);
     return diag_at(msg, format!("{}", p.err_file), p.err_line, p.err_col, stage);
@@ -622,6 +622,7 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
             || kind == AST_EXPR_INDEX || kind == AST_EXPR_FIELD || kind == AST_EXPR_IF
             || kind == AST_EXPR_WHILE || kind == AST_EXPR_FOR || kind == AST_EXPR_MATCH
             || kind == AST_EXPR_CAST || kind == AST_EXPR_TRY || kind == AST_EXPR_RANGE
+            || kind == AST_EXPR_RAW_ADDR || kind == AST_ASM_OPERAND
             || kind == AST_STMT_LET || kind == AST_STMT_LET_TUPLE || kind == AST_STMT_RETURN || kind == AST_STMT_EXPR
             || kind == AST_STMT_ASSIGN || kind == AST_TYPE_REF || kind == AST_TYPE_ARRAY
             || kind == AST_TYPE_SLICE || kind == AST_ITEM_CONST || kind == AST_ITEM_IMPL
@@ -654,6 +655,14 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
                 nd[base + 7] = d + coff;
             }
         }
+        // Asm: `c` = options-list start (a children index);
+        // the entries are strs indices, remapped in pass 2.
+        if kind == AST_EXPR_ASM {
+            let c = nd[base + 6];
+            if c >= 0 {
+                nd[base + 6] = c + coff;
+            }
+        }
         // Struct: `d` = type-params start.
         if kind == AST_ITEM_STRUCT {
             let d = nd[base + 7];
@@ -682,8 +691,8 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
         let llen = nd[base + 9];
         if llen > 0 {
             if kind == AST_EXPR_CALL || kind == AST_EXPR_ARRAY || kind == AST_EXPR_TUPLE
-                || kind == AST_EXPR_IF || kind == AST_EXPR_BLOCK || kind == AST_EXPR_LOOP
-                || kind == AST_EXPR_WHILE || kind == AST_EXPR_FOR || kind == AST_EXPR_MATCH
+                || kind == AST_EXPR_IF || kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK || kind == AST_EXPR_LOOP
+                || kind == AST_EXPR_WHILE || kind == AST_EXPR_FOR || kind == AST_EXPR_MATCH || kind == AST_EXPR_ASM
                 || kind == AST_TYPE_NAMED || kind == AST_TYPE_TUPLE
                 || kind == AST_PAT_TUPLE || kind == AST_PAT_VARIANT
                 || kind == AST_ITEM_IMPL || kind == AST_ITEM_TRAIT {
@@ -761,6 +770,19 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
             let d = nd[base + 7];
             let i0 = nd[base + 3];
             loader_remap_type_params(&mut *ch, d, i0, soff);
+        }
+        // Asm extra list: options (at `c`, `d` entries) are
+        // strs indices (+ `soff`); `c` was already remapped
+        // in pass 1.
+        if kind == AST_EXPR_ASM {
+            let c = nd[base + 6];
+            let d = nd[base + 7];
+            let mut s = 0;
+            while s < d {
+                let old = ch[c + s];
+                ch[c + s] = old + soff;
+                s += 1;
+            }
         }
         j += 1;
     }
@@ -872,7 +894,10 @@ pub fn loader_merge(pr: &ParseResult, module: &str, pkg: &str, file_idx: i32, ro
             let pubf = ast_ch(&pr.nodes, item);
             vis_names.push(nm);
             vis_modules.push(format!("{}", module));
-            vis_public.push(pubf);
+            // v3.1.0: a top-level `fn` node's `ch` is a bitmask
+            // (bit 0 = pub, bit 1 = `unsafe fn`); the visibility
+            // table holds 0/1 only, so mask the pub bit.
+            vis_public.push(pubf & 1);
             vis_packages.push(format!("{}", pkg));
         }
         r += 1;
@@ -1520,7 +1545,7 @@ fn rw_type_contains_mangled(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: 
         }
         return false;
     }
-    if kind == AST_TYPE_REF || kind == AST_TYPE_ARRAY || kind == AST_TYPE_SLICE {
+    if kind == AST_TYPE_REF || kind == AST_TYPE_ARRAY || kind == AST_TYPE_SLICE || kind == AST_TYPE_RAWPTR {
         let inner = ast_a(nd, ty);
         return rw_type_contains_mangled(nd, ch, ss, inner);
     }
@@ -2146,7 +2171,7 @@ fn loader_load_program_inner(root: String, ov_paths: &Vec<String>, ov_texts: &Ve
 //
 // `loader_load_project` mirrors Rust `load_project`
 // (`src/modules.rs`, three phases) but with the Ferra order
-// decided in PORT-V2.0.md §8: collect -> index -> rewrite
+// decided in docs/self-hosting/PORT-V2.0.md §8: collect -> index -> rewrite
 // per-file -> merge. P3 implemented collect (Phase A) + index
 // and checks (Phase B); P4 rewrites each file between the
 // pass-2 parse and the merge, so `loader_merge` records
@@ -2216,7 +2241,7 @@ fn loader_type_first_named(pr: &ParseResult, ty: i32) -> String {
     if kind == AST_TYPE_NAMED {
         return ast_text_str(pr, ty);
     }
-    if kind == AST_TYPE_REF || kind == AST_TYPE_ARRAY || kind == AST_TYPE_SLICE {
+    if kind == AST_TYPE_REF || kind == AST_TYPE_ARRAY || kind == AST_TYPE_SLICE || kind == AST_TYPE_RAWPTR {
         let inner = ast_a(&pr.nodes, ty);
         return loader_type_first_named(pr, inner);
     }
@@ -2352,7 +2377,10 @@ fn loader_collect_file(path: String, module: String, pkg_idx: i32, root_idx: i32
             let kind = ast_kind(&pr.nodes, item);
             if kind != AST_ITEM_MOD {
                 let line = ast_line(&pr.nodes, item);
-                let pubf = ast_ch(&pr.nodes, item);
+                // v3.1.0: a top-level `fn` node's `ch` is a bitmask
+                // (bit 0 = pub, bit 1 = `unsafe fn`); `decl_public`
+                // holds 0/1 only, so mask the pub bit.
+                let pubf = ast_ch(&pr.nodes, item) & 1;
                 if kind == AST_ITEM_FN {
                     decl_file.push(file_idx);
                     decl_kind.push(0);
@@ -2587,7 +2615,7 @@ fn rw_rewrite_type(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, t
         }
         return;
     }
-    if kind == AST_TYPE_REF || kind == AST_TYPE_ARRAY || kind == AST_TYPE_SLICE {
+    if kind == AST_TYPE_REF || kind == AST_TYPE_ARRAY || kind == AST_TYPE_SLICE || kind == AST_TYPE_RAWPTR {
         let inner = ast_a(&*nd, ty);
         rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, inner, tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
         return;
@@ -2741,7 +2769,7 @@ fn rw_collect_bound_names_stmt(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, s
 
 fn rw_collect_bound_names_expr(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, expr: i32, out: &mut Vec<String>) {
     let kind = ast_kind(nd, expr);
-    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_LOOP {
+    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK || kind == AST_EXPR_LOOP {
         let lst = ast_lst(nd, expr);
         let llen = ast_llen(nd, expr);
         rw_collect_bound_names_stmts(nd, ch, ss, lst, llen, &mut *out);
@@ -3086,10 +3114,27 @@ fn rw_rewrite_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, e
         }
         return;
     }
-    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_LOOP {
+    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK || kind == AST_EXPR_LOOP {
         let lst = ast_lst(&*nd, expr);
         let llen = ast_llen(&*nd, expr);
         rw_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        return;
+    }
+    if kind == AST_EXPR_RAW_ADDR {
+        let pl = ast_a(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, pl, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        return;
+    }
+    if kind == AST_EXPR_ASM {
+        let lst = ast_lst(&*nd, expr);
+        let llen = ast_llen(&*nd, expr);
+        let mut k = 0;
+        while k < llen && rw[0] == 1 {
+            let op_node = ch[lst + k];
+            let oe = ast_a(&*nd, op_node);
+            rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, oe, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+            k += 1;
+        }
         return;
     }
     if kind == AST_EXPR_WHILE {

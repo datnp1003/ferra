@@ -584,7 +584,10 @@ fn main() -> i32 {
     if expect_err("fn main() {\n    let x = ;\n}\n".to_string(), "expected expression, found ';'", 2, 13, "err-empty-let") { passed += 1; } else { failed += 1; }
     if expect_err("fn main() {\n    let mut x = 1;\n    x = 2\n}\n".to_string(), "expected ';', found '}'", 4, 1, "err-missing-semi") { passed += 1; } else { failed += 1; }
     if expect_err("mod foo { fn x() {} }".to_string(), "inline module bodies are not supported; write `mod foo;` and put the code in `foo.fer`", 1, 9, "err-inline-mod") { passed += 1; } else { failed += 1; }
-    if expect_err("fn main() { let p: *const i32 = 0 as *const i32; }".to_string(), "raw pointers (`*const T` / `*mut T`) are not supported in v1.0, even inside `unsafe` blocks; use `&T` / `&mut T` instead", 1, 20, "err-raw-pointer") { passed += 1; } else { failed += 1; }
+    // v3.1.0: raw pointer types now parse (the v1.0 error above
+    // is gone); `unsafe fn` and `asm!` parse too.
+    if expect_src_items("fn main() { let p: *const i32 = 0 as *const i32; }\nunsafe fn f() {}\n".to_string(), "FF", "main,f", "synth-raw-pointer") { passed += 1; } else { failed += 1; }
+    if expect_src_items("fn main() { unsafe { asm!(\"nop\"); } }\n".to_string(), "F", "main", "synth-asm") { passed += 1; } else { failed += 1; }
     if expect_err("fn main() {\n".to_string(), "expected '}', found end of file", 2, 1, "err-unclosed-fn") { passed += 1; } else { failed += 1; }
     if expect_err("fn main() { let x = 1 }".to_string(), "expected ';', found '}'", 1, 23, "err-let-semi") { passed += 1; } else { failed += 1; }
     if expect_err("fn f(x: fn) {}".to_string(), "expected type, found 'fn'", 1, 9, "err-bad-type") { passed += 1; } else { failed += 1; }

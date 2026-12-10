@@ -102,7 +102,7 @@ pub fn runtime_print_helper(kind: i32) -> String {
 // free) guarding `ferra_alloc` / `ferra_free` — the arena
 // bump pointer, the freelist, and the `mmap`/`munmap`
 // paths — so two threads allocating at once cannot hand
-// out overlapping blocks (NET.md §7 Q16). States: 0 =
+// out overlapping blocks (docs/design/NET.md §7 Q16). States: 0 =
 // free, 1 = locked, 2 = locked with a waiter. Linux: a
 // 3-state futex lock — a locked `xchg` to claim,
 // `FUTEX_WAIT` on state 2 when contended, `FUTEX_WAKE` on
@@ -212,7 +212,7 @@ pub fn runtime_alloc(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, 
     // allocator lock (`runtime_alloc_lock_acquire` /
     // `runtime_alloc_lock_release`) — the arena bump
     // pointer, the freelist, and the `mmap` refill are all
-    // shared state (NET.md §7 Q16). The refill retry jumps
+    // shared state (docs/design/NET.md §7 Q16). The refill retry jumps
     // to the internal `alloc_body` label, not back to the
     // symbol entry, so the lock is taken exactly once per
     // call.
@@ -339,7 +339,7 @@ pub fn runtime_free(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, f
     // Thread-safe: the freelist push/pop and the `munmap`
     // run under the allocator lock (see
     // `runtime_alloc_lock_acquire`) — the freelist is shared
-    // with `ferra_alloc` (NET.md §7 Q16). The null check
+    // with `ferra_alloc` (docs/design/NET.md §7 Q16). The null check
     // runs before the lock is taken, so freeing null never
     // contends; so does the arena check above — the stored
     // size is written once at allocation time and never
@@ -2475,7 +2475,7 @@ pub fn runtime_channel_clone_sender(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: 
 // the closed-check jump is `CC_JNE` (closed == 1 -> free);
 // the Rust v1.3 implementation originally had `CC_JE`
 // here, which freed the box while senders were still live
-// — see V1.3.md §9.
+// — see docs/design/V1.3.md §9.
 pub fn runtime_channel_sender_drop(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
     x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_channel_sender_drop");
     x86_rr(&mut *code, 133, -1, X86_RDI, X86_RDI);
@@ -2630,4 +2630,397 @@ pub fn runtime_emit(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, f
     runtime_panic(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_panic_chan_cap", ".Lferra_chan_cap", 34);
     runtime_panic(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_panic_index", ".Lferra_index", 20);
     runtime_panic(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_panic_oom", ".Lferra_oom", 14);
+}
+
+// ---------- v3.1.0 freestanding runtime (docs/design/V3.1.md §6) ----------
+//
+// The OS-free runtime subset: a bump allocator, panic-to-halt,
+// `ferra_boot_info()`, and the pure string/Vec/Box/slice/enum
+// helpers shared with the hosted runtime. Everything that
+// prints, reads, writes, spawns, locks, or sockets is omitted
+// — the type checker rejects those in freestanding mode, so
+// no IR references them (an unresolved code symbol at link
+// time would be a compiler bug, not a missing feature).
+// Mirrors `emit_runtime_freestanding` in `src/elf.rs`.
+
+// The halt loop (`hlt; jmp .` — docs/design/V3.1.md §6.5).
+pub fn runtime_halt(code: &mut Vec<i32>) {
+    let bs = vec![244, 235, 254];
+    x86_raw(&mut *code, &bs);
+}
+
+// Record the panic message (msg ptr in `%rdi`, len in
+// `%rsi`) into `__ferra_panic_info` and halt. Layout
+// (docs/design/V3.1.md §6.5): `msg_ptr: u64, msg_len: u64, file_ptr: u64,
+// line: u32, col: u32` — 32 bytes in `.data`.
+pub fn runtime_panic_halt(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_panic_halt");
+    x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RAX, "__ferra_panic_info");
+    x86_mem_base(&mut *code, 137, -1, X86_RDI, X86_RAX, 0);
+    x86_mem_base(&mut *code, 137, -1, X86_RSI, X86_RAX, 8);
+    // file_ptr/line/col stay zero (the `.data` slot is
+    // zero-initialised; only msg_ptr/msg_len are written).
+    runtime_halt(&mut *code);
+}
+
+// A named panic that records a fixed `.rodata` message and
+// halts (the freestanding replacement for `runtime_panic`).
+pub fn runtime_panic_halt_msg(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>, sym: &str, data: &str, len: i32) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, sym);
+    x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDI, data);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, len);
+    x86_jmp_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_panic_halt");
+}
+
+// `ferra_oom` — out of memory: record the fixed marker and
+// halt (the §9.2 test-exit port is NOT written on OOM).
+pub fn runtime_oom(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_oom");
+    x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDI, ".Lferra_oom");
+    // "out of memory" without the trailing newline.
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 13);
+    x86_jmp_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_panic_halt");
+}
+
+// `ferra_boot_info() -> usize` — the saved Multiboot2 info
+// pointer, or 0 with no boot method (docs/design/V3.1.md §6.2).
+pub fn runtime_boot_info(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_boot_info");
+    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RAX, "__ferra_boot_info");
+    x86_ret(&mut *code);
+}
+
+// The bump allocator (docs/design/V3.1.md §6.4). Heap
+// `[__ferra_heap_start, __ferra_heap_end)`; `ferra_heap_cur`
+// in `.data`, initialised to `__ferra_heap_start`.
+// `ferra_alloc(size)`: `size = align_up(size + 8, 8)`; if
+// `ferra_heap_cur + size > __ferra_heap_end` -> `ferra_oom()`;
+// store the size at `[ptr]`, return `ptr + 8` (the same
+// `[ptr - 8]` header convention as hosted).
+pub fn runtime_alloc_bump(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>, abs_pos: &mut Vec<i32>, abs_name: &mut Vec<String>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_alloc");
+    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RAX, "ferra_heap_cur");
+    x86_imm8_reg(&mut *code, 0, X86_RDI, 8);
+    x86_imm8_reg(&mut *code, 0, X86_RDI, 7);
+    x86_imm8_reg(&mut *code, 4, X86_RDI, 248);
+    // lea (%rax,%rdi), %rcx — new cur (raw bytes: 48 8D 0C 38).
+    let bs = vec![72, 141, 12, 56];
+    x86_raw(&mut *code, &bs);
+    x86_movabs_sym(&mut *code, &mut *abs_pos, &mut *abs_name, X86_RDX, "__ferra_heap_end");
+    x86_rr(&mut *code, 57, -1, X86_RDX, X86_RCX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "ferra_oom");
+    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_heap_cur");
+    x86_mem_base(&mut *code, 137, -1, X86_RDI, X86_RAX, 0);
+    x86_mem_base(&mut *code, 141, -1, X86_RAX, X86_RAX, 8);
+    x86_ret(&mut *code);
+}
+
+// `ferra_free` is always a no-op (docs/design/V3.1.md §6.4).
+pub fn runtime_free_noop(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_free");
+    x86_ret(&mut *code);
+}
+
+// `ferra_realloc(ptr, new_size)` — bump-allocate fresh,
+// copy `min(old_size, new_size)`, leak the old block.
+pub fn runtime_realloc_bump(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_realloc");
+    x86_push_reg(&mut *code, X86_RDI);
+    x86_push_reg(&mut *code, X86_RSI);
+    x86_rr(&mut *code, 137, -1, X86_RSI, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
+    x86_pop_reg(&mut *code, X86_RCX);
+    x86_pop_reg(&mut *code, X86_RSI);
+    x86_rr(&mut *code, 133, -1, X86_RSI, X86_RSI);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "re_done");
+    x86_mem_base(&mut *code, 139, -1, X86_RDX, X86_RSI, -8);
+    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RDX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JBE, "re_copy");
+    x86_rr(&mut *code, 137, -1, X86_RCX, X86_RDX);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "re_copy");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RDI);
+    let bs = vec![243, 164];
+    x86_raw(&mut *code, &bs);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "re_done");
+    x86_ret(&mut *code);
+}
+
+// `std::net` frame setup: push %rbp; mov %rsp, %rbp;
+// sub $frame, %rsp. Mirrors `emit_net_frame` in `src/elf.rs`.
+pub fn runtime_net_frame(code: &mut Vec<i32>, frame: i32) {
+    x86_b(&mut *code, 85);
+    x86_rr(&mut *code, 137, -1, X86_RSP, X86_RBP);
+    x86_b(&mut *code, 72);
+    x86_b(&mut *code, 129);
+    x86_b(&mut *code, 236);
+    x86_u32(&mut *code, frame);
+}
+
+// Build an `Err` `Result` box from the rodata string
+// `label` and return from the current frame-based helper
+// (`leave; ret`). The caller must have done any cleanup
+// (close/free) first. Mirrors `emit_net_err`.
+pub fn runtime_net_err(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, label: &str) {
+    x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDI, label);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_string_from");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RSI);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 1);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
+    x86_b(&mut *code, 201);
+    x86_ret(&mut *code);
+}
+
+// Build an `Ok` `Result` box from the payload in `%rsi`
+// and return from the current frame-based helper.
+// Mirrors `emit_net_ok_ret`.
+pub fn runtime_net_ok_ret(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>) {
+    let bs = vec![49, 255];
+    x86_raw(&mut *code, &bs);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
+    x86_b(&mut *code, 201);
+    x86_ret(&mut *code);
+}
+
+// `ferra_utf8_validate(ptr in %rdi, len in %rsi) -> i32`:
+// 1 if the bytes are valid UTF-8, 0 otherwise. Mirrors
+// `emit_net_utf8_validate` in `src/elf.rs`.
+pub fn runtime_net_utf8_validate(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_utf8_validate");
+    // %rax = cursor, %rcx = end, %r8 = byte, %r9 =
+    // remaining continuations, %r10 = second-byte low,
+    // %rdx = second-byte high (then constant scratch).
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RCX);
+    x86_rr(&mut *code, 1, -1, X86_RSI, X86_RCX);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "uv_loop");
+    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "uv_valid");
+    x86_movzbq_base(&mut *code, X86_R8, X86_RAX);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX);
+    // ASCII fast path.
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 128);
+    x86_rr(&mut *code, 57, -1, X86_RDX, X86_R8);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "uv_loop");
+    // 0x80..0xC1 (continuation / overlong): invalid.
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 194);
+    x86_rr(&mut *code, 57, -1, X86_RDX, X86_R8);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "uv_invalid");
+    // 0xC2..0xDF: 2-byte; 0xE0..0xEF: 3-byte; 0xF0..0xF4:
+    // 4-byte; 0xF5+: invalid.
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 224);
+    x86_rr(&mut *code, 57, -1, X86_RDX, X86_R8);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "uv_two");
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 240);
+    x86_rr(&mut *code, 57, -1, X86_RDX, X86_R8);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "uv_three");
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 244);
+    x86_rr(&mut *code, 57, -1, X86_RDX, X86_R8);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JBE, "uv_four");
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "uv_invalid");
+    // 2-byte: one continuation in [0x80, 0xBF].
+    x86_local_add(&mut *ln, &mut *lo, &*code, "uv_two");
+    x86_mov_imm32_reg(&mut *code, X86_R9, 1);
+    x86_mov_imm32_reg(&mut *code, X86_R10, 128);
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 191);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "uv_second");
+    // 3-byte: two continuations; the second byte's range
+    // depends on the lead: E0 -> [A0, BF] (no overlong),
+    // ED -> [80, 9F] (no surrogates), else [80, BF].
+    x86_local_add(&mut *ln, &mut *lo, &*code, "uv_three");
+    x86_mov_imm32_reg(&mut *code, X86_R9, 2);
+    x86_mov_imm32_reg(&mut *code, X86_R10, 128);
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 191);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 224);
+    x86_rr(&mut *code, 57, -1, X86_RDI, X86_R8);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "uv_three_e0");
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 237);
+    x86_rr(&mut *code, 57, -1, X86_RDI, X86_R8);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "uv_three_ed");
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "uv_second");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "uv_three_e0");
+    x86_mov_imm32_reg(&mut *code, X86_R10, 160);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "uv_second");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "uv_three_ed");
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 159);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "uv_second");
+    // 4-byte: three continuations; F0 -> [90, BF] (no
+    // overlong), F4 -> [80, 8F] (<= U+10FFFF), else [80, BF].
+    x86_local_add(&mut *ln, &mut *lo, &*code, "uv_four");
+    x86_mov_imm32_reg(&mut *code, X86_R9, 3);
+    x86_mov_imm32_reg(&mut *code, X86_R10, 128);
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 191);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 240);
+    x86_rr(&mut *code, 57, -1, X86_RDI, X86_R8);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "uv_four_f0");
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 244);
+    x86_rr(&mut *code, 57, -1, X86_RDI, X86_R8);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "uv_four_f4");
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "uv_second");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "uv_four_f0");
+    x86_mov_imm32_reg(&mut *code, X86_R10, 144);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "uv_second");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "uv_four_f4");
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 143);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "uv_second");
+    // The second byte must be in [lo, hi].
+    x86_local_add(&mut *ln, &mut *lo, &*code, "uv_second");
+    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "uv_invalid");
+    x86_movzbq_base(&mut *code, X86_R8, X86_RAX);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX);
+    x86_rr(&mut *code, 57, -1, X86_R10, X86_R8);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "uv_invalid");
+    x86_rr(&mut *code, 57, -1, X86_RDX, X86_R8);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "uv_invalid");
+    x86_reg_op(&mut *code, 255, -1, 1, X86_R9);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "uv_loop");
+    // The remaining bytes are plain continuations [0x80, 0xBF].
+    x86_local_add(&mut *ln, &mut *lo, &*code, "uv_rest");
+    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "uv_invalid");
+    x86_movzbq_base(&mut *code, X86_R8, X86_RAX);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX);
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 128);
+    x86_rr(&mut *code, 57, -1, X86_RDX, X86_R8);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "uv_invalid");
+    x86_mov_imm32_reg(&mut *code, X86_RDX, 191);
+    x86_rr(&mut *code, 57, -1, X86_RDX, X86_R8);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "uv_invalid");
+    x86_reg_op(&mut *code, 255, -1, 1, X86_R9);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "uv_rest");
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "uv_loop");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "uv_valid");
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 1);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "uv_invalid");
+    let bs = vec![49, 192];
+    x86_raw(&mut *code, &bs);
+    x86_ret(&mut *code);
+}
+
+// `ferra_string_from_utf8(vec in %rdi) ->
+// Result<String, String>` — pack the `Vec`'s slots into a
+// temp buffer, validate it as UTF-8, then build the `String`
+// from the packed bytes (a `Vec<u8>`'s 8-byte slots cannot
+// be reused as the `String`'s packed buffer, so this
+// repacks — see docs/design/NET.md §1.3). The `Vec` is dropped on both
+// paths. Frame (48 bytes): -8 vec, -16 len, -24 slots
+// (then string), -32 packed. Mirrors
+// `emit_string_from_utf8` in `src/elf.rs`.
+pub fn runtime_string_from_utf8(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_string_from_utf8");
+    runtime_net_frame(&mut *code, 48);
+    x86_mem_rbp(&mut *code, 137, -1, X86_RDI, -8);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, 0);
+    x86_mem_rbp(&mut *code, 137, -1, X86_RAX, -16);
+    x86_mem_base(&mut *code, 141, -1, X86_RAX, X86_RDI, 16);
+    x86_mem_rbp(&mut *code, 137, -1, X86_RAX, -24);
+    // Empty input: an empty String, no validation needed.
+    x86_mem_rbp(&mut *code, 139, -1, X86_RAX, -16);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "fu_empty");
+    // packed = ferra_alloc(len); pack the slots.
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RDI);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
+    x86_mem_rbp(&mut *code, 137, -1, X86_RAX, -32);
+    let bs0 = vec![49, 201];
+    x86_raw(&mut *code, &bs0);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fu_pack");
+    x86_mem_rbp(&mut *code, 59, -1, X86_RCX, -16);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "fu_pack_done");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RSI, -24);
+    x86_rr(&mut *code, 137, -1, X86_RCX, X86_RAX);
+    x86_shift_imm8(&mut *code, 4, X86_RAX, 3);
+    x86_rr(&mut *code, 1, -1, X86_RSI, X86_RAX);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RAX, 0);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RSI, -32);
+    let bs1 = vec![136, 4, 14];
+    x86_raw(&mut *code, &bs1);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RCX);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "fu_pack");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fu_pack_done");
+    // Validate the packed bytes.
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -32);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RSI, -16);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_utf8_validate");
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "fu_invalid");
+    // Build the String from the packed bytes.
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -32);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RSI, -16);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_string_from_bytes");
+    x86_mem_rbp(&mut *code, 137, -1, X86_RAX, -24);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -32);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_drop_vec");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RSI, -24);
+    runtime_net_ok_ret(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fu_empty");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_drop_vec");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -24);
+    let bs2 = vec![49, 246];
+    x86_raw(&mut *code, &bs2);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_string_from_bytes");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RSI);
+    runtime_net_ok_ret(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fu_invalid");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -32);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_drop_vec");
+    runtime_net_err(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, ".Lferra_net_utf8_err");
+}
+
+// The freestanding runtime subset, in Rust's order.
+// `abs_pos` / `abs_name` collect the `movabs` absolute-symbol
+// fixups (only `ferra_alloc` uses one). Mirrors
+// `emit_runtime_freestanding` in `src/elf.rs`.
+pub fn runtime_emit_freestanding(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>, abs_pos: &mut Vec<i32>, abs_name: &mut Vec<String>) {
+    runtime_alloc_bump(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, &mut *abs_pos, &mut *abs_name);
+    runtime_free_noop(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_realloc_bump(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_str_eq(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_str_cmp(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_str_case(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_str_lower", "sl_loop", "sl_store", "sl_done", 65, 90, 0);
+    runtime_str_case(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_str_upper", "su_loop", "su_store", "su_done", 97, 122, 5);
+    runtime_char_case(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_char_lower", "cl_done", 65, 90, 0);
+    runtime_char_case(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_char_upper", "cu_done", 97, 122, 5);
+    runtime_panic_halt_msg(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_panic_divzero", ".Lferra_divzero", 26);
+    runtime_string_from(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_box_new(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_drop_string(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_drop(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_drop_box", "db_done");
+    runtime_vec_new(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_vec_push(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_slice_new(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_slice_of_array(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_drop(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_drop_vec", "dv_done");
+    runtime_drop(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_drop_slice", "dslice_done");
+    runtime_enum_new(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_drop_vec_string(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_string_from_cstr(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_string_from_bytes(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_str_concat(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_str_slice(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_string_from_char(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_int_to_string(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_bool_to_string(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_str_contains(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_str_find(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_path_to_cstr(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_string_from_utf8(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_net_utf8_validate(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_panic_halt_msg(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_panic_chan_closed", ".Lferra_chan_closed", 23);
+    runtime_panic_halt_msg(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_panic_chan_cap", ".Lferra_chan_cap", 34);
+    runtime_panic_halt_msg(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_panic_index", ".Lferra_index", 20);
+    // `ferra_panic_oom` is what the IR calls on an
+    // allocation failure (e.g. Vec growth); the bump
+    // allocator itself jumps to `ferra_oom`. Both record
+    // the same message and halt.
+    runtime_panic_halt_msg(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_panic_oom", ".Lferra_oom", 14);
+    runtime_panic_halt(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_oom(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_boot_info(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
 }

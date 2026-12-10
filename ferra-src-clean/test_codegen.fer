@@ -19,7 +19,7 @@
 // binaries land in `ferra-src/codegen_out/<stem>`.
 //
 // WHAT IT CANNOT DO (Ferra v1.0 has no process spawning,
-// no `Command` — BOOTSTRAP.md G-17): it cannot RUN the
+// no `Command` — docs/self-hosting/BOOTSTRAP.md G-17): it cannot RUN the
 // produced binary from inside Ferra, and it cannot run
 // the Rust compiler to compare outputs. Execution
 // comparison is therefore done by the companion shell
@@ -48,6 +48,7 @@ mod types_typecheck;
 mod expand_expand;
 mod borrowck_borrowck;
 mod ir_lower;
+mod ir_float;
 mod ir_opt;
 mod codegen_codegen;
 
@@ -67,7 +68,8 @@ fn empty_program() -> IrProgram {
     let e_irch: Vec<i32> = Vec::new();
     let e_iss: Vec<String> = Vec::new();
     let e_strs: Vec<String> = Vec::new();
-    return ir_program_new(e_names, e_meta, e_fch, e_fstrs, e_ins, e_ich, e_cnames, e_irt, e_irch, e_iss, e_strs);
+    let e_asm: Vec<String> = Vec::new();
+    return ir_program_new(e_names, e_meta, e_fch, e_fstrs, e_ins, e_ich, e_cnames, e_irt, e_irch, e_iss, e_strs, e_asm);
 }
 
 // Lower one fixture through load / expand / typecheck /

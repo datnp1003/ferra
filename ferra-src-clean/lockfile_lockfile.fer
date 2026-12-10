@@ -1,5 +1,5 @@
 // lockfile/lockfile.fer — `ferra.lock` render / parse / verify
-// (V2.0.md §4.4; mirrors src/lockfile.rs).
+// (docs/design/V2.0.md §4.4; mirrors src/lockfile.rs).
 //
 // Format version 1, byte-exact (see `lockfile_text`): a 3-line
 // header comment, a blank line, `version = 1`, then per package
@@ -354,7 +354,7 @@ pub fn lockfile_read(path: &str) -> LockEntries {
 
 // ---------- --locked verification ----------
 
-// `--locked` verification (V2.0.md §4.4): the lockfile must
+// `--locked` verification (docs/design/V2.0.md §4.4): the lockfile must
 // exist and match the resolution exactly. Returns (ok, err).
 pub fn lockfile_verify(g: &ResolveGraph, path: &str) -> (bool, String) {
     if !resolve_file_exists(path) {

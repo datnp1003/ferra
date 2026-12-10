@@ -128,7 +128,7 @@ pub fn lex(src: String, file: String) -> LexResult {
     return lex_impl(src, file, 0);
 }
 
-// Comment-preserving lex mode (LSP-FMT.md §6.1): like `lex`,
+// Comment-preserving lex mode (docs/design/LSP-FMT.md §6.1): like `lex`,
 // but `//` and `/* ... */` comments are emitted as tokens
 // (kind codes 80/81, text without the delimiters) instead of
 // being skipped. The formatter consumes these tokens (§1.8);

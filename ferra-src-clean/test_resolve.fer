@@ -275,7 +275,7 @@ fn main() -> i32 {
     t_pkg(&format!("{}/app2", t13), "app2", "0.1.0", false, "[dependencies]\nbare = { path = \"../bare\" }\n");
     let g14 = t_resolve(&format!("{}/app2/ferra.toml", t13), &format!("{}/app2", t13));
     let e14 = resolve_graph_err(&g14);
-    let ok14 = !resolve_graph_ok(&g14) && e14 == "error: dependency 'bare' at ../bare has no ferra.toml; a dependency must be a package (see V2.0.md §2.1)";
+    let ok14 = !resolve_graph_ok(&g14) && e14 == "error: dependency 'bare' at ../bare has no ferra.toml; a dependency must be a package (see docs/design/V2.0.md §2.1)";
     if !ok14 {
         println!("nomanifest err: {}", e14);
     }

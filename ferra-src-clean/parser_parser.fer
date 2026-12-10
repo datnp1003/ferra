@@ -76,6 +76,10 @@ pub struct ParseFnHeader {
     ret: i32,
     line: i32,
     col: i32,
+    // v3.1.0: 1 when the header was `unsafe fn` (the body is
+    // implicitly an `unsafe` block; calling it requires
+    // `unsafe`). Stored in the Fn node's `ch` bit 1.
+    is_unsafe: i32,
 }
 
 // One parameter: `name` is a `strs` index, `ty` a type node.
@@ -500,6 +504,20 @@ pub fn parse_program(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
             pub_flag = 1;
         }
         let code2 = parse_peek_code(t, &mut *st);
+        // v3.1.0: `unsafe fn` at top level (an `unsafe` not
+        // followed by `fn` falls through to the "expected
+        // item" error below).
+        if code2 == 29 {
+            let n1 = parse_peek_at_code(t, &mut *st, 1);
+            if n1 == 10 {
+                let f = parse_fn(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag);
+                if f < 0 {
+                    break;
+                }
+                roots.push(f);
+                continue;
+            }
+        }
         if code2 == 10 {
             let f = parse_fn(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag);
             if f < 0 {
@@ -568,7 +586,7 @@ pub fn parse_program(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
 }
 
 fn parse_fn_header_bad(line: i32, col: i32) -> ParseFnHeader {
-    return ParseFnHeader { name: -1, tp_start: 0, tp_len: 0, params_start: 0, params_len: 0, ret: -1, line: line, col: col };
+    return ParseFnHeader { name: -1, tp_start: 0, tp_len: 0, params_start: 0, params_len: 0, ret: -1, line: line, col: col, is_unsafe: 0 };
 }
 
 fn parse_fn(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, pub_flag: i32) -> i32 {
@@ -583,7 +601,10 @@ fn parse_fn(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i3
     if st[AST_ST_OK] == 0 {
         return -1;
     }
-    return ast_node_new(&mut *nd, AST_ITEM_FN, h.name, pub_flag, h.tp_len, h.ret, body.start, body.len, h.tp_start, h.params_start, h.params_len, h.line, h.col);
+    // v3.1.0: the Fn node's `ch` is a bitmask — bit 0 public,
+    // bit 1 `unsafe fn`.
+    let chf = pub_flag + h.is_unsafe * 2;
+    return ast_node_new(&mut *nd, AST_ITEM_FN, h.name, chf, h.tp_len, h.ret, body.start, body.len, h.tp_start, h.params_start, h.params_len, h.line, h.col);
 }
 
 // Parse a `fn` header. `self_ty` is a type node index inside
@@ -596,6 +617,12 @@ fn parse_fn_header(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut
     let col = parse_peek_col(t, &mut *st);
     if st[AST_ST_OK] == 0 {
         return parse_fn_header_bad(line, col);
+    }
+    // v3.1.0: `unsafe fn` — the qualifier precedes `fn`.
+    let mut is_unsafe = 0;
+    if parse_peek_code(t, &mut *st) == 29 {
+        parse_advance(t, &mut *st);
+        is_unsafe = 1;
     }
     if !parse_expect(t, &mut *st, &mut *ss, 10, "'fn'") {
         return parse_fn_header_bad(line, col);
@@ -702,7 +729,7 @@ fn parse_fn_header(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut
             return parse_fn_header_bad(line, col);
         }
     }
-    return ParseFnHeader { name: name, tp_start: tp_start, tp_len: tp_len, params_start: params_start, params_len: params_len, ret: ret, line: line, col: col };
+    return ParseFnHeader { name: name, tp_start: tp_start, tp_len: tp_len, params_start: params_start, params_len: params_len, ret: ret, line: line, col: col, is_unsafe: is_unsafe };
 }
 
 // One parameter. Handles the `self` forms (`self`, `&self`,
@@ -849,7 +876,9 @@ fn parse_impl(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<
         if st[AST_ST_OK] == 0 {
             return -1;
         }
-        let m = ast_node_new(&mut *nd, AST_ITEM_FN, h.name, 0, h.tp_len, h.ret, body.start, body.len, h.tp_start, h.params_start, h.params_len, h.line, h.col);
+        // v3.1.0: method `ch` carries the `unsafe fn` bit (bit 1);
+        // methods have no `pub` bit.
+        let m = ast_node_new(&mut *nd, AST_ITEM_FN, h.name, h.is_unsafe * 2, h.tp_len, h.ret, body.start, body.len, h.tp_start, h.params_start, h.params_len, h.line, h.col);
         methods_acc.push(m);
     }
     if !parse_expect(t, &mut *st, &mut *ss, 76, "'}'") {
@@ -897,7 +926,8 @@ fn parse_trait(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec
         if !parse_expect(t, &mut *st, &mut *ss, 72, "';'") {
             return -1;
         }
-        let m = ast_node_new(&mut *nd, AST_ITEM_TRAIT_METHOD, h.name, 0, h.tp_len, h.ret, 0, 0, h.tp_start, h.params_start, h.params_len, h.line, h.col);
+        // v3.1.0: trait method `ch` carries the `unsafe fn` bit.
+        let m = ast_node_new(&mut *nd, AST_ITEM_TRAIT_METHOD, h.name, h.is_unsafe * 2, h.tp_len, h.ret, 0, 0, h.tp_start, h.params_start, h.params_len, h.line, h.col);
         methods_acc.push(m);
     }
     if !parse_expect(t, &mut *st, &mut *ss, 76, "'}'") {
@@ -1125,8 +1155,30 @@ pub fn parse_type(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut 
     let col = parse_peek_col(t, &mut *st);
     let code = parse_peek_code(t, &mut *st);
     if code == 42 {
-        parse_err(t, &mut *st, &mut *ss, "raw pointers (`*const T` / `*mut T`) are not supported in v1.0, even inside `unsafe` blocks; use `&T` / `&mut T` instead".to_string());
-        return -1;
+        // v3.1.0: `*const T` / `*mut T` raw pointer types.
+        // `mut` is a keyword token (12); `const` lexes as a
+        // keyword token too (13) in this compiler.
+        parse_advance(t, &mut *st);
+        let mut mutable = 0;
+        let mcode = parse_peek_code(t, &mut *st);
+        if mcode == 12 {
+            parse_advance(t, &mut *st);
+            mutable = 1;
+        } else if mcode == 13 {
+            parse_advance(t, &mut *st);
+            mutable = 0;
+        } else {
+            let found = parse_describe_current(t, &mut *st);
+            let mut msg = String::from("expected `const` or `mut` after `*` in a raw pointer type, found ");
+            msg.push_str(&found);
+            parse_err(t, &mut *st, &mut *ss, msg);
+            return -1;
+        }
+        let inner = parse_type(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+        if inner < 0 {
+            return -1;
+        }
+        return ast_node_new(&mut *nd, AST_TYPE_RAWPTR, -1, mutable, -1, inner, -1, -1, -1, 0, 0, line, col);
     }
     if code == 60 {
         parse_advance(t, &mut *st);
@@ -1635,50 +1687,114 @@ pub fn parse_binary(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mu
 }
 
 pub fn parse_unary(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>) -> i32 {
+    return parse_unary_cast(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, 1);
+}
+
+// v3.1.0: a cast (`as`) binds looser than any unary operator,
+// as in Rust: `&x as *const i32` is `(&x) as *const i32`,
+// `*p as u8` is `(*p) as u8`. The operand of a unary operator
+// is therefore parsed with `allow_cast = 0`, and the cast
+// itself is applied here, after the unary expression, when
+// `allow_cast` is 1.
+pub fn parse_unary_cast(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, allow_cast: i32) -> i32 {
     if st[AST_ST_OK] == 0 {
         return -1;
     }
     let line = parse_peek_line(t, &mut *st);
     let col = parse_peek_col(t, &mut *st);
     let code = parse_peek_code(t, &mut *st);
+    let mut expr = -1;
     if code == 41 {
         parse_advance(t, &mut *st);
-        let inner = parse_unary(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+        let inner = parse_unary_cast(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, 0);
         if inner < 0 {
             return -1;
         }
-        return ast_node_new(&mut *nd, AST_EXPR_UNARY, -1, -1, AST_UN_NEG, inner, -1, -1, -1, 0, 0, line, col);
-    }
-    if code == 59 {
+        expr = ast_node_new(&mut *nd, AST_EXPR_UNARY, -1, -1, AST_UN_NEG, inner, -1, -1, -1, 0, 0, line, col);
+    } else if code == 59 {
         parse_advance(t, &mut *st);
-        let inner = parse_unary(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+        let inner = parse_unary_cast(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, 0);
         if inner < 0 {
             return -1;
         }
-        return ast_node_new(&mut *nd, AST_EXPR_UNARY, -1, -1, AST_UN_NOT, inner, -1, -1, -1, 0, 0, line, col);
-    }
-    if code == 42 {
+        expr = ast_node_new(&mut *nd, AST_EXPR_UNARY, -1, -1, AST_UN_NOT, inner, -1, -1, -1, 0, 0, line, col);
+    } else if code == 42 {
         parse_advance(t, &mut *st);
-        let inner = parse_unary(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+        let inner = parse_unary_cast(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, 0);
         if inner < 0 {
             return -1;
         }
-        return ast_node_new(&mut *nd, AST_EXPR_UNARY, -1, -1, AST_UN_DEREF, inner, -1, -1, -1, 0, 0, line, col);
-    }
-    if code == 60 {
+        expr = ast_node_new(&mut *nd, AST_EXPR_UNARY, -1, -1, AST_UN_DEREF, inner, -1, -1, -1, 0, 0, line, col);
+    } else if code == 60 {
         parse_advance(t, &mut *st);
-        let mut op = AST_UN_REF;
-        if parse_peek_code(t, &mut *st) == 12 {
+        // v3.1.0: `&raw const place` / `&raw mut place`.
+        // `raw` is contextual: `&raw` is only a raw-address
+        // operator when `const`/`mut` follows it — a
+        // variable literally named `raw` still borrows
+        // normally (`&raw` == `&(raw)`), as the Ferra-written
+        // compiler's own sources do.
+        let pcode = parse_peek_code(t, &mut *st);
+        let ptext = parse_peek_text(t, &mut *st);
+        let mut is_raw = 0;
+        if pcode == 1 && ptext == "raw" {
+            let p1 = parse_peek_at_code(t, &mut *st, 1);
+            if p1 == 13 || p1 == 12 {
+                is_raw = 1;
+            }
+        }
+        if is_raw == 1 {
             parse_advance(t, &mut *st);
-            op = AST_UN_REFMUT;
+            let mut mutable = 0;
+            let mcode = parse_peek_code(t, &mut *st);
+            if mcode == 12 {
+                parse_advance(t, &mut *st);
+                mutable = 1;
+            } else if mcode == 13 {
+                parse_advance(t, &mut *st);
+                mutable = 0;
+            } else {
+                let found = parse_describe_current(t, &mut *st);
+                let mut msg = String::from("expected `const` or `mut` after `&raw`, found ");
+                msg.push_str(&found);
+                parse_err(t, &mut *st, &mut *ss, msg);
+                return -1;
+            }
+            let place = parse_unary_cast(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, 0);
+            if place < 0 {
+                return -1;
+            }
+            expr = ast_node_new(&mut *nd, AST_EXPR_RAW_ADDR, -1, mutable, -1, place, -1, -1, -1, 0, 0, line, col);
+        } else {
+            let mut op = AST_UN_REF;
+            if parse_peek_code(t, &mut *st) == 12 {
+                parse_advance(t, &mut *st);
+                op = AST_UN_REFMUT;
+            }
+            let inner = parse_unary_cast(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, 0);
+            if inner < 0 {
+                return -1;
+            }
+            expr = ast_node_new(&mut *nd, AST_EXPR_UNARY, -1, -1, op, inner, -1, -1, -1, 0, 0, line, col);
         }
-        let inner = parse_unary(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
-        if inner < 0 {
+    } else {
+        expr = parse_postfix(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+        if expr < 0 {
             return -1;
         }
-        return ast_node_new(&mut *nd, AST_EXPR_UNARY, -1, -1, op, inner, -1, -1, -1, 0, 0, line, col);
     }
-    return parse_postfix(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+    // `as` binds looser than the unary operators: apply it
+    // here, after the whole unary expression.
+    if allow_cast == 1 {
+        while st[AST_ST_OK] == 1 && parse_peek_code(t, &mut *st) == 28 {
+            parse_advance(t, &mut *st);
+            let ty = parse_type(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+            if ty < 0 {
+                return -1;
+            }
+            expr = ast_node_new(&mut *nd, AST_EXPR_CAST, -1, -1, -1, expr, ty, -1, -1, 0, 0, line, col);
+        }
+    }
+    return expr;
 }
 
 pub fn parse_postfix(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>) -> i32 {
@@ -1822,14 +1938,12 @@ pub fn parse_postfix(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
             expr = ast_node_new(&mut *nd, AST_EXPR_TRY, -1, -1, -1, expr, -1, -1, -1, 0, 0, line, col);
             continue;
         }
+        // v3.1.0: `as` is NOT consumed here: casts bind looser
+        // than unary operators, so `parse_unary_cast`
+        // applies them after the unary expression. Break
+        // out of the postfix loop and let it see the `as`.
         if code == 28 {
-            parse_advance(t, &mut *st);
-            let ty = parse_type(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
-            if ty < 0 {
-                return -1;
-            }
-            expr = ast_node_new(&mut *nd, AST_EXPR_CAST, -1, -1, -1, expr, ty, -1, -1, 0, 0, line, col);
-            continue;
+            break;
         }
         break;
     }
@@ -1878,6 +1992,20 @@ pub fn parse_primary(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
         let path = parse_path(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
         if path < 0 {
             return -1;
+        }
+        // v3.1.0: `asm!` has its own operand grammar
+        // (`in("dx") 1021u16`, `out("al") status`,
+        // `options(nostack)`), which is not a list of
+        // expressions — parse it specially.
+        let pname = format!("{}", ss[path]);
+        if pname == "asm" {
+            let ncode = parse_peek_code(t, &mut *st);
+            if ncode == 59 {
+                let d1 = parse_peek_at_code(t, &mut *st, 1);
+                if d1 == 73 {
+                    return parse_asm_macro(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+                }
+            }
         }
         // Macro call: name!(args) — lexer gives Ident + Not +
         // delimiter. Delimiters: `name!(...)`, `name![...]`
@@ -2071,13 +2199,171 @@ pub fn parse_primary(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
         if st[AST_ST_OK] == 0 {
             return -1;
         }
-        return ast_node_new(&mut *nd, AST_EXPR_BLOCK, -1, -1, -1, -1, -1, -1, -1, stmts.start, stmts.len, line, col);
+        // v3.1.0: `unsafe { ... }` is a distinct expression so
+        // the checkers and IR can see the unsafe region.
+        return ast_node_new(&mut *nd, AST_EXPR_UNSAFE_BLOCK, -1, -1, -1, -1, -1, -1, -1, stmts.start, stmts.len, line, col);
     }
     let found = parse_describe_current(t, &mut *st);
     let mut msg = String::from("expected expression, found ");
     msg.push_str(&found);
     parse_err(t, &mut *st, &mut *ss, msg);
     return -1;
+}
+
+// v3.1.0: parse `asm!(template, operands..., options(...))`.
+// The `!` and `(` have not been consumed yet (the caller
+// checked them with `check`/`peek_at`). The line/col are the
+// `!` token's, matching the Rust parser's `asm_tok`.
+fn parse_asm_macro(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>) -> i32 {
+    if st[AST_ST_OK] == 0 {
+        return -1;
+    }
+    let line = parse_peek_line(t, &mut *st);
+    let col = parse_peek_col(t, &mut *st);
+    parse_advance(t, &mut *st);
+    if !parse_expect(t, &mut *st, &mut *ss, 73, "'('") {
+        return -1;
+    }
+    // Template: a string literal.
+    let mut template = -1;
+    if parse_peek_code(t, &mut *st) == 4 {
+        let text = parse_peek_text(t, &mut *st);
+        parse_advance(t, &mut *st);
+        template = ast_ss_push(&mut *ss, text);
+    } else {
+        let found = parse_describe_current(t, &mut *st);
+        let mut msg = String::from("first argument to `asm!` must be a string literal (the assembly template), found ");
+        msg.push_str(&found);
+        parse_err(t, &mut *st, &mut *ss, msg);
+        return -1;
+    }
+    let mut operands_acc: Vec<i32> = Vec::new();
+    let mut options_acc: Vec<i32> = Vec::new();
+    while parse_peek_code(t, &mut *st) == 69 {
+        parse_advance(t, &mut *st);
+        if parse_peek_code(t, &mut *st) == 74 {
+            break;
+        }
+        // `options(...)` group.
+        let pcode = parse_peek_code(t, &mut *st);
+        let ptext = parse_peek_text(t, &mut *st);
+        if pcode == 1 && ptext == "options" {
+            if options_acc.len() > 0 {
+                parse_err(t, &mut *st, &mut *ss, "only one `options(...)` group is allowed in an `asm!`".to_string());
+                return -1;
+            }
+            parse_advance(t, &mut *st);
+            if !parse_expect(t, &mut *st, &mut *ss, 73, "'('") {
+                return -1;
+            }
+            loop {
+                let opt = parse_expect_ident(t, &mut *st, &mut *ss);
+                if opt < 0 {
+                    return -1;
+                }
+                options_acc.push(opt);
+                if parse_peek_code(t, &mut *st) == 69 {
+                    parse_advance(t, &mut *st);
+                    continue;
+                }
+                break;
+            }
+            if !parse_expect(t, &mut *st, &mut *ss, 74, "')'") {
+                return -1;
+            }
+            continue;
+        }
+        // Operand: `in` / `out` / `inout` / `const`
+        // (`in` is a keyword token, 22; `const` is a
+        // keyword token, 13; `out` / `inout` are idents).
+        let mut kind = -1;
+        let kcode = parse_peek_code(t, &mut *st);
+        if kcode == 22 {
+            parse_advance(t, &mut *st);
+            kind = AST_ASM_IN;
+        } else if kcode == 13 {
+            parse_advance(t, &mut *st);
+            kind = AST_ASM_CONST;
+        } else {
+            let kidx = parse_expect_ident(t, &mut *st, &mut *ss);
+            if kidx < 0 {
+                return -1;
+            }
+            let ktext = format!("{}", ss[kidx]);
+            if ktext == "out" {
+                kind = AST_ASM_OUT;
+            } else if ktext == "inout" {
+                kind = AST_ASM_INOUT;
+            } else {
+                let mut msg = String::from("expected an `asm!` operand (`in`, `out`, `inout` or `const`), found '");
+                msg.push_str(&ktext);
+                msg.push_str("'");
+                parse_err(t, &mut *st, &mut *ss, msg);
+                return -1;
+            }
+        }
+        if kind == AST_ASM_IN || kind == AST_ASM_OUT || kind == AST_ASM_INOUT {
+            if !parse_expect(t, &mut *st, &mut *ss, 73, "'('") {
+                return -1;
+            }
+            let mut reg = -1;
+            let rcode = parse_peek_code(t, &mut *st);
+            if rcode == 4 {
+                let rtext = parse_peek_text(t, &mut *st);
+                parse_advance(t, &mut *st);
+                reg = ast_ss_push(&mut *ss, rtext);
+            } else if rcode == 1 {
+                let rtext = parse_peek_text(t, &mut *st);
+                if rtext == "reg" {
+                    parse_advance(t, &mut *st);
+                    reg = -1;
+                } else {
+                    let found = parse_describe_current(t, &mut *st);
+                    let mut msg = String::from("expected a register name (e.g. \"rax\") or `reg` in an `asm!` operand, found ");
+                    msg.push_str(&found);
+                    parse_err(t, &mut *st, &mut *ss, msg);
+                    return -1;
+                }
+            } else {
+                let found = parse_describe_current(t, &mut *st);
+                let mut msg = String::from("expected a register name (e.g. \"rax\") or `reg` in an `asm!` operand, found ");
+                msg.push_str(&found);
+                parse_err(t, &mut *st, &mut *ss, msg);
+                return -1;
+            }
+            if !parse_expect(t, &mut *st, &mut *ss, 74, "')'") {
+                return -1;
+            }
+            let val = parse_expr(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+            if val < 0 {
+                return -1;
+            }
+            let op = ast_node_new(&mut *nd, AST_ASM_OPERAND, reg, -1, kind, val, -1, -1, -1, 0, 0, line, col);
+            operands_acc.push(op);
+        } else {
+            // `const(...)`.
+            if !parse_expect(t, &mut *st, &mut *ss, 73, "'('") {
+                return -1;
+            }
+            let val = parse_expr(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+            if val < 0 {
+                return -1;
+            }
+            if !parse_expect(t, &mut *st, &mut *ss, 74, "')'") {
+                return -1;
+            }
+            let op = ast_node_new(&mut *nd, AST_ASM_OPERAND, -1, -1, AST_ASM_CONST, val, -1, -1, -1, 0, 0, line, col);
+            operands_acc.push(op);
+        }
+    }
+    if !parse_expect(t, &mut *st, &mut *ss, 74, "')'") {
+        return -1;
+    }
+    let ops_start = ast_ch_append(&mut *ch, &operands_acc);
+    let ops_len = operands_acc.len();
+    let opts_start = ast_ch_append(&mut *ch, &options_acc);
+    let opts_len = options_acc.len();
+    return ast_node_new(&mut *nd, AST_EXPR_ASM, template, -1, -1, -1, -1, opts_start, opts_len, ops_start, ops_len, line, col);
 }
 
 fn parse_if(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>) -> i32 {

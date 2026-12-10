@@ -111,6 +111,9 @@ pub struct TraitImpl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnItem {
     pub name: String,
+    /// v3.1.0: `unsafe fn` — the body is implicitly an `unsafe`
+    /// block; calling it requires `unsafe` (see typecheck).
+    pub is_unsafe: bool,
     /// Type parameters with their trait bounds
     /// (`fn id<T>(...)`, `fn show<T: Show>(x: T)`), empty for a
     /// plain fn (Phase 8 generics; v1.1 bounds).
@@ -207,6 +210,8 @@ pub enum Type {
     Unit,
     Named(String, Vec<Type>),
     Ref { mutable: bool, inner: Box<Type> },
+    /// v3.1.0 raw pointer: `*const T` / `*mut T`.
+    RawPtr { mutable: bool, inner: Box<Type> },
     Array { inner: Box<Type>, size: Option<usize> },
     Slice(Box<Type>),
     Tuple(Vec<Type>),
@@ -326,11 +331,40 @@ pub enum Expr {
     /// `?` error propagation: `read_num("42")?`. Phase 1 consumed the `?`
     /// with no node; Phase 2 keeps it so the checker can unwrap Result/Option.
     Try(Box<Expr>),
+    /// v3.1.0: `unsafe { ... }` block. Parsed distinctly from a plain
+    /// block so the checker / borrow checker / IR know the region
+    /// is unsafe (raw-pointer deref, volatile, `asm!` are allowed
+    /// inside it only).
+    UnsafeBlock(Vec<Stmt>),
+    /// v3.1.0: `&raw const place` / `&raw mut place` — address of a
+    /// place as a raw pointer, without creating a borrow.
+    RawAddr { mutable: bool, place: Box<Expr> },
+    /// v3.1.0: `asm!(template, operands..., options(...))`.
+    Asm {
+        template: String,
+        operands: Vec<AsmOperand>,
+        options: Vec<String>,
+        line: usize,
+        col: usize,
+    },
     Range {
         start: Box<Expr>,
         end: Box<Expr>,
         inclusive: bool,
     },
+}
+
+/// v3.1.0: one `asm!` operand.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AsmOperand {
+    /// `in(reg) expr` / `in("rax") expr`; `reg` is None for `reg`.
+    In { reg: Option<String>, expr: Box<Expr> },
+    /// `out(reg) place` / `out("rax") place`.
+    Out { reg: Option<String>, place: Box<Expr> },
+    /// `inout(reg) place`.
+    InOut { reg: Option<String>, place: Box<Expr> },
+    /// `const(expr)` — compile-time integer constant.
+    Const(Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -402,6 +436,13 @@ pub fn type_to_string(t: &Type) -> String {
                 format!("&{}", type_to_string(inner))
             }
         }
+        Type::RawPtr { mutable, inner } => {
+            if *mutable {
+                format!("*mut {}", type_to_string(inner))
+            } else {
+                format!("*const {}", type_to_string(inner))
+            }
+        }
         Type::Array { inner, size } => match size {
             Some(n) => format!("[{}; {n}]", type_to_string(inner)),
             None => format!("[{}]", type_to_string(inner)),
@@ -432,6 +473,13 @@ pub fn type_mangle(t: &Type) -> String {
                 format!("refmut_{}", type_mangle(inner))
             } else {
                 format!("ref_{}", type_mangle(inner))
+            }
+        }
+        Type::RawPtr { mutable, inner } => {
+            if *mutable {
+                format!("rawmut_{}", type_mangle(inner))
+            } else {
+                format!("rawconst_{}", type_mangle(inner))
             }
         }
         Type::Array { inner, size } => match size {
@@ -493,6 +541,10 @@ pub fn subst_self_ty(t: &Type, target: &Type) -> Type {
             args.iter().map(|a| subst_self_ty(a, target)).collect(),
         ),
         Type::Ref { mutable, inner } => Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(subst_self_ty(inner, target)),
+        },
+        Type::RawPtr { mutable, inner } => Type::RawPtr {
             mutable: *mutable,
             inner: Box::new(subst_self_ty(inner, target)),
         },

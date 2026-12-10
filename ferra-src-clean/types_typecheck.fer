@@ -104,7 +104,13 @@ pub const TC_CK_SELF_TY: i32 = 12;
 // v2.0 packages, G30). Set per item by `tc_set_cur_item`,
 // alongside `TC_CK_CUR_MODULE`; read by `tc_cur_package`.
 pub const TC_CK_CUR_PACKAGE: i32 = 13;
-pub const TC_CK_NSLOTS: i32 = 14;
+// v3.1.0: freestanding mode (§1) — hosted-only items are
+// errors (1 when `--target freestanding-x86_64`).
+pub const TC_CK_FREESTANDING: i32 = 14;
+// v3.1.0: nesting depth of `unsafe` blocks in the function
+// currently being checked (an `unsafe fn` counts as depth 1).
+pub const TC_CK_UNSAFE_DEPTH: i32 = 15;
+pub const TC_CK_NSLOTS: i32 = 16;
 
 // Scope variable entry stride in `vars`.
 pub const TC_VAR_STRIDE: i32 = 4;
@@ -173,6 +179,11 @@ pub fn tc_info_fn_ret(info: &ProgramInfo, f: i32) -> i32 {
 // Number of parameters of the function at defs index `f`.
 pub fn tc_info_fn_nparams(info: &ProgramInfo, f: i32) -> i32 {
     return info.defs[f * TC_DEFS_STRIDE + 3];
+}
+
+// v3.1.0: whether the function at defs index `f` is `unsafe fn`.
+pub fn tc_info_fn_is_unsafe(info: &ProgramInfo, f: i32) -> bool {
+    return info.defs[f * TC_DEFS_STRIDE + 8] == 1;
 }
 
 // Name of parameter `i` of the function at defs index `f`.
@@ -473,6 +484,10 @@ fn tc_ty_is_send_d(tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>
     if k == TY_REF || k == TY_SLICE {
         return false;
     }
+    // v3.1.0 (§2.6): raw pointers are neither `Send` nor `Sync`.
+    if k == TY_RAWPTR {
+        return false;
+    }
     if k == TY_ARRAY || k == TY_VEC || k == TY_BOX || k == TY_RANGE {
         let inner = ty_a(&*tys, t);
         return tc_ty_is_send_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, inner, depth + 1);
@@ -586,6 +601,10 @@ fn tc_ty_is_sync_d(tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>
     if k == TY_REF || k == TY_SLICE {
         let inner = ty_a(&*tys, t);
         return tc_ty_is_sync_d(&mut *tys, &mut *tych, &mut *ss, ch, defs, inner, depth + 1);
+    }
+    // v3.1.0 (§2.6): raw pointers are neither `Send` nor `Sync`.
+    if k == TY_RAWPTR {
+        return false;
     }
     if k == TY_ARRAY || k == TY_VEC || k == TY_BOX || k == TY_RANGE {
         let inner = ty_a(&*tys, t);
@@ -1501,6 +1520,16 @@ fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         let m = ast_ch(&p.nodes, ty_node);
         return ty_ref(&mut *tys, m, inner);
     }
+    // v3.1.0: `*const T` / `*mut T` raw pointer types.
+    if kind == AST_TYPE_RAWPTR {
+        let inner_node = ast_a(&p.nodes, ty_node);
+        let inner = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, inner_node);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let m = ast_ch(&p.nodes, ty_node);
+        return ty_rawptr(&mut *tys, m, inner);
+    }
     if kind == AST_TYPE_ARRAY {
         let inner_node = ast_a(&p.nodes, ty_node);
         let inner = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, inner_node);
@@ -1884,6 +1913,7 @@ fn tc_register_trait(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: 
     defs.push(-1);
     defs.push(-1);
     defs.push(-1);
+    defs.push(-1);
     return true;
 }
 
@@ -1952,6 +1982,7 @@ fn tc_register_struct(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys:
     defs.push(flen);
     defs.push(tp_start);
     defs.push(tp_len);
+    defs.push(-1);
     defs.push(-1);
     defs.push(-1);
     return true;
@@ -2027,6 +2058,7 @@ fn tc_register_enum(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &
     defs.push(name_ss);
     defs.push(vstart);
     defs.push(vlen);
+    defs.push(-1);
     defs.push(-1);
     defs.push(-1);
     defs.push(-1);
@@ -2121,6 +2153,10 @@ fn tc_register_fn(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mu
     defs.push(tp_start);
     defs.push(tp_len);
     defs.push(bounds_start);
+    // v3.1.0: `unsafe fn` — the Fn node's `ch` is a bitmask
+    // (bit 0 = public, bit 1 = unsafe); slot 8 carries it.
+    let is_unsafe = (ast_ch(&p.nodes, item) >> 1) & 1;
+    defs.push(is_unsafe);
     return true;
 }
 
@@ -2229,6 +2265,73 @@ fn tc_check_program(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &
         }
         c += 1;
     }
+    // v3.1.0 (§1.2): freestanding entry-point rules — exactly
+    // one of `main` / `kernel_main`, and it must be
+    // `fn () -> ()`.
+    if ck[TC_CK_FREESTANDING] == 1 {
+        let mut main_item = -1;
+        let mut kernel_item = -1;
+        let mut e = 0;
+        while e < p.roots.len() {
+            let item = p.roots[e];
+            if ast_kind(&p.nodes, item) == AST_ITEM_FN {
+                let nm = program_node_text(p, item);
+                if nm == "main" {
+                    main_item = item;
+                }
+                if nm == "kernel_main" {
+                    kernel_item = item;
+                }
+            }
+            e += 1;
+        }
+        if main_item >= 0 && kernel_item >= 0 {
+            let msg = "freestanding program defines both main and kernel_main; define exactly one entry point".to_string();
+            tc_fail(&mut *ck, &mut *em, p, main_item, msg);
+            return false;
+        }
+        if main_item < 0 && kernel_item < 0 {
+            // No item to locate at; report at line 1 of the
+            // first file (the Rust checker reports line 1).
+            let mut fname = "".to_string();
+            if p.files.len() > 0 {
+                fname = format!("{}", p.files[0]);
+            }
+            let msg = "freestanding program has no entry point: define fn main() or fn kernel_main()".to_string();
+            tc_fail_at(&mut *ck, &mut *em, fname, 1, 1, msg);
+            return false;
+        }
+        if main_item >= 0 {
+            let f = tc_defs_find_by_name(&*defs, &*ss, TC_DEF_FN, &"main".to_string());
+            if f >= 0 {
+                let ret_ty = defs[f * TC_DEFS_STRIDE + 4];
+                if ty_kind(&*tys, ret_ty) != TY_UNIT {
+                    let ret_s = ty_to_string(&*tys, &*tych, &*ss, ret_ty);
+                    let msg = format!("freestanding main must return (), not {}: there is no exit code to return to", ret_s);
+                    tc_fail(&mut *ck, &mut *em, p, main_item, msg);
+                    return false;
+                }
+                let nparams = defs[f * TC_DEFS_STRIDE + 3];
+                if nparams != 0 {
+                    let msg = "freestanding main must take no parameters".to_string();
+                    tc_fail(&mut *ck, &mut *em, p, main_item, msg);
+                    return false;
+                }
+            }
+        }
+        if kernel_item >= 0 {
+            let f = tc_defs_find_by_name(&*defs, &*ss, TC_DEF_FN, &"kernel_main".to_string());
+            if f >= 0 {
+                let ret_ty = defs[f * TC_DEFS_STRIDE + 4];
+                let nparams = defs[f * TC_DEFS_STRIDE + 3];
+                if ty_kind(&*tys, ret_ty) != TY_UNIT || nparams != 0 {
+                    let msg = "kernel_main must have signature fn kernel_main() (no parameters, returns ())".to_string();
+                    tc_fail(&mut *ck, &mut *em, p, kernel_item, msg);
+                    return false;
+                }
+            }
+        }
+    }
     // Pass 5: function bodies.
     let mut d = 0;
     while d < p.roots.len() {
@@ -2286,6 +2389,7 @@ fn tc_register_const(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: 
         defs.push(-1);
         defs.push(-1);
         defs.push(-1);
+        defs.push(-1);
     } else {
         defs.push(TC_DEF_CONST);
         defs.push(name_ss);
@@ -2295,8 +2399,173 @@ fn tc_register_const(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: 
         defs.push(-1);
         defs.push(-1);
         defs.push(-1);
+        defs.push(-1);
     }
     return true;
+}
+
+// ---------- v3.1.0 syntactic post-passes ----------
+
+// v3.1.0 (§4.2 rule 5, §2.4): one syntactic post-pass over a
+// function body, run by `tc_check_fn` after the body checks.
+// It records volatile / non-volatile raw-pointer accesses
+// (by variable name) into `vol` / `nonvol`, and sets
+// `reborrow[0] = 1` when the body contains `&*p` /
+// `&mut *p` (a borrow derived from a raw-pointer deref).
+// The Rust checker tracks the volatile / non-volatile sets
+// during inference (`volatile_names` / `nonvolatile_names`);
+// the Ferra checker has no per-function string sets in its
+// `ck` vector, so these passes re-walk the AST instead.
+// (Divergence, docs/self-hosting/PORT-V3.1.md D01: a `*r` dereference of a
+// plain reference with the same name as a volatile-accessed
+// raw pointer counts as non-volatile here, where the Rust
+// checker only records dereferences of raw pointers.)
+
+fn tc_push_name(names: &mut Vec<String>, name: &str) {
+    let mut i = 0;
+    while i < names.len() {
+        if names[i] == name {
+            return;
+        }
+        i += 1;
+    }
+    names.push(format!("{}", name));
+}
+
+fn tc_scan_body_expr(p: &Program, e: i32, vol: &mut Vec<String>, nonvol: &mut Vec<String>, reborrow: &mut Vec<i32>) {
+    if e < 0 {
+        return;
+    }
+    let kind = ast_kind(&p.nodes, e);
+    if kind == AST_EXPR_UNARY {
+        let op = ast_i0(&p.nodes, e);
+        let inner = ast_a(&p.nodes, e);
+        if op == AST_UN_DEREF && ast_kind(&p.nodes, inner) == AST_EXPR_IDENT {
+            let bname = program_node_text(p, inner);
+            tc_push_name(&mut *nonvol, &bname);
+        }
+        if (op == AST_UN_REF || op == AST_UN_REFMUT) && ast_kind(&p.nodes, inner) == AST_EXPR_UNARY && ast_i0(&p.nodes, inner) == AST_UN_DEREF {
+            reborrow[0] = 1;
+        }
+        tc_scan_body_expr(p, inner, &mut *vol, &mut *nonvol, &mut *reborrow);
+        return;
+    }
+    if kind == AST_EXPR_BINARY || kind == AST_EXPR_INDEX || kind == AST_EXPR_RANGE {
+        tc_scan_body_expr(p, ast_a(&p.nodes, e), &mut *vol, &mut *nonvol, &mut *reborrow);
+        tc_scan_body_expr(p, ast_b(&p.nodes, e), &mut *vol, &mut *nonvol, &mut *reborrow);
+        return;
+    }
+    if kind == AST_EXPR_CALL {
+        let callee = ast_a(&p.nodes, e);
+        if ast_kind(&p.nodes, callee) == AST_EXPR_FIELD {
+            let mname = program_node_text(p, callee);
+            let base = ast_a(&p.nodes, callee);
+            if ast_kind(&p.nodes, base) == AST_EXPR_IDENT {
+                let bname = program_node_text(p, base);
+                if mname == "read_volatile" || mname == "write_volatile" {
+                    tc_push_name(&mut *vol, &bname);
+                } else if mname == "offset" || mname == "add" || mname == "sub" || mname == "read" || mname == "write" {
+                    tc_push_name(&mut *nonvol, &bname);
+                }
+            }
+        }
+        tc_scan_body_expr(p, callee, &mut *vol, &mut *nonvol, &mut *reborrow);
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut i = 0;
+        while i < llen {
+            tc_scan_body_expr(p, p.children[lst + i], &mut *vol, &mut *nonvol, &mut *reborrow);
+            i += 1;
+        }
+        return;
+    }
+    if kind == AST_EXPR_FIELD {
+        tc_scan_body_expr(p, ast_a(&p.nodes, e), &mut *vol, &mut *nonvol, &mut *reborrow);
+        return;
+    }
+    if kind == AST_EXPR_IF {
+        tc_scan_body_expr(p, ast_a(&p.nodes, e), &mut *vol, &mut *nonvol, &mut *reborrow);
+        tc_scan_body_stmts(p, ast_lst(&p.nodes, e), ast_llen(&p.nodes, e), &mut *vol, &mut *nonvol, &mut *reborrow);
+        let els = ast_b(&p.nodes, e);
+        if els >= 0 {
+            tc_scan_body_expr(p, els, &mut *vol, &mut *nonvol, &mut *reborrow);
+        }
+        return;
+    }
+    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK || kind == AST_EXPR_LOOP {
+        tc_scan_body_stmts(p, ast_lst(&p.nodes, e), ast_llen(&p.nodes, e), &mut *vol, &mut *nonvol, &mut *reborrow);
+        return;
+    }
+    if kind == AST_EXPR_WHILE || kind == AST_EXPR_FOR {
+        tc_scan_body_expr(p, ast_a(&p.nodes, e), &mut *vol, &mut *nonvol, &mut *reborrow);
+        tc_scan_body_stmts(p, ast_lst(&p.nodes, e), ast_llen(&p.nodes, e), &mut *vol, &mut *nonvol, &mut *reborrow);
+        return;
+    }
+    if kind == AST_EXPR_MATCH {
+        tc_scan_body_expr(p, ast_a(&p.nodes, e), &mut *vol, &mut *nonvol, &mut *reborrow);
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut k = 1;
+        while k < llen {
+            tc_scan_body_expr(p, p.children[lst + k], &mut *vol, &mut *nonvol, &mut *reborrow);
+            k += 2;
+        }
+        return;
+    }
+    if kind == AST_EXPR_ARRAY || kind == AST_EXPR_TUPLE {
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut i = 0;
+        while i < llen {
+            tc_scan_body_expr(p, p.children[lst + i], &mut *vol, &mut *nonvol, &mut *reborrow);
+            i += 1;
+        }
+        return;
+    }
+    if kind == AST_EXPR_STRUCT {
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut i = 1;
+        while i < llen {
+            tc_scan_body_expr(p, p.children[lst + i], &mut *vol, &mut *nonvol, &mut *reborrow);
+            i += 2;
+        }
+        return;
+    }
+    if kind == AST_EXPR_CAST || kind == AST_EXPR_TRY || kind == AST_EXPR_RAW_ADDR {
+        tc_scan_body_expr(p, ast_a(&p.nodes, e), &mut *vol, &mut *nonvol, &mut *reborrow);
+        return;
+    }
+    if kind == AST_EXPR_ASM {
+        let lst = ast_lst(&p.nodes, e);
+        let llen = ast_llen(&p.nodes, e);
+        let mut i = 0;
+        while i < llen {
+            let op_node = p.children[lst + i];
+            tc_scan_body_expr(p, ast_a(&p.nodes, op_node), &mut *vol, &mut *nonvol, &mut *reborrow);
+            i += 1;
+        }
+        return;
+    }
+    // Literals, idents, and anything else: no accesses.
+}
+
+fn tc_scan_body_stmts(p: &Program, start: i32, len: i32, vol: &mut Vec<String>, nonvol: &mut Vec<String>, reborrow: &mut Vec<i32>) {
+    let mut i = 0;
+    while i < len {
+        let stmt = p.children[start + i];
+        let kind = ast_kind(&p.nodes, stmt);
+        if kind == AST_STMT_LET || kind == AST_STMT_LET_TUPLE || kind == AST_STMT_RETURN || kind == AST_STMT_EXPR {
+            let v = ast_a(&p.nodes, stmt);
+            if v >= 0 {
+                tc_scan_body_expr(p, v, &mut *vol, &mut *nonvol, &mut *reborrow);
+            }
+        } else if kind == AST_STMT_ASSIGN {
+            tc_scan_body_expr(p, ast_a(&p.nodes, stmt), &mut *vol, &mut *nonvol, &mut *reborrow);
+            tc_scan_body_expr(p, ast_b(&p.nodes, stmt), &mut *vol, &mut *nonvol, &mut *reborrow);
+        }
+        i += 1;
+    }
 }
 
 // ---------- functions / blocks / statements ----------
@@ -2316,6 +2585,14 @@ fn tc_check_fn(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut V
     ck[TC_CK_TP_START] = tc_defs_slot(&*defs, fidx, 5);
     ck[TC_CK_TP_LEN] = tc_defs_slot(&*defs, fidx, 6);
     ck[TC_CK_CUR_RET] = ret_ty;
+    // v3.1.0: an `unsafe fn` checks its body at `unsafe_depth`
+    // 1 (def slot 8 carries `is_unsafe`).
+    let is_unsafe = tc_defs_slot(&*defs, fidx, 8) == 1;
+    if is_unsafe {
+        ck[TC_CK_UNSAFE_DEPTH] = 1;
+    } else {
+        ck[TC_CK_UNSAFE_DEPTH] = 0;
+    }
     ck[TC_CK_LOOP_DEPTH] = 0;
     ck[TC_CK_VAR_LEN] = 0;
     ck[TC_CK_SCOPE_DEPTH] = 0;
@@ -2333,6 +2610,32 @@ fn tc_check_fn(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut V
     let blen = ast_c(&p.nodes, item);
     let body_ty = tc_check_block(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, bstart, blen, ret_ty);
     if !tc_ok(&*ck) {
+        return false;
+    }
+    // v3.1.0 (§4.2 rule 5): a pointer must not be accessed both
+    // volatile and non-volatile in one function.
+    let mut vol_names: Vec<String> = Vec::new();
+    let mut nonvol_names: Vec<String> = Vec::new();
+    let mut reborrow: Vec<i32> = Vec::new();
+    reborrow.push(0);
+    tc_scan_body_stmts(p, bstart, blen, &mut vol_names, &mut nonvol_names, &mut reborrow);
+    let mut vi = 0;
+    while vi < vol_names.len() {
+        let mut ni = 0;
+        while ni < nonvol_names.len() {
+            if vol_names[vi] == nonvol_names[ni] {
+                let msg = format!("pointer {} is accessed both volatile and non-volatile in this function; use volatile access consistently for hardware registers", vol_names[vi]);
+                tc_fail(&mut *ck, &mut *em, p, item, msg);
+                return false;
+            }
+            ni += 1;
+        }
+        vi += 1;
+    }
+    // v3.1.0 (§2.4): a safe function must not return a borrow
+    // derived from a raw pointer; mark it `unsafe fn`.
+    if !is_unsafe && ty_kind(&*tys, ret_ty) == TY_REF && reborrow[0] == 1 {
+        tc_fail(&mut *ck, &mut *em, p, item, "safe function returns a borrow derived from a raw pointer; mark the function unsafe fn".to_string());
         return false;
     }
     if !ty_match_or_coerce(&*tys, &*tych, body_ty, ret_ty) {
@@ -2408,6 +2711,13 @@ fn tc_check_stmt(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             }
         }
         let value = ast_a(&p.nodes, stmt);
+        // v3.1.0: `asm!` returns `()`; it cannot be the value
+        // of a `let` — values leave through `out` / `inout`
+        // operands.
+        if value >= 0 && ast_kind(&p.nodes, value) == AST_EXPR_ASM {
+            tc_fail(&mut *ck, &mut *em, p, stmt, "`asm!` returns `()`; it cannot be used as a value — values leave through `out` / `inout` operands".to_string());
+            return;
+        }
         let mut vt = -1;
         if value >= 0 {
             let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, value, ann);
@@ -2798,7 +3108,7 @@ fn tc_expr_always_returns(p: &Program, e: i32) -> bool {
         // as diverging.
         return true;
     }
-    if kind == AST_EXPR_BLOCK {
+    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK {
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
         return tc_block_always_returns(p, lst, llen);
@@ -3225,6 +3535,217 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
     return lt;
 }
 
+// ---------- inline asm (v3.1.0 §5) ----------
+
+// Whether `e` is a compile-time integer constant (literal,
+// `const` item, or constant-foldable integer expression);
+// appends its value to `out` on success. Mirrors
+// `const_int_value` in `src/typecheck.rs` — the value of a
+// named const is unknown here, so it reports 0.
+fn tc_const_int_value(p: &Program, defs: &Vec<i32>, ss: &mut Vec<String>, e: i32, out: &mut Vec<i64>) -> bool {
+    let kind = ast_kind(&p.nodes, e);
+    if kind == AST_EXPR_INT {
+        let lit = program_node_text(p, e);
+        let split = ty_split_suffix(&lit);
+        let digits = ty_substr(&lit, 0, split);
+        let mut v: i64 = 0;
+        let mut i = 0;
+        while i < digits.len() {
+            let c = digits[i];
+            if c == '_' {
+                i += 1;
+            } else if c >= '0' && c <= '9' {
+                v = v * 10 + (((c as i32) - 48) as i64);
+                i += 1;
+            } else {
+                return false;
+            }
+        }
+        out.push(v);
+        return true;
+    }
+    if kind == AST_EXPR_IDENT {
+        let name = program_node_text(p, e);
+        let name_ss = ty_ss_intern(&mut *ss, &name);
+        if tc_defs_find(&*defs, TC_DEF_CONST, name_ss) >= 0 {
+            out.push(0);
+            return true;
+        }
+        return false;
+    }
+    if kind == AST_EXPR_UNARY && ast_i0(&p.nodes, e) == AST_UN_NEG {
+        let inner = ast_a(&p.nodes, e);
+        let mut vals: Vec<i64> = Vec::new();
+        if tc_const_int_value(p, defs, &mut *ss, inner, &mut vals) {
+            let z: i64 = 0;
+            out.push(z - vals[0]);
+            return true;
+        }
+        return false;
+    }
+    if kind == AST_EXPR_BINARY {
+        let op = ast_i0(&p.nodes, e);
+        if op == AST_BIN_ADD || op == AST_BIN_SUB || op == AST_BIN_MUL {
+            let left = ast_a(&p.nodes, e);
+            let right = ast_b(&p.nodes, e);
+            let mut lv: Vec<i64> = Vec::new();
+            let mut rv: Vec<i64> = Vec::new();
+            let lok = tc_const_int_value(p, defs, &mut *ss, left, &mut lv);
+            let rok = tc_const_int_value(p, defs, &mut *ss, right, &mut rv);
+            if lok && rok {
+                if op == AST_BIN_ADD {
+                    out.push(lv[0] + rv[0]);
+                } else if op == AST_BIN_SUB {
+                    out.push(lv[0] - rv[0]);
+                } else {
+                    out.push(lv[0] * rv[0]);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+// Check one `asm!` macro call. Returns the unit type; on
+// failure the error channel is set and the error type is
+// returned. Mirrors `check_asm` in `src/typecheck.rs`.
+fn tc_check_asm(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32) -> i32 {
+    if ck[TC_CK_UNSAFE_DEPTH] == 0 {
+        tc_fail(&mut *ck, &mut *em, p, expr, "inline asm requires an unsafe block".to_string());
+        return tc_err_ty(&*ck);
+    }
+    let template_idx = ast_text(&p.nodes, expr);
+    let template = format!("{}", p.strs[template_idx]);
+    // Options (stored in the node's `children` list, like the
+    // operands — not in the checker's `ch` vector).
+    let ostart = ast_c(&p.nodes, expr);
+    let olen = ast_d(&p.nodes, expr);
+    let mut oi = 0;
+    while oi < olen {
+        let opt_idx = p.children[ostart + oi];
+        let opt = format!("{}", p.strs[opt_idx]);
+        if opt != "nostack" && opt != "nomem" && opt != "preserves_flags" && opt != "readonly" {
+            let msg = format!("unknown asm! option '{}' (valid options: nostack, nomem, preserves_flags, readonly)", opt);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        oi += 1;
+    }
+    // Placeholder validation: `{{` / `}}` are escapes, `{n}`
+    // must name an existing operand, `{}` is an error.
+    let ops_start = ast_lst(&p.nodes, expr);
+    let ops_len = ast_llen(&p.nodes, expr);
+    let mut i = 0;
+    while i < template.len() {
+        let c = template[i];
+        if c == '{' {
+            if i + 1 < template.len() && template[i + 1] == '{' {
+                i += 2;
+            } else {
+                let mut j = i + 1;
+                let mut num = 0;
+                let mut has_digit = false;
+                while j < template.len() && template[j] >= '0' && template[j] <= '9' {
+                    num = num * 10 + ((template[j] as i32) - 48);
+                    has_digit = true;
+                    j += 1;
+                }
+                if !has_digit || j >= template.len() || template[j] != '}' {
+                    tc_fail(&mut *ck, &mut *em, p, expr, "asm! placeholders must be numbered, e.g. {0}".to_string());
+                    return tc_err_ty(&*ck);
+                }
+                if num >= ops_len {
+                    let msg = format!("asm! template refers to operand {{{}}} but there are only {} operand(s)", num, ops_len);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                i = j + 1;
+            }
+        } else if c == '}' {
+            if i + 1 < template.len() && template[i + 1] == '}' {
+                i += 2;
+            } else {
+                tc_fail(&mut *ck, &mut *em, p, expr, "unmatched `}` in asm! template; write `}}` for a literal `}`".to_string());
+                return tc_err_ty(&*ck);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    // Named-register validation: no `rsp`/`rip`, no duplicates.
+    let mut named: Vec<String> = Vec::new();
+    let mut k = 0;
+    while k < ops_len {
+        let op_node = p.children[ops_start + k];
+        let reg_idx = ast_text(&p.nodes, op_node);
+        if reg_idx >= 0 {
+            let reg = format!("{}", p.strs[reg_idx]);
+            if reg == "rsp" || reg == "rip" {
+                tc_fail(&mut *ck, &mut *em, p, expr, "asm! may not use rsp or rip as an operand register".to_string());
+                return tc_err_ty(&*ck);
+            }
+            let mut dup = false;
+            let mut n = 0;
+            while n < named.len() {
+                if named[n] == reg {
+                    dup = true;
+                }
+                n += 1;
+            }
+            if dup {
+                let msg = format!("asm! uses register '{}' for two operands in one asm! block", reg);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            named.push(reg);
+        }
+        k += 1;
+    }
+    // Operand types.
+    let mut m = 0;
+    while m < ops_len {
+        let op_node = p.children[ops_start + m];
+        let okind = ast_i0(&p.nodes, op_node);
+        let e = ast_a(&p.nodes, op_node);
+        if okind == AST_ASM_IN {
+            let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, e, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let tk = ty_kind(&*tys, t);
+            if tk != TY_INT && tk != TY_BOOL && tk != TY_CHAR && tk != TY_RAWPTR && tk != TY_REF && tk != TY_ERROR {
+                let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
+                let msg = format!("asm! operand has unsupported type `{}`; only integers, bool, char, raw pointers and references may be passed to asm!", t_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+        } else if okind == AST_ASM_OUT || okind == AST_ASM_INOUT {
+            let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, e, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let tk = ty_kind(&*tys, t);
+            if tk != TY_INT && tk != TY_BOOL && tk != TY_CHAR && tk != TY_RAWPTR && tk != TY_ERROR {
+                let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
+                let msg = format!("asm! operand has unsupported type `{}`; only integers, bool, char and raw pointers may be passed out of asm!", t_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+        } else {
+            // `const(...)`: a compile-time integer constant.
+            let mut vals: Vec<i64> = Vec::new();
+            if !tc_const_int_value(p, &*defs, &mut *ss, e, &mut vals) {
+                tc_fail(&mut *ck, &mut *em, p, expr, "asm! const operand must be a compile-time integer constant".to_string());
+                return tc_err_ty(&*ck);
+            }
+        }
+        m += 1;
+    }
+    return ty_unit(&mut *tys);
+}
+
 // ---------- expression inference ----------
 
 pub fn tc_infer(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, expected: i32) -> i32 {
@@ -3426,6 +3947,21 @@ pub fn tc_infer(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut 
                 if nm == "MutexGuard" && ty_nargs(&*tys, t) == 1 {
                     return ty_arg(&*tys, &*tych, t, 0);
                 }
+            }
+            // v3.1.0: dereferencing a raw pointer requires `unsafe`
+            // and only `Copy` types may be moved out of one
+            // (`p.read()` / `p.write()` are the general path).
+            if tk == TY_RAWPTR {
+                if ck[TC_CK_UNSAFE_DEPTH] == 0 {
+                    tc_fail(&mut *ck, &mut *em, p, expr, "dereferencing a raw pointer requires an unsafe block".to_string());
+                    return tc_err_ty(&*ck);
+                }
+                let inner_ty = ty_a(&*tys, t);
+                if !ty_is_copy(&*tys, &*tych, &*ss, inner_ty) {
+                    tc_fail(&mut *ck, &mut *em, p, expr, "cannot move out of a raw pointer; use p.read() for Copy types or copy the value out field by field".to_string());
+                    return tc_err_ty(&*ck);
+                }
+                return inner_ty;
             }
             if tk == TY_ERROR {
                 return tc_err_ty(&*ck);
@@ -3675,6 +4211,43 @@ pub fn tc_infer(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut 
         let llen = ast_llen(&p.nodes, expr);
         return tc_check_block(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, lst, llen, expected);
     }
+    // v3.1.0: `unsafe { ... }` — the block checks with
+    // `unsafe_depth` raised by one.
+    if kind == AST_EXPR_UNSAFE_BLOCK {
+        let lst = ast_lst(&p.nodes, expr);
+        let llen = ast_llen(&p.nodes, expr);
+        ck[TC_CK_UNSAFE_DEPTH] = ck[TC_CK_UNSAFE_DEPTH] + 1;
+        let t = tc_check_block(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, lst, llen, expected);
+        ck[TC_CK_UNSAFE_DEPTH] = ck[TC_CK_UNSAFE_DEPTH] - 1;
+        return t;
+    }
+    // v3.1.0: `&raw const/mut <place>` — requires `unsafe`;
+    // the place must have a stable address.
+    if kind == AST_EXPR_RAW_ADDR {
+        if ck[TC_CK_UNSAFE_DEPTH] == 0 {
+            tc_fail(&mut *ck, &mut *em, p, expr, "forming a raw pointer with `&raw` requires an unsafe block".to_string());
+            return tc_err_ty(&*ck);
+        }
+        let place = ast_a(&p.nodes, expr);
+        let pk = ast_kind(&p.nodes, place);
+        let is_place = pk == AST_EXPR_IDENT || pk == AST_EXPR_FIELD || pk == AST_EXPR_INDEX
+            || (pk == AST_EXPR_UNARY && ast_i0(&p.nodes, place) == AST_UN_DEREF);
+        if !is_place {
+            tc_fail(&mut *ck, &mut *em, p, expr, "cannot take `&raw` of a temporary; `&raw` needs a place with a stable address".to_string());
+            return tc_err_ty(&*ck);
+        }
+        let t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, place, -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        let m = ast_ch(&p.nodes, expr);
+        return ty_rawptr(&mut *tys, m, t);
+    }
+    // v3.1.0: `asm!` — checked by `tc_check_asm` (which also
+    // enforces `unsafe`); its value is `()`.
+    if kind == AST_EXPR_ASM {
+        return tc_check_asm(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr);
+    }
     if kind == AST_EXPR_LOOP {
         ck[TC_CK_LOOP_DEPTH] = ck[TC_CK_LOOP_DEPTH] + 1;
         let lst = ast_lst(&p.nodes, expr);
@@ -3792,11 +4365,30 @@ pub fn tc_infer(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut 
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
         }
+        // v3.1.0: `&T as *mut T` is not a cast — `&raw const x`
+        // is how a reference becomes a raw pointer.
+        if ty_kind(&*tys, from) == TY_REF && ty_kind(&*tys, to) == TY_RAWPTR {
+            tc_fail(&mut *ck, &mut *em, p, expr, "cannot cast `&T` to a raw pointer; use `&raw const x`".to_string());
+            return tc_err_ty(&*ck);
+        }
+        let mut rawptr_ok = false;
+        if ty_kind(&*tys, from) == TY_RAWPTR && ty_is_int(&*tys, to) {
+            rawptr_ok = true;
+        }
+        if ty_is_int(&*tys, from) && ty_kind(&*tys, to) == TY_RAWPTR {
+            rawptr_ok = true;
+        }
+        if ty_kind(&*tys, from) == TY_RAWPTR && ty_kind(&*tys, to) == TY_RAWPTR {
+            if ty_eq(&*tys, &*tych, ty_a(&*tys, from), ty_a(&*tys, to)) {
+                rawptr_ok = true;
+            }
+        }
         let ok = ty_kind(&*tys, from) == TY_ERROR || ty_kind(&*tys, to) == TY_ERROR
             || (ty_is_numeric(&*tys, from) && ty_is_numeric(&*tys, to))
             || (ty_kind(&*tys, from) == TY_CHAR && ty_is_int(&*tys, to))
             || (ty_is_int(&*tys, from) && ty_kind(&*tys, to) == TY_CHAR)
-            || (ty_kind(&*tys, from) == TY_BOOL && ty_is_int(&*tys, to));
+            || (ty_kind(&*tys, from) == TY_BOOL && ty_is_int(&*tys, to))
+            || rawptr_ok;
         if !ok {
             let from_s = ty_to_string(&*tys, &*tych, &*ss, from);
             let to_s = ty_to_string(&*tys, &*tych, &*ss, to);
@@ -4694,6 +5286,15 @@ fn tc_check_trait_call_sig(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>,
     let gen_name = expand_trait_method_fn_name(trait_name, &mangled, mname);
     let gen_ss = ty_ss_intern(&mut *ss, &gen_name);
     let fidx = tc_defs_find(&*defs, TC_DEF_FN, gen_ss);
+    // v3.1.0 (§2.4): an `unsafe fn` trait method needs `unsafe`
+    // at the call site, like any other unsafe function.
+    if fidx >= 0 {
+        if tc_defs_slot(&*defs, fidx, 8) == 1 && ck[TC_CK_UNSAFE_DEPTH] == 0 {
+            let msg = format!("call to unsafe function '{}' requires an unsafe block", mname);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+    }
     if fidx >= 0 {
         let gtp_start = tc_defs_slot(&*defs, fidx, 5);
         let gtp_len = tc_defs_slot(&*defs, fidx, 6);
@@ -4877,6 +5478,142 @@ fn tc_try_trait_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: 
     return tc_check_trait_call_sig(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr, base, mname, lst, llen, recv_ty, &trait_name, mnode, is_ref, is_mut_ref);
 }
 
+// v3.1.0 (§4.2): volatile access needs an integer, bool or
+// char pointee.
+fn tc_is_volatile_scalar(tys: &Vec<i32>, t: i32) -> bool {
+    let k = ty_kind(tys, t);
+    return k == TY_INT || k == TY_BOOL || k == TY_CHAR;
+}
+
+// v3.1.0 (§2.3, §4): methods on a raw-pointer receiver.
+// Mirrors `infer_raw_ptr_method` in `src/typecheck.rs`.
+fn tc_infer_raw_ptr_method(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, mname: &str, lst: i32, llen: i32, mutable: bool, inner: i32) -> i32 {
+    let mut mut_flag = 0;
+    if mutable {
+        mut_flag = 1;
+    }
+    let ptr_ty = ty_rawptr(&mut *tys, mut_flag, inner);
+    if mname == "is_null" {
+        if llen != 0 {
+            let msg = format!("`is_null` takes 0 arguments, got {}", llen);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ty_bool(&mut *tys);
+    }
+    if mname == "offset" || mname == "add" || mname == "sub" {
+        if ck[TC_CK_UNSAFE_DEPTH] == 0 {
+            tc_fail(&mut *ck, &mut *em, p, expr, "raw-pointer arithmetic requires an unsafe block".to_string());
+            return tc_err_ty(&*ck);
+        }
+        if llen != 1 {
+            let msg = format!("`{}` takes 1 argument, got {}", mname, llen);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], -1);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_is_int(&*tys, at) && ty_kind(&*tys, at) != TY_ERROR {
+            let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+            let msg = format!("`{}` expects an integer argument, found `{}`", mname, at_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ptr_ty;
+    }
+    if mname == "read" {
+        if ck[TC_CK_UNSAFE_DEPTH] == 0 {
+            tc_fail(&mut *ck, &mut *em, p, expr, "dereferencing a raw pointer requires an unsafe block".to_string());
+            return tc_err_ty(&*ck);
+        }
+        if llen != 0 {
+            let msg = format!("`read` takes 0 arguments, got {}", llen);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return inner;
+    }
+    if mname == "write" {
+        if ck[TC_CK_UNSAFE_DEPTH] == 0 {
+            tc_fail(&mut *ck, &mut *em, p, expr, "dereferencing a raw pointer requires an unsafe block".to_string());
+            return tc_err_ty(&*ck);
+        }
+        if !mutable {
+            tc_fail(&mut *ck, &mut *em, p, expr, "cannot write through a `*const T`; use a `*mut T`".to_string());
+            return tc_err_ty(&*ck);
+        }
+        if llen != 1 {
+            let msg = format!("`write` takes 1 argument, got {}", llen);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], inner);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_match_or_coerce(&*tys, &*tych, at, inner) {
+            let inner_s = ty_to_string(&*tys, &*tych, &*ss, inner);
+            let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+            let msg = format!("`write` expects `{}`, found `{}`", inner_s, at_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ty_unit(&mut *tys);
+    }
+    if mname == "read_volatile" {
+        if ck[TC_CK_UNSAFE_DEPTH] == 0 {
+            tc_fail(&mut *ck, &mut *em, p, expr, "volatile access requires an unsafe block".to_string());
+            return tc_err_ty(&*ck);
+        }
+        if llen != 0 {
+            let msg = format!("`read_volatile` takes 0 arguments, got {}", llen);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if !tc_is_volatile_scalar(&*tys, inner) {
+            let inner_s = ty_to_string(&*tys, &*tych, &*ss, inner);
+            let msg = format!("volatile access requires an integer, bool or char type, not {}", inner_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return inner;
+    }
+    // `write_volatile`.
+    if ck[TC_CK_UNSAFE_DEPTH] == 0 {
+        tc_fail(&mut *ck, &mut *em, p, expr, "volatile access requires an unsafe block".to_string());
+        return tc_err_ty(&*ck);
+    }
+    if !mutable {
+        tc_fail(&mut *ck, &mut *em, p, expr, "cannot write through a `*const T`; use a `*mut T`".to_string());
+        return tc_err_ty(&*ck);
+    }
+    if llen != 1 {
+        let msg = format!("`write_volatile` takes 1 argument, got {}", llen);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    if !tc_is_volatile_scalar(&*tys, inner) {
+        let inner_s = ty_to_string(&*tys, &*tych, &*ss, inner);
+        let msg = format!("volatile access requires an integer, bool or char type, not {}", inner_s);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], inner);
+    if !tc_ok(&*ck) {
+        return tc_err_ty(&*ck);
+    }
+    if !ty_match_or_coerce(&*tys, &*tych, at, inner) {
+        let inner_s = ty_to_string(&*tys, &*tych, &*ss, inner);
+        let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+        let msg = format!("`write_volatile` expects `{}`, found `{}`", inner_s, at_s);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    return ty_unit(&mut *tys);
+}
+
 fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, expected: i32) -> i32 {
     let callee = ast_a(&p.nodes, expr);
     let lst = ast_lst(&p.nodes, expr);
@@ -4884,7 +5621,32 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
     let callee_kind = ast_kind(&p.nodes, callee);
     if callee_kind == AST_EXPR_IDENT {
         let name = program_node_text(p, callee);
+        // v3.1.0 (§1.4): hosted-only items are compile errors in
+        // freestanding mode.
+        if ck[TC_CK_FREESTANDING] == 1 {
+            let mut fs_msg = String::from("");
+            if name == "std::env::args" {
+                fs_msg = "std::env::args is not available in freestanding mode: no argv exists; use ferra_boot_info() for the Multiboot2 info pointer (docs/design/V3.1.md §6.2)".to_string();
+            } else if name == "std::thread::spawn" || tc_starts_with(&name, "Mutex::") {
+                fs_msg = "std::thread / Mutex is not available in freestanding mode: no scheduler exists yet (FerOS F2)".to_string();
+            } else if name == "std::sync::mpsc::channel" {
+                fs_msg = "std::sync::mpsc is not available in freestanding mode: channels need threads (FerOS F2)".to_string();
+            } else if tc_starts_with(&name, "std::fs::") {
+                fs_msg = "std::fs is not available in freestanding mode: no filesystem exists yet (FerOS F4)".to_string();
+            } else if tc_starts_with(&name, "std::net::") {
+                fs_msg = "std::net is not available in freestanding mode: no network stack exists yet (FerOS F6)".to_string();
+            }
+            if fs_msg != "" {
+                tc_fail(&mut *ck, &mut *em, p, expr, fs_msg);
+                return tc_err_ty(&*ck);
+            }
+        }
         if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" {
+            if ck[TC_CK_FREESTANDING] == 1 {
+                let msg = format!("{} is not available in freestanding mode: no stdout exists; write to the serial port or VGA buffer with volatile raw pointers (docs/design/V3.1.md §1.7)", name);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
             if llen > 0 {
                 let first = p.children[lst];
                 if ast_kind(&p.nodes, first) != AST_EXPR_STR {
@@ -4971,6 +5733,53 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
                 return tc_err_ty(&*ck);
             }
             return ty_box(&mut *tys, at);
+        }
+        // v3.1.0 (§6.2): `ferra_boot_info() -> usize` —
+        // freestanding only.
+        if name == "ferra_boot_info" {
+            if ck[TC_CK_FREESTANDING] == 0 {
+                tc_fail(&mut *ck, &mut *em, p, expr, "ferra_boot_info is only available in freestanding mode".to_string());
+                return tc_err_ty(&*ck);
+            }
+            if llen != 0 {
+                let msg = format!("`ferra_boot_info` takes 0 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let usize_ty = ty_int(&mut *tys, TY_USIZE);
+            return usize_ty;
+        }
+        // v3.1.0 (§2.5): `Box::from_raw(p: *mut T) -> Box<T>`,
+        // unsafe only, `*mut T` only.
+        if name == "Box::from_raw" {
+            if ck[TC_CK_UNSAFE_DEPTH] == 0 {
+                tc_fail(&mut *ck, &mut *em, p, expr, "Box::from_raw requires an unsafe block".to_string());
+                return tc_err_ty(&*ck);
+            }
+            if llen != 1 {
+                let msg = format!("`Box::from_raw` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, at) == TY_RAWPTR {
+                if ty_b(&*tys, at) == 1 {
+                    let inner = ty_a(&*tys, at);
+                    return ty_box(&mut *tys, inner);
+                }
+                tc_fail(&mut *ck, &mut *em, p, expr, "`Box::from_raw` expects a `*mut T`, not a `*const T`".to_string());
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, at) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+            let msg = format!("`Box::from_raw` expects a `*mut T`, found `{}`", at_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
         }
         if name == "Vec::new" {
             if llen != 0 {
@@ -5417,6 +6226,13 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
         let name_ss = ty_ss_intern(&mut *ss, &name);
         let fidx = tc_defs_find(&*defs, TC_DEF_FN, name_ss);
         if fidx >= 0 {
+            // v3.1.0 (§2.1): calling an `unsafe fn` requires
+            // `unsafe`.
+            if defs[fidx * TC_DEFS_STRIDE + 8] == 1 && ck[TC_CK_UNSAFE_DEPTH] == 0 {
+                let msg = format!("call to unsafe function '{}' requires an unsafe block", name);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
             if !tc_check_visible(p, &mut *ck, &mut *em, &*ss, &name, expr) {
                 return tc_err_ty(&*ck);
             }
@@ -5567,6 +6383,47 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
     if callee_kind == AST_EXPR_FIELD {
         let mname = program_node_text(p, callee);
         let base = ast_a(&p.nodes, callee);
+        // v3.1.0 (§2.3, §4): methods on a raw-pointer receiver.
+        if mname == "is_null" || mname == "offset" || mname == "add" || mname == "sub" || mname == "read" || mname == "write" || mname == "read_volatile" || mname == "write_volatile" {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_RAWPTR {
+                let mutable = ty_b(&*tys, bt) == 1;
+                let inner = ty_a(&*tys, bt);
+                return tc_infer_raw_ptr_method(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr, &mname, lst, llen, mutable, inner);
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `{}()`", bt_s, mname);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        // v3.1.0 (§2.5): `Box::into_raw(self) -> *mut T`,
+        // unsafe only. Anything else falls through to the
+        // other arms and the usual "no method" error.
+        if mname == "into_raw" {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_BOX {
+                if ck[TC_CK_UNSAFE_DEPTH] == 0 {
+                    tc_fail(&mut *ck, &mut *em, p, expr, "Box::into_raw requires an unsafe block".to_string());
+                    return tc_err_ty(&*ck);
+                }
+                if llen != 0 {
+                    let msg = format!("`into_raw` takes 0 arguments, got {}", llen);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                let inner = ty_a(&*tys, bt);
+                return ty_rawptr(&mut *tys, 1, inner);
+            }
+        }
         // v1.2: `m.lock()` spins until the mutex is free and
         // returns a `MutexGuard<T>`; `h.join()` blocks until
         // the thread finishes and returns its value. The arms
@@ -6406,6 +7263,13 @@ fn tc_bind_pattern(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
 // straight from the loader. On failure (`info.ok == false`)
 // the error channel is set and the tables must be ignored.
 pub fn typecheck_check_with_info(p: &Program) -> ProgramInfo {
+    return typecheck_check_freestanding(p, false);
+}
+
+// v3.1.0: typecheck with freestanding mode on (`--target
+// freestanding-x86_64`): hosted-only items are compile
+// errors (§1.4) and the entry-point rules apply (§1.2).
+pub fn typecheck_check_freestanding(p: &Program, freestanding: bool) -> ProgramInfo {
     let expanded = expand_program(p);
     if !expanded.ok {
         let msg = format!("{}", expanded.err_message);
@@ -6431,6 +7295,9 @@ pub fn typecheck_check_with_info(p: &Program) -> ProgramInfo {
     }
     ck[TC_CK_OK] = 1;
     ck[TC_CK_SELF_TY] = -1;
+    if freestanding {
+        ck[TC_CK_FREESTANDING] = 1;
+    }
     let err_ty = ty_error(&mut tys);
     ck[TC_CK_ERR_TY] = err_ty;
     ck[TC_CK_CUR_RET] = err_ty;

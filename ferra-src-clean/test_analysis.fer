@@ -1,6 +1,6 @@
 // ferra-src-clean/test_analysis.fer — test driver for the
-// analysis layer (`analysis_analysis.fer`, LSP-FMT.md §2/§3,
-// PORT-LSP-FMT.md G13–G16).
+// analysis layer (`analysis_analysis.fer`, docs/design/LSP-FMT.md §2/§3,
+// docs/self-hosting/PORT-LSP-FMT.md G13–G16).
 //
 // Unit programs print PASS/FAIL per case plus a
 // "<n> passed, <n> failed" summary, and exit 0 when all

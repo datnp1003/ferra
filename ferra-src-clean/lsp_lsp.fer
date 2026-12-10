@@ -1,5 +1,5 @@
-// lsp_lsp.fer — the `ferra lsp` language server (LSP-FMT.md §2–§3,
-// PORT-LSP-FMT.md G10–G21).
+// lsp_lsp.fer — the `ferra lsp` language server (docs/design/LSP-FMT.md §2–§3,
+// docs/self-hosting/PORT-LSP-FMT.md G10–G21).
 //
 // The server speaks JSON-RPC over stdio with Content-Length framing
 // (one frame per message, written with a single `print!`, which flushes
@@ -26,7 +26,7 @@
 //   0-based; the analysis works 1-based, converted here.
 // * Paths are compared NORMALIZED (`resolve_normalize_path`), not
 //   canonicalized: Ferra has no canonicalize, so symlinked paths are a
-//   known blind spot (documented in PORT-LSP-FMT.md G13).
+//   known blind spot (documented in docs/self-hosting/PORT-LSP-FMT.md G13).
 // * The server never panics on bad input: every handler returns an
 //   `LspOutcome` (error values, never a panic); malformed frames are
 //   logged to stderr and the loop continues. There is no `catch_unwind`
@@ -1141,7 +1141,7 @@ pub fn lsp_sort_items(labels: &mut Vec<String>, kinds: &mut Vec<i32>, details: &
 }
 
 // The 12 snippet templates, byte-for-byte identical to `src/lsp.rs`
-// (LSP-FMT.md §2.6). Note the `while`/`if` parens and the space
+// (docs/design/LSP-FMT.md §2.6). Note the `while`/`if` parens and the space
 // inside the `let` placeholder (`${1:mut }`) — reproduce them, do
 // not "fix" them.
 fn lsp_add_snippet(word: &str, label: &str, insert: &str, labels: &mut Vec<String>, kinds: &mut Vec<i32>, details: &mut Vec<String>, inserts: &mut Vec<String>, formats: &mut Vec<i32>) {
@@ -1436,10 +1436,10 @@ fn lsp_handle_completion(doc: &JsonDoc, params: i32, a: &Analysis, has_analysis:
     return LspOutcome { has_reply: true, is_error: false, code: 0, result: items, message: String::from("") };
 }
 
-// The `initialize` result: capabilities exactly per LSP-FMT.md §2.4,
-// `serverInfo` version 3.0.0.
+// The `initialize` result: capabilities exactly per docs/design/LSP-FMT.md §2.4,
+// `serverInfo` version 3.1.0.
 fn lsp_initialize_result() -> String {
-    return String::from("{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"],\"resolveProvider\":false}},\"serverInfo\":{\"name\":\"ferra-lsp\",\"version\":\"3.0.0\"}}");
+    return String::from("{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"],\"resolveProvider\":false}},\"serverInfo\":{\"name\":\"ferra-lsp\",\"version\":\"3.1.0\"}}");
 }
 
 // ---------------------------------------------------------------------

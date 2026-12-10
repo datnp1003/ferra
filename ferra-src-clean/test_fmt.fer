@@ -1,5 +1,5 @@
 // ferra-src-clean/test_fmt.fer — test driver for the Ferra
-// formatter (`fmt_fmt.fer`, LSP-FMT.md §1, §5.1).
+// formatter (`fmt_fmt.fer`, docs/design/LSP-FMT.md §1, §5.1).
 //
 // The driver lives flat next to the module it tests, like
 // `test_manifest.fer`. Unit programs print PASS/FAIL per case
@@ -14,7 +14,7 @@
 // unified-diff unit cases, and the tree checks —
 // `examples/` + `tests/` (minus `tests/fmt/`) must already
 // be in canonical form, `tests/fmt/` + `ferra-src-clean/`
-// must at least be idempotent (LSP-FMT.md §5.1, §8 Q7).
+// must at least be idempotent (docs/design/LSP-FMT.md §5.1, §8 Q7).
 //
 // Usage (run from the repo root, `workspace/work/ferra-lang`):
 //   ferra run ferra-src-clean/test_fmt.fer

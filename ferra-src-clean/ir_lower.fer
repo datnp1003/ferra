@@ -93,7 +93,10 @@ pub const IR_ST_FL_OFF: i32 = 15;
 pub const IR_ST_FL_BASE: i32 = 16;
 pub const IR_ST_FL_BASETY: i32 = 17;
 pub const IR_ST_FL_ROOT: i32 = 18;
-pub const IR_ST_NSLOTS: i32 = 19;
+// v3.1.0: `--target freestanding-x86_64` — `panic!` lowers to
+// a halt instead of printing + exiting (see `ir_lower_call`).
+pub const IR_ST_FREESTANDING: i32 = 19;
+pub const IR_ST_NSLOTS: i32 = 20;
 
 // Use contexts (mirror `UseCtx` in `src/ir.rs`).
 pub const IR_CTX_READ: i32 = 0;
@@ -246,105 +249,34 @@ pub fn ir_parse_int_lit(text: &str) -> i32 {
     }
     let mut v = 0;
     let mut i = 0;
+    let mut any_digit = false;
     while i < n {
         let c = text[i];
         if c == '_' {
             i += 1;
         } else if c >= '0' && c <= '9' {
             v = v * 10 + (c as i32 - '0' as i32);
+            any_digit = true;
             i += 1;
         } else {
+            break;
+        }
+    }
+    if !any_digit {
+        return -1;
+    }
+    // A trailing type suffix (`5u64` -> 5) is ignored; any
+    // other trailing text is not a plain decimal literal
+    // (this also keeps `0x10` rejected, as before). The
+    // suffix is validated against the known integer type
+    // names, mirroring the type checker's literal handling.
+    if i < n {
+        let suffix = ty_substr(text, i, n);
+        if ty_int_from_name(&suffix) < 0 {
             return -1;
         }
     }
     return v;
-}
-
-// ---------- float literals ----------
-
-// Parse a float literal's decimal text (`1.5`, `0.1f32`,
-// `100.0`) into `out = [mantissa, exp10]`, so the value is
-// `mantissa * 10^exp10`. The mantissa holds at most 18
-// significant digits (trailing zeros stripped first, so
-// `10000000000000000.0` is mantissa 1, exp 16); longer
-// digit runs are truncated to 18 digits, which can leave
-// the value a few ulps off for literals needing more than
-// 18 significant digits (the Rust compiler parses them
-// exactly — see PORT-V1.1.md). Returns 1 on success, 0
-// when the text is not a decimal float literal. Mirrors
-// `parse_float_literal` in `src/ir.rs`, except the bits
-// are produced at runtime (see the `AST_EXPR_FLOAT` arm):
-// this compiler has no float-to-bits operation, so the
-// literal is built as `mantissa as f64` scaled by powers
-// of ten — a single division/multiplication chain whose
-// every step is correctly rounded, so short literals
-// (which is what the shortest-prefix printer needs) come
-// out bit-exact.
-pub fn ir_parse_float_lit(text: &str, out: &mut Vec<i32>) -> i32 {
-    let n = text.len();
-    // Suffix start: the first alphabetic character.
-    let mut end = n;
-    let mut i = 0;
-    while i < n {
-        let c = text[i];
-        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
-            end = i;
-            i = n;
-        } else {
-            i += 1;
-        }
-    }
-    let mut digits: Vec<i32> = Vec::new();
-    let mut frac = 0;
-    let mut seen_dot = 0;
-    let mut j = 0;
-    while j < end {
-        let c = text[j];
-        if c == '_' {
-            j += 1;
-        } else if c == '.' {
-            if seen_dot == 1 {
-                return 0;
-            }
-            seen_dot = 1;
-            j += 1;
-        } else if c >= '0' && c <= '9' {
-            digits.push(c as i32 - '0' as i32);
-            if seen_dot == 1 {
-                frac += 1;
-            }
-            j += 1;
-        } else {
-            return 0;
-        }
-    }
-    if seen_dot == 0 {
-        return 0;
-    }
-    let mut start = 0;
-    while start < digits.len() && digits[start] == 0 {
-        start += 1;
-    }
-    let mut last = digits.len();
-    while last > start && digits[last - 1] == 0 {
-        last -= 1;
-    }
-    let mut exp = digits.len() - last - frac;
-    let mut sig = last - start;
-    if sig > 18 {
-        exp = exp + (sig - 18);
-        sig = 18;
-        last = start + 18;
-    }
-    let mut m = 0;
-    let mut k = start;
-    while k < last {
-        m = m * 10 + digits[k];
-        k += 1;
-    }
-    out.push(m);
-    out.push(exp);
-    return 1;
 }
 
 // Convert the f64 in temp `t` to an owned `String` via the
@@ -608,6 +540,21 @@ pub fn ir_ty_from_tc(info: &ProgramInfo, irt: &mut Vec<i32>, irch: &mut Vec<i32>
         }
         return ir_ty_ptr(&mut *irt, ni);
     }
+    // v3.1.0: `*const T` / `*mut T` (Rust `resolve_ty` for
+    // `Type::RawPtr`). The element size comes from the inner
+    // type's name when it is a plain scalar, else from the IR
+    // slot layout.
+    if k == TY_RAWPTR {
+        let inner = tc_info_ty_a(info, t);
+        let ni = ir_ty_from_tc(info, &mut *irt, &mut *irch, &mut *iss, inner, sname, sty);
+        let mut inner_name = String::from("");
+        if tc_info_ty_kind(info, inner) == TY_NAMED {
+            inner_name = tc_info_ty_named_name(info, inner);
+        }
+        let size = ir_raw_ptr_elem_size(&*irt, &*irch, ni, &inner_name);
+        let signed = ir_ast_int_is_signed(&inner_name);
+        return ir_ty_rawptr(&mut *irt, ni, size, signed);
+    }
     if k == TY_TUPLE {
         let n = tc_info_ty_nargs(info, t);
         let mut elems: Vec<i32> = Vec::new();
@@ -773,6 +720,35 @@ pub fn ir_tc_is_float(info: &ProgramInfo, t: i32) -> bool {
 // supported in codegen (floats, `Vec<Vec<_>>`, `&mut [T]`,
 // `Box<String>`, ...); the caller reports it with the
 // enclosing statement's location.
+// v3.1.0: whether an AST integer type name is signed (for
+// sign-extension on narrow raw-pointer loads).
+pub fn ir_ast_int_is_signed(name: &str) -> i32 {
+    if name == "i8" || name == "i16" || name == "i32" || name == "i64" || name == "isize" {
+        return 1;
+    }
+    return 0;
+}
+
+// v3.1.0: byte size of one element of a raw pointer to this
+// type (Rust `raw_ptr_elem_size`): scalar integers / floats /
+// `bool` / `char` use their true width; anything else uses
+// the IR slot layout (8 bytes per slot).
+pub fn ir_raw_ptr_elem_size(irt: &Vec<i32>, irch: &Vec<i32>, inner: i32, inner_name: &str) -> i32 {
+    if inner_name == "i8" || inner_name == "u8" || inner_name == "bool" || inner_name == "char" {
+        return 1;
+    }
+    if inner_name == "i16" || inner_name == "u16" {
+        return 2;
+    }
+    if inner_name == "i32" || inner_name == "u32" || inner_name == "f32" {
+        return 4;
+    }
+    if inner_name == "i64" || inner_name == "u64" || inner_name == "isize" || inner_name == "usize" || inner_name == "f64" {
+        return 8;
+    }
+    return ir_ty_byte_size(irt, irch, inner);
+}
+
 pub fn ir_ast_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, ty: i32, sname: &Vec<String>, sty: &Vec<i32>) -> i32 {
     if ty < 0 {
         return ir_ty_unit(&mut *irt);
@@ -1022,6 +998,26 @@ pub fn ir_ast_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut 
         }
         return ir_ty_ptr(&mut *irt, inner);
     }
+    // v3.1.0: `*const T` / `*mut T` — a single 64-bit slot
+    // carrying the pointee's byte size and signedness (Rust
+    // `resolve_ty` for `Type::RawPtr`). Scalar integers /
+    // `bool` / `char` use their true width (a `*mut u8`
+    // advances 1 byte per `offset(1)`); composites use the IR
+    // slot layout (8 bytes per slot).
+    if kind == AST_TYPE_RAWPTR {
+        let inner_node = ast_a(&p.nodes, ty);
+        let inner = ir_ast_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, inner_node, sname, sty);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let mut inner_name = String::from("");
+        if ast_kind(&p.nodes, inner_node) == AST_TYPE_NAMED {
+            inner_name = program_node_text(p, inner_node);
+        }
+        let size = ir_raw_ptr_elem_size(&*irt, &*irch, inner, &inner_name);
+        let signed = ir_ast_int_is_signed(&inner_name);
+        return ir_ty_rawptr(&mut *irt, inner, size, signed);
+    }
     if kind == AST_TYPE_ARRAY {
         let inner_node = ast_a(&p.nodes, ty);
         let size = ast_i0(&p.nodes, ty);
@@ -1120,7 +1116,7 @@ pub fn ir_unify_ty(info: &ProgramInfo, irt: &mut Vec<i32>, irch: &mut Vec<i32>, 
         }
         return;
     }
-    if k == TY_VEC || k == TY_BOX || k == TY_REF || k == TY_SLICE || k == TY_ARRAY {
+    if k == TY_VEC || k == TY_BOX || k == TY_REF || k == TY_SLICE || k == TY_ARRAY || k == TY_RAWPTR {
         let din = tc_info_ty_a(info, decl);
         let ain = ir_ty_a(&*irt, actual);
         ir_unify_ty(info, &mut *irt, &mut *irch, &mut *iss, din, ain, tps, &mut *sub_names, &mut *sub_tys);
@@ -2080,7 +2076,10 @@ pub fn ir_lower_stmt(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
                 }
                 let ak = ir_ty_kind(&*irt, ann_ty);
                 let vk = ir_ty_kind(&*irt, vty);
-                if ak == vk && (ak == IR_TY_VEC || ak == IR_TY_OPTION || ak == IR_TY_RESULT || ak == IR_TY_MAP) {
+                // v3.1.0: a raw-pointer annotation is authoritative
+                // for the element size (`let p: *mut u16 = ...`
+                // stores 2-byte elements, not 8-byte slots).
+                if ak == vk && (ak == IR_TY_VEC || ak == IR_TY_OPTION || ak == IR_TY_RESULT || ak == IR_TY_MAP || ak == IR_TY_RAWPTR) {
                     vty = ann_ty;
                 }
             }
@@ -2345,6 +2344,368 @@ pub fn ir_lower_stmt(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
 
 // ---------- expressions ----------
 
+// ---------- v3.1.0: raw pointers / asm ----------
+
+// v3.1.0: load a value through a raw pointer (Rust
+// `load_through_raw`). Narrow scalars use a sized load
+// (sign- or zero-extended); 8-byte scalars a plain load;
+// composites copy slot by slot into fresh consecutive temps
+// (the value's base temp is returned). Sets
+// `IR_ST_EXPR_TY` to the pointee type.
+pub fn ir_load_through_raw(st: &mut Vec<i32>, ins: &mut Vec<i32>, irt: &Vec<i32>, irch: &Vec<i32>, addr: i32, inner: i32, size: i32, signed: i32) -> i32 {
+    let n = ir_ty_slot_count(irt, irch, inner);
+    if n == 1 {
+        let dest = ir_fresh_temp(&mut *st);
+        if size == 8 {
+            ir_emit(&mut *ins, IR_LOAD, dest, addr, -1, -1, -1);
+        } else {
+            ir_emit(&mut *ins, IR_LOADSIZED, dest, addr, size, signed, -1);
+        }
+        st[IR_ST_EXPR_TY] = inner;
+        return dest;
+    }
+    let base = ir_fresh_temps(&mut *st, n);
+    let mut i = 0;
+    while i < n {
+        // NOTE: the Ferra codegen lays composite slots at
+        // DESCENDING addresses from the base pointer (`0 -
+        // i * 8`, see `ir_emit_return`), unlike the Rust
+        // compiler's ascending `i * 8` (docs/design/V3.1.md §14.4).
+        ir_emit(&mut *ins, IR_LOADOFF, base + i, addr, 0 - i * 8, -1, -1);
+        i += 1;
+    }
+    st[IR_ST_EXPR_TY] = inner;
+    return base;
+}
+
+// v3.1.0: store a value through a raw pointer (the inverse of
+// `ir_load_through_raw`, Rust `store_through_raw`).
+pub fn ir_store_through_raw(st: &mut Vec<i32>, ins: &mut Vec<i32>, irt: &Vec<i32>, irch: &Vec<i32>, addr: i32, src: i32, inner: i32, size: i32) {
+    let n = ir_ty_slot_count(irt, irch, inner);
+    if n == 1 {
+        if size == 8 {
+            ir_emit(&mut *ins, IR_STORE, -1, addr, src, -1, -1);
+        } else {
+            ir_emit(&mut *ins, IR_STORESIZED, -1, addr, src, size, -1);
+        }
+        return;
+    }
+    let mut i = 0;
+    while i < n {
+        // NOTE: descending slot addresses, as in
+        // `ir_load_through_raw` (docs/design/V3.1.md §14.4).
+        ir_emit(&mut *ins, IR_STOREOFF, -1, addr, 0 - i * 8, src + i, -1);
+        i += 1;
+    }
+}
+
+// v3.1.0: lower `&raw const/mut place` to a raw-pointer value
+// (Rust `lower_raw_addr`). Array/Vec idents give the address
+// of the first slot (not a slice view); other places go
+// through `ir_lower_ref`.
+pub fn ir_lower_raw_addr(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, place: i32, mutable: i32) -> i32 {
+    let kind = ast_kind(&p.nodes, place);
+    if kind == AST_EXPR_IDENT {
+        let name = program_node_text(p, place);
+        let vi = ir_var_lookup(&*vars, &*vnames, &name);
+        if vi < 0 {
+            ir_err(&mut *st, &mut *errs, format!("internal error: unknown variable `{}` reached codegen", name));
+            return -1;
+        }
+        let vty = ir_var_ty(&*vars, vi);
+        let vk = ir_ty_kind(&*irt, vty);
+        if vk == IR_TY_ARRAY || vk == IR_TY_VEC {
+            let src = ir_var_temp(&*vars, vi);
+            let dest = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_ADDROF, dest, src, -1, -1, -1);
+            let inner = ir_ty_a(&*irt, vty);
+            let size = ir_ty_byte_size(&*irt, &*irch, inner);
+            st[IR_ST_EXPR_TY] = ir_ty_rawptr(&mut *irt, inner, size, 0);
+            return dest;
+        }
+        // The expected type (a `let` annotation) carries the
+        // true element size; otherwise the slot size (8) is the
+        // best guess, and any integer inner type is treated as
+        // signed (mirrors Rust `lower_raw_addr`).
+        let exp = st[IR_ST_EXPECTED];
+        let t = ir_lower_ref(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, place, mutable);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let ty = st[IR_ST_EXPR_TY];
+        let tk = ir_ty_kind(&*irt, ty);
+        if tk == IR_TY_PTR {
+            let inner = ir_ty_a(&*irt, ty);
+            let mut size = ir_ty_byte_size(&*irt, &*irch, inner);
+            let mut signed = 0;
+            if ir_ty_kind(&*irt, inner) == IR_TY_INT {
+                signed = 1;
+            }
+            if exp >= 0 && ir_ty_kind(&*irt, exp) == IR_TY_RAWPTR {
+                size = ir_ty_b(&*irt, exp);
+                signed = ir_ty_c(&*irt, exp);
+            }
+            st[IR_ST_EXPR_TY] = ir_ty_rawptr(&mut *irt, inner, size, signed);
+            return t;
+        }
+        if tk == IR_TY_SLICE {
+            let inner = ir_ty_a(&*irt, ty);
+            let size = ir_ty_byte_size(&*irt, &*irch, inner);
+            st[IR_ST_EXPR_TY] = ir_ty_rawptr(&mut *irt, inner, size, 0);
+            return t;
+        }
+        let ts = ir_ty_to_string(&*irt, &*irch, &*iss, ty);
+        ir_err(&mut *st, &mut *errs, format!("cannot take `&raw` of a value of type `{}` in codegen v0.1", ts));
+        return -1;
+    }
+    // `&raw mut *p` is just `p` itself.
+    if kind == AST_EXPR_UNARY && ast_i0(&p.nodes, place) == AST_UN_DEREF {
+        let inner_e = ast_a(&p.nodes, place);
+        let t = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, inner_e);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let ty = st[IR_ST_EXPR_TY];
+        let tk = ir_ty_kind(&*irt, ty);
+        if tk == IR_TY_RAWPTR {
+            return t;
+        }
+        if tk == IR_TY_PTR {
+            let inner = ir_ty_a(&*irt, ty);
+            let size = ir_ty_byte_size(&*irt, &*irch, inner);
+            st[IR_ST_EXPR_TY] = ir_ty_rawptr(&mut *irt, inner, size, 0);
+            return t;
+        }
+        let ts = ir_ty_to_string(&*irt, &*irch, &*iss, ty);
+        ir_err(&mut *st, &mut *errs, format!("cannot take `&raw` of a value of type `{}` in codegen v0.1", ts));
+        return -1;
+    }
+    // `&raw mut arr[i]` / `&raw mut v[i]` — the element address
+    // directly (lower_ref refuses `&mut` indexing of
+    // arrays/Vecs, but a raw address is not a borrow).
+    if kind == AST_EXPR_INDEX {
+        let base_e = ast_a(&p.nodes, place);
+        let idx_e = ast_b(&p.nodes, place);
+        let bt = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base_e);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let bty = st[IR_ST_EXPR_TY];
+        let it = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, idx_e);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let bk = ir_ty_kind(&*irt, bty);
+        if bk == IR_TY_ARRAY {
+            let elem = ir_ty_a(&*irt, bty);
+            let addr = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_INDEXADDR, addr, bt, it, ir_ty_b(&*irt, bty), -1);
+            let size = ir_ty_byte_size(&*irt, &*irch, elem);
+            st[IR_ST_EXPR_TY] = ir_ty_rawptr(&mut *irt, elem, size, 0);
+            return addr;
+        }
+        if bk == IR_TY_VEC {
+            let elem = ir_ty_a(&*irt, bty);
+            let addr = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_VECINDEXADDR, addr, bt, it, -1, -1);
+            let size = ir_ty_byte_size(&*irt, &*irch, elem);
+            st[IR_ST_EXPR_TY] = ir_ty_rawptr(&mut *irt, elem, size, 0);
+            return addr;
+        }
+        let bs = ir_ty_to_string(&*irt, &*irch, &*iss, bty);
+        ir_err(&mut *st, &mut *errs, format!("cannot take `&raw` of an element of `{}` in codegen v0.1", bs));
+        return -1;
+    }
+    let t = ir_lower_ref(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, place, mutable);
+    if st[IR_ST_ERR] == 1 {
+        return -1;
+    }
+    let ty = st[IR_ST_EXPR_TY];
+    let tk = ir_ty_kind(&*irt, ty);
+    if tk == IR_TY_PTR {
+        let inner = ir_ty_a(&*irt, ty);
+        let size = ir_ty_byte_size(&*irt, &*irch, inner);
+        st[IR_ST_EXPR_TY] = ir_ty_rawptr(&mut *irt, inner, size, 0);
+        return t;
+    }
+    if tk == IR_TY_SLICE {
+        let inner = ir_ty_a(&*irt, ty);
+        let size = ir_ty_byte_size(&*irt, &*irch, inner);
+        st[IR_ST_EXPR_TY] = ir_ty_rawptr(&mut *irt, inner, size, 0);
+        return t;
+    }
+    let ts = ir_ty_to_string(&*irt, &*irch, &*iss, ty);
+    ir_err(&mut *st, &mut *errs, format!("cannot take `&raw` of a value of type `{}` in codegen v0.1", ts));
+    return -1;
+}
+
+// v3.1.0: lower the operands of an `asm!` expression to IR
+// operand quads in `ich` — `(kind, reg asm_strs idx or
+// -1, temp, const_val)` per operand. `in` lowers the value
+// expression; `out`/`inout` lower the place to its address;
+// `const` evaluates the constant integer. Returns
+// `(ich_start, operand_count)`; the caller appends the
+// option strs indices after the quads.
+pub fn ir_lower_asm_operands(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, e: i32) -> (i32, i32) {
+    let lst = ast_lst(&p.nodes, e);
+    let llen = ast_llen(&p.nodes, e);
+    let ops_start = ich.len();
+    let mut i = 0;
+    while i < llen {
+        let op_node = p.children[lst + i];
+        let okind = ast_i0(&p.nodes, op_node);
+        let oe = ast_a(&p.nodes, op_node);
+        let reg = ast_text(&p.nodes, op_node);
+        let mut reg_ir = -1;
+        if reg >= 0 {
+            let reg_s = format!("{}", p.strs[reg]);
+            reg_ir = ir_intern(&mut *strs, &reg_s);
+        }
+        if okind == AST_ASM_IN {
+            let t = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, oe);
+            if st[IR_ST_ERR] == 1 {
+                return (-1, 0);
+            }
+            ich.push(AST_ASM_IN);
+            ich.push(reg_ir);
+            ich.push(t);
+            ich.push(0);
+        } else if okind == AST_ASM_OUT || okind == AST_ASM_INOUT {
+            let t = ir_lower_raw_addr(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, oe, 1);
+            if st[IR_ST_ERR] == 1 {
+                return (-1, 0);
+            }
+            ich.push(okind);
+            ich.push(reg_ir);
+            ich.push(t);
+            ich.push(0);
+        } else {
+            // `const(...)`.
+            let v = ir_const_eval(p, &mut *st, &mut *strs, oe);
+            if st[IR_ST_CONST_KIND] != IR_CONST_INT {
+                ir_err(&mut *st, &mut *errs, "`asm!` const operands must be compile-time integer constants".to_string());
+                return (-1, 0);
+            }
+            let t = ir_fresh_temp(&mut *st);
+            ir_emit_const(&mut *ins, t, v);
+            ich.push(AST_ASM_CONST);
+            ich.push(-1);
+            ich.push(t);
+            ich.push(v);
+        }
+        i += 1;
+    }
+    return (ops_start, llen);
+}
+
+// v3.1.0: lower a method call on a raw-pointer receiver
+// (Rust `lower_raw_ptr_method`).
+pub fn ir_lower_raw_ptr_method(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, base: i32, name: &str, lst: i32, llen: i32) -> i32 {
+    let bt = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base);
+    if st[IR_ST_ERR] == 1 {
+        return -1;
+    }
+    let bty = st[IR_ST_EXPR_TY];
+    if ir_ty_kind(&*irt, bty) != IR_TY_RAWPTR {
+        let bs = ir_ty_to_string(&*irt, &*irch, &*iss, bty);
+        ir_err(&mut *st, &mut *errs, format!("type `{}` has no method `{}()`", bs, name));
+        return -1;
+    }
+    let inner = ir_ty_a(&*irt, bty);
+    let size = ir_ty_b(&*irt, bty);
+    let signed = ir_ty_c(&*irt, bty);
+    if name == "is_null" {
+        if llen != 0 {
+            ir_err(&mut *st, &mut *errs, "`is_null` takes 0 arguments".to_string());
+            return -1;
+        }
+        let zero = ir_fresh_temp(&mut *st);
+        ir_emit_const(&mut *ins, zero, 0);
+        let dest = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_BIN, dest, IR_BIN_EQ, bt, zero, -1);
+        st[IR_ST_EXPR_TY] = ir_ty_bool(&mut *irt);
+        return dest;
+    }
+    if name == "offset" || name == "add" || name == "sub" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes 1 argument, got {}", name, llen));
+            return -1;
+        }
+        let arg = p.children[lst + 0];
+        let nt = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let mut scaled = nt;
+        if size != 1 {
+            let ct = ir_fresh_temp(&mut *st);
+            ir_emit_const(&mut *ins, ct, size);
+            let mt = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_BIN, mt, IR_BIN_MUL, nt, ct, -1);
+            scaled = mt;
+        }
+        let dest = ir_fresh_temp(&mut *st);
+        if name == "sub" {
+            ir_emit(&mut *ins, IR_BIN, dest, IR_BIN_SUB, bt, scaled, -1);
+        } else {
+            ir_emit(&mut *ins, IR_BIN, dest, IR_BIN_ADD, bt, scaled, -1);
+        }
+        st[IR_ST_EXPR_TY] = ir_ty_rawptr(&mut *irt, inner, size, signed);
+        return dest;
+    }
+    if name == "read" {
+        if llen != 0 {
+            ir_err(&mut *st, &mut *errs, "`read` takes 0 arguments".to_string());
+            return -1;
+        }
+        return ir_load_through_raw(&mut *st, &mut *ins, &*irt, &*irch, bt, inner, size, signed);
+    }
+    if name == "write" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, "`write` takes 1 argument".to_string());
+            return -1;
+        }
+        let arg = p.children[lst + 0];
+        let vt = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        ir_store_through_raw(&mut *st, &mut *ins, &*irt, &*irch, bt, vt, inner, size);
+        let t = ir_fresh_temp(&mut *st);
+        ir_emit_const(&mut *ins, t, 0);
+        st[IR_ST_EXPR_TY] = ir_ty_unit(&mut *irt);
+        return t;
+    }
+    if name == "read_volatile" {
+        if llen != 0 {
+            ir_err(&mut *st, &mut *errs, "`read_volatile` takes 0 arguments".to_string());
+            return -1;
+        }
+        let dest = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_VOLATILELOAD, dest, bt, size, signed, -1);
+        st[IR_ST_EXPR_TY] = inner;
+        return dest;
+    }
+    if name == "write_volatile" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, "`write_volatile` takes 1 argument".to_string());
+            return -1;
+        }
+        let arg = p.children[lst + 0];
+        let vt = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        ir_emit(&mut *ins, IR_VOLATILESTORE, -1, bt, vt, size, -1);
+        let t = ir_fresh_temp(&mut *st);
+        ir_emit_const(&mut *ins, t, 0);
+        st[IR_ST_EXPR_TY] = ir_ty_unit(&mut *irt);
+        return t;
+    }
+    ir_err(&mut *st, &mut *errs, format!("type `{}` has no method `{}()`", ir_ty_to_string(&*irt, &*irch, &*iss, bty), name));
+    return -1;
+}
+
 pub fn ir_lower_expr(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, e: i32) -> i32 {
     let kind = ast_kind(&p.nodes, e);
     if kind == AST_EXPR_INT {
@@ -2360,45 +2721,33 @@ pub fn ir_lower_expr(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         return t;
     }
     if kind == AST_EXPR_FLOAT {
-        // v1.1 (floats): build the literal at runtime —
-        // `mantissa as f64`, scaled by powers of ten (see
-        // `ir_parse_float_lit`). The value is bit-exact for
-        // short literals; see the helper's doc comment.
+        // v3.1.0 port of Rust `FloatConst` (mirrors
+        // `parse_float_literal` in `src/ir.rs`): the f64 bit
+        // pattern, computed at compile time by the exact
+        // decimal-to-binary conversion in `ir_float.fer`
+        // (`ir_parse_float_bits`) and emitted as one
+        // `IR_FLOATCONST` — the same instruction the Rust
+        // compiler emits. The v1.1 runtime construction
+        // (`mantissa as f64`, scaled by powers of ten) that
+        // used to live here produced different bytes from
+        // the Rust compiler for every float literal, so the
+        // `__ferra_f64_to_string` prelude function — and
+        // therefore every freestanding ELF — could never be
+        // byte-identical. `ir_parse_float_bits` returns the
+        // infinity bit pattern when the literal overflows;
+        // no writable literal has those bits, so that value
+        // doubles as the out-of-range signal (matching
+        // Rust's "float literal ... is out of range").
         let text = program_node_text(p, e);
-        let mut parts: Vec<i32> = Vec::new();
-        if ir_parse_float_lit(&text, &mut parts) == 0 {
+        let bits = ir_parse_float_bits(&text);
+        if bits == (2047 << 52) {
             ir_err(&mut *st, &mut *errs, format!("float literal '{}' is out of range", text));
             return -1;
         }
-        let mant = parts[0];
-        let mut exp = parts[1];
-        let mt = ir_fresh_temp(&mut *st);
-        ir_emit_const(&mut *ins, mt, mant);
-        let mut ft = ir_fresh_temp(&mut *st);
-        ir_emit(&mut *ins, IR_INTTOFLOAT, ft, mt, -1, -1, -1);
-        if exp != 0 {
-            let ten_i = ir_fresh_temp(&mut *st);
-            ir_emit_const(&mut *ins, ten_i, 10);
-            let ten = ir_fresh_temp(&mut *st);
-            ir_emit(&mut *ins, IR_INTTOFLOAT, ten, ten_i, -1, -1, -1);
-            if exp > 0 {
-                while exp > 0 {
-                    let nt = ir_fresh_temp(&mut *st);
-                    ir_emit(&mut *ins, IR_BIN, nt, IR_BIN_FMUL, ft, ten, -1);
-                    ft = nt;
-                    exp -= 1;
-                }
-            } else {
-                while exp < 0 {
-                    let nt = ir_fresh_temp(&mut *st);
-                    ir_emit(&mut *ins, IR_BIN, nt, IR_BIN_FDIV, ft, ten, -1);
-                    ft = nt;
-                    exp += 1;
-                }
-            }
-        }
+        let t = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_FLOATCONST, t, bits, -1, -1, -1);
         st[IR_ST_EXPR_TY] = ir_ty_float(&mut *irt);
-        return ft;
+        return t;
     }
     if kind == AST_EXPR_STR {
         let text = program_node_text(p, e);
@@ -2524,6 +2873,15 @@ pub fn ir_lower_expr(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
                 st[IR_ST_EXPR_TY] = inner_ty;
                 return dest;
             }
+            // v3.1.0: raw-pointer deref — a sized load for narrow
+            // scalars, a plain load for 8-byte scalars, a
+            // slot-by-slot copy for composites.
+            if tk == IR_TY_RAWPTR {
+                let inner_ty = ir_ty_a(&*irt, ty);
+                let size = ir_ty_b(&*irt, ty);
+                let signed = ir_ty_c(&*irt, ty);
+                return ir_load_through_raw(&mut *st, &mut *ins, &*irt, &*irch, t, inner_ty, size, signed);
+            }
             let ts = ir_ty_to_string(&*irt, &*irch, &*iss, ty);
             ir_err(&mut *st, &mut *errs, format!("cannot dereference a value of type `{}`", ts));
             return -1;
@@ -2532,6 +2890,21 @@ pub fn ir_lower_expr(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
             let mut m = 0;
             if op == AST_UN_REFMUT {
                 m = 1;
+            }
+            // v3.1.0: `&*p` / `&mut *p` — reborrowing a raw
+            // pointer is the pointer value itself.
+            if ast_kind(&p.nodes, inner) == AST_EXPR_UNARY && ast_i0(&p.nodes, inner) == AST_UN_DEREF {
+                let inner2 = ast_a(&p.nodes, inner);
+                let t = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, inner2);
+                if st[IR_ST_ERR] == 1 {
+                    return -1;
+                }
+                let ty = st[IR_ST_EXPR_TY];
+                if ir_ty_kind(&*irt, ty) == IR_TY_RAWPTR {
+                    let pinner = ir_ty_a(&*irt, ty);
+                    st[IR_ST_EXPR_TY] = ir_ty_ptr(&mut *irt, pinner);
+                    return t;
+                }
             }
             return ir_lower_ref(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, inner, m);
         }
@@ -2558,7 +2931,10 @@ pub fn ir_lower_expr(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         let ctx = st[IR_ST_CTX];
         return ir_lower_if(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, cond, then_start, then_len, else_e, ctx);
     }
-    if kind == AST_EXPR_BLOCK {
+    // v3.1.0: an `unsafe` block lowers exactly like a plain
+    // block; the safety boundary is enforced by the type
+    // checker, not by codegen.
+    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK {
         let list_start = ast_lst(&p.nodes, e);
         let list_len = ast_llen(&p.nodes, e);
         let ctx = st[IR_ST_CTX];
@@ -2569,6 +2945,45 @@ pub fn ir_lower_expr(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         if tail >= 0 {
             return tail;
         }
+        let t = ir_fresh_temp(&mut *st);
+        ir_emit_const(&mut *ins, t, 0);
+        st[IR_ST_EXPR_TY] = ir_ty_unit(&mut *irt);
+        return t;
+    }
+    // v3.1.0: `&raw const/mut place` — the address of the place,
+    // as a raw pointer (no borrow is recorded).
+    if kind == AST_EXPR_RAW_ADDR {
+        let place = ast_a(&p.nodes, e);
+        let mutable = ast_ch(&p.nodes, e);
+        return ir_lower_raw_addr(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, place, mutable);
+    }
+    // v3.1.0: `asm!` — lower the operands, emit one IR asm
+    // instruction; the value is `()`.
+    if kind == AST_EXPR_ASM {
+        let template_idx = ast_text(&p.nodes, e);
+        let template = format!("{}", p.strs[template_idx]);
+        let tmpl_ir = ir_intern(&mut *strs, &template);
+        let ops = ir_lower_asm_operands(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, e);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let ops_start = ops.0;
+        let nops = ops.1;
+        // Options follow the operand quads in `ich`
+        // (asm_strs indices, interned into the asm string
+        // table — split out of `strs` at the end of lowering).
+        let ostart = ast_c(&p.nodes, e);
+        let olen = ast_d(&p.nodes, e);
+        let mut oi = 0;
+        while oi < olen {
+            let opt_idx = p.children[ostart + oi];
+            let opt_s = format!("{}", p.strs[opt_idx]);
+            let opt_ir = ir_intern(&mut *strs, &opt_s);
+            ich.push(opt_ir);
+            oi += 1;
+        }
+        let llen = nops * 4 + olen;
+        ir_ins_push(&mut *ins, IR_ASM, -1, tmpl_ir, nops, olen, -1, ops_start, llen);
         let t = ir_fresh_temp(&mut *st);
         ir_emit_const(&mut *ins, t, 0);
         st[IR_ST_EXPR_TY] = ir_ty_unit(&mut *irt);
@@ -2691,6 +3106,20 @@ pub fn ir_lower_expr(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
             return t;
         }
         if (sk == IR_TY_INT && tk == IR_TY_INT) || (sk == IR_TY_INT && tk == IR_TY_BOOL) || (sk == IR_TY_BOOL && tk == IR_TY_INT) {
+            st[IR_ST_EXPR_TY] = cast_ty;
+            return t;
+        }
+        // v3.1.0: raw pointers and integers are both 64-bit
+        // values; the casts are no-ops.
+        if sk == IR_TY_RAWPTR && tk == IR_TY_INT {
+            st[IR_ST_EXPR_TY] = cast_ty;
+            return t;
+        }
+        if sk == IR_TY_INT && tk == IR_TY_RAWPTR {
+            st[IR_ST_EXPR_TY] = cast_ty;
+            return t;
+        }
+        if sk == IR_TY_RAWPTR && tk == IR_TY_RAWPTR {
             st[IR_ST_EXPR_TY] = cast_ty;
             return t;
         }
@@ -2870,8 +3299,28 @@ pub fn ir_lower_binary(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs:
         let rv = ir_const_eval(p, &mut *st, &mut *strs, right);
         let rk = st[IR_ST_CONST_KIND];
         if rk == IR_CONST_INT || rk == IR_CONST_BOOL {
-            if ir_opt_binop_foldable(op, rv) {
-                let v = ir_opt_const_binop(op, lv, rv);
+            // The fold helpers take IR binop codes, but `op`
+            // here is an AST binop code — and the two tables
+            // disagree past 10 (AST has logical AND/OR at
+            // 11/12, so AST_BITOR is 14 = IR_SHL; folding
+            // `1792 | 65` as a shift gave 3584). Translate
+            // the five ops whose codes differ; ADD..GTEQ and
+            // the logical AND/OR (0/1 operands, where `&`/`|`
+            // agree with `&&`/`||`) share their codes.
+            let mut fop = op;
+            if op == AST_BIN_BITAND {
+                fop = IR_BIN_BITAND;
+            } else if op == AST_BIN_BITOR {
+                fop = IR_BIN_BITOR;
+            } else if op == AST_BIN_BITXOR {
+                fop = IR_BIN_BITXOR;
+            } else if op == AST_BIN_SHL {
+                fop = IR_BIN_SHL;
+            } else if op == AST_BIN_SHR {
+                fop = IR_BIN_SHR;
+            }
+            if ir_opt_binop_foldable(fop, rv) {
+                let v = ir_opt_const_binop(fop, lv, rv);
                 let dest = ir_fresh_temp(&mut *st);
                 ir_emit_const(&mut *ins, dest, v);
                 if op == AST_BIN_EQ || op == AST_BIN_NOTEQ || op == AST_BIN_LT || op == AST_BIN_LTEQ || op == AST_BIN_GT || op == AST_BIN_GTEQ || op == AST_BIN_AND || op == AST_BIN_OR {
@@ -3560,6 +4009,15 @@ pub fn ir_lower_store(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: 
                 ir_emit(&mut *ins, IR_STOREOFF, -1, at, 8, src, -1);
                 return;
             }
+            // v3.1.0: storing through a raw pointer — a sized
+            // store for narrow scalars, a slot-by-slot copy
+            // for composites.
+            if ir_ty_kind(&*irt, ty2) == IR_TY_RAWPTR {
+                let inner_ty = ir_ty_a(&*irt, ty2);
+                let size = ir_ty_b(&*irt, ty2);
+                ir_store_through_raw(&mut *st, &mut *ins, &*irt, &*irch, at, src, inner_ty, size);
+                return;
+            }
             ir_emit(&mut *ins, IR_STORE, -1, at, src, -1, -1);
             return;
         }
@@ -3674,6 +4132,14 @@ pub fn ir_lower_place_load(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, e
                 ir_emit(&mut *ins, IR_LOADOFF, dest, at, 8, -1, -1);
                 st[IR_ST_EXPR_TY] = inner_ty;
                 return dest;
+            }
+            // v3.1.0: raw-pointer deref (see the
+            // `ir_lower_expr` deref arm above).
+            if tk2 == IR_TY_RAWPTR {
+                let inner_ty = ir_ty_a(&*irt, ty);
+                let size = ir_ty_b(&*irt, ty);
+                let signed = ir_ty_c(&*irt, ty);
+                return ir_load_through_raw(&mut *st, &mut *ins, &*irt, &*irch, at, inner_ty, size, signed);
             }
             let ts = ir_ty_to_string(&*irt, &*irch, &*iss, ty);
             ir_err(&mut *st, &mut *errs, format!("cannot dereference a value of type `{}`", ts));
@@ -4631,7 +5097,7 @@ pub fn ir_lower_print(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: 
                 } else if ak == IR_TY_UNIT {
                     ir_err(&mut *st, &mut *errs, "cannot print a `()` value with `{}`".to_string());
                     return;
-                } else if ak == IR_TY_PTR {
+                } else if ak == IR_TY_PTR || ak == IR_TY_RAWPTR {
                     let ts = ir_ty_to_string(&*irt, &*irch, &*iss, aty);
                     ir_err(&mut *st, &mut *errs, format!("cannot print a value of type `{}` with `{{}}` in codegen v0.1", ts));
                     return;
@@ -5499,7 +5965,9 @@ pub fn ir_base_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
             }
             let tk = ir_ty_kind(&*irt, t);
             // v1.2/v1.3: `*guard` has the mutex's inner type.
-            if tk == IR_TY_PTR || tk == IR_TY_BOX || tk == IR_TY_GUARD {
+            // v3.1.0: dereferencing a raw pointer gives its
+            // pointee type.
+            if tk == IR_TY_PTR || tk == IR_TY_BOX || tk == IR_TY_GUARD || tk == IR_TY_RAWPTR {
                 return ir_ty_a(&*irt, t);
             }
             return -1;
@@ -5600,6 +6068,22 @@ pub fn ir_base_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
     if kind == AST_EXPR_LOOP || kind == AST_EXPR_WHILE || kind == AST_EXPR_FOR {
         return ir_ty_unit(&mut *irt);
     }
+    // v3.1.0: `&raw place` has the raw-pointer type of the
+    // place's type (element size from the IR slot layout; the
+    // lowering path refines it from the annotation).
+    if kind == AST_EXPR_RAW_ADDR {
+        let place = ast_a(&p.nodes, e);
+        let t = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, place);
+        if t < 0 {
+            return -1;
+        }
+        let size = ir_ty_byte_size(&*irt, &*irch, t);
+        return ir_ty_rawptr(&mut *irt, t, size, 0);
+    }
+    // v3.1.0: `asm!` has type `()`.
+    if kind == AST_EXPR_ASM {
+        return ir_ty_unit(&mut *irt);
+    }
     if kind == AST_EXPR_CALL {
         let callee = ast_a(&p.nodes, e);
         let lst = ast_lst(&p.nodes, e);
@@ -5637,6 +6121,27 @@ pub fn ir_call_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
                 return -1;
             }
             return ir_ty_vec(&mut *irt, t);
+        }
+        // v3.1.0: `Box::from_raw(p)` — the box of the raw
+        // pointer's pointee type (mirrors Rust `call_ir_ty`).
+        if name == "Box::from_raw" {
+            if llen != 1 {
+                return -1;
+            }
+            let first = p.children[lst + 0];
+            let t = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, first);
+            if t < 0 {
+                return -1;
+            }
+            if ir_ty_kind(&*irt, t) == IR_TY_RAWPTR {
+                let inner = ir_ty_a(&*irt, t);
+                return ir_ty_box(&mut *irt, inner);
+            }
+            return -1;
+        }
+        // v3.1.0: `ferra_boot_info()` returns a `usize`.
+        if name == "ferra_boot_info" {
+            return ir_ty_int(&mut *irt);
         }
         if name == "Box::new" {
             if llen == 0 {
@@ -5773,6 +6278,39 @@ pub fn ir_call_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
     if ck == AST_EXPR_FIELD {
         let base = ast_a(&p.nodes, callee);
         let mname = program_node_text(p, callee);
+        // v3.1.0: raw-pointer methods (mirrors Rust
+        // `call_ir_ty`).
+        if mname == "is_null" {
+            return ir_ty_bool(&mut *irt);
+        }
+        if mname == "offset" || mname == "add" || mname == "sub" {
+            return ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, base);
+        }
+        if mname == "read" || mname == "read_volatile" {
+            let bt = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, base);
+            if bt < 0 {
+                return -1;
+            }
+            if ir_ty_kind(&*irt, bt) == IR_TY_RAWPTR {
+                return ir_ty_a(&*irt, bt);
+            }
+            return -1;
+        }
+        if mname == "write" || mname == "write_volatile" {
+            return ir_ty_unit(&mut *irt);
+        }
+        if mname == "into_raw" {
+            let bt = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, base);
+            if bt < 0 {
+                return -1;
+            }
+            if ir_ty_kind(&*irt, bt) == IR_TY_BOX {
+                let inner = ir_ty_a(&*irt, bt);
+                let size = ir_ty_byte_size(&*irt, &*irch, inner);
+                return ir_ty_rawptr(&mut *irt, inner, size, 0);
+            }
+            return -1;
+        }
         if mname == "len" || mname == "find" {
             return ir_ty_int(&mut *irt);
         }
@@ -6253,6 +6791,28 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
     if ck == AST_EXPR_FIELD {
         let base = ast_a(&p.nodes, callee);
         let name = program_node_text(p, callee);
+        // v3.1.0: raw-pointer methods (see docs/design/V3.1.md §2/§4).
+        if name == "is_null" || name == "offset" || name == "add" || name == "sub" || name == "read" || name == "write" || name == "read_volatile" || name == "write_volatile" {
+            return ir_lower_raw_ptr_method(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base, &name, lst, llen);
+        }
+        // v3.1.0: `Box::into_raw` moves the box out; the pointer
+        // temp becomes the raw-pointer temp.
+        if name == "into_raw" && llen == 0 {
+            let bt = ir_lower_expr_move(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base);
+            if st[IR_ST_ERR] == 1 {
+                return -1;
+            }
+            let bty = st[IR_ST_EXPR_TY];
+            if ir_ty_kind(&*irt, bty) == IR_TY_BOX {
+                let inner = ir_ty_a(&*irt, bty);
+                let size = ir_ty_byte_size(&*irt, &*irch, inner);
+                st[IR_ST_EXPR_TY] = ir_ty_rawptr(&mut *irt, inner, size, 0);
+                return bt;
+            }
+            let bs = ir_ty_to_string(&*irt, &*irch, &*iss, bty);
+            ir_err(&mut *st, &mut *errs, format!("type `{}` has no method `into_raw()`", bs));
+            return -1;
+        }
         if name == "len" && llen == 0 {
             return ir_lower_len(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base);
         }
@@ -6492,6 +7052,46 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         return t;
     }
     if name == "panic!" {
+        // v3.1.0: in freestanding mode a panic records the
+        // message into `__ferra_panic_info` and halts
+        // (docs/design/V3.1.md §6.5) — there is no stderr to print to and
+        // no exit code to return. The literal template is
+        // recorded (format arguments are still evaluated for
+        // their side effects).
+        if st[IR_ST_FREESTANDING] == 1 {
+            let mut fmt = String::from("panic");
+            if llen > 0 {
+                let first = p.children[lst + 0];
+                if ast_kind(&p.nodes, first) == AST_EXPR_STR {
+                    fmt = program_node_text(p, first);
+                } else {
+                    ir_err(&mut *st, &mut *errs, "first argument to `panic!` must be a string literal in codegen v0.1".to_string());
+                    return -1;
+                }
+                let mut ai = 1;
+                while ai < llen {
+                    let ae = p.children[lst + ai];
+                    let _at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae);
+                    if st[IR_ST_ERR] == 1 {
+                        return -1;
+                    }
+                    ai += 1;
+                }
+            }
+            let label = ir_intern(&mut *strs, &fmt);
+            let msg = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_STRCONST, msg, label, -1, -1, -1);
+            let len = ir_fresh_temp(&mut *st);
+            ir_emit_const(&mut *ins, len, fmt.len());
+            let mut call_args: Vec<i32> = Vec::new();
+            call_args.push(msg);
+            call_args.push(len);
+            ir_emit_call(&mut *ins, &mut *ich, &mut *cnames, -1, "ferra_panic_halt", &call_args);
+            let t = ir_fresh_temp(&mut *st);
+            ir_emit_const(&mut *ins, t, 0);
+            st[IR_ST_EXPR_TY] = ir_ty_unit(&mut *irt);
+            return t;
+        }
         ir_lower_print(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, lst, llen, 1, 1);
         if st[IR_ST_ERR] == 1 {
             return -1;
@@ -6541,6 +7141,42 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         }
         st[IR_ST_EXPR_TY] = ir_ty_vec(&mut *irt, ety);
         return t;
+    }
+    // v3.1.0: `Box::from_raw(p)` is a no-op type change (the
+    // pointer temp becomes the box temp).
+    if name == "Box::from_raw" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, "`Box::from_raw` takes 1 argument".to_string());
+            return -1;
+        }
+        let ae = p.children[lst + 0];
+        let at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let aty = st[IR_ST_EXPR_TY];
+        if ir_ty_kind(&*irt, aty) == IR_TY_RAWPTR {
+            let inner = ir_ty_a(&*irt, aty);
+            st[IR_ST_EXPR_TY] = ir_ty_box(&mut *irt, inner);
+            return at;
+        }
+        let ats = ir_ty_to_string(&*irt, &*irch, &*iss, aty);
+        ir_err(&mut *st, &mut *errs, format!("`Box::from_raw` expects a `*mut T`, found `{}`", ats));
+        return -1;
+    }
+    // v3.1.0: `ferra_boot_info()` reads the saved boot-info
+    // pointer (freestanding only; the type checker rejects it
+    // in hosted mode).
+    if name == "ferra_boot_info" {
+        if llen != 0 {
+            ir_err(&mut *st, &mut *errs, "`ferra_boot_info` takes 0 arguments".to_string());
+            return -1;
+        }
+        let dest = ir_fresh_temp(&mut *st);
+        let no_args: Vec<i32> = Vec::new();
+        ir_emit_call(&mut *ins, &mut *ich, &mut *cnames, dest, "ferra_boot_info", &no_args);
+        st[IR_ST_EXPR_TY] = ir_ty_int(&mut *irt);
+        return dest;
     }
     if name == "Box::new" {
         if llen != 1 {
@@ -8774,7 +9410,8 @@ pub fn ir_lower_fail(errs: &Vec<String>, file: &str, line: i32, col: i32) -> IrL
     let irch: Vec<i32> = Vec::new();
     let iss: Vec<String> = Vec::new();
     let strs: Vec<String> = Vec::new();
-    let prog = ir_program_new(fn_names, fn_meta, fnch, fn_strs, ins, ich, call_names, irt, irch, iss, strs);
+    let asm_strs: Vec<String> = Vec::new();
+    let prog = ir_program_new(fn_names, fn_meta, fnch, fn_strs, ins, ich, call_names, irt, irch, iss, strs, asm_strs);
     let mut msg = "lowering failed".to_string();
     if errs.len() > 0 {
         msg = format!("{}", errs[0]);
@@ -8888,7 +9525,17 @@ pub fn ir_register_mono(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs
     return fi;
 }
 
+// Lower a program to IR (hosted entry point; see
+// `ir_lower_freestanding` for `--target
+// freestanding-x86_64`).
 pub fn ir_lower(p: &Program, info: &ProgramInfo) -> IrLowerResult {
+    return ir_lower_freestanding(p, info, 0);
+}
+
+// v3.1.0: lowering with options. When `freestanding` is 1,
+// `kernel_main` is a valid entry point and `main() -> i32`
+// is rejected (mirrors Rust `lower_with_opts`).
+pub fn ir_lower_freestanding(p: &Program, info: &ProgramInfo, freestanding: i32) -> IrLowerResult {
     if !info.ok {
         let mut errs: Vec<String> = Vec::new();
         errs.push(format!("{}", info.err_message));
@@ -8896,6 +9543,7 @@ pub fn ir_lower(p: &Program, info: &ProgramInfo) -> IrLowerResult {
     }
     let prog = expand_program(p);
     let mut st = ir_st_new();
+    st[IR_ST_FREESTANDING] = freestanding;
     let mut errs: Vec<String> = Vec::new();
     let mut ins: Vec<i32> = Vec::new();
     let mut ich: Vec<i32> = Vec::new();
@@ -8945,9 +9593,23 @@ pub fn ir_lower(p: &Program, info: &ProgramInfo) -> IrLowerResult {
     }
     // `main` checks (mirrors `lower()`).
     if main_idx < 0 {
-        let mut e2: Vec<String> = Vec::new();
-        e2.push("no `fn main` found; every Ferra program needs `fn main()`".to_string());
-        return ir_lower_fail(&e2, "", 0, 0);
+        // v3.1.0: in freestanding mode `kernel_main` is the entry
+        // point; the rest of lowering proceeds with it as
+        // `main`'s stand-in (the emitters look for it by name).
+        let mut has_kernel = false;
+        let mut gi2 = 0;
+        while gi2 < nitems {
+            let root2 = prog.roots[gi2];
+            if ast_kind(&prog.nodes, root2) == AST_ITEM_FN && program_node_text(&prog, root2) == "kernel_main" {
+                has_kernel = true;
+            }
+            gi2 += 1;
+        }
+        if !(freestanding == 1 && has_kernel) {
+            let mut e2: Vec<String> = Vec::new();
+            e2.push("no `fn main` found; every Ferra program needs `fn main()`".to_string());
+            return ir_lower_fail(&e2, "", 0, 0);
+        }
     }
     let mut gi = 0;
     while gi < gnames.len() {
@@ -8970,19 +9632,54 @@ pub fn ir_lower(p: &Program, info: &ProgramInfo) -> IrLowerResult {
         }
         j += 1;
     }
-    let main_params = ast_llen(&prog.nodes, main_root2);
-    if main_params != 0 {
-        let mut e2: Vec<String> = Vec::new();
-        e2.push("`fn main` must take no parameters".to_string());
-        return ir_lower_fail(&e2, &main_file, ast_line(&prog.nodes, main_root2), ast_col(&prog.nodes, main_root2));
+    if main_idx >= 0 {
+        let main_params = ast_llen(&prog.nodes, main_root2);
+        if main_params != 0 {
+            let mut e2: Vec<String> = Vec::new();
+            e2.push("`fn main` must take no parameters".to_string());
+            return ir_lower_fail(&e2, &main_file, ast_line(&prog.nodes, main_root2), ast_col(&prog.nodes, main_root2));
+        }
+        let main_ret = ir_fn_ret_ty(&fmeta, main_idx);
+        let mrk = ir_ty_kind(&irt, main_ret);
+        if freestanding == 1 {
+            // v3.1.0: a freestanding `main` must return `()` —
+            // there is no exit code to return to.
+            if mrk != IR_TY_UNIT {
+                let mut e2: Vec<String> = Vec::new();
+                let rs = ir_ty_to_string(&irt, &irch, &iss, main_ret);
+                e2.push(format!("freestanding main must return (), not {}: there is no exit code to return to", rs));
+                return ir_lower_fail(&e2, "", 0, 0);
+            }
+        } else if mrk != IR_TY_UNIT && mrk != IR_TY_INT {
+            let mut e2: Vec<String> = Vec::new();
+            let rs = ir_ty_to_string(&irt, &irch, &iss, main_ret);
+            e2.push(format!("`fn main` must return `()` or `i32`, not `{}`", rs));
+            return ir_lower_fail(&e2, "", 0, 0);
+        }
     }
-    let main_ret = ir_fn_ret_ty(&fmeta, main_idx);
-    let mrk = ir_ty_kind(&irt, main_ret);
-    if mrk != IR_TY_UNIT && mrk != IR_TY_INT {
-        let mut e2: Vec<String> = Vec::new();
-        let rs = ir_ty_to_string(&irt, &irch, &iss, main_ret);
-        e2.push(format!("`fn main` must return `()` or `i32`, not `{}`", rs));
-        return ir_lower_fail(&e2, "", 0, 0);
+    if freestanding == 1 {
+        // v3.1.0: `kernel_main` must be `fn kernel_main()`.
+        // (The type checker enforces this too; this is the
+        // lowering backstop, mirroring Rust `lower_with_opts`.)
+        let kfi = ir_fn_lookup(&fnames, "kernel_main");
+        if kfi >= 0 {
+            let kret_ty = ir_fn_ret_ty(&fmeta, kfi);
+            if ir_ty_kind(&irt, kret_ty) != IR_TY_UNIT {
+                let mut e2: Vec<String> = Vec::new();
+                e2.push("`fn kernel_main` must take no parameters and return ()".to_string());
+                return ir_lower_fail(&e2, "", 0, 0);
+            }
+            let mut kj = 0;
+            while kj < nitems {
+                let root = prog.roots[kj];
+                if ast_kind(&prog.nodes, root) == AST_ITEM_FN && program_node_text(&prog, root) == "kernel_main" && ast_llen(&prog.nodes, root) != 0 {
+                    let mut e2: Vec<String> = Vec::new();
+                    e2.push("`fn kernel_main` must take no parameters and return ()".to_string());
+                    return ir_lower_fail(&e2, "", 0, 0);
+                }
+                kj += 1;
+            }
+        }
     }
     // Lower each non-generic function in order.
     let mut k = 0;
@@ -9050,6 +9747,11 @@ pub fn ir_lower(p: &Program, info: &ProgramInfo) -> IrLowerResult {
             return ir_lower_fail(&errs, &main_file, st[IR_ST_LINE], st[IR_ST_COL]);
         }
     }
-    let prog_out = ir_program_new(fnames, fmeta, fch, fstrs, ins, ich, cnames, irt, irch, iss, strs);
+    // v3.1.0: split the `asm!` strings out of the program
+    // string table (they are not program strings — Rust
+    // carries them inline in `IrInstr::Asm`).
+    let mut asm_strs: Vec<String> = Vec::new();
+    let strs = ir_split_asm_strs(&mut ins, &mut ich, strs, &mut asm_strs);
+    let prog_out = ir_program_new(fnames, fmeta, fch, fstrs, ins, ich, cnames, irt, irch, iss, strs, asm_strs);
     return ir_lower_result_new(true, String::from(""), String::from(""), 0, 0, prog_out);
 }

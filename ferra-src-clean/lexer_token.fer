@@ -125,7 +125,7 @@ pub enum TokenKind {
     RBracket,
     Question,
     Eof,
-    // Comment tokens (LSP-FMT.md §6.1): only produced by
+    // Comment tokens (docs/design/LSP-FMT.md §6.1): only produced by
     // `lex_with_comments` in `lexer_lexer.fer`. The payload is
     // the comment text WITHOUT the delimiters (`//` / `/* */`).
     // Kind codes 80 (line) / 81 (block).

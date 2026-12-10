@@ -75,6 +75,10 @@ pub const TY_NAMED: i32 = 13;
 pub const TY_RANGE: i32 = 14;
 pub const TY_NEVER: i32 = 15;
 pub const TY_ERROR: i32 = 16;
+// v3.1.0: raw pointer `*const T` / `*mut T` (a = inner type,
+// b = mutable 0/1). `Copy`, never `Send`/`Sync`, owns
+// nothing (mirrors `Ty::RawPtr` in `src/typecheck.rs`).
+pub const TY_RAWPTR: i32 = 17;
 
 // IntTy codes (mirror `IntTy` in `src/typecheck.rs`).
 pub const TY_I8: i32 = 0;
@@ -175,6 +179,11 @@ pub fn ty_box(tys: &mut Vec<i32>, inner: i32) -> i32 {
 
 pub fn ty_ref(tys: &mut Vec<i32>, mutable: i32, inner: i32) -> i32 {
     return ty_new(&mut *tys, TY_REF, inner, mutable, -1, -1);
+}
+
+// v3.1.0: raw pointer type.
+pub fn ty_rawptr(tys: &mut Vec<i32>, mutable: i32, inner: i32) -> i32 {
+    return ty_new(&mut *tys, TY_RAWPTR, inner, mutable, -1, -1);
 }
 
 pub fn ty_tuple(tys: &mut Vec<i32>, tych: &mut Vec<i32>, elems: &Vec<i32>) -> i32 {
@@ -294,7 +303,7 @@ pub fn ty_is_named(tys: &Vec<i32>, ss: &Vec<String>, t: i32, name: &str) -> bool
 // the constants live here, in the base types module, to avoid
 // a circular dependency between those two files.
 //
-// One def = 8 consecutive `i32` slots in `defs`:
+// One def = 9 consecutive `i32` slots in `defs`:
 //   [0] kind   — TC_DEF_FN / STRUCT / ENUM / CONST
 //   [1] name   — `ss` index of the item name
 //   [2] a      — FN: params list start in `ch`;
@@ -311,14 +320,17 @@ pub fn ty_is_named(tys: &Vec<i32>, ss: &Vec<String>, t: i32, name: &str) -> bool
 //               STRUCT: type-params list length;
 //               ENUM/CONST: -1
 //   [6] e      — FN: type-params list length; else -1
-//   [7] f      — unused, -1
+//   [7] f      — FN: type-params bounds list start in `ch`;
+//               else -1
+//   [8] g      — v3.1.0: FN: 1 when the function is `unsafe fn`,
+//               else 0; other kinds: -1
 // Pair lists in `ch`: fn params and struct fields are
 // `(name_ss, ty_idx)` pairs; enum variants are triples
 // `(name_ss, fields_start, fields_len)` where the field-type
 // list is itself a run of type indices in `ch`; type-params
 // lists are runs of name `ss` indices.
 
-pub const TC_DEFS_STRIDE: i32 = 8;
+pub const TC_DEFS_STRIDE: i32 = 9;
 pub const TC_DEF_FN: i32 = 0;
 pub const TC_DEF_STRUCT: i32 = 1;
 pub const TC_DEF_ENUM: i32 = 2;
@@ -518,7 +530,7 @@ pub fn ty_split_suffix(lit: &str) -> i32 {
 
 // Substring `s[start..end]` (byte indices, `end` exclusive).
 // Built char by char: Ferra has no string slicing primitive
-// that returns an owned `String` (BOOTSTRAP.md G-26).
+// that returns an owned `String` (docs/self-hosting/BOOTSTRAP.md G-26).
 pub fn ty_substr(s: &str, start: i32, end: i32) -> String {
     let mut out = String::from("");
     let mut i = start;
@@ -569,6 +581,12 @@ pub fn ty_eq(tys: &Vec<i32>, tych: &Vec<i32>, a: i32, b: i32) -> bool {
         return ty_eq(tys, tych, ty_a(tys, a), ty_a(tys, b));
     }
     if ka == TY_REF {
+        if ty_b(tys, a) != ty_b(tys, b) {
+            return false;
+        }
+        return ty_eq(tys, tych, ty_a(tys, a), ty_a(tys, b));
+    }
+    if ka == TY_RAWPTR {
         if ty_b(tys, a) != ty_b(tys, b) {
             return false;
         }
@@ -626,10 +644,19 @@ pub fn ty_match(tys: &Vec<i32>, tych: &Vec<i32>, a: i32, b: i32) -> bool {
 }
 
 // `ty_match`, plus the B0c `&Vec<T>` -> `&[T]` coercion at value
-// positions (mirrors `types_match_or_coerce`).
+// positions (mirrors `types_match_or_coerce`), plus the v3.1.0
+// `*mut T` -> `*const T` coercion.
 pub fn ty_match_or_coerce(tys: &Vec<i32>, tych: &Vec<i32>, actual: i32, expected: i32) -> bool {
     if ty_match(tys, tych, actual, expected) {
         return true;
+    }
+    // v3.1.0: `*mut T` coerces to `*const T` (same direction as
+    // `&mut T` -> `&T`). No other pointer coercion.
+    if ty_kind(tys, actual) == TY_RAWPTR && ty_kind(tys, expected) == TY_RAWPTR {
+        if ty_b(tys, actual) == 1 && ty_b(tys, expected) == 0 {
+            return ty_eq(tys, tych, ty_a(tys, actual), ty_a(tys, expected));
+        }
+        return false;
     }
     // actual `&Vec<X>`, expected `&[X]` (both immutable).
     if ty_kind(tys, actual) != TY_REF || ty_kind(tys, expected) != TY_REF {
@@ -663,6 +690,10 @@ pub fn ty_is_copy(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -> 
         if ty_kind(tys, inner) == TY_SLICE {
             return false;
         }
+        return true;
+    }
+    // v3.1.0: raw pointers are `Copy` (like `&T`).
+    if k == TY_RAWPTR {
         return true;
     }
     if k == TY_ARRAY {
@@ -870,6 +901,12 @@ pub fn ty_subst(tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, t
         let m = ty_b(&*tys, t);
         return ty_ref(&mut *tys, m, si);
     }
+    if k == TY_RAWPTR {
+        let inner = ty_a(&*tys, t);
+        let si = ty_subst(&mut *tys, &mut *tych, &mut *ss, inner, subst);
+        let m = ty_b(&*tys, t);
+        return ty_rawptr(&mut *tys, m, si);
+    }
     if k == TY_TUPLE {
         let n = ty_nargs(&*tys, t);
         let mut new_elems: Vec<i32> = Vec::new();
@@ -945,6 +982,13 @@ pub fn ty_to_string(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -
             return format!("&mut {}", inner);
         }
         return format!("&{}", inner);
+    }
+    if k == TY_RAWPTR {
+        let inner = ty_to_string(tys, tych, ss, ty_a(tys, t));
+        if ty_b(tys, t) == 1 {
+            return format!("*mut {}", inner);
+        }
+        return format!("*const {}", inner);
     }
     if k == TY_TUPLE {
         let n = ty_nargs(tys, t);
@@ -1057,6 +1101,13 @@ pub fn ty_mangle(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -> S
         }
         return format!("ref_{}", inner);
     }
+    if k == TY_RAWPTR {
+        let inner = ty_mangle(tys, tych, ss, ty_a(tys, t));
+        if ty_b(tys, t) == 1 {
+            return format!("rawmut_{}", inner);
+        }
+        return format!("rawconst_{}", inner);
+    }
     if k == TY_TUPLE {
         let n = ty_nargs(tys, t);
         let mut s = String::from("tuple");
@@ -1156,6 +1207,13 @@ pub fn ty_mangle_erased(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i3
             return format!("refmut_{}", inner);
         }
         return format!("ref_{}", inner);
+    }
+    if k == TY_RAWPTR {
+        let inner = ty_mangle_erased(tys, tych, ss, ty_a(tys, t));
+        if ty_b(tys, t) == 1 {
+            return format!("rawmut_{}", inner);
+        }
+        return format!("rawconst_{}", inner);
     }
     if k == TY_TUPLE {
         let n = ty_nargs(tys, t);

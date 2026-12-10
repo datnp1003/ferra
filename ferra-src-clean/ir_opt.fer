@@ -159,6 +159,7 @@ pub fn ir_optimise(prog: &IrProgram) -> IrProgram {
     let mut irch: Vec<i32> = ir_opt_copy_i32(&prog.irch);
     let mut iss: Vec<String> = ir_opt_copy_str(&prog.iss);
     let mut strs: Vec<String> = ir_opt_copy_str(&prog.strs);
+    let mut asm_strs: Vec<String> = ir_opt_copy_str(&prog.asm_strs);
 
     let mut f = 0;
     while f < fn_names.len() {
@@ -205,7 +206,24 @@ pub fn ir_optimise(prog: &IrProgram) -> IrProgram {
             // and observable behaviour is unchanged — the
             // Rust compiler does not fold across a
             // back-edge either.
-            if kind == IR_LABEL || kind == IR_JUMP || kind == IR_JUMPIF || kind == IR_JUMPIFNOT {
+            //
+            // v3.1.0: the same forgetting applies at every
+            // instruction that can write through a pointer.
+            // A raw-pointer store (`*p = v`, a field/index
+            // store, a volatile store) writes to a slot the
+            // tracker cannot name — the store's address temp
+            // is not the variable's temp — so a temp whose
+            // address escaped keeps a stale "known" value
+            // across it (`*p = 10` then `x + 1` folded to
+            // `6` when `x` was `5`). An `asm!` block writes
+            // its `out` / `inout` operands the same way
+            // (the status byte of a serial-port poll folded
+            // to `0`, so the poll loop never exited). A call
+            // can write through any pointer it receives, so
+            // it forgets everything too. The Rust compiler
+            // has no folding pass at all, so this is purely
+            // a Ferra-optimizer soundness rule.
+            if kind == IR_LABEL || kind == IR_JUMP || kind == IR_JUMPIF || kind == IR_JUMPIFNOT || kind == IR_ASM || kind == IR_STORE || kind == IR_STORESIZED || kind == IR_STOREOFF || kind == IR_VOLATILESTORE || kind == IR_CALL {
                 let mut u = 0;
                 while u < ntemps {
                     known_flag[u] = 0;
@@ -296,5 +314,5 @@ pub fn ir_optimise(prog: &IrProgram) -> IrProgram {
         }
         f += 1;
     }
-    return ir_program_new(fn_names, fn_meta, fnch, fn_strs, ins, ich, call_names, irt, irch, iss, strs);
+    return ir_program_new(fn_names, fn_meta, fnch, fn_strs, ins, ich, call_names, irt, irch, iss, strs, asm_strs);
 }

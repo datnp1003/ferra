@@ -324,6 +324,7 @@ pub fn expand_program(prog: &Program) -> Result<Program, ExpandError> {
                         // target type (a raw `Self` would be an
                         // unknown type to the later passes).
                         method_fns.push(FnItem {
+                            is_unsafe: m.is_unsafe,
                             name: mangled,
                             type_params: m.type_params.clone(),
                             params: m
@@ -451,6 +452,7 @@ pub fn expand_program(prog: &Program) -> Result<Program, ExpandError> {
                     };
                     methods.insert(m.name.clone(), (mangled.clone(), kind));
                     method_fns.push(FnItem {
+                        is_unsafe: m.is_unsafe,
                         name: mangled,
                         type_params: m.type_params.clone(),
                         params: m.params.clone(),
@@ -553,6 +555,13 @@ fn ir_key(t: &Type) -> String {
                 format!("&mut {}", ir_key(inner))
             } else {
                 format!("&{}", ir_key(inner))
+            }
+        }
+        Type::RawPtr { mutable, inner } => {
+            if *mutable {
+                format!("*mut {}", ir_key(inner))
+            } else {
+                format!("*const {}", ir_key(inner))
             }
         }
         Type::Array { inner, size } => match size {
@@ -818,7 +827,19 @@ fn rewrite_expr(e: &mut Expr, methods: &HashMap<String, (String, SelfKind)>) {
                 rewrite_expr(eb, methods);
             }
         }
-        Expr::Block(stmts) => rewrite_stmts(stmts, methods),
+        Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => rewrite_stmts(stmts, methods),
+        Expr::RawAddr { place, .. } => rewrite_expr(place, methods),
+        Expr::Asm { operands, .. } => {
+            for op in operands {
+                match op {
+                    AsmOperand::In { expr, .. } => rewrite_expr(expr, methods),
+                    AsmOperand::Out { place, .. } | AsmOperand::InOut { place, .. } => {
+                        rewrite_expr(place, methods)
+                    }
+                    AsmOperand::Const(e) => rewrite_expr(e, methods),
+                }
+            }
+        }
         Expr::Loop(stmts) => rewrite_stmts(stmts, methods),
         Expr::While { cond, body } => {
             rewrite_expr(cond, methods);

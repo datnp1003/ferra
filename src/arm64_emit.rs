@@ -1014,6 +1014,80 @@ impl Arm64Emitter {
             IrInstr::StoreOff { base, offset, src } => {
                 self.store_off(*base, *offset, *src)?;
             }
+            // v3.1.0: sized load/store through a raw pointer.
+            // Volatile accesses lower to the same plain loads /
+            // stores (this emitter never folds or reorders them).
+            IrInstr::LoadSized {
+                dest,
+                addr,
+                size,
+                signed,
+            }
+            | IrInstr::VolatileLoad {
+                dest,
+                src: addr,
+                size,
+                signed,
+            } => {
+                self.load_slot(X0, *addr)?;
+                match (*size, *signed) {
+                    (1, false) => {
+                        self.enc.ldrb(X0, X0, 0)?;
+                    }
+                    (1, true) => {
+                        self.enc.ldrb(X0, X0, 0)?;
+                        self.enc.sxtb(true, X0, X0);
+                    }
+                    (2, false) => {
+                        self.enc.ldrh(X0, X0, 0)?;
+                    }
+                    (2, true) => {
+                        self.enc.ldrh(X0, X0, 0)?;
+                        self.enc.sxth(true, X0, X0);
+                    }
+                    (4, false) => {
+                        self.enc.ldr_uoff(MemSize::W32, X0, X0, 0)?;
+                    }
+                    (4, true) => {
+                        self.enc.ldrsw(X0, X0, 0)?;
+                    }
+                    (8, _) => {
+                        self.enc.ldr_uoff(MemSize::X64, X0, X0, 0)?;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "bad sized-load width {size} on arm64"
+                        ))
+                    }
+                }
+                self.store_slot(X0, *dest)?;
+            }
+            IrInstr::StoreSized { addr, src, size }
+            | IrInstr::VolatileStore {
+                src: addr,
+                val: src,
+                size,
+            } => {
+                self.load_slot(X0, *addr)?;
+                self.load_slot(X1, *src)?;
+                match size {
+                    1 => self.enc.strb(X1, X0, 0)?,
+                    2 => self.enc.strh(X1, X0, 0)?,
+                    4 => self.enc.str_uoff(MemSize::W32, X1, X0, 0)?,
+                    8 => self.enc.str_uoff(MemSize::X64, X1, X0, 0)?,
+                    _ => {
+                        return Err(format!(
+                            "bad sized-store width {size} on arm64"
+                        ))
+                    }
+                }
+            }
+            // v3.1.0: `asm!` is x86-64 only (docs/design/V3.1.md §5.6).
+            IrInstr::Asm { .. } => {
+                return Err(
+                    "asm! is only supported for x86-64 targets in v3.1.0".to_string(),
+                );
+            }
             IrInstr::AddrOf { dest, src } => {
                 self.slot_addr(X0, *src)?;
                 self.store_slot(X0, *dest)?;

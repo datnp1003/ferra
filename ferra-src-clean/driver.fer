@@ -37,7 +37,7 @@
 //
 // KNOWN DEVIATIONS from the Rust CLI (documented, not silent):
 //   * Errors are printed with `println!` (stdout), not stderr:
-//     Ferra v1.0 has no `eprintln!` (BOOTSTRAP.md G-21). The
+//     Ferra v1.0 has no `eprintln!` (docs/self-hosting/BOOTSTRAP.md G-21). The
 //     message text and exit codes match; only the stream differs.
 //   * Lex/parse errors print `at <file>:<line>:<col>` (the
 //     STRUCTURE.md §2.7 uniform form). The Rust loader prints
@@ -52,7 +52,7 @@
 //   * A circular module chain is located at the `mod` item
 //     that closes the cycle; the Rust error has no location.
 //   * `run` does NOT execute the built program: Ferra v1.0 has
-//     no process spawning (BOOTSTRAP.md G-17, STRUCTURE.md
+//     no process spawning (docs/self-hosting/BOOTSTRAP.md G-17, STRUCTURE.md
 //     §3.3). `run` builds, prints `built <path>`, and prints a
 //     note with the shell command to run the binary (including
 //     any arguments given after `--`). Exit code is 0 on a
@@ -61,13 +61,22 @@
 //     errors (exit 2): direct ELF is the only backend
 //     (STRUCTURE.md §3.3, §5.3). `--emit-asm` names `--dump-ir`
 //     as the debugging replacement.
-//   * `--target` is an unknown-flag error (exit 2): the Ferra
-//     driver has no cross-compilation flag (PORT-V2.0.md G51,
-//     §0.2); project builds always target Linux x86-64.
+//   * `--target` accepts `linux-x86_64` (default) and
+//     `freestanding-x86_64` (v3.1.0); the other Rust targets
+//     (windows-x86_64, macos-x86_64, macos-aarch64) are
+//     errors (exit 2) — the Ferra driver has no PE/Mach-O
+//     emitter (docs/self-hosting/PORT-V2.0.md G51, §0.2).
+//   * `--linker-script` accepts only the default layout with
+//     an optional ENTRY override (docs/design/V3.1.md §10.2); any other
+//     script is rejected with the documented error — use the
+//     Rust compiler for custom linker scripts.
+//   * `ferra run` cannot execute a freestanding binary
+//     (exit 2): boot it under QEMU or load it with a
+//     bootloader (docs/design/V3.1.md §9).
 //   * `ferra lsp` is an unknown command (exit 2): it has no
-//     Ferra-driver counterpart (PORT-V2.0.md G51) and is
+//     Ferra-driver counterpart (docs/self-hosting/PORT-V2.0.md G51) and is
 //     deliberately not listed in `--help`. `ferra fmt` IS
-//     implemented (LSP-FMT.md §4.1) and is listed in `--help`.
+//     implemented (docs/design/LSP-FMT.md §4.1) and is listed in `--help`.
 //   * Project mode (`build` / `run` / `check` with no `.fer`
 //     argument): the manifest is found by walking up from the
 //     current directory (or `--manifest-path`); binaries go to
@@ -113,6 +122,7 @@ mod expand_expand;
 mod types_typecheck;
 mod borrowck_borrowck;
 mod ir_lower;
+mod ir_float;
 mod ir_opt;
 mod ir_ir;
 mod codegen_codegen;
@@ -124,11 +134,11 @@ mod fmt_fmt;
 // ---------- help / version ----------
 
 pub fn driver_version() -> String {
-    return String::from("ferra 3.0.0");
+    return String::from("ferra 3.1.0");
 }
 
 pub fn driver_help() -> String {
-    let mut s = String::from("Ferra 3.0.0 — a memory-safe language that compiles straight to machine code\n");
+    let mut s = String::from("Ferra 3.1.0 — a memory-safe language that compiles straight to machine code\n");
     s.push_str("\n");
     s.push_str("USAGE:\n");
     s.push_str("    ferra build <file.fer> [--dump-ir] [--dump-ast] [--output <path>]\n");
@@ -136,6 +146,23 @@ pub fn driver_help() -> String {
     s.push_str("        source file, e.g. tests/fib.fer -> tests/fib). Always emits\n");
     s.push_str("        x86-64 machine code + ELF directly (codegen v0.2, no external\n");
     s.push_str("        assembler or linker, no libc link).\n");
+    s.push_str("    ferra build <file.fer> --target freestanding-x86_64 [--boot multiboot2] [--linker-script <file>]\n");
+    s.push_str("        Build a freestanding kernel: no OS underneath, one\n");
+    s.push_str("        PT_LOAD ELF with .text at 0x100000, .rodata, .data,\n");
+    s.push_str("        .bss (64 KiB stack), a 16 MiB bump-allocator heap, a\n");
+    s.push_str("        generated `_start` (or `kernel_main` as the entry),\n");
+    s.push_str("        and no Linux syscall anywhere. `println!`, `std::fs`,\n");
+    s.push_str("        `std::thread`/`Mutex`, `std::net` and `std::env`\n");
+    s.push_str("        are compile errors in this mode. `ferra run`\n");
+    s.push_str("        cannot execute the result — boot it under QEMU\n");
+    s.push_str("        (see docs/design/V3.1.md §9). `ferra new <name> --freestanding`\n");
+    s.push_str("        scaffolds a kernel project (serial-hello main,\n");
+    s.push_str("        linker.ld, freestanding = true in ferra.toml).\n");
+    s.push_str("        --linker-script accepts only the default layout\n");
+    s.push_str("        with an optional ENTRY override; any other script\n");
+    s.push_str("        is rejected — use the Rust compiler for custom\n");
+    s.push_str("        linker scripts. --boot multiboot2 emits a\n");
+    s.push_str("        Multiboot2 header at the start of .text.\n");
     s.push_str("    ferra run <file.fer> [--dump-ir] [--dump-ast] [--output <path>] [-- <args...>]\n");
     s.push_str("        Build the program and print the path of the built binary.\n");
     s.push_str("        The driver does NOT execute it: Ferra has no process\n");
@@ -145,12 +172,14 @@ pub fn driver_help() -> String {
     s.push_str("    ferra check <file.fer> [--dump-ast] [--dump-ir] [--dump-tokens]\n");
     s.push_str("        Lex + parse + typecheck + borrowcheck, no codegen\n");
     s.push_str("        (--dump-ir also lowers to IR and prints it).\n");
-    s.push_str("    ferra new <name> [--lib]\n");
+    s.push_str("    ferra new <name> [--lib] [--freestanding]\n");
     s.push_str("        Create a new package in ./<name>/ (a library with\n");
     s.push_str("        --lib: src/lib.fer + a [lib] section instead of\n");
-    s.push_str("        src/main.fer). Creates ferra.toml, .gitignore\n");
-    s.push_str("        (/target) and the source file, and prints the\n");
-    s.push_str("        created files.\n");
+    s.push_str("        src/main.fer; a kernel with --freestanding:\n");
+    s.push_str("        serial-hello src/main.fer, linker.ld, and\n");
+    s.push_str("        freestanding = true in ferra.toml). Creates\n");
+    s.push_str("        ferra.toml, .gitignore (/target) and the source\n");
+    s.push_str("        file, and prints the created files.\n");
     s.push_str("    ferra init [--lib]\n");
     s.push_str("        Create a package in the current directory (same\n");
     s.push_str("        files as `ferra new`, named after the directory).\n");
@@ -215,6 +244,21 @@ pub fn driver_help() -> String {
     s.push_str("    --bin <name>             Which binary to build/run (also --bin=)\n");
     s.push_str("    --lib                    `ferra new` / `ferra init` only: library\n");
     s.push_str("                             package instead of a binary\n");
+    s.push_str("    --freestanding           `ferra new` only: scaffold a kernel\n");
+    s.push_str("                             package (serial-hello main, linker.ld,\n");
+    s.push_str("                             freestanding = true); cannot combine\n");
+    s.push_str("                             with --lib\n");
+    s.push_str("    --target <triple>        Build target: linux-x86_64 (default) or\n");
+    s.push_str("                             freestanding-x86_64 (also --target=<triple>).\n");
+    s.push_str("                             Other targets are not supported by this\n");
+    s.push_str("                             compiler build.\n");
+    s.push_str("    --boot <method>          Freestanding only: multiboot2 or none\n");
+    s.push_str("                             (also --boot=<method>)\n");
+    s.push_str("    --linker-script <file>   Freestanding only: a linker script in the\n");
+    s.push_str("                             default layout with an optional ENTRY\n");
+    s.push_str("                             override (also --linker-script=<file>).\n");
+    s.push_str("                             Any other script is rejected; use the\n");
+    s.push_str("                             Rust compiler for custom scripts.\n");
     s.push_str("    -- <args...>             Arguments for the built program (shown in the\n");
     s.push_str("                             shell command printed by `run`)\n");
     s.push_str("\n");
@@ -322,13 +366,13 @@ pub fn driver_dump_tokens(file: String, content: String) -> i32 {
     return 0;
 }
 
-// ---------- v2.0 project mode (PORT-V2.0.md §6, G41–G49) ----------
+// ---------- v2.0 project mode (docs/self-hosting/PORT-V2.0.md §6, G41–G49) ----------
 
 // The compiler version the resolver checks `ferra = ...`
-// requirements against (V2.0.md §7): the driver version
+// requirements against (docs/design/V2.0.md §7): the driver version
 // without the `ferra ` prefix.
 pub fn driver_compiler_version() -> String {
-    return String::from("3.0.0");
+    return String::from("3.1.0");
 }
 
 // The process working directory, or "" when it cannot be
@@ -394,15 +438,32 @@ fn driver_last_segment(path: &str) -> String {
 // The `ferra.toml` text `ferra new` / `init` writes (§6.1
 // exact shape: `[package]` + `[dependencies]`; libraries add
 // `[lib]`). Mirrors Rust `new_manifest_text`.
-pub fn driver_new_manifest_text(name: &str, lib: i32) -> String {
+pub fn driver_new_manifest_text(name: &str, lib: i32, freestanding: i32) -> String {
+    let fs = if freestanding == 1 { "freestanding = true\n" } else { "" };
     if lib == 1 {
-        return format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"1\"\n\n[lib]\n\n[dependencies]\n", name);
+        return format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"1\"\n{}\n[lib]\n\n[dependencies]\n", name, fs);
     }
-    return format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"1\"\n\n[dependencies]\n", name);
+    return format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"1\"\n{}\n[dependencies]\n", name, fs);
 }
 
 pub fn driver_new_main_src() -> String {
     return String::from("fn main() {\n    println!(\"hello, ferra\");\n}\n");
+}
+
+// v3.1.0: the `ferra new --freestanding` skeleton (docs/design/V3.1.md
+// §1.7): write "hello, feros" to the COM1 serial port
+// (0x3F8 = 1016, LSR 0x3FD = 1021, LSR bit 5 = 32 means
+// the transmitter is empty). Ferra has no hex literals,
+// so ports are decimal.
+pub fn driver_new_freestanding_main_src() -> String {
+    return String::from("fn serial_putc(b: u8) {\n    loop {\n        let mut status: u8 = 0;\n        unsafe {\n            asm!(\"in al, dx\", in(\"dx\") 1021u16, out(\"al\") status);\n        }\n        if status & 32u8 != 0u8 {\n            break;\n        }\n    }\n    unsafe {\n        asm!(\"out dx, al\", in(\"dx\") 1016u16, in(\"al\") b);\n    }\n}\n\nfn main() {\n    let msg = \"hello, feros\";\n    let mut i = 0;\n    while i < msg.len() {\n        serial_putc(msg[i] as u8);\n        i += 1;\n    }\n    loop {}\n}\n");
+}
+
+// v3.1.0: the default linker script, checked in as
+// `linker.ld` next to a freestanding package (docs/design/V3.1.md
+// §1.6).
+pub fn driver_new_linker_script_text() -> String {
+    return String::from("/* Default freestanding layout (docs/design/V3.1.md §1.6). */\nENTRY(_start)\n\nSECTIONS {\n  .text 0x100000 : { *(.text) }\n  .rodata : { *(.rodata) }\n  .data : { *(.data) }\n  .bss : { *(.bss) }\n}\n\n__ferra_heap_start = .;\n__ferra_heap_end = . + 16M;\n__ferra_stack_top = .;\n");
 }
 
 pub fn driver_new_lib_src(name: &str) -> String {
@@ -414,7 +475,7 @@ pub fn driver_new_lib_src(name: &str) -> String {
 // list `ferra.toml` + `src/main.fer` (or `src/lib.fer`);
 // `.gitignore` is written but not listed, like the Rust CLI.
 // Mirrors Rust `write_new_package`.
-pub fn driver_write_new_package(dir: &str, name: &str, lib: i32) -> (bool, String) {
+pub fn driver_write_new_package(dir: &str, name: &str, lib: i32, freestanding: i32) -> (bool, String) {
     let src_dir = resolve_join(dir, "src");
     match std::fs::create_dir_all(&src_dir) {
         Ok(()) => {},
@@ -423,7 +484,7 @@ pub fn driver_write_new_package(dir: &str, name: &str, lib: i32) -> (bool, Strin
         },
     }
     let manifest_path = resolve_join(dir, "ferra.toml");
-    let manifest_text = driver_new_manifest_text(name, lib);
+    let manifest_text = driver_new_manifest_text(name, lib, freestanding);
     match std::fs::write(&manifest_path, &manifest_text) {
         Ok(()) => {},
         Err(e) => {
@@ -446,6 +507,23 @@ pub fn driver_write_new_package(dir: &str, name: &str, lib: i32) -> (bool, Strin
                 return (false, format!("error: cannot write {}: {}", lib_path, e));
             },
         }
+    } else if freestanding == 1 {
+        let main_path = resolve_join(&src_dir, "main.fer");
+        let main_src = driver_new_freestanding_main_src();
+        match std::fs::write(&main_path, &main_src) {
+            Ok(()) => {},
+            Err(e) => {
+                return (false, format!("error: cannot write {}: {}", main_path, e));
+            },
+        }
+        let ld_path = resolve_join(dir, "linker.ld");
+        let ld_text = driver_new_linker_script_text();
+        match std::fs::write(&ld_path, &ld_text) {
+            Ok(()) => {},
+            Err(e) => {
+                return (false, format!("error: cannot write {}: {}", ld_path, e));
+            },
+        }
     } else {
         let main_path = resolve_join(&src_dir, "main.fer");
         let main_src = driver_new_main_src();
@@ -459,8 +537,8 @@ pub fn driver_write_new_package(dir: &str, name: &str, lib: i32) -> (bool, Strin
     return (true, String::from(""));
 }
 
-// `ferra new <name> [--lib]`. Mirrors Rust `cmd_new`.
-pub fn driver_cmd_new(name: &str, lib: i32) -> i32 {
+// `ferra new <name> [--lib] [--freestanding]`. Mirrors Rust `cmd_new`.
+pub fn driver_cmd_new(name: &str, lib: i32, freestanding: i32) -> i32 {
     let manifest_path = format!("{}/ferra.toml", name);
     match manifest_validate_package_name(name, &manifest_path, 2) {
         Ok(()) => {},
@@ -478,7 +556,7 @@ pub fn driver_cmd_new(name: &str, lib: i32) -> i32 {
         },
         Err(_e) => {},
     }
-    let r = driver_write_new_package(name, name, lib);
+    let r = driver_write_new_package(name, name, lib, freestanding);
     if !r.0 {
         println!("{}", r.1);
         return 1;
@@ -489,6 +567,9 @@ pub fn driver_cmd_new(name: &str, lib: i32) -> i32 {
         println!("  src/lib.fer");
     } else {
         println!("  src/main.fer");
+        if freestanding == 1 {
+            println!("  linker.ld");
+        }
     }
     return 0;
 }
@@ -526,7 +607,7 @@ pub fn driver_cmd_init(lib: i32) -> i32 {
         println!("error: current directory is not empty; use 'ferra new <name>' instead");
         return 2;
     }
-    let r = driver_write_new_package(&cwd, &name, lib);
+    let r = driver_write_new_package(&cwd, &name, lib, 0);
     if !r.0 {
         println!("{}", r.1);
         return 1;
@@ -699,7 +780,7 @@ pub fn driver_cmd_add(args: &Vec<String>) -> i32 {
     // Statement form, not `let text = match ...`: stage-1's
     // typechecker rejects a value-position `match` whose Err
     // arm diverges (`return`) — "arms have different types:
-    // `String` vs `()`" (PORT-V2.0.md §2 pitfall 5).
+    // `String` vs `()`" (docs/self-hosting/PORT-V2.0.md §2 pitfall 5).
     let mut text = String::from("");
     match std::fs::read_to_string(&manifest_path) {
         Ok(t) => {
@@ -759,7 +840,7 @@ pub fn driver_cmd_add(args: &Vec<String>) -> i32 {
     return 0;
 }
 
-// ---------- `ferra fmt` (LSP-FMT.md §4.1, §4.3) ----------
+// ---------- `ferra fmt` (docs/design/LSP-FMT.md §4.1, §4.3) ----------
 //
 // The formatter itself lives in `fmt_fmt.fer`; this section
 // is only the CLI wiring: argument parsing, recursive file
@@ -1531,7 +1612,7 @@ pub struct DriverChecked {
 // load -> expand -> typecheck -> borrowck. The lib-`check`
 // carve-out (G47) lives in the caller: it never lowers a lib
 // target, and never dumps IR for one.
-pub fn driver_check_target(graph: &ResolveGraph, selected_norm: &str, spec_name: &str, spec_root: &str, spec_is_lib: i32) -> DriverChecked {
+pub fn driver_check_target(graph: &ResolveGraph, selected_norm: &str, spec_name: &str, spec_root: &str, spec_is_lib: i32, freestanding: i32) -> DriverChecked {
     let r = driver_project_roots(graph, selected_norm, spec_name, spec_root, spec_is_lib);
     if !r.ok {
         return driver_checked_failed(format!("{}", r.err));
@@ -1552,7 +1633,11 @@ pub fn driver_check_target(graph: &ResolveGraph, selected_norm: &str, spec_name:
         let e = program_to_error(&expanded, "expand".to_string());
         return driver_checked_failed(diag_render(e));
     }
-    let info = typecheck_check_with_info(&prog);
+    let info = if freestanding == 1 {
+        typecheck_check_freestanding(&prog, true)
+    } else {
+        typecheck_check_with_info(&prog)
+    };
     if !info.ok {
         let e = tc_info_to_error(&info);
         return driver_checked_failed(diag_render(e));
@@ -1580,9 +1665,19 @@ fn driver_checked_failed(err: String) -> DriverChecked {
 
 // Lower + optimise + codegen a checked program and write the
 // binary to `out_path`. Returns (ok, err). Mirrors the
-// single-file build tail in `driver_run`.
-pub fn driver_build_program(prog: &Program, info: &ProgramInfo, out_path: &str) -> (bool, String) {
-    let lr = ir_lower(prog, info);
+// single-file build tail in `driver_run`. With
+// `freestanding == 1` the program is lowered with the
+// freestanding flag and emitted as a freestanding ELF
+// (`codegen_emit_freestanding` with the v3.1.0 defaults:
+// `.text` at 0x100000, 16 MiB heap, 64 KiB stack;
+// `multiboot`, `entry` ("" = default) and `heap_start`
+// (-1 = default) come from the resolved freestanding
+// options — see `driver_freestanding_opts`).
+pub fn driver_build_program(prog: &Program, info: &ProgramInfo, out_path: &str, freestanding: i32, multiboot: i32, entry: &str, heap_start: i32) -> (bool, String) {
+    let mut lr = ir_lower(prog, info);
+    if freestanding == 1 {
+        lr = ir_lower_freestanding(prog, info, 1);
+    }
     if !lr.ok {
         if lr.err_line > 0 {
             return (false, format!("error: codegen: {} at {}:{}:{}", lr.err_message, lr.err_file, lr.err_line, lr.err_col));
@@ -1590,7 +1685,10 @@ pub fn driver_build_program(prog: &Program, info: &ProgramInfo, out_path: &str) 
         return (false, format!("error: codegen: {}", lr.err_message));
     }
     let opt = ir_optimise(&lr.prog);
-    let cg = codegen_emit(&opt);
+    let mut cg = codegen_emit(&opt);
+    if freestanding == 1 {
+        cg = codegen_emit_freestanding(&opt, 1048576, multiboot, 16777216, 65536, entry, heap_start);
+    }
     if !cg.ok {
         if cg.err_line > 0 {
             return (false, format!("error: codegen: {} at {}:{}:{}", cg.err_message, cg.err_file, cg.err_line, cg.err_col));
@@ -1618,6 +1716,207 @@ pub fn driver_build_program(prog: &Program, info: &ProgramInfo, out_path: &str) 
         },
     }
     return (true, String::from(""));
+}
+
+// ---------- v3.1.0 freestanding options (docs/design/V3.1.md §1, §6) ----------
+
+// The resolved freestanding layout options.
+pub struct DriverFsOpts {
+    ok: bool,
+    err: String,
+    multiboot: i32,
+    entry: String,
+    heap_start: i32,
+}
+
+// True when the program defines a top-level `fn` with this
+// name (the program's roots are its items).
+pub fn driver_program_has_fn(prog: &Program, name: &str) -> i32 {
+    let mut i = 0;
+    while i < program_item_count(prog) {
+        if program_item_kind(prog, i) == AST_ITEM_FN {
+            let n = program_item_name(prog, i);
+            if n == name {
+                return 1;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+// Warn once when a freestanding program defines
+// `kernel_main` — it runs on the bootloader's stack, so
+// locals are unsafe until the program sets one up with
+// `asm!` (docs/design/V3.1.md §1.2). Mirrors Rust `warn_kernel_main`.
+pub fn driver_warn_kernel_main(prog: &Program, freestanding: i32) {
+    if freestanding == 1 && driver_program_has_fn(prog, "kernel_main") == 1 {
+        eprintln!("warning: kernel_main runs with the bootloader's stack; set up a stack with asm! before using locals (docs/design/V3.1.md §1.2)");
+    }
+}
+
+// Validate a `--target` value. The Ferra driver emits
+// Linux x86-64 and freestanding x86-64 only; the other Rust
+// targets are a clear error, and an unknown name reports
+// Rust's `Target::parse` message. Returns (ok, err).
+pub fn driver_parse_target(t: &str) -> (bool, String) {
+    if t == "linux-x86_64" || t == "freestanding-x86_64" {
+        return (true, String::from(""));
+    }
+    if t == "windows-x86_64" || t == "macos-x86_64" || t == "macos-aarch64" {
+        return (false, format!("error: target '{}' is not supported by this compiler (supported targets: linux-x86_64, freestanding-x86_64)", t));
+    }
+    return (false, format!("error: unknown target '{}' (valid targets: linux-x86_64, windows-x86_64, macos-x86_64, macos-aarch64, freestanding-x86_64)", t));
+}
+
+// The effective target for a package (docs/design/V3.1.md §1.1):
+// `freestanding = true` in its manifest implies
+// `--target freestanding-x86_64` unless an explicit
+// `--target` was given, in which case a mismatch is an
+// error. Returns (ok, target, err).
+pub fn driver_effective_target(manifest: &Manifest, target: &str, target_explicit: i32) -> (bool, String, String) {
+    if !manifest_freestanding(manifest) {
+        return (true, format!("{}", target), String::from(""));
+    }
+    if target_explicit == 1 {
+        if target == "freestanding-x86_64" {
+            return (true, format!("{}", target), String::from(""));
+        }
+        return (false, String::from(""), format!("error: ferra.toml sets freestanding = true but --target {} was given", target));
+    }
+    return (true, String::from("freestanding-x86_64"), String::from(""));
+}
+
+// Strip `/* ... */` comments from a linker script (the
+// Rust tokenizer's only comment form). An unterminated
+// comment swallows the rest of the text — the
+// default-layout comparison below then rejects it.
+pub fn driver_linker_strip_comments(text: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        if c == '/' && i + 1 < text.len() && text[i + 1] == '*' {
+            let mut j = i + 2;
+            let mut closed = 0;
+            while j + 1 < text.len() {
+                if text[j] == '*' && text[j + 1] == '/' {
+                    closed = 1;
+                    break;
+                }
+                j += 1;
+            }
+            if closed == 1 {
+                i = j + 2;
+            } else {
+                i = text.len();
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+// Remove all whitespace from `text`.
+pub fn driver_linker_squeeze(text: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+            out.push(c);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Parse a `--linker-script` file (docs/design/V3.1.md §10.2): the Ferra
+// compiler accepts only the built-in default script with an
+// optional ENTRY override, and rejects anything else with
+// the documented error. Returns (ok, entry, err); `entry`
+// is "" when the script sets no ENTRY.
+pub fn driver_parse_linker_script(path: &str) -> (bool, String, String) {
+    let mut text = String::from("");
+    match std::fs::read_to_string(path) {
+        Ok(c) => {
+            text = format!("{}", c);
+        },
+        Err(e) => {
+            return (false, String::from(""), format!("error: cannot read linker script {}: {}", path, e));
+        },
+    }
+    let stripped = driver_linker_strip_comments(&text);
+    // Extract ENTRY(name) if present.
+    let mut entry = String::from("");
+    let mut rest = format!("{}", stripped);
+    let ei = stripped.find("ENTRY(");
+    if ei >= 0 {
+        let mut j = ei + 6;
+        let mut name = String::from("");
+        while j < stripped.len() && stripped[j] != ')' {
+            name.push(stripped[j]);
+            j += 1;
+        }
+        if j >= stripped.len() {
+            return (false, String::from(""), String::from("error: this compiler build does not support --linker-script files; use the Rust compiler (ferra) for custom linker scripts"));
+        }
+        entry = driver_linker_squeeze(&name);
+        // Remove the ENTRY(...) span from the text.
+        let mut r2 = String::from("");
+        let mut k = 0;
+        while k < stripped.len() {
+            if k < ei || k > j {
+                r2.push(stripped[k]);
+            }
+            k += 1;
+        }
+        rest = r2;
+    }
+    let norm = driver_linker_squeeze(&rest);
+    let expected = String::from("SECTIONS{.text0x100000:{*(.text)}.rodata:{*(.rodata)}.data:{*(.data)}.bss:{*(.bss)}}__ferra_heap_start=.;__ferra_heap_end=.+16M;__ferra_stack_top=.;");
+    if norm != "" && norm != expected {
+        return (false, String::from(""), String::from("error: this compiler build does not support --linker-script files; use the Rust compiler (ferra) for custom linker scripts"));
+    }
+    return (true, entry, String::from(""));
+}
+
+// Resolve the freestanding layout options from `--boot`
+// and `--linker-script` (mirrors Rust `freestanding_opts`
+// plus the freestanding-only flag checks in
+// `build_program`). With `freestanding == 0`, `--boot` /
+// `--linker-script` are errors.
+pub fn driver_freestanding_opts(boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32, freestanding: i32) -> DriverFsOpts {
+    if freestanding == 0 {
+        if has_boot == 1 {
+            return DriverFsOpts { ok: false, err: String::from("error: --boot is only supported for --target freestanding-x86_64"), multiboot: 0, entry: String::from(""), heap_start: -1 };
+        }
+        if has_linker_script == 1 {
+            return DriverFsOpts { ok: false, err: String::from("error: --linker-script is only supported for --target freestanding-x86_64"), multiboot: 0, entry: String::from(""), heap_start: -1 };
+        }
+        return DriverFsOpts { ok: true, err: String::from(""), multiboot: 0, entry: String::from(""), heap_start: -1 };
+    }
+    let mut multiboot = 0;
+    if has_boot == 1 {
+        if boot == "multiboot2" {
+            multiboot = 1;
+        } else if boot == "none" {
+            multiboot = 0;
+        } else {
+            return DriverFsOpts { ok: false, err: format!("error: unknown boot method '{}' (valid: multiboot2, none)", boot), multiboot: 0, entry: String::from(""), heap_start: -1 };
+        }
+    }
+    let mut entry = String::from("");
+    if has_linker_script == 1 {
+        let ls = driver_parse_linker_script(linker_script);
+        if !ls.0 {
+            return DriverFsOpts { ok: false, err: format!("{}", ls.2), multiboot: 0, entry: String::from(""), heap_start: -1 };
+        }
+        entry = format!("{}", ls.1);
+    }
+    return DriverFsOpts { ok: true, err: String::from(""), multiboot: multiboot, entry: entry, heap_start: -1 };
 }
 
 // ---------- project build / run / check execution (G46, G47) ----------
@@ -1654,14 +1953,17 @@ pub fn driver_targets_for(manifest: &Manifest, for_check: i32, names: &mut Vec<S
 // target, plus `--dump-ast` / `--dump-ir` handling. `dump_ir`
 // is skipped for libs (G47). Returns 0 on success, 1 on a
 // dump-ir lowering failure (the error is printed).
-fn driver_report_checked(checked: &DriverChecked, spec_name: &str, spec_is_lib: i32, dump_ast: i32, dump_ir: i32) -> i32 {
+fn driver_report_checked(checked: &DriverChecked, spec_name: &str, spec_is_lib: i32, dump_ast: i32, dump_ir: i32, freestanding: i32) -> i32 {
     if dump_ast == 1 {
         let pr = program_to_parse_result(&checked.expanded);
         let text = ast_print(&pr);
         println!("{}", text);
     }
     if dump_ir == 1 && spec_is_lib == 0 {
-        let lr = ir_lower(&checked.prog, &checked.info);
+        let mut lr = ir_lower(&checked.prog, &checked.info);
+        if freestanding == 1 {
+            lr = ir_lower_freestanding(&checked.prog, &checked.info, 1);
+        }
         if !lr.ok {
             driver_print_codegen_error(format!("{}", lr.err_message), format!("{}", lr.err_file), lr.err_line, lr.err_col);
             return 1;
@@ -1679,9 +1981,10 @@ fn driver_report_checked(checked: &DriverChecked, spec_name: &str, spec_is_lib: 
 // graph (the `--workspace` path reuses the union graph
 // instead of resolving again). Mirrors Rust
 // `run_one_package`.
-fn driver_run_one_package_g(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, manifest: &Manifest, lockfile_dir: &str, graph: &ResolveGraph) -> i32 {
+fn driver_run_one_package_g(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, manifest: &Manifest, lockfile_dir: &str, graph: &ResolveGraph, target: &str, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32) -> i32 {
     let selected_norm = manifest_normalized_name(manifest);
     let sel_name = manifest_name(manifest);
+    let freestanding = if target == "freestanding-x86_64" { 1 } else { 0 };
     let for_check = 0;
     let mut spec_names: Vec<String> = Vec::new();
     let mut spec_roots: Vec<String> = Vec::new();
@@ -1693,12 +1996,12 @@ fn driver_run_one_package_g(action: &str, dump_ast: i32, dump_ir: i32, bin: &str
             let sname = format!("{}", spec_names[ti]);
             let sroot = format!("{}", spec_roots[ti]);
             let slib = spec_is_lib[ti];
-            let checked = driver_check_target(graph, &selected_norm, &sname, &sroot, slib);
+            let checked = driver_check_target(graph, &selected_norm, &sname, &sroot, slib, freestanding);
             if !checked.ok {
                 println!("{}", checked.err);
                 return 1;
             }
-            let rc = driver_report_checked(&checked, &sname, slib, dump_ast, dump_ir);
+            let rc = driver_report_checked(&checked, &sname, slib, dump_ast, dump_ir, freestanding);
             if rc != 0 {
                 return 1;
             }
@@ -1767,23 +2070,43 @@ fn driver_run_one_package_g(action: &str, dump_ast: i32, dump_ir: i32, bin: &str
     }
     let cwd = driver_current_dir();
     let mut built_first = String::from("");
+    // The freestanding options are resolved lazily, after
+    // the first target checks OK (mirrors Rust, where
+    // `build_program` resolves them after
+    // `load_and_check_target`).
+    let mut opts_done = 0;
+    let mut multiboot = 0;
+    let mut entry = String::from("");
+    let mut heap_start = -1;
     let mut ti = 0;
     while ti < spec_names.len() {
         if spec_is_lib[ti] == 0 && (!has_only || spec_names[ti] == only_bin) {
             let sname = format!("{}", spec_names[ti]);
             let sroot = format!("{}", spec_roots[ti]);
-            let checked = driver_check_target(graph, &selected_norm, &sname, &sroot, 0);
+            let checked = driver_check_target(graph, &selected_norm, &sname, &sroot, 0, freestanding);
             if !checked.ok {
                 println!("{}", checked.err);
                 return 1;
             }
+            driver_warn_kernel_main(&checked.expanded, freestanding);
             if dump_ast == 1 {
                 let pr = program_to_parse_result(&checked.expanded);
                 let text = ast_print(&pr);
                 println!("{}", text);
             }
+            if opts_done == 0 {
+                let opts = driver_freestanding_opts(boot, has_boot, linker_script, has_linker_script, freestanding);
+                if !opts.ok {
+                    println!("{}", opts.err);
+                    return 1;
+                }
+                multiboot = opts.multiboot;
+                entry = format!("{}", opts.entry);
+                heap_start = opts.heap_start;
+                opts_done = 1;
+            }
             let out_path = resolve_join(&target_dir, &sname);
-            let b = driver_build_program(&checked.prog, &checked.info, &out_path);
+            let b = driver_build_program(&checked.prog, &checked.info, &out_path, freestanding, multiboot, &entry, heap_start);
             if !b.0 {
                 println!("{}", b.1);
                 return 1;
@@ -1821,19 +2144,19 @@ fn driver_run_one_package_g(action: &str, dump_ast: i32, dump_ir: i32, bin: &str
 // Build / run / check one package: resolve (and lock) first,
 // then run with the resolved graph. Mirrors Rust
 // `run_one_package` with `graph: None`.
-fn driver_run_one_package(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, manifest: &Manifest, lockfile_dir: &str, locked: i32) -> i32 {
+fn driver_run_one_package(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, manifest: &Manifest, lockfile_dir: &str, locked: i32, target: &str, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32) -> i32 {
     let mpath = manifest_path(manifest);
     let res = driver_resolve_and_lock(&mpath, lockfile_dir, locked);
     if !res.ok {
         println!("{}", res.err);
         return 1;
     }
-    return driver_run_one_package_g(action, dump_ast, dump_ir, bin, has_bin, prog_args, manifest, lockfile_dir, &res.graph);
+    return driver_run_one_package_g(action, dump_ast, dump_ir, bin, has_bin, prog_args, manifest, lockfile_dir, &res.graph, target, boot, has_boot, linker_script, has_linker_script);
 }
 
 // Build / run / check a whole workspace (`--workspace`).
 // Mirrors Rust `run_workspace`.
-fn driver_run_workspace(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, member_dirs: &Vec<String>, lockfile_dir: &str, locked: i32) -> i32 {
+fn driver_run_workspace(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, member_dirs: &Vec<String>, lockfile_dir: &str, locked: i32, target: &str, target_explicit: i32, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32) -> i32 {
     if action == "run" {
         println!("error: 'ferra run --workspace' is not supported; pass -p <package> to run one member");
         return 2;
@@ -1852,6 +2175,19 @@ fn driver_run_workspace(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, ha
             println!("{}", m.err);
             return 1;
         }
+        // The effective target is per member (docs/design/V3.1.md §1.1):
+        // a freestanding member implies the freestanding
+        // target unless an explicit --target says otherwise.
+        let eff = driver_effective_target(&m, target, target_explicit);
+        if !eff.0 {
+            println!("{}", eff.2);
+            return 1;
+        }
+        let eff_target = format!("{}", eff.1);
+        if action == "run" && eff_target == "freestanding-x86_64" {
+            println!("error: cannot run a freestanding-x86_64 binary on this host; boot it under QEMU or load it with your bootloader (see docs/design/V3.1.md §9)");
+            return 2;
+        }
         // A pure library member has nothing to build; it is
         // checked as part of its dependents (and, for `check
         // --workspace`, standalone below). (`manifest_bin_targets`
@@ -1862,7 +2198,7 @@ fn driver_run_workspace(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, ha
             mi += 1;
             continue;
         }
-        let code = driver_run_one_package_g(action, dump_ast, dump_ir, bin, has_bin, prog_args, &m, lockfile_dir, &res.graph);
+        let code = driver_run_one_package_g(action, dump_ast, dump_ir, bin, has_bin, prog_args, &m, lockfile_dir, &res.graph, &eff_target, boot, has_boot, linker_script, has_linker_script);
         if code != 0 {
             return code;
         }
@@ -1873,7 +2209,7 @@ fn driver_run_workspace(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, ha
 
 // Project-mode `build` / `run` / `check` (§6.2). Mirrors Rust
 // `run_project`.
-fn driver_run_project(action: &str, manifest_path: &str, has_manifest_path: i32, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, package: &str, has_package: i32, workspace: i32, locked: i32, has_output: i32, prog_args: &Vec<String>) -> i32 {
+fn driver_run_project(action: &str, manifest_path: &str, has_manifest_path: i32, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, package: &str, has_package: i32, workspace: i32, locked: i32, has_output: i32, prog_args: &Vec<String>, target: &str, target_explicit: i32, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32) -> i32 {
     let disc = driver_discover_manifest(format!("{}", manifest_path), has_manifest_path);
     if !disc.0 {
         println!("{}", disc.1);
@@ -1896,7 +2232,7 @@ fn driver_run_project(action: &str, manifest_path: &str, has_manifest_path: i32,
         // and target/ into the cwd instead of the workspace
         // root. `&sel.member_dirs` (a Vec field) is fine.
         let ws_lockfile_dir = format!("{}", sel.lockfile_dir);
-        return driver_run_workspace(action, dump_ast, dump_ir, bin, has_bin, prog_args, &sel.member_dirs, &ws_lockfile_dir, locked);
+        return driver_run_workspace(action, dump_ast, dump_ir, bin, has_bin, prog_args, &sel.member_dirs, &ws_lockfile_dir, locked, target, target_explicit, boot, has_boot, linker_script, has_linker_script);
     }
     let lockfile_dir = format!("{}", sel.lockfile_dir);
     let sel_path = format!("{}", sel.manifest_path);
@@ -1905,7 +2241,20 @@ fn driver_run_project(action: &str, manifest_path: &str, has_manifest_path: i32,
         println!("{}", m.err);
         return 1;
     }
-    return driver_run_one_package(action, dump_ast, dump_ir, bin, has_bin, prog_args, &m, &lockfile_dir, locked);
+    // The effective target (docs/design/V3.1.md §1.1): a freestanding
+    // package implies the freestanding target unless an
+    // explicit --target says otherwise.
+    let eff = driver_effective_target(&m, target, target_explicit);
+    if !eff.0 {
+        println!("{}", eff.2);
+        return 1;
+    }
+    let eff_target = format!("{}", eff.1);
+    if action == "run" && eff_target == "freestanding-x86_64" {
+        println!("error: cannot run a freestanding-x86_64 binary on this host; boot it under QEMU or load it with your bootloader (see docs/design/V3.1.md §9)");
+        return 2;
+    }
+    return driver_run_one_package(action, dump_ast, dump_ir, bin, has_bin, prog_args, &m, &lockfile_dir, locked, &eff_target, boot, has_boot, linker_script, has_linker_script);
 }
 
 // ---------- the driver ----------
@@ -1935,11 +2284,14 @@ pub fn driver_run(args: Vec<String>) -> i32 {
         let mut name = String::from("");
         let mut has_name = false;
         let mut lib = 0;
+        let mut freestanding = 0;
         let mut i = 2;
         while i < args.len() {
             let a = format!("{}", args[i]);
             if a == "--lib" {
                 lib = 1;
+            } else if a == "--freestanding" {
+                freestanding = 1;
             } else if a.starts_with("-") {
                 println!("error: unknown flag for 'ferra new': {}", a);
                 return 2;
@@ -1954,10 +2306,14 @@ pub fn driver_run(args: Vec<String>) -> i32 {
             i += 1;
         }
         if !has_name {
-            println!("error: usage: ferra new <name> [--lib]");
+            println!("error: usage: ferra new <name> [--lib] [--freestanding]");
             return 2;
         }
-        return driver_cmd_new(&name, lib);
+        if lib == 1 && freestanding == 1 {
+            println!("error: --freestanding cannot be combined with --lib; a freestanding package is a kernel, not a library");
+            return 2;
+        }
+        return driver_cmd_new(&name, lib, freestanding);
     }
     if cmd == "init" {
         let mut lib = 0;
@@ -1983,7 +2339,7 @@ pub fn driver_run(args: Vec<String>) -> i32 {
         }
         return driver_cmd_add(&rest);
     }
-    // `fmt` (LSP-FMT.md §4.1). `lsp` is NOT dispatched here:
+    // `fmt` (docs/design/LSP-FMT.md §4.1). `lsp` is NOT dispatched here:
     // the server (`lsp_lsp.fer`) needs the driver's project
     // helpers, so it mods `driver`; a dispatch here would be a
     // circular module dependency, which the loader rejects.
@@ -2044,6 +2400,16 @@ pub fn driver_run(args: Vec<String>) -> i32 {
     let mut bin = String::from("");
     let mut has_bin = 0;
     let mut lib = 0;
+    // v3.1.0 targets (docs/design/V3.1.md §1): the default target is
+    // Linux x86-64; `--target freestanding-x86_64` builds a
+    // kernel. `--boot` / `--linker-script` are freestanding
+    // only (validated at build time, like Rust).
+    let mut target = String::from("linux-x86_64");
+    let mut target_explicit = 0;
+    let mut boot = String::from("");
+    let mut has_boot = 0;
+    let mut linker_script = String::from("");
+    let mut has_linker_script = 0;
     let mut i = rest_start;
     while i < flag_end {
         let f = format!("{}", args[i]);
@@ -2111,6 +2477,51 @@ pub fn driver_run(args: Vec<String>) -> i32 {
             has_bin = 1;
         } else if f == "--lib" {
             lib = 1;
+        } else if f == "--target" {
+            if i + 1 >= flag_end {
+                println!("error: --target needs a value");
+                return 2;
+            }
+            i += 1;
+            let tv = format!("{}", args[i]);
+            let pt = driver_parse_target(&tv);
+            if !pt.0 {
+                println!("{}", pt.1);
+                return 2;
+            }
+            target = tv;
+            target_explicit = 1;
+        } else if f.starts_with("--target=") {
+            let tv = driver_tail(&f, 9);
+            let pt = driver_parse_target(&tv);
+            if !pt.0 {
+                println!("{}", pt.1);
+                return 2;
+            }
+            target = tv;
+            target_explicit = 1;
+        } else if f == "--boot" {
+            if i + 1 >= flag_end {
+                println!("error: --boot needs a value");
+                return 2;
+            }
+            i += 1;
+            boot = format!("{}", args[i]);
+            has_boot = 1;
+        } else if f.starts_with("--boot=") {
+            boot = driver_tail(&f, 7);
+            has_boot = 1;
+        } else if f == "--linker-script" {
+            if i + 1 >= flag_end {
+                println!("error: --linker-script needs a value");
+                return 2;
+            }
+            i += 1;
+            linker_script = format!("{}", args[i]);
+            has_linker_script = 1;
+        } else if f.starts_with("--linker-script=") {
+            linker_script = driver_tail(&f, 16);
+            has_linker_script = 1;
         } else if f == "--emit-asm" {
             println!("error: unknown flag: --emit-asm (removed: direct ELF is the only backend; use --dump-ir to inspect codegen)");
             return 2;
@@ -2139,7 +2550,7 @@ pub fn driver_run(args: Vec<String>) -> i32 {
             println!("error: --lib is only valid with 'ferra new' / 'ferra init'");
             return 2;
         }
-        return driver_run_project(&cmd, &manifest_path, has_manifest_path, dump_ast, dump_ir, &bin, has_bin, &package, has_package, workspace, locked, has_output, &prog_args);
+        return driver_run_project(&cmd, &manifest_path, has_manifest_path, dump_ast, dump_ir, &bin, has_bin, &package, has_package, workspace, locked, has_output, &prog_args, &target, target_explicit, &boot, has_boot, &linker_script, has_linker_script);
     }
     let file = format!("{}", args[2]);
     if has_manifest_path == 1 || has_package == 1 || workspace == 1 || locked == 1 || has_bin == 1 {
@@ -2164,6 +2575,11 @@ pub fn driver_run(args: Vec<String>) -> i32 {
         println!("error: expected a .fer file, got: {}", file);
         return 2;
     }
+    // v3.1.0: a freestanding binary has no OS to run under.
+    if cmd == "run" && target == "freestanding-x86_64" {
+        println!("error: cannot run a freestanding-x86_64 binary on this host; boot it under QEMU or load it with your bootloader (see docs/design/V3.1.md §9)");
+        return 2;
+    }
     // --dump-tokens prints after lexing, before the pipeline.
     if dump_tokens == 1 {
         let f2 = format!("{}", file);
@@ -2175,6 +2591,9 @@ pub fn driver_run(args: Vec<String>) -> i32 {
     }
     // Pipeline: load -> expand -> typecheck -> borrowck, in
     // the B6/B7 test-driver order (see the file header).
+    // v3.1.0: the freestanding target enables the freestanding
+    // typecheck rules (hosted-item errors, entry-point rules).
+    let freestanding = if target == "freestanding-x86_64" { 1 } else { 0 };
     let f3 = format!("{}", file);
     let prog = loader_load_program(f3);
     if !prog.ok {
@@ -2198,7 +2617,11 @@ pub fn driver_run(args: Vec<String>) -> i32 {
         println!("ok: stopped after expand: {} items", n);
         return 0;
     }
-    let info = typecheck_check_with_info(&prog);
+    let info = if freestanding == 1 {
+        typecheck_check_freestanding(&prog, true)
+    } else {
+        typecheck_check_with_info(&prog)
+    };
     if !info.ok {
         let e = tc_info_to_error(&info);
         println!("{}", diag_render(e));
@@ -2218,6 +2641,9 @@ pub fn driver_run(args: Vec<String>) -> i32 {
         println!("ok: stopped after borrowck");
         return 0;
     }
+    // v3.1.0: warn once when a freestanding program defines
+    // `kernel_main` (it runs on the bootloader's stack).
+    driver_warn_kernel_main(&expanded, freestanding);
     // --dump-ast prints the expanded program (Rust CLI parity).
     if dump_ast == 1 {
         let pr = program_to_parse_result(&expanded);
@@ -2226,7 +2652,10 @@ pub fn driver_run(args: Vec<String>) -> i32 {
     }
     if cmd == "check" {
         if dump_ir == 1 {
-            let lr = ir_lower(&prog, &info);
+            let mut lr = ir_lower(&prog, &info);
+            if freestanding == 1 {
+                lr = ir_lower_freestanding(&prog, &info, 1);
+            }
             if !lr.ok {
                 driver_print_codegen_error(format!("{}", lr.err_message), format!("{}", lr.err_file), lr.err_line, lr.err_col);
                 return 1;
@@ -2239,8 +2668,21 @@ pub fn driver_run(args: Vec<String>) -> i32 {
         println!("ok: parsed {} items, typechecked ok, borrowchecked ok", n);
         return 0;
     }
-    // build / run: lower -> optimise -> codegen -> write.
-    let lr2 = ir_lower(&prog, &info);
+    // build / run: resolve the freestanding options first
+    // (this is where --boot / --linker-script errors fire,
+    // after the program checked OK — mirrors Rust
+    // `build_program`), then lower -> optimise -> codegen
+    // -> write.
+    let opts = driver_freestanding_opts(&boot, has_boot, &linker_script, has_linker_script, freestanding);
+    if !opts.ok {
+        println!("{}", opts.err);
+        return 1;
+    }
+    let entry = format!("{}", opts.entry);
+    let mut lr2 = ir_lower(&prog, &info);
+    if freestanding == 1 {
+        lr2 = ir_lower_freestanding(&prog, &info, 1);
+    }
     if !lr2.ok {
         driver_print_codegen_error(format!("{}", lr2.err_message), format!("{}", lr2.err_file), lr2.err_line, lr2.err_col);
         return 1;
@@ -2251,7 +2693,10 @@ pub fn driver_run(args: Vec<String>) -> i32 {
         println!("{}", text);
     }
     let opt = ir_optimise(&lr2.prog);
-    let cg = codegen_emit(&opt);
+    let mut cg = codegen_emit(&opt);
+    if freestanding == 1 {
+        cg = codegen_emit_freestanding(&opt, 1048576, opts.multiboot, 16777216, 65536, &entry, opts.heap_start);
+    }
     if !cg.ok {
         driver_print_codegen_error(format!("{}", cg.err_message), format!("{}", cg.err_file), cg.err_line, cg.err_col);
         return 1;

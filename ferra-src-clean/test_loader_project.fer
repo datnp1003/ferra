@@ -106,7 +106,7 @@ fn t_resolve(manifest_path: &str, lock_dir: &str) -> ResolveGraph {
 // package's own lib, then the target root), filled by
 // reference (a tuple return would force the caller to
 // destructure, which miscompiles under the Ferra-written
-// compiler — see PORT-V2.0.md §2). `pkgs` carries the graph
+// compiler — see docs/self-hosting/PORT-V2.0.md §2). `pkgs` carries the graph
 // package index of each root.
 fn t_place(roots: &mut Vec<String>, pkgs: &mut Vec<i32>, is_lib: &mut Vec<i32>, is_main: &mut Vec<i32>, g: &ResolveGraph, norm: &str, rel: &str, lib: i32, main: i32) {
     let idx = resolve_graph_pkg_index(g, norm);

@@ -1,5 +1,5 @@
 // resolve/resolve.fer — dependency resolution + workspace expansion
-// (V2.0.md §4, §2.6; mirrors src/resolve.rs).
+// (docs/design/V2.0.md §4, §2.6; mirrors src/resolve.rs).
 //
 // The Ferra-written compiler's graph walk. Path-only dependencies,
 // so resolution is checking, not searching: one candidate version
@@ -28,7 +28,7 @@
 // `lockfile_lockfile.fer`). `HashMap.keys()` is hash order and
 // must never feed an ordering.
 //
-// FERRA PITFALLS (see PORT-V2.0.md §2): never destructure a tuple
+// FERRA PITFALLS (see docs/self-hosting/PORT-V2.0.md §2): never destructure a tuple
 // in module code (bind the result, use `.0`/`.1`); never take `&`
 // of a struct field, a match-bound variable, or a `&str`-typed
 // binding (copy with `format!` first); `String` methods do not
@@ -658,6 +658,9 @@ fn resolve_visit(
     pkg_major: &mut Vec<i32>,
     pkg_minor: &mut Vec<i32>,
     pkg_patch: &mut Vec<i32>,
+    // v3.1.0: per-package `freestanding` flag, parallel to
+    // `pkg_name` (for the freestanding-dependency check).
+    pkg_freestanding: &mut Vec<i32>,
     pkg_dir: &mut Vec<String>,
     pkg_source: &mut Vec<String>,
     dep_pkg: &mut Vec<i32>,
@@ -797,7 +800,7 @@ fn resolve_visit(
         }
         let dep_manifest_path = resolve_join(&dep_dir_raw, "ferra.toml");
         if !resolve_file_exists(&dep_manifest_path) {
-            return (false, format!("error: dependency '{}' at {} has no ferra.toml; a dependency must be a package (see V2.0.md §2.1)", dep_name, dep_path_w));
+            return (false, format!("error: dependency '{}' at {} has no ferra.toml; a dependency must be a package (see docs/design/V2.0.md §2.1)", dep_name, dep_path_w));
         }
         let dep_dir_norm = resolve_normalize_path(&dep_dir_raw);
         if dep_dir_norm == own_dir {
@@ -815,7 +818,7 @@ fn resolve_visit(
         let req_t = format!("{}", dep_req_t);
         let dp = format!("{}", dep_path_w);
         let dm = format!("{}", dep_manifest_path);
-        let r = resolve_visit(&dm, 1, &mname, &req_t, &dp, lockfile_dir, cwd, compiler_version, &mut *st, &mut *visited_dirs, &mut *visited_idx, &mut *by_name, &mut *by_name_dir, &mut *by_norm, &mut *by_norm_orig, &mut *as_written_dir, &mut *as_written_path, &mut *stack_names, &mut *stack_dirs, &mut *req_dir, &mut *req_requirer, &mut *req_has, &mut *req_text, &mut *pkg_name, &mut *pkg_norm, &mut *pkg_major, &mut *pkg_minor, &mut *pkg_patch, &mut *pkg_dir, &mut *pkg_source, &mut *dep_pkg, &mut *dep_norm, &mut *dep_has_req, &mut *dep_req_text, &mut *dep_path);
+        let r = resolve_visit(&dm, 1, &mname, &req_t, &dp, lockfile_dir, cwd, compiler_version, &mut *st, &mut *visited_dirs, &mut *visited_idx, &mut *by_name, &mut *by_name_dir, &mut *by_norm, &mut *by_norm_orig, &mut *as_written_dir, &mut *as_written_path, &mut *stack_names, &mut *stack_dirs, &mut *req_dir, &mut *req_requirer, &mut *req_has, &mut *req_text, &mut *pkg_name, &mut *pkg_norm, &mut *pkg_major, &mut *pkg_minor, &mut *pkg_patch, &mut *pkg_freestanding, &mut *pkg_dir, &mut *pkg_source, &mut *dep_pkg, &mut *dep_norm, &mut *dep_has_req, &mut *dep_req_text, &mut *dep_path);
         if !r.0 {
             return r;
         }
@@ -831,6 +834,11 @@ fn resolve_visit(
     pkg_major.push(ver.major);
     pkg_minor.push(ver.minor);
     pkg_patch.push(ver.patch);
+    if manifest_freestanding(&m) {
+        pkg_freestanding.push(1);
+    } else {
+        pkg_freestanding.push(0);
+    }
     pkg_dir.push(format!("{}", own_dir));
     let src = format!("path+{}", resolve_relative_path(lockfile_dir, &own_dir));
     pkg_source.push(src);
@@ -1000,6 +1008,9 @@ pub fn resolve_resolve(root_manifest_path: &str, lockfile_dir: &str, cwd: &str, 
     let mut pkg_major: Vec<i32> = Vec::new();
     let mut pkg_minor: Vec<i32> = Vec::new();
     let mut pkg_patch: Vec<i32> = Vec::new();
+    // v3.1.0: per-package `freestanding` flag (see
+    // `resolve_visit`).
+    let mut pkg_freestanding: Vec<i32> = Vec::new();
     let mut pkg_dir: Vec<String> = Vec::new();
     let mut pkg_source: Vec<String> = Vec::new();
     let mut dep_pkg: Vec<i32> = Vec::new();
@@ -1008,7 +1019,7 @@ pub fn resolve_resolve(root_manifest_path: &str, lockfile_dir: &str, cwd: &str, 
     let mut dep_req_text: Vec<String> = Vec::new();
     let mut dep_path: Vec<String> = Vec::new();
     let rmp = format!("{}", root_manifest_path);
-    let r = resolve_visit(&rmp, 0, "", "", "", &lock_norm, cwd, compiler_version, &mut st, &mut visited_dirs, &mut visited_idx, &mut by_name, &mut by_name_dir, &mut by_norm, &mut by_norm_orig, &mut as_written_dir, &mut as_written_path, &mut stack_names, &mut stack_dirs, &mut req_dir, &mut req_requirer, &mut req_has, &mut req_text, &mut pkg_name, &mut pkg_norm, &mut pkg_major, &mut pkg_minor, &mut pkg_patch, &mut pkg_dir, &mut pkg_source, &mut dep_pkg, &mut dep_norm, &mut dep_has_req, &mut dep_req_text, &mut dep_path);
+    let r = resolve_visit(&rmp, 0, "", "", "", &lock_norm, cwd, compiler_version, &mut st, &mut visited_dirs, &mut visited_idx, &mut by_name, &mut by_name_dir, &mut by_norm, &mut by_norm_orig, &mut as_written_dir, &mut as_written_path, &mut stack_names, &mut stack_dirs, &mut req_dir, &mut req_requirer, &mut req_has, &mut req_text, &mut pkg_name, &mut pkg_norm, &mut pkg_major, &mut pkg_minor, &mut pkg_patch, &mut pkg_freestanding, &mut pkg_dir, &mut pkg_source, &mut dep_pkg, &mut dep_norm, &mut dep_has_req, &mut dep_req_text, &mut dep_path);
     if !r.0 {
         return resolve_graph_failed(format!("{}", r.1));
     }
@@ -1034,6 +1045,22 @@ pub fn resolve_resolve(root_manifest_path: &str, lockfile_dir: &str, cwd: &str, 
     let cr = resolve_check_requirements(&pkg_name, &pkg_norm, &pkg_major, &pkg_minor, &pkg_patch, &pkg_dir, &req_dir, &req_requirer, &req_has, &req_text, &dep_pkg, &dep_norm, &dep_path);
     if !cr.0 {
         return resolve_graph_failed(format!("{}", cr.1));
+    }
+    // v3.1.0: a freestanding package may not depend on a hosted
+    // package (see docs/design/V3.1.md §1) — a hosted dependency would pull
+    // in Linux syscalls / stdout / threads the kernel has not got.
+    let mut ri2 = 0;
+    while ri2 < pkg_norm.len() {
+        if pkg_norm[ri2] == root_norm && pkg_freestanding[ri2] == 1 {
+            let mut pj = 0;
+            while pj < pkg_norm.len() {
+                if pkg_norm[pj] != root_norm && pkg_freestanding[pj] == 0 {
+                    return resolve_graph_failed(format!("error: freestanding package '{}' cannot depend on hosted package '{}'; mark '{}' freestanding in its ferra.toml or drop the dependency (docs/design/V3.1.md §1)", pkg_name[ri2], pkg_name[pj], pkg_name[pj]));
+                }
+                pj += 1;
+            }
+        }
+        ri2 += 1;
     }
     return ResolveGraph { ok: true, err: String::from(""), root_norm: root_norm, lockfile_dir: lock_norm, pkg_name: pkg_name, pkg_norm: pkg_norm, pkg_major: pkg_major, pkg_minor: pkg_minor, pkg_patch: pkg_patch, pkg_dir: pkg_dir, pkg_source: pkg_source, dep_pkg: dep_pkg, dep_norm: dep_norm, dep_has_req: dep_has_req, dep_req_text: dep_req_text, dep_path: dep_path, req_dir: req_dir, req_requirer: req_requirer, req_has: req_has, req_text: req_text };
 }

@@ -21,7 +21,7 @@
 // header check of the codegen bytes, as in `test_codegen.fer`).
 //
 // WHAT IT CANNOT DO (Ferra v1.0 has no process spawning —
-// BOOTSTRAP.md G-17): it cannot RUN the binaries the driver
+// docs/self-hosting/BOOTSTRAP.md G-17): it cannot RUN the binaries the driver
 // builds, and it cannot run the Rust compiler to compare
 // outputs. Execution comparison lives in the companion shell
 // harness `ferra-src/check_driver_outputs.sh`, which runs the
@@ -50,6 +50,7 @@ mod expand_expand;
 mod types_typecheck;
 mod borrowck_borrowck;
 mod ir_lower;
+mod ir_float;
 mod ir_opt;
 mod ir_ir;
 mod codegen_codegen;
@@ -297,7 +298,8 @@ fn empty_program() -> IrProgram {
     let e_irch: Vec<i32> = Vec::new();
     let e_iss: Vec<String> = Vec::new();
     let e_strs: Vec<String> = Vec::new();
-    return ir_program_new(e_names, e_meta, e_fch, e_fstrs, e_ins, e_ich, e_cnames, e_irt, e_irch, e_iss, e_strs);
+    let e_asm: Vec<String> = Vec::new();
+    return ir_program_new(e_names, e_meta, e_fch, e_fstrs, e_ins, e_ich, e_cnames, e_irt, e_irch, e_iss, e_strs, e_asm);
 }
 
 // Compare the printed IR for `path` against the oracle
@@ -486,12 +488,12 @@ fn main() -> i32 {
     // --- help / version text ---
     let help = driver_help();
     let mut ok_help = 1;
-    if !help.contains("ferra build") || !help.contains("ferra check") || !help.contains("ferra new") || !help.contains("--dump-tokens") || !help.contains("Ferra 3.0.0") {
+    if !help.contains("ferra build") || !help.contains("ferra check") || !help.contains("ferra new") || !help.contains("--dump-tokens") || !help.contains("Ferra 3.1.0") {
         println!("FAIL cli-help-text: missing expected help content");
         ok_help = 0;
     }
     if report(ok_help == 1, "cli-help-text") { pass += 1; } else { fail += 1; }
-    if report(driver_version() == "ferra 3.0.0", "cli-version-text") { pass += 1; } else { fail += 1; }
+    if report(driver_version() == "ferra 3.1.0", "cli-version-text") { pass += 1; } else { fail += 1; }
 
     // --- default output (pure function) ---
     let mut ok_out = 1;
@@ -502,8 +504,8 @@ fn main() -> i32 {
 
     // --- project helpers: `new` text + dependency insertion (pure functions) ---
     let mut ok_new = 1;
-    if driver_new_manifest_text("hello", 0) != "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"1\"\n\n[dependencies]\n" { ok_new = 0; }
-    if driver_new_manifest_text("my-lib", 1) != "[package]\nname = \"my-lib\"\nversion = \"0.1.0\"\nedition = \"1\"\n\n[lib]\n\n[dependencies]\n" { ok_new = 0; }
+    if driver_new_manifest_text("hello", 0, 0) != "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"1\"\n\n[dependencies]\n" { ok_new = 0; }
+    if driver_new_manifest_text("my-lib", 1, 0) != "[package]\nname = \"my-lib\"\nversion = \"0.1.0\"\nedition = \"1\"\n\n[lib]\n\n[dependencies]\n" { ok_new = 0; }
     if driver_new_main_src() != "fn main() {\n    println!(\"hello, ferra\");\n}\n" { ok_new = 0; }
     if driver_new_lib_src("my-lib") != "pub fn hello() -> String {\n    String::from(\"hello from my-lib\")\n}\n" { ok_new = 0; }
     if report(ok_new == 1, "proj-new-text") { pass += 1; } else { fail += 1; }
@@ -672,8 +674,8 @@ fn main() -> i32 {
     if expect_code("ferra check --workspace --manifest-path /tmp/ferra-driver-test/t3/ferra.toml", 0, "proj-t3-check-workspace") { pass += 1; } else { fail += 1; }
     // `new` writes a real package tree (into /tmp, never the
     // repo root — Ferra has no remove-dir).
-    let w = driver_write_new_package("/tmp/ferra-driver-test/newpkg", "newpkg", 0);
-    if report(w.0 && read_file("/tmp/ferra-driver-test/newpkg/ferra.toml") == driver_new_manifest_text("newpkg", 0) && read_file("/tmp/ferra-driver-test/newpkg/src/main.fer") == driver_new_main_src(), "proj-write-new") { pass += 1; } else { fail += 1; }
+    let w = driver_write_new_package("/tmp/ferra-driver-test/newpkg", "newpkg", 0, 0);
+    if report(w.0 && read_file("/tmp/ferra-driver-test/newpkg/ferra.toml") == driver_new_manifest_text("newpkg", 0, 0) && read_file("/tmp/ferra-driver-test/newpkg/src/main.fer") == driver_new_main_src(), "proj-write-new") { pass += 1; } else { fail += 1; }
     if expect_code("ferra build --manifest-path /tmp/ferra-driver-test/newpkg/ferra.toml", 0, "proj-newpkg-build") { pass += 1; } else { fail += 1; }
 
     println!("DRIVER: {} passed, {} failed", pass, fail);
