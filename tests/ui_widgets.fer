@@ -1,0 +1,125 @@
+// ui_widgets — widgets/layout/events fixture
+// (docs/design/V4.3.md §5, §7, §13.1). Probe package depends on
+// packages/ui; run by tests/ui_e2e.rs.
+
+fn main() {
+    let theme = ui::theme::theme_default();
+    let font = ui::font::font_default();
+    let mut ui = ui::widget::ui_new();
+
+    // Layout: row with gap/pad, column with centre alignment.
+    let row = ui::widget::ui_add_container(&mut ui, 0 - 1, 0, 0, 300, 40);
+    let b1 = ui::widget::ui_add_button(&mut ui, row, 0, 0, 80, 28, "One");
+    let b2 = ui::widget::ui_add_button(&mut ui, row, 0, 0, 80, 28, "Two");
+    let b3 = ui::widget::ui_add_button(&mut ui, row, 0, 0, 80, 28, "Three");
+    ui::widget::ui_set_layout(&mut ui, row, 1, 10, 8);
+    ui::widget::ui_layout(&mut ui, row);
+    println!(
+        "row {} {} {} {}",
+        ui.xs[b1],
+        ui.xs[b2],
+        ui.xs[b3],
+        ui.ys[b1],
+    );
+    let col = ui::widget::ui_add_container(&mut ui, 0 - 1, 0, 50, 200, 200);
+    let c1 = ui::widget::ui_add_button(&mut ui, col, 0, 0, 80, 28, "A");
+    let c2 = ui::widget::ui_add_button(&mut ui, col, 0, 0, 120, 28, "B");
+    ui::widget::ui_set_layout(&mut ui, col, 2, 6, 10);
+    ui::widget::ui_set_align(&mut ui, col, 1);
+    ui::widget::ui_layout(&mut ui, col);
+    println!("col {} {} {} {}", ui.xs[c1], ui.ys[c1], ui.xs[c2], ui.ys[c2]);
+
+    // Window with every widget kind.
+    let win = ui::widget::ui_add_window(&mut ui, 0 - 1, 320, 40, 420, 320, "Widgets");
+    ui::widget::ui_focus_window(&mut ui, win);
+    let label = ui::widget::ui_add_label(&mut ui, win, 16, 14, "Label");
+    let btn = ui::widget::ui_add_button(&mut ui, win, 16, 40, 140, 32, "Press");
+    let input = ui::widget::ui_add_text_input(&mut ui, win, 16, 84, 220, "");
+    let list = ui::widget::ui_add_list(&mut ui, win, 16, 120, 180, 90);
+    ui::widget::ui_add_list_item(&mut ui, list, "Alpha");
+    let item2 = ui::widget::ui_add_list_item(&mut ui, list, "Beta");
+    ui::widget::ui_add_list_item(&mut ui, list, "Gamma");
+    let menu = ui::widget::ui_add_menu(&mut ui, win, 220, 120, 160);
+    ui::widget::ui_add_menu_item(&mut ui, menu, "Open");
+    let mitem2 = ui::widget::ui_add_menu_item(&mut ui, menu, "Save");
+    let scroll = ui::widget::ui_add_scroll_view(&mut ui, win, 220, 190, 160, 90);
+    let mut i = 0;
+    while i < 10 {
+        ui::widget::ui_add_label(&mut ui, scroll, 6, i * 18 + 4, "row");
+        i += 1;
+    }
+
+    let mut fb = ui::fb::fb_new(800, 480);
+    ui::fb::fb_clear(&mut fb, theme.desktop_bg);
+    ui::widget::ui_draw(&ui, &mut fb, &font, &theme);
+    println!("widgets hash {}", ui::fb::fb_hash(&fb));
+
+    // Clicks. Window body origin: (320, 40 + 28).
+    let hit_btn = ui::widget::ui_click(&mut ui, 320 + 16 + 70, 68 + 40 + 16);
+    println!(
+        "click button {} pressed {}",
+        hit_btn == btn,
+        ui.states[btn] & 1,
+    );
+    ui::widget::ui_release(&mut ui);
+    println!("released pressed {}", ui.states[btn] & 1);
+
+    // List item 2 (Beta): list at body (16,120), item rows 18px.
+    let hit_item = ui::widget::ui_click(&mut ui, 320 + 16 + 20, 68 + 120 + 18 + 9);
+    println!(
+        "click list {} selected {}",
+        hit_item == item2,
+        ui.states[list],
+    );
+
+    // Menu item 2 (Save): menu at body (220,120), rows 20px.
+    let hit_menu = ui::widget::ui_click(&mut ui, 320 + 220 + 20, 68 + 120 + 20 + 10);
+    println!(
+        "click menu {} highlighted {}",
+        hit_menu == mitem2,
+        ui.states[menu],
+    );
+
+    // Text input: click to focus, type, backspace, enter.
+    let hit_input = ui::widget::ui_click(&mut ui, 320 + 16 + 20, 68 + 84 + 12);
+    println!("click input {}", hit_input == input);
+    ui::widget::ui_key(&mut ui, 'h');
+    ui::widget::ui_key(&mut ui, 'i');
+    ui::widget::ui_key(&mut ui, 'x');
+    ui::widget::ui_key(&mut ui, 8 as char);
+    println!("typed {}", ui::widget::ui_text(&ui, input));
+    let enter = ui::widget::ui_key(&mut ui, '\n');
+    println!("enter {}", enter == input);
+
+    // Scroll clamp: content 10*18 = 180, view 90, max scroll 90.
+    ui::widget::ui_scroll(&mut ui, scroll, 1000);
+    println!("scroll max {}", ui.states[scroll]);
+    ui::widget::ui_scroll(&mut ui, scroll, 0 - 1000);
+    println!("scroll min {}", ui.states[scroll]);
+
+    // Empty space click clears focus.
+    let hit_empty = ui::widget::ui_click(&mut ui, 790, 470);
+    println!("click empty {} focus {}", hit_empty, ui.focus);
+
+    // Drag the window by its title bar.
+    ui::widget::ui_click(&mut ui, 320 + 60, 40 + 14);
+    ui::widget::ui_drag(&mut ui, 320 + 60 + 50, 40 + 14 + 30);
+    ui::widget::ui_release(&mut ui);
+    println!("dragged {} {}", ui.xs[win], ui.ys[win]);
+
+    // Close box click sets the close bit.
+    let wx = ui.xs[win];
+    let wy = ui.ys[win];
+    let hit_close = ui::widget::ui_click(&mut ui, wx + 420 - 15, wy + 14);
+    println!(
+        "click close {} bit {}",
+        hit_close == win,
+        ui.states[win] & 1,
+    );
+
+    // Redraw after all interactions.
+    ui::fb::fb_clear(&mut fb, theme.desktop_bg);
+    ui::widget::ui_draw(&ui, &mut fb, &font, &theme);
+    println!("widgets2 hash {}", ui::fb::fb_hash(&fb));
+    println!("label {}", ui::widget::ui_text(&ui, label));
+}

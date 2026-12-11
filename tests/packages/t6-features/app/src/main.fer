@@ -1,0 +1,4 @@
+fn main() {
+    println!("{}", lib::value());
+    println!("{}", lib::secure());
+}

@@ -298,7 +298,10 @@ fn tls_server_answers_curl() {
 fn tls_server_answers_s_client() {
     // openssl s_client reports TLSv1.3 with
     // TLS_CHACHA20_POLY1305_SHA256 and verifies the chain
-    // against the test CA (design §10.4).
+    // against the test CA (design §10.4). The suite is
+    // restricted so the assertion is deterministic: the
+    // Ferra server picks the client's first offered suite,
+    // and s_client offers AES-256-GCM first by default.
     let dir = temp_dir("sclient");
     let certs = copy_certs(&dir);
     let server_bin = build_probe(&dir, "tests/tls_server.fer", "tls-server");
@@ -319,6 +322,8 @@ fn tls_server_answers_s_client() {
             .arg("-CAfile")
             .arg(cert_path(&certs, "ca-cert.pem"))
             .arg("-tls1_3")
+            .arg("-ciphersuites")
+            .arg("TLS_CHACHA20_POLY1305_SHA256")
             .stdin(Stdio::null()),
         "openssl s_client",
     );
@@ -328,6 +333,141 @@ fn tls_server_answers_s_client() {
         out.contains("TLSv1.3, Cipher is TLS_CHACHA20_POLY1305_SHA256"),
         "s_client output: {out:?}"
     );
+    assert!(
+        out.contains("Verify return code: 0 (ok)"),
+        "s_client output: {out:?}"
+    );
+    assert!(sout.contains("tls accepted"), "server stdout: {sout:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls_server_answers_s_client_aes128() {
+    // Same as above with the AES-128-GCM-SHA256 suite.
+    tls_server_answers_s_client_suite(18466, "TLS_AES_128_GCM_SHA256");
+}
+
+#[test]
+fn tls_server_answers_s_client_aes256() {
+    // Same as above with the AES-256-GCM-SHA384 suite.
+    // This exercises the SHA-384 key schedule end to end.
+    tls_server_answers_s_client_suite(18467, "TLS_AES_256_GCM_SHA384");
+}
+
+fn tls_server_answers_s_client_suite(port: u16, suite: &str) {
+    let dir = temp_dir(&format!("sclient-{suite}"));
+    let certs = copy_certs(&dir);
+    let server_bin = build_probe(&dir, "tests/tls_server.fer", "tls-server");
+    let mut server = spawn(
+        Command::new(&server_bin)
+            .arg(port.to_string())
+            .arg(cert_path(&certs, "server-cert.pem"))
+            .arg(cert_path(&certs, "server-key.pem")),
+        "tls server",
+    );
+    wait_for_output(&mut server, "listening", "tls server");
+    let mut sclient = spawn(
+        Command::new("openssl")
+            .arg("s_client")
+            .arg("-connect")
+            .arg(format!("127.0.0.1:{port}"))
+            .arg("-CAfile")
+            .arg(cert_path(&certs, "ca-cert.pem"))
+            .arg("-tls1_3")
+            .arg("-ciphersuites")
+            .arg(suite)
+            .stdin(Stdio::null()),
+        "openssl s_client",
+    );
+    let (out, _err, _code) = wait_child(sclient, 15, "openssl s_client");
+    let (sout, _serr, _scode) = wait_child(server, 10, "tls server");
+    assert!(
+        out.contains(&format!("TLSv1.3, Cipher is {suite}")),
+        "s_client output: {out:?}"
+    );
+    assert!(
+        out.contains("Verify return code: 0 (ok)"),
+        "s_client output: {out:?}"
+    );
+    assert!(sout.contains("tls accepted"), "server stdout: {sout:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls_server_answers_curl_aes256() {
+    // curl against the Ferra server with the AES-256-GCM
+    // suite forced (the default curl negotiation also
+    // picks AES-256-GCM first).
+    let dir = temp_dir("curl-aes256");
+    let certs = copy_certs(&dir);
+    let server_bin = build_probe(&dir, "tests/tls_server.fer", "tls-server");
+    let port = 18468;
+    let mut server = spawn(
+        Command::new(&server_bin)
+            .arg(port.to_string())
+            .arg(cert_path(&certs, "server-cert.pem"))
+            .arg(cert_path(&certs, "server-key.pem")),
+        "tls server",
+    );
+    wait_for_output(&mut server, "listening", "tls server");
+    let out = Command::new("curl")
+        .arg("-s")
+        .arg("-i")
+        .arg("--tls13-ciphers")
+        .arg("TLS_AES_256_GCM_SHA384")
+        .arg("--cacert")
+        .arg(cert_path(&certs, "ca-cert.pem"))
+        .arg(format!("https://127.0.0.1:{port}/"))
+        .output()
+        .expect("failed to run curl");
+    let body = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (sout, _serr, _scode) = wait_child(server, 10, "tls server");
+    assert!(
+        out.status.success(),
+        "curl failed (exit {:?}): {body:?}",
+        out.status.code()
+    );
+    assert!(body.contains("HTTP/1.1 200 OK"), "curl body: {body:?}");
+    assert!(
+        body.contains("hello from ferra tls"),
+        "curl body: {body:?}"
+    );
+    assert!(sout.contains("tls accepted"), "server stdout: {sout:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls_server_answers_s_client_sha384_cert() {
+    // The Ferra server serves a certificate signed with
+    // ecdsa-with-SHA384 (and a SHA-384 CA): s_client must
+    // verify the chain. This exercises the certificate
+    // signature SHA-384 path on the client side too (the
+    // Ferra client test below uses the same certs).
+    let dir = temp_dir("sclient-sha384");
+    let certs = copy_certs(&dir);
+    let server_bin = build_probe(&dir, "tests/tls_server.fer", "tls-server");
+    let port = 18469;
+    let mut server = spawn(
+        Command::new(&server_bin)
+            .arg(port.to_string())
+            .arg(cert_path(&certs, "server384-cert.pem"))
+            .arg(cert_path(&certs, "server384-key.pem")),
+        "tls server",
+    );
+    wait_for_output(&mut server, "listening", "tls server");
+    let mut sclient = spawn(
+        Command::new("openssl")
+            .arg("s_client")
+            .arg("-connect")
+            .arg(format!("127.0.0.1:{port}"))
+            .arg("-CAfile")
+            .arg(cert_path(&certs, "ca384-cert.pem"))
+            .arg("-tls1_3")
+            .stdin(Stdio::null()),
+        "openssl s_client",
+    );
+    let (out, _err, _code) = wait_child(sclient, 15, "openssl s_client");
+    let (sout, _serr, _scode) = wait_child(server, 10, "tls server");
     assert!(
         out.contains("Verify return code: 0 (ok)"),
         "s_client output: {out:?}"
@@ -398,27 +538,84 @@ fn tls_client_talks_to_s_server() {
 }
 
 #[test]
-fn tls_client_rejects_rsa_cert() {
-    // Negative interop (design §10.4): the Ferra client
-    // against an RSA-certificate server fails cleanly with
-    // "unsupported certificate" — never a silent plaintext
-    // fallback. The server here is the Ferra TLS server
-    // serving the RSA test certificate: a real openssl
-    // s_server aborts even earlier (it cannot choose a
-    // signature algorithm the client offers), so the
-    // deterministic check is against the Ferra server,
-    // which does send the RSA certificate.
-    let dir = temp_dir("rsa");
+fn tls_client_talks_to_s_server_p256() {
+    // Same as above, but s_server is restricted to the
+    // secp256r1 group, so the Ferra client must do P-256
+    // ECDHE (p256_ecdh) instead of X25519.
+    let dir = temp_dir("sserver-p256");
+    let certs = copy_certs(&dir);
+    let client_bin = build_probe(&dir, "tests/tls_client.fer", "tls-client");
+    let port = 18470;
+    let mut sserver = spawn(
+        Command::new("openssl")
+            .arg("s_server")
+            .arg("-accept")
+            .arg(port.to_string())
+            .arg("-cert")
+            .arg(cert_path(&certs, "server-cert.pem"))
+            .arg("-key")
+            .arg(cert_path(&certs, "server-key.pem"))
+            .arg("-CAfile")
+            .arg(cert_path(&certs, "ca-cert.pem"))
+            .arg("-tls1_3")
+            .arg("-groups")
+            .arg("P-256")
+            .arg("-www")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        "openssl s_server",
+    );
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (cout, _cerr, ccode) = wait_child(
+        spawn(
+            Command::new(&client_bin)
+                .arg(port.to_string())
+                .arg("localhost")
+                .arg(cert_path(&certs, "ca-cert.pem"))
+                .arg("http"),
+            "tls client",
+        ),
+        30,
+        "tls client",
+    );
+    let _ = sserver.kill();
+    let _ = sserver.wait();
+    assert_eq!(ccode, 0, "client stderr: {_cerr}");
+    assert!(
+        cout.contains("tls connected"),
+        "client stdout: {cout:?}"
+    );
+    assert!(
+        cout.contains("status: HTTP/1.0 200 ok"),
+        "client stdout: {cout:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls_client_accepts_sha384_cert() {
+    // The Ferra client against the Ferra server serving
+    // the ecdsa-with-SHA384 certificate (trust anchor
+    // ca384-cert.pem): the chain verifies through the
+    // SHA-384 certificate signature path, and the
+    // handshake completes.
+    let dir = temp_dir("sha384-client");
     let certs = copy_certs(&dir);
     let server_bin = build_probe(&dir, "tests/tls_server.fer", "tls-server");
     let client_bin = build_probe(&dir, "tests/tls_client.fer", "tls-client");
-    let port = 18464;
+    let port = 18471;
     let mut server = spawn(
         Command::new(&server_bin)
             .arg(port.to_string())
-            .arg(cert_path(&certs, "rsa-cert.pem"))
-            .arg(cert_path(&certs, "rsa-key.pem")),
-        "tls server (rsa)",
+            .arg(cert_path(&certs, "server384-cert.pem"))
+            .arg(cert_path(&certs, "server384-key.pem")),
+        "tls server",
     );
     wait_for_output(&mut server, "listening", "tls server");
     let (cout, _cerr, ccode) = wait_child(
@@ -426,7 +623,7 @@ fn tls_client_rejects_rsa_cert() {
             Command::new(&client_bin)
                 .arg(port.to_string())
                 .arg("localhost")
-                .arg(cert_path(&certs, "ca-cert.pem"))
+                .arg(cert_path(&certs, "ca384-cert.pem"))
                 .arg("echo"),
             "tls client",
         ),
@@ -436,15 +633,202 @@ fn tls_client_rejects_rsa_cert() {
     let (sout, _serr, _scode) = wait_child(server, 10, "tls server");
     assert_eq!(ccode, 0, "client stderr: {_cerr}");
     assert!(
-        cout.contains("tls connect: unsupported certificate"),
+        cout.contains("tls connected"),
         "client stdout: {cout:?}"
     );
-    // The server fails cleanly too (its peer closed the
-    // connection during the handshake); it must not crash.
     assert!(
-        sout.contains("tls accept:") || sout.contains("read failed"),
-        "server stdout: {sout:?}"
+        cout.contains("hello from ferra tls"),
+        "client stdout: {cout:?}"
     );
+    assert!(sout.contains("tls accepted"), "server stdout: {sout:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls_client_accepts_rsa_cert() {
+    // RSA is supported now (design §0.1): the Ferra client
+    // against the Ferra server serving the CA-signed RSA
+    // test certificate (sha256WithRSAEncryption, trust
+    // anchor rsa-ca-cert.pem) completes the handshake —
+    // chain verified with RSASSA-PKCS1-v1_5, Certificate-
+    // Verify with RSA-PSS.
+    let dir = temp_dir("rsa-client");
+    let certs = copy_certs(&dir);
+    let server_bin = build_probe(&dir, "tests/tls_server.fer", "tls-server");
+    let client_bin = build_probe(&dir, "tests/tls_client.fer", "tls-client");
+    let port = 18464;
+    let mut server = spawn(
+        Command::new(&server_bin)
+            .arg(port.to_string())
+            .arg(cert_path(&certs, "rsa-server-cert.pem"))
+            .arg(cert_path(&certs, "rsa-server-key.pem")),
+        "tls server (rsa)",
+    );
+    wait_for_output(&mut server, "listening", "tls server");
+    let (cout, _cerr, ccode) = wait_child(
+        spawn(
+            Command::new(&client_bin)
+                .arg(port.to_string())
+                .arg("localhost")
+                .arg(cert_path(&certs, "rsa-ca-cert.pem"))
+                .arg("echo"),
+            "tls client",
+        ),
+        30,
+        "tls client",
+    );
+    let (sout, _serr, _scode) = wait_child(server, 10, "tls server");
+    assert_eq!(ccode, 0, "client stderr: {_cerr}");
+    assert!(
+        cout.contains("tls connected"),
+        "client stdout: {cout:?}"
+    );
+    assert!(
+        cout.contains("hello from ferra tls"),
+        "client stdout: {cout:?}"
+    );
+    assert!(sout.contains("tls accepted"), "server stdout: {sout:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls_server_answers_s_client_rsa() {
+    // openssl s_client against the Ferra server serving the
+    // RSA certificate: verifies the chain (return code 0)
+    // and reports a 2048-bit server public key.
+    let dir = temp_dir("rsa-sclient");
+    let certs = copy_certs(&dir);
+    let server_bin = build_probe(&dir, "tests/tls_server.fer", "tls-server");
+    let port = 18472;
+    let mut server = spawn(
+        Command::new(&server_bin)
+            .arg(port.to_string())
+            .arg(cert_path(&certs, "rsa-server-cert.pem"))
+            .arg(cert_path(&certs, "rsa-server-key.pem")),
+        "tls server (rsa)",
+    );
+    wait_for_output(&mut server, "listening", "tls server");
+    let mut sclient = spawn(
+        Command::new("openssl")
+            .arg("s_client")
+            .arg("-connect")
+            .arg(format!("127.0.0.1:{port}"))
+            .arg("-CAfile")
+            .arg(cert_path(&certs, "rsa-ca-cert.pem"))
+            .arg("-tls1_3")
+            .stdin(Stdio::null()),
+        "openssl s_client",
+    );
+    let (out, _err, _code) = wait_child(sclient, 15, "openssl s_client");
+    let (sout, _serr, _scode) = wait_child(server, 10, "tls server");
+    assert!(
+        out.contains("Verify return code: 0 (ok)"),
+        "s_client output: {out:?}"
+    );
+    assert!(
+        out.contains("Server public key is 2048 bit"),
+        "s_client output: {out:?}"
+    );
+    assert!(sout.contains("tls accepted"), "server stdout: {sout:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls_client_talks_to_s_server_rsa() {
+    // The Ferra client against openssl s_server with the RSA
+    // certificate: the chain verifies with PKCS1-v1_5 and
+    // the CertificateVerify with RSA-PSS.
+    let dir = temp_dir("rsa-sserver");
+    let certs = copy_certs(&dir);
+    let client_bin = build_probe(&dir, "tests/tls_client.fer", "tls-client");
+    let port = 18473;
+    let mut sserver = spawn(
+        Command::new("openssl")
+            .arg("s_server")
+            .arg("-accept")
+            .arg(port.to_string())
+            .arg("-cert")
+            .arg(cert_path(&certs, "rsa-server-cert.pem"))
+            .arg("-key")
+            .arg(cert_path(&certs, "rsa-server-key.pem"))
+            .arg("-CAfile")
+            .arg(cert_path(&certs, "rsa-ca-cert.pem"))
+            .arg("-tls1_3")
+            .arg("-www")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        "openssl s_server",
+    );
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (cout, _cerr, ccode) = wait_child(
+        spawn(
+            Command::new(&client_bin)
+                .arg(port.to_string())
+                .arg("localhost")
+                .arg(cert_path(&certs, "rsa-ca-cert.pem"))
+                .arg("http"),
+            "tls client",
+        ),
+        30,
+        "tls client",
+    );
+    let _ = sserver.kill();
+    let _ = sserver.wait();
+    assert_eq!(ccode, 0, "client stderr: {_cerr}");
+    assert!(
+        cout.contains("tls connected"),
+        "client stdout: {cout:?}"
+    );
+    assert!(
+        cout.contains("status: HTTP/1.0 200 ok"),
+        "client stdout: {cout:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls_server_answers_curl_rsa() {
+    // curl against the Ferra server serving the RSA
+    // certificate (default negotiation: AES-256-GCM).
+    let dir = temp_dir("rsa-curl");
+    let certs = copy_certs(&dir);
+    let server_bin = build_probe(&dir, "tests/tls_server.fer", "tls-server");
+    let port = 18474;
+    let mut server = spawn(
+        Command::new(&server_bin)
+            .arg(port.to_string())
+            .arg(cert_path(&certs, "rsa-server-cert.pem"))
+            .arg(cert_path(&certs, "rsa-server-key.pem")),
+        "tls server (rsa)",
+    );
+    wait_for_output(&mut server, "listening", "tls server");
+    let out = Command::new("curl")
+        .arg("-s")
+        .arg("-i")
+        .arg("--cacert")
+        .arg(cert_path(&certs, "rsa-ca-cert.pem"))
+        .arg(format!("https://127.0.0.1:{port}/"))
+        .output()
+        .expect("failed to run curl");
+    let body = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (sout, _serr, _scode) = wait_child(server, 10, "tls server");
+    assert!(
+        out.status.success(),
+        "curl failed (exit {:?}): {body:?}",
+        out.status.code()
+    );
+    assert!(body.contains("HTTP/1.1 200 OK"), "curl body: {body:?}");
+    assert!(
+        body.contains("hello from ferra tls"),
+        "curl body: {body:?}"
+    );
+    assert!(sout.contains("tls accepted"), "server stdout: {sout:?}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -495,4 +879,293 @@ fn tls_server_rejects_tls12_client() {
         "server stdout: {sout:?}"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ---- P-384 / P-521 (design §0.1) ----
+
+fn tls_both_ways_curve(port: u16, cert: &str, key: &str, ca: &str, tag: &str) {
+    // Ferra client against the Ferra server serving a
+    // P-384 or P-521 certificate: chain verified with the
+    // matching curve, CertificateVerify under 0x0503 /
+    // 0x0603, ECDHE on the server's preferred group.
+    let dir = temp_dir(&format!("bothways-{tag}"));
+    let certs = copy_certs(&dir);
+    let server_bin = build_probe(&dir, "tests/tls_server.fer", "tls-server");
+    let client_bin = build_probe(&dir, "tests/tls_client.fer", "tls-client");
+    let mut server = spawn(
+        Command::new(&server_bin)
+            .arg(port.to_string())
+            .arg(cert_path(&certs, cert))
+            .arg(cert_path(&certs, key)),
+        "tls server",
+    );
+    wait_for_output(&mut server, "listening", "tls server");
+    let (cout, _cerr, ccode) = wait_child(
+        spawn(
+            Command::new(&client_bin)
+                .arg(port.to_string())
+                .arg("localhost")
+                .arg(cert_path(&certs, ca))
+                .arg("echo"),
+            "tls client",
+        ),
+        60,
+        "tls client",
+    );
+    let (sout, _serr, _scode) = wait_child(server, 10, "tls server");
+    assert_eq!(ccode, 0, "client stderr: {_cerr}");
+    assert!(cout.contains("tls connected"), "client stdout: {cout:?}");
+    assert!(
+        cout.contains("hello from ferra tls"),
+        "client stdout: {cout:?}"
+    );
+    assert!(sout.contains("tls accepted"), "server stdout: {sout:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls_p384_both_ways() {
+    tls_both_ways_curve(
+        18472,
+        "p384r1-server-cert.pem",
+        "p384r1-server-key.pem",
+        "p384r1-ca-cert.pem",
+        "p384",
+    );
+}
+
+#[test]
+fn tls_p521_both_ways() {
+    tls_both_ways_curve(
+        18473,
+        "p521r1-server-cert.pem",
+        "p521r1-server-key.pem",
+        "p521r1-ca-cert.pem",
+        "p521",
+    );
+}
+
+fn tls_server_answers_s_client_group(
+    port: u16,
+    cert: &str,
+    key: &str,
+    ca: &str,
+    group: &str,
+    temp_label: &str,
+    tag: &str,
+) {
+    // openssl s_client against the Ferra server, forced to
+    // the named group: the server must do ECDHE on that
+    // group (Server Temp Key line) and the chain must
+    // verify (return code 0).
+    let dir = temp_dir(&format!("sclient-{tag}"));
+    let certs = copy_certs(&dir);
+    let server_bin = build_probe(&dir, "tests/tls_server.fer", "tls-server");
+    let mut server = spawn(
+        Command::new(&server_bin)
+            .arg(port.to_string())
+            .arg(cert_path(&certs, cert))
+            .arg(cert_path(&certs, key)),
+        "tls server",
+    );
+    wait_for_output(&mut server, "listening", "tls server");
+    let mut sclient = spawn(
+        Command::new("openssl")
+            .arg("s_client")
+            .arg("-connect")
+            .arg(format!("127.0.0.1:{port}"))
+            .arg("-CAfile")
+            .arg(cert_path(&certs, ca))
+            .arg("-tls1_3")
+            .arg("-groups")
+            .arg(group)
+            .stdin(Stdio::null()),
+        "openssl s_client",
+    );
+    let (out, _err, _code) = wait_child(sclient, 30, "openssl s_client");
+    let (sout, _serr, _scode) = wait_child(server, 10, "tls server");
+    assert!(
+        out.contains(&format!("Server Temp Key: ECDH, {temp_label}")),
+        "s_client output: {out:?}"
+    );
+    assert!(
+        out.contains("Verify return code: 0 (ok)"),
+        "s_client output: {out:?}"
+    );
+    assert!(sout.contains("tls accepted"), "server stdout: {sout:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls_server_p384_answers_s_client_p384() {
+    tls_server_answers_s_client_group(
+        18474,
+        "p384r1-server-cert.pem",
+        "p384r1-server-key.pem",
+        "p384r1-ca-cert.pem",
+        "P-384",
+        "secp384r1, 384 bits",
+        "p384",
+    );
+}
+
+#[test]
+fn tls_server_p521_answers_s_client_p521() {
+    tls_server_answers_s_client_group(
+        18475,
+        "p521r1-server-cert.pem",
+        "p521r1-server-key.pem",
+        "p521r1-ca-cert.pem",
+        "P-521",
+        "secp521r1, 521 bits",
+        "p521",
+    );
+}
+
+fn tls_client_talks_to_s_server_group(
+    port: u16,
+    cert: &str,
+    key: &str,
+    ca: &str,
+    group: &str,
+    tag: &str,
+) {
+    // Ferra client against openssl s_server with the named
+    // group forced: the client must do ECDHE on that group
+    // and verify the chain + CertificateVerify (0x0503 /
+    // 0x0603) with the matching curve.
+    let dir = temp_dir(&format!("sserver-{tag}"));
+    let certs = copy_certs(&dir);
+    let client_bin = build_probe(&dir, "tests/tls_client.fer", "tls-client");
+    let mut sserver = spawn(
+        Command::new("openssl")
+            .arg("s_server")
+            .arg("-accept")
+            .arg(port.to_string())
+            .arg("-cert")
+            .arg(cert_path(&certs, cert))
+            .arg("-key")
+            .arg(cert_path(&certs, key))
+            .arg("-CAfile")
+            .arg(cert_path(&certs, ca))
+            .arg("-tls1_3")
+            .arg("-groups")
+            .arg(group)
+            .arg("-www")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        "openssl s_server",
+    );
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (cout, _cerr, ccode) = wait_child(
+        spawn(
+            Command::new(&client_bin)
+                .arg(port.to_string())
+                .arg("localhost")
+                .arg(cert_path(&certs, ca))
+                .arg("http"),
+            "tls client",
+        ),
+        60,
+        "tls client",
+    );
+    let _ = sserver.kill();
+    let _ = sserver.wait();
+    assert_eq!(ccode, 0, "client stderr: {_cerr}");
+    assert!(cout.contains("tls connected"), "client stdout: {cout:?}");
+    assert!(
+        cout.contains("status: HTTP/1.0 200 ok"),
+        "client stdout: {cout:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls_client_p384_talks_to_s_server() {
+    tls_client_talks_to_s_server_group(
+        18476,
+        "p384r1-server-cert.pem",
+        "p384r1-server-key.pem",
+        "p384r1-ca-cert.pem",
+        "P-384",
+        "p384",
+    );
+}
+
+#[test]
+fn tls_client_p521_talks_to_s_server() {
+    tls_client_talks_to_s_server_group(
+        18477,
+        "p521r1-server-cert.pem",
+        "p521r1-server-key.pem",
+        "p521r1-ca-cert.pem",
+        "P-521",
+        "p521",
+    );
+}
+
+fn tls_server_answers_curl_curve(port: u16, cert: &str, key: &str, ca: &str, tag: &str) {
+    // curl against the Ferra server serving a P-384 /
+    // P-521 certificate.
+    let dir = temp_dir(&format!("curl-{tag}"));
+    let certs = copy_certs(&dir);
+    let server_bin = build_probe(&dir, "tests/tls_server.fer", "tls-server");
+    let mut server = spawn(
+        Command::new(&server_bin)
+            .arg(port.to_string())
+            .arg(cert_path(&certs, cert))
+            .arg(cert_path(&certs, key)),
+        "tls server",
+    );
+    wait_for_output(&mut server, "listening", "tls server");
+    let out = Command::new("curl")
+        .arg("-s")
+        .arg("-i")
+        .arg("--cacert")
+        .arg(cert_path(&certs, ca))
+        .arg(format!("https://127.0.0.1:{port}/"))
+        .output()
+        .expect("failed to run curl");
+    let body = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (sout, _serr, _scode) = wait_child(server, 10, "tls server");
+    assert!(
+        out.status.success(),
+        "curl failed (exit {:?}): {body:?}",
+        out.status.code()
+    );
+    assert!(body.contains("HTTP/1.1 200 OK"), "curl body: {body:?}");
+    assert!(
+        body.contains("hello from ferra tls"),
+        "curl body: {body:?}"
+    );
+    assert!(sout.contains("tls accepted"), "server stdout: {sout:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls_server_p384_answers_curl() {
+    tls_server_answers_curl_curve(
+        18478,
+        "p384r1-server-cert.pem",
+        "p384r1-server-key.pem",
+        "p384r1-ca-cert.pem",
+        "p384",
+    );
+}
+
+#[test]
+fn tls_server_p521_answers_curl() {
+    tls_server_answers_curl_curve(
+        18479,
+        "p521r1-server-cert.pem",
+        "p521r1-server-key.pem",
+        "p521r1-ca-cert.pem",
+        "p521",
+    );
 }

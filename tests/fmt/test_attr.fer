@@ -1,0 +1,10 @@
+fn add(a: i32, b: i32) -> i32 { a + b }
+#[test]
+fn adds() { assert_eq!(add(2, 3), 5); }
+#[cfg(feature="tls")]
+#[test]
+pub fn tls_works() { assert!(true); }
+#[test]
+#[cfg(feature = "x")]
+fn both() { assert!(true); }
+fn main() { println!("{}", add(2, 3)); }

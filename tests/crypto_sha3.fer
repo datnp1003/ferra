@@ -1,0 +1,254 @@
+// docs/design/V4.4.md §2/§8: SHA3-256 / SHAKE128 / SHAKE256
+// (FIPS 202) known answers. Every expected value was recomputed
+// with Python hashlib (sha3_256 / shake_128 / shake_256) on the
+// build host before being baked in here; the empty and "abc"
+// SHA3-256 values are also the FIPS 202 examples. Pattern inputs
+// are pat(n)[i] = (7*i + 3) mod 256, covering multi-block absorb
+// and the rate boundaries 135/136/137 (rate 136) and
+// 167/168/169 (rate 168). Expected stdout is asserted exactly by
+// tests/crypto_e2e.rs.
+fn hexv(s: &str) -> Vec<u8> {
+    match crypto::from_hex(s) {
+        Ok(v) => return v,
+        Err(e) => {
+            println!("hex err {}", e);
+            let empty: Vec<u8> = Vec::new();
+            return empty;
+        },
+    }
+}
+
+fn check(name: &str, got: Vec<u8>, want_hex: &str) {
+    let h = crypto::to_hex(&got);
+    if h == want_hex {
+        println!("{} OK", name);
+    } else {
+        println!("{} MISMATCH got {} want {}", name, h, want_hex);
+    }
+}
+
+fn pat(n: i32) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        v.push(((i * 7 + 3) % 256) as u8);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn shake128v(data: &[u8], n: i32) -> Vec<u8> {
+    match crypto::shake128(data, n) {
+        Ok(v) => return v,
+        Err(e) => {
+            println!("shake128 err {}", e);
+            let empty: Vec<u8> = Vec::new();
+            return empty;
+        },
+    }
+}
+
+fn shake256v(data: &[u8], n: i32) -> Vec<u8> {
+    match crypto::shake256(data, n) {
+        Ok(v) => return v,
+        Err(e) => {
+            println!("shake256 err {}", e);
+            let empty: Vec<u8> = Vec::new();
+            return empty;
+        },
+    }
+}
+
+fn main() {
+    check(
+        "sha3_256 empty",
+        crypto::sha3_256(&hexv("")),
+        "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+    );
+    check(
+        "sha3_256 abc",
+        crypto::sha3_256(&hexv("616263")),
+        "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532",
+    );
+    check(
+        "sha3_512 empty",
+        crypto::sha3_512(&hexv("")),
+        "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26",
+    );
+    check(
+        "sha3_512 abc",
+        crypto::sha3_512(&hexv("616263")),
+        "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0",
+    );
+    check(
+        "shake128 empty 32",
+        shake128v(&hexv(""), 32),
+        "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26",
+    );
+    check(
+        "shake256 empty 32",
+        shake256v(&hexv(""), 32),
+        "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f",
+    );
+    check(
+        "shake128 abc 32",
+        shake128v(&hexv("616263"), 32),
+        "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8",
+    );
+    check(
+        "shake256 abc 32",
+        shake256v(&hexv("616263"), 32),
+        "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739",
+    );
+    check(
+        "sha3_256 pat135",
+        crypto::sha3_256(&pat(135)),
+        "d9dcf1f98e49a79b0643a9e68fef48079ff8777c5e7e7f93469ded65f192ac71",
+    );
+    check(
+        "shake128 pat135 32",
+        shake128v(&pat(135), 32),
+        "c46af4f9a43a25a3f21d90f6a131ff3ed6944306e8c29a7c03f7e237e42c7e0c",
+    );
+    check(
+        "shake256 pat135 32",
+        shake256v(&pat(135), 32),
+        "0213fc98352f009fafdf8ee1ea36391485a85aa6f6c07a5cd81266d21eb17f9a",
+    );
+    check(
+        "sha3_256 pat136",
+        crypto::sha3_256(&pat(136)),
+        "743bd32e775ac7387a57d4d574c89ddef5ebcb08bb5cc6b88c55a27b5035cc45",
+    );
+    check(
+        "shake128 pat136 32",
+        shake128v(&pat(136), 32),
+        "c9b065cf999862c0c15d02ffa9450e5bf9b57d8457e3a366700de35043f450b4",
+    );
+    check(
+        "shake256 pat136 32",
+        shake256v(&pat(136), 32),
+        "c00f43811e5b4a38e14e3c06d8a5ce34115a19cd604ce5bac6c3823b76046d5c",
+    );
+    check(
+        "sha3_256 pat137",
+        crypto::sha3_256(&pat(137)),
+        "01d47e8d6dce6e3dcbf1baa6f845b6ace4ef74bd17da8176ecc49bc35dbe5d21",
+    );
+    check(
+        "shake128 pat137 32",
+        shake128v(&pat(137), 32),
+        "4bd0a672017e58746a1d4c98e2474ce03edf72679bb40f9613070cff215ae1b7",
+    );
+    check(
+        "shake256 pat137 32",
+        shake256v(&pat(137), 32),
+        "3c983983487bcbe74feba53b35bb1e05812379cb4116d9761f78d2ce3177866e",
+    );
+    check(
+        "sha3_256 pat167",
+        crypto::sha3_256(&pat(167)),
+        "684bf83317ea400f033de352516c168261086092de3a12b6478a20f870a18096",
+    );
+    check(
+        "shake128 pat167 32",
+        shake128v(&pat(167), 32),
+        "bb961bb015521037905f9baf69ce60dd3ba73f6ead09a559c8d8a85e10753bca",
+    );
+    check(
+        "shake256 pat167 32",
+        shake256v(&pat(167), 32),
+        "89a2450c9785e8a01d1baca6b7023479d3a0de33c757a9a584ec84714894c3b7",
+    );
+    check(
+        "sha3_256 pat168",
+        crypto::sha3_256(&pat(168)),
+        "a5a267be792383677005e1628c1c16a64e0c4e2c9ce096287d389c58706a86d1",
+    );
+    check(
+        "shake128 pat168 32",
+        shake128v(&pat(168), 32),
+        "d4f73f3b6c4b72d05f45ed1f80b5774409f9cf336fc202bffa42ac38a6d3fbee",
+    );
+    check(
+        "shake256 pat168 32",
+        shake256v(&pat(168), 32),
+        "8e824d0df5f99be40bd0c4ee530e2b409a7c7713aba1ee96c56fb7f35729504e",
+    );
+    check(
+        "sha3_256 pat169",
+        crypto::sha3_256(&pat(169)),
+        "f7a2c4983e6cf26809daea869b625a0748da650270acad5d223be730bb700954",
+    );
+    check(
+        "shake128 pat169 32",
+        shake128v(&pat(169), 32),
+        "30454dd0f630ab1bb8fada554060d54012efdbb8e782d013f83a16af1282ca81",
+    );
+    check(
+        "shake256 pat169 32",
+        shake256v(&pat(169), 32),
+        "e76eaecce9983b4be8a8b9cd8b5a457e9b6995449ad142af68a83a0e171e52bb",
+    );
+    check(
+        "sha3_256 pat200",
+        crypto::sha3_256(&pat(200)),
+        "9da37ea2fb33acd563a014f50d6f7cc225f25577a81d900452b72b5de98f239d",
+    );
+    check(
+        "shake128 pat200 32",
+        shake128v(&pat(200), 32),
+        "243a1de243bd9dce318a217d75b1b026985c06b5de480fc6236143b663f7fe2c",
+    );
+    check(
+        "shake256 pat200 32",
+        shake256v(&pat(200), 32),
+        "cd24482e6e8eca556bce1cad6dfec6f4b53bac32f6a0eb0a99aaaf25018db3c1",
+    );
+    check(
+        "sha3_256 pat272",
+        crypto::sha3_256(&pat(272)),
+        "ddeb5151c079739970e780e6257d0c4d52d83bf82c6aa8d47d5195530b5d5f4b",
+    );
+    check(
+        "shake128 pat272 32",
+        shake128v(&pat(272), 32),
+        "227c2d5657571be5962e47d968f741a9cca2be4b4853491c9f007110d7460dd6",
+    );
+    check(
+        "shake256 pat272 32",
+        shake256v(&pat(272), 32),
+        "fbb7df100461f5db3224c3b715603b5a52f92bd0f761d9361d4aa0613d47033b",
+    );
+    check(
+        "shake128 empty 200",
+        shake128v(&hexv(""), 200),
+        "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef263cb1eea988004b93103cfb0aeefd2a686e01fa4a58e8a3639ca8a1e3f9ae57e235b8cc873c23dc62b8d260169afa2f75ab916a58d974918835d25e6a435085b2badfd6dfaac359a5efbb7bcc4b59d538df9a04302e10c8bc1cbf1a0b3a5120ea17cda7cfad765f5623474d368ccca8af0007cd9f5e4c849f167a580b14aabdefaee7eef47cb0fca9767be1fda69419dfb927e9df07348b196691abaeb580b32def58538b8d23f877",
+    );
+    check(
+        "shake256 abc 200",
+        shake256v(&hexv("616263"), 200),
+        "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e41385141204f329979fd3047a13c5657724ada64d2470157b3cdc288620944d78dbcddbd912993f0913f164fb2ce95131a2d09a3e6d51cbfc622720d7a75c6334e8a2d7ec71a7cc29cf0ea610eeff1a588290a53000faa79932becec0bd3cd0b33a7e5d397fed1ada9442b99903f4dcfd8559ed3950faf40fe6f3b5d710ed3b677513771af6bfe119",
+    );
+    check(
+        "shake128 pat200 500 digest",
+        crypto::sha3_256(&shake128v(&pat(200), 500)),
+        "445cd80f6c6b29882e8121e1bf2eebe5eae08cf43a58859bcdb6c56cf7074f86",
+    );
+    check(
+        "shake256 pat200 500 digest",
+        crypto::sha3_256(&shake256v(&pat(200), 500)),
+        "69a301a8058af37801e84ae290e9fa19a51c1aec8695a44bb9c9b40e474b0325",
+    );
+    // Length validation: zero is legal, negative / over-cap error.
+    let z = shake128v(&hexv("616263"), 0);
+    println!("shake128 zero len {}", z.len());
+    match crypto::shake128(&hexv("616263"), 0 - 1) {
+        Ok(_) => println!("shake128 neg unexpected ok"),
+        Err(e) => println!("shake128 neg err {}", e),
+    }
+    match crypto::shake256(&hexv("616263"), 16777217) {
+        Ok(_) => println!("shake256 overcap unexpected ok"),
+        Err(e) => println!("shake256 overcap err {}", e),
+    }
+}

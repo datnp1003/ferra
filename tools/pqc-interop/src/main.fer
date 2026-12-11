@@ -1,0 +1,83 @@
+// Interop probe for docs/design/V4.4.md §8: hex in on argv,
+// hex out on stdout, one value per line. Driven by
+// tools/pqc_interop.py against a reference implementation.
+// Not a user-facing tool; errors print "error: <msg>".
+fn hex_arg(s: &str) -> Vec<u8> {
+    match crypto::from_hex(s) {
+        Ok(v) => return v,
+        Err(e) => {
+            println!("error: {}", e);
+            let empty: Vec<u8> = Vec::new();
+            return empty;
+        },
+    }
+}
+
+fn print_hex(v: Vec<u8>) {
+    println!("{}", crypto::to_hex(&v));
+}
+
+fn main() {
+    let args = std::env::args();
+    if args.len() < 2 {
+        println!("error: usage");
+        return;
+    }
+    let cmd = &args[1];
+    if cmd == "kem-keygen" {
+        match crypto::ml_kem768_keygen() {
+            Ok(pair) => {
+                let (ek, dk) = pair;
+                print_hex(ek);
+                print_hex(dk);
+            },
+            Err(e) => println!("error: {}", e),
+        }
+    } else if cmd == "kem-encaps" {
+        let ek = hex_arg(&args[2]);
+        match crypto::ml_kem768_encapsulate(&ek) {
+            Ok(pair) => {
+                let (k, c) = pair;
+                print_hex(k);
+                print_hex(c);
+            },
+            Err(e) => println!("error: {}", e),
+        }
+    } else if cmd == "kem-decaps" {
+        let dk = hex_arg(&args[2]);
+        let c = hex_arg(&args[3]);
+        match crypto::ml_kem768_decapsulate(&dk, &c) {
+            Ok(k) => print_hex(k),
+            Err(e) => println!("error: {}", e),
+        }
+    } else if cmd == "dsa-keygen" {
+        match crypto::ml_dsa65_keygen() {
+            Ok(pair) => {
+                let (pk, sk) = pair;
+                print_hex(pk);
+                print_hex(sk);
+            },
+            Err(e) => println!("error: {}", e),
+        }
+    } else if cmd == "dsa-sign" {
+        let sk = hex_arg(&args[2]);
+        let msg = hex_arg(&args[3]);
+        let ctx = hex_arg(&args[4]);
+        match crypto::ml_dsa65_sign(&sk, &msg, &ctx) {
+            Ok(sig) => print_hex(sig),
+            Err(e) => println!("error: {}", e),
+        }
+    } else if cmd == "dsa-verify" {
+        let pk = hex_arg(&args[2]);
+        let msg = hex_arg(&args[3]);
+        let ctx = hex_arg(&args[4]);
+        let sig = hex_arg(&args[5]);
+        if crypto::ml_dsa65_verify(&pk, &msg, &ctx, &sig) {
+            println!("true");
+        } else {
+            println!("false");
+        }
+    } else {
+        println!("error: unknown command");
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "app"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+lib = { path = "../lib" }
+
+[features]
+default = []
+secure = ["lib/tls"]

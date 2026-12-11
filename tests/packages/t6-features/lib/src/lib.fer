@@ -1,0 +1,19 @@
+#[cfg(feature = "base")]
+pub fn value() -> i32 {
+    1
+}
+
+#[cfg(not(feature = "base"))]
+pub fn value() -> i32 {
+    2
+}
+
+#[cfg(feature = "tls")]
+pub fn secure() -> i32 {
+    tls::handshake()
+}
+
+#[cfg(not(feature = "tls"))]
+pub fn secure() -> i32 {
+    0
+}

@@ -1,0 +1,39 @@
+sha3_256 empty OK
+sha3_256 abc OK
+sha3_512 empty OK
+sha3_512 abc OK
+shake128 empty 32 OK
+shake256 empty 32 OK
+shake128 abc 32 OK
+shake256 abc 32 OK
+sha3_256 pat135 OK
+shake128 pat135 32 OK
+shake256 pat135 32 OK
+sha3_256 pat136 OK
+shake128 pat136 32 OK
+shake256 pat136 32 OK
+sha3_256 pat137 OK
+shake128 pat137 32 OK
+shake256 pat137 32 OK
+sha3_256 pat167 OK
+shake128 pat167 32 OK
+shake256 pat167 32 OK
+sha3_256 pat168 OK
+shake128 pat168 32 OK
+shake256 pat168 32 OK
+sha3_256 pat169 OK
+shake128 pat169 32 OK
+shake256 pat169 32 OK
+sha3_256 pat200 OK
+shake128 pat200 32 OK
+shake256 pat200 32 OK
+sha3_256 pat272 OK
+shake128 pat272 32 OK
+shake256 pat272 32 OK
+shake128 empty 200 OK
+shake256 abc 200 OK
+shake128 pat200 500 digest OK
+shake256 pat200 500 digest OK
+shake128 zero len 0
+shake128 neg err invalid output length
+shake256 overcap err invalid output length

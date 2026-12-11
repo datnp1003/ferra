@@ -1,0 +1,9 @@
+#[test]
+fn never_in_binary() {
+    println!("FERRA_TEST_MARKER_STRING");
+    assert!(false);
+}
+
+fn main() {
+    println!("normal main");
+}

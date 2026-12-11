@@ -1,0 +1,176 @@
+// docs/design/V4.2.md §4.8: RSA test vectors — RSASSA-PKCS1-v1_5
+// and RSASSA-PSS (RFC 8017) with openssl as oracle: the key,
+// the signatures and the message hash below were generated with
+// openssl 3.0.13 (see tests/crypto_rsa.fer header in the design
+// doc). Every check prints `name OK` or `name MISMATCH ...`.
+// Expected stdout is asserted exactly by tests/crypto_e2e.rs.
+fn hexv(s: &str) -> Vec<u8> {
+    match crypto::from_hex(s) {
+        Ok(v) => return v,
+        Err(e) => {
+            println!("hex err {}", e);
+            let empty: Vec<u8> = Vec::new();
+            return empty;
+        },
+    }
+}
+
+fn main() {
+    // ---- bignum modexp, small numbers ----
+    // 3^5 mod 7 = 243 mod 7 = 5.
+    match crypto::bn_modexp(&hexv("03"), &hexv("05"), &hexv("07")) {
+        Ok(v) => {
+            if crypto::to_hex(&v) == "05" {
+                println!("modexp 3^5 mod 7 OK");
+            } else {
+                println!("modexp 3^5 mod 7 MISMATCH got {}", crypto::to_hex(&v));
+            }
+        },
+        Err(e) => println!("modexp 3^5 mod 7 err {}", e),
+    }
+    // 2^16 mod 65537 = 65536.
+    match crypto::bn_modexp(&hexv("02"), &hexv("10"), &hexv("010001")) {
+        Ok(v) => {
+            if crypto::to_hex(&v) == "010000" {
+                println!("modexp 2^16 mod 65537 OK");
+            } else {
+                println!("modexp 2^16 mod 65537 MISMATCH got {}", crypto::to_hex(&v));
+            }
+        },
+        Err(e) => println!("modexp 2^16 mod 65537 err {}", e),
+    }
+    // 0^5 mod 7 = 0; 5^0 mod 7 = 1.
+    match crypto::bn_modexp(&hexv("00"), &hexv("05"), &hexv("07")) {
+        Ok(v) => {
+            if crypto::to_hex(&v) == "00" {
+                println!("modexp 0^5 mod 7 OK");
+            } else {
+                println!("modexp 0^5 mod 7 MISMATCH got {}", crypto::to_hex(&v));
+            }
+        },
+        Err(e) => println!("modexp 0^5 mod 7 err {}", e),
+    }
+    match crypto::bn_modexp(&hexv("05"), &hexv("00"), &hexv("07")) {
+        Ok(v) => {
+            if crypto::to_hex(&v) == "01" {
+                println!("modexp 5^0 mod 7 OK");
+            } else {
+                println!("modexp 5^0 mod 7 MISMATCH got {}", crypto::to_hex(&v));
+            }
+        },
+        Err(e) => println!("modexp 5^0 mod 7 err {}", e),
+    }
+    // Even modulus is rejected.
+    match crypto::bn_modexp(&hexv("05"), &hexv("03"), &hexv("08")) {
+        Ok(_) => println!("modexp even UNEXPECTED OK"),
+        Err(e) => println!("modexp even err {}", e),
+    }
+
+    // ---- RSA-2048 test key (openssl genpkey) ----
+    // SPKI DER (294 bytes): modulus starts d13c9d4b..., e = 65537.
+    let spki = hexv(
+        "30820122300d06092a864886f70d01010105000382010f003082010a0282010100d13c9d4bbc3d2e58756747559d155290316ce4a315f6943fd55da7edaf148a63b6fb92e4a2cab82b5cb64899fda25eedb2289d02a6d306518336459cde75f8824e09c3bcd765d7cc3df2e2770494fca33078337c0b817fe61825d7ce3b16348dfe65df9f5ad55fd011b481e01abebc82594e31f276fc9e4a873941fbe4948ae7a83287d868447057a4bbe4b8bc32b052ee1e3f1c83faaab4139581aca06a17b339d0c174c4850def90f87d80e80d22a7fd434e23be1e2797e0bd5ea80546a339833081ced7b8274429133b4598e45f9480d36be9df96d68a0e16b151dd82c71248f2644a0edfd75c679dd146ba06b2a6a6a8db301cc46a9ca6441bf1e0b060870203010001",
+    );
+    let (ok_pub, n, e) = crypto::rsa_parse_public_key(&spki);
+    if ok_pub == 1 && n.len() == 256 && e.len() == 3 && e[0] == 1 && e[1] == 0 && e[2] == 1 {
+        println!("rsa_parse_public_key OK");
+    } else {
+        println!("rsa_parse_public_key MISMATCH ok {} nlen {} elen {}", ok_pub, n.len(), e.len());
+    }
+    // Truncated SPKI is rejected.
+    let mut short_spki: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 100 {
+        short_spki.push(spki[i]);
+        i = i + 1;
+    }
+    let (ok_short, _, _) = crypto::rsa_parse_public_key(&short_spki);
+    if ok_short == 0 {
+        println!("rsa_parse_public_key short err OK");
+    } else {
+        println!("rsa_parse_public_key short UNEXPECTED OK");
+    }
+
+    // ---- RSASSA-PKCS1-v1_5 (openssl dgst -sha256 -sign) ----
+    // Message "hello ferra rsa", SHA-256 ecdaa20c96a73803f489eb78fab022294d702fd97d9cb75ce954a039db40ce01.
+    let msg_hash = hexv("ecdaa20c96a73803f489eb78fab022294d702fd97d9cb75ce954a039db40ce01");
+    let sig_pkcs1 = hexv(
+        "876974989595afdfbab3ea306dad4095cec88ce52fdc0c913da5801b909b620b626ff7cd420a65b701858f157ec50ed15133ab8f161b04cae20b5de0b9a9319726b0cbcb3405f38026043e09263a860a11d5691b06e87568d1e9bdfbe4584bb642bb907b4d40cdd852c8a8d9c4ba478f0c4b34c6bdf55d6c4afb077536aff8718ba010980d4c551df169ff383a63cdf4b0bc4fc40bb35d852a4c39f6ba1c50cdc41377b4ee3d85066ac5e2412a49ca7f4e5d70aec10f1be0c74afe81503cb4766ba6dd50f3d6e50c6e7e84bd8f67a8e96eb26ce0f8fed7ea7b67c006c412ce8c45e061188658a95660db0ee7ba385e271227870344410254586c201e9621eae4",
+    );
+    if crypto::rsa_verify_pkcs1v15(&n, &e, &sig_pkcs1, 1, &msg_hash) {
+        println!("rsa_verify_pkcs1v15 OK");
+    } else {
+        println!("rsa_verify_pkcs1v15 MISMATCH");
+    }
+    // Tampered signature fails.
+    let mut bad_sig: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < sig_pkcs1.len() {
+        bad_sig.push(sig_pkcs1[i]);
+        i = i + 1;
+    }
+    bad_sig[10] = bad_sig[10] ^ 1;
+    if !crypto::rsa_verify_pkcs1v15(&n, &e, &bad_sig, 1, &msg_hash) {
+        println!("rsa_verify_pkcs1v15 tampered OK");
+    } else {
+        println!("rsa_verify_pkcs1v15 tampered UNEXPECTED OK");
+    }
+    // Wrong hash fails.
+    let wrong_hash = hexv("0000000000000000000000000000000000000000000000000000000000000000");
+    if !crypto::rsa_verify_pkcs1v15(&n, &e, &sig_pkcs1, 1, &wrong_hash) {
+        println!("rsa_verify_pkcs1v15 wrong hash OK");
+    } else {
+        println!("rsa_verify_pkcs1v15 wrong hash UNEXPECTED OK");
+    }
+
+    // ---- RSASSA-PSS (openssl dgst -sha256 -sign -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:32 -sigopt rsa_mgf1_md:sha256) ----
+    let msg = hexv("68656c6c6f20666572726120727361"); // "hello ferra rsa"
+    let sig_pss = hexv(
+        "c331acc18fc80235cb75a94aa88453d91d9f869bc79d2a47e0ba2dd7a7ddbc28c75eabf8ea9ff811675ab16e65e3036a4e8d5d1daf0b60974e2673421bba2c58adc534c3a21227427879e04c5ac4736c055b3d4660e2d812d087a6217167866ce44a743b77e979102fca186bbe6658fba150118f17e7cda2ea37e72b5b4c3134c5b4ab9f9301d14612bb540e447cbd0ab1c7f6ce4eb5abf83be7bcbb7788c22be2dcf1882fde7656ace2dc8d7fde06f591e9620f129e287991e997562653f5fdbbfe1224b4d30cb42c2da6af1927eed3e9f614d5994e061f86cde3a080fe081198d4a5556852d6f58c2fdc3cfe17163a5b2e562269424ec9e823791ca71d6cf8",
+    );
+    if crypto::rsa_verify_pss(&n, &e, &sig_pss, 1, &msg) {
+        println!("rsa_verify_pss OK");
+    } else {
+        println!("rsa_verify_pss MISMATCH");
+    }
+    let mut bad_pss: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < sig_pss.len() {
+        bad_pss.push(sig_pss[i]);
+        i = i + 1;
+    }
+    bad_pss[200] = bad_pss[200] ^ 1;
+    if !crypto::rsa_verify_pss(&n, &e, &bad_pss, 1, &msg) {
+        println!("rsa_verify_pss tampered OK");
+    } else {
+        println!("rsa_verify_pss tampered UNEXPECTED OK");
+    }
+
+    // ---- RSA private key (PKCS#8) + PSS signing (CRT) ----
+    let pkcs8 = hexv(
+        "308204a40201000282010100d13c9d4bbc3d2e58756747559d155290316ce4a315f6943fd55da7edaf148a63b6fb92e4a2cab82b5cb64899fda25eedb2289d02a6d306518336459cde75f8824e09c3bcd765d7cc3df2e2770494fca33078337c0b817fe61825d7ce3b16348dfe65df9f5ad55fd011b481e01abebc82594e31f276fc9e4a873941fbe4948ae7a83287d868447057a4bbe4b8bc32b052ee1e3f1c83faaab4139581aca06a17b339d0c174c4850def90f87d80e80d22a7fd434e23be1e2797e0bd5ea80546a339833081ced7b8274429133b4598e45f9480d36be9df96d68a0e16b151dd82c71248f2644a0edfd75c679dd146ba06b2a6a6a8db301cc46a9ca6441bf1e0b060870203010001028201005e8ce48ba7c981dae95abd4a7bcc79ddbce7f73d971c310bd3701a05771b7219f34325b2f9b95f9600b442848bafc6f3e49123ba620674117b9897c676649ae2cf3eec5bb67e4810fc617862ce08414dc10660458ab17f494bda35f5f48f693a4d1e5dfa15c2dc241b0c15b05e85988bd2ad5a36b5fc1bcf93e194e6adf94df6e5c68cd835ad0882df84a1a18125fd7ce9bbda7e35c6411b9a64bac9f362bcb8607cb4667fd6b5d1179df2d726a1cd5e58c462e675f2a1e58bf83993d83cf94c08a329c6c87e825d01a24ee93e4b82fc97c0867dfa5c6ab2fffce5f7c1c9bd41ccf447e67e92f0ac197f54dbb047d0d61d4b040b8013f0d439a225fabdef389902818100e9337a7df869722982a2e06723b857a866507785fc20a7d074f6ac46e824a7602daf116e676c15bcfb6fd41d743dc73c6801f0b73869d4f9ea2242eb0d5218f845d2153645041e09dfe5586488583f78ac7343948ab8d430f94188f3930a7854dca302ffb632ecab04172dffa34ef83475f61367a35cc3f5d9c894d0179f7cdb02818100e5b15c5af5b14a943d3171bc98a582a4bedc76dbcfea33f8f77467eba2a328b4a5e5271b45a7084b80757106e952112c5ffddd5e7a0671d240ee688f259b705fb3e381fdb3340402bf17cdd7c766d4e4df20c8c8ac5a3a0e828e23030914963fd1ee6f929bbe197544343a9aa49e1d4497313c06d9a7ae0cb3b8dcbee9bba4c502818100864d265b4be7f65e5fa4cbd5ba659cde17e6799f493fc945ad46ae9abb70f88fd45f818b72b675a27bafc09a21eabe4654a3e16cb36987c55208df3f1d51cd9d962052250a04400471d4545eb9831132bf2636a2626de58e3ace7a3fc4cbffd6e7a65dc0c4be793c5843bd32ff6b28589622dcb4100a09b519f281798251508702818100a8b2f947fd47f7a4a4c519ea109b0f36fccf63a4d2320b76021946f234036db4305bfbbaf60f55f24e28f398c5e8f6a006e8a79bea37ad85651735485db0aa7a3fdf0aec50a0158a06dbeedd5aa0d6203b19131f00274c98b79eb96c535101816228a35da4719cb51a20da221661e2d12bd28769e8965529131ee5527acccc9902818060289affd631101fcfc240669b122b550d840780823d1db5a14becf8805610a8cd46983f65773df3f788daccbb796b81d4bb1f2a83c0b06c618f2581c0e69c24b0cfc4f63f004ab3a76578aa559c2d9f23b95390bad1cb63180820f456dbcf84902b4236d1f9cdb0fb4f5d85fd1c3cb4fadcb0f06401e502540b380fee9fc035",
+    );
+    let (ok_priv, priv) = crypto::rsa_parse_private_key(&pkcs8);
+    if ok_priv == 1 && priv.n.len() == 256 && priv.d.len() == 256 && priv.p.len() == 128 && priv.q.len() == 128 {
+        println!("rsa_parse_private_key OK");
+    } else {
+        println!(
+            "rsa_parse_private_key MISMATCH ok {} nlen {} dlen {} plen {} qlen {}",
+            ok_priv,
+            priv.n.len(),
+            priv.d.len(),
+            priv.p.len(),
+            priv.q.len(),
+        );
+    }
+    match crypto::rsa_sign_pss(&priv, 1, &msg) {
+        Ok(sig) => {
+            if sig.len() == 256 && crypto::rsa_verify_pss(&n, &e, &sig, 1, &msg) {
+                println!("rsa_sign_pss self-verify OK");
+            } else {
+                println!("rsa_sign_pss MISMATCH len {}", sig.len());
+            }
+        },
+        Err(e) => println!("rsa_sign_pss err {}", e),
+    }
+}

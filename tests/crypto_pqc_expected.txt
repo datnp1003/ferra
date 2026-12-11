@@ -1,0 +1,51 @@
+mlkem acvp ek len OK
+mlkem acvp dk len OK
+mlkem acvp keygen ek OK
+mlkem acvp keygen dk OK
+mlkem acvp encap k OK
+mlkem acvp c len OK
+mlkem acvp encap c OK
+mlkem acvp decap 0 k OK
+mlkem acvp decap 1 k OK
+mldsa acvp pk len OK
+mldsa acvp sk len OK
+mldsa acvp keygen pk OK
+mldsa acvp keygen sk OK
+mldsa acvp siggen det len OK
+mldsa acvp siggen det OK
+mldsa acvp siggen hedged len OK
+mldsa acvp siggen hedged OK
+mldsa acvp sigver valid OK
+mldsa acvp sigver invalid OK
+mlkem roundtrip OK
+mlkem tampered ct implicit rejection OK
+mlkem bad ek err invalid encapsulation key
+mlkem bad dk err invalid decapsulation key
+mlkem short ek err invalid encapsulation key length
+mlkem short c err invalid ciphertext length
+mlkem short seed err invalid seed length
+mldsa roundtrip sig len OK
+mldsa roundtrip verify OK
+mldsa tampered sig OK
+mldsa tampered msg OK
+mldsa wrong ctx OK
+mldsa short sig OK
+mldsa deterministic reproducible OK
+mldsa deterministic verify OK
+mldsa long ctx err invalid context length
+mldsa long ctx verify OK
+mldsa short sk err invalid signing key length
+hybrid client share len OK
+hybrid client state len OK
+hybrid server share len OK
+hybrid combined len OK
+hybrid agree OK
+hybrid tampered kem half OK
+hybrid tampered x25519 half OK
+hybrid zero x25519 err invalid shared secret
+hybrid tampered client kem share len OK
+hybrid tampered client kem half OK
+hybrid zero client x25519 err invalid shared secret
+hybrid short client share err invalid client share length
+hybrid short state err invalid client state length
+hybrid short server share err invalid server share length

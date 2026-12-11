@@ -913,6 +913,8 @@ pub struct Checker {
     package_names: HashMap<String, String>,
     /// v2.0: normalized package name -> its direct dependencies.
     pkg_deps: HashMap<String, Vec<String>>,
+    /// v4.3.1: disabled optional deps per package (§3.3).
+    pkg_disabled_deps: HashMap<String, Vec<String>>,
     /// Package of the item currently being checked ("" in
     /// single-file mode). Used by `check_visible`.
     cur_package: String,
@@ -1019,6 +1021,7 @@ pub fn check_with_info_opts(
         display: prog.display_names.clone(),
         package_names: prog.package_names.clone(),
         pkg_deps: prog.pkg_deps.clone(),
+        pkg_disabled_deps: prog.pkg_disabled_deps.clone(),
         cur_package: String::new(),
         item_files: prog.item_files.clone(),
         cur_file: None,
@@ -1181,6 +1184,22 @@ impl Checker {
             .get(&self.cur_package)
             .cloned()
             .unwrap_or_else(|| self.cur_package.clone());
+        // v4.3.1 (§3.3): an optional dependency that no enabled
+        // feature turned on gets its own diagnostic.
+        if self
+            .pkg_disabled_deps
+            .get(&self.cur_package)
+            .map(|d| d.iter().any(|x| x == first))
+            .unwrap_or(false)
+        {
+            return Some(TypeError::new(
+                format!(
+                    "package '{first}' is an optional dependency of '{cur_orig}' that is not enabled; enable it with a feature (dep:{first} in [features]) or gate this code with #[cfg(feature = \"...\")]"
+                ),
+                self.cur_line,
+                1,
+            ));
+        }
         if let Some(orig) = self.package_names.get(first) {
             if self
                 .pkg_deps
@@ -5093,6 +5112,10 @@ fn unify_param(
                         "std::net is not available in freestanding mode: no network stack exists yet (FerOS F6)"
                             .to_string(),
                     ),
+                    "std::process::run_capture" => Some(
+                        "std::process is not available in freestanding mode: no processes exist yet (FerOS user processes)"
+                            .to_string(),
+                    ),
                     n if n.starts_with("Mutex::") => Some(
                         "std::thread / Mutex is not available in freestanding mode: no scheduler exists yet (FerOS F2)"
                             .to_string(),
@@ -5132,6 +5155,81 @@ fn unify_param(
                         self.infer(a, None)?;
                     }
                     return Ok(Ty::Never);
+                }
+                // v4.5 (docs/design/V4.5.md §5): `assert!(cond)`
+                // / `assert!(cond, "fmt", args...)`.
+                "assert!" => {
+                    if args.is_empty() {
+                        return self.err(
+                            "`assert!` takes at least 1 argument, got 0".to_string(),
+                        );
+                    }
+                    let ct = self.infer(&args[0], Some(&Ty::Bool))?;
+                    if ct != Ty::Bool && ct != Ty::Error && ct != Ty::Never {
+                        return self.err(format!(
+                            "`assert!` condition must be `bool`, found `{ct}`"
+                        ));
+                    }
+                    if args.len() >= 2 {
+                        if !matches!(args[1], Expr::Str(_)) {
+                            return self.err(
+                                "second argument to `assert!` must be a string literal message"
+                                    .to_string(),
+                            );
+                        }
+                        for a in &args[1..] {
+                            self.infer(a, None)?;
+                        }
+                    }
+                    return Ok(Ty::Unit);
+                }
+                // v4.5 (§5.2): `assert_eq!(left, right)` /
+                // `assert_eq!(left, right, "fmt", args...)`.
+                // Comparability is exactly the `==` rule.
+                "assert_eq!" => {
+                    if args.len() < 2 {
+                        return self.err(format!(
+                            "`assert_eq!` takes at least 2 arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    self.infer_binary(BinOp::Eq, &args[0], &args[1])?;
+                    if args.len() >= 3 {
+                        if !matches!(args[2], Expr::Str(_)) {
+                            return self.err(
+                                "third argument to `assert_eq!` must be a string literal message"
+                                    .to_string(),
+                            );
+                        }
+                        for a in &args[2..] {
+                            self.infer(a, None)?;
+                        }
+                    }
+                    return Ok(Ty::Unit);
+                }
+                // v4.5 (§7): `std::process::run_capture(path,
+                // arg, capture) -> i32`, Linux x86-64 only
+                // (other targets rejected at build time).
+                "std::process::run_capture" => {
+                    if args.len() != 3 {
+                        return self.err(format!(
+                            "`std::process::run_capture` takes 3 arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    let str_ref = Ty::Ref {
+                        mutable: false,
+                        inner: Box::new(Ty::Str),
+                    };
+                    for a in args {
+                        let at = self.infer(a, Some(&str_ref))?;
+                        if !types_match(&at, &str_ref) && at != Ty::String {
+                            return self.err(format!(
+                                "`std::process::run_capture` expects `&str` arguments, found `{at}`"
+                            ));
+                        }
+                    }
+                    return Ok(Ty::Int(IntTy::I32));
                 }
                 // B0b: `format!("...", args)` builds a `String`
                 // from a format string plus `{}` arguments

@@ -66,6 +66,38 @@ fn main() {
         "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
     );
 
+    // ---- SHA-512 / SHA-384 (FIPS 180-4) ----
+    check(
+        "sha512 empty",
+        crypto::sha512(&hexv("")),
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+    );
+    check(
+        "sha512 abc",
+        crypto::sha512(&hexv("616263")),
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+    );
+    check(
+        "sha512 1M a",
+        crypto::sha512(&million),
+        "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b",
+    );
+    check(
+        "sha384 empty",
+        crypto::sha384(&hexv("")),
+        "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
+    );
+    check(
+        "sha384 abc",
+        crypto::sha384(&hexv("616263")),
+        "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+    );
+    check(
+        "sha384 1M a",
+        crypto::sha384(&million),
+        "9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985",
+    );
+
     // ---- HMAC-SHA-256 (RFC 4231 test cases 1-3) ----
     let k1 = hexv("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
     check(
@@ -124,6 +156,59 @@ fn main() {
     match crypto::hkdf_sha256(&salt1, &ikm1, &info1, 8161) {
         Ok(_) => println!("hkdf too large UNEXPECTED OK"),
         Err(e) => println!("hkdf too large err {}", e),
+    }
+
+    // ---- HMAC-SHA-384 (RFC 4231 test cases 1-3) ----
+    check(
+        "hmac384 1",
+        crypto::hmac_sha384(&k1, &hexv("4869205468657265")),
+        "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6",
+    );
+    check(
+        "hmac384 2",
+        crypto::hmac_sha384(
+            &hexv("4a656665"),
+            &hexv("7768617420646f2079612077616e7420666f72206e6f7468696e673f"),
+        ),
+        "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649",
+    );
+    check(
+        "hmac384 3",
+        crypto::hmac_sha384(&k3, &m3),
+        "88062608d3e6ad8a0aa2ace014c8a86f0aa635d947ac9febe83ef4e55966144b2a5ab39dc13814b94e3ab6e101a34f27",
+    );
+
+    // ---- HKDF-SHA-384 (RFC 5869 test cases 1 and 2) ----
+    match crypto::hkdf_sha384(&salt1, &ikm1, &info1, 42) {
+        Ok(
+            v,
+        ) => check(
+            "hkdf384 1",
+            v,
+            "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5",
+        ),
+        Err(e) => println!("hkdf384 1 err {}", e),
+    }
+    match crypto::hkdf_sha384(
+        &empty,
+        &hexv(
+            "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+        ),
+        &empty,
+        82,
+    ) {
+        Ok(
+            v,
+        ) => check(
+            "hkdf384 2",
+            v,
+            "be919f8a8fceba33ef3a2218fa827b07e005f1d5f48fe4e50f58cd4918ab94427e416fec8138e95c93bb2a7bc753dd69328a77bff48332a37c7bac5c86ae0cca068ddc12321e7998b8c97634a0952ce344c9",
+        ),
+        Err(e) => println!("hkdf384 2 err {}", e),
+    }
+    match crypto::hkdf_sha384(&salt1, &ikm1, &info1, 12241) {
+        Ok(_) => println!("hkdf384 too large UNEXPECTED OK"),
+        Err(e) => println!("hkdf384 too large err {}", e),
     }
 
     // ---- AES-GCM (NIST vectors; ciphertext+tag) ----

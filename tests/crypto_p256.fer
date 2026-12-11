@@ -120,4 +120,42 @@ fn main() {
         Ok(_) => println!("ecdsa_sign short hash UNEXPECTED OK"),
         Err(e) => println!("ecdsa_sign short hash err {}", e),
     }
+    // ---- P-256 ECDH (SEC 1 §3.3.1) ----
+    let pubp2 = hexv(pubwant);
+    match crypto::p256_ecdh(&priv, &pubp2) {
+        Ok(v) => check(
+            "p256_ecdh",
+            v,
+            "66f6937afd399be8cbfc90353b64cf6277980f82d462d87fa2c2c4ad410b2f8d",
+        ),
+        Err(e) => println!("p256_ecdh err {}", e),
+    }
+    match crypto::p256_ecdh(&priv, &bad_pt) {
+        Ok(_) => println!("p256_ecdh bad UNEXPECTED OK"),
+        Err(e) => println!("p256_ecdh bad err {}", e),
+    }
+    // ---- ECDSA with a 48-byte (SHA-384) hash ----
+    // The hash is truncated to its leftmost 32 bytes (FIPS
+    // 186-4 §6.4); the expected signature is the RFC 6979
+    // value for that truncated hash (Python reference).
+    let h48 = hexv(
+        "cba51523c3f375136b076ffff2233f9d4c1629cdf99c225c9794bcee267c27282d5b3ada380b2943bcea1d1fe8d9fd1f",
+    );
+    match crypto::ecdsa_p256_sign(&priv, &h48) {
+        Ok(sig48) => {
+            // `check` takes its value by move, so verify first.
+            let ok48 = crypto::ecdsa_p256_verify(&pubp2, &h48, &sig48);
+            if ok48 {
+                println!("ecdsa_verify sha384 OK");
+            } else {
+                println!("ecdsa_verify sha384 MISMATCH false");
+            }
+            check(
+                "ecdsa_sign sha384",
+                sig48,
+                "899a6d85e9d7d78acd67d9221fcbe57b8a6ac586af17c6026c824131f8e9775b909cced7792dd22ced19ef1009c94e8554d844ff7e62bea611a6332dc8519d53",
+            );
+        }
+        Err(e) => println!("ecdsa_sign sha384 err {}", e),
+    }
 }

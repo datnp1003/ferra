@@ -1,0 +1,5 @@
+#[cfg(feature="tls")]
+pub fn f() -> i32 { 1 }
+#[cfg(all(feature = "a",not(feature = "b")))]
+fn g() -> i32 { 2 }
+fn h() -> i32 { 3 }

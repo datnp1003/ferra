@@ -1,0 +1,6 @@
+fn main() {
+    let code: i32 = std::process::run_capture("/bin/echo", "hello-child", "capture.txt");
+    println!("code {}", code);
+    let bad: i32 = std::process::run_capture("/nonexistent/ferra-nope", "x", "capture2.txt");
+    println!("bad {}", bad);
+}

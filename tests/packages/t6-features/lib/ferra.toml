@@ -1,0 +1,14 @@
+[package]
+name = "lib"
+version = "0.1.0"
+edition = "1"
+
+[lib]
+
+[dependencies]
+tls = { path = "../tls", optional = true }
+
+[features]
+default = ["base"]
+base = []
+tls = ["dep:tls"]

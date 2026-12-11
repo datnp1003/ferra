@@ -98,12 +98,24 @@ fn expected_lines() -> Vec<String> {
         "sha256 abc OK".to_string(),
         "sha256 56byte OK".to_string(),
         "sha256 1M a OK".to_string(),
+        "sha512 empty OK".to_string(),
+        "sha512 abc OK".to_string(),
+        "sha512 1M a OK".to_string(),
+        "sha384 empty OK".to_string(),
+        "sha384 abc OK".to_string(),
+        "sha384 1M a OK".to_string(),
         "hmac 1 OK".to_string(),
         "hmac 2 OK".to_string(),
         "hmac 3 OK".to_string(),
         "hkdf 1 OK".to_string(),
         "hkdf 3 OK".to_string(),
         "hkdf too large err hkdf length too large".to_string(),
+        "hmac384 1 OK".to_string(),
+        "hmac384 2 OK".to_string(),
+        "hmac384 3 OK".to_string(),
+        "hkdf384 1 OK".to_string(),
+        "hkdf384 2 OK".to_string(),
+        "hkdf384 too large err hkdf length too large".to_string(),
         "aes128 tc3 OK".to_string(),
         "aes128 tc4 OK".to_string(),
         "aes128 tc5 OK".to_string(),
@@ -148,6 +160,10 @@ fn expected_p256_lines() -> Vec<String> {
         "ecdsa_sign OK".to_string(),
         "ecdsa_sign zero err invalid key".to_string(),
         "ecdsa_sign short hash err invalid hash length".to_string(),
+        "p256_ecdh OK".to_string(),
+        "p256_ecdh bad err invalid point".to_string(),
+        "ecdsa_verify sha384 OK".to_string(),
+        "ecdsa_sign sha384 OK".to_string(),
     ]
 }
 
@@ -204,10 +220,138 @@ fn crypto_p256() {
     assert_fixture(&stdout, &stderr, code, elapsed, expected_p256_lines());
 }
 
+fn expected_rsa_lines() -> Vec<String> {
+    vec![
+        "modexp 3^5 mod 7 OK".to_string(),
+        "modexp 2^16 mod 65537 OK".to_string(),
+        "modexp 0^5 mod 7 OK".to_string(),
+        "modexp 5^0 mod 7 OK".to_string(),
+        "modexp even err even modulus".to_string(),
+        "rsa_parse_public_key OK".to_string(),
+        "rsa_parse_public_key short err OK".to_string(),
+        "rsa_verify_pkcs1v15 OK".to_string(),
+        "rsa_verify_pkcs1v15 tampered OK".to_string(),
+        "rsa_verify_pkcs1v15 wrong hash OK".to_string(),
+        "rsa_verify_pss OK".to_string(),
+        "rsa_verify_pss tampered OK".to_string(),
+        "rsa_parse_private_key OK".to_string(),
+        "rsa_sign_pss self-verify OK".to_string(),
+    ]
+}
+
 #[test]
 fn crypto_p256_asm() {
     // Same probe through `--emit-asm`.
     let (stdout, stderr, code, elapsed) =
         run_probe_fixture_flags("tests/crypto_p256.fer", true);
     assert_fixture(&stdout, &stderr, code, elapsed, expected_p256_lines());
+}
+
+fn expected_p384_lines() -> Vec<String> {
+    vec![
+        "p384_base_mult 1 OK".to_string(),
+        "p384_base_mult 0 err invalid scalar".to_string(),
+        "p384_base_mult n err invalid scalar".to_string(),
+        "p384_ecdh OK".to_string(),
+        "p384_ecdh sym OK".to_string(),
+        "p384_ecdh bad point err invalid point".to_string(),
+        "ecdsa_p384_verify openssl OK".to_string(),
+        "ecdsa_p384_verify tampered OK".to_string(),
+        "ecdsa_p384_sign self-verify OK".to_string(),
+        "p521_base_mult 1 OK".to_string(),
+        "p521_base_mult 0 err invalid scalar".to_string(),
+        "p521_ecdh OK".to_string(),
+        "ecdsa_p521_verify openssl OK".to_string(),
+        "ecdsa_p521_sign self-verify OK".to_string(),
+    ]
+}
+
+#[test]
+fn crypto_rsa() {
+    // docs/design/V4.2.md §4.8: RSA (RFC 8017) — bignum
+    // modexp, SPKI/PKCS#8 parsing, RSASSA-PKCS1-v1_5 and
+    // RSASSA-PSS verification, PSS signing (CRT), all with
+    // openssl as oracle. Runs as a separate probe process:
+    // the 2048-bit Montgomery exponentiations are heavy
+    // enough to keep apart from the other fixtures.
+    let (stdout, stderr, code, elapsed) =
+        run_probe_fixture_flags("tests/crypto_rsa.fer", false);
+    assert_fixture(&stdout, &stderr, code, elapsed, expected_rsa_lines());
+}
+
+#[test]
+fn crypto_rsa_asm() {
+    // Same probe through `--emit-asm`.
+    let (stdout, stderr, code, elapsed) =
+        run_probe_fixture_flags("tests/crypto_rsa.fer", true);
+    assert_fixture(&stdout, &stderr, code, elapsed, expected_rsa_lines());
+}
+
+#[test]
+fn crypto_p384() {
+    // docs/design/V4.2.md §4.8: P-384 / P-521 (FIPS 186-4)
+    // — base mult, ECDH, ECDSA verify/sign, all with
+    // openssl as oracle. Separate probe process: the
+    // Montgomery scalar multiplications are heavy enough
+    // to keep apart from the other fixtures.
+    let (stdout, stderr, code, elapsed) =
+        run_probe_fixture_flags("tests/crypto_p384.fer", false);
+    assert_fixture(&stdout, &stderr, code, elapsed, expected_p384_lines());
+}
+
+#[test]
+fn crypto_p384_asm() {
+    // Same probe through `--emit-asm`.
+    let (stdout, stderr, code, elapsed) =
+        run_probe_fixture_flags("tests/crypto_p384.fer", true);
+    assert_fixture(&stdout, &stderr, code, elapsed, expected_p384_lines());
+}
+
+fn expected_sha3_lines() -> Vec<String> {
+    // Generated from tests/crypto_sha3.fer check names; every
+    // expected digest was recomputed with Python hashlib.
+    include_str!("crypto_sha3_expected.txt")
+        .lines()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+#[test]
+fn crypto_sha3() {
+    // docs/design/V4.4.md §2/§8: SHA3-256 + SHAKE128/256
+    // (FIPS 202) known answers, rate boundaries, long output.
+    let (stdout, stderr, code, elapsed) =
+        run_probe_fixture_flags("tests/crypto_sha3.fer", false);
+    assert_fixture(&stdout, &stderr, code, elapsed, expected_sha3_lines());
+}
+
+#[test]
+fn crypto_sha3_asm() {
+    let (stdout, stderr, code, elapsed) =
+        run_probe_fixture_flags("tests/crypto_sha3.fer", true);
+    assert_fixture(&stdout, &stderr, code, elapsed, expected_sha3_lines());
+}
+
+fn expected_pqc_lines() -> Vec<String> {
+    include_str!("crypto_pqc_expected.txt")
+        .lines()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+#[test]
+fn crypto_pqc() {
+    // docs/design/V4.4.md §8: ML-KEM-768 + ML-DSA-65 NIST
+    // ACVP KAT subset (vsId 42), randomized round-trips,
+    // adversarial cases, hybrid X25519+ML-KEM.
+    let (stdout, stderr, code, elapsed) =
+        run_probe_fixture_flags("tests/crypto_pqc.fer", false);
+    assert_fixture(&stdout, &stderr, code, elapsed, expected_pqc_lines());
+}
+
+#[test]
+fn crypto_pqc_asm() {
+    let (stdout, stderr, code, elapsed) =
+        run_probe_fixture_flags("tests/crypto_pqc.fer", true);
+    assert_fixture(&stdout, &stderr, code, elapsed, expected_pqc_lines());
 }

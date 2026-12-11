@@ -1,0 +1,9 @@
+#[test]
+fn broken() {
+    let x: i32 = "not a number";
+    assert!(x == 1);
+}
+
+fn main() {
+    println!("main ok");
+}

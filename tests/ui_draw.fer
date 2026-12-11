@@ -1,0 +1,76 @@
+// ui_draw — drawing primitives fixture (docs/design/V4.3.md §3,
+// §13.1). Probe package depends on packages/ui; run by
+// tests/ui_e2e.rs. Pixel probes pin semantics; hashes pin scenes.
+
+fn main() {
+    // Scene 1: clear, fill, outline, line, points.
+    let mut fb = ui::fb::fb_new(64, 48);
+    ui::fb::fb_clear(&mut fb, ui::fb::rgb(14, 26, 43));
+    ui::fb::fb_fill_rect(&mut fb, 4, 4, 20, 10, ui::fb::rgb(200, 90, 46));
+    ui::fb::fb_rect(&mut fb, 30, 4, 20, 10, ui::fb::rgb(255, 255, 255));
+    ui::fb::fb_line(&mut fb, 0, 47, 63, 0, ui::fb::rgb(255, 255, 0));
+    ui::fb::fb_set(&mut fb, 63, 47, ui::fb::rgb(0, 255, 0));
+    println!(
+        "scene1 hash {} fill {} outline {} inside {} corner {}",
+        ui::fb::fb_hash(&fb),
+        ui::fb::fb_get(&fb, 5, 5),
+        ui::fb::fb_get(&fb, 30, 4),
+        ui::fb::fb_get(&fb, 35, 8),
+        ui::fb::fb_get(&fb, 63, 47),
+    );
+
+    // Scene 2: clipping — partly off-screen rect, negative sizes,
+    // out-of-bounds reads.
+    let mut fb2 = ui::fb::fb_new(16, 16);
+    ui::fb::fb_clear(&mut fb2, ui::fb::rgb(0, 0, 0));
+    ui::fb::fb_fill_rect(&mut fb2, 0 - 8, 0 - 8, 16, 16, ui::fb::rgb(255, 0, 0));
+    ui::fb::fb_fill_rect(&mut fb2, 4, 4, 0 - 4, 4, ui::fb::rgb(0, 255, 0));
+    ui::fb::fb_line(&mut fb2, 0 - 10, 15, 25, 15, ui::fb::rgb(0, 0, 255));
+    println!(
+        "scene2 hash {} tl {} br {} neg {} oob {}",
+        ui::fb::fb_hash(&fb2),
+        ui::fb::fb_get(&fb2, 0, 0),
+        ui::fb::fb_get(&fb2, 15, 15),
+        ui::fb::fb_get(&fb2, 5, 5),
+        ui::fb::fb_get(&fb2, 100, 100),
+    );
+
+    // Scene 3: blit + alpha blit of a hand-built 2x2 image
+    // (opaque red, half-alpha green, transparent blue, opaque white).
+    let mut img = ui::png::png_empty();
+    img.w = 2;
+    img.h = 2;
+    let mut px: Vec<u32> = Vec::new();
+    px.push(4294901760u32);
+    px.push(2147548928u32);
+    px.push(255u32);
+    px.push(4294967295u32);
+    img.px = px;
+    let mut fb3 = ui::fb::fb_new(8, 8);
+    ui::fb::fb_clear(&mut fb3, ui::fb::rgb(0, 0, 0));
+    ui::fb::fb_blit(&mut fb3, &img, 0, 0);
+    ui::fb::fb_blit_alpha(&mut fb3, &img, 4, 4);
+    println!(
+        "scene3 hash {} opaque {} blit_alpha {} half {} transp {}",
+        ui::fb::fb_hash(&fb3),
+        ui::fb::fb_get(&fb3, 0, 0),
+        ui::fb::fb_get(&fb3, 1, 0),
+        ui::fb::fb_get(&fb3, 5, 4),
+        ui::fb::fb_get(&fb3, 4, 5),
+    );
+
+    // Scene 4: clip rectangle.
+    let mut fb4 = ui::fb::fb_new(16, 16);
+    ui::fb::fb_clear(&mut fb4, ui::fb::rgb(10, 10, 10));
+    ui::fb::fb_set_clip(&mut fb4, 4, 4, 8, 8);
+    ui::fb::fb_fill_rect(&mut fb4, 0, 0, 16, 16, ui::fb::rgb(200, 200, 200));
+    ui::fb::fb_reset_clip(&mut fb4);
+    ui::fb::fb_set(&mut fb4, 0, 0, ui::fb::rgb(1, 2, 3));
+    println!(
+        "scene4 hash {} in {} out {} corner {}",
+        ui::fb::fb_hash(&fb4),
+        ui::fb::fb_get(&fb4, 5, 5),
+        ui::fb::fb_get(&fb4, 2, 2),
+        ui::fb::fb_get(&fb4, 0, 0),
+    );
+}

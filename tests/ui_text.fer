@@ -1,0 +1,46 @@
+// ui_text — font/text fixture (docs/design/V4.3.md §4, §13.1).
+// Probe package depends on packages/ui; run by tests/ui_e2e.rs.
+
+fn main() {
+    let font = ui::font::font_default();
+    println!("font bytes {}", font.data.len());
+    println!(
+        "width {} {} height {} {}",
+        ui::font::text_width("Ferra", 1),
+        ui::font::text_width("Ferra", 2),
+        ui::font::text_height(1),
+        ui::font::text_height(2),
+    );
+
+    let mut fb = ui::fb::fb_new(96, 32);
+    ui::fb::fb_clear(&mut fb, ui::fb::rgb(14, 26, 43));
+    ui::font::fb_text(&mut fb, &font, 2, 2, "Ferra UI 123", ui::fb::rgb(255, 255, 255), 1);
+    ui::font::fb_text(&mut fb, &font, 2, 12, "Ferra", ui::fb::rgb(200, 90, 46), 2);
+    println!("text hash {}", ui::fb::fb_hash(&fb));
+
+    // Background variant + non-ASCII bytes draw as '?'.
+    let mut fb2 = ui::fb::fb_new(64, 16);
+    ui::fb::fb_clear(&mut fb2, ui::fb::rgb(0, 0, 0));
+    ui::font::fb_text_bg(
+        &mut fb2,
+        &font,
+        0,
+        0,
+        "AéB",
+        ui::fb::rgb(255, 255, 255),
+        ui::fb::rgb(46, 74, 104),
+        1,
+    );
+    println!(
+        "textbg hash {} width {}",
+        ui::fb::fb_hash(&fb2),
+        ui::font::text_width("AéB", 1),
+    );
+
+    // Partly off-screen text clips.
+    let mut fb3 = ui::fb::fb_new(32, 16);
+    ui::fb::fb_clear(&mut fb3, ui::fb::rgb(0, 0, 0));
+    ui::font::fb_text(&mut fb3, &font, 0 - 10, 4, "Ferra", ui::fb::rgb(255, 255, 255), 1);
+    ui::font::fb_text(&mut fb3, &font, 28, 4, "Ferra", ui::fb::rgb(255, 255, 255), 1);
+    println!("clip hash {}", ui::fb::fb_hash(&fb3));
+}

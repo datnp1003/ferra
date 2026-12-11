@@ -1,0 +1,208 @@
+// docs/design/V4.2.md §4.8: P-384 / P-521 test vectors —
+// NIST curves (FIPS 186-4) with openssl as oracle: the
+// keys, shared secrets and signatures below were generated
+// with openssl 3.0.13. Every check prints `name OK` or
+// `name MISMATCH ...`. Expected stdout is asserted exactly
+// by tests/crypto_e2e.rs.
+fn hexv(s: &str) -> Vec<u8> {
+    match crypto::from_hex(s) {
+        Ok(v) => return v,
+        Err(e) => {
+            println!("hex err {}", e);
+            let empty: Vec<u8> = Vec::new();
+            return empty;
+        },
+    }
+}
+
+fn main() {
+    // ---- P-384 ----
+    // Generator (from openssl ecparam -param_enc explicit).
+    let g384 = hexv(
+        "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+    );
+    // base_mult(1) == G.
+    let one48 = hexv(
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001",
+    );
+    match crypto::p384_base_mult(&one48) {
+        Ok(v) => {
+            if crypto::to_hex(
+                &v,
+            ) == "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f" {
+                println!("p384_base_mult 1 OK");
+            } else {
+                println!("p384_base_mult 1 MISMATCH got {}", crypto::to_hex(&v));
+            }
+        },
+        Err(e) => println!("p384_base_mult 1 err {}", e),
+    }
+    // base_mult(0) and base_mult(n) are rejected.
+    let zero48 = hexv(
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    );
+    match crypto::p384_base_mult(&zero48) {
+        Ok(_) => println!("p384_base_mult 0 UNEXPECTED OK"),
+        Err(e) => println!("p384_base_mult 0 err {}", e),
+    }
+    let n384 = hexv(
+        "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+    );
+    match crypto::p384_base_mult(&n384) {
+        Ok(_) => println!("p384_base_mult n UNEXPECTED OK"),
+        Err(e) => println!("p384_base_mult n err {}", e),
+    }
+    // ECDH (openssl pkeyutl -derive): priv_a x pub_b.
+    let priv_a384 = hexv(
+        "1d97211e8e598aae89071d483fe44e943d296ab01408056d0fc8c4be5dedd7baf95cf8de187bb3944e142e12a51595e9",
+    );
+    let pub_b384 = hexv(
+        "04a6ef32caa182d23f74ca37d9b2f381bbdb61515c0120868ce9a2063c29da0b7dcd1b5493e64bb6b263b15d031b26e3dead89489ff85235ea734f7ea0a09e84e36aa730c70fd2686a8db37bbeaf7e17d51a63ca8bbd0ddff88d4954d2e8c6ef37",
+    );
+    let shared384 = "928cf73b13f5478f810abbb87e2de8c34647dbdc3cd6bcb20630395577c2a6c4672ab4cb78c42c9e20aec98e41c943b4";
+    match crypto::p384_ecdh(&priv_a384, &pub_b384) {
+        Ok(v) => {
+            if crypto::to_hex(&v) == shared384 {
+                println!("p384_ecdh OK");
+            } else {
+                println!("p384_ecdh MISMATCH got {}", crypto::to_hex(&v));
+            }
+        },
+        Err(e) => println!("p384_ecdh err {}", e),
+    }
+    // ECDH is symmetric: priv_b x pub_a gives the same secret.
+    let priv_b384 = hexv(
+        "2f60afc19c2ddb9498b01fa02d06080c7752a63733bd462717ab8ef3b33de1aee73d396f5013069a58ea7d0d13ff8315",
+    );
+    let pub_a384 = hexv(
+        "04ca433661537012cea0692981cf8eca77a2ed260c5c471a483a314f2f5d8ef3a147a061d3ea29187cbf99d3d4bebd4b040cfdbf3a8b90421e6c4693c77d3db999efea35af6c55e93e8c834f6c80ef3f8cd6432670217ce12626066b31f1f87921",
+    );
+    match crypto::p384_ecdh(&priv_b384, &pub_a384) {
+        Ok(v) => {
+            if crypto::to_hex(&v) == shared384 {
+                println!("p384_ecdh sym OK");
+            } else {
+                println!("p384_ecdh sym MISMATCH got {}", crypto::to_hex(&v));
+            }
+        },
+        Err(e) => println!("p384_ecdh sym err {}", e),
+    }
+    // A point not on the curve is rejected.
+    let mut bad_point: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < g384.len() {
+        bad_point.push(g384[i]);
+        i = i + 1;
+    }
+    bad_point[50] = bad_point[50] ^ 1;
+    match crypto::p384_ecdh(&priv_a384, &bad_point) {
+        Ok(_) => println!("p384_ecdh bad point UNEXPECTED OK"),
+        Err(e) => println!("p384_ecdh bad point err {}", e),
+    }
+    // ECDSA verify (openssl dgst -sha384 -sign over
+    // "hello ferra p384"; signature DER-decoded to r||s).
+    let hash384 = hexv(
+        "c65941086c665527b13b5cddb2915b5c4c65f4a84813e99dbc8386c3f58c62b5fbc31c1d5ea4d2001b80cea00f417253",
+    );
+    let sig384 = hexv(
+        "d2844974d7f2d07b5db3626a058399c10d9cba22dc5383605c3c2840cd0d550f6777c26d71caa0cde96d11aa1b18b5fea61c8a438b3d843ad1b4b15c36000265ccbcfbd551787058ccb2d82b41e0cae79d53c15750fbe5e6f5b23bb568d770e3",
+    );
+    if crypto::ecdsa_p384_verify(&pub_a384, &hash384, &sig384) {
+        println!("ecdsa_p384_verify openssl OK");
+    } else {
+        println!("ecdsa_p384_verify openssl MISMATCH");
+    }
+    // Tampered signature fails.
+    let mut bad_sig: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < sig384.len() {
+        bad_sig.push(sig384[i]);
+        i = i + 1;
+    }
+    bad_sig[10] = bad_sig[10] ^ 1;
+    if !crypto::ecdsa_p384_verify(&pub_a384, &hash384, &bad_sig) {
+        println!("ecdsa_p384_verify tampered OK");
+    } else {
+        println!("ecdsa_p384_verify tampered UNEXPECTED OK");
+    }
+    // Sign and self-verify.
+    match crypto::ecdsa_p384_sign(&priv_a384, &hash384) {
+        Ok(sig) => {
+            if sig.len() == 96 && crypto::ecdsa_p384_verify(&pub_a384, &hash384, &sig) {
+                println!("ecdsa_p384_sign self-verify OK");
+            } else {
+                println!("ecdsa_p384_sign MISMATCH len {}", sig.len());
+            }
+        },
+        Err(e) => println!("ecdsa_p384_sign err {}", e),
+    }
+
+    // ---- P-521 ----
+    let one66 = hexv(
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001",
+    );
+    match crypto::p521_base_mult(&one66) {
+        Ok(v) => {
+            if crypto::to_hex(
+                &v,
+            ) == "0400c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650" {
+                println!("p521_base_mult 1 OK");
+            } else {
+                println!("p521_base_mult 1 MISMATCH got {}", crypto::to_hex(&v));
+            }
+        },
+        Err(e) => println!("p521_base_mult 1 err {}", e),
+    }
+    let zero66 = hexv(
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    );
+    match crypto::p521_base_mult(&zero66) {
+        Ok(_) => println!("p521_base_mult 0 UNEXPECTED OK"),
+        Err(e) => println!("p521_base_mult 0 err {}", e),
+    }
+    // ECDH (openssl pkeyutl -derive): priv_a x pub_b.
+    let priv_a521 = hexv(
+        "004657b893f8d9cba23c0a40fb6ebc2c6361890003e574206ceab0208faa74ac1402519cd5d8e652faff8b36e81eb6f47c304d4248836b60f9b61d2679ad41a270c3",
+    );
+    let pub_b521 = hexv(
+        "0401ce66a53329b326610bed7e128e7acf7a2203874d30d972f364790d87bdee6116e0c48397f6673a78198e3502b618304488088fcec3eb3ee737fc82d4e8b6f7456301d2f72d26278ce50e34351d30ab42360649c015a72a0712591750f1df7575c90af8661aaefa41bf10d85a4e1b6b2000b41f846f867b9a6c4f57654b687e2b6e54cf",
+    );
+    let shared521 = "00b2d296e67aa1ffde41d4647285a36a57847ec3ae0cd3ddbf12d949c1b2dc8dcb5479799f802056df1ba4682ada146f2a7fbe115a9aaaebcfdff4085b2327b5e629";
+    match crypto::p521_ecdh(&priv_a521, &pub_b521) {
+        Ok(v) => {
+            if crypto::to_hex(&v) == shared521 {
+                println!("p521_ecdh OK");
+            } else {
+                println!("p521_ecdh MISMATCH got {}", crypto::to_hex(&v));
+            }
+        },
+        Err(e) => println!("p521_ecdh err {}", e),
+    }
+    // ECDSA verify (openssl dgst -sha512 -sign over
+    // "hello ferra p521"; signature DER-decoded to r||s).
+    let pub_a521 = hexv(
+        "04012a63ac80e85848cf93b56d3f9fc47eba75537f3e902731cabbd6abcb8e3f17add30325b06acc615340c8ca08ba987f0b382a48e71f37c1b89f4aeb269b08f2ebd30061ee7ac87158b26f4d68fae19843519f64bff6c58f3cee0ebb66cfa41dc5b481591b83f75ee9beed2853f6faeb44503ca458004f5d2e9e25c5799d07268a8e2955",
+    );
+    let hash521 = hexv(
+        "a9ce2cd8327396f3a424e41d6c4ad3631218e71b94f7e1b19acf0294d1082f8742ab7d583b73cf6884f685f72917fdc0e815134403fed36f33be4afd89e0c329",
+    );
+    let sig521 = hexv(
+        "01a2ed943414fe306cd3d034386c2a1184cd11aa26e9509396fb529c852db70f0afcae12ff36083a07ce88ada6c84db705a9f6bcbb1cbabf2ac8d857816ac82fb26b01c2d39cb31ad93c14b145268195aca055c0b1327cb43483eb4c3ff512c68af5c9157bcdca1fff8f6acec1098539d3382da7be224e9b71ad3c8ac6143959690417b8",
+    );
+    if crypto::ecdsa_p521_verify(&pub_a521, &hash521, &sig521) {
+        println!("ecdsa_p521_verify openssl OK");
+    } else {
+        println!("ecdsa_p521_verify openssl MISMATCH");
+    }
+    // Sign and self-verify.
+    match crypto::ecdsa_p521_sign(&priv_a521, &hash521) {
+        Ok(sig) => {
+            if sig.len() == 132 && crypto::ecdsa_p521_verify(&pub_a521, &hash521, &sig) {
+                println!("ecdsa_p521_sign self-verify OK");
+            } else {
+                println!("ecdsa_p521_sign MISMATCH len {}", sig.len());
+            }
+        },
+        Err(e) => println!("ecdsa_p521_sign err {}", e),
+    }
+}
