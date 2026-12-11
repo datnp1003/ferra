@@ -956,7 +956,7 @@ fn tls_server_answers_s_client_group(
 ) {
     // openssl s_client against the Ferra server, forced to
     // the named group: the server must do ECDHE on that
-    // group (Server Temp Key line) and the chain must
+    // group (Server/Peer Temp Key line) and the chain must
     // verify (return code 0).
     let dir = temp_dir(&format!("sclient-{tag}"));
     let certs = copy_certs(&dir);
@@ -984,8 +984,11 @@ fn tls_server_answers_s_client_group(
     );
     let (out, _err, _code) = wait_child(sclient, 30, "openssl s_client");
     let (sout, _serr, _scode) = wait_child(server, 10, "tls server");
+    // OpenSSL < 3.5 prints "Server Temp Key", 3.5+ prints
+    // "Peer Temp Key" for the same negotiated group.
+    let temp = format!("Temp Key: ECDH, {temp_label}");
     assert!(
-        out.contains(&format!("Server Temp Key: ECDH, {temp_label}")),
+        out.contains(&format!("Server {temp}")) || out.contains(&format!("Peer {temp}")),
         "s_client output: {out:?}"
     );
     assert!(

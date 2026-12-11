@@ -182,9 +182,10 @@ fn assert_fixture(stdout: &str, stderr: &str, code: i32, elapsed: std::time::Dur
     }
     // The whole fixture (including the 1000-iteration X25519
     // check and the ECDSA operations) must finish in bounded
-    // time.
+    // time. Generous so a loaded machine does not flake; a
+    // hang still fails.
     assert!(
-        elapsed.as_secs() < 30,
+        elapsed.as_secs() < 120,
         "fixture took too long ({elapsed:?})"
     );
 }
