@@ -1,0 +1,8 @@
+fn main() {
+    let a = - -5;
+    let b = ! !true;
+    let c = - - -x;
+    let d = * *p;
+    let e = a - -b;
+    let f = & &x;
+}

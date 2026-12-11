@@ -72,6 +72,7 @@ const ARM64_MAC_IMPORTS: &[&str] = &[
     "pthread_join",
     "pthread_mutex_init",
     "pthread_mutex_lock",
+    "pthread_mutex_trylock",
     "pthread_mutex_unlock",
     "read",
     "write",

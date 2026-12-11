@@ -1,9 +1,9 @@
 {
   "tool": "ferra benchmark pack v1",
-  "date_utc": "2026-12-09T15:05:49+00:00",
-  "commit": "f79a0757ca65958ef6702accc982a4b8a66e1606",
-  "binary": "/home/hatch/workspace/work/ferra-lang/release/ferra-2.0.0-linux-x86_64",
-  "binary_sha256": "868692f82dec848566fb05e02fdd4c5adbc8476c813b286633bd64c7472d528f",
+  "date_utc": "2026-12-10T22:11:54+00:00",
+  "commit": "f48f4fa9a9cb95bc05eeac9c5d5fcf5d6a864cd6",
+  "binary": "/home/hatch/workspace/work/ferra-lang/target/release/ferra",
+  "binary_sha256": "02f4c925b7bad35e62cc18e172e7291b9145ddc516b758afe03c8b57c295b45a",
   "machine": {
     "os": "Linux 7.0.0-56-generic",
     "arch": "x86_64",
@@ -16,38 +16,38 @@
       "name": "cli_startup_version",
       "samples": 20,
       "unit": "ms",
-      "p50": 1.557,
-      "min": 1.305,
-      "max": 2.952,
-      "mean": 1.612
+      "p50": 1.317,
+      "min": 1.161,
+      "max": 2.533,
+      "mean": 1.434
     },
     {
       "name": "tiny_build_hello",
       "samples": 8,
       "unit": "ms",
-      "p50": 4.079,
-      "min": 3.232,
-      "max": 4.81,
-      "mean": 4.038
+      "p50": 3.557,
+      "min": 3.366,
+      "max": 5.756,
+      "mean": 3.811
     },
     {
       "name": "runtime_fib30",
       "samples": 12,
       "unit": "ms",
-      "p50": 12.372,
-      "min": 12.001,
-      "max": 15.266,
-      "mean": 12.854,
+      "p50": 11.959,
+      "min": 11.735,
+      "max": 12.199,
+      "mean": 11.946,
       "expected_output": "832040"
     },
     {
       "name": "runtime_wc_1mb",
       "samples": 12,
       "unit": "ms",
-      "p50": 11.131,
-      "min": 10.376,
-      "max": 16.28,
-      "mean": 11.861,
+      "p50": 10.635,
+      "min": 10.359,
+      "max": 11.558,
+      "mean": 10.743,
       "fixture_bytes": 968000,
       "expected_output": "22000 198000 968000"
     },
@@ -55,23 +55,23 @@
       "name": "test_driver_check",
       "samples": 1,
       "unit": "s",
-      "p50": 0.37,
-      "min": 0.37,
-      "max": 0.37,
-      "mean": 0.37,
-      "max_rss_mb": 69.2,
-      "items": 1201
+      "p50": 0.8,
+      "min": 0.8,
+      "max": 0.8,
+      "mean": 0.8,
+      "max_rss_mb": 133.3,
+      "items": 1898
     },
     {
       "name": "cargo_test",
       "samples": 1,
       "unit": "s",
-      "p50": 34.87,
-      "min": 34.87,
-      "max": 34.87,
-      "mean": 34.87,
-      "tests_passed": 326,
-      "dir": "/home/hatch/workspace/tmp-ferra-bench-clean"
+      "p50": 46.14,
+      "min": 46.14,
+      "max": 46.14,
+      "mean": 46.14,
+      "tests_passed": 518,
+      "dir": "/home/hatch/workspace/work/ferra-lang"
     }
   ],
   "gates": {

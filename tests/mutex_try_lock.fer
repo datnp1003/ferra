@@ -1,0 +1,61 @@
+// v3.2: try_lock / is_poisoned.
+// try_lock on a free mutex -> Some; try_lock while a
+// guard is live in another thread (the holder sleeps
+// 200 ms holding it — sleep makes this deterministic
+// without a spin) -> None; after the holder exits,
+// try_lock -> Some again. is_poisoned() is false
+// throughout (no path can poison a mutex in v3.2 — see
+// docs/design/V3.2.md §5.2).
+// Expected stdout: `1`, `0`, `1`, `0` (one line each).
+fn holder(m: Mutex<i32>) -> i32 {
+    let g = m.lock();
+    *g = 5;
+    std::thread::sleep(200);
+    return 0;
+}
+
+fn main() {
+    let m = Mutex::new(0);
+    {
+        let g = m.try_lock();
+        match g {
+            Some(_) => {
+                println!("1");
+            }
+            None => {
+                println!("0");
+            },
+        }
+    }
+    let h = std::thread::spawn(holder, m);
+    std::thread::sleep(50);
+    {
+        let g = m.try_lock();
+        match g {
+            Some(_) => {
+                println!("1");
+            }
+            None => {
+                println!("0");
+            },
+        }
+    }
+    h.join();
+    {
+        let g = m.try_lock();
+        match g {
+            Some(_) => {
+                println!("1");
+            }
+            None => {
+                println!("0");
+            },
+        }
+    }
+    let p = if m.is_poisoned() {
+        1
+    } else {
+        0
+    };
+    println!("{}", p);
+}

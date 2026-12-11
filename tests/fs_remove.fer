@@ -1,0 +1,62 @@
+// v3.4 (docs/design/V3.4.md §7): the two new std functions —
+// `std::fs::remove_file` and `std::fs::remove_dir`. Takes the
+// output directory as `args[1]` so the test stays hermetic.
+fn main() {
+    let args = std::env::args();
+    let base = &args[1];
+    // A file and a directory to remove.
+    let f = format!("{}/gone.txt", base);
+    match std::fs::write(&f, "hi") {
+        Ok(()) => {},
+        Err(e) => println!("write err: {}", e),
+    }
+    let d = format!("{}/gone-dir", base);
+    match std::fs::create_dir_all(&d) {
+        Ok(()) => {},
+        Err(e) => println!("mkdir err: {}", e),
+    }
+    // Remove the file: Ok, and a second remove is Err.
+    match std::fs::remove_file(&f) {
+        Ok(()) => println!("rm file ok"),
+        Err(e) => println!("rm file err: {}", e),
+    }
+    match std::fs::remove_file(&f) {
+        Ok(()) => println!("rm file again unexpectedly ok"),
+        Err(e) => println!("rm file again err: {}", e),
+    }
+    // Remove the directory: Ok, and a second remove is Err.
+    match std::fs::remove_dir(&d) {
+        Ok(()) => println!("rmdir ok"),
+        Err(e) => println!("rmdir err: {}", e),
+    }
+    match std::fs::remove_dir(&d) {
+        Ok(()) => println!("rmdir again unexpectedly ok"),
+        Err(e) => println!("rmdir again err: {}", e),
+    }
+    // Removing a missing path is Err, not a panic.
+    let nope = format!("{}/nope.txt", base);
+    match std::fs::remove_file(&nope) {
+        Ok(()) => println!("rm missing unexpectedly ok"),
+        Err(e) => println!("rm missing err: {}", e),
+    }
+    // Removing a non-empty directory is Err.
+    let sub = format!("{}/full", base);
+    match std::fs::create_dir_all(&sub) {
+        Ok(()) => {},
+        Err(e) => println!("mkdir err: {}", e),
+    }
+    let inner = format!("{}/full/inner.txt", base);
+    match std::fs::write(&inner, "x") {
+        Ok(()) => {},
+        Err(e) => println!("write err: {}", e),
+    }
+    match std::fs::remove_dir(&sub) {
+        Ok(()) => println!("rmdir non-empty unexpectedly ok"),
+        Err(e) => println!("rmdir non-empty err: {}", e),
+    }
+    // Removing a directory with remove_file is Err.
+    match std::fs::remove_file(&sub) {
+        Ok(()) => println!("rm file on dir unexpectedly ok"),
+        Err(e) => println!("rm file on dir err: {}", e),
+    }
+}

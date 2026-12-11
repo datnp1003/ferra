@@ -1,0 +1,34 @@
+// docs/design/V4.2.md §1.5: `std::fs::read_bytes` — write a binary
+// blob (including 0 and 255, which `read_to_string` cannot carry),
+// read it back byte-for-byte, then read a missing file (fails with
+// "cannot open file"). Expected stdout:
+// `6\n0 1 2 255 254 65 \ncannot open file`.
+fn main() {
+    let data: Vec<u8> = vec![0u8, 1u8, 2u8, 255u8, 254u8, 65u8];
+    match std::fs::write_bytes("/tmp/ferra_read_bytes_tmp.bin", &data) {
+        Ok(()) => {},
+        Err(e) => {
+            println!("write err {}", e);
+            return;
+        },
+    }
+    let back = match std::fs::read_bytes("/tmp/ferra_read_bytes_tmp.bin") {
+        Ok(b) => b,
+        Err(e) => {
+            println!("read err {}", e);
+            return;
+        },
+    };
+    println!("{}", back.len());
+    let mut i = 0;
+    while i < back.len() {
+        print!("{} ", back[i]);
+        i = i + 1;
+    }
+    println!("");
+    let _ = std::fs::remove_file("/tmp/ferra_read_bytes_tmp.bin");
+    match std::fs::read_bytes("/tmp/ferra_no_such_file.bin") {
+        Ok(_) => println!("unexpected ok"),
+        Err(e) => println!("{}", e),
+    }
+}

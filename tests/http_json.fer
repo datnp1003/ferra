@@ -74,13 +74,43 @@ fn main() {
         Some(v) => println!("s:{}", v),
         None => println!("none"),
     }
-    // \u0041 decodes to 'A'; \u00e9 (>= 128) is None.
+    // \u0041 decodes to 'A'; \u00e9 (>= 128) decodes too —
+    // the full parser handles non-ASCII (the v1 flat scanner
+    // returned None here).
     match http::json_get_string("{\"u\":\"\\u0041\"}", "u") {
         Some(v) => println!("s:{}", v),
         None => println!("none"),
     }
     match http::json_get_string("{\"u\":\"\\u00e9\"}", "u") {
         Some(v) => println!("s:{}", v),
+        None => println!("none"),
+    }
+    // Behaviour change 1 (V4.2.md §7): a string value that
+    // merely *contains* "count" no longer matches — the old
+    // scanner matched inside string literals and returned
+    // None here; the parser returns the real field.
+    match http::json_get_int("{\"note\":\"the \\\"count\\\" is here\",\"count\":42}", "count") {
+        Some(v) => println!("i:{}", v),
+        None => println!("none"),
+    }
+    // Behaviour change 2 (V4.2.md §7): duplicate keys return
+    // the *last* value, not the first.
+    match http::json_get_int("{\"a\":1,\"a\":2}", "a") {
+        Some(v) => println!("i:{}", v),
+        None => println!("none"),
+    }
+    match http::json_get_string("{\"a\":\"x\",\"a\":\"y\"}", "a") {
+        Some(v) => println!("s:{}", v),
+        None => println!("none"),
+    }
+    // A float is not an integer: type mismatch is None.
+    match http::json_get_int("{\"f\":2.5}", "f") {
+        Some(v) => println!("i:{}", v),
+        None => println!("none"),
+    }
+    // An integer outside i32 range is None.
+    match http::json_get_int("{\"big\":3000000000}", "big") {
+        Some(v) => println!("i:{}", v),
         None => println!("none"),
     }
 }

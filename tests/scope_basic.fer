@@ -1,0 +1,22 @@
+// v3.2: scoped threads — scope(count_chars, &text) -> 5;
+// scope(bump, &mut total) -> total == 1; the borrowed
+// values are usable again afterwards.
+// Expected stdout: `5`, `1`, `hello` (one line each).
+fn count_chars(s: &String) -> i32 {
+    return s.len();
+}
+
+fn bump(x: &mut i32) -> i32 {
+    *x += 1;
+    return 0;
+}
+
+fn main() {
+    let text = String::from("hello");
+    let n = std::thread::scope(count_chars, &text);
+    println!("{}", n);
+    let mut total = 0;
+    std::thread::scope(bump, &mut total);
+    println!("{}", total);
+    println!("{}", text);
+}

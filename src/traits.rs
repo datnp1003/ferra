@@ -47,6 +47,9 @@ pub fn ty_to_ast(ty: &Ty) -> Option<Type> {
             }
             Some(Type::Named(name.clone(), ast_args))
         }
+        // v4.0: a `dyn Trait` value's impl target is the trait
+        // object itself (used by the `dyn` coercion check).
+        Ty::Dyn(name) => Some(Type::Dyn(name.clone())),
         // References are stripped by the caller; anything else has
         // no trait impl target.
         _ => None,

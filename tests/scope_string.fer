@@ -1,0 +1,31 @@
+// v3.2: scoped threads over a &Vec<i32> (sum) and a
+// &Mutex<i32> (lock + read) without moving either.
+// NOTE: `lock()` does not autoref through `&Mutex`, so
+// the reader dereferences explicitly: `(*m).lock()`.
+// Expected stdout: `10`, `4`, `42`, `42` (one line each).
+fn sum_vec(v: &Vec<i32>) -> i32 {
+    let mut s = 0;
+    let mut i = 0;
+    while i < v.len() {
+        s += v[i];
+        i += 1;
+    }
+    return s;
+}
+
+fn read_mutex(m: &Mutex<i32>) -> i32 {
+    let g = (*m).lock();
+    return *g;
+}
+
+fn main() {
+    let v = vec![1, 2, 3, 4];
+    let s = std::thread::scope(sum_vec, &v);
+    println!("{}", s);
+    println!("{}", v.len());
+    let m = Mutex::new(42);
+    let x = std::thread::scope(read_mutex, &m);
+    println!("{}", x);
+    let g = m.lock();
+    println!("{}", *g);
+}

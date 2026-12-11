@@ -1,0 +1,33 @@
+// v4.0: default trait method bodies (§4) — the `Greet`
+// example. `i32` inherits `greet` from the default body;
+// `String` overrides it.
+// Expected stdout: `hello, 42`, `hi, 7` (one per line).
+trait Greet {
+    fn name(&self) -> String;
+    fn greet(&self) -> String {
+        return format!("hello, {}", self.name());
+    }
+}
+
+impl Greet for i32 {
+    fn name(&self) -> String {
+        return self.to_string();
+    }
+    // `greet` is inherited from the default body.
+}
+
+impl Greet for String {
+    fn name(&self) -> String {
+        return self.clone();
+    }
+    fn greet(&self) -> String {
+        return format!("hi, {}", self.name());
+    }
+}
+
+fn main() {
+    let a = 42;
+    println!("{}", a.greet());
+    let s = String::from("7");
+    println!("{}", s.greet());
+}

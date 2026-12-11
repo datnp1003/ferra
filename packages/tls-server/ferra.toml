@@ -1,0 +1,7 @@
+[package]
+name = "tls-server"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+tls = { path = "../tls" }

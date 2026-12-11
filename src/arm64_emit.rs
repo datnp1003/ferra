@@ -50,7 +50,7 @@ pub const MAC64_TEXT_VADDR: u64 = 0x1_0000_0000;
 /// File offset of `__text` in the provisional layout.
 pub const MAC64_TEXT_OFF: u64 = 0x4000;
 
-/// The 21 libSystem imports, in the same order as `MAC64_IMPORTS` in
+/// The 22 libSystem imports, in the same order as `MAC64_IMPORTS` in
 /// `src/elf.rs`. The list holds bare names (no leading underscore); the
 /// Mach-O writer adds the underscore.
 pub const MAC64_IMPORTS: &[&str] = &[
@@ -72,6 +72,7 @@ pub const MAC64_IMPORTS: &[&str] = &[
     "pthread_join",
     "pthread_mutex_init",
     "pthread_mutex_lock",
+    "pthread_mutex_trylock",
     "pthread_mutex_unlock",
     "read",
     "write",
@@ -751,6 +752,11 @@ impl Arm64Emitter {
             (".Lferra_oom", b"error: out of memory\n".as_slice()),
             (".Lferra_chan_closed", b"error: channel closed\n".as_slice()),
             (".Lferra_chan_cap", b"error: channel capacity must be > 0\n".as_slice()),
+            // v3.2: `Mutex` poisoning (see docs/design/V3.2.md §5.2).
+            (
+                ".Lferra_mutex_poisoned",
+                b"error: mutex is poisoned\n".as_slice(),
+            ),
         ] {
             let off = push_aligned(&mut rodata, bytes);
             data.insert(label.to_string(), off);
@@ -763,6 +769,10 @@ impl Arm64Emitter {
             (".Lferra_mkdir_err", b"cannot create directory".as_slice()),
             (".Lferra_readdir_err", b"cannot read directory".as_slice()),
             (".Lferra_getcwd_err", b"cannot get current directory".as_slice()),
+            // v3.4 (docs/design/V3.4.md §7): `remove_file` / `remove_dir`.
+            (".Lferra_notfound_err", b"file not found".as_slice()),
+            (".Lferra_remove_err", b"cannot remove file".as_slice()),
+            (".Lferra_rmdir_err", b"cannot remove directory".as_slice()),
             (".Lferra_stdin_eof", b"end of input".as_slice()),
             (".Lferra_stdin_read_err", b"cannot read stdin".as_slice()),
             (".Lferra_stdin_size_err", b"input too large".as_slice()),
@@ -783,6 +793,23 @@ impl Arm64Emitter {
         }
         while rodata.len() % 8 != 0 {
             rodata.push(0);
+        }
+        // v4.0: `dyn Trait` vtables (§8.2) — one zeroed region per
+        // (trait, concrete type) pair, `[kind, drop, method_0, ...]`,
+        // 8 bytes per slot, filled by `ferra_dyn_vtables_init` at
+        // startup (rodata holds no relocations). Before the
+        // writable-quad tail, which the structural tests assert is
+        // the rodata tail in order.
+        for (tr, concrete, _kind, fns) in &prog.dyn_vtables {
+            while rodata.len() % 8 != 0 {
+                rodata.push(0);
+            }
+            let label = format!(
+                "__vtable_{tr}_{}",
+                crate::ast::type_mangle(concrete)
+            );
+            data.insert(label, rodata.len());
+            rodata.extend_from_slice(&vec![0u8; 8 * (fns.len() + 1)]);
         }
         let mut quads = Vec::new();
         for name in MAC64_DATA_QUADS {
@@ -1096,6 +1123,21 @@ impl Arm64Emitter {
                 self.lea_code(X0, name)?;
                 self.store_slot(X0, *dest)?;
             }
+            IrInstr::VTableAddr {
+                dest,
+                trait_name,
+                concrete,
+            } => {
+                // v4.0: address of the vtable for the (trait,
+                // concrete type) pair (§8.2) — a rodata symbol
+                // filled by `ferra_dyn_vtables_init` at startup.
+                let label = format!(
+                    "__vtable_{trait_name}_{}",
+                    crate::ast::type_mangle(concrete)
+                );
+                self.lea_data(X0, &label)?;
+                self.store_slot(X0, *dest)?;
+            }
             IrInstr::StrFrom { dest, src } => {
                 self.load_slot(X0, *src)?;
                 self.bl_code("ferra_string_from")?;
@@ -1267,6 +1309,9 @@ impl Arm64Emitter {
                     DropKind::MutexGuard => self.bl_code("ferra_mutex_unlock")?,
                     DropKind::Sender => self.bl_code("ferra_channel_sender_drop")?,
                     DropKind::Receiver => self.bl_code("ferra_channel_receiver_drop")?,
+                    // v4.0: a trait object drops via its vtable
+                    // (the drop function, then freeing the box).
+                    DropKind::Dyn => self.bl_code("ferra_dyn_drop")?,
                     DropKind::NetSocket => {
                         return Err(
                             "arm64: std::net is not supported on macOS aarch64".to_string()
@@ -1277,6 +1322,21 @@ impl Arm64Emitter {
             }
             IrInstr::Call { dest, name, args } => {
                 self.emit_call(prog, name, args)?;
+                if let Some(d) = dest {
+                    self.store_slot(X0, *d)?;
+                }
+            }
+            IrInstr::DynCall {
+                dest,
+                fn_ptr,
+                args,
+            } => {
+                // v4.0: an indirect call through a function
+                // pointer (`dyn Trait` dispatch, §8.2) — the same
+                // argument passing as `emit_call`, but the target
+                // comes from a temp, loaded into x9 after the
+                // arguments are placed (`blr x9`).
+                self.emit_dyn_call(*fn_ptr, args)?;
                 if let Some(d) = dest {
                     self.store_slot(X0, *d)?;
                 }
@@ -1539,6 +1599,39 @@ impl Arm64Emitter {
         }
         Ok(())
     }
+
+    /// v4.0: an indirect call through the function pointer in
+    /// the `fn_ptr` temp (`dyn Trait` dispatch, §8.2) — the same
+    /// argument passing and stack discipline as `emit_call`, but
+    /// the target is loaded into x9 after the arguments are
+    /// placed (`blr x9`). x9 is a caller-saved scratch register,
+    /// never an argument register (x0–x7) or the out-pointer
+    /// register (x8). A trait method never returns a struct /
+    /// tuple, so there is no out-pointer case here.
+    fn emit_dyn_call(
+        &mut self,
+        fn_ptr: Temp,
+        args: &[Temp],
+    ) -> Result<(), String> {
+        let n_stack = args.len().saturating_sub(8);
+        let total = (n_stack * 8).next_multiple_of(16);
+        if total > 0 {
+            self.sub_sp(total)?;
+        }
+        for (j, arg) in args.iter().skip(8).enumerate() {
+            self.load_slot(X10, *arg)?;
+            self.enc.str_uoff(MemSize::X64, X10, SP, (j * 8) as u32)?;
+        }
+        for (i, arg) in args.iter().take(8).enumerate() {
+            self.load_slot(i as u8, *arg)?;
+        }
+        self.load_slot(X9, fn_ptr)?;
+        self.enc.blr(X9);
+        if total > 0 {
+            self.add_sp(total)?;
+        }
+        Ok(())
+    }
 }
 
 /// Whether the program uses `std::net` (Linux-only): any call to a
@@ -1558,6 +1651,35 @@ fn prog_uses_net(prog: &IrProgram) -> bool {
     })
 }
 
+/// v3.2: whether the program uses an x86-64-only runtime helper
+/// (see `ir_uses_v32_x86_only` in `main.rs`): atomics, `sleep` /
+/// `yield`, or `select`. The ARM64 emitter has no such helpers.
+fn prog_uses_v32_x86_only(prog: &IrProgram) -> bool {
+    prog.fns.iter().any(|f| {
+        f.instrs.iter().any(|i| match i {
+            IrInstr::Call { name, .. } => {
+                name.starts_with("ferra_atomic_")
+                    || name == "ferra_thread_sleep"
+                    || name == "ferra_thread_yield"
+                    || name == "ferra_channel_select2"
+            }
+            _ => false,
+        })
+    })
+}
+
+/// v4.0: whether the program uses `std::sync::Condvar` — any call
+/// to a `ferra_condvar_*` helper. The ARM64 emitter has no such
+/// helpers (docs/design/V4.0.md §6.4).
+fn prog_uses_condvar(prog: &IrProgram) -> bool {
+    prog.fns.iter().any(|f| {
+        f.instrs.iter().any(|i| match i {
+            IrInstr::Call { name, .. } => name.starts_with("ferra_condvar_"),
+            _ => false,
+        })
+    })
+}
+
 /// Emit a whole program: entry, all user functions, then the runtime
 /// helpers. Returns the code, rodata, symbols, imports and fixups;
 /// all fixups are resolved against the provisional layout and none
@@ -1566,13 +1688,29 @@ pub fn emit_arm64_program(prog: &IrProgram) -> Result<Arm64Output, String> {
     if prog_uses_net(prog) {
         return Err("arm64: std::net is not supported on macOS aarch64".to_string());
     }
+    // v3.2: atomics / sleep / yield / select have no ARM64 helpers yet.
+    if prog_uses_v32_x86_only(prog) {
+        return Err(
+            "arm64: atomics, std::thread::sleep / yield_now and std::sync::mpsc::select are not supported on macOS aarch64"
+                .to_string(),
+        );
+    }
+    // v4.0: `Condvar` has no ARM64 helper yet (docs/design/V4.0.md
+    // §6.4): the macOS `pthread_cond_*` runtime is x86-64-only in
+    // this milestone.
+    if prog_uses_condvar(prog) {
+        return Err(
+            "arm64: std::sync::Condvar is not supported on macOS aarch64"
+                .to_string(),
+        );
+    }
     let mut e = Arm64Emitter::new();
     let quads = e.build_rodata(prog);
-    e.emit_macos_entry()?;
+    e.emit_macos_entry(prog)?;
     for i in 0..prog.fns.len() {
         e.emit_fn(prog, i)?;
     }
-    e.emit_runtime()?;
+    e.emit_runtime(prog)?;
     let (stubs_vaddr, rodata_vaddr) = e.resolve_fixups()?;
     Ok(Arm64Output {
         code: e.enc.bytes().to_vec(),
@@ -1595,7 +1733,7 @@ impl Arm64Emitter {
 
     /// Emit every runtime helper, in the same order as the x86
     /// `emit_runtime` (minus the Linux-only `std::net` helpers).
-    fn emit_runtime(&mut self) -> Result<(), String> {
+    fn emit_runtime(&mut self, prog: &IrProgram) -> Result<(), String> {
         self.emit_alloc()?;
         self.emit_free()?;
         self.emit_realloc()?;
@@ -1642,16 +1780,24 @@ impl Arm64Emitter {
         self.emit_create_dir_all()?;
         self.emit_read_dir()?;
         self.emit_current_dir()?;
+        self.emit_remove_file()?;
+        self.emit_remove_dir()?;
         self.emit_read_stdin_line()?;
         self.emit_read_stdin_bytes()?;
         self.emit_mutex_new()?;
         self.emit_mutex_lock()?;
         self.emit_mutex_unlock()?;
+        self.emit_mutex_lock_poisoned()?;
+        self.emit_mutex_try_lock()?;
+        self.emit_mutex_is_poisoned()?;
         self.emit_thread_spawn()?;
         self.emit_thread_join()?;
         self.emit_channel_new()?;
         self.emit_channel_send()?;
         self.emit_channel_recv()?;
+        self.emit_channel_new_unbounded()?;
+        self.emit_channel_try_send()?;
+        self.emit_channel_try_recv()?;
         self.emit_channel_clone_sender()?;
         self.emit_channel_sender_drop()?;
         self.emit_channel_receiver_drop()?;
@@ -1679,6 +1825,18 @@ impl Arm64Emitter {
             ".Lferra_chan_cap",
             "error: channel capacity must be > 0\n".len(),
         )?;
+        // v3.2: `Mutex` poisoning (docs/design/V3.2.md §5.2).
+        self.emit_panic(
+            "ferra_panic_mutex_poisoned",
+            ".Lferra_mutex_poisoned",
+            "error: mutex is poisoned\n".len(),
+        )?;
+        // v4.0: `dyn Trait` (§8.2) — the vtable initializer (only
+        // when the program has vtables) and the drop helper.
+        if !prog.dyn_vtables.is_empty() {
+            self.emit_dyn_vtables_init(prog)?;
+        }
+        self.emit_dyn_drop()?;
         Ok(())
     }
 
@@ -3089,6 +3247,16 @@ impl Arm64Emitter {
         self.emit_err_only("ferra_current_dir", ".Lferra_getcwd_err")
     }
 
+    /// `ferra_remove_file` — `Err` on macOS.
+    fn emit_remove_file(&mut self) -> Result<(), String> {
+        self.emit_err_only("ferra_remove_file", ".Lferra_remove_err")
+    }
+
+    /// `ferra_remove_dir` — `Err` on macOS.
+    fn emit_remove_dir(&mut self) -> Result<(), String> {
+        self.emit_err_only("ferra_remove_dir", ".Lferra_rmdir_err")
+    }
+
     /// `ferra_read_stdin_line` — `Err` on macOS.
     fn emit_read_stdin_line(&mut self) -> Result<(), String> {
         self.emit_err_only("ferra_read_stdin_line", ".Lferra_stdin_read_err")
@@ -3102,15 +3270,16 @@ impl Arm64Emitter {
 
 impl Arm64Emitter {
     /// `ferra_mutex_new(value in x0) -> x0`: allocate a mutex box
-    /// `[lock:8][value:8]` where the lock word holds a pointer to
-    /// a 128-byte arena block holding an initialised
+    /// `[lock:8][value:8][poisoned:8]` (v3.2, the poisoned word at
+    /// offset 16) where the lock word holds a pointer to a
+    /// 128-byte arena block holding an initialised
     /// `pthread_mutex_t` (§4.5.3). Failure panics OOM.
     fn emit_mutex_new(&mut self) -> Result<(), String> {
         self.sym("ferra_mutex_new");
         self.push2(X19, X20)?;
         self.push2(X21, X22)?;
         self.mov_reg(X19, X0); // value
-        self.mov_imm(X0, 16);
+        self.mov_imm(X0, 24);
         self.bl_code("ferra_alloc")?;
         self.cbz_code(X0, "ferra_panic_oom")?;
         self.mov_reg(X20, X0); // box
@@ -3125,6 +3294,7 @@ impl Arm64Emitter {
         self.bcond_code(Cond::Ne, "ferra_panic_oom")?; // non-zero = failure
         self.enc.str_uoff(MemSize::X64, X21, X20, 0)?; // lock = mutex
         self.enc.str_uoff(MemSize::X64, X19, X20, 8)?; // value
+        self.enc.str_uoff(MemSize::X64, XZR, X20, 16)?; // poisoned = 0
         self.mov_reg(X0, X20);
         self.pop2(X21, X22)?;
         self.pop2(X19, X20)?;
@@ -3156,6 +3326,56 @@ impl Arm64Emitter {
         self.bl_import_sxtw("pthread_mutex_unlock")?;
         self.pop1(X0)?;
         self.local("mu_done");
+        self.enc.ret();
+        Ok(())
+    }
+
+    /// v3.2: `ferra_mutex_lock_poisoned(box in x0) -> x0` — the
+    /// `Mutex::lock` entry point: panic when the poisoned word at
+    /// offset 16 is non-zero, else tail-call `ferra_mutex_lock`.
+    fn emit_mutex_lock_poisoned(&mut self) -> Result<(), String> {
+        self.sym("ferra_mutex_lock_poisoned");
+        self.enc.ldr_uoff(MemSize::X64, X10, X0, 16)?; // poisoned
+        self.enc.cmp_imm(true, X10, 0, false)?;
+        self.bcond_code(Cond::Ne, "ferra_panic_mutex_poisoned")?;
+        self.b_code("ferra_mutex_lock")?;
+        Ok(())
+    }
+
+    /// v3.2: `ferra_mutex_try_lock(box in x0) -> x0` — one
+    /// `pthread_mutex_trylock` attempt: the box on success
+    /// (return 0), 0 on failure (busy, or a null box).
+    fn emit_mutex_try_lock(&mut self) -> Result<(), String> {
+        self.sym("ferra_mutex_try_lock");
+        self.cbz_local(X0, "mtl_null")?;
+        self.push1(X19)?;
+        self.mov_reg(X19, X0); // box
+        self.enc.ldr_uoff(MemSize::X64, X0, X0, 0)?; // mutex ptr
+        self.bl_import_sxtw("pthread_mutex_trylock")?;
+        self.enc.cmp_imm(true, X0, 0, false)?;
+        self.bcond_local(Cond::Ne, "mtl_fail")?;
+        self.mov_reg(X0, X19); // box
+        self.pop1(X19)?;
+        self.enc.ret();
+        self.local("mtl_fail");
+        self.zero_reg(X0);
+        self.pop1(X19)?;
+        self.enc.ret();
+        self.local("mtl_null");
+        self.zero_reg(X0);
+        self.enc.ret();
+        Ok(())
+    }
+
+    /// v3.2: `ferra_mutex_is_poisoned(box in x0) -> x0 (0/1)` —
+    /// the poisoned word at offset 16. Null-safe.
+    fn emit_mutex_is_poisoned(&mut self) -> Result<(), String> {
+        self.sym("ferra_mutex_is_poisoned");
+        self.cbz_local(X0, "mip_zero")?;
+        self.enc.ldr_uoff(MemSize::X64, X0, X0, 16)?;
+        self.enc.ret();
+        self.local("mip_zero");
+        self.zero_reg(X0);
         self.enc.ret();
         Ok(())
     }
@@ -3468,6 +3688,247 @@ impl Arm64Emitter {
         Ok(())
     }
 
+    /// v3.2: `ferra_channel_new_unbounded() -> x0` — a 72-byte
+    /// header only (no ring buffer), `cap = -1`, `head`/`tail`/
+    /// `len`/`closed` 0, `senders` 1, and the two
+    /// `pthread_cond_t` objects initialised exactly as in
+    /// `ferra_channel_new` (offsets 56/64 hold their pointers).
+    fn emit_channel_new_unbounded(&mut self) -> Result<(), String> {
+        self.sym("ferra_channel_new_unbounded");
+        self.push1(X19)?; // box (saved across the cond allocs)
+        self.mov_imm(X0, 72);
+        self.bl_code("ferra_alloc")?;
+        self.cbz_code(X0, "ferra_panic_oom")?;
+        self.mov_reg(X10, X0); // box
+        self.enc.str_uoff(MemSize::X64, XZR, X10, 0)?; // lock
+        self.enc.mov_imm64(X11, u64::MAX);
+        self.enc.str_uoff(MemSize::X64, X11, X10, 8)?; // cap = -1
+        self.enc.str_uoff(MemSize::X64, XZR, X10, 16)?; // head
+        self.enc.str_uoff(MemSize::X64, XZR, X10, 24)?; // tail
+        self.enc.str_uoff(MemSize::X64, XZR, X10, 32)?; // len
+        self.enc.mov_imm64(X11, 1);
+        self.enc.str_uoff(MemSize::X64, X11, X10, 40)?; // senders = 1
+        self.enc.str_uoff(MemSize::X64, XZR, X10, 48)?; // closed
+        self.enc.str_uoff(MemSize::X64, XZR, X10, 56)?; // empty_cond
+        self.enc.str_uoff(MemSize::X64, XZR, X10, 64)?; // full_cond
+        // Allocate and initialise the two `pthread_cond_t` objects
+        // (the `ferra_channel_new` block, with the box in x20).
+        self.push2(X20, X21)?;
+        self.push1(X22)?;
+        self.mov_reg(X20, X10); // box
+        self.mov_imm(X0, 128);
+        self.bl_code("ferra_alloc")?; // empty cond
+        self.cbz_code(X0, "ferra_panic_oom")?;
+        self.mov_reg(X21, X0); // empty cond ptr
+        self.mov_imm(X0, 128);
+        self.bl_code("ferra_alloc")?; // full cond
+        self.cbz_code(X0, "ferra_panic_oom")?;
+        self.mov_reg(X22, X0); // full cond ptr
+        self.mov_reg(X0, X21);
+        self.zero_reg(X1); // attr = NULL
+        self.bl_import_sxtw("pthread_cond_init")?;
+        self.enc.cmp_imm(true, X0, 0, false)?;
+        self.bcond_code(Cond::Ne, "ferra_panic_oom")?;
+        self.mov_reg(X0, X22);
+        self.zero_reg(X1);
+        self.bl_import_sxtw("pthread_cond_init")?;
+        self.enc.cmp_imm(true, X0, 0, false)?;
+        self.bcond_code(Cond::Ne, "ferra_panic_oom")?;
+        self.enc.str_uoff(MemSize::X64, X21, X20, 56)?; // empty_cond
+        self.enc.str_uoff(MemSize::X64, X22, X20, 64)?; // full_cond
+        self.mov_reg(X0, X20); // box
+        self.pop1(X22)?;
+        self.pop2(X20, X21)?;
+        self.pop1(X19)?;
+        self.enc.ret();
+        Ok(())
+    }
+
+    /// v3.2: `ferra_channel_try_send(box in x0, value in x1) ->
+    /// x0 (0/1)` — one non-blocking attempt: `false` when the
+    /// bounded queue is full, `true` after enqueueing. Panics on
+    /// a closed channel, exactly like `ferra_channel_send`
+    /// (Q7/B8). The unbounded path allocates its node before
+    /// taking the lock (the `ferra_channel_send` shape).
+    /// Preserves x19-x22.
+    fn emit_channel_try_send(&mut self) -> Result<(), String> {
+        self.sym("ferra_channel_try_send");
+        self.push2(X19, X20)?;
+        self.push2(X21, X22)?;
+        self.mov_reg(X19, X0); // box
+        self.mov_reg(X20, X1); // value
+        // cap == -1 -> unbounded.
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 8)?; // cap
+        self.enc.mov_imm64(X11, u64::MAX);
+        self.enc.cmp_reg(true, X10, X11, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Eq, "cts_unbounded")?;
+        self.mov_reg(X0, X19);
+        self.bl_code("ferra_mutex_lock")?;
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 48)?; // closed
+        self.cbnz_local(X10, "cts_closed")?;
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 32)?; // len
+        self.enc.ldr_uoff(MemSize::X64, X11, X19, 8)?; // cap
+        self.enc.cmp_reg(true, X10, X11, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Hs, "cts_full")?; // len >= cap
+        // ring[tail % cap] = value.
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 24)?; // tail
+        self.enc.ldr_uoff(MemSize::X64, X11, X19, 8)?; // cap
+        self.mov_reg(X0, X19); // box (channel_slot uses x0)
+        self.channel_slot()?;
+        self.enc.str_uoff(MemSize::X64, X20, X12, 0)?;
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 24)?; // tail
+        self.enc.add_imm(true, X10, X10, 1, false)?;
+        self.enc.str_uoff(MemSize::X64, X10, X19, 24)?;
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 32)?; // len
+        self.enc.add_imm(true, X10, X10, 1, false)?;
+        self.enc.str_uoff(MemSize::X64, X10, X19, 32)?;
+        self.mov_reg(X0, X19);
+        self.bl_code("ferra_mutex_unlock")?;
+        self.mov_reg(X0, X19); // box
+        self.mov_imm(X1, 56); // offset of empty_cond
+        self.mov_imm(X2, 1); // wake 1 receiver
+        self.bl_code("ferra_futex_wake")?;
+        self.mov_imm(X0, 1); // true
+        self.pop2(X21, X22)?;
+        self.pop2(X19, X20)?;
+        self.enc.ret();
+        // Queue full: unlock, return false.
+        self.local("cts_full");
+        self.mov_reg(X0, X19);
+        self.bl_code("ferra_mutex_unlock")?;
+        self.zero_reg(X0); // false
+        self.pop2(X21, X22)?;
+        self.pop2(X19, X20)?;
+        self.enc.ret();
+        // Closed: unlock, then panic.
+        self.local("cts_closed");
+        self.mov_reg(X0, X19);
+        self.bl_code("ferra_mutex_unlock")?;
+        self.b_code("ferra_panic_chan_closed")?;
+        // Unbounded: allocate the node, link it at the tail.
+        self.local("cts_unbounded");
+        self.mov_imm(X0, 16); // node size
+        self.bl_code("ferra_alloc")?;
+        self.cbz_code(X0, "ferra_panic_oom")?;
+        self.mov_reg(X21, X0); // node
+        self.enc.str_uoff(MemSize::X64, XZR, X21, 0)?; // next = 0
+        self.enc.str_uoff(MemSize::X64, X20, X21, 8)?; // value
+        self.mov_reg(X0, X19);
+        self.bl_code("ferra_mutex_lock")?;
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 48)?; // closed
+        self.cbnz_local(X10, "cts_closed")?;
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 24)?; // tail
+        self.cbz_local(X10, "ctsu_empty")?;
+        self.enc.str_uoff(MemSize::X64, X21, X10, 0)?; // tail->next
+        self.b_local("ctsu_link")?;
+        self.local("ctsu_empty");
+        self.enc.str_uoff(MemSize::X64, X21, X19, 16)?; // head = node
+        self.local("ctsu_link");
+        self.enc.str_uoff(MemSize::X64, X21, X19, 24)?; // tail = node
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 32)?; // len
+        self.enc.add_imm(true, X10, X10, 1, false)?;
+        self.enc.str_uoff(MemSize::X64, X10, X19, 32)?;
+        self.mov_reg(X0, X19);
+        self.bl_code("ferra_mutex_unlock")?;
+        self.mov_reg(X0, X19); // box
+        self.mov_imm(X1, 56); // offset of empty_cond
+        self.mov_imm(X2, 1); // wake 1 receiver
+        self.bl_code("ferra_futex_wake")?;
+        self.mov_imm(X0, 1); // true
+        self.pop2(X21, X22)?;
+        self.pop2(X19, X20)?;
+        self.enc.ret();
+        Ok(())
+    }
+
+    /// v3.2: `ferra_channel_try_recv(box in x0) -> x0` — the
+    /// `ferra_channel_recv` shape without the wait: `Some(v)`
+    /// when a value is queued, `None` when the queue is empty
+    /// (or the channel is closed and drained). The unbounded
+    /// path pops the head node and frees it. Preserves x19-x21.
+    fn emit_channel_try_recv(&mut self) -> Result<(), String> {
+        self.sym("ferra_channel_try_recv");
+        self.push2(X19, X20)?;
+        self.push1(X21)?;
+        self.mov_reg(X19, X0); // box
+        // cap == -1 -> unbounded.
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 8)?; // cap
+        self.enc.mov_imm64(X11, u64::MAX);
+        self.enc.cmp_reg(true, X10, X11, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Eq, "ctr_unbounded")?;
+        self.mov_reg(X0, X19);
+        self.bl_code("ferra_mutex_lock")?;
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 32)?; // len
+        self.cbz_local(X10, "ctr_none")?;
+        // Dequeue: v = ring[head % cap], zero the slot, advance
+        // head/len, unlock, wake one sender, return `Some(v)`.
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 16)?; // head
+        self.enc.ldr_uoff(MemSize::X64, X11, X19, 8)?; // cap
+        self.mov_reg(X0, X19); // box (channel_slot uses x0)
+        self.channel_slot()?;
+        self.enc.ldr_uoff(MemSize::X64, X20, X12, 0)?; // v
+        self.enc.str_uoff(MemSize::X64, XZR, X12, 0)?; // zero slot
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 16)?; // head
+        self.enc.add_imm(true, X10, X10, 1, false)?;
+        self.enc.str_uoff(MemSize::X64, X10, X19, 16)?;
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 32)?; // len
+        self.enc.sub_imm(true, X10, X10, 1, false)?;
+        self.enc.str_uoff(MemSize::X64, X10, X19, 32)?;
+        self.mov_reg(X0, X19);
+        self.bl_code("ferra_mutex_unlock")?;
+        self.mov_reg(X0, X19); // box
+        self.mov_imm(X1, 64); // offset of full_cond
+        self.mov_imm(X2, 1); // wake 1 sender
+        self.bl_code("ferra_futex_wake")?;
+        self.mov_reg(X1, X20); // payload = v
+        self.mov_imm(X0, 1); // tag = Some
+        self.bl_code("ferra_enum_new")?;
+        self.pop1(X21)?;
+        self.pop2(X19, X20)?;
+        self.enc.ret();
+        // Empty: unlock, return `None`.
+        self.local("ctr_none");
+        self.mov_reg(X0, X19);
+        self.bl_code("ferra_mutex_unlock")?;
+        self.zero_reg(X1); // payload = 0
+        self.zero_reg(X0); // tag = None
+        self.bl_code("ferra_enum_new")?;
+        self.pop1(X21)?;
+        self.pop2(X19, X20)?;
+        self.enc.ret();
+        // Unbounded: pop the head node under the lock.
+        self.local("ctr_unbounded");
+        self.mov_reg(X0, X19);
+        self.bl_code("ferra_mutex_lock")?;
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 32)?; // len
+        self.cbz_local(X10, "ctr_none")?;
+        self.enc.ldr_uoff(MemSize::X64, X21, X19, 16)?; // head node
+        self.enc.ldr_uoff(MemSize::X64, X20, X21, 8)?; // v
+        self.enc.ldr_uoff(MemSize::X64, X10, X21, 0)?; // next
+        self.enc.str_uoff(MemSize::X64, X10, X19, 16)?; // head = next
+        self.cbnz_local(X10, "ctru_len")?;
+        self.enc.str_uoff(MemSize::X64, XZR, X19, 24)?; // tail = 0
+        self.local("ctru_len");
+        self.enc.ldr_uoff(MemSize::X64, X10, X19, 32)?; // len
+        self.enc.sub_imm(true, X10, X10, 1, false)?;
+        self.enc.str_uoff(MemSize::X64, X10, X19, 32)?;
+        self.mov_reg(X0, X19);
+        self.bl_code("ferra_mutex_unlock")?;
+        self.mov_reg(X0, X19); // box
+        self.mov_imm(X1, 64); // offset of full_cond
+        self.mov_imm(X2, 1); // wake 1 sender
+        self.bl_code("ferra_futex_wake")?;
+        self.mov_reg(X0, X21); // node
+        self.bl_code("ferra_free")?;
+        self.mov_reg(X1, X20); // payload = v
+        self.mov_imm(X0, 1); // tag = Some
+        self.bl_code("ferra_enum_new")?;
+        self.pop1(X21)?;
+        self.pop2(X19, X20)?;
+        self.enc.ret();
+        Ok(())
+    }
+
     /// `ferra_channel_clone_sender(box in x0) -> x0`: increment
     /// the sender count under the box lock and return the same
     /// box. No closed check: cloning after the receiver dropped
@@ -3586,6 +4047,54 @@ impl Arm64Emitter {
         Ok(())
     }
 
+    /// v4.0: `ferra_dyn_vtables_init()` — fill every vtable's
+    /// slots with the function addresses (docs/design/V4.0.md
+    /// §8.2). The vtables live in rodata as zeroed regions (see
+    /// `build_rodata`); this runs once from the entry shim before
+    /// `main`. Slot 0 is the receiver kind (0/1, §8.2); one
+    /// `ADRP`+`ADD` pair per address (`lea_data` for the vtable
+    /// base, `lea_code` for each function), the drop function in
+    /// slot 1 and the methods in slots 2+.
+    fn emit_dyn_vtables_init(&mut self, prog: &IrProgram) -> Result<(), String> {
+        self.sym("ferra_dyn_vtables_init");
+        for (tr, concrete, kind, fns) in &prog.dyn_vtables {
+            let label = format!(
+                "__vtable_{tr}_{}",
+                crate::ast::type_mangle(concrete)
+            );
+            self.lea_data(X10, &label)?;
+            self.enc.mov_imm64(X11, *kind as u64);
+            self.enc.str_uoff(MemSize::X64, X11, X10, 0)?;
+            for (i, fname) in fns.iter().enumerate() {
+                self.lea_code(X11, fname)?;
+                self.enc.str_uoff(MemSize::X64, X11, X10, ((i + 1) * 8) as u32)?;
+            }
+        }
+        self.enc.ret();
+        Ok(())
+    }
+
+    /// v4.0: `ferra_dyn_drop(box in x0)` — drop a `dyn Trait`
+    /// object (§8.2): a null box is a no-op; otherwise call the
+    /// drop function in the vtable's slot 1 with the data
+    /// pointer (`box + 8`), then free the `[vtable, data]` box.
+    /// The box is saved on the stack across the indirect call
+    /// (the drop function takes the data in x0).
+    fn emit_dyn_drop(&mut self) -> Result<(), String> {
+        self.sym("ferra_dyn_drop");
+        self.cbz_local(X0, "dd_done")?;
+        self.push1(X0)?; // save the box (and keep SP aligned)
+        self.enc.ldr_uoff(MemSize::X64, X1, X0, 0)?; // vtable
+        self.enc.ldr_uoff(MemSize::X64, X1, X1, 8)?; // drop fn
+        self.enc.ldr_uoff(MemSize::X64, X0, X0, 8)?; // data
+        self.enc.blr(X1); // call *drop_fn(data)
+        self.pop1(X0)?; // restore the box
+        self.bl_code("ferra_free")?;
+        self.local("dd_done");
+        self.enc.ret();
+        Ok(())
+    }
+
     /// `ferra_thread_trampoline(param in x0)`: the AArch64
     /// System V entry point for a Ferra thread. The param block
     /// is `[fn_ptr][arg][handle]`. Frees the block, calls the
@@ -3619,11 +4128,16 @@ impl Arm64Emitter {
     /// push. Stores argc/argv to the `ferra_argc`/`ferra_argv`
     /// quads, calls `ferra_init_args`, calls `main`, then exits
     /// with main's return value.
-    fn emit_macos_entry(&mut self) -> Result<(), String> {
+    fn emit_macos_entry(&mut self, prog: &IrProgram) -> Result<(), String> {
         self.sym("ferra_macos_entry_arm64");
         self.store_quad("ferra_argc", X0)?;
         self.store_quad("ferra_argv", X1)?;
         self.bl_code("ferra_init_args")?;
+        // v4.0: fill the `dyn Trait` vtables before any user code
+        // can coerce a value (§8.2).
+        if !prog.dyn_vtables.is_empty() {
+            self.bl_code("ferra_dyn_vtables_init")?;
+        }
         self.bl_code("main")?;
         self.bl_code("ferra_exit")?;
         Ok(())
@@ -3828,6 +4342,7 @@ mod tests {
                 ntemps: 0,
             }],
             strings: vec![],
+            dyn_vtables: vec![],
         };
         let err = emit_arm64_program(&prog).unwrap_err();
         assert!(err.contains("std::net"), "unexpected error: {err}");

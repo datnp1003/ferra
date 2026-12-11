@@ -69,7 +69,12 @@ fn empty_program() -> IrProgram {
     let e_iss: Vec<String> = Vec::new();
     let e_strs: Vec<String> = Vec::new();
     let e_asm: Vec<String> = Vec::new();
-    return ir_program_new(e_names, e_meta, e_fch, e_fstrs, e_ins, e_ich, e_cnames, e_irt, e_irch, e_iss, e_strs, e_asm);
+    let e_vt_traits: Vec<String> = Vec::new();
+    let e_vt_mangles: Vec<String> = Vec::new();
+    let e_vt_kinds: Vec<i32> = Vec::new();
+    let e_vt_fns: Vec<String> = Vec::new();
+    let e_vt_fns_meta: Vec<i32> = Vec::new();
+    return ir_program_new(e_names, e_meta, e_fch, e_fstrs, e_ins, e_ich, e_cnames, e_irt, e_irch, e_iss, e_strs, e_asm, e_vt_traits, e_vt_mangles, e_vt_kinds, e_vt_fns, e_vt_fns_meta);
 }
 
 // Lower one fixture through load / expand / typecheck /

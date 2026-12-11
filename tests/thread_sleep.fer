@@ -1,0 +1,15 @@
+// v3.2: sleep / yield_now — the calls return and the
+// program continues. Timing is not asserted (a shared VM's
+// clock is not a gate); sleep(0) returns at once.
+// Expected stdout: `slept`, `yielded`.
+fn main() {
+    std::thread::sleep(50);
+    println!("slept");
+    std::thread::sleep(0);
+    let mut i = 0;
+    while i < 10 {
+        std::thread::yield_now();
+        i += 1;
+    }
+    println!("yielded");
+}

@@ -1,0 +1,37 @@
+// v4.0: dyn trait objects (§2.1) — a `dyn Show` parameter,
+// a `dyn` held in a `let` and called twice, and a `dyn`
+// returned from a function.
+// Expected stdout: `42`, `HELLO`, `7`, `7`, `42` (one per line).
+trait Show {
+    fn show(&self) -> String;
+}
+
+impl Show for i32 {
+    fn show(&self) -> String {
+        return self.to_string();
+    }
+}
+
+impl Show for String {
+    fn show(&self) -> String {
+        return self.to_uppercase();
+    }
+}
+
+fn print_it(x: dyn Show) {
+    println!("{}", x.show());
+}
+
+fn make() -> dyn Show {
+    return 42;
+}
+
+fn main() {
+    print_it(42);
+    print_it(String::from("hello"));
+    let d: dyn Show = 7;
+    println!("{}", d.show());
+    println!("{}", d.show());
+    let e = make();
+    println!("{}", e.show());
+}

@@ -21,6 +21,20 @@ pub struct Program {
     /// kept in `items`. Empty for a freshly parsed program; carried
     /// over unchanged when `expand_program` re-runs (idempotent).
     pub trait_impls: Vec<TraitImpl>,
+    /// v4.0: async functions, recorded by the expansion pass when
+    /// it renames an `async fn f` body to `__async_body_f`. Each
+    /// entry is the user-visible signature (name, parameters,
+    /// return type): a call to `f(...)` returns `Future<T>` and
+    /// the type checker / borrow checker / IR resolve it from here.
+    /// Empty for a freshly parsed program.
+    pub async_fns: Vec<AsyncFn>,
+    /// v4.0: `impl Trait` return types resolved by the type
+    /// checker: function name -> concrete AST type the function
+    /// returns. Filled by `check_program` from the check info
+    /// (the checker itself only returns `CheckInfo`); the IR
+    /// lowering reads it to lower `impl Trait` calls. Empty when
+    /// no function returns `impl Trait`.
+    pub impl_trait_concrete: HashMap<String, Type>,
     /// v2.0 (package manager): internal (mangled) name ->
     /// qualified display name (`text_utils::ascii::double`).
     /// Diagnostics show the display name, never the mangled one.
@@ -72,6 +86,15 @@ pub enum Item {
         target: Type,
         trait_name: Option<String>,
         methods: Vec<FnItem>,
+        /// v4.0: associated-type definitions (`type Name = T;`) in
+        /// an `impl Trait for Type` block. Empty for inherent impls.
+        assoc_types: Vec<(String, Type)>,
+        /// v4.0: associated-constant definitions
+        /// (`const NAME: i32 = 5;`) in an `impl Trait for Type`
+        /// block: (name, type, value expression). The value must be
+        /// an integer literal; expand evaluates it to an `i64` for
+        /// `TraitImpl::assoc_consts`. Empty for inherent impls.
+        assoc_consts: Vec<(String, Type, Expr)>,
         line: usize,
     },
     /// `trait Name { fn sig; ... }` (Phase 8). Parsed, and kept by
@@ -81,16 +104,42 @@ pub enum Item {
     Trait {
         name: String,
         methods: Vec<TraitMethod>,
+        /// v4.0: associated-type declarations (`type Name;`).
+        assoc_types: Vec<String>,
+        /// v4.0: associated-constant declarations
+        /// (`const NAME: Type;`).
+        assoc_consts: Vec<(String, Type)>,
         line: usize,
     },
+}
+
+/// v4.0: one async function, as recorded by the expansion pass
+/// when it renames `async fn f` to `__async_body_f` (see
+/// `Program::async_fns`). The type checker resolves calls to `f`
+/// from this record (the call returns `Future<T>`); the IR
+/// lowering synthesizes the `__async_tramp_f` trampoline from it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AsyncFn {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: Option<Type>,
+    pub line: usize,
 }
 
 /// One method signature inside a `trait` declaration (no body in v1.0).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitMethod {
     pub name: String,
+    /// v4.0: the method's own type parameters
+    /// (`fn m<T>(&self, x: T) -> T` — generic trait methods).
+    /// Empty for a plain method.
+    pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub ret: Option<Type>,
+    /// v4.0: a default method body (`fn m(...) { ... }` in the
+    /// trait declaration). `None` means the method is signature-only
+    /// and every impl must provide it.
+    pub body: Option<Vec<Stmt>>,
     pub line: usize,
 }
 
@@ -106,6 +155,13 @@ pub struct TraitImpl {
     pub trait_name: String,
     pub target: Type,
     pub methods: Vec<String>,
+    /// v4.0: associated-type definitions of this impl
+    /// (`type Name = Concrete;`), in declaration order.
+    pub assoc_types: Vec<(String, Type)>,
+    /// v4.0: associated-constant definitions of this impl
+    /// (`const NAME: i32 = value;`), in declaration order.
+    /// The value is the evaluated integer literal.
+    pub assoc_consts: Vec<(String, i64)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -114,6 +170,11 @@ pub struct FnItem {
     /// v3.1.0: `unsafe fn` — the body is implicitly an `unsafe`
     /// block; calling it requires `unsafe` (see typecheck).
     pub is_unsafe: bool,
+    /// v4.0: `async fn` — the call returns a `Future<T>` instead
+    /// of running the body (see docs/design/V4.0.md §1). The
+    /// expansion pass renames the body to `__async_body_{name}`
+    /// and records the signature in `Program::async_fns`.
+    pub is_async: bool,
     /// Type parameters with their trait bounds
     /// (`fn id<T>(...)`, `fn show<T: Show>(x: T)`), empty for a
     /// plain fn (Phase 8 generics; v1.1 bounds).
@@ -215,6 +276,13 @@ pub enum Type {
     Array { inner: Box<Type>, size: Option<usize> },
     Slice(Box<Type>),
     Tuple(Vec<Type>),
+    /// v4.0: `dyn Trait` — a trait object (docs/design/V4.0.md
+    /// §2). The string is the trait's name.
+    Dyn(String),
+    /// v4.0: `impl Trait` — an opaque return type
+    /// (docs/design/V4.0.md §8.5). Only valid as a function's
+    /// return type. The string is the trait's name.
+    ImplTrait(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -331,6 +399,11 @@ pub enum Expr {
     /// `?` error propagation: `read_num("42")?`. Phase 1 consumed the `?`
     /// with no node; Phase 2 keeps it so the checker can unwrap Result/Option.
     Try(Box<Expr>),
+    /// v4.0: `.await` on a `Future<T>` — waits for the task and
+    /// yields its `T`. Only valid inside an `async fn` body
+    /// (docs/design/V4.0.md §1); `std::future::block_on` is the
+    /// sync entry point. Parsed from the `.await` postfix.
+    Await(Box<Expr>),
     /// v3.1.0: `unsafe { ... }` block. Parsed distinctly from a plain
     /// block so the checker / borrow checker / IR know the region
     /// is unsafe (raw-pointer deref, volatile, `asm!` are allowed
@@ -452,6 +525,8 @@ pub fn type_to_string(t: &Type) -> String {
             let parts: Vec<String> = tys.iter().map(type_to_string).collect();
             format!("({})", parts.join(", "))
         }
+        Type::Dyn(name) => format!("dyn {name}"),
+        Type::ImplTrait(name) => format!("impl {name}"),
     }
 }
 
@@ -491,6 +566,13 @@ pub fn type_mangle(t: &Type) -> String {
             let parts: Vec<String> = tys.iter().map(type_mangle).collect();
             format!("tuple_{}", parts.join("_"))
         }
+        // v4.0: `dyn Trait` / `impl Trait` mangle to their trait
+        // name — they never appear in a generated function name
+        // (a `dyn` value dispatches through a vtable; an `impl
+        // Trait` return erases to its concrete type), but the
+        // mangle must be total for the passes that call it.
+        Type::Dyn(name) => format!("dyn_{name}"),
+        Type::ImplTrait(name) => format!("impl_{name}"),
     }
 }
 
@@ -557,6 +639,207 @@ pub fn subst_self_ty(t: &Type, target: &Type) -> Type {
             Type::Tuple(tys.iter().map(|t| subst_self_ty(t, target)).collect())
         }
         Type::Unit => Type::Unit,
+        // v4.0: `dyn Trait` / `impl Trait` never mention `Self`.
+        Type::Dyn(_) | Type::ImplTrait(_) => t.clone(),
+    }
+}
+
+/// v4.0: split an associated-type projection `A::B` (parsed as one
+/// `Named("A::B")` by `parse_path`) into its (`A`, `B`) halves.
+/// Returns `None` for any other type shape.
+pub fn split_assoc_ty(t: &Type) -> Option<(&str, &str)> {
+    match t {
+        Type::Named(name, args) if args.is_empty() => {
+            let mut parts = name.splitn(2, "::");
+            match (parts.next(), parts.next()) {
+                (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => Some((a, b)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// v4.0: does this type mention `Self` anywhere (not just as a
+/// bare `Self` — also inside `Vec<Self>`, `Option<Self>`,
+/// `&Self`, ...)? Used by the object-safety check (§2.3 rule 3):
+/// a trait method whose signature mentions `Self` outside the
+/// receiver is not object-safe.
+pub fn type_mentions_self(t: &Type) -> bool {
+    if is_self_ty(t) {
+        return true;
+    }
+    match t {
+        Type::Named(_, args) => args.iter().any(type_mentions_self),
+        Type::Ref { inner, .. } | Type::RawPtr { inner, .. } => {
+            type_mentions_self(inner)
+        }
+        Type::Array { inner, .. } | Type::Slice(inner) => type_mentions_self(inner),
+        Type::Tuple(tys) => tys.iter().any(type_mentions_self),
+        Type::Unit => false,
+        Type::Dyn(_) | Type::ImplTrait(_) => false,
+    }
+}
+
+/// v4.0: does this type mention an associated-type projection
+/// (`Self::Item`, `T::Item`, `Counter::Item` — any `A::B` name)?
+/// Used by the object-safety check (§2.3 rule 4).
+pub fn type_mentions_assoc(t: &Type) -> bool {
+    if split_assoc_ty(t).is_some() {
+        return true;
+    }
+    match t {
+        Type::Named(_, args) => args.iter().any(type_mentions_assoc),
+        Type::Ref { inner, .. } | Type::RawPtr { inner, .. } => {
+            type_mentions_assoc(inner)
+        }
+        Type::Array { inner, .. } | Type::Slice(inner) => type_mentions_assoc(inner),
+        Type::Tuple(tys) => tys.iter().any(type_mentions_assoc),
+        Type::Unit => false,
+        Type::Dyn(_) | Type::ImplTrait(_) => false,
+    }
+}
+
+/// v4.0: the trait name when this type is (or contains) an
+/// `impl Trait` type, or `None`. `impl Trait` is only allowed as
+/// a function return type (§8.5.1).
+pub fn type_contains_impl_trait(t: &Type) -> Option<String> {
+    match t {
+        Type::ImplTrait(name) => Some(name.clone()),
+        Type::Named(_, args) => args.iter().find_map(type_contains_impl_trait),
+        Type::Ref { inner, .. } | Type::RawPtr { inner, .. } => {
+            type_contains_impl_trait(inner)
+        }
+        Type::Array { inner, .. } | Type::Slice(inner) => type_contains_impl_trait(inner),
+        Type::Tuple(tys) => tys.iter().find_map(type_contains_impl_trait),
+        Type::Unit | Type::Dyn(_) => None,
+    }
+}
+
+/// v4.0: substitute associated-type projections for `Self`
+/// (`Self::Item`) with the impl's definitions: `defs` maps the
+/// associated-type name to its concrete type. Projections of any
+/// other base are left alone.
+pub fn subst_self_assoc_ty(t: &Type, defs: &[(String, Type)]) -> Type {
+    match t {
+        Type::Named(_, _) => {
+            if let Some((base, name)) = split_assoc_ty(t) {
+                if base == "Self" {
+                    if let Some((_, def)) = defs.iter().find(|(n, _)| n == name) {
+                        return def.clone();
+                    }
+                }
+            }
+            match t {
+                Type::Named(name, args) => Type::Named(
+                    name.clone(),
+                    args.iter().map(|a| subst_self_assoc_ty(a, defs)).collect(),
+                ),
+                _ => unreachable!(),
+            }
+        }
+        Type::Ref { mutable, inner } => Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(subst_self_assoc_ty(inner, defs)),
+        },
+        Type::RawPtr { mutable, inner } => Type::RawPtr {
+            mutable: *mutable,
+            inner: Box::new(subst_self_assoc_ty(inner, defs)),
+        },
+        Type::Array { inner, size } => Type::Array {
+            inner: Box::new(subst_self_assoc_ty(inner, defs)),
+            size: *size,
+        },
+        Type::Slice(inner) => Type::Slice(Box::new(subst_self_assoc_ty(inner, defs))),
+        Type::Tuple(tys) => {
+            Type::Tuple(tys.iter().map(|t| subst_self_assoc_ty(t, defs)).collect())
+        }
+        _ => t.clone(),
+    }
+}
+
+/// v4.0: rewrite associated-type projections off `Self`
+/// (`Self::Item`) to projections off another base
+/// (`T::Item`) — a trait method call on a type-parameter
+/// receiver, where the associated type stays opaque (§3).
+pub fn subst_self_assoc_base(t: &Type, base: &str) -> Type {
+    match t {
+        Type::Named(_, _) => {
+            if let Some((b, name)) = split_assoc_ty(t) {
+                if b == "Self" {
+                    return Type::Named(format!("{base}::{name}"), vec![]);
+                }
+            }
+            match t {
+                Type::Named(name, args) => Type::Named(
+                    name.clone(),
+                    args.iter().map(|a| subst_self_assoc_base(a, base)).collect(),
+                ),
+                _ => unreachable!(),
+            }
+        }
+        Type::Ref { mutable, inner } => Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(subst_self_assoc_base(inner, base)),
+        },
+        Type::RawPtr { mutable, inner } => Type::RawPtr {
+            mutable: *mutable,
+            inner: Box::new(subst_self_assoc_base(inner, base)),
+        },
+        Type::Array { inner, size } => Type::Array {
+            inner: Box::new(subst_self_assoc_base(inner, base)),
+            size: *size,
+        },
+        Type::Slice(inner) => Type::Slice(Box::new(subst_self_assoc_base(inner, base))),
+        Type::Tuple(tys) => {
+            Type::Tuple(tys.iter().map(|t| subst_self_assoc_base(t, base)).collect())
+        }
+        _ => t.clone(),
+    }
+}
+
+/// v4.0: substitute associated-type projections for one type
+/// parameter (`T::Item`) with the definitions from the impl of the
+/// trait for the concrete type `T` instantiates to.
+pub fn subst_param_assoc_ty(t: &Type, param: &str, defs: &[(String, Type)]) -> Type {
+    match t {
+        Type::Named(_, _) => {
+            if let Some((base, name)) = split_assoc_ty(t) {
+                if base == param {
+                    if let Some((_, def)) = defs.iter().find(|(n, _)| n == name) {
+                        return def.clone();
+                    }
+                }
+            }
+            match t {
+                Type::Named(name, args) => Type::Named(
+                    name.clone(),
+                    args.iter()
+                        .map(|a| subst_param_assoc_ty(a, param, defs))
+                        .collect(),
+                ),
+                _ => unreachable!(),
+            }
+        }
+        Type::Ref { mutable, inner } => Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(subst_param_assoc_ty(inner, param, defs)),
+        },
+        Type::RawPtr { mutable, inner } => Type::RawPtr {
+            mutable: *mutable,
+            inner: Box::new(subst_param_assoc_ty(inner, param, defs)),
+        },
+        Type::Array { inner, size } => Type::Array {
+            inner: Box::new(subst_param_assoc_ty(inner, param, defs)),
+            size: *size,
+        },
+        Type::Slice(inner) => Type::Slice(Box::new(subst_param_assoc_ty(inner, param, defs))),
+        Type::Tuple(tys) => Type::Tuple(
+            tys.iter()
+                .map(|t| subst_param_assoc_ty(t, param, defs))
+                .collect(),
+        ),
+        _ => t.clone(),
     }
 }
 

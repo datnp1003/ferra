@@ -10,6 +10,154 @@ sample counts, machine, date, and commit recorded with every run.
 
 ## Latest run
 
+- **Date:** 2026-12-10 22:11 UTC (2026-12-11 05:11 +07)
+- **Commit:** `412ebf6` (v4.0.0 version bump)
+- **Binary:** `release/ferra-4.0.0-linux-x86_64`, 5,306,344 bytes,
+  SHA-256
+  `02f4c925b7bad35e62cc18e172e7291b9145ddc516b758afe03c8b57c295b45a`
+- **Machine:** Linux 7.0.0-56-generic x86_64, AMD EPYC 9D25
+  126-Core Processor, 4 CPUs visible, 7,997 MB RAM (shared VM)
+- **Gates verified with the same binary before measuring:**
+  `fib` = 55, `wc` = 4 13 75
+- **Raw record:** `bench/results.json`
+
+## Measured numbers (p50)
+
+| Measurement | Samples | p50 | Min | Max | Mean |
+|---|---:|---:|---:|---:|---:|
+| CLI startup (`ferra --version`) | 20 | **1.32 ms** | 1.16 ms | 2.53 ms | 1.43 ms |
+| Tiny build (`ferra build bench/hello.fer`) | 8 | **3.56 ms** | 3.37 ms | 5.76 ms | 3.81 ms |
+| Native runtime, fib(30) = 832040 | 12 | **11.96 ms** | 11.74 ms | 12.20 ms | 11.95 ms |
+| Native runtime, `wc` on a 968,000-byte fixture (output `22000 198000 968000`) | 12 | **10.64 ms** | 10.36 ms | 11.56 ms | 10.74 ms |
+| Test-driver `check` (1740 items, Rust release binary) | 1 | **0.8 s**, max RSS **133.3 MB** | — | — | — |
+| `cargo test` (518 tests passed) | 1 | **46.14 s** | — | — | — |
+
+Notes on the two single-sample rows:
+
+- `cargo test` here includes a release rebuild: the version bump
+  changed `Cargo.toml`, so the release test binary recompiled
+  from scratch (the v3.3 note below describes the same pattern;
+  a warm run of the same suite took 9.66 s earlier in this
+  release-prep run). Neither is a cold clean-worktree figure.
+- The test-driver `check` figure is the **Rust** compiler
+  (release binary). The Ferra-written compiler is slower and
+  heavier on the same file: clean-stage2 `check` measured 213 MB
+  RSS / 3.29 s (see `docs/design/RAM-OPT.md`). Do not mix the two.
+- The p50s agree with the v3.4 runs within noise on every row;
+  v4.0.0 adds no measurable regression on this pack.
+
+## Previous run (2026-12-10, 18:31 UTC)
+
+- **Date:** 2026-12-10 18:31 UTC (2026-12-11 01:31 +07)
+- **Commit:** `1aafab724537756a0eb0d8d4c7a3c67d1744ffd8`
+  (v3.4.0 version bump)
+- **Binary:** `release/ferra-3.4.0-linux-x86_64`, 4,951,792 bytes,
+  SHA-256
+  `789e1ee7e0432061190da5bb14103be06ea67ce3fbc37c01f7d659db953959b8`
+- **Machine:** Linux 7.0.0-56-generic x86_64, AMD EPYC 9D25
+  126-Core Processor, 4 CPUs visible, 7,997 MB RAM (shared VM)
+- **Gates verified with the same binary before measuring:**
+  `fib` = 55, `wc` = 4 13 75
+- **Raw record:** `bench/results.json`
+
+| Measurement | Samples | p50 | Min | Max | Mean |
+|---|---:|---:|---:|---:|---:|
+| CLI startup (`ferra --version`) | 20 | **1.42 ms** | 1.24 ms | 1.94 ms | 1.45 ms |
+| Tiny build (`ferra build bench/hello.fer`) | 8 | **3.39 ms** | 3.32 ms | 5.33 ms | 3.92 ms |
+| Native runtime, fib(30) = 832040 | 12 | **11.84 ms** | 11.66 ms | 13.08 ms | 11.97 ms |
+| Native runtime, `wc` on a 968,000-byte fixture (output `22000 198000 968000`) | 12 | **10.62 ms** | 10.30 ms | 11.45 ms | 10.78 ms |
+| Test-driver `check` (1740 items, Rust release binary) | 1 | **0.72 s**, max RSS **124.9 MB** | — | — | — |
+| `cargo test` (497 tests passed) | 1 | **8.95 s** | — | — | — |
+
+Notes on the two single-sample rows:
+
+- `cargo test` here is the warm in-repo run (the release test
+  binary was already built by the earlier `cargo test --release`
+  in this same release-prep run). The v3.3 note below explains
+  why this figure moves between runs; it is not a cold
+  clean-worktree figure.
+- The test-driver `check` figure is the **Rust** compiler
+  (release binary). The Ferra-written compiler is slower and
+  heavier on the same file: clean-stage2 `check` measured 213 MB
+  RSS / 3.29 s (see `docs/design/RAM-OPT.md`). Do not mix the two.
+- The p50s agree with the v3.3 runs within noise on every row;
+  v3.4.0 adds no measurable regression on this pack.
+
+## Previous run (2026-12-10, 16:56 UTC)
+
+- **Date:** 2026-12-10 16:56 UTC (23:56 +07)
+- **Commit:** `080eb141ed6a693122ac0d57351f298e0127a757`
+  (v3.3.0 version bump; same compiler code as the run below
+  except the version strings)
+- **Binary:** `target/release/ferra`, 4,769,120 bytes,
+  SHA-256
+  `1e2b767ffd76c8b0f521cd91293a5c4466109ee746247e970e21127476af5e07`
+  (also published as the release asset
+  `release/ferra-3.3.0-linux-x86_64`)
+- **Machine:** Linux 7.0.0-56-generic x86_64, AMD EPYC 9D25
+  126-Core Processor, 4 CPUs visible, 7,997 MB RAM (shared VM)
+- **Gates verified with the same binary before measuring:**
+  `fib` = 55, `wc` = 4 13 75
+- **Raw record:** `bench/results.json`
+
+| Measurement | Samples | p50 | Min | Max | Mean |
+|---|---:|---:|---:|---:|---:|
+| CLI startup (`ferra --version`) | 20 | **1.37 ms** | 1.17 ms | 2.40 ms | 1.47 ms |
+| Tiny build (`ferra build bench/hello.fer`) | 8 | **4.35 ms** | 3.28 ms | 32.79 ms | 7.63 ms |
+| Native runtime, fib(30) = 832040 | 12 | **11.91 ms** | 11.67 ms | 37.68 ms | 15.87 ms |
+| Native runtime, `wc` on a 968,000-byte fixture (output `22000 198000 968000`) | 12 | **11.04 ms** | 10.41 ms | 41.20 ms | 14.48 ms |
+| Test-driver `check` (1740 items, Rust release binary) | 1 | **0.76 s**, max RSS **120.5 MB** | — | — | — |
+| `cargo test` (475 tests passed) | 1 | **50.55 s** | — | — | — |
+
+Notes on the two single-sample rows:
+
+- `cargo test` here includes a debug rebuild: the version bump
+  changed `Cargo.toml`, so the debug test binary recompiled
+  from scratch. The warm in-repo run 10 minutes earlier (same
+  code, 3.2.0 strings) took 16.77 s. Neither is a cold
+  clean-worktree figure like the 34.87 s below.
+- The test-driver `check` figure is the **Rust** compiler
+  (release binary). The driver has grown from 1201 items (2026-12-09
+  run) to 1740 items (v3.2 fixtures), which explains the RSS
+  growth from 69.2 MB to 120.4 MB. The Ferra-written compiler
+  is slower and heavier on the same file: clean-stage2 `check`
+  measured 213 MB RSS / 3.29 s (see `docs/design/RAM-OPT.md`).
+  Do not mix the two.
+- This run's max values (tiny build 32.79 ms, fib(30) 37.68 ms,
+  wc 41.20 ms) are outliers from shared-VM load during the run;
+  the p50s agree with the tighter run 10 minutes earlier (1.44 /
+  4.01 / 11.87 / 10.80 ms) within noise. Treat all of these as
+  order-of-magnitude figures on a shared machine, not as precise
+  constants.
+
+## Previous run (2026-12-10, 16:47 UTC)
+
+- **Date:** 2026-12-10 16:47 UTC (23:47 +07)
+- **Commit:** `e9110d7f61c60b8a7eac3cb2752ed538864d4043`
+  (v3.3 harness/bench fixes; includes the B1 Intel macOS fix
+  `daf33d6` — version strings still 3.2.0)
+- **Binary:** `target/release/ferra`, 4,769,200 bytes,
+  SHA-256
+  `3f317e22355355def1675015652634571a7e606cd4f3490394bfbb341852cc67`
+- **Machine:** Linux 7.0.0-56-generic x86_64, AMD EPYC 9D25
+  126-Core Processor, 4 CPUs visible, 7,997 MB RAM (shared VM)
+- **Gates verified with the same binary before measuring:**
+  `fib` = 55, `wc` = 4 13 75
+
+| Measurement | Samples | p50 | Min | Max | Mean |
+|---|---:|---:|---:|---:|---:|
+| CLI startup (`ferra --version`) | 20 | **1.44 ms** | 1.24 ms | 2.34 ms | 1.46 ms |
+| Tiny build (`ferra build bench/hello.fer`) | 8 | **4.01 ms** | 3.26 ms | 4.90 ms | 4.03 ms |
+| Native runtime, fib(30) = 832040 | 12 | **11.87 ms** | 11.65 ms | 12.36 ms | 11.90 ms |
+| Native runtime, `wc` on a 968,000-byte fixture (output `22000 198000 968000`) | 12 | **10.80 ms** | 10.49 ms | 11.40 ms | 10.80 ms |
+| Test-driver `check` (1740 items, Rust release binary) | 1 | **0.69 s**, max RSS **120.4 MB** | — | — | — |
+| `cargo test` (475 tests passed) | 1 | **16.77 s** | — | — | — |
+
+This run has the tightest min/max spread of the day; the
+latest run above agrees with it on every p50 within noise.
+
+## Previous run (2026-12-09)
+
 - **Date:** 2026-12-09 15:05 UTC (22:05 +07)
 - **Commit:** `f79a0757ca65958ef6702accc982a4b8a66e1606`
   (installer commit; no `src/` changes since `cd7ac61`, so the
@@ -21,9 +169,6 @@ sample counts, machine, date, and commit recorded with every run.
   126-Core Processor, 4 CPUs visible, 7,997 MB RAM (shared VM)
 - **Gates verified with the same binary before measuring:**
   `fib` = 55, `wc` = 4 13 75
-- **Raw record:** `bench/results.json`
-
-## Measured numbers (p50)
 
 | Measurement | Samples | p50 | Min | Max | Mean |
 |---|---:|---:|---:|---:|---:|
@@ -34,7 +179,7 @@ sample counts, machine, date, and commit recorded with every run.
 | Test-driver `check` (1201 items, Rust release binary) | 1 | **0.37 s**, max RSS **69.2 MB** | — | — | — |
 | `cargo test` (326 tests passed) | 1 | **34.87 s** | — | — | — |
 
-Notes on the two single-sample rows:
+Notes on the two single-sample rows (previous run):
 
 - `cargo test` was measured in a clean worktree at the recorded
   commit, so 34.87 s is a **cold** run including the full

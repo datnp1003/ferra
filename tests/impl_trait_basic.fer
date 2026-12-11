@@ -1,0 +1,22 @@
+// v4.0: `impl Trait` return types (§8.5) — `make` returns
+// an opaque `impl Show`; the caller sees only the trait
+// methods.
+// Expected stdout: `142`.
+trait Show {
+    fn show(&self) -> i32;
+}
+
+impl Show for i32 {
+    fn show(&self) -> i32 {
+        return *self + 100;
+    }
+}
+
+fn make() -> impl Show {
+    return 42;
+}
+
+fn main() {
+    let v = make();
+    println!("{}", v.show());
+}

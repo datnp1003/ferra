@@ -1,0 +1,11 @@
+// docs/design/V4.2.md §1.5: `std::time::unix_now` — the current
+// Unix time must fall in a sane range (after 2023-11-14, before
+// 2033-05-18). Expected stdout: `ok`.
+fn main() {
+    let now = std::time::unix_now();
+    if now > 1700000000i64 && now < 2000000000i64 {
+        println!("ok");
+    } else {
+        println!("bad {}", now);
+    }
+}

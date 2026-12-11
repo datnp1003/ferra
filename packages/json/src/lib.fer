@@ -1,0 +1,1143 @@
+// json — a JSON document: parser, accessors, serialiser, builder.
+//
+// A document is a flat arena: one struct holding parallel `Vec`s
+// plus a root index (recursive types are banned and `Vec<struct>`
+// is unsupported, so every column is a primitive `Vec`). Children
+// of an array/object are a singly-linked sibling list
+// (`first`/`next`); an object member's key lives in `keys[child]`
+// (a separate column from `texts`, because a string-valued member
+// needs both its key and its string value — the design doc's
+// `texts[child]` spelling cannot hold both).
+//
+// NOTE (codegen v0.1): a struct cannot be a `Result` payload, so
+// `parse` fills a caller-provided `Json` instead of returning one
+// (the same out-parameter pattern `http::parse_request` and
+// `regex::compile` use). Malformed JSON never panics: every
+// failure is `Err("invalid json")` (plus `"json too large"` and
+// `"json too deeply nested"`).
+
+pub struct Json {
+    kinds: Vec<i32>, // 0 null, 1 bool, 2 number, 3 string, 4 array, 5 object
+    nums: Vec<f64>, // number value (also the float rendering source)
+    ints: Vec<i64>, // integer value when the literal is integer-shaped and in i64 range
+    is_int: Vec<i32>, // 1 when ints[i] is meaningful
+    bools: Vec<i32>, // 1 true / 0 false for kind 1
+    texts: Vec<String>, // string value (kind 3)
+    keys: Vec<String>, // object member key (for a child of a kind-5 node)
+    first: Vec<i32>, // first child index, or -1
+    next: Vec<i32>, // next sibling index, or -1
+    root: i32, // index of the document root
+}
+
+// Allocate one blank node of the given kind and return its index.
+fn alloc(
+    kinds: &mut Vec<i32>,
+    nums: &mut Vec<f64>,
+    ints: &mut Vec<i64>,
+    is_int: &mut Vec<i32>,
+    bools: &mut Vec<i32>,
+    texts: &mut Vec<String>,
+    keys: &mut Vec<String>,
+    first: &mut Vec<i32>,
+    next: &mut Vec<i32>,
+    kind: i32,
+) -> i32 {
+    let idx = kinds.len();
+    kinds.push(kind);
+    nums.push(0.0);
+    ints.push(0);
+    is_int.push(0);
+    bools.push(0);
+    texts.push(String::from(""));
+    keys.push(String::from(""));
+    first.push(-1);
+    next.push(-1);
+    return idx;
+}
+
+// A one-node document.
+fn one_node(kind: i32, num: f64, int: i64, is_i: i32, b: i32, text: String) -> Json {
+    let mut kinds: Vec<i32> = Vec::new();
+    let mut nums: Vec<f64> = Vec::new();
+    let mut ints: Vec<i64> = Vec::new();
+    let mut is_int: Vec<i32> = Vec::new();
+    let mut bools: Vec<i32> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut first: Vec<i32> = Vec::new();
+    let mut next: Vec<i32> = Vec::new();
+    kinds.push(kind);
+    nums.push(num);
+    ints.push(int);
+    is_int.push(is_i);
+    bools.push(b);
+    texts.push(text);
+    keys.push(String::from(""));
+    first.push(-1);
+    next.push(-1);
+    return Json {
+        kinds: kinds,
+        nums: nums,
+        ints: ints,
+        is_int: is_int,
+        bools: bools,
+        texts: texts,
+        keys: keys,
+        first: first,
+        next: next,
+        root: 0,
+    };
+}
+
+pub fn null() -> Json {
+    return one_node(0, 0.0, 0, 0, 0, String::from(""));
+}
+
+pub fn boolean(b: bool) -> Json {
+    let mut v: i32 = 0;
+    if b {
+        v = 1;
+    }
+    return one_node(1, 0.0, 0, 0, v, String::from(""));
+}
+
+pub fn int(n: i64) -> Json {
+    return one_node(2, n as f64, n, 1, 0, String::from(""));
+}
+
+pub fn float(f: f64) -> Json {
+    return one_node(2, f, 0, 0, 0, String::from(""));
+}
+
+pub fn string(s: &str) -> Json {
+    return one_node(3, 0.0, 0, 0, 0, String::from(s));
+}
+
+pub fn new_array() -> Json {
+    return one_node(4, 0.0, 0, 0, 0, String::from(""));
+}
+
+pub fn new_object() -> Json {
+    return one_node(5, 0.0, 0, 0, 0, String::from(""));
+}
+
+fn hex_digit(d: i32) -> char {
+    if d < 10 {
+        return (48 + d) as char;
+    }
+    return (97 + (d - 10)) as char;
+}
+
+// Escape a string for JSON output, including the surrounding
+// double quotes. Byte-identical to `http::json_escape`.
+pub fn escape(s: &str) -> String {
+    let mut out = String::from("\"");
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == '"' {
+            out.push_str("\\\"");
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else if c == '\n' {
+            out.push_str("\\n");
+        } else if c == '\r' {
+            out.push_str("\\r");
+        } else if c == '\t' {
+            out.push_str("\\t");
+        } else if (c as i32) < 32 {
+            out.push_str("\\u00");
+            let v = c as i32;
+            out.push(hex_digit(v / 16));
+            out.push(hex_digit(v % 16));
+        } else {
+            out.push(c);
+        }
+        i = i + 1;
+    }
+    out.push('"');
+    return out;
+}
+
+fn skip_ws(text: &str, pos: i32) -> i32 {
+    let mut i = pos;
+    while i < text.len() {
+        let c = text[i];
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+fn hex_val(c: char) -> i32 {
+    if c >= '0' && c <= '9' {
+        return c as i32 - 48;
+    }
+    if c >= 'a' && c <= 'f' {
+        return c as i32 - 97 + 10;
+    }
+    if c >= 'A' && c <= 'F' {
+        return c as i32 - 65 + 10;
+    }
+    return -1;
+}
+
+// Append the UTF-8 encoding of code point `cp` to `buf`.
+fn push_utf8(buf: &mut Vec<u8>, cp: i32) {
+    if cp < 128 {
+        buf.push(cp as u8);
+    } else if cp < 2048 {
+        buf.push((192 + (cp / 64)) as u8);
+        buf.push((128 + (cp % 64)) as u8);
+    } else if cp < 65536 {
+        buf.push((224 + (cp / 4096)) as u8);
+        buf.push((128 + ((cp / 64) % 64)) as u8);
+        buf.push((128 + (cp % 64)) as u8);
+    } else {
+        buf.push((240 + (cp / 262144)) as u8);
+        buf.push((128 + ((cp / 4096) % 64)) as u8);
+        buf.push((128 + ((cp / 64) % 64)) as u8);
+        buf.push((128 + (cp % 64)) as u8);
+    }
+}
+
+// Parse a JSON string starting at text[pos] ('"'). Returns the
+// decoded string and the position just past the closing '"'.
+fn parse_string(text: &str, pos: i32) -> Result<(String, i32), String> {
+    let plen = text.len();
+    let mut i = pos + 1;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut end: i32 = -1;
+    while i < plen {
+        let c = text[i];
+        if c == '"' {
+            end = i + 1;
+            break;
+        }
+        if c == '\\' {
+            if i + 1 >= plen {
+                return Err(String::from("invalid json"));
+            }
+            let e = text[i + 1];
+            if e == '"' {
+                buf.push(34);
+                i = i + 2;
+            } else if e == '\\' {
+                buf.push(92);
+                i = i + 2;
+            } else if e == '/' {
+                buf.push(47);
+                i = i + 2;
+            } else if e == 'b' {
+                buf.push(8);
+                i = i + 2;
+            } else if e == 'f' {
+                buf.push(12);
+                i = i + 2;
+            } else if e == 'n' {
+                buf.push(10);
+                i = i + 2;
+            } else if e == 'r' {
+                buf.push(13);
+                i = i + 2;
+            } else if e == 't' {
+                buf.push(9);
+                i = i + 2;
+            } else if e == 'u' {
+                if i + 5 >= plen {
+                    return Err(String::from("invalid json"));
+                }
+                let mut cp: i32 = 0;
+                let mut k = 0;
+                while k < 4 {
+                    let h = hex_val(text[i + 2 + k]);
+                    if h < 0 {
+                        return Err(String::from("invalid json"));
+                    }
+                    cp = cp * 16 + h;
+                    k = k + 1;
+                }
+                i = i + 6;
+                if cp >= 55296 && cp <= 56319 {
+                    // High surrogate: a low surrogate must follow.
+                    if i + 5 >= plen || text[i] != '\\' || text[i + 1] != 'u' {
+                        return Err(String::from("invalid json"));
+                    }
+                    let mut lo: i32 = 0;
+                    let mut k2 = 0;
+                    while k2 < 4 {
+                        let h = hex_val(text[i + 2 + k2]);
+                        if h < 0 {
+                            return Err(String::from("invalid json"));
+                        }
+                        lo = lo * 16 + h;
+                        k2 = k2 + 1;
+                    }
+                    if lo < 56320 || lo > 57343 {
+                        return Err(String::from("invalid json"));
+                    }
+                    cp = 65536 + (cp - 55296) * 1024 + (lo - 56320);
+                    i = i + 6;
+                } else if cp >= 56320 && cp <= 57343 {
+                    return Err(String::from("invalid json"));
+                }
+                push_utf8(&mut buf, cp);
+            } else {
+                return Err(String::from("invalid json"));
+            }
+            continue;
+        }
+        if (c as i32) < 32 {
+            return Err(String::from("invalid json"));
+        }
+        let b = c as i32;
+        buf.push(b as u8);
+        i = i + 1;
+    }
+    if end == -1 {
+        return Err(String::from("invalid json"));
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => return Ok((s, end)),
+        Err(_) => return Err(String::from("invalid json")),
+    }
+}
+
+// Parse a JSON number starting at text[pos]. Returns
+// (f64 value, i64 value, is_int, new_pos). The f64 is built by
+// accumulating digits and scaling with repeated /10, which keeps
+// it correctly rounded (a single /10^n is an ulp off in Ferra's
+// f64 division); the i64 is exact when the literal is
+// integer-shaped and in range, with overflow detected before
+// each step so no overflow ever happens.
+fn parse_number(text: &str, pos: i32) -> Result<(f64, i64, i32, i32), String> {
+    let plen = text.len();
+    let mut i = pos;
+    let mut neg = false;
+    if i < plen && text[i] == '-' {
+        neg = true;
+        i = i + 1;
+    }
+    if i >= plen {
+        return Err(String::from("invalid json"));
+    }
+    let mut f: f64 = 0.0;
+    let mut acc: i64 = 0;
+    let mut overflow = false;
+    if text[i] == '0' {
+        i = i + 1;
+        if i < plen && text[i] >= '0' && text[i] <= '9' {
+            return Err(String::from("invalid json"));
+        }
+    } else if text[i] >= '1' && text[i] <= '9' {
+        while i < plen && text[i] >= '0' && text[i] <= '9' {
+            let d = text[i] as i32 - 48;
+            f = f * 10.0 + d as f64;
+            if !overflow {
+                if neg {
+                    if acc < -922337203685477580 || (acc == -922337203685477580 && d > 8) {
+                        overflow = true;
+                    } else {
+                        acc = acc * 10 - d as i64;
+                    }
+                } else {
+                    if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) {
+                        overflow = true;
+                    } else {
+                        acc = acc * 10 + d as i64;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    } else {
+        return Err(String::from("invalid json"));
+    }
+    let mut frac_digits: i32 = 0;
+    let mut has_frac = false;
+    if i < plen && text[i] == '.' {
+        has_frac = true;
+        i = i + 1;
+        if i >= plen || text[i] < '0' || text[i] > '9' {
+            return Err(String::from("invalid json"));
+        }
+        while i < plen && text[i] >= '0' && text[i] <= '9' {
+            let d = text[i] as i32 - 48;
+            f = f * 10.0 + d as f64;
+            frac_digits = frac_digits + 1;
+            i = i + 1;
+        }
+    }
+    let mut k = 0;
+    while k < frac_digits {
+        f = f / 10.0;
+        k = k + 1;
+    }
+    let mut exp: i32 = 0;
+    let mut has_exp = false;
+    if i < plen && (text[i] == 'e' || text[i] == 'E') {
+        has_exp = true;
+        i = i + 1;
+        let mut eneg = false;
+        if i < plen && (text[i] == '+' || text[i] == '-') {
+            eneg = text[i] == '-';
+            i = i + 1;
+        }
+        if i >= plen || text[i] < '0' || text[i] > '9' {
+            return Err(String::from("invalid json"));
+        }
+        while i < plen && text[i] >= '0' && text[i] <= '9' {
+            let d = text[i] as i32 - 48;
+            exp = exp * 10 + d;
+            if exp > 400 {
+                exp = 400;
+            }
+            i = i + 1;
+        }
+        if eneg {
+            exp = 0 - exp;
+        }
+    }
+    if exp > 0 {
+        let mut k2 = 0;
+        while k2 < exp {
+            f = f * 10.0;
+            k2 = k2 + 1;
+        }
+    } else if exp < 0 {
+        let mut k3 = 0;
+        while k3 < (0 - exp) {
+            f = f / 10.0;
+            k3 = k3 + 1;
+        }
+    }
+    if neg {
+        f = 0.0 - f;
+    }
+    let mut is_int: i32 = 0;
+    let mut ival: i64 = 0;
+    if !has_frac && !has_exp && !overflow {
+        is_int = 1;
+        ival = acc;
+    }
+    return Ok((f, ival, is_int, i));
+}
+
+// Parse a JSON document into `out`. Malformed JSON never panics:
+// every failure is `Err("invalid json")`, except `"json too
+// large"` (input over 16,777,216 bytes) and `"json too deeply
+// nested"` (nesting over 128). Duplicate object keys: last wins
+// (the value is replaced in place, keeping the key's first
+// position). The parser is iterative (an explicit container
+// stack), so deeply nested input cannot overflow the call stack.
+pub fn parse(text: &str, out: &mut Json) -> Result<(), String> {
+    if text.len() > 16777216 {
+        return Err(String::from("json too large"));
+    }
+    let plen = text.len();
+    let mut kinds: Vec<i32> = Vec::new();
+    let mut nums: Vec<f64> = Vec::new();
+    let mut ints: Vec<i64> = Vec::new();
+    let mut is_int: Vec<i32> = Vec::new();
+    let mut bools: Vec<i32> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut first: Vec<i32> = Vec::new();
+    let mut next: Vec<i32> = Vec::new();
+    let mut root: i32 = -1;
+    // Container stack. Frame states — array: 0 expect value or
+    // ']' (start), 1 expect value (after ','), 2 expect ',' or
+    // ']'; object: 0 expect key or '}' (start), 1 expect key
+    // (after ','), 2 expect ':', 3 expect value, 4 expect ',' or
+    // '}'.
+    let mut st_kind: Vec<i32> = Vec::new();
+    let mut st_idx: Vec<i32> = Vec::new();
+    let mut st_state: Vec<i32> = Vec::new();
+    let mut st_last: Vec<i32> = Vec::new();
+    let mut st_key: Vec<String> = Vec::new();
+    let mut sp: i32 = 0;
+    let mut pos: i32 = 0;
+    let mut done = false;
+    while !done {
+        pos = skip_ws(text, pos);
+        if pos >= plen {
+            return Err(String::from("invalid json"));
+        }
+        let mut completed: i32 = -1;
+        let mut have_completed = false;
+        let mut want_value = false;
+        if sp == 0 {
+            want_value = true;
+        } else {
+            let fk = st_kind[sp - 1];
+            let fs = st_state[sp - 1];
+            if fk == 4 {
+                want_value = fs == 0 || fs == 1;
+            } else {
+                want_value = fs == 3;
+            }
+        }
+        if want_value {
+            let c = text[pos];
+            if c == ']' || c == '}' {
+                // A close is only valid for an empty container.
+                if sp == 0 {
+                    return Err(String::from("invalid json"));
+                }
+                let fk = st_kind[sp - 1];
+                let fs = st_state[sp - 1];
+                if fs != 0 {
+                    return Err(String::from("invalid json"));
+                }
+                if (c == ']' && fk == 4) || (c == '}' && fk == 5) {
+                    completed = st_idx[sp - 1];
+                    have_completed = true;
+                    sp = sp - 1;
+                    pos = pos + 1;
+                } else {
+                    return Err(String::from("invalid json"));
+                }
+            } else if c == '{' || c == '[' {
+                if sp >= 128 {
+                    return Err(String::from("json too deeply nested"));
+                }
+                let mut kind: i32 = 4;
+                if c == '{' {
+                    kind = 5;
+                }
+                let idx = alloc(
+                    &mut kinds,
+                    &mut nums,
+                    &mut ints,
+                    &mut is_int,
+                    &mut bools,
+                    &mut texts,
+                    &mut keys,
+                    &mut first,
+                    &mut next,
+                    kind,
+                );
+                if sp < st_kind.len() {
+                    st_kind[sp] = kind;
+                    st_idx[sp] = idx;
+                    st_state[sp] = 0;
+                    st_last[sp] = -1;
+                    st_key[sp] = String::from("");
+                } else {
+                    st_kind.push(kind);
+                    st_idx.push(idx);
+                    st_state.push(0);
+                    st_last.push(-1);
+                    st_key.push(String::from(""));
+                }
+                sp = sp + 1;
+                pos = pos + 1;
+            } else if c == '"' {
+                let (s, np) = parse_string(text, pos)?;
+                let idx = alloc(
+                    &mut kinds,
+                    &mut nums,
+                    &mut ints,
+                    &mut is_int,
+                    &mut bools,
+                    &mut texts,
+                    &mut keys,
+                    &mut first,
+                    &mut next,
+                    3,
+                );
+                texts[idx] = s;
+                completed = idx;
+                have_completed = true;
+                pos = np;
+            } else if c == 't' {
+                if pos + 3 >= plen || text[pos + 1] != 'r' || text[pos + 2] != 'u' || text[pos + 3] != 'e' {
+                    return Err(String::from("invalid json"));
+                }
+                let idx = alloc(
+                    &mut kinds,
+                    &mut nums,
+                    &mut ints,
+                    &mut is_int,
+                    &mut bools,
+                    &mut texts,
+                    &mut keys,
+                    &mut first,
+                    &mut next,
+                    1,
+                );
+                bools[idx] = 1;
+                completed = idx;
+                have_completed = true;
+                pos = pos + 4;
+            } else if c == 'f' {
+                if pos + 4 >= plen || text[pos + 1] != 'a' || text[pos + 2] != 'l' || text[pos + 3] != 's' || text[pos + 4] != 'e' {
+                    return Err(String::from("invalid json"));
+                }
+                let idx = alloc(
+                    &mut kinds,
+                    &mut nums,
+                    &mut ints,
+                    &mut is_int,
+                    &mut bools,
+                    &mut texts,
+                    &mut keys,
+                    &mut first,
+                    &mut next,
+                    1,
+                );
+                completed = idx;
+                have_completed = true;
+                pos = pos + 5;
+            } else if c == 'n' {
+                if pos + 3 >= plen || text[pos + 1] != 'u' || text[pos + 2] != 'l' || text[pos + 3] != 'l' {
+                    return Err(String::from("invalid json"));
+                }
+                let idx = alloc(
+                    &mut kinds,
+                    &mut nums,
+                    &mut ints,
+                    &mut is_int,
+                    &mut bools,
+                    &mut texts,
+                    &mut keys,
+                    &mut first,
+                    &mut next,
+                    0,
+                );
+                completed = idx;
+                have_completed = true;
+                pos = pos + 4;
+            } else if c == '-' || (c >= '0' && c <= '9') {
+                let (f, iv, is_i, np) = parse_number(text, pos)?;
+                let idx = alloc(
+                    &mut kinds,
+                    &mut nums,
+                    &mut ints,
+                    &mut is_int,
+                    &mut bools,
+                    &mut texts,
+                    &mut keys,
+                    &mut first,
+                    &mut next,
+                    2,
+                );
+                nums[idx] = f;
+                ints[idx] = iv;
+                is_int[idx] = is_i;
+                completed = idx;
+                have_completed = true;
+                pos = np;
+            } else {
+                return Err(String::from("invalid json"));
+            }
+        } else {
+            let fk = st_kind[sp - 1];
+            let fs = st_state[sp - 1];
+            if fk == 4 {
+                // Array, state 2: expect ',' or ']'.
+                if text[pos] == ',' {
+                    pos = pos + 1;
+                    st_state[sp - 1] = 1;
+                } else if text[pos] == ']' {
+                    completed = st_idx[sp - 1];
+                    have_completed = true;
+                    sp = sp - 1;
+                    pos = pos + 1;
+                } else {
+                    return Err(String::from("invalid json"));
+                }
+            } else if fs == 0 || fs == 1 {
+                // Object: expect a key, or '}' (only in state 0).
+                if text[pos] == '}' && fs == 0 {
+                    completed = st_idx[sp - 1];
+                    have_completed = true;
+                    sp = sp - 1;
+                    pos = pos + 1;
+                } else if text[pos] == '"' {
+                    let (key, np) = parse_string(text, pos)?;
+                    st_key[sp - 1] = key;
+                    st_state[sp - 1] = 2;
+                    pos = np;
+                } else {
+                    return Err(String::from("invalid json"));
+                }
+            } else if fs == 2 {
+                // Object: expect ':'.
+                if text[pos] == ':' {
+                    pos = pos + 1;
+                    st_state[sp - 1] = 3;
+                } else {
+                    return Err(String::from("invalid json"));
+                }
+            } else {
+                // Object, state 4: expect ',' or '}'.
+                if text[pos] == ',' {
+                    pos = pos + 1;
+                    st_state[sp - 1] = 1;
+                } else if text[pos] == '}' {
+                    completed = st_idx[sp - 1];
+                    have_completed = true;
+                    sp = sp - 1;
+                    pos = pos + 1;
+                } else {
+                    return Err(String::from("invalid json"));
+                }
+            }
+        }
+        if have_completed {
+            let idx = completed;
+            if sp == 0 {
+                root = idx;
+                done = true;
+            } else if st_kind[sp - 1] == 4 {
+                let parent = st_idx[sp - 1];
+                let last = st_last[sp - 1];
+                if last == -1 {
+                    first[parent] = idx;
+                } else {
+                    next[last] = idx;
+                }
+                st_last[sp - 1] = idx;
+                st_state[sp - 1] = 2;
+            } else {
+                let parent = st_idx[sp - 1];
+                let mut cur = first[parent];
+                let mut existing = -1;
+                while cur != -1 {
+                    if keys[cur] == st_key[sp - 1] {
+                        existing = cur;
+                    }
+                    cur = next[cur];
+                }
+                if existing != -1 {
+                    // Duplicate key: last wins — replace the
+                    // member's value in place (the key keeps its
+                    // first position; the new node stays dead).
+                    kinds[existing] = kinds[idx];
+                    nums[existing] = nums[idx];
+                    ints[existing] = ints[idx];
+                    is_int[existing] = is_int[idx];
+                    bools[existing] = bools[idx];
+                    texts[existing] = texts[idx].clone();
+                    first[existing] = first[idx];
+                } else {
+                    keys[idx] = st_key[sp - 1].clone();
+                    let last = st_last[sp - 1];
+                    if last == -1 {
+                        first[parent] = idx;
+                    } else {
+                        next[last] = idx;
+                    }
+                    st_last[sp - 1] = idx;
+                }
+                st_state[sp - 1] = 4;
+            }
+        }
+    }
+    pos = skip_ws(text, pos);
+    if pos < plen {
+        return Err(String::from("invalid json"));
+    }
+    out.kinds = kinds;
+    out.nums = nums;
+    out.ints = ints;
+    out.is_int = is_int;
+    out.bools = bools;
+    out.texts = texts;
+    out.keys = keys;
+    out.first = first;
+    out.next = next;
+    out.root = root;
+    return Ok(());
+}
+
+// Inspection (idx is an arena index; -1 means "not found").
+// Out-of-range idx returns the zero value, never a panic.
+pub fn kind(doc: &Json, idx: i32) -> i32 {
+    if idx < 0 || idx >= doc.kinds.len() {
+        return -1;
+    }
+    return doc.kinds[idx];
+}
+
+pub fn is_null(doc: &Json, idx: i32) -> bool {
+    return kind(doc, idx) == 0;
+}
+
+pub fn is_bool(doc: &Json, idx: i32) -> bool {
+    return kind(doc, idx) == 1;
+}
+
+pub fn is_number(doc: &Json, idx: i32) -> bool {
+    return kind(doc, idx) == 2;
+}
+
+pub fn is_int(doc: &Json, idx: i32) -> bool {
+    return kind(doc, idx) == 2 && doc.is_int[idx] == 1;
+}
+
+pub fn is_string(doc: &Json, idx: i32) -> bool {
+    return kind(doc, idx) == 3;
+}
+
+pub fn is_array(doc: &Json, idx: i32) -> bool {
+    return kind(doc, idx) == 4;
+}
+
+pub fn is_object(doc: &Json, idx: i32) -> bool {
+    return kind(doc, idx) == 5;
+}
+
+pub fn as_bool(doc: &Json, idx: i32) -> bool {
+    if kind(doc, idx) != 1 {
+        return false;
+    }
+    return doc.bools[idx] == 1;
+}
+
+pub fn as_f64(doc: &Json, idx: i32) -> f64 {
+    if kind(doc, idx) != 2 {
+        return 0.0;
+    }
+    return doc.nums[idx];
+}
+
+pub fn as_i64(doc: &Json, idx: i32) -> i64 {
+    if kind(doc, idx) != 2 || doc.is_int[idx] != 1 {
+        return 0;
+    }
+    return doc.ints[idx];
+}
+
+pub fn as_string(doc: &Json, idx: i32) -> String {
+    if kind(doc, idx) != 3 {
+        return String::from("");
+    }
+    return doc.texts[idx].clone();
+}
+
+pub fn len(doc: &Json, idx: i32) -> i32 {
+    let k = kind(doc, idx);
+    if k != 4 && k != 5 {
+        return -1;
+    }
+    let mut n: i32 = 0;
+    let mut cur = doc.first[idx];
+    while cur != -1 {
+        n = n + 1;
+        cur = doc.next[cur];
+    }
+    return n;
+}
+
+pub fn child(doc: &Json, idx: i32, key: &str) -> i32 {
+    if kind(doc, idx) != 5 {
+        return -1;
+    }
+    let mut found: i32 = -1;
+    let mut cur = doc.first[idx];
+    while cur != -1 {
+        if doc.keys[cur] == key {
+            found = cur;
+        }
+        cur = doc.next[cur];
+    }
+    return found;
+}
+
+pub fn child_at(doc: &Json, idx: i32, i: i32) -> i32 {
+    if kind(doc, idx) != 4 {
+        return -1;
+    }
+    let mut cur = doc.first[idx];
+    let mut n: i32 = 0;
+    while cur != -1 {
+        if n == i {
+            return cur;
+        }
+        n = n + 1;
+        cur = doc.next[cur];
+    }
+    return -1;
+}
+
+pub fn key_at(doc: &Json, idx: i32, i: i32) -> String {
+    if kind(doc, idx) != 5 {
+        return String::from("");
+    }
+    let mut cur = doc.first[idx];
+    let mut n: i32 = 0;
+    while cur != -1 {
+        if n == i {
+            return doc.keys[cur].clone();
+        }
+        n = n + 1;
+        cur = doc.next[cur];
+    }
+    return String::from("");
+}
+
+pub fn root(doc: &Json) -> i32 {
+    return doc.root;
+}
+
+// Merge a child document's arena into a parent arena (locals),
+// remapping the child's indices by `base`. Returns the child's
+// root index in the merged arena. The caller assigns the merged
+// columns back to the parent.
+fn merge_child(
+    kinds: &mut Vec<i32>,
+    nums: &mut Vec<f64>,
+    ints: &mut Vec<i64>,
+    is_int: &mut Vec<i32>,
+    bools: &mut Vec<i32>,
+    texts: &mut Vec<String>,
+    keys: &mut Vec<String>,
+    first: &mut Vec<i32>,
+    next: &mut Vec<i32>,
+    child: &Json,
+) -> i32 {
+    let base = kinds.len();
+    let mut j = 0;
+    while j < child.kinds.len() {
+        kinds.push(child.kinds[j]);
+        nums.push(child.nums[j]);
+        ints.push(child.ints[j]);
+        is_int.push(child.is_int[j]);
+        bools.push(child.bools[j]);
+        texts.push(child.texts[j].clone());
+        keys.push(child.keys[j].clone());
+        let mut f = child.first[j];
+        if f != -1 {
+            f = f + base;
+        }
+        first.push(f);
+        let mut nx = child.next[j];
+        if nx != -1 {
+            nx = nx + base;
+        }
+        next.push(nx);
+        j = j + 1;
+    }
+    return base + child.root;
+}
+
+// Append `child` to the array at `parent_idx`. Returns the child
+// index, or -1 when `parent_idx` is not an array. The child is
+// consumed (its arena is merged into the parent's).
+pub fn push(parent: &mut Json, parent_idx: i32, child: Json) -> i32 {
+    if parent_idx < 0 || parent_idx >= parent.kinds.len() || parent.kinds[parent_idx] != 4 {
+        return -1;
+    }
+    let mut kinds: Vec<i32> = Vec::new();
+    let mut nums: Vec<f64> = Vec::new();
+    let mut ints: Vec<i64> = Vec::new();
+    let mut is_int: Vec<i32> = Vec::new();
+    let mut bools: Vec<i32> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut first: Vec<i32> = Vec::new();
+    let mut next: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < parent.kinds.len() {
+        kinds.push(parent.kinds[i]);
+        nums.push(parent.nums[i]);
+        ints.push(parent.ints[i]);
+        is_int.push(parent.is_int[i]);
+        bools.push(parent.bools[i]);
+        texts.push(parent.texts[i].clone());
+        keys.push(parent.keys[i].clone());
+        first.push(parent.first[i]);
+        next.push(parent.next[i]);
+        i = i + 1;
+    }
+    let child_root = merge_child(
+        &mut kinds,
+        &mut nums,
+        &mut ints,
+        &mut is_int,
+        &mut bools,
+        &mut texts,
+        &mut keys,
+        &mut first,
+        &mut next,
+        &child,
+    );
+    let mut cur = first[parent_idx];
+    let mut last = -1;
+    while cur != -1 {
+        last = cur;
+        cur = next[cur];
+    }
+    if last == -1 {
+        first[parent_idx] = child_root;
+    } else {
+        next[last] = child_root;
+    }
+    parent.kinds = kinds;
+    parent.nums = nums;
+    parent.ints = ints;
+    parent.is_int = is_int;
+    parent.bools = bools;
+    parent.texts = texts;
+    parent.keys = keys;
+    parent.first = first;
+    parent.next = next;
+    return child_root;
+}
+
+// Set the object member `key` at `parent_idx` to `child`
+// (replacing an existing member with that key). Returns the child
+// index, or -1 when `parent_idx` is not an object. The child is
+// consumed (its arena is merged into the parent's).
+pub fn set(parent: &mut Json, parent_idx: i32, key: &str, child: Json) -> i32 {
+    if parent_idx < 0 || parent_idx >= parent.kinds.len() || parent.kinds[parent_idx] != 5 {
+        return -1;
+    }
+    let mut kinds: Vec<i32> = Vec::new();
+    let mut nums: Vec<f64> = Vec::new();
+    let mut ints: Vec<i64> = Vec::new();
+    let mut is_int: Vec<i32> = Vec::new();
+    let mut bools: Vec<i32> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut first: Vec<i32> = Vec::new();
+    let mut next: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < parent.kinds.len() {
+        kinds.push(parent.kinds[i]);
+        nums.push(parent.nums[i]);
+        ints.push(parent.ints[i]);
+        is_int.push(parent.is_int[i]);
+        bools.push(parent.bools[i]);
+        texts.push(parent.texts[i].clone());
+        keys.push(parent.keys[i].clone());
+        first.push(parent.first[i]);
+        next.push(parent.next[i]);
+        i = i + 1;
+    }
+    let child_root = merge_child(
+        &mut kinds,
+        &mut nums,
+        &mut ints,
+        &mut is_int,
+        &mut bools,
+        &mut texts,
+        &mut keys,
+        &mut first,
+        &mut next,
+        &child,
+    );
+    let mut cur = first[parent_idx];
+    let mut existing = -1;
+    while cur != -1 {
+        if keys[cur] == key {
+            existing = cur;
+        }
+        cur = next[cur];
+    }
+    let mut result: i32 = child_root;
+    if existing != -1 {
+        // Duplicate key: last wins — replace the member's value
+        // in place (the key keeps its first position).
+        kinds[existing] = kinds[child_root];
+        nums[existing] = nums[child_root];
+        ints[existing] = ints[child_root];
+        is_int[existing] = is_int[child_root];
+        bools[existing] = bools[child_root];
+        texts[existing] = texts[child_root].clone();
+        first[existing] = first[child_root];
+        result = existing;
+    } else {
+        keys[child_root] = String::from(key);
+        let mut cur2 = first[parent_idx];
+        let mut last = -1;
+        while cur2 != -1 {
+            last = cur2;
+            cur2 = next[cur2];
+        }
+        if last == -1 {
+            first[parent_idx] = child_root;
+        } else {
+            next[last] = child_root;
+        }
+    }
+    parent.kinds = kinds;
+    parent.nums = nums;
+    parent.ints = ints;
+    parent.is_int = is_int;
+    parent.bools = bools;
+    parent.texts = texts;
+    parent.keys = keys;
+    parent.first = first;
+    parent.next = next;
+    return result;
+}
+
+// Serialise a document: compact (no whitespace), keys in
+// insertion order, strings escaped, integers without a decimal
+// point when is_int is set, other numbers via the f64 printer.
+pub fn to_string(doc: &Json) -> String {
+    return ser(doc, doc.root, String::from(""));
+}
+
+fn ser(doc: &Json, idx: i32, s: String) -> String {
+    let k = kind(doc, idx);
+    if k == 0 {
+        return s + "null";
+    }
+    if k == 1 {
+        if doc.bools[idx] == 1 {
+            return s + "true";
+        }
+        return s + "false";
+    }
+    if k == 2 {
+        if doc.is_int[idx] == 1 {
+            let n = doc.ints[idx];
+            return s + n.to_string();
+        }
+        let f = doc.nums[idx];
+        return s + f.to_string();
+    }
+    if k == 3 {
+        let v = doc.texts[idx].clone();
+        return s + escape(&v);
+    }
+    if k == 4 {
+        let mut out = s + "[";
+        let mut cur = doc.first[idx];
+        let mut first_item = true;
+        while cur != -1 {
+            if !first_item {
+                out = out + ",";
+            }
+            first_item = false;
+            out = ser(doc, cur, out);
+            cur = doc.next[cur];
+        }
+        return out + "]";
+    }
+    if k == 5 {
+        let mut out = s + "{";
+        let mut cur = doc.first[idx];
+        let mut first_item = true;
+        while cur != -1 {
+            if !first_item {
+                out = out + ",";
+            }
+            first_item = false;
+            let key = doc.keys[cur].clone();
+            out = out + escape(&key);
+            out = out + ":";
+            out = ser(doc, cur, out);
+            cur = doc.next[cur];
+        }
+        return out + "}";
+    }
+    return s;
+}

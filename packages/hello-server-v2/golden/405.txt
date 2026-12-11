@@ -1,0 +1,7 @@
+HTTP/1.1 405 Method Not Allowed
+Content-Type: text/plain; charset=utf-8
+access-control-allow-origin: *
+Content-Length: 19
+Connection: keep-alive
+
+method not allowed

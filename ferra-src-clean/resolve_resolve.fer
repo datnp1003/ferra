@@ -6,6 +6,19 @@
 // per package, requirements checked after the walk (conflict first,
 // then per-edge satisfaction, exactly like the Rust walker).
 //
+// v3.4 (docs/design/V3.4.md §3.1, §8): registry and git
+// dependencies resolve through the cache (`registry_registry.fer`):
+// a registry dep picks the highest index version satisfying the
+// requirement and is fetched into `<ferra-home>/cache/registry/`;
+// a git dep is cache-only (this compiler cannot spawn `git` —
+// the Rust compiler populates the cache by cloning). The
+// lockfile source (`registry+<name>@<version>` /
+// `git+<url>@<ref>`) and the tree checksum travel in the
+// `next_source` / `next_checksum` parameters of the recursive
+// `resolve_visit` call, exactly like the Rust walker's
+// `next_source` field. The root package has none (its source is
+// `path+.`).
+//
 // REPRESENTATION: flat parallel Vecs, Manifest-style (no struct
 // holds the walker state — the walker recurses, threading its
 // state as `&mut Vec` params, the loader pattern). A resolved
@@ -37,6 +50,7 @@
 // by stage-1's typechecker (use the statement form).
 
 mod manifest_manifest;
+mod registry_registry;
 
 // ---------- string / path helpers ----------
 
@@ -379,11 +393,19 @@ pub struct ResolveGraph {
     pkg_patch: Vec<i32>,
     pkg_dir: Vec<String>,
     pkg_source: Vec<String>,
+    // v3.4: the §4 tree checksum per package ("" = none — path
+    // deps and the root have none).
+    pkg_checksum: Vec<String>,
     dep_pkg: Vec<i32>,
     dep_norm: Vec<String>,
     dep_has_req: Vec<i32>,
     dep_req_text: Vec<String>,
     dep_path: Vec<String>,
+    // v3.4: per-edge git markers, for the git-specific
+    // requirement-mismatch message in
+    // `resolve_check_requirements` (1 = git dep, with its ref).
+    dep_git: Vec<i32>,
+    dep_git_ref: Vec<String>,
     req_dir: Vec<String>,
     req_requirer: Vec<String>,
     req_has: Vec<i32>,
@@ -404,13 +426,16 @@ fn resolve_graph_failed(err: String) -> ResolveGraph {
     let e_s8: Vec<String> = Vec::new();
     let e_s9: Vec<String> = Vec::new();
     let e_s10: Vec<String> = Vec::new();
+    let e_s11: Vec<String> = Vec::new();
+    let e_s12: Vec<String> = Vec::new();
     let e_i1: Vec<i32> = Vec::new();
     let e_i2: Vec<i32> = Vec::new();
     let e_i3: Vec<i32> = Vec::new();
     let e_i4: Vec<i32> = Vec::new();
     let e_i5: Vec<i32> = Vec::new();
     let e_i6: Vec<i32> = Vec::new();
-    return ResolveGraph { ok: false, err: err, root_norm: String::from(""), lockfile_dir: String::from(""), pkg_name: e_s1, pkg_norm: e_s2, pkg_major: e_i1, pkg_minor: e_i2, pkg_patch: e_i3, pkg_dir: e_s3, pkg_source: e_s4, dep_pkg: e_i4, dep_norm: e_s5, dep_has_req: e_i5, dep_req_text: e_s6, dep_path: e_s7, req_dir: e_s8, req_requirer: e_s9, req_has: e_i6, req_text: e_s10 };
+    let e_i7: Vec<i32> = Vec::new();
+    return ResolveGraph { ok: false, err: err, root_norm: String::from(""), lockfile_dir: String::from(""), pkg_name: e_s1, pkg_norm: e_s2, pkg_major: e_i1, pkg_minor: e_i2, pkg_patch: e_i3, pkg_dir: e_s3, pkg_source: e_s4, pkg_checksum: e_s11, dep_pkg: e_i4, dep_norm: e_s5, dep_has_req: e_i5, dep_req_text: e_s6, dep_path: e_s7, dep_git: e_i7, dep_git_ref: e_s12, req_dir: e_s8, req_requirer: e_s9, req_has: e_i6, req_text: e_s10 };
 }
 
 pub fn resolve_graph_ok(g: &ResolveGraph) -> bool {
@@ -459,6 +484,10 @@ pub fn resolve_graph_pkg_dir(g: &ResolveGraph, i: i32) -> String {
 
 pub fn resolve_graph_pkg_source(g: &ResolveGraph, i: i32) -> String {
     return format!("{}", g.pkg_source[i]);
+}
+
+pub fn resolve_graph_pkg_checksum(g: &ResolveGraph, i: i32) -> String {
+    return format!("{}", g.pkg_checksum[i]);
 }
 
 pub fn resolve_graph_pkg_version(g: &ResolveGraph, i: i32) -> String {
@@ -535,6 +564,36 @@ pub fn resolve_graph_pkg_dep_path(g: &ResolveGraph, i: i32, j: i32) -> String {
             seen += 1;
             if seen == j {
                 return format!("{}", g.dep_path[k]);
+            }
+        }
+        k += 1;
+    }
+    return String::from("");
+}
+
+pub fn resolve_graph_pkg_dep_is_git(g: &ResolveGraph, i: i32, j: i32) -> i32 {
+    let mut seen = -1;
+    let mut k = 0;
+    while k < g.dep_pkg.len() {
+        if g.dep_pkg[k] == i {
+            seen += 1;
+            if seen == j {
+                return g.dep_git[k];
+            }
+        }
+        k += 1;
+    }
+    return 0;
+}
+
+pub fn resolve_graph_pkg_dep_git_ref(g: &ResolveGraph, i: i32, j: i32) -> String {
+    let mut seen = -1;
+    let mut k = 0;
+    while k < g.dep_pkg.len() {
+        if g.dep_pkg[k] == i {
+            seen += 1;
+            if seen == j {
+                return format!("{}", g.dep_git_ref[k]);
             }
         }
         k += 1;
@@ -668,6 +727,20 @@ fn resolve_visit(
     dep_has_req: &mut Vec<i32>,
     dep_req_text: &mut Vec<String>,
     dep_path: &mut Vec<String>,
+    // v3.4: per-package checksum ("" = none), per-edge git
+    // markers, resolution options, and the (source, checksum)
+    // the caller recorded for this package (empty for the root).
+    pkg_checksum: &mut Vec<String>,
+    dep_git: &mut Vec<i32>,
+    dep_git_ref: &mut Vec<String>,
+    ferra_home: &str,
+    offline: i32,
+    registry_override: &str,
+    has_registry_override: i32,
+    next_source: &str,
+    has_next_source: i32,
+    next_checksum: &str,
+    has_next_checksum: i32,
 ) -> (bool, String) {
     let mp = format!("{}", manifest_path);
     let m = manifest_parse_file(&mp);
@@ -785,6 +858,8 @@ fn resolve_visit(
     let mut dep_has_l: Vec<i32> = Vec::new();
     let mut dep_text_l: Vec<String> = Vec::new();
     let mut dep_path_l: Vec<String> = Vec::new();
+    let mut dep_git_l: Vec<i32> = Vec::new();
+    let mut dep_gitref_l: Vec<String> = Vec::new();
     let ndeps = manifest_dep_count(&m);
     let mut di = 0;
     while di < ndeps {
@@ -792,19 +867,110 @@ fn resolve_visit(
         let dep_path_w = manifest_dep_path(&m, di);
         let dep_line = manifest_dep_line(&m, di);
         let dep_has = manifest_dep_has_version(&m, di);
+        let dep_has_i = if dep_has { 1 } else { 0 };
         let dep_req_t = manifest_dep_req_text(&m, di);
-        let dep_dir_raw = resolve_join(&own_dir, &dep_path_w);
-        if !resolve_dir_exists(&dep_dir_raw) {
-            let disp = resolve_display_path(&mp, cwd);
-            return (false, format!("error: cannot find dependency '{}' (looked for {}) declared in ferra.toml at {}:{}", dep_name, dep_path_w, disp, dep_line));
-        }
-        let dep_manifest_path = resolve_join(&dep_dir_raw, "ferra.toml");
-        if !resolve_file_exists(&dep_manifest_path) {
-            return (false, format!("error: dependency '{}' at {} has no ferra.toml; a dependency must be a package (see docs/design/V2.0.md §2.1)", dep_name, dep_path_w));
-        }
-        let dep_dir_norm = resolve_normalize_path(&dep_dir_raw);
-        if dep_dir_norm == own_dir {
-            return (false, format!("error: package '{}' depends on itself", mname));
+        // v3.4 (§3.1, §8): resolve the dependency's directory
+        // by source kind, then visit its manifest. Registry/git
+        // deps resolve through the cache; the lockfile source +
+        // checksum travel in `next_*` for the recursive visit.
+        let mut dep_manifest_path = String::from("");
+        let mut as_written = String::from("");
+        let mut next_src = String::from("");
+        let mut has_next_src = 0;
+        let mut next_sum = String::from("");
+        let mut has_next_sum = 0;
+        let mut dep_git_one = 0;
+        let mut dep_gitref_one = String::from("");
+        if manifest_dep_is_path(&m, di) {
+            let dep_dir_raw = resolve_join(&own_dir, &dep_path_w);
+            if !resolve_dir_exists(&dep_dir_raw) {
+                let disp = resolve_display_path(&mp, cwd);
+                return (false, format!("error: cannot find dependency '{}' (looked for {}) declared in ferra.toml at {}:{}", dep_name, dep_path_w, disp, dep_line));
+            }
+            let dep_mp = resolve_join(&dep_dir_raw, "ferra.toml");
+            if !resolve_file_exists(&dep_mp) {
+                return (false, format!("error: dependency '{}' at {} has no ferra.toml; a dependency must be a package (see docs/design/V2.0.md §2.1)", dep_name, dep_path_w));
+            }
+            let dep_dir_norm = resolve_normalize_path(&dep_dir_raw);
+            if dep_dir_norm == own_dir {
+                return (false, format!("error: package '{}' depends on itself", mname));
+            }
+            dep_manifest_path = format!("{}", dep_mp);
+            as_written = format!("{}", dep_path_w);
+        } else if manifest_dep_is_registry(&m, di) {
+            let mut reg = String::from("");
+            if manifest_dep_has_registry(&m, di) {
+                reg = manifest_dep_registry(&m, di);
+            } else if has_registry_override == 1 {
+                reg = format!("{}", registry_override);
+            } else {
+                reg = registry_default_registry(ferra_home);
+            }
+            let rd = registry_dir(&reg);
+            if !rd.0 {
+                return (false, format!("{}", rd.2));
+            }
+            let registry = format!("{}", rd.1);
+            let idx = registry_read_index(&registry, &dep_name);
+            if !registry_index_ok(&idx) {
+                return (false, registry_index_err(&idx));
+            }
+            let pick = registry_pick_version(&idx, &dep_req_t, dep_has_i);
+            if pick < 0 {
+                let mut req_disp = String::from("any");
+                if dep_has {
+                    req_disp = format!("{}", dep_req_t);
+                }
+                let disp = resolve_display_path(&mp, cwd);
+                return (false, format!("error: package '{}' {} not found in registry '{}' (declared in ferra.toml at {}:{})", dep_name, req_disp, registry, disp, dep_line));
+            }
+            let ver_text = registry_index_version_text(&idx, pick);
+            let csum = registry_index_checksum(&idx, pick);
+            let dname = registry_index_dirname(&idx, pick);
+            let f = registry_fetch(&registry, &dep_name, &ver_text, &csum, &dname, ferra_home, offline);
+            if !f.0 {
+                return (false, format!("{}", f.2));
+            }
+            let cached = format!("{}", f.1);
+            dep_manifest_path = registry_join(&cached, "ferra.toml");
+            let src = format!("registry+{}@{}", dep_name, ver_text);
+            as_written = format!("{}", src);
+            next_src = format!("{}", src);
+            has_next_src = 1;
+            next_sum = format!("{}", csum);
+            has_next_sum = 1;
+        } else if manifest_dep_is_git(&m, di) {
+            let url = manifest_dep_git(&m, di);
+            let gr = manifest_dep_git_ref(&m, di);
+            let git_ref = format!("{}", gr.0);
+            let chk = registry_ensure_git_checkout(&url, &git_ref, ferra_home, offline);
+            if !chk.0 {
+                return (false, format!("{}", chk.2));
+            }
+            let cached = format!("{}", chk.1);
+            let cmanifest = registry_join(&cached, "ferra.toml");
+            let checked = manifest_parse_file(&cmanifest);
+            if !checked.ok {
+                return (false, format!("error: git dependency '{}@{}': {}", url, git_ref, manifest_err_of(&checked)));
+            }
+            let checked_name = manifest_name(&checked);
+            if checked_name != dep_name {
+                return (false, format!("error: git dependency '{}' at '{}@{}' is a package named '{}', not '{}'", dep_name, url, git_ref, checked_name, dep_name));
+            }
+            let csum2 = registry_package_checksum(&cached);
+            dep_manifest_path = format!("{}", cmanifest);
+            let src = format!("git+{}@{}", url, git_ref);
+            as_written = format!("{}", src);
+            next_src = format!("{}", src);
+            has_next_src = 1;
+            if csum2.0 {
+                next_sum = format!("{}", csum2.1);
+                has_next_sum = 1;
+            }
+            dep_git_one = 1;
+            dep_gitref_one = format!("{}", git_ref);
+        } else {
+            return (false, format!("error: dependency '{}' has no source; give it a 'path', a 'version' (registry), or a 'git' URL", dep_name));
         }
         let dep_norm_s = manifest_normalize_name(&dep_name);
         dep_norm_l.push(format!("{}", dep_norm_s));
@@ -814,11 +980,15 @@ fn resolve_visit(
             dep_has_l.push(0);
         }
         dep_text_l.push(format!("{}", dep_req_t));
-        dep_path_l.push(format!("{}", dep_path_w));
+        dep_path_l.push(format!("{}", as_written));
+        dep_git_l.push(dep_git_one);
+        dep_gitref_l.push(format!("{}", dep_gitref_one));
         let req_t = format!("{}", dep_req_t);
-        let dp = format!("{}", dep_path_w);
+        let aw = format!("{}", as_written);
         let dm = format!("{}", dep_manifest_path);
-        let r = resolve_visit(&dm, 1, &mname, &req_t, &dp, lockfile_dir, cwd, compiler_version, &mut *st, &mut *visited_dirs, &mut *visited_idx, &mut *by_name, &mut *by_name_dir, &mut *by_norm, &mut *by_norm_orig, &mut *as_written_dir, &mut *as_written_path, &mut *stack_names, &mut *stack_dirs, &mut *req_dir, &mut *req_requirer, &mut *req_has, &mut *req_text, &mut *pkg_name, &mut *pkg_norm, &mut *pkg_major, &mut *pkg_minor, &mut *pkg_patch, &mut *pkg_freestanding, &mut *pkg_dir, &mut *pkg_source, &mut *dep_pkg, &mut *dep_norm, &mut *dep_has_req, &mut *dep_req_text, &mut *dep_path);
+        let ns = format!("{}", next_src);
+        let ncs = format!("{}", next_sum);
+        let r = resolve_visit(&dm, 1, &mname, &req_t, &aw, lockfile_dir, cwd, compiler_version, &mut *st, &mut *visited_dirs, &mut *visited_idx, &mut *by_name, &mut *by_name_dir, &mut *by_norm, &mut *by_norm_orig, &mut *as_written_dir, &mut *as_written_path, &mut *stack_names, &mut *stack_dirs, &mut *req_dir, &mut *req_requirer, &mut *req_has, &mut *req_text, &mut *pkg_name, &mut *pkg_norm, &mut *pkg_major, &mut *pkg_minor, &mut *pkg_patch, &mut *pkg_freestanding, &mut *pkg_dir, &mut *pkg_source, &mut *dep_pkg, &mut *dep_norm, &mut *dep_has_req, &mut *dep_req_text, &mut *dep_path, &mut *pkg_checksum, &mut *dep_git, &mut *dep_git_ref, ferra_home, offline, registry_override, has_registry_override, &ns, has_next_src, &ncs, has_next_sum);
         if !r.0 {
             return r;
         }
@@ -840,8 +1010,20 @@ fn resolve_visit(
         pkg_freestanding.push(0);
     }
     pkg_dir.push(format!("{}", own_dir));
-    let src = format!("path+{}", resolve_relative_path(lockfile_dir, &own_dir));
-    pkg_source.push(src);
+    // v3.4: a registry/git dependency keeps the source +
+    // checksum its resolver recorded; path deps (and the root)
+    // use the `path+…` source as before.
+    if has_next_source == 1 {
+        pkg_source.push(format!("{}", next_source));
+    } else {
+        let src = format!("path+{}", resolve_relative_path(lockfile_dir, &own_dir));
+        pkg_source.push(src);
+    }
+    if has_next_checksum == 1 {
+        pkg_checksum.push(format!("{}", next_checksum));
+    } else {
+        pkg_checksum.push(String::from(""));
+    }
     let mut j = 0;
     while j < dep_norm_l.len() {
         dep_pkg.push(idx);
@@ -852,6 +1034,9 @@ fn resolve_visit(
         dep_req_text.push(dt);
         let dp2 = format!("{}", dep_path_l[j]);
         dep_path.push(dp2);
+        dep_git.push(dep_git_l[j]);
+        let dgr = format!("{}", dep_gitref_l[j]);
+        dep_git_ref.push(dgr);
         j += 1;
     }
     return (true, String::from(""));
@@ -874,6 +1059,7 @@ fn resolve_check_requirements(
     pkg_minor: &Vec<i32>,
     pkg_patch: &Vec<i32>,
     pkg_dir: &Vec<String>,
+    pkg_source: &Vec<String>,
     req_dir: &Vec<String>,
     req_requirer: &Vec<String>,
     req_has: &Vec<i32>,
@@ -881,6 +1067,8 @@ fn resolve_check_requirements(
     dep_pkg: &Vec<i32>,
     dep_norm: &Vec<String>,
     dep_path: &Vec<String>,
+    dep_git: &Vec<i32>,
+    dep_git_ref: &Vec<String>,
 ) -> (bool, String) {
     let mut i = 0;
     while i < pkg_name.len() {
@@ -957,6 +1145,8 @@ fn resolve_check_requirements(
                         }
                         qi += 1;
                     }
+                    let mut edge_git = 0;
+                    let mut edge_ref = String::from("");
                     if rq_idx >= 0 {
                         let mut d = 0;
                         while d < dep_pkg.len() {
@@ -964,10 +1154,24 @@ fn resolve_check_requirements(
                                 let dn = format!("{}", dep_norm[d]);
                                 if dn == pnorm {
                                     path_written = format!("{}", dep_path[d]);
+                                    edge_git = dep_git[d];
+                                    edge_ref = format!("{}", dep_git_ref[d]);
                                 }
                             }
                             d += 1;
                         }
+                    }
+                    // v3.4: a git dep names the checkout, not a
+                    // path (Rust `check_requirements`); a registry
+                    // dep names its cache directory (Rust falls
+                    // back to `pkg.dir` — a registry dep has no
+                    // `path` in the manifest).
+                    if edge_git == 1 {
+                        return (false, format!("error: package '{}' requires '{}' {}, but the git checkout at {} is version {}", requirer, pname, t, edge_ref, ver_s));
+                    }
+                    let psrc = format!("{}", pkg_source[i]);
+                    if psrc.starts_with("registry+") {
+                        path_written = format!("{}", pdir);
                     }
                     return (false, format!("error: package '{}' requires '{}' {}, but {} is version {}", requirer, pname, t, path_written, ver_s));
                 }
@@ -985,7 +1189,21 @@ fn resolve_check_requirements(
 // to it. `cwd` is the process working directory ("" when
 // unknown) for display paths in errors; `compiler_version` is
 // e.g. "2.0.0" for the compat check.
+//
+// Defaults: the Ferra compiler's ferra home (`./.ferra`),
+// online, no registry override. For options, use
+// `resolve_resolve_with_opts`.
 pub fn resolve_resolve(root_manifest_path: &str, lockfile_dir: &str, cwd: &str, compiler_version: &str) -> ResolveGraph {
+    let home = registry_ferra_home();
+    return resolve_resolve_with_opts(root_manifest_path, lockfile_dir, cwd, compiler_version, &home, 0, "", 0);
+}
+
+// Like `resolve_resolve`, with v3.4 options: `ferra_home` (the
+// cache/registry home), `offline` (1 = cache only), and an
+// optional registry override (`has_registry_override` 1 =
+// `registry_override` is a registry spec — a path or `file://`
+// URL — used when a registry dep names no registry of its own).
+pub fn resolve_resolve_with_opts(root_manifest_path: &str, lockfile_dir: &str, cwd: &str, compiler_version: &str, ferra_home: &str, offline: i32, registry_override: &str, has_registry_override: i32) -> ResolveGraph {
     let lock_norm = resolve_normalize_path(lockfile_dir);
     let mut st: Vec<i32> = Vec::new();
     st.push(0);
@@ -1013,13 +1231,16 @@ pub fn resolve_resolve(root_manifest_path: &str, lockfile_dir: &str, cwd: &str, 
     let mut pkg_freestanding: Vec<i32> = Vec::new();
     let mut pkg_dir: Vec<String> = Vec::new();
     let mut pkg_source: Vec<String> = Vec::new();
+    let mut pkg_checksum: Vec<String> = Vec::new();
     let mut dep_pkg: Vec<i32> = Vec::new();
     let mut dep_norm: Vec<String> = Vec::new();
     let mut dep_has_req: Vec<i32> = Vec::new();
     let mut dep_req_text: Vec<String> = Vec::new();
     let mut dep_path: Vec<String> = Vec::new();
+    let mut dep_git: Vec<i32> = Vec::new();
+    let mut dep_git_ref: Vec<String> = Vec::new();
     let rmp = format!("{}", root_manifest_path);
-    let r = resolve_visit(&rmp, 0, "", "", "", &lock_norm, cwd, compiler_version, &mut st, &mut visited_dirs, &mut visited_idx, &mut by_name, &mut by_name_dir, &mut by_norm, &mut by_norm_orig, &mut as_written_dir, &mut as_written_path, &mut stack_names, &mut stack_dirs, &mut req_dir, &mut req_requirer, &mut req_has, &mut req_text, &mut pkg_name, &mut pkg_norm, &mut pkg_major, &mut pkg_minor, &mut pkg_patch, &mut pkg_freestanding, &mut pkg_dir, &mut pkg_source, &mut dep_pkg, &mut dep_norm, &mut dep_has_req, &mut dep_req_text, &mut dep_path);
+    let r = resolve_visit(&rmp, 0, "", "", "", &lock_norm, cwd, compiler_version, &mut st, &mut visited_dirs, &mut visited_idx, &mut by_name, &mut by_name_dir, &mut by_norm, &mut by_norm_orig, &mut as_written_dir, &mut as_written_path, &mut stack_names, &mut stack_dirs, &mut req_dir, &mut req_requirer, &mut req_has, &mut req_text, &mut pkg_name, &mut pkg_norm, &mut pkg_major, &mut pkg_minor, &mut pkg_patch, &mut pkg_freestanding, &mut pkg_dir, &mut pkg_source, &mut dep_pkg, &mut dep_norm, &mut dep_has_req, &mut dep_req_text, &mut dep_path, &mut pkg_checksum, &mut dep_git, &mut dep_git_ref, ferra_home, offline, registry_override, has_registry_override, "", 0, "", 0);
     if !r.0 {
         return resolve_graph_failed(format!("{}", r.1));
     }
@@ -1042,7 +1263,7 @@ pub fn resolve_resolve(root_manifest_path: &str, lockfile_dir: &str, cwd: &str, 
     if root_norm == "" && pkg_norm.len() > 0 {
         root_norm = format!("{}", pkg_norm[pkg_norm.len() - 1]);
     }
-    let cr = resolve_check_requirements(&pkg_name, &pkg_norm, &pkg_major, &pkg_minor, &pkg_patch, &pkg_dir, &req_dir, &req_requirer, &req_has, &req_text, &dep_pkg, &dep_norm, &dep_path);
+    let cr = resolve_check_requirements(&pkg_name, &pkg_norm, &pkg_major, &pkg_minor, &pkg_patch, &pkg_dir, &pkg_source, &req_dir, &req_requirer, &req_has, &req_text, &dep_pkg, &dep_norm, &dep_path, &dep_git, &dep_git_ref);
     if !cr.0 {
         return resolve_graph_failed(format!("{}", cr.1));
     }
@@ -1062,7 +1283,7 @@ pub fn resolve_resolve(root_manifest_path: &str, lockfile_dir: &str, cwd: &str, 
         }
         ri2 += 1;
     }
-    return ResolveGraph { ok: true, err: String::from(""), root_norm: root_norm, lockfile_dir: lock_norm, pkg_name: pkg_name, pkg_norm: pkg_norm, pkg_major: pkg_major, pkg_minor: pkg_minor, pkg_patch: pkg_patch, pkg_dir: pkg_dir, pkg_source: pkg_source, dep_pkg: dep_pkg, dep_norm: dep_norm, dep_has_req: dep_has_req, dep_req_text: dep_req_text, dep_path: dep_path, req_dir: req_dir, req_requirer: req_requirer, req_has: req_has, req_text: req_text };
+    return ResolveGraph { ok: true, err: String::from(""), root_norm: root_norm, lockfile_dir: lock_norm, pkg_name: pkg_name, pkg_norm: pkg_norm, pkg_major: pkg_major, pkg_minor: pkg_minor, pkg_patch: pkg_patch, pkg_dir: pkg_dir, pkg_source: pkg_source, pkg_checksum: pkg_checksum, dep_pkg: dep_pkg, dep_norm: dep_norm, dep_has_req: dep_has_req, dep_req_text: dep_req_text, dep_path: dep_path, dep_git: dep_git, dep_git_ref: dep_git_ref, req_dir: req_dir, req_requirer: req_requirer, req_has: req_has, req_text: req_text };
 }
 
 // ---------- workspace member expansion ----------

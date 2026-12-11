@@ -1,0 +1,91 @@
+// docs/design/V4.2.md §1.5: `local_addr` — a v4 listener, a v6
+// listener and a UDP socket report their exact bound address; a
+// connected stream reports a 127.0.0.1 ephemeral address; a port-0
+// listener reports a non-zero port. The listener is never accepted
+// on: the connect succeeds against the backlog.
+// Expected stdout:
+// `127.0.0.1:18096\n[::1]:18097\n127.0.0.1:18098\nstream ok\nport0 ok`.
+fn main() {
+    let listener = match std::net::TcpListener::bind("127.0.0.1:18096") {
+        Ok(l) => l,
+        Err(e) => {
+            println!("bind err {}", e);
+            return;
+        },
+    };
+    match listener.local_addr() {
+        Ok(a) => println!("{}", a),
+        Err(e) => {
+            println!("local_addr err {}", e);
+            return;
+        },
+    }
+    let listener6 = match std::net::TcpListener::bind("[::1]:18097") {
+        Ok(l) => l,
+        Err(e) => {
+            println!("bind6 err {}", e);
+            return;
+        },
+    };
+    match listener6.local_addr() {
+        Ok(a) => println!("{}", a),
+        Err(e) => {
+            println!("local_addr err {}", e);
+            return;
+        },
+    }
+    let udp = match std::net::UdpSocket::bind("127.0.0.1:18098") {
+        Ok(s) => s,
+        Err(e) => {
+            println!("udp bind err {}", e);
+            return;
+        },
+    };
+    match udp.local_addr() {
+        Ok(a) => println!("{}", a),
+        Err(e) => {
+            println!("local_addr err {}", e);
+            return;
+        },
+    }
+    let stream = match std::net::TcpStream::connect("127.0.0.1:18096") {
+        Ok(s) => s,
+        Err(e) => {
+            println!("connect err {}", e);
+            return;
+        },
+    };
+    match stream.local_addr() {
+        Ok(a) => {
+            if a.starts_with("127.0.0.1:") {
+                println!("stream ok");
+            } else {
+                println!("stream bad {}", a);
+            }
+        },
+        Err(e) => {
+            println!("local_addr err {}", e);
+            return;
+        },
+    }
+    let any = match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(e) => {
+            println!("bind0 err {}", e);
+            return;
+        },
+    };
+    match any.local_addr() {
+        Ok(a) => {
+            if a.starts_with("127.0.0.1:") && a != "127.0.0.1:0" {
+                println!("port0 ok");
+            } else {
+                println!("port0 bad {}", a);
+            }
+        },
+        Err(e) => {
+            println!("local_addr err {}", e);
+            return;
+        },
+    }
+}

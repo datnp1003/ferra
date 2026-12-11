@@ -1,0 +1,41 @@
+// v3.2: select over two receivers — a value is waiting
+// on the second only, so select returns `1` with the
+// value; after both senders are dropped (closed and
+// drained) select returns `0` with `None` (first receiver
+// wins on close).
+// Expected stdout: `1`, `42`, `0`, `-1` (one line each).
+fn drop_tx(tx: Sender<i32>) -> i32 {
+    return 0;
+}
+
+fn main() {
+    let (tx1, rx1) = std::sync::mpsc::channel(1);
+    let (tx2, rx2) = std::sync::mpsc::channel(1);
+    tx2.send(42);
+    let pair = std::sync::mpsc::select(&rx1, &rx2);
+    println!("{}", pair.0);
+    match pair.1 {
+        Some(v) => {
+            println!("{}", v);
+        }
+        None => {
+            println!("-1");
+        },
+    }
+    // Close both channels: the senders are dropped when
+    // these threads return.
+    let h1 = std::thread::spawn(drop_tx, tx1);
+    let h2 = std::thread::spawn(drop_tx, tx2);
+    h1.join();
+    h2.join();
+    let pair2 = std::sync::mpsc::select(&rx1, &rx2);
+    println!("{}", pair2.0);
+    match pair2.1 {
+        Some(v) => {
+            println!("{}", v);
+        }
+        None => {
+            println!("-1");
+        },
+    }
+}

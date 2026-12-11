@@ -73,6 +73,15 @@
 //   * `ferra run` cannot execute a freestanding binary
 //     (exit 2): boot it under QEMU or load it with a
 //     bootloader (docs/design/V3.1.md §9).
+//   * v3.4 (docs/design/V3.4.md §8): `ferra add --git` cannot
+//     verify the URL with `git ls-remote` (no process
+//     spawning) — the entry is added unverified, with a note,
+//     and `ferra build` verifies it from the cache. Git
+//     dependencies are cache-only: a missing cache entry is
+//     the "not in the offline cache" error. The default
+//     `--ferra-home` is `./.ferra` under the cwd (Ferra has
+//     no `std::env::var` — only `args` and `current_dir`),
+//     not `$HOME/.ferra` as in the Rust compiler.
 //   * `ferra lsp` is an unknown command (exit 2): it has no
 //     Ferra-driver counterpart (docs/self-hosting/PORT-V2.0.md G51) and is
 //     deliberately not listed in `--help`. `ferra fmt` IS
@@ -129,16 +138,17 @@ mod codegen_codegen;
 mod manifest_manifest;
 mod resolve_resolve;
 mod lockfile_lockfile;
+mod registry_registry;
 mod fmt_fmt;
 
 // ---------- help / version ----------
 
 pub fn driver_version() -> String {
-    return String::from("ferra 3.1.0");
+    return String::from("ferra 4.1.0");
 }
 
 pub fn driver_help() -> String {
-    let mut s = String::from("Ferra 3.1.0 — a memory-safe language that compiles straight to machine code\n");
+    let mut s = String::from("Ferra 4.1.0 — a memory-safe language that compiles straight to machine code\n");
     s.push_str("\n");
     s.push_str("USAGE:\n");
     s.push_str("    ferra build <file.fer> [--dump-ir] [--dump-ast] [--output <path>]\n");
@@ -190,6 +200,30 @@ pub fn driver_help() -> String {
     s.push_str("        (a targeted textual insertion: comments and\n");
     s.push_str("        formatting survive). Verifies the target exists\n");
     s.push_str("        and is a package before editing.\n");
+    s.push_str("    ferra add <name> --version <req> [--registry <url>]\n");
+    s.push_str("        Add a registry dependency (resolved from a local\n");
+    s.push_str("        file-based registry; the default registry is\n");
+    s.push_str("        <ferra-home>/registry). Verifies a satisfying\n");
+    s.push_str("        version exists in the registry before editing.\n");
+    s.push_str("    ferra add <name> --git <url> [--rev <sha> | --tag <t> |\n");
+    s.push_str("            --branch <b>] [--version <req>]\n");
+    s.push_str("        Add a git dependency (cached at build time).\n");
+    s.push_str("        This driver cannot verify the URL with\n");
+    s.push_str("        `git ls-remote` (no process spawning): the\n");
+    s.push_str("        entry is added without remote verification,\n");
+    s.push_str("        and `ferra build` verifies it from the cache.\n");
+    s.push_str("    ferra publish [--registry <path>] [--token <token>] [--dry-run]\n");
+    s.push_str("        Publish the current package to a local registry\n");
+    s.push_str("        (default: <ferra-home>/registry). Published\n");
+    s.push_str("        versions are immutable and must exceed the\n");
+    s.push_str("        latest published version. --token is accepted\n");
+    s.push_str("        for forward compatibility and ignored for local\n");
+    s.push_str("        registries; remote registries are not supported\n");
+    s.push_str("        yet. See docs/design/V3.4.md §5.\n");
+    s.push_str("    ferra clean [--cache] [--ferra-home <dir>]\n");
+    s.push_str("        Remove the project's target/ directory (and the\n");
+    s.push_str("        per-user cache with --cache). The lockfile,\n");
+    s.push_str("        manifests, and sources are untouched.\n");
     s.push_str("    ferra fmt [path ...] [--check] [--diff]\n");
     s.push_str("        Format .fer files in place (4-space indent, K&R braces,\n");
     s.push_str("        max 100 columns). A path may be a file or a directory\n");
@@ -204,14 +238,20 @@ pub fn driver_help() -> String {
     s.push_str("        for editors.\n");
     s.push_str("    ferra build [--manifest-path <path>] [-p <pkg>] [--locked]\n");
     s.push_str("            [--workspace] [--bin <name>] [--dump-ir]\n");
+    s.push_str("            [--offline] [--registry <url>] [--ferra-home <dir>]\n");
     s.push_str("        Build the project found by walking up from the\n");
     s.push_str("        current directory (or --manifest-path). Binaries\n");
     s.push_str("        go to target/<bin-name>. With no -p, builds the\n");
     s.push_str("        root package; a virtual workspace needs -p <package>\n");
     s.push_str("        or --workspace (build every binary member).\n");
     s.push_str("        --locked requires ferra.lock to match exactly.\n");
-    s.push_str("        A .fer file argument instead builds that one file\n");
-    s.push_str("        (single-file mode, unchanged from v1.3).\n");
+    s.push_str("        --offline resolves registry/git deps from the\n");
+    s.push_str("        cache only; --registry overrides the registry a\n");
+    s.push_str("        registry dep resolves from when it names none.\n");
+    s.push_str("        A second build of unchanged packages is a no-op\n");
+    s.push_str("        (`fresh <path>` per binary). A .fer file argument\n");
+    s.push_str("        instead builds that one file (single-file mode,\n");
+    s.push_str("        unchanged from v1.3).\n");
     s.push_str("    ferra run   <same flags> [--bin <name>] [-- <args...>]\n");
     s.push_str("        Build and run the (single) binary, or the one\n");
     s.push_str("        named by --bin. Arguments after `--` go to the\n");
@@ -241,6 +281,14 @@ pub fn driver_help() -> String {
     s.push_str("    -p / --package <pkg>     Workspace member to build (also --package=)\n");
     s.push_str("    --workspace              Build/check every workspace member\n");
     s.push_str("    --locked                 Require ferra.lock to match exactly\n");
+    s.push_str("    --offline                Resolve registry/git dependencies from\n");
+    s.push_str("                             the cache only (also for `ferra add`)\n");
+    s.push_str("    --registry <url>         Registry to resolve registry deps from\n");
+    s.push_str("                             when the dep names none (a path or\n");
+    s.push_str("                             file:// URL; also --registry=<url>)\n");
+    s.push_str("    --ferra-home <dir>       Per-user Ferra directory (default\n");
+    s.push_str("                             ./.ferra under the current directory;\n");
+    s.push_str("                             also --ferra-home=<dir>)\n");
     s.push_str("    --bin <name>             Which binary to build/run (also --bin=)\n");
     s.push_str("    --lib                    `ferra new` / `ferra init` only: library\n");
     s.push_str("                             package instead of a binary\n");
@@ -372,7 +420,7 @@ pub fn driver_dump_tokens(file: String, content: String) -> i32 {
 // requirements against (docs/design/V2.0.md §7): the driver version
 // without the `ferra ` prefix.
 pub fn driver_compiler_version() -> String {
-    return String::from("3.1.0");
+    return String::from("4.1.0");
 }
 
 // The process working directory, or "" when it cannot be
@@ -686,21 +734,104 @@ pub fn driver_insert_dependency_line(text: &str, entry: &str) -> (bool, String) 
     return (true, out);
 }
 
-// `ferra add <name> --path <dir> [--version <req>]`.
+// Shared tail of `ferra add`: read the manifest text, fail
+// when the dependency already exists, insert the entry, write
+// the file back, warn when a path target does not satisfy the
+// version requirement, and print the confirmation.
+// `target_version` is the path target's version ("", 0 when
+// there is no path target).
+fn driver_add_write(manifest_path: &str, name: &str, entry: &str, version: &str, has_version: i32, target_version: &str, has_target_version: i32) -> i32 {
+    // Statement form, not `let text = match ...`: stage-1's
+    // typechecker rejects a value-position `match` whose Err
+    // arm diverges (`return`) — "arms have different types:
+    // `String` vs `()`" (docs/self-hosting/PORT-V2.0.md §2 pitfall 5).
+    let mut text = String::from("");
+    match std::fs::read_to_string(manifest_path) {
+        Ok(t) => {
+            text = format!("{}", t);
+        },
+        Err(e) => {
+            println!("error: cannot read {}: {}", manifest_path, e);
+            return 1;
+        },
+    }
+    // The dependency must not already exist.
+    let existing = manifest_parse_text(&text, manifest_path);
+    if existing.ok {
+        let mut di = 0;
+        let mut dup = false;
+        while di < manifest_dep_count(&existing) {
+            if manifest_dep_name(&existing, di) == name {
+                dup = true;
+            }
+            di += 1;
+        }
+        if dup {
+            println!("error: dependency '{}' already exists in ferra.toml; edit the file directly to change it", name);
+            return 1;
+        }
+    }
+    let ins = driver_insert_dependency_line(&text, entry);
+    if !ins.0 {
+        println!("error: could not edit {}", manifest_path);
+        return 1;
+    }
+    let new_text = format!("{}", ins.1);
+    match std::fs::write(manifest_path, &new_text) {
+        Ok(()) => {},
+        Err(e) => {
+            println!("error: cannot write {}: {}", manifest_path, e);
+            return 1;
+        },
+    }
+    if has_version == 1 && has_target_version == 1 {
+        let pv = manifest_req_try_parse(version);
+        let req = pv.1;
+        let tv = manifest_version_try_parse(target_version);
+        // Copy out of the tuple first: `&tv.1` (the address of
+        // a tuple field) miscompiles in the Ferra compiler,
+        // like `&struct.field`. Read the bool before moving
+        // the version out — the borrow checker is
+        // flow-insensitive.
+        let tv_ok = tv.0;
+        let tvv = tv.1;
+        if tv_ok && !manifest_req_satisfies(&req, &tvv) {
+            let req_text = manifest_req_text(&req);
+            eprintln!("warning: '{}' is version {}, which does not satisfy {}; 'ferra build' will fail until this is fixed", name, target_version, req_text);
+        }
+    }
+    println!("added dependency '{}' to ferra.toml", name);
+    return 0;
+}
+
+// `ferra add <name> (--path <dir> | --version <req> |
+// --git <url>) [--version <req>] [--registry <url>]
+// [--rev <sha> | --tag <t> | --branch <b>] [--offline]`.
 // Mirrors Rust `cmd_add`.
 pub fn driver_cmd_add(args: &Vec<String>) -> i32 {
     let mut name = String::from("");
     let mut has_name = false;
     let mut path = String::from("");
     let mut has_path = false;
+    let mut git = String::from("");
+    let mut has_git = false;
+    let mut rev = String::from("");
+    let mut has_rev = false;
+    let mut tag = String::from("");
+    let mut has_tag = false;
+    let mut branch = String::from("");
+    let mut has_branch = false;
+    let mut registry = String::from("");
+    let mut has_registry = false;
     let mut version = String::from("");
     let mut has_version = false;
+    let mut offline = 0;
     let mut i = 0;
     while i < args.len() {
         let a = format!("{}", args[i]);
         if a == "--path" {
             if i + 1 >= args.len() {
-                println!("error: usage: ferra add <name> --path <dir> [--version <req>]");
+                println!("error: --path needs a value");
                 return 2;
             }
             i += 1;
@@ -709,9 +840,64 @@ pub fn driver_cmd_add(args: &Vec<String>) -> i32 {
         } else if a.starts_with("--path=") {
             path = driver_tail(&a, 7);
             has_path = true;
+        } else if a == "--git" {
+            if i + 1 >= args.len() {
+                println!("error: --git needs a value");
+                return 2;
+            }
+            i += 1;
+            git = format!("{}", args[i]);
+            has_git = true;
+        } else if a.starts_with("--git=") {
+            git = driver_tail(&a, 6);
+            has_git = true;
+        } else if a == "--rev" {
+            if i + 1 >= args.len() {
+                println!("error: --rev needs a value");
+                return 2;
+            }
+            i += 1;
+            rev = format!("{}", args[i]);
+            has_rev = true;
+        } else if a.starts_with("--rev=") {
+            rev = driver_tail(&a, 6);
+            has_rev = true;
+        } else if a == "--tag" {
+            if i + 1 >= args.len() {
+                println!("error: --tag needs a value");
+                return 2;
+            }
+            i += 1;
+            tag = format!("{}", args[i]);
+            has_tag = true;
+        } else if a.starts_with("--tag=") {
+            tag = driver_tail(&a, 6);
+            has_tag = true;
+        } else if a == "--branch" {
+            if i + 1 >= args.len() {
+                println!("error: --branch needs a value");
+                return 2;
+            }
+            i += 1;
+            branch = format!("{}", args[i]);
+            has_branch = true;
+        } else if a.starts_with("--branch=") {
+            branch = driver_tail(&a, 9);
+            has_branch = true;
+        } else if a == "--registry" {
+            if i + 1 >= args.len() {
+                println!("error: --registry needs a value");
+                return 2;
+            }
+            i += 1;
+            registry = format!("{}", args[i]);
+            has_registry = true;
+        } else if a.starts_with("--registry=") {
+            registry = driver_tail(&a, 11);
+            has_registry = true;
         } else if a == "--version" {
             if i + 1 >= args.len() {
-                println!("error: usage: ferra add <name> --path <dir> [--version <req>]");
+                println!("error: --version needs a value");
                 return 2;
             }
             i += 1;
@@ -720,6 +906,8 @@ pub fn driver_cmd_add(args: &Vec<String>) -> i32 {
         } else if a.starts_with("--version=") {
             version = driver_tail(&a, 10);
             has_version = true;
+        } else if a == "--offline" {
+            offline = 1;
         } else if a.starts_with("-") {
             println!("error: unknown flag for 'ferra add': {}", a);
             return 2;
@@ -733,8 +921,45 @@ pub fn driver_cmd_add(args: &Vec<String>) -> i32 {
         }
         i += 1;
     }
-    if !has_name || !has_path {
-        println!("error: usage: ferra add <name> --path <dir> [--version <req>]");
+    // `--offline` is accepted (it matters to the Rust
+    // compiler's git verification); this driver never verifies
+    // remotely, so it changes nothing here.
+    let _ = offline;
+    if !has_name {
+        println!("error: usage: ferra add <name> --path <dir> [--version <req>] | ferra add <name> --version <req> [--registry <url>] | ferra add <name> --git <url> [--rev <sha> | --tag <t> | --branch <b>] [--version <req>]");
+        return 2;
+    }
+    // Exactly one source kind: `path` / `git` / bare `version`
+    // (registry). A `version` requirement may accompany `path`
+    // or `git`; `--registry` needs `--version`.
+    if (has_path && has_git) || (has_path && has_registry) || (has_git && has_registry) {
+        println!("error: 'ferra add' takes exactly one source: --path, --version (registry), or --git");
+        return 2;
+    }
+    if has_registry && !has_version {
+        println!("error: --registry needs --version");
+        return 2;
+    }
+    if !has_path && !has_git && !has_version {
+        println!("error: 'ferra add' needs one of --path, --version (registry), or --git");
+        return 2;
+    }
+    let mut refs = 0;
+    if has_rev {
+        refs += 1;
+    }
+    if has_tag {
+        refs += 1;
+    }
+    if has_branch {
+        refs += 1;
+    }
+    if refs > 1 {
+        println!("error: 'ferra add' takes exactly one of --rev, --tag, --branch");
+        return 2;
+    }
+    if refs > 0 && !has_git {
+        println!("error: --rev / --tag / --branch need --git");
         return 2;
     }
     let disc = driver_discover_manifest(String::from(""), 0);
@@ -757,86 +982,301 @@ pub fn driver_cmd_add(args: &Vec<String>) -> i32 {
             return 2;
         }
     }
-    // Verify the target before editing (§6.1).
-    if !resolve_dir_exists(&path) && !resolve_file_exists(&path) {
-        println!("error: cannot find '{}'", path);
-        return 1;
-    }
-    let target_manifest_path = resolve_join(&path, "ferra.toml");
-    if !resolve_file_exists(&target_manifest_path) {
-        println!("error: '{}' has no ferra.toml; a dependency must be a package", path);
-        return 1;
-    }
-    let target_manifest = manifest_parse_file(&target_manifest_path);
-    if !target_manifest.ok {
-        println!("{}", target_manifest.err);
-        return 1;
-    }
-    let target_name = manifest_name(&target_manifest);
-    if target_name != name {
-        println!("error: package at '{}' is named '{}', not '{}'", path, target_name, name);
-        return 1;
-    }
-    // Statement form, not `let text = match ...`: stage-1's
-    // typechecker rejects a value-position `match` whose Err
-    // arm diverges (`return`) — "arms have different types:
-    // `String` vs `()`" (docs/self-hosting/PORT-V2.0.md §2 pitfall 5).
-    let mut text = String::from("");
-    match std::fs::read_to_string(&manifest_path) {
-        Ok(t) => {
-            text = format!("{}", t);
-        },
-        Err(e) => {
-            println!("error: cannot read {}: {}", manifest_path, e);
-            return 1;
-        },
-    }
-    // The dependency must not already exist.
-    let existing = manifest_parse_text(&text, &manifest_path);
-    if existing.ok {
-        let mut di = 0;
-        let mut dup = false;
-        while di < manifest_dep_count(&existing) {
-            if manifest_dep_name(&existing, di) == name {
-                dup = true;
-            }
-            di += 1;
-        }
-        if dup {
-            println!("error: dependency '{}' already exists in ferra.toml; edit the file directly to change it", name);
+    if has_path {
+        // Verify the target before editing (§6.1).
+        if !resolve_dir_exists(&path) && !resolve_file_exists(&path) {
+            println!("error: cannot find '{}'", path);
             return 1;
         }
+        let target_manifest_path = resolve_join(&path, "ferra.toml");
+        if !resolve_file_exists(&target_manifest_path) {
+            println!("error: '{}' has no ferra.toml; a dependency must be a package", path);
+            return 1;
+        }
+        let target_manifest = manifest_parse_file(&target_manifest_path);
+        if !target_manifest.ok {
+            println!("{}", target_manifest.err);
+            return 1;
+        }
+        let target_name = manifest_name(&target_manifest);
+        if target_name != name {
+            println!("error: package at '{}' is named '{}', not '{}'", path, target_name, name);
+            return 1;
+        }
+        let tver = manifest_version(&target_manifest);
+        let target_ver = manifest_version_to_string(&tver);
+        let mut entry = String::from("");
+        if has_version {
+            entry = format!("{} = {{ path = \"{}\", version = \"{}\" }}", name, path, version);
+        } else {
+            entry = format!("{} = {{ path = \"{}\" }}", name, path);
+        }
+        let has_ver_i = if has_version { 1 } else { 0 };
+        return driver_add_write(&manifest_path, &name, &entry, &version, has_ver_i, &target_ver, 1);
     }
-    let mut entry = String::from("");
-    if has_version {
-        entry = format!("{} = {{ path = \"{}\", version = \"{}\" }}", name, path, version);
+    if has_git {
+        // The Ferra driver cannot run `git ls-remote` (no
+        // process spawning — see the file header): the entry is
+        // added unverified, and `ferra build` verifies it from
+        // the cache.
+        println!("note: git dependency '{}' added without remote verification; 'ferra build' will verify it", git);
+        let mut entry = format!("{} = {{ git = \"{}\"", name, git);
+        if has_rev {
+            entry.push_str(&format!(", rev = \"{}\"", rev));
+        } else if has_tag {
+            entry.push_str(&format!(", tag = \"{}\"", tag));
+        } else if has_branch {
+            entry.push_str(&format!(", branch = \"{}\"", branch));
+        }
+        if has_version {
+            entry.push_str(&format!(", version = \"{}\"", version));
+        }
+        entry.push_str(" }");
+        return driver_add_write(&manifest_path, &name, &entry, &version, 0, "", 0);
+    }
+    // Registry dependency: verify a satisfying version exists
+    // in the registry before editing.
+    let mut reg = String::from("");
+    if has_registry {
+        reg = format!("{}", registry);
     } else {
-        entry = format!("{} = {{ path = \"{}\" }}", name, path);
+        let home = registry_ferra_home();
+        reg = registry_default_registry(&home);
     }
-    let ins = driver_insert_dependency_line(&text, &entry);
-    if !ins.0 {
-        println!("error: could not edit {}", manifest_path);
+    let rd = registry_dir(&reg);
+    if !rd.0 {
+        println!("{}", rd.2);
         return 1;
     }
-    let new_text = format!("{}", ins.1);
-    match std::fs::write(&manifest_path, &new_text) {
-        Ok(()) => {},
-        Err(e) => {
-            println!("error: cannot write {}: {}", manifest_path, e);
-            return 1;
-        },
+    let registry_dir_s = format!("{}", rd.1);
+    let idx = registry_read_index(&registry_dir_s, &name);
+    if !registry_index_ok(&idx) {
+        println!("{}", registry_index_err(&idx));
+        return 1;
     }
-    if has_version {
-        let pv = manifest_req_try_parse(&version);
-        let req = pv.1;
-        let tv = manifest_version(&target_manifest);
-        if !manifest_req_satisfies(&req, &tv) {
-            let req_text = manifest_req_text(&req);
-            let ver_text = manifest_version_to_string(&tv);
-            eprintln!("warning: '{}' is version {}, which does not satisfy {}; 'ferra build' will fail until this is fixed", name, ver_text, req_text);
+    let pick = registry_pick_version(&idx, &version, 1);
+    if pick < 0 {
+        println!("error: package '{}' {} not found in registry '{}'", name, version, registry_dir_s);
+        return 1;
+    }
+    let found_ver = registry_index_version_text(&idx, pick);
+    let mut entry = String::from("");
+    if has_registry {
+        entry = format!("{} = {{ version = \"{}\", registry = \"{}\" }}", name, version, registry);
+    } else {
+        entry = format!("{} = {{ version = \"{}\" }}", name, version);
+    }
+    println!("note: registry dependency '{}' {} resolves to {} in '{}'", name, version, found_ver, registry_dir_s);
+    return driver_add_write(&manifest_path, &name, &entry, &version, 0, "", 0);
+}
+
+// `ferra publish [--registry <path>] [--token <token>]
+// [--dry-run] [--manifest-path <path>] [--ferra-home <dir>]`
+// (docs/design/V3.4.md §5). Mirrors Rust `cmd_publish`: the
+// package must have no path deps and no branch git deps, and
+// its version must exceed the latest published one (see
+// `registry_publish`).
+pub fn driver_cmd_publish(args: &Vec<String>) -> i32 {
+    let mut registry_spec = String::from("");
+    let mut has_registry = 0;
+    let mut token = String::from("");
+    let mut has_token = 0;
+    let mut dry_run = 0;
+    let mut manifest_path = String::from("");
+    let mut has_manifest_path = 0;
+    let mut ferra_home = String::from("");
+    let mut has_ferra_home = 0;
+    let mut i = 0;
+    while i < args.len() {
+        let a = format!("{}", args[i]);
+        if a == "--registry" {
+            if i + 1 >= args.len() {
+                println!("error: --registry needs a value");
+                return 2;
+            }
+            i += 1;
+            registry_spec = format!("{}", args[i]);
+            has_registry = 1;
+        } else if a.starts_with("--registry=") {
+            registry_spec = driver_tail(&a, 11);
+            has_registry = 1;
+        } else if a == "--token" {
+            if i + 1 >= args.len() {
+                println!("error: --token needs a value");
+                return 2;
+            }
+            i += 1;
+            token = format!("{}", args[i]);
+            has_token = 1;
+        } else if a.starts_with("--token=") {
+            token = driver_tail(&a, 8);
+            has_token = 1;
+        } else if a == "--dry-run" {
+            dry_run = 1;
+        } else if a == "--manifest-path" {
+            if i + 1 >= args.len() {
+                println!("error: --manifest-path needs a value");
+                return 2;
+            }
+            i += 1;
+            manifest_path = format!("{}", args[i]);
+            has_manifest_path = 1;
+        } else if a.starts_with("--manifest-path=") {
+            manifest_path = driver_tail(&a, 16);
+            has_manifest_path = 1;
+        } else if a == "--ferra-home" {
+            if i + 1 >= args.len() {
+                println!("error: --ferra-home needs a value");
+                return 2;
+            }
+            i += 1;
+            ferra_home = format!("{}", args[i]);
+            has_ferra_home = 1;
+        } else if a.starts_with("--ferra-home=") {
+            ferra_home = driver_tail(&a, 13);
+            has_ferra_home = 1;
+        } else {
+            println!("error: unknown flag for 'ferra publish': {}", a);
+            return 2;
+        }
+        i += 1;
+    }
+    // A token is accepted for forward compatibility; a local
+    // file-based registry authenticates by filesystem access
+    // (§5.1).
+    let _ = token;
+    let _ = has_token;
+    let home = registry_ferra_home_with(&ferra_home, has_ferra_home);
+    let mut reg = String::from("");
+    if has_registry == 1 {
+        let rd = registry_dir(&registry_spec);
+        if !rd.0 {
+            println!("{}", rd.2);
+            return 1;
+        }
+        reg = format!("{}", rd.1);
+    } else {
+        reg = registry_default_registry(&home);
+    }
+    let disc = driver_discover_manifest(format!("{}", manifest_path), has_manifest_path);
+    if !disc.0 {
+        println!("{}", disc.1);
+        return 1;
+    }
+    let mpath = format!("{}", disc.1);
+    let m = manifest_parse_file(&mpath);
+    if !m.ok {
+        println!("{}", m.err);
+        return 1;
+    }
+    if !manifest_has_package(&m) {
+        println!("error: {} has no [package] section; only a package can be published", mpath);
+        return 1;
+    }
+    if !manifest_has_description(&m) {
+        let mname0 = manifest_name(&m);
+        eprintln!("warning: package '{}' has no 'description' in ferra.toml; add one so registry users know what it does", mname0);
+    }
+    let pkg_dir = manifest_dir(&m);
+    let p = registry_publish(&m, &pkg_dir, &reg, dry_run);
+    if !p.0 {
+        println!("{}", p.2);
+        return 1;
+    }
+    let mname = manifest_name(&m);
+    let ver = manifest_version(&m);
+    let ver_text = manifest_version_to_string(&ver);
+    if dry_run == 1 {
+        println!("would publish {} {} to {} (checksum {})", mname, ver_text, reg, p.1);
+    } else {
+        println!("published {} {} to {}", mname, ver_text, reg);
+    }
+    return 0;
+}
+
+// `ferra clean [--cache] [--ferra-home <dir>]
+// [--manifest-path <path>]` (docs/design/V3.4.md §5.3):
+// remove the project's `target/` directory (and, with
+// `--cache`, the per-user cache under `<ferra-home>/cache`).
+// Mirrors Rust `cmd_clean`.
+pub fn driver_cmd_clean(args: &Vec<String>) -> i32 {
+    let mut cache = 0;
+    let mut ferra_home = String::from("");
+    let mut has_ferra_home = 0;
+    let mut manifest_path = String::from("");
+    let mut has_manifest_path = 0;
+    let mut i = 0;
+    while i < args.len() {
+        let a = format!("{}", args[i]);
+        if a == "--cache" {
+            cache = 1;
+        } else if a == "--ferra-home" {
+            if i + 1 >= args.len() {
+                println!("error: --ferra-home needs a value");
+                return 2;
+            }
+            i += 1;
+            ferra_home = format!("{}", args[i]);
+            has_ferra_home = 1;
+        } else if a.starts_with("--ferra-home=") {
+            ferra_home = driver_tail(&a, 13);
+            has_ferra_home = 1;
+        } else if a == "--manifest-path" {
+            if i + 1 >= args.len() {
+                println!("error: --manifest-path needs a value");
+                return 2;
+            }
+            i += 1;
+            manifest_path = format!("{}", args[i]);
+            has_manifest_path = 1;
+        } else if a.starts_with("--manifest-path=") {
+            manifest_path = driver_tail(&a, 16);
+            has_manifest_path = 1;
+        } else {
+            println!("error: unknown flag for 'ferra clean': {}", a);
+            return 2;
+        }
+        i += 1;
+    }
+    let disc = driver_discover_manifest(format!("{}", manifest_path), has_manifest_path);
+    if !disc.0 {
+        println!("{}", disc.1);
+        return 1;
+    }
+    let mpath = format!("{}", disc.1);
+    let m = manifest_parse_file(&mpath);
+    if !m.ok {
+        println!("{}", m.err);
+        return 1;
+    }
+    let pkg_dir = manifest_dir(&m);
+    let target_dir = resolve_join(&pkg_dir, "target");
+    let mut removed_any = 0;
+    if resolve_dir_exists(&target_dir) || resolve_file_exists(&target_dir) {
+        let rm = registry_remove_tree(&target_dir);
+        if !rm.0 {
+            println!("{}", rm.1);
+            return 1;
+        }
+        println!("removed {}", target_dir);
+        removed_any = 1;
+    }
+    if cache == 1 {
+        let home = registry_ferra_home_with(&ferra_home, has_ferra_home);
+        let cache_dir = registry_cache_dir(&home);
+        if resolve_dir_exists(&cache_dir) || resolve_file_exists(&cache_dir) {
+            let rm = registry_remove_tree(&cache_dir);
+            if !rm.0 {
+                println!("{}", rm.1);
+                return 1;
+            }
+            println!("removed {}", cache_dir);
+            removed_any = 1;
         }
     }
-    println!("added dependency '{}' to ferra.toml", name);
+    if removed_any == 0 {
+        println!("nothing to clean");
+    }
     return 0;
 }
 
@@ -1213,17 +1653,20 @@ fn driver_resolved_failed(err: String) -> DriverResolved {
     let empty_i32f: Vec<i32> = Vec::new();
     let empty_s7: Vec<String> = Vec::new();
     let empty_s8: Vec<String> = Vec::new();
-    let graph = ResolveGraph { ok: false, err: format!("{}", err), root_norm: String::from(""), lockfile_dir: String::from(""), pkg_name: empty_names, pkg_norm: empty_norms, pkg_major: empty_i32a, pkg_minor: empty_i32b, pkg_patch: empty_i32c, pkg_dir: empty_s1, pkg_source: empty_s2, dep_pkg: empty_i32d, dep_norm: empty_s3, dep_has_req: empty_i32e, dep_req_text: empty_s4, dep_path: empty_s5, req_dir: empty_s6, req_requirer: empty_s7, req_has: empty_i32f, req_text: empty_s8 };
+    let empty_s9: Vec<String> = Vec::new();
+    let empty_s10: Vec<String> = Vec::new();
+    let empty_i32g: Vec<i32> = Vec::new();
+    let graph = ResolveGraph { ok: false, err: format!("{}", err), root_norm: String::from(""), lockfile_dir: String::from(""), pkg_name: empty_names, pkg_norm: empty_norms, pkg_major: empty_i32a, pkg_minor: empty_i32b, pkg_patch: empty_i32c, pkg_dir: empty_s1, pkg_source: empty_s2, pkg_checksum: empty_s9, dep_pkg: empty_i32d, dep_norm: empty_s3, dep_has_req: empty_i32e, dep_req_text: empty_s4, dep_path: empty_s5, dep_git: empty_i32g, dep_git_ref: empty_s10, req_dir: empty_s6, req_requirer: empty_s7, req_has: empty_i32f, req_text: empty_s8 };
     return DriverResolved { ok: false, err: err, graph: graph };
 }
 
 // Resolve the graph and write or verify the lockfile (§4.4).
 // Prints `ferra.lock updated` on stdout when the lockfile
 // changes. Mirrors Rust `resolve_and_lock`.
-pub fn driver_resolve_and_lock(manifest_path: &str, lockfile_dir: &str, locked: i32) -> DriverResolved {
+pub fn driver_resolve_and_lock(manifest_path: &str, lockfile_dir: &str, locked: i32, ferra_home: &str, offline: i32, registry_override: &str, has_registry_override: i32) -> DriverResolved {
     let cwd = driver_current_dir();
     let ver = driver_compiler_version();
-    let graph = resolve_resolve(manifest_path, lockfile_dir, &cwd, &ver);
+    let graph = resolve_resolve_with_opts(manifest_path, lockfile_dir, &cwd, &ver, ferra_home, offline, registry_override, has_registry_override);
     if !resolve_graph_ok(&graph) {
         let e = resolve_graph_err(&graph);
         return driver_resolved_failed(format!("{}", e));
@@ -1254,7 +1697,7 @@ pub fn driver_resolve_and_lock(manifest_path: &str, lockfile_dir: &str, locked: 
 // indices; requirer edges are directory-keyed, so they are
 // appended as-is. A package present in two members with a
 // different version or source is the version-conflict error.
-pub fn driver_resolve_workspace_union(member_dirs: &Vec<String>, lockfile_dir: &str, locked: i32) -> DriverResolved {
+pub fn driver_resolve_workspace_union(member_dirs: &Vec<String>, lockfile_dir: &str, locked: i32, ferra_home: &str, offline: i32, registry_override: &str, has_registry_override: i32) -> DriverResolved {
     let cwd = driver_current_dir();
     let ver = driver_compiler_version();
     if member_dirs.len() == 0 {
@@ -1269,11 +1712,14 @@ pub fn driver_resolve_workspace_union(member_dirs: &Vec<String>, lockfile_dir: &
     let mut m_patch: Vec<i32> = Vec::new();
     let mut m_dirs: Vec<String> = Vec::new();
     let mut m_sources: Vec<String> = Vec::new();
+    let mut m_checksums: Vec<String> = Vec::new();
     let mut m_dep_pkg: Vec<i32> = Vec::new();
     let mut m_dep_norm: Vec<String> = Vec::new();
     let mut m_dep_has_req: Vec<i32> = Vec::new();
     let mut m_dep_req_text: Vec<String> = Vec::new();
     let mut m_dep_path: Vec<String> = Vec::new();
+    let mut m_dep_git: Vec<i32> = Vec::new();
+    let mut m_dep_git_ref: Vec<String> = Vec::new();
     let mut m_req_dir: Vec<String> = Vec::new();
     let mut m_req_requirer: Vec<String> = Vec::new();
     let mut m_req_has: Vec<i32> = Vec::new();
@@ -1283,7 +1729,7 @@ pub fn driver_resolve_workspace_union(member_dirs: &Vec<String>, lockfile_dir: &
     while mi < member_dirs.len() {
         let md = format!("{}", member_dirs[mi]);
         let mp = resolve_join(&md, "ferra.toml");
-        let g = resolve_resolve(&mp, lockfile_dir, &cwd, &ver);
+        let g = resolve_resolve_with_opts(&mp, lockfile_dir, &cwd, &ver, ferra_home, offline, registry_override, has_registry_override);
         if !resolve_graph_ok(&g) {
             let e = resolve_graph_err(&g);
             return driver_resolved_failed(format!("{}", e));
@@ -1333,6 +1779,7 @@ pub fn driver_resolve_workspace_union(member_dirs: &Vec<String>, lockfile_dir: &
                 m_patch.push(pat);
                 m_dirs.push(resolve_graph_pkg_dir(&g, pi));
                 m_sources.push(resolve_graph_pkg_source(&g, pi));
+                m_checksums.push(resolve_graph_pkg_checksum(&g, pi));
             }
             pi += 1;
         }
@@ -1355,6 +1802,8 @@ pub fn driver_resolve_workspace_union(member_dirs: &Vec<String>, lockfile_dir: &
                 m_dep_has_req.push(resolve_graph_pkg_dep_has_req(&g, oi, dj));
                 m_dep_req_text.push(resolve_graph_pkg_dep_req_text(&g, oi, dj));
                 m_dep_path.push(resolve_graph_pkg_dep_path(&g, oi, dj));
+                m_dep_git.push(resolve_graph_pkg_dep_is_git(&g, oi, dj));
+                m_dep_git_ref.push(resolve_graph_pkg_dep_git_ref(&g, oi, dj));
                 dj += 1;
             }
             oi += 1;
@@ -1371,7 +1820,7 @@ pub fn driver_resolve_workspace_union(member_dirs: &Vec<String>, lockfile_dir: &
         mi += 1;
     }
     let lock_norm = resolve_normalize_path(lockfile_dir);
-    let graph = ResolveGraph { ok: true, err: String::from(""), root_norm: root_norm, lockfile_dir: lock_norm, pkg_name: m_names, pkg_norm: m_norms, pkg_major: m_major, pkg_minor: m_minor, pkg_patch: m_patch, pkg_dir: m_dirs, pkg_source: m_sources, dep_pkg: m_dep_pkg, dep_norm: m_dep_norm, dep_has_req: m_dep_has_req, dep_req_text: m_dep_req_text, dep_path: m_dep_path, req_dir: m_req_dir, req_requirer: m_req_requirer, req_has: m_req_has, req_text: m_req_text };
+    let graph = ResolveGraph { ok: true, err: String::from(""), root_norm: root_norm, lockfile_dir: lock_norm, pkg_name: m_names, pkg_norm: m_norms, pkg_major: m_major, pkg_minor: m_minor, pkg_patch: m_patch, pkg_dir: m_dirs, pkg_source: m_sources, pkg_checksum: m_checksums, dep_pkg: m_dep_pkg, dep_norm: m_dep_norm, dep_has_req: m_dep_has_req, dep_req_text: m_dep_req_text, dep_path: m_dep_path, dep_git: m_dep_git, dep_git_ref: m_dep_git_ref, req_dir: m_req_dir, req_requirer: m_req_requirer, req_has: m_req_has, req_text: m_req_text };
     let lock_path = resolve_join(lockfile_dir, "ferra.lock");
     if locked == 1 {
         let v = lockfile_verify(&graph, &lock_path);
@@ -1659,7 +2108,7 @@ fn driver_checked_failed(err: String) -> DriverChecked {
     let ch: Vec<i32> = Vec::new();
     let defs: Vec<i32> = Vec::new();
     let vartypes: Vec<i32> = Vec::new();
-    let info = tc_info_new(false, String::from(""), String::from(""), 0, 0, tys, tych, ss, ch, defs, vartypes);
+    let info = tc_info_new(false, String::from(""), String::from(""), 0, 0, tys, tych, ss, ch, defs, vartypes, Vec::new());
     return DriverChecked { ok: false, err: err, prog: prog, expanded: expanded, info: info };
 }
 
@@ -1981,6 +2430,75 @@ fn driver_report_checked(checked: &DriverChecked, spec_name: &str, spec_is_lib: 
 // graph (the `--workspace` path reuses the union graph
 // instead of resolving again). Mirrors Rust
 // `run_one_package`.
+fn driver_vec_contains(v: &Vec<String>, needle: &str) -> i32 {
+    let mut i = 0;
+    while i < v.len() {
+        if format!("{}", v[i]) == needle {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// The packages one build loads: the selected package and its
+// transitive dependencies, in graph (topological) order
+// (v3.4: the fingerprint set for the fresh check — Rust
+// `graph_packages_for` in src/main.rs).
+fn driver_graph_packages_for(graph: &ResolveGraph, selected_norm: &str, dirs: &mut Vec<String>, norms: &mut Vec<String>) {
+    let mut wanted: Vec<String> = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    wanted.push(format!("{}", selected_norm));
+    stack.push(format!("{}", selected_norm));
+    let mut sp = 0;
+    while sp < stack.len() {
+        let name = format!("{}", stack[sp]);
+        sp += 1;
+        let idx = resolve_graph_pkg_index(graph, &name);
+        if idx >= 0 {
+            let mut dj = 0;
+            while dj < resolve_graph_pkg_dep_count(graph, idx) {
+                let dn = resolve_graph_pkg_dep_norm(graph, idx, dj);
+                if driver_vec_contains(&wanted, &dn) < 0 {
+                    wanted.push(format!("{}", dn));
+                    stack.push(format!("{}", dn));
+                }
+                dj += 1;
+            }
+        }
+    }
+    let mut i = 0;
+    while i < resolve_graph_count(graph) {
+        let n = resolve_graph_pkg_norm(graph, i);
+        if driver_vec_contains(&wanted, &n) >= 0 {
+            dirs.push(resolve_graph_pkg_dir(graph, i));
+            norms.push(format!("{}", n));
+        }
+        i += 1;
+    }
+}
+
+// The `ferra run` shell-command note (G50: no process
+// spawning). `built_first` is the display path of the binary
+// that would have run.
+fn driver_run_note(built_first: &str, prog_args: &Vec<String>) {
+    let mut sugg = format!("{}", built_first);
+    if !driver_has_slash(&built_first) {
+        let mut s2 = String::from("./");
+        s2.push_str(&built_first);
+        sugg = s2;
+    }
+    let mut argstr = String::from("");
+    let mut ai = 0;
+    while ai < prog_args.len() {
+        argstr.push_str(" ");
+        let a = format!("{}", prog_args[ai]);
+        argstr.push_str(&a);
+        ai += 1;
+    }
+    println!("note: the Ferra driver cannot execute the built program (Ferra v1.0 has no process spawning); run it from the shell: {}{}", sugg, argstr);
+}
+
 fn driver_run_one_package_g(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, manifest: &Manifest, lockfile_dir: &str, graph: &ResolveGraph, target: &str, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32) -> i32 {
     let selected_norm = manifest_normalized_name(manifest);
     let sel_name = manifest_name(manifest);
@@ -2069,6 +2587,50 @@ fn driver_run_one_package_g(action: &str, dump_ast: i32, dump_ir: i32, bin: &str
         },
     }
     let cwd = driver_current_dir();
+    // v3.4 incremental builds (docs/design/V3.4.md §6.2): when
+    // building (or running) with no dump flags, a build whose
+    // every package fingerprint is current and whose binaries
+    // all exist is a no-op — print `fresh <path>` per binary
+    // and skip compilation entirely. Otherwise print the stale
+    // package names and build normally.
+    if (action == "build" || action == "run") && dump_ast == 0 && dump_ir == 0 {
+        let mut fresh_outputs: Vec<String> = Vec::new();
+        let mut oi = 0;
+        while oi < spec_names.len() {
+            if spec_is_lib[oi] == 0 && (!has_only || spec_names[oi] == only_bin) {
+                fresh_outputs.push(resolve_join(&target_dir, &spec_names[oi]));
+            }
+            oi += 1;
+        }
+        let mut fp_dirs: Vec<String> = Vec::new();
+        let mut fp_norms: Vec<String> = Vec::new();
+        driver_graph_packages_for(graph, &selected_norm, &mut fp_dirs, &mut fp_norms);
+        let ver = driver_compiler_version();
+        let stale = registry_stale_packages(&target_dir, &fp_dirs, &fp_norms, &ver, target, &fresh_outputs);
+        if stale.len() == 0 {
+            let mut fi = 0;
+            while fi < fresh_outputs.len() {
+                let disp = resolve_display_path(&fresh_outputs[fi], &cwd);
+                eprintln!("fresh {}", disp);
+                fi += 1;
+            }
+            if action == "run" && fresh_outputs.len() > 0 {
+                let first_disp = resolve_display_path(&fresh_outputs[0], &cwd);
+                driver_run_note(&first_disp, prog_args);
+            }
+            return 0;
+        }
+        let mut stale_text = String::from("");
+        let mut si = 0;
+        while si < stale.len() {
+            if si > 0 {
+                stale_text.push_str(", ");
+            }
+            stale_text.push_str(&stale[si]);
+            si += 1;
+        }
+        eprintln!("stale: {}", stale_text);
+    }
     let mut built_first = String::from("");
     // The freestanding options are resolved lazily, after
     // the first target checks OK (mirrors Rust, where
@@ -2119,24 +2681,31 @@ fn driver_run_one_package_g(action: &str, dump_ast: i32, dump_ir: i32, bin: &str
         }
         ti += 1;
     }
+    // v3.4: record the fingerprints of the packages just built,
+    // so the next build can be a no-op (§6.1).
+    if action == "build" || action == "run" {
+        let mut fp_dirs2: Vec<String> = Vec::new();
+        let mut fp_norms2: Vec<String> = Vec::new();
+        driver_graph_packages_for(graph, &selected_norm, &mut fp_dirs2, &mut fp_norms2);
+        let ver2 = driver_compiler_version();
+        let mut wi = 0;
+        while wi < fp_dirs2.len() {
+            let fp = registry_package_fingerprint(&fp_dirs2[wi], &ver2, target);
+            if fp.0 {
+                // Copy out of the tuple first: `&fp.1` (the
+                // address of a tuple field) miscompiles in the
+                // Ferra compiler, like `&struct.field`.
+                let hex = format!("{}", fp.1);
+                let norm = format!("{}", fp_norms2[wi]);
+                let _ = registry_write_fingerprint(&target_dir, &norm, &hex, &ver2, target);
+            }
+            wi += 1;
+        }
+    }
     if action == "run" {
         // G50: the Ferra driver cannot execute (no process
         // spawning) — print the shell command note, exit 0.
-        let mut sugg = format!("{}", built_first);
-        if !driver_has_slash(&built_first) {
-            let mut s2 = String::from("./");
-            s2.push_str(&built_first);
-            sugg = s2;
-        }
-        let mut argstr = String::from("");
-        let mut ai = 0;
-        while ai < prog_args.len() {
-            argstr.push_str(" ");
-            let a = format!("{}", prog_args[ai]);
-            argstr.push_str(&a);
-            ai += 1;
-        }
-        println!("note: the Ferra driver cannot execute the built program (Ferra v1.0 has no process spawning); run it from the shell: {}{}", sugg, argstr);
+        driver_run_note(&built_first, prog_args);
     }
     return 0;
 }
@@ -2144,9 +2713,9 @@ fn driver_run_one_package_g(action: &str, dump_ast: i32, dump_ir: i32, bin: &str
 // Build / run / check one package: resolve (and lock) first,
 // then run with the resolved graph. Mirrors Rust
 // `run_one_package` with `graph: None`.
-fn driver_run_one_package(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, manifest: &Manifest, lockfile_dir: &str, locked: i32, target: &str, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32) -> i32 {
+fn driver_run_one_package(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, manifest: &Manifest, lockfile_dir: &str, locked: i32, target: &str, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32, ferra_home: &str, offline: i32, registry_override: &str, has_registry_override: i32) -> i32 {
     let mpath = manifest_path(manifest);
-    let res = driver_resolve_and_lock(&mpath, lockfile_dir, locked);
+    let res = driver_resolve_and_lock(&mpath, lockfile_dir, locked, ferra_home, offline, registry_override, has_registry_override);
     if !res.ok {
         println!("{}", res.err);
         return 1;
@@ -2156,12 +2725,12 @@ fn driver_run_one_package(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, 
 
 // Build / run / check a whole workspace (`--workspace`).
 // Mirrors Rust `run_workspace`.
-fn driver_run_workspace(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, member_dirs: &Vec<String>, lockfile_dir: &str, locked: i32, target: &str, target_explicit: i32, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32) -> i32 {
+fn driver_run_workspace(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, member_dirs: &Vec<String>, lockfile_dir: &str, locked: i32, target: &str, target_explicit: i32, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32, ferra_home: &str, offline: i32, registry_override: &str, has_registry_override: i32) -> i32 {
     if action == "run" {
         println!("error: 'ferra run --workspace' is not supported; pass -p <package> to run one member");
         return 2;
     }
-    let res = driver_resolve_workspace_union(member_dirs, lockfile_dir, locked);
+    let res = driver_resolve_workspace_union(member_dirs, lockfile_dir, locked, ferra_home, offline, registry_override, has_registry_override);
     if !res.ok {
         println!("{}", res.err);
         return 1;
@@ -2209,7 +2778,7 @@ fn driver_run_workspace(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, ha
 
 // Project-mode `build` / `run` / `check` (§6.2). Mirrors Rust
 // `run_project`.
-fn driver_run_project(action: &str, manifest_path: &str, has_manifest_path: i32, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, package: &str, has_package: i32, workspace: i32, locked: i32, has_output: i32, prog_args: &Vec<String>, target: &str, target_explicit: i32, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32) -> i32 {
+fn driver_run_project(action: &str, manifest_path: &str, has_manifest_path: i32, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, package: &str, has_package: i32, workspace: i32, locked: i32, has_output: i32, prog_args: &Vec<String>, target: &str, target_explicit: i32, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32, ferra_home: &str, offline: i32, registry_override: &str, has_registry_override: i32) -> i32 {
     let disc = driver_discover_manifest(format!("{}", manifest_path), has_manifest_path);
     if !disc.0 {
         println!("{}", disc.1);
@@ -2232,7 +2801,7 @@ fn driver_run_project(action: &str, manifest_path: &str, has_manifest_path: i32,
         // and target/ into the cwd instead of the workspace
         // root. `&sel.member_dirs` (a Vec field) is fine.
         let ws_lockfile_dir = format!("{}", sel.lockfile_dir);
-        return driver_run_workspace(action, dump_ast, dump_ir, bin, has_bin, prog_args, &sel.member_dirs, &ws_lockfile_dir, locked, target, target_explicit, boot, has_boot, linker_script, has_linker_script);
+        return driver_run_workspace(action, dump_ast, dump_ir, bin, has_bin, prog_args, &sel.member_dirs, &ws_lockfile_dir, locked, target, target_explicit, boot, has_boot, linker_script, has_linker_script, ferra_home, offline, registry_override, has_registry_override);
     }
     let lockfile_dir = format!("{}", sel.lockfile_dir);
     let sel_path = format!("{}", sel.manifest_path);
@@ -2254,7 +2823,7 @@ fn driver_run_project(action: &str, manifest_path: &str, has_manifest_path: i32,
         println!("error: cannot run a freestanding-x86_64 binary on this host; boot it under QEMU or load it with your bootloader (see docs/design/V3.1.md §9)");
         return 2;
     }
-    return driver_run_one_package(action, dump_ast, dump_ir, bin, has_bin, prog_args, &m, &lockfile_dir, locked, &eff_target, boot, has_boot, linker_script, has_linker_script);
+    return driver_run_one_package(action, dump_ast, dump_ir, bin, has_bin, prog_args, &m, &lockfile_dir, locked, &eff_target, boot, has_boot, linker_script, has_linker_script, ferra_home, offline, registry_override, has_registry_override);
 }
 
 // ---------- the driver ----------
@@ -2339,6 +2908,24 @@ pub fn driver_run(args: Vec<String>) -> i32 {
         }
         return driver_cmd_add(&rest);
     }
+    if cmd == "publish" {
+        let mut rest: Vec<String> = Vec::new();
+        let mut i = 2;
+        while i < args.len() {
+            rest.push(format!("{}", args[i]));
+            i += 1;
+        }
+        return driver_cmd_publish(&rest);
+    }
+    if cmd == "clean" {
+        let mut rest: Vec<String> = Vec::new();
+        let mut i = 2;
+        while i < args.len() {
+            rest.push(format!("{}", args[i]));
+            i += 1;
+        }
+        return driver_cmd_clean(&rest);
+    }
     // `fmt` (docs/design/LSP-FMT.md §4.1). `lsp` is NOT dispatched here:
     // the server (`lsp_lsp.fer`) needs the driver's project
     // helpers, so it mods `driver`; a dispatch here would be a
@@ -2400,6 +2987,17 @@ pub fn driver_run(args: Vec<String>) -> i32 {
     let mut bin = String::from("");
     let mut has_bin = 0;
     let mut lib = 0;
+    // v3.4 resolution options (docs/design/V3.4.md §8):
+    // `--offline` resolves registry/git deps from the cache
+    // only; `--registry` overrides the registry a registry
+    // dep resolves from when it names none; `--ferra-home`
+    // overrides the per-user Ferra directory (default
+    // `./.ferra` under the cwd — see the file header).
+    let mut offline = 0;
+    let mut registry_override = String::from("");
+    let mut has_registry_override = 0;
+    let mut ferra_home_flag = String::from("");
+    let mut has_ferra_home_flag = 0;
     // v3.1.0 targets (docs/design/V3.1.md §1): the default target is
     // Linux x86-64; `--target freestanding-x86_64` builds a
     // kernel. `--boot` / `--linker-script` are freestanding
@@ -2477,6 +3075,30 @@ pub fn driver_run(args: Vec<String>) -> i32 {
             has_bin = 1;
         } else if f == "--lib" {
             lib = 1;
+        } else if f == "--offline" {
+            offline = 1;
+        } else if f == "--registry" {
+            if i + 1 >= flag_end {
+                println!("error: --registry needs a value");
+                return 2;
+            }
+            i += 1;
+            registry_override = format!("{}", args[i]);
+            has_registry_override = 1;
+        } else if f.starts_with("--registry=") {
+            registry_override = driver_tail(&f, 11);
+            has_registry_override = 1;
+        } else if f == "--ferra-home" {
+            if i + 1 >= flag_end {
+                println!("error: --ferra-home needs a value");
+                return 2;
+            }
+            i += 1;
+            ferra_home_flag = format!("{}", args[i]);
+            has_ferra_home_flag = 1;
+        } else if f.starts_with("--ferra-home=") {
+            ferra_home_flag = driver_tail(&f, 13);
+            has_ferra_home_flag = 1;
         } else if f == "--target" {
             if i + 1 >= flag_end {
                 println!("error: --target needs a value");
@@ -2550,10 +3172,11 @@ pub fn driver_run(args: Vec<String>) -> i32 {
             println!("error: --lib is only valid with 'ferra new' / 'ferra init'");
             return 2;
         }
-        return driver_run_project(&cmd, &manifest_path, has_manifest_path, dump_ast, dump_ir, &bin, has_bin, &package, has_package, workspace, locked, has_output, &prog_args, &target, target_explicit, &boot, has_boot, &linker_script, has_linker_script);
+        let ferra_home = registry_ferra_home_with(&ferra_home_flag, has_ferra_home_flag);
+        return driver_run_project(&cmd, &manifest_path, has_manifest_path, dump_ast, dump_ir, &bin, has_bin, &package, has_package, workspace, locked, has_output, &prog_args, &target, target_explicit, &boot, has_boot, &linker_script, has_linker_script, &ferra_home, offline, &registry_override, has_registry_override);
     }
     let file = format!("{}", args[2]);
-    if has_manifest_path == 1 || has_package == 1 || workspace == 1 || locked == 1 || has_bin == 1 {
+    if has_manifest_path == 1 || has_package == 1 || workspace == 1 || locked == 1 || has_bin == 1 || offline == 1 || has_registry_override == 1 || has_ferra_home_flag == 1 {
         println!("error: cannot combine a .fer file argument with project flags (-p, --manifest-path, --locked)");
         return 2;
     }

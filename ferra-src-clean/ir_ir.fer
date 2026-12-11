@@ -113,6 +113,29 @@ pub const IR_TY_RECEIVER: i32 = 21;
 // `IR_TY_INT`, so the size cannot be recovered from the inner
 // type alone). Mirrors `IrTy::RawPtr` in `src/ir.rs`.
 pub const IR_TY_RAWPTR: i32 = 22;
+// v3.2 (atomics): unit types (no inner type), one 64-bit slot
+// holding the value, mirroring `IrTy::AtomicBool` /
+// `IrTy::AtomicI32` / `IrTy::AtomicUsize` in `src/ir.rs`.
+// `AtomicUsize` holds an `i64` — there is no `usize` type.
+pub const IR_TY_ATOMIC_BOOL: i32 = 23;
+pub const IR_TY_ATOMIC_I32: i32 = 24;
+pub const IR_TY_ATOMIC_USIZE: i32 = 25;
+// v3.2 (B4): `std::net` — unit types (no inner type), one
+// 64-bit slot holding the fd box pointer, mirroring
+// `IrTy::TcpListener` / `IrTy::TcpStream` /
+// `IrTy::UdpSocket` in `src/ir.rs`.
+pub const IR_TY_TCP_LISTENER: i32 = 26;
+pub const IR_TY_TCP_STREAM: i32 = 27;
+pub const IR_TY_UDP_SOCKET: i32 = 28;
+// v4.0 (async/dyn/Condvar): `Condvar` is a unit type (one
+// 64-bit slot holding the `[seq:8]` box pointer, mirroring
+// `IrTy::Condvar`); `Dyn` holds the trait name in slot `a`
+// (an `iss` index, mirroring `IrTy::Dyn`); `Future` holds
+// its inner type in slot `a` (mirroring `IrTy::Future`).
+// All three are single-slot.
+pub const IR_TY_CONDVAR: i32 = 29;
+pub const IR_TY_DYN: i32 = 30;
+pub const IR_TY_FUTURE: i32 = 31;
 
 // ---------- IrBinOp codes ----------
 
@@ -173,6 +196,15 @@ pub const IR_DROP_VECSTR: i32 = 5;
 pub const IR_DROP_GUARD: i32 = 6;
 pub const IR_DROP_SENDER: i32 = 7;
 pub const IR_DROP_RECEIVER: i32 = 8;
+// v3.2 (B4): dropping a socket closes its fd (see
+// `ferra_net_close` in `codegen_runtime.fer`); the box
+// itself is freed by the slot drop, like `Mutex` boxes.
+pub const IR_DROP_NET_SOCKET: i32 = 9;
+// v4.0: dropping a `dyn Trait` box calls the vtable's drop
+// function (slot 1) on the data value, then frees the box
+// (mirrors `DropKind::Dyn` / `ferra_dyn_drop` in
+// `src/ir.rs`).
+pub const IR_DROP_DYN: i32 = 10;
 
 // ---------- PrintKind codes ----------
 
@@ -316,6 +348,19 @@ pub const IR_STORESIZED: i32 = 46;
 pub const IR_VOLATILELOAD: i32 = 47;
 pub const IR_VOLATILESTORE: i32 = 48;
 pub const IR_ASM: i32 = 49;
+// v4.0 (dyn): `VTableAddr` loads the address of a vtable
+// (`__vtable_{Trait}_{mangle}`) into a temp — slot `a` is
+// the trait name's index into the `call_names` table
+// (exactly like `IR_CALL` / `IR_FNADDR`; the trait name is
+// not a callee, but `call_names` is the program's general
+// per-instruction string table), slot `b` is the concrete
+// type's IrTy index (the vtable list is recovered from
+// these rows at the end of lowering). `DynCall` is an
+// indirect call through a temp holding a function pointer
+// (slot `a`); the args are in `lst`/`llen` like `IR_CALL`,
+// and `dest` is -1 for a `()` return.
+pub const IR_VTABLEADDR: i32 = 50;
+pub const IR_DYNCALL: i32 = 51;
 
 // ---------- IrFn meta ----------
 //
@@ -428,6 +473,51 @@ pub fn ir_ty_receiver(irt: &mut Vec<i32>, inner: i32) -> i32 {
 // `signed` is 1 when the pointee is a signed integer type.
 pub fn ir_ty_rawptr(irt: &mut Vec<i32>, inner: i32, size: i32, signed: i32) -> i32 {
     return ir_ty_new(&mut *irt, IR_TY_RAWPTR, inner, size, signed, -1);
+}
+
+// v3.2 (atomics): unit types — no inner type, all slots -1.
+pub fn ir_ty_atomic_bool(irt: &mut Vec<i32>) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_ATOMIC_BOOL, -1, -1, -1, -1);
+}
+
+pub fn ir_ty_atomic_i32(irt: &mut Vec<i32>) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_ATOMIC_I32, -1, -1, -1, -1);
+}
+
+pub fn ir_ty_atomic_usize(irt: &mut Vec<i32>) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_ATOMIC_USIZE, -1, -1, -1, -1);
+}
+
+// v3.2 (B4): the socket types — unit types, no inner type,
+// all slots -1.
+pub fn ir_ty_tcp_listener(irt: &mut Vec<i32>) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_TCP_LISTENER, -1, -1, -1, -1);
+}
+
+pub fn ir_ty_tcp_stream(irt: &mut Vec<i32>) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_TCP_STREAM, -1, -1, -1, -1);
+}
+
+pub fn ir_ty_udp_socket(irt: &mut Vec<i32>) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_UDP_SOCKET, -1, -1, -1, -1);
+}
+
+// v4.0: `std::sync::Condvar` — a unit type, no inner type,
+// all slots -1.
+pub fn ir_ty_condvar(irt: &mut Vec<i32>) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_CONDVAR, -1, -1, -1, -1);
+}
+
+// v4.0: `dyn Trait` — the trait name is interned in `iss`
+// (slot `a`), like a struct/enum name.
+pub fn ir_ty_dyn(irt: &mut Vec<i32>, iss: &mut Vec<String>, trait_name: &str) -> i32 {
+    let a = ir_ss_intern(&mut *iss, trait_name);
+    return ir_ty_new(&mut *irt, IR_TY_DYN, a, -1, -1, -1);
+}
+
+// v4.0: `Future<T>` — the inner (return) type in slot `a`.
+pub fn ir_ty_future(irt: &mut Vec<i32>, inner: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_FUTURE, inner, -1, -1, -1);
 }
 
 pub fn ir_ty_option(irt: &mut Vec<i32>, inner: i32) -> i32 {
@@ -574,11 +664,11 @@ pub fn ir_ty_variant_field(irt: &Vec<i32>, irch: &Vec<i32>, t: i32, v: i32, i: i
     return irch[start + i];
 }
 
-// Name of a Struct/Enum type ("" otherwise). Copies via
+// Name of a Struct/Enum/Dyn type ("" otherwise). Copies via
 // `format!` (BUG-2).
 pub fn ir_ty_name(irt: &Vec<i32>, iss: &Vec<String>, t: i32) -> String {
     let k = ir_ty_kind(irt, t);
-    if k == IR_TY_STRUCT || k == IR_TY_ENUM {
+    if k == IR_TY_STRUCT || k == IR_TY_ENUM || k == IR_TY_DYN {
         return format!("{}", iss[ir_ty_a(irt, t)]);
     }
     return String::from("");
@@ -659,7 +749,16 @@ pub fn ir_ty_is_heap(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> bool {
     // never dropped by the compiler (leak by design, mirroring
     // Rust `IrTy::Mutex`); a `JoinHandle` is not heap either
     // (dropping it detaches the thread).
-    if k == IR_TY_STRING || k == IR_TY_BOX || k == IR_TY_VEC || k == IR_TY_SLICE || k == IR_TY_OPTION || k == IR_TY_RESULT || k == IR_TY_ENUM || k == IR_TY_MAP || k == IR_TY_GUARD || k == IR_TY_SENDER || k == IR_TY_RECEIVER {
+    // v3.2 (B4): a socket owns its fd box, dropped at scope
+    // end (closes the fd — see `ferra_net_close`).
+    // v4.0: a `dyn Trait` box is heap, dropped at scope end
+    // (the vtable's drop function runs on the data value,
+    // then the box is freed). A `Condvar` is NOT heap here
+    // — like `Mutex`, its box is never dropped by the
+    // compiler (leak by design, mirroring Rust
+    // `IrTy::Condvar`); a `Future` is not heap either
+    // (dropping it detaches the task, like `JoinHandle`).
+    if k == IR_TY_STRING || k == IR_TY_BOX || k == IR_TY_VEC || k == IR_TY_SLICE || k == IR_TY_OPTION || k == IR_TY_RESULT || k == IR_TY_ENUM || k == IR_TY_MAP || k == IR_TY_GUARD || k == IR_TY_SENDER || k == IR_TY_RECEIVER || k == IR_TY_TCP_LISTENER || k == IR_TY_TCP_STREAM || k == IR_TY_UDP_SOCKET || k == IR_TY_DYN {
         return true;
     }
     if k == IR_TY_STRUCT || k == IR_TY_TUPLE {
@@ -712,6 +811,15 @@ pub fn ir_ty_drop_kind(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> i32 {
     if k == IR_TY_RECEIVER {
         return IR_DROP_RECEIVER;
     }
+    // v3.2 (B4): dropping a socket closes its fd.
+    if k == IR_TY_TCP_LISTENER || k == IR_TY_TCP_STREAM || k == IR_TY_UDP_SOCKET {
+        return IR_DROP_NET_SOCKET;
+    }
+    // v4.0: dropping a `dyn Trait` box runs the vtable's
+    // drop function on the data value, then frees the box.
+    if k == IR_TY_DYN {
+        return IR_DROP_DYN;
+    }
     return -1;
 }
 
@@ -722,11 +830,17 @@ pub fn ir_ty_eq(irt: &Vec<i32>, irch: &Vec<i32>, a: i32, b: i32) -> bool {
     if ka != kb {
         return false;
     }
-    if ka == IR_TY_INT || ka == IR_TY_BOOL || ka == IR_TY_STR || ka == IR_TY_STRING || ka == IR_TY_UNIT || ka == IR_TY_FLOAT {
+    if ka == IR_TY_INT || ka == IR_TY_BOOL || ka == IR_TY_STR || ka == IR_TY_STRING || ka == IR_TY_UNIT || ka == IR_TY_FLOAT || ka == IR_TY_ATOMIC_BOOL || ka == IR_TY_ATOMIC_I32 || ka == IR_TY_ATOMIC_USIZE || ka == IR_TY_TCP_LISTENER || ka == IR_TY_TCP_STREAM || ka == IR_TY_UDP_SOCKET || ka == IR_TY_CONDVAR {
         return true;
     }
-    if ka == IR_TY_PTR || ka == IR_TY_BOX || ka == IR_TY_VEC || ka == IR_TY_MAP || ka == IR_TY_SLICE || ka == IR_TY_OPTION || ka == IR_TY_MUTEX || ka == IR_TY_GUARD || ka == IR_TY_HANDLE || ka == IR_TY_SENDER || ka == IR_TY_RECEIVER {
+    if ka == IR_TY_PTR || ka == IR_TY_BOX || ka == IR_TY_VEC || ka == IR_TY_MAP || ka == IR_TY_SLICE || ka == IR_TY_OPTION || ka == IR_TY_MUTEX || ka == IR_TY_GUARD || ka == IR_TY_HANDLE || ka == IR_TY_SENDER || ka == IR_TY_RECEIVER || ka == IR_TY_FUTURE {
         return ir_ty_eq(irt, irch, ir_ty_a(irt, a), ir_ty_a(irt, b));
+    }
+    // v4.0: two `dyn Trait` types are equal when they name
+    // the same trait (slot `a` is the interned trait name,
+    // so index equality is name equality).
+    if ka == IR_TY_DYN {
+        return ir_ty_a(irt, a) == ir_ty_a(irt, b);
     }
     if ka == IR_TY_ARRAY {
         if ir_ty_b(irt, a) != ir_ty_b(irt, b) {
@@ -887,6 +1001,38 @@ pub fn ir_ty_to_string(irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, t: i3
         let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
         return format!("Receiver<{}>", inner);
     }
+    // v3.2: the atomic types (unit types, no inner type).
+    if k == IR_TY_ATOMIC_BOOL {
+        return "AtomicBool".to_string();
+    }
+    if k == IR_TY_ATOMIC_I32 {
+        return "AtomicI32".to_string();
+    }
+    if k == IR_TY_ATOMIC_USIZE {
+        return "AtomicUsize".to_string();
+    }
+    // v3.2 (B4): the socket types (unit types, no inner type).
+    if k == IR_TY_TCP_LISTENER {
+        return "TcpListener".to_string();
+    }
+    if k == IR_TY_TCP_STREAM {
+        return "TcpStream".to_string();
+    }
+    if k == IR_TY_UDP_SOCKET {
+        return "UdpSocket".to_string();
+    }
+    // v4.0: `Condvar`, `dyn Trait`, `Future<T>`.
+    if k == IR_TY_CONDVAR {
+        return "Condvar".to_string();
+    }
+    if k == IR_TY_DYN {
+        let nm = ir_ty_name(irt, iss, t);
+        return format!("dyn {}", nm);
+    }
+    if k == IR_TY_FUTURE {
+        let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("Future<{}>", inner);
+    }
     if k == IR_TY_STRUCT {
         let nm = ir_ty_name(irt, iss, t);
         let na = ir_ty_struct_nargs(irt, t);
@@ -1008,6 +1154,38 @@ pub fn ir_ty_mangle(irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, t: i32) 
     if k == IR_TY_RECEIVER {
         let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
         return format!("Receiver_{}", inner);
+    }
+    // v3.2: the atomic types (unit types, no inner type).
+    if k == IR_TY_ATOMIC_BOOL {
+        return "AtomicBool".to_string();
+    }
+    if k == IR_TY_ATOMIC_I32 {
+        return "AtomicI32".to_string();
+    }
+    if k == IR_TY_ATOMIC_USIZE {
+        return "AtomicUsize".to_string();
+    }
+    // v3.2 (B4): the socket types (unit types, no inner type).
+    if k == IR_TY_TCP_LISTENER {
+        return "TcpListener".to_string();
+    }
+    if k == IR_TY_TCP_STREAM {
+        return "TcpStream".to_string();
+    }
+    if k == IR_TY_UDP_SOCKET {
+        return "UdpSocket".to_string();
+    }
+    // v4.0: `Condvar`, `dyn Trait`, `Future<T>`.
+    if k == IR_TY_CONDVAR {
+        return "Condvar".to_string();
+    }
+    if k == IR_TY_DYN {
+        let nm = ir_ty_name(irt, iss, t);
+        return format!("dyn_{}", nm);
+    }
+    if k == IR_TY_FUTURE {
+        let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        return format!("Future_{}", inner);
     }
     if k == IR_TY_STRUCT || k == IR_TY_ENUM {
         let nm = ir_ty_name(irt, iss, t);
@@ -1263,6 +1441,14 @@ pub fn ir_drop_kind_str(kind: i32) -> String {
     if kind == IR_DROP_RECEIVER {
         return "Receiver".to_string();
     }
+    // v3.2 (B4): socket drops.
+    if kind == IR_DROP_NET_SOCKET {
+        return "TcpStream".to_string();
+    }
+    // v4.0: `dyn Trait` drops.
+    if kind == IR_DROP_DYN {
+        return "dyn".to_string();
+    }
     return format!("?drop{}", kind);
 }
 
@@ -1466,6 +1652,35 @@ pub fn ir_instr_to_string(ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<Strin
         let name = format!("{}", call_names[a]);
         return format!("t{} = fnaddr {}", dest, name);
     }
+    // v4.0: `VTableAddr` — slot `a` indexes `call_names`
+    // (the trait name); slot `b` is the concrete type's
+    // IrTy index. `DynCall` is an indirect call through a
+    // temp holding a function pointer.
+    if kind == IR_VTABLEADDR {
+        let name = format!("{}", call_names[a]);
+        return format!("t{} = vtable_addr {} (ty {})", dest, name, b);
+    }
+    if kind == IR_DYNCALL {
+        let lst = ir_ins_lst(ins, i);
+        let llen = ir_ins_llen(ins, i);
+        let mut s = String::from("");
+        if dest >= 0 {
+            s = format!("t{} = dyncall t{}(", dest, a);
+        } else {
+            s = format!("dyncall t{}(", a);
+        }
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let part = format!("t{}", ich[lst + j]);
+            s.push_str(&part);
+            j += 1;
+        }
+        s.push_str(")");
+        return s;
+    }
     // v3.1.0: sized / volatile raw-pointer access and `asm!`
     // (Rust `IrInstr` `Display` formats).
     if kind == IR_LOADSIZED {
@@ -1556,10 +1771,27 @@ pub struct IrProgram {
     // out of `strs` by `ir_split_asm_strs` at the end of
     // lowering; the emitters read templates/registers here.
     asm_strs: Vec<String>,
+    // v4.0: the `dyn Trait` vtables (mirrors
+    // `IrProgram::dyn_vtables` in `src/ir.rs`): one entry
+    // per (trait, concrete type) pair actually coerced to a
+    // `dyn` value, in first-coercion order. `dyn_vt_traits`
+    // / `dyn_vt_mangles` / `dyn_vt_kinds` are parallel
+    // (trait name, concrete-type mangle, receiver kind word
+    // — 1 for `String`, 0 otherwise); `dyn_vt_fns` is the
+    // flat run of vtable function names (drop first, then
+    // the trait's methods in declaration order), with one
+    // `[start, len]` pair per vtable in `dyn_vt_fns_meta`.
+    // Built at the end of lowering from the `IR_VTABLEADDR`
+    // rows (see `ir_lower_freestanding`).
+    dyn_vt_traits: Vec<String>,
+    dyn_vt_mangles: Vec<String>,
+    dyn_vt_kinds: Vec<i32>,
+    dyn_vt_fns: Vec<String>,
+    dyn_vt_fns_meta: Vec<i32>,
 }
 
-pub fn ir_program_new(fn_names: Vec<String>, fn_meta: Vec<i32>, fnch: Vec<i32>, fn_strs: Vec<String>, ins: Vec<i32>, ich: Vec<i32>, call_names: Vec<String>, irt: Vec<i32>, irch: Vec<i32>, iss: Vec<String>, strs: Vec<String>, asm_strs: Vec<String>) -> IrProgram {
-    return IrProgram { fn_names: fn_names, fn_meta: fn_meta, fnch: fnch, fn_strs: fn_strs, ins: ins, ich: ich, call_names: call_names, irt: irt, irch: irch, iss: iss, strs: strs, asm_strs: asm_strs };
+pub fn ir_program_new(fn_names: Vec<String>, fn_meta: Vec<i32>, fnch: Vec<i32>, fn_strs: Vec<String>, ins: Vec<i32>, ich: Vec<i32>, call_names: Vec<String>, irt: Vec<i32>, irch: Vec<i32>, iss: Vec<String>, strs: Vec<String>, asm_strs: Vec<String>, dyn_vt_traits: Vec<String>, dyn_vt_mangles: Vec<String>, dyn_vt_kinds: Vec<i32>, dyn_vt_fns: Vec<String>, dyn_vt_fns_meta: Vec<i32>) -> IrProgram {
+    return IrProgram { fn_names: fn_names, fn_meta: fn_meta, fnch: fnch, fn_strs: fn_strs, ins: ins, ich: ich, call_names: call_names, irt: irt, irch: irch, iss: iss, strs: strs, asm_strs: asm_strs, dyn_vt_traits: dyn_vt_traits, dyn_vt_mangles: dyn_vt_mangles, dyn_vt_kinds: dyn_vt_kinds, dyn_vt_fns: dyn_vt_fns, dyn_vt_fns_meta: dyn_vt_fns_meta };
 }
 
 // v3.1.0: split the asm strings (templates, register names,
@@ -1695,6 +1927,33 @@ pub fn ir_split_asm_strs(ins: &mut Vec<i32>, ich: &mut Vec<i32>, strs: Vec<Strin
 
 pub fn ir_program_fn_count(prog: &IrProgram) -> i32 {
     return prog.fn_names.len();
+}
+
+// v4.0: `dyn Trait` vtable accessors (for the codegen
+// backend — see `codegen_codegen.fer`).
+pub fn ir_program_dyn_vt_count(prog: &IrProgram) -> i32 {
+    return prog.dyn_vt_traits.len();
+}
+
+pub fn ir_program_dyn_vt_trait(prog: &IrProgram, v: i32) -> String {
+    return format!("{}", prog.dyn_vt_traits[v]);
+}
+
+pub fn ir_program_dyn_vt_mangle(prog: &IrProgram, v: i32) -> String {
+    return format!("{}", prog.dyn_vt_mangles[v]);
+}
+
+pub fn ir_program_dyn_vt_kind(prog: &IrProgram, v: i32) -> i32 {
+    return prog.dyn_vt_kinds[v];
+}
+
+pub fn ir_program_dyn_vt_nfns(prog: &IrProgram, v: i32) -> i32 {
+    return prog.dyn_vt_fns_meta[v * 2 + 1];
+}
+
+pub fn ir_program_dyn_vt_fn(prog: &IrProgram, v: i32, i: i32) -> String {
+    let start = prog.dyn_vt_fns_meta[v * 2 + 0];
+    return format!("{}", prog.dyn_vt_fns[start + i]);
 }
 
 pub fn ir_program_fn_name(prog: &IrProgram, f: i32) -> String {

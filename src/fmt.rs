@@ -68,8 +68,31 @@ impl FormatError {
 /// written without `,1`, as `diff -u` does.
 pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
     const CONTEXT: usize = 3;
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
+    // A missing final newline is a real change (F4): `str::lines`
+    // drops it, so `"a\nb\n"` and `"a\nb"` would compare equal and
+    // `--diff` would print nothing while exiting 1. Mark a final
+    // line that lacks its newline with a sentinel character that
+    // can never appear in formatted output (formatted text always
+    // ends with `\n`); the marker is stripped again when the hunk
+    // is printed, with the conventional `\ No newline at end of
+    // file` line after it.
+    const NO_NEWLINE: char = '\u{0}';
+    let old_no_nl = !old.is_empty() && !old.ends_with('\n');
+    let new_no_nl = !new.is_empty() && !new.ends_with('\n');
+    let mut old_lines: Vec<String> = old.lines().map(|l| l.to_string()).collect();
+    let mut new_lines: Vec<String> = new.lines().map(|l| l.to_string()).collect();
+    if old_no_nl {
+        if let Some(last) = old_lines.last_mut() {
+            last.push(NO_NEWLINE);
+        }
+    }
+    if new_no_nl {
+        if let Some(last) = new_lines.last_mut() {
+            last.push(NO_NEWLINE);
+        }
+    }
+    let old_lines: Vec<&str> = old_lines.iter().map(|s| s.as_str()).collect();
+    let new_lines: Vec<&str> = new_lines.iter().map(|s| s.as_str()).collect();
     // Common prefix and suffix — the changed middle is usually
     // small, so the LCS table stays small.
     let mut prefix = 0;
@@ -221,9 +244,27 @@ pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
         ));
         for (op, oi, ni) in hunk {
             match op {
-                Op::Same => out.push_str(&format!(" {}\n", old_lines[*oi])),
-                Op::Del => out.push_str(&format!("-{}\n", old_lines[*oi])),
-                Op::Add => out.push_str(&format!("+{}\n", new_lines[*ni])),
+                Op::Same => {
+                    let line = old_lines[*oi].trim_end_matches(NO_NEWLINE);
+                    out.push_str(&format!(" {line}\n"));
+                    if old_lines[*oi].ends_with(NO_NEWLINE) {
+                        out.push_str("\\ No newline at end of file\n");
+                    }
+                }
+                Op::Del => {
+                    let line = old_lines[*oi].trim_end_matches(NO_NEWLINE);
+                    out.push_str(&format!("-{line}\n"));
+                    if old_lines[*oi].ends_with(NO_NEWLINE) {
+                        out.push_str("\\ No newline at end of file\n");
+                    }
+                }
+                Op::Add => {
+                    let line = new_lines[*ni].trim_end_matches(NO_NEWLINE);
+                    out.push_str(&format!("+{line}\n"));
+                    if new_lines[*ni].ends_with(NO_NEWLINE) {
+                        out.push_str("\\ No newline at end of file\n");
+                    }
+                }
             }
         }
     }
@@ -353,6 +394,13 @@ struct Formatter {
     /// For `<`, `>` and `>>` tokens: true when generic punctuation
     /// (`Vec<i32>`, `fn f<T>`), false when a comparison / shift.
     angle_generic: Vec<bool>,
+    /// Generic nesting depth of each token (F2): the number of
+    /// enclosing generic `<...>` pairs at that token, from the
+    /// same pass as `angle_generic`. A comma inside `<...>`
+    /// (e.g. `HashMap<String, Vec<i32>>`) is not a top-level
+    /// comma of the enclosing list, so it never becomes a break
+    /// point when the list breaks by width.
+    angle_depth: Vec<usize>,
     /// For `[` tokens: true when the bracket opens an array/slice
     /// type (`[i32]`, `[i32; 3]`) rather than an array literal or
     /// an index.
@@ -400,6 +448,7 @@ impl Formatter {
             children: HashMap::new(),
             unary: Vec::new(),
             angle_generic: Vec::new(),
+            angle_depth: Vec::new(),
             bracket_type: Vec::new(),
             oneline: HashMap::new(),
             trailing_comma_after: HashMap::new(),
@@ -483,6 +532,17 @@ impl Formatter {
         let mut part_first: Option<usize> = None;
         let mut part_second: Option<usize> = None;
         while i < close {
+            // Comments are not code: a comment before the first
+            // field must not count as the first token of a field
+            // part, or the literal is misclassified as a block
+            // and its fields collapse onto one line (F3).
+            if matches!(
+                self.toks[i].kind,
+                TokenKind::LineComment(_) | TokenKind::BlockComment(_)
+            ) {
+                i += 1;
+                continue;
+            }
             match self.toks[i].kind {
                 TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
                 TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
@@ -692,12 +752,17 @@ impl Formatter {
         }
         let mut generic = vec![false; self.toks.len()];
         let mut bracket_type = vec![false; self.toks.len()];
+        let mut angle_depth = vec![0usize; self.toks.len()];
         let mut stack = vec![Frame {
             in_type: false,
             angle: 0,
             brace_kind: None,
         }];
         for i in 0..self.toks.len() {
+            // Depth before this token's own effect: a comma inside
+            // `HashMap<String, Vec<i32>>` is at depth 1, the
+            // parameter list's own commas are at depth 0 (F2).
+            angle_depth[i] = stack.last().unwrap().angle;
             match self.toks[i].kind {
                 TokenKind::LParen => {
                     let inh = stack.last().unwrap().in_type;
@@ -793,6 +858,7 @@ impl Formatter {
             }
         }
         self.angle_generic = generic;
+        self.angle_depth = angle_depth;
         self.bracket_type = bracket_type;
     }
 
@@ -1307,14 +1373,20 @@ impl Formatter {
             }
             _ => {}
         }
-        // No space after these.
+        // No space after these — except `!` after `!`: `! !x`
+        // must not collapse to `!!x` (F1).
         match pk {
             TokenKind::LParen
             | TokenKind::LBracket
             | TokenKind::Dot
             | TokenKind::DotDot
-            | TokenKind::ColonColon
-            | TokenKind::Not => return 0,
+            | TokenKind::ColonColon => return 0,
+            TokenKind::Not => {
+                if *ck == TokenKind::Not {
+                    return 1;
+                }
+                return 0;
+            }
             _ => {}
         }
         // `..=`: no space after the `=` that follows `..`.
@@ -1323,8 +1395,17 @@ impl Formatter {
         }
         // No space after a unary operator (`-x`, `*p`, `&x`).
         // Except `& &x`: a space keeps the two `&` from lexing as `&&`.
+        // And except a unary operator followed by the same one:
+        // `- -x` must not collapse to `--x`, `* *p` not to `**p`
+        // (F1) — they still parse, but they read as operators
+        // Ferra does not have.
         if matches!(pk, TokenKind::Minus | TokenKind::Star | TokenKind::Amp) && self.unary[prev] {
             if *pk == TokenKind::Amp && *ck == TokenKind::Amp {
+                return 1;
+            }
+            if (*pk == TokenKind::Minus && *ck == TokenKind::Minus)
+                || (*pk == TokenKind::Star && *ck == TokenKind::Star)
+            {
                 return 1;
             }
             return 0;
@@ -1852,7 +1933,14 @@ impl Formatter {
         self.emit_spaced(idx);
         if let Some(&open) = self.stack.last() {
             let g = &self.groups[&open];
-            if g.broken
+            // A comma ends an item only at the broken group's own
+            // level: a comma nested inside `<...>` (a generic
+            // argument, F2) or inside a nested group never breaks
+            // the enclosing list — the list breaks between its own
+            // items, never inside one item's type.
+            let top_level = self.angle_depth[idx] == self.angle_depth[open];
+            if top_level
+                && g.broken
                 && matches!(
                     g.kind,
                     GroupKind::Paren
@@ -2031,13 +2119,24 @@ impl Formatter {
         }
     }
 
-    /// The item kind starting at `idx` (`pub` skipped), if any.
+    /// The item kind starting at `idx` (`pub` / `unsafe` prefixes
+    /// skipped, in any combination — `unsafe fn` is an item just
+    /// like `fn`, and needs the same blank-line rule, F6), if any.
     fn item_kind_at(&self, mut idx: usize) -> Option<TopItem> {
-        if idx < self.toks.len() && self.toks[idx].kind == TokenKind::KwPub {
-            idx += 1;
-            while idx < self.toks.len() && self.is_comment(idx) {
+        loop {
+            if idx < self.toks.len()
+                && matches!(
+                    self.toks[idx].kind,
+                    TokenKind::KwPub | TokenKind::KwUnsafe
+                )
+            {
                 idx += 1;
+                while idx < self.toks.len() && self.is_comment(idx) {
+                    idx += 1;
+                }
+                continue;
             }
+            break;
         }
         if idx < self.toks.len() {
             is_item_keyword(&self.toks[idx].kind)
@@ -2065,21 +2164,10 @@ impl Formatter {
     }
 
     fn note_item_start(&mut self, idx: usize) {
-        let kind = match &self.toks[idx].kind {
-            TokenKind::KwPub => {
-                let mut j = idx + 1;
-                while j < self.toks.len() && self.is_comment(j) {
-                    j += 1;
-                }
-                if j < self.toks.len() {
-                    is_item_keyword(&self.toks[j].kind)
-                } else {
-                    None
-                }
-            }
-            k => is_item_keyword(k),
-        };
-        if let Some(kind) = kind {
+        // `item_kind_at` skips `pub` / `unsafe` prefixes, so an
+        // `unsafe fn` (or `pub unsafe fn`) registers as an item
+        // for the blank-line rule (F6), like a plain `fn` does.
+        if let Some(kind) = self.item_kind_at(idx) {
             self.pending_item = Some(kind);
         }
     }
@@ -2272,6 +2360,26 @@ mod tests {
     }
 
     #[test]
+    fn golden_unary_spacing() {
+        golden("unary_spacing");
+    }
+
+    #[test]
+    fn golden_generic_break() {
+        golden("generic_break");
+    }
+
+    #[test]
+    fn golden_comment_struct_literal() {
+        golden("comment_struct_literal");
+    }
+
+    #[test]
+    fn golden_v4_syntax() {
+        golden("v4_syntax");
+    }
+
+    #[test]
     fn worked_example_from_spec() {
         // docs/design/LSP-FMT.md §1.11.
         let input = "fn fib(n:i32)->i32{\n    if n<=1{return n;}\n    return fib(n-1)+fib(n-2);\n}\n\n\nfn main(){\n    println!(\"{}\",fib(10));\n    let xs = vec![1,2,3,];\n    let p = Point{x:1,y:2};\n    match fib(3){ 2=>println!(\"two\"), _=>println!(\"other\"), }\n}\n";
@@ -2336,6 +2444,24 @@ mod tests {
         // as the comparison operator and stop parsing.
         let src = "fn main() {\n    let v: Vec<i32> = Vec::new();\n    let m: HashMap<String, Vec<i32>> = HashMap::new();\n}\n";
         assert_eq!(fmt(src).unwrap(), src);
+    }
+
+    #[test]
+    fn diff_missing_trailing_newline() {
+        // F4: a missing final newline is a change, and the diff
+        // must show it (with the `\ No newline at end of file`
+        // marker) instead of printing nothing while exiting 1.
+        assert_eq!(
+            unified_diff("a.fer", "fn main() {\n    println!(\"hi\");\n}", "fn main() {\n    println!(\"hi\");\n}\n"),
+            "--- a.fer\n+++ a.fer\n@@ -1,3 +1,3 @@\n fn main() {\n     println!(\"hi\");\n-}\n\\ No newline at end of file\n+}\n"
+        );
+        // The reverse direction: the new text lacks the newline.
+        assert_eq!(
+            unified_diff("a.fer", "fn main() {\n}\n", "fn main() {\n}"),
+            "--- a.fer\n+++ a.fer\n@@ -1,2 +1,2 @@\n fn main() {\n-}\n+}\n\\ No newline at end of file\n"
+        );
+        // Both sides lack it: no change at all.
+        assert_eq!(unified_diff("a.fer", "fn main() {\n}", "fn main() {\n}"), "");
     }
 
     #[test]

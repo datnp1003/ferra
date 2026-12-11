@@ -1,0 +1,38 @@
+// docs/design/V4.2.md §1.3: DNS probe — `localhost` comes from
+// /etc/hosts (127.0.0.1 + ::1), `example.com` from the real
+// nameserver (address varies, only the "example ok " prefix is
+// asserted), "" and "bad host!" are invalid hostnames. NOTE: the
+// sandbox nameserver synthesises an A record for every name
+// (verified 2026-12-11: even `nonexistent.invalid` answers
+// NOERROR/AN=1), so the NXDOMAIN ("unknown host") branch is not
+// observable against it — it was verified separately by feeding
+// a crafted NXDOMAIN response to `parse_response` (prints
+// "err unknown host"). Run as a package test (tests/dns_e2e.rs).
+fn main() {
+    match dns::lookup_host("localhost") {
+        Ok(addrs) => {
+            let mut i = 0;
+            while i < addrs.len() {
+                println!("{}", addrs[i].clone());
+                i = i + 1;
+            }
+        },
+        Err(e) => println!("localhost err {}", e),
+    }
+    match dns::lookup_host("example.com") {
+        Ok(addrs) => {
+            println!("example ok {}", addrs[0].clone());
+        },
+        Err(e) => println!("example err {}", e),
+    }
+    match dns::lookup_host("") {
+        Ok(_) => println!("empty ok?!"),
+        Err(e) => println!("empty {}", e),
+    }
+    match dns::lookup_host("bad host!") {
+        Ok(_) => println!("badchars ok?!"),
+        Err(e) => println!("badchars {}", e),
+    }
+    println!("{}", dns::join_host_port("127.0.0.1", 80));
+    println!("{}", dns::join_host_port("::1", 80));
+}

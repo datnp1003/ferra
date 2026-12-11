@@ -2,9 +2,11 @@
 """Session harness for the Ferra-built `ferra lsp` (G21).
 
 Drives the server binary over stdio with Content-Length frames and
-mirrors the nine Rust session tests in `tests/lsp_sessions.rs`:
+mirrors the seventeen Rust session tests in `tests/lsp_sessions.rs`:
 lifecycle, exit-without-shutdown, diagnostics (single file and
-project attribution), hover, definition, completion, robustness,
+project attribution), hover, definition, completion, references,
+rename, document symbols, workspace symbols, semantic tokens,
+completion resolve, signature help, incremental sync, robustness,
 and takes-no-arguments.
 
 Usage:
@@ -186,6 +188,14 @@ class Session:
                        "params": {"textDocument": {"uri": uri, "version": version},
                                   "contentChanges": [{"text": text}]}})
 
+    def did_change_range(self, uri, version, changes):
+        # changes: [{"range": {"start": {"line": l, "character": c},
+        #                     "end": {"line": l, "character": c}},
+        #           "text": "..."}] (one notification, in order).
+        self.send_obj({"jsonrpc": "2.0", "method": "textDocument/didChange",
+                       "params": {"textDocument": {"uri": uri, "version": version},
+                                  "contentChanges": changes}})
+
     def did_close(self, uri):
         self.send_obj({"jsonrpc": "2.0", "method": "textDocument/didClose",
                        "params": {"textDocument": {"uri": uri}}})
@@ -206,6 +216,42 @@ class Session:
 
     def completion(self, rid, uri, line, ch):
         return self.request(rid, "textDocument/completion",
+                            {"textDocument": {"uri": uri},
+                             "position": {"line": line, "character": ch}})
+
+    def references(self, rid, uri, line, ch, include_decl=True):
+        return self.request(rid, "textDocument/references",
+                            {"textDocument": {"uri": uri},
+                             "position": {"line": line, "character": ch},
+                             "context": {"includeDeclaration": include_decl}})
+
+    def rename(self, rid, uri, line, ch, new_name):
+        return self.request(rid, "textDocument/rename",
+                            {"textDocument": {"uri": uri},
+                             "position": {"line": line, "character": ch},
+                             "newName": new_name})
+
+    def prepare_rename(self, rid, uri, line, ch):
+        return self.request(rid, "textDocument/prepareRename",
+                            {"textDocument": {"uri": uri},
+                             "position": {"line": line, "character": ch}})
+
+    def document_symbols(self, rid, uri):
+        return self.request(rid, "textDocument/documentSymbol",
+                            {"textDocument": {"uri": uri}})
+
+    def workspace_symbols(self, rid, query):
+        return self.request(rid, "workspace/symbol", {"query": query})
+
+    def semantic_tokens(self, rid, uri):
+        return self.request(rid, "textDocument/semanticTokens/full",
+                            {"textDocument": {"uri": uri}})
+
+    def resolve_item(self, rid, item):
+        return self.request(rid, "completionItem/resolve", item)
+
+    def signature_help(self, rid, uri, line, ch):
+        return self.request(rid, "textDocument/signatureHelp",
                             {"textDocument": {"uri": uri},
                              "position": {"line": line, "character": ch}})
 
@@ -265,19 +311,95 @@ def find_label(items, label):
     return None
 
 
+def ref_locations(resp):
+    """References/rename result as [(basename, line, start, end)]."""
+    out = []
+    try:
+        for loc in resp["result"]:
+            r = loc["range"]
+            out.append((os.path.basename(loc["uri"]),
+                        r["start"]["line"], r["start"]["character"],
+                        r["end"]["character"]))
+    except (KeyError, TypeError):
+        pass
+    return out
+
+
+def decode_semantic_tokens(resp):
+    """Delta-encoded semantic tokens as absolute
+    [(line, start, length, type, modifiers)]."""
+    out = []
+    try:
+        data = resp["result"]["data"]
+    except (KeyError, TypeError):
+        return out
+    assert len(data) % 5 == 0, f"token data length {len(data)} not a multiple of 5"
+    line = 0
+    col = 0
+    for i in range(0, len(data), 5):
+        dline, dcol, length, ty, mods = data[i:i + 5]
+        line += dline
+        col = dcol if dline else col + dcol
+        out.append((line, col, length, ty, mods))
+    return out
+
+
+def find_token(tokens, line, col):
+    for tok in tokens:
+        if tok[0] == line and tok[1] == col:
+            return tok
+    return None
+
+
+def expected_version(cmd):
+    # The server reports its own version in serverInfo; both servers
+    # derive it from the compiler version (Rust: crate::VERSION,
+    # Ferra: driver_compiler_version()), so derive the expectation
+    # from `<binary> --version` ("ferra X.Y.Z") instead of a literal
+    # that rots at every version bump (it still said 3.1.0 at 3.2.0).
+    # A bare standalone lsp binary may not accept --version; then
+    # fall back to the current release version.
+    try:
+        out = subprocess.run(
+            [cmd[0], "--version"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=10, text=True)
+        if out.returncode == 0:
+            tok = out.stdout.strip().split()[-1]
+            if tok and tok[0].isdigit():
+                return tok
+    except Exception:
+        pass
+    return "3.2.0"
+
+
 def test_lifecycle(cmd, fx):
     s = Session(cmd)
     resp = s.initialize(uri_of(fx))
     caps = resp.get("result", {}).get("capabilities", {})
-    check("lifecycle.sync", caps.get("textDocumentSync") == 1, str(caps))
+    check("lifecycle.sync", caps.get("textDocumentSync") == 2, str(caps))
     check("lifecycle.hover", caps.get("hoverProvider") is True)
     check("lifecycle.definition", caps.get("definitionProvider") is True)
+    check("lifecycle.references", caps.get("referencesProvider") is True)
+    rn = caps.get("renameProvider", {})
+    check("lifecycle.rename", rn.get("prepareProvider") is True, str(rn))
+    check("lifecycle.documentSymbol", caps.get("documentSymbolProvider") is True)
+    check("lifecycle.workspaceSymbol", caps.get("workspaceSymbolProvider") is True)
+    sh = caps.get("signatureHelpProvider", {})
+    check("lifecycle.signatureHelp",
+          sh.get("triggerCharacters") == ["(", ","], str(sh))
+    st = caps.get("semanticTokensProvider", {})
+    legend = st.get("legend", {})
+    check("lifecycle.semanticTokens",
+          len(legend.get("tokenTypes", [])) == 22
+          and len(legend.get("tokenModifiers", [])) == 10
+          and st.get("full") is True, str(st))
     comp = caps.get("completionProvider", {})
     check("lifecycle.triggers", comp.get("triggerCharacters") == [".", ":"])
-    check("lifecycle.resolve", comp.get("resolveProvider") is False)
+    check("lifecycle.resolve", comp.get("resolveProvider") is True)
     info = resp.get("result", {}).get("serverInfo", {})
     check("lifecycle.serverInfo", info.get("name") == "ferra-lsp"
-          and info.get("version") == "3.1.0", str(info))
+          and info.get("version") == expected_version(cmd), str(info))
     check("lifecycle.exit0", s.shutdown_and_exit() == 0)
 
 
@@ -502,6 +624,333 @@ def test_completion(cmd, fx):
     check("completion.exit0", s.shutdown_and_exit() == 0)
 
 
+def test_references(cmd, fx):
+    base = os.path.join(fx, "project-good")
+    main_file = os.path.join(base, "app", "src", "main.fer")
+    cli_file = os.path.join(base, "app", "src", "cli.fer")
+    uri, cli_uri = uri_of(main_file), uri_of(cli_file)
+    text = open(main_file).read()
+    s = Session(cmd)
+    s.initialize(uri_of(os.path.join(base, "app")))
+    s.did_open(uri, text)
+    s.expect_diagnostics_for(uri)
+    main_base = os.path.basename(main_file)
+    cli_base = os.path.basename(cli_file)
+    # `double`: definition + call in main.fer; the lib `double` is
+    # a different symbol and is excluded.
+    locs = ref_locations(s.references(2, uri, 13, 14))
+    check("refs.double", locs == [(main_base, 2, 3, 9), (main_base, 13, 12, 18)],
+          str(locs))
+    locs = ref_locations(s.references(3, uri, 13, 14, include_decl=False))
+    check("refs.double-no-decl", locs == [(main_base, 13, 12, 18)], str(locs))
+    # Local `v`: definition + use.
+    locs = ref_locations(s.references(4, uri, 13, 8))
+    check("refs.local", locs == [(main_base, 13, 8, 9), (main_base, 15, 38, 39)],
+          str(locs))
+    # Cross-file `cli::helper`: the call (main.fer) comes first —
+    # the Ferra server scans files in index order, not sorted order.
+    locs = ref_locations(s.references(5, uri, 14, 18))
+    check("refs.cross-file",
+          locs == [(main_base, 14, 17, 23), (cli_base, 0, 7, 13)], str(locs))
+    # `Point`: definition + construction.
+    locs = ref_locations(s.references(6, uri, 12, 13))
+    check("refs.struct", locs == [(main_base, 6, 7, 12), (main_base, 12, 12, 17)],
+          str(locs))
+    # Field `x`: definition + literal field + `p.x` use.
+    locs = ref_locations(s.references(7, uri, 12, 20))
+    check("refs.field",
+          locs == [(main_base, 7, 4, 5), (main_base, 12, 20, 21),
+                   (main_base, 13, 21, 22)], str(locs))
+    resp = s.references(8, uri, 1, 0)
+    check("refs.whitespace", resp.get("result") == [], str(resp))
+    check("refs.exit0", s.shutdown_and_exit() == 0)
+
+
+def test_rename(cmd, fx):
+    base = os.path.join(fx, "project-good")
+    main_file = os.path.join(base, "app", "src", "main.fer")
+    uri = uri_of(main_file)
+    text = open(main_file).read()
+    s = Session(cmd)
+    s.initialize(uri_of(os.path.join(base, "app")))
+    s.did_open(uri, text)
+    s.expect_diagnostics_for(uri)
+    resp = s.rename(2, uri, 13, 14, "triple")
+    changes = (resp.get("result") or {}).get("changes", {})
+    check("rename.double-files", list(changes.keys()) == [uri], str(changes))
+    edits = changes.get(uri, [])
+    check("rename.double-edits", len(edits) == 2, str(edits))
+    if len(edits) == 2:
+        ranges = [(e["range"]["start"]["line"], e["range"]["start"]["character"],
+                   e["range"]["end"]["character"]) for e in edits]
+        check("rename.double-ranges", ranges == [(2, 3, 9), (13, 12, 18)],
+              str(ranges))
+        check("rename.double-newtext",
+              all(e.get("newText") == "triple" for e in edits), str(edits))
+    resp = s.rename(3, uri, 13, 14, "not-an-ident")
+    check("rename.invalid-name", resp.get("error", {}).get("code") == -32602,
+          str(resp))
+    resp = s.rename(4, uri, 13, 14, "fn")
+    check("rename.keyword", resp.get("error", {}).get("code") == -32602, str(resp))
+    resp = s.prepare_rename(5, uri, 13, 14)
+    res = resp.get("result") or {}
+    check("rename.prepare",
+          res.get("placeholder") == "double"
+          and res.get("range", {}).get("start") == {"line": 13, "character": 12}
+          and res.get("range", {}).get("end") == {"line": 13, "character": 18},
+          str(resp))
+    resp = s.prepare_rename(6, uri, 1, 0)
+    check("rename.prepare-whitespace", resp.get("result") is None, str(resp))
+    # A builtin method cannot be renamed.
+    basic = open(os.path.join(fx, "basic.fer")).read()
+    basic_uri = uri_of(os.path.join(fx, "basic.fer"))
+    s.did_open(basic_uri, basic)
+    s.expect_diagnostics_for(basic_uri)
+    resp = s.rename(7, basic_uri, 24, 15, "length")
+    check("rename.builtin", resp.get("error", {}).get("code") == -32602, str(resp))
+    resp = s.prepare_rename(8, basic_uri, 24, 15)
+    check("rename.prepare-builtin", resp.get("result") is None, str(resp))
+    check("rename.exit0", s.shutdown_and_exit() == 0)
+
+
+def test_document_symbols(cmd, fx):
+    src = open(os.path.join(fx, "completion.fer")).read()
+    uri = uri_of(os.path.join(fx, "completion.fer"))
+    s = Session(cmd)
+    s.initialize(uri_of(fx))
+    s.did_open(uri, src)
+    s.expect_diagnostics_for(uri)
+    resp = s.document_symbols(2, uri)
+    syms = resp.get("result") or []
+    tops = [(sy["name"], sy["kind"]) for sy in syms]
+    check("docsym.top-level",
+          tops == [("Point", 23), ("get_x", 6), ("double", 12),
+                   ("make_point", 12), ("main", 12)], str(tops))
+    by_name = {sy["name"]: sy for sy in syms}
+    check("docsym.point-children",
+          [c["name"] for c in by_name["Point"].get("children", [])] == ["x", "y"]
+          and all(c["kind"] == 8
+                  for c in by_name["Point"].get("children", [])),
+          str(by_name.get("Point")))
+    check("docsym.double-children",
+          [c["name"] for c in by_name["double"].get("children", [])] == ["x"]
+          and by_name["double"]["children"][0]["kind"] == 13,
+          str(by_name.get("double")))
+    check("docsym.main-children",
+          [c["name"] for c in by_name["main"].get("children", [])] == ["p", "s", "v"]
+          and all(c["kind"] == 13
+                  for c in by_name["main"].get("children", [])),
+          str(by_name.get("main")))
+    check("docsym.make-point-no-children",
+          "children" not in by_name["make_point"], str(by_name.get("make_point")))
+    check("docsym.point-range",
+          by_name["Point"].get("selectionRange", {}).get("start")
+          == {"line": 0, "character": 7}, str(by_name.get("Point")))
+    check("docsym.exit0", s.shutdown_and_exit() == 0)
+
+
+def test_workspace_symbols(cmd, fx):
+    base = os.path.join(fx, "project-good")
+    main_file = os.path.join(base, "app", "src", "main.fer")
+    uri = uri_of(main_file)
+    text = open(main_file).read()
+    s = Session(cmd)
+    s.initialize(uri_of(os.path.join(base, "app")))
+    s.did_open(uri, text)
+    s.expect_diagnostics_for(uri)
+    resp = s.workspace_symbols(2, "doub")
+    names = [it["name"] for it in resp.get("result") or []]
+    check("wsym.doub", names == ["double", "double"], str(names))
+    resp = s.workspace_symbols(3, "POINT")
+    res = resp.get("result") or []
+    check("wsym.case-insensitive",
+          len(res) == 1 and res[0]["name"] == "Point"
+          and res[0]["kind"] == 23 and res[0].get("containerName") == "",
+          str(res))
+    resp = s.workspace_symbols(4, "helper")
+    names = [it["name"] for it in resp.get("result") or []]
+    check("wsym.helper", names == ["helper", "helper"], str(names))
+    resp = s.workspace_symbols(5, "")
+    names = sorted(it["name"] for it in resp.get("result") or [])
+    check("wsym.empty",
+          names == ["Point", "cli", "double", "double", "helper", "helper", "main"],
+          str(names))
+    resp = s.workspace_symbols(6, "zzz-no-such-symbol")
+    check("wsym.none", resp.get("result") == [], str(resp))
+    check("wsym.exit0", s.shutdown_and_exit() == 0)
+
+
+def test_semantic_tokens(cmd, fx):
+    src = open(os.path.join(fx, "completion.fer")).read()
+    uri = uri_of(os.path.join(fx, "completion.fer"))
+    s = Session(cmd)
+    s.initialize(uri_of(fx))
+    s.did_open(uri, src)
+    s.expect_diagnostics_for(uri)
+    resp = s.semantic_tokens(2, uri)
+    tokens = decode_semantic_tokens(resp)
+    check("semtok.nonempty", len(tokens) > 0, str(tokens[:5]))
+    check("semtok.all-positive", all(t[2] > 0 for t in tokens), str(tokens))
+    positions = [(t[0], t[1]) for t in tokens]
+    check("semtok.increasing", positions == sorted(positions), str(positions[:10]))
+    check("semtok.keyword", find_token(tokens, 0, 0) == (0, 0, 6, 15, 0),
+          str(find_token(tokens, 0, 0)))
+    check("semtok.struct-def", find_token(tokens, 0, 7) == (0, 7, 5, 5, 1),
+          str(find_token(tokens, 0, 7)))
+    check("semtok.fn-def", find_token(tokens, 11, 3) == (11, 3, 6, 12, 1),
+          str(find_token(tokens, 11, 3)))
+    check("semtok.fn-call", find_token(tokens, 22, 12) == (22, 12, 6, 12, 0),
+          str(find_token(tokens, 22, 12)))
+    check("semtok.method-def", find_token(tokens, 6, 7) == (6, 7, 5, 13, 1),
+          str(find_token(tokens, 6, 7)))
+    check("semtok.self", find_token(tokens, 7, 8) == (7, 8, 4, 8, 0),
+          str(find_token(tokens, 7, 8)))
+    check("semtok.property-self", find_token(tokens, 7, 13) == (7, 13, 1, 9, 0),
+          str(find_token(tokens, 7, 13)))
+    check("semtok.property-dot", find_token(tokens, 22, 21) == (22, 21, 1, 9, 0),
+          str(find_token(tokens, 22, 21)))
+    check("semtok.variable", find_token(tokens, 22, 19) == (22, 19, 1, 8, 0),
+          str(find_token(tokens, 22, 19)))
+    check("semtok.type", find_token(tokens, 21, 12) == (21, 12, 6, 1, 0),
+          str(find_token(tokens, 21, 12)))
+    check("semtok.string", find_token(tokens, 21, 25) == (21, 25, 4, 18, 0),
+          str(find_token(tokens, 21, 25)))
+    check("semtok.number", find_token(tokens, 20, 23) == (20, 23, 1, 19, 0),
+          str(find_token(tokens, 20, 23)))
+    check("semtok.exit0", s.shutdown_and_exit() == 0)
+
+
+def test_completion_resolve(cmd, fx):
+    src = open(os.path.join(fx, "completion.fer")).read()
+    uri = uri_of(os.path.join(fx, "completion.fer"))
+    s = Session(cmd)
+    s.initialize(uri_of(fx))
+    s.did_open(uri, src)
+    s.expect_diagnostics_for(uri)
+    with_blank = src.replace("    let v = double(p.x);\n}",
+                             "    let v = double(p.x);\n    \n}")
+    s.did_change(uri, 2, with_blank)
+    s.expect_diagnostics_for(uri)
+    resp = s.completion(3, uri, 23, 4)
+    items = resp.get("result") or []
+    dbl = find_label(
+        [(it.get("label", ""), it.get("kind", 0), it.get("insertText", ""),
+          it.get("insertTextFormat", 0), it.get("detail", "")) for it in items],
+        "double")
+    dbl_raw = next((it for it in items if it.get("label") == "double"), None)
+    check("resolve.have-double", dbl_raw is not None, str([it.get("label") for it in items]))
+    if dbl_raw is not None:
+        resp = s.resolve_item(4, dbl_raw)
+        doc = (resp.get("result") or {}).get("documentation", {})
+        check("resolve.symbol-doc",
+              doc.get("kind") == "markdown"
+              and "fn double(x: i32) -> i32" in doc.get("value", ""), str(resp))
+    fn_raw = next((it for it in items if it.get("label") == "fn"), None)
+    check("resolve.have-fn-snippet", fn_raw is not None)
+    if fn_raw is not None:
+        resp = s.resolve_item(5, fn_raw)
+        doc = (resp.get("result") or {}).get("documentation", {})
+        check("resolve.snippet-doc", doc.get("value") == "Snippet: `fn`", str(resp))
+    resp = s.resolve_item(6, {"label": "x", "kind": 6})
+    check("resolve.no-detail-unchanged",
+          "documentation" not in (resp.get("result") or {}), str(resp))
+    resp = s.resolve_item(7, {"label": "double", "kind": 3,
+                              "detail": "fn double(x: i32) -> i32",
+                              "documentation": {"kind": "markdown",
+                                                "value": "custom"}})
+    doc = (resp.get("result") or {}).get("documentation", {})
+    check("resolve.existing-doc-kept", doc.get("value") == "custom", str(resp))
+    check("resolve.exit0", s.shutdown_and_exit() == 0)
+
+
+def test_signature_help(cmd, fx):
+    src = open(os.path.join(fx, "signature.fer")).read()
+    uri = uri_of(os.path.join(fx, "signature.fer"))
+    s = Session(cmd)
+    s.initialize(uri_of(fx))
+    s.did_open(uri, src)
+    s.expect_diagnostics_for(uri)
+    resp = s.signature_help(2, uri, 17, 16)
+    res = resp.get("result") or {}
+    sigs = res.get("signatures", [])
+    check("sig.add-label",
+          len(sigs) == 1 and sigs[0].get("label") == "fn add(a: i32, b: i32) -> i32",
+          str(resp))
+    if sigs:
+        params = [p.get("label") for p in sigs[0].get("parameters", [])]
+        check("sig.add-params", params == ["a: i32", "b: i32"], str(params))
+    check("sig.add-active0", res.get("activeParameter") == 0, str(res))
+    resp = s.signature_help(3, uri, 17, 19)
+    check("sig.add-active1",
+          (resp.get("result") or {}).get("activeParameter") == 1, str(resp))
+    resp = s.signature_help(4, uri, 18, 20)
+    sigs = (resp.get("result") or {}).get("signatures", [])
+    check("sig.method",
+          len(sigs) == 1
+          and sigs[0].get("label") == "fn Point::get_x(&self) -> i32"
+          and (resp.get("result") or {}).get("activeParameter") == 0, str(resp))
+    resp = s.signature_help(5, uri, 19, 25)
+    sigs = (resp.get("result") or {}).get("signatures", [])
+    check("sig.string-from",
+          len(sigs) == 1
+          and sigs[0].get("label") == "fn String::from(s: &str) -> String",
+          str(resp))
+    resp = s.signature_help(6, uri, 16, 4)
+    check("sig.outside-null", resp.get("result") is None, str(resp))
+    check("sig.exit0", s.shutdown_and_exit() == 0)
+
+
+def _range(sline, schar, eline, echar, text):
+    return {"range": {"start": {"line": sline, "character": schar},
+                      "end": {"line": eline, "character": echar}},
+            "text": text}
+
+
+def test_incremental_sync(cmd, fx):
+    src = open(os.path.join(fx, "completion.fer")).read()
+    uri = uri_of(os.path.join(fx, "completion.fer"))
+    s = Session(cmd)
+    s.initialize(uri_of(fx))
+    s.did_open(uri, src)
+    s.expect_diagnostics_for(uri)
+    # Ranged `1` -> `2` on line 20 (`x: 1`): still clean, hover works.
+    s.did_change_range(uri, 2, [_range(20, 23, 20, 24, "2")])
+    notif = s.expect_diagnostics_for(uri)
+    check("incr.clean", Session.diagnostics_of(notif) == [], str(notif))
+    detail = hover_text(s.hover(3, uri, 22, 14))
+    check("incr.hover", detail is not None and "fn double" in detail, str(detail))
+    # Break `double` -> `doubl`: exactly one diagnostic.
+    s.did_change_range(uri, 4, [_range(22, 12, 22, 18, "doubl")])
+    notif = s.expect_diagnostics_for(uri)
+    diags = Session.diagnostics_of(notif)
+    check("incr.break-one", diags is not None and len(diags) == 1, str(diags))
+    # Fix it back: clean again.
+    s.did_change_range(uri, 5, [_range(22, 12, 22, 17, "double")])
+    notif = s.expect_diagnostics_for(uri)
+    check("incr.fixed", Session.diagnostics_of(notif) == [], str(notif))
+    # Two ranged changes in one notification apply in order: the
+    # first inserts a character (`1` -> `10`), so the second
+    # change's range is in post-first-change coordinates (the `2`
+    # moved from character 29 to 30). Applied in order the file
+    # stays clean; applied in reverse order it would corrupt the
+    # line and publish a diagnostic.
+    s.did_change_range(uri, 6, [_range(20, 23, 20, 24, "10"),
+                                _range(20, 30, 20, 31, "3")])
+    notif = s.expect_diagnostics_for(uri)
+    check("incr.two-in-order", Session.diagnostics_of(notif) == [], str(notif))
+    # Out-of-range change: logged, document unchanged.
+    s.did_change_range(uri, 7, [_range(99, 0, 99, 1, "x")])
+    time.sleep(0.2)
+    detail = hover_text(s.hover(8, uri, 22, 14))
+    check("incr.out-of-range-ignored",
+          detail is not None and "fn double" in detail, str(detail))
+    code = s.shutdown_and_exit()
+    stderr = s.read_stderr()
+    check("incr.out-of-range-logged", "could not be applied" in stderr,
+          stderr[:500])
+    check("incr.exit0", code == 0)
+
+
 def test_robustness(cmd, fx):
     src = open(os.path.join(fx, "completion.fer")).read()
     uri = uri_of(os.path.join(fx, "completion.fer"))
@@ -512,9 +961,8 @@ def test_robustness(cmd, fx):
     s.initialize(uri_of(fx))
     s.did_open(uri, src)
     s.expect_diagnostics_for(uri)
-    resp = s.request(2, "textDocument/references",
-                     {"textDocument": {"uri": uri},
-                      "position": {"line": 5, "character": 10}})
+    resp = s.request(2, "textDocument/foldingRange",
+                     {"textDocument": {"uri": uri}})
     err = (resp or {}).get("error", {})
     check("robust.unknown-method", err.get("code") == -32601, str(resp))
     s.send_raw("{bad json")
@@ -524,18 +972,16 @@ def test_robustness(cmd, fx):
     detail = hover_text(s.hover(3, uri, 22, 14))
     check("robust.alive-after-malformed",
           detail is not None and "fn double" in detail, str(detail))
-    s.send_obj({"jsonrpc": "2.0", "method": "textDocument/didChange",
-                "params": {"textDocument": {"uri": uri, "version": 2},
-                           "contentChanges": [{"range": {"start": {"line": 0, "character": 0},
-                                                         "end": {"line": 0, "character": 2}},
-                                              "text": "xx"}]}})
+    # A ranged didChange is now APPLIED (incremental sync): replace
+    # the `1` in `x: 1` (line 20) with `2`; hover still resolves.
+    s.did_change_range(uri, 2, [_range(20, 23, 20, 24, "2")])
     time.sleep(0.2)
     detail = hover_text(s.hover(4, uri, 22, 14))
-    check("robust.text-unchanged",
+    check("robust.ranged-applied",
           detail is not None and "fn double" in detail, str(detail))
     code = s.shutdown_and_exit()
     stderr = s.read_stderr()
-    check("robust.incremental-logged", "incremental" in stderr, stderr[:500])
+    check("robust.no-full-sync-only", "full sync only" not in stderr, stderr[:500])
     check("robust.exit0", code == 0)
 
 
@@ -565,6 +1011,14 @@ def main():
     test_hover(cmd, fx)
     test_definition(cmd, fx)
     test_completion(cmd, fx)
+    test_references(cmd, fx)
+    test_rename(cmd, fx)
+    test_document_symbols(cmd, fx)
+    test_workspace_symbols(cmd, fx)
+    test_semantic_tokens(cmd, fx)
+    test_completion_resolve(cmd, fx)
+    test_signature_help(cmd, fx)
+    test_incremental_sync(cmd, fx)
     test_robustness(cmd, fx)
     test_no_arguments(cmd, fx)
     print(f"\n{PASS} passed, {FAIL} failed")

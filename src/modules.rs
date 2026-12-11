@@ -119,6 +119,8 @@ pub fn load_program_with_overrides(
         items: loader.items,
         visibility: loader.visibility,
         trait_impls: Vec::new(),
+        async_fns: Vec::new(),
+        impl_trait_concrete: HashMap::new(),
         display_names: HashMap::new(),
         package_names: HashMap::new(),
         pkg_deps: HashMap::new(),
@@ -808,6 +810,8 @@ pub fn load_project_with_overrides(
         items: out_items,
         visibility,
         trait_impls: Vec::new(),
+        async_fns: Vec::new(),
+        impl_trait_concrete: HashMap::new(),
         display_names,
         package_names,
         pkg_deps,
@@ -843,6 +847,8 @@ fn target_mentions_user_type(target: &crate::ast::Type, recs: &[ItemRec], indexe
             .iter()
             .any(|t| target_mentions_user_type(t, recs, indexes)),
         crate::ast::Type::Unit => false,
+        // v4.0: `dyn Trait` / `impl Trait` never mention a user type.
+        crate::ast::Type::Dyn(_) | crate::ast::Type::ImplTrait(_) => false,
     }
 }
 
@@ -1307,6 +1313,15 @@ impl<'a> RewriteCtx<'a> {
                     .map(|t| self.rewrite_type(t))
                     .collect::<Result<_, _>>()?,
             )),
+            // v4.0: `dyn Trait` / `impl Trait` — the trait name is
+            // resolved like any other trait path when it is not a
+            // `std::` path.
+            Type::Dyn(name) => Ok(Type::Dyn(
+                self.resolve_trait_path(name).unwrap_or_else(|| name.clone()),
+            )),
+            Type::ImplTrait(name) => Ok(Type::ImplTrait(
+                self.resolve_trait_path(name).unwrap_or_else(|| name.clone()),
+            )),
         }
     }
 
@@ -1404,22 +1419,50 @@ impl<'a> RewriteCtx<'a> {
                 self.type_params = saved_tps;
                 Ok(Item::Const(out))
             }
-            Item::Trait { name, methods, line } => {
+            Item::Trait {
+                name,
+                methods,
+                assoc_types,
+                assoc_consts,
+                line,
+            } => {
                 let internal = rec_internal(self, name);
                 let mut out_methods = Vec::with_capacity(methods.len());
                 for m in methods {
                     let mut m = m.clone();
+                    for tp in &mut m.type_params {
+                        tp.bounds = self.rewrite_bounds(&tp.bounds);
+                    }
                     for p in &mut m.params {
                         p.ty = self.rewrite_type(&p.ty)?;
                     }
                     if let Some(ret) = &mut m.ret {
                         *ret = self.rewrite_type(ret)?;
                     }
+                    if let Some(body) = &mut m.body {
+                        // The default body is rewritten with the
+                        // method's type parameters in scope (like
+                        // `rewrite_fn` does for a function body).
+                        let saved_tps =
+                            std::mem::replace(&mut self.type_params, m.type_params.iter().map(|tp| tp.name.clone()).collect());
+                        let mut out_body = Vec::with_capacity(body.len());
+                        for stmt in body.iter() {
+                            out_body.push(self.rewrite_stmt(stmt)?);
+                        }
+                        *body = out_body;
+                        self.type_params = saved_tps;
+                    }
                     out_methods.push(m);
+                }
+                let mut out_consts = Vec::with_capacity(assoc_consts.len());
+                for (cn, ct) in assoc_consts {
+                    out_consts.push((cn.clone(), self.rewrite_type(ct)?));
                 }
                 Ok(Item::Trait {
                     name: internal,
                     methods: out_methods,
+                    assoc_types: assoc_types.clone(),
+                    assoc_consts: out_consts,
                     line: *line,
                 })
             }
@@ -1427,6 +1470,8 @@ impl<'a> RewriteCtx<'a> {
                 target,
                 trait_name,
                 methods,
+                assoc_types,
+                assoc_consts,
                 line,
             } => {
                 let new_target = self.rewrite_type(target)?;
@@ -1453,10 +1498,24 @@ impl<'a> RewriteCtx<'a> {
                     };
                     out_methods.push(self.rewrite_fn(m, &renamed)?);
                 }
+                let mut out_assoc_types = Vec::with_capacity(assoc_types.len());
+                for (an, at) in assoc_types {
+                    out_assoc_types.push((an.clone(), self.rewrite_type(at)?));
+                }
+                let mut out_assoc_consts = Vec::with_capacity(assoc_consts.len());
+                for (cn, ct, cv) in assoc_consts {
+                    out_assoc_consts.push((
+                        cn.clone(),
+                        self.rewrite_type(ct)?,
+                        self.rewrite_expr(cv)?,
+                    ));
+                }
                 Ok(Item::Impl {
                     target: new_target,
                     trait_name: new_trait,
                     methods: out_methods,
+                    assoc_types: out_assoc_types,
+                    assoc_consts: out_assoc_consts,
                     line: *line,
                 })
             }
@@ -1733,6 +1792,9 @@ impl<'a> RewriteCtx<'a> {
                 ty: self.rewrite_type(ty)?,
             }),
             Expr::Try(inner) => Ok(Expr::Try(Box::new(self.rewrite_expr(inner)?))),
+            Expr::Await(inner) => {
+                Ok(Expr::Await(Box::new(self.rewrite_expr(inner)?)))
+            }
             Expr::Range {
                 start,
                 end,
@@ -1800,6 +1862,9 @@ fn type_contains_mangled(ty: &Type) -> bool {
         Type::Array { inner, .. } | Type::Slice(inner) => type_contains_mangled(inner),
         Type::Tuple(tys) => tys.iter().any(type_contains_mangled),
         Type::Unit => false,
+        // v4.0: `dyn Trait` / `impl Trait` name a trait, never a
+        // user struct/enum.
+        Type::Dyn(_) | Type::ImplTrait(_) => false,
     }
 }
 

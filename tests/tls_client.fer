@@ -1,0 +1,86 @@
+// TLS client fixture for tests/tls_e2e.rs.
+// Usage: tls_client <port> <server_name> <ca_path> <mode>
+// mode "echo": write "ping", read the reply, print "got: <text>".
+// mode "http": write "GET / HTTP/1.1", read, print the first
+// response line as "status: <line>".
+// Any handshake failure prints "tls connect: <err>".
+fn main() {
+    let args = std::env::args();
+    if args.len() < 5 {
+        println!("usage: tls_client <port> <server_name> <ca_path> <mode>");
+        return;
+    }
+    let port = &args[1];
+    let server_name = &args[2];
+    let ca_path = &args[3];
+    let mode = &args[4];
+    let ca_pem = match std::fs::read_to_string(ca_path) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("ca read: {}", e);
+            return;
+        },
+    };
+    let addr = format!("127.0.0.1:{}", port);
+    let stream = match std::net::TcpStream::connect(&addr) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("connect: {}", e);
+            return;
+        },
+    };
+    let mut ts = tls::new_stream(stream);
+    match tls::connect(&mut ts, server_name, &ca_pem) {
+        Ok(()) => println!("tls connected"),
+        Err(e) => {
+            println!("tls connect: {}", e);
+            return;
+        },
+    }
+    if mode == "http" {
+        match ts.write_str("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n") {
+            Ok(()) => {},
+            Err(e) => {
+                println!("write: {}", e);
+                return;
+            },
+        }
+    } else {
+        match ts.write_str("ping") {
+            Ok(()) => {},
+            Err(e) => {
+                println!("write: {}", e);
+                return;
+            },
+        }
+    }
+    let data = match ts.read(4096) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("read: {}", e);
+            return;
+        },
+    };
+    let text = match String::from_utf8(data) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("utf8: {}", e);
+            return;
+        },
+    };
+    if mode == "http" {
+        let mut line = String::from("");
+        let mut i = 0;
+        while i < text.len() && text[i] != '\n' {
+            line.push(text[i]);
+            i = i + 1;
+        }
+        println!("status: {}", line);
+    } else {
+        println!("got: {}", text);
+    }
+    match ts.close() {
+        Ok(()) => println!("closed"),
+        Err(e) => println!("close: {}", e),
+    }
+}

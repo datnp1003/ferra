@@ -1,0 +1,25 @@
+// v3.2: unbounded channels — 1000 sends of `1` from one
+// thread with no receiver running (no backpressure — this
+// is the unbounded property), then drain to `None`.
+// Expected stdout: `1000`.
+fn main() {
+    let (tx, rx) = std::sync::mpsc::unbounded_channel();
+    let mut i = 0;
+    while i < 1000 {
+        tx.send(1);
+        i += 1;
+    }
+    let mut sum = 0;
+    let mut done = false;
+    while !done {
+        match rx.try_recv() {
+            Some(v) => {
+                sum += v;
+            }
+            None => {
+                done = true;
+            },
+        }
+    }
+    println!("{}", sum);
+}

@@ -414,6 +414,22 @@ pub fn expand_type_eq(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, a: i32, b:
         }
         return true;
     }
+    // v4.0: raw pointers, `dyn Trait` and `impl Trait` are
+    // compared structurally too (a trait signature mentioning
+    // them must match the impl's).
+    if ka == AST_TYPE_RAWPTR {
+        if ast_ch(nd, a) != ast_ch(nd, b) {
+            return false;
+        }
+        return expand_type_eq(nd, ch, ss, ast_a(nd, a), ast_a(nd, b));
+    }
+    if ka == AST_TYPE_DYN || ka == AST_TYPE_IMPL_TRAIT {
+        let ta = ast_text(nd, a);
+        let tb = ast_text(nd, b);
+        let na = format!("{}", ss[ta]);
+        let nb = format!("{}", ss[tb]);
+        return na == nb;
+    }
     return false;
 }
 
@@ -670,6 +686,23 @@ pub fn expand_type_eq_self(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, a: i3
         }
         return true;
     }
+    // v4.0: raw pointers, `dyn Trait` and `impl Trait`
+    // (see `expand_type_eq`).
+    if ka == AST_TYPE_RAWPTR {
+        if ast_ch(nd, a) != ast_ch(nd, b) {
+            return false;
+        }
+        let ia = ast_a(nd, a);
+        let ib = ast_a(nd, b);
+        return expand_type_eq_self(nd, ch, ss, ia, ib, target);
+    }
+    if ka == AST_TYPE_DYN || ka == AST_TYPE_IMPL_TRAIT {
+        let ta = ast_text(nd, a);
+        let tb = ast_text(nd, b);
+        let na = format!("{}", ss[ta]);
+        let nb = format!("{}", ss[tb]);
+        return na == nb;
+    }
     return false;
 }
 
@@ -839,9 +872,918 @@ fn expand_subst_self_ty(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<Strin
     return ty;
 }
 
+// ---------- v4.0 helpers (associated types/constants, defaults, async) ----------
+
+// Length of one trait_impls record starting at `pos` in a
+// flat record vec (same layout as `program_trait_impl_len`,
+// but over a local Vec<i32>).
+fn expand_trait_impl_len(recs: &Vec<i32>, pos: i32) -> i32 {
+    let n = recs[pos + 3];
+    let nat = recs[pos + 4 + n];
+    let nac = recs[pos + 5 + n + 2 * nat];
+    return 4 + n + 1 + 2 * nat + 1 + 2 * nac;
+}
+
+// Split an associated-type projection name `A::B` into its
+// halves; returns an empty vec for any other shape.
+fn expand_split_assoc(name: &str) -> Vec<String> {
+    let parts = name.split("::");
+    if parts.len() == 2 {
+        return parts;
+    }
+    let empty: Vec<String> = Vec::new();
+    return empty;
+}
+
+// v4.0: is this associated-type definition concrete — no
+// `Self`, no `A::B` projection, no type parameter, no
+// `dyn`/`impl Trait`? A definition that mentions any of
+// those cannot be substituted into a signature.
+fn expand_assoc_is_concrete(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: i32) -> bool {
+    let kind = ast_kind(nd, ty);
+    if kind == AST_TYPE_NAMED {
+        let t = ast_text(nd, ty);
+        let name = format!("{}", ss[t]);
+        if name == "Self" || name == "__Self" {
+            return false;
+        }
+        // A `A::B` name is a projection, not a concrete type.
+        // (A bare type parameter is a single ident with no
+        // `::` — it is caught by the caller, which passes the
+        // trait's type-parameter names; here a plain name is
+        // concrete unless it is `Self`.)
+        if expand_split_assoc(&name).len() == 2 {
+            return false;
+        }
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut j = 0;
+        while j < llen {
+            if !expand_assoc_is_concrete(nd, ch, ss, ch[lst + j]) {
+                return false;
+            }
+            j += 1;
+        }
+        return true;
+    }
+    if kind == AST_TYPE_REF || kind == AST_TYPE_RAWPTR || kind == AST_TYPE_ARRAY || kind == AST_TYPE_SLICE {
+        return expand_assoc_is_concrete(nd, ch, ss, ast_a(nd, ty));
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut j = 0;
+        while j < llen {
+            if !expand_assoc_is_concrete(nd, ch, ss, ch[lst + j]) {
+                return false;
+            }
+            j += 1;
+        }
+        return true;
+    }
+    if kind == AST_TYPE_UNIT {
+        return true;
+    }
+    return false;
+}
+
+// v4.0: substitute `Self` (→ `target`) and `Self::Item`
+// (→ the impl's definition, looked up in the parallel
+// `assoc_names` / `assoc_tys` tables) throughout a type.
+// Returns a new type node, or the same node when nothing
+// changed. Mirrors `expand_subst_self_ty` plus the assoc
+// substitution (`subst_trait_ty` in `src/expand.rs`).
+fn expand_subst_trait_ty(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, ty: i32, target: i32, fidx: i32, assoc_names: &Vec<String>, assoc_tys: &Vec<i32>) -> i32 {
+    let kind = ast_kind(&*nd, ty);
+    if kind == AST_TYPE_NAMED {
+        let t = ast_text(&*nd, ty);
+        let nm = format!("{}", ss[t]);
+        if nm == "Self" || nm == "__Self" {
+            return target;
+        }
+        // `Self::Item` → the impl's definition.
+        let parts = expand_split_assoc(&nm);
+        if parts.len() == 2 && parts[0] == "Self" {
+            let mut j = 0;
+            while j < assoc_names.len() {
+                if assoc_names[j] == parts[1] {
+                    return assoc_tys[j];
+                }
+                j += 1;
+            }
+            return ty;
+        }
+        let llen = ast_llen(&*nd, ty);
+        if llen <= 0 {
+            return ty;
+        }
+        let lst = ast_lst(&*nd, ty);
+        let line = ast_line(&*nd, ty);
+        let col = ast_col(&*nd, ty);
+        let mut args: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            let arg_node = ch[lst + j];
+            let a = expand_subst_trait_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, arg_node, target, fidx, assoc_names, assoc_tys);
+            args.push(a);
+            j += 1;
+        }
+        let args_start = ast_ch_append(&mut *ch, &args);
+        let n = ast_node_new(&mut *nd, AST_TYPE_NAMED, t, -1, -1, -1, -1, -1, -1, args_start, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_TYPE_REF || kind == AST_TYPE_RAWPTR {
+        let inner_node = ast_a(&*nd, ty);
+        let mutable = ast_ch(&*nd, ty);
+        let line = ast_line(&*nd, ty);
+        let col = ast_col(&*nd, ty);
+        let inner = expand_subst_trait_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, inner_node, target, fidx, assoc_names, assoc_tys);
+        if inner == inner_node {
+            return ty;
+        }
+        let nkind = kind;
+        let n = ast_node_new(&mut *nd, nkind, -1, mutable, -1, inner, -1, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_TYPE_ARRAY {
+        let inner_node = ast_a(&*nd, ty);
+        let size = ast_i0(&*nd, ty);
+        let line = ast_line(&*nd, ty);
+        let col = ast_col(&*nd, ty);
+        let inner = expand_subst_trait_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, inner_node, target, fidx, assoc_names, assoc_tys);
+        if inner == inner_node {
+            return ty;
+        }
+        let n = ast_node_new(&mut *nd, AST_TYPE_ARRAY, -1, -1, size, inner, -1, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_TYPE_SLICE {
+        let inner_node = ast_a(&*nd, ty);
+        let line = ast_line(&*nd, ty);
+        let col = ast_col(&*nd, ty);
+        let inner = expand_subst_trait_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, inner_node, target, fidx, assoc_names, assoc_tys);
+        if inner == inner_node {
+            return ty;
+        }
+        let n = ast_node_new(&mut *nd, AST_TYPE_SLICE, -1, -1, -1, inner, -1, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(&*nd, ty);
+        let llen = ast_llen(&*nd, ty);
+        let line = ast_line(&*nd, ty);
+        let col = ast_col(&*nd, ty);
+        let mut elems: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            let el_node = ch[lst + j];
+            let el = expand_subst_trait_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, el_node, target, fidx, assoc_names, assoc_tys);
+            elems.push(el);
+            j += 1;
+        }
+        let elems_start = ast_ch_append(&mut *ch, &elems);
+        let n = ast_node_new(&mut *nd, AST_TYPE_TUPLE, -1, -1, -1, -1, -1, -1, -1, elems_start, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    return ty;
+}
+
+// Format a type with `Self` replaced by `target` and
+// `Self::Item` replaced by the impl's definition (for the
+// expected/found signature in a trait-signature mismatch).
+// Mirrors `expand_type_to_string_self` plus the assoc
+// substitution.
+fn expand_type_to_string_trait(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: i32, target: i32, assoc_names: &Vec<String>, assoc_tys: &Vec<i32>) -> String {
+    if expand_is_self_ty(nd, ch, ss, ty) {
+        return expand_type_to_string(nd, ch, ss, target);
+    }
+    let kind = ast_kind(nd, ty);
+    if kind == AST_TYPE_NAMED {
+        let t = ast_text(nd, ty);
+        let name = format!("{}", ss[t]);
+        let parts = expand_split_assoc(&name);
+        if parts.len() == 2 && parts[0] == "Self" {
+            let mut j = 0;
+            while j < assoc_names.len() {
+                if assoc_names[j] == parts[1] {
+                    return expand_type_to_string(nd, ch, ss, assoc_tys[j]);
+                }
+                j += 1;
+            }
+        }
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        if llen <= 0 {
+            return str_copy(&name);
+        }
+        let mut s = name;
+        s.push_str("<");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let arg = ch[lst + j];
+            let tmp0 = expand_type_to_string_trait(nd, ch, ss, arg, target, assoc_names, assoc_tys);
+            s.push_str(&tmp0);
+            j += 1;
+        }
+        s.push_str(">");
+        return s;
+    }
+    return expand_type_to_string_self(nd, ch, ss, ty, target);
+}
+
 // Format a method's signature as `(param, ...) -> ret`
-// with `Self` replaced by `target` (for a trait-signature
-// mismatch error).
+// with `Self` / `Self::Item` substituted (for a
+// trait-signature mismatch error).
+fn expand_fmt_trait_sig_assoc(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, method_node: i32, target: i32, assoc_names: &Vec<String>, assoc_tys: &Vec<i32>) -> String {
+    let pstart = ast_lst(nd, method_node);
+    let plen = ast_llen(nd, method_node);
+    let mut s = String::from("(");
+    let mut k = 0;
+    while k * 2 < plen {
+        if k > 0 {
+            s.push_str(", ");
+        }
+        let ty_node = ch[pstart + k * 2 + 1];
+        let ts = expand_type_to_string_trait(nd, ch, ss, ty_node, target, assoc_names, assoc_tys);
+        s.push_str(&ts);
+        k += 1;
+    }
+    s.push_str(") -> ");
+    let ret = ast_a(nd, method_node);
+    if ret < 0 {
+        s.push_str("()");
+    } else {
+        let rs = expand_type_to_string_trait(nd, ch, ss, ret, target, assoc_names, assoc_tys);
+        s.push_str(&rs);
+    }
+    return s;
+}
+
+// Compare two methods' type-parameter lists (names,
+// bounds, order) for a generic trait method. The lists
+// live in `ch` at (tp_start, tp_len) with the per-parameter
+// layout `[name, n_bounds, b1, ...]`.
+fn expand_tp_eq(ch: &Vec<i32>, ss: &Vec<String>, a_start: i32, a_len: i32, b_start: i32, b_len: i32) -> bool {
+    if a_len != b_len {
+        return false;
+    }
+    let mut pa = a_start;
+    let mut pb = b_start;
+    let mut i = 0;
+    while i < a_len {
+        let na = format!("{}", ss[ch[pa]]);
+        let nb = format!("{}", ss[ch[pb]]);
+        if na != nb {
+            return false;
+        }
+        let nba = ch[pa + 1];
+        let nbb = ch[pb + 1];
+        if nba != nbb {
+            return false;
+        }
+        let mut j = 0;
+        while j < nba {
+            let ba = format!("{}", ss[ch[pa + 2 + j]]);
+            let bb = format!("{}", ss[ch[pb + 2 + j]]);
+            if ba != bb {
+                return false;
+            }
+            j += 1;
+        }
+        pa += 2 + nba;
+        pb += 2 + nbb;
+        i += 1;
+    }
+    return true;
+}
+
+// Format a type-parameter list as `<T, U: Bound>` (empty
+// list renders as `<>`, matching the Rust error text).
+fn expand_fmt_tps(ch: &Vec<i32>, ss: &Vec<String>, tp_start: i32, tp_len: i32) -> String {
+    let mut s = String::from("<");
+    let mut p = tp_start;
+    let mut i = 0;
+    while i < tp_len {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        let nm = format!("{}", ss[ch[p]]);
+        s.push_str(&nm);
+        let nb = ch[p + 1];
+        let mut j = 0;
+        while j < nb {
+            if j == 0 {
+                s.push_str(": ");
+            } else {
+                s.push_str(" + ");
+            }
+            let b = format!("{}", ss[ch[p + 2 + j]]);
+            s.push_str(&b);
+            j += 1;
+        }
+        p += 2 + nb;
+        i += 1;
+    }
+    s.push_str(">");
+    return s;
+}
+
+// ---------- v4.0: body substitution + subtree cloning ----------
+
+// Substitute `Self` / `Self::Item` in the *types* of a body
+// (let annotations, casts) and `Self::MAX` in its
+// *expressions* (→ the integer literal), in place. Applied
+// to a generated `__trait_...` function body (written methods
+// and synthesized defaults alike). `assoc_const_names` /
+// `assoc_const_vals` are parallel (name, literal text).
+fn expand_subst_body_stmts(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, start: i32, len: i32, target: i32, fidx: i32, assoc_names: &Vec<String>, assoc_tys: &Vec<i32>, assoc_const_names: &Vec<String>, assoc_const_vals: &Vec<String>) {
+    let mut j = 0;
+    while j < len {
+        let stmt = ch[start + j];
+        expand_subst_body_stmt(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, stmt, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        j += 1;
+    }
+}
+
+fn expand_subst_body_stmt(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, stmt: i32, target: i32, fidx: i32, assoc_names: &Vec<String>, assoc_tys: &Vec<i32>, assoc_const_names: &Vec<String>, assoc_const_vals: &Vec<String>) {
+    let kind = ast_kind(&*nd, stmt);
+    if kind == AST_STMT_LET || kind == AST_STMT_LET_TUPLE {
+        let ty = ast_b(&*nd, stmt);
+        if ty >= 0 {
+            let nt = expand_subst_trait_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, ty, target, fidx, assoc_names, assoc_tys);
+            if nt != ty {
+                nd[stmt * AST_STRIDE + 5] = nt;
+            }
+        }
+        let value = ast_a(&*nd, stmt);
+        if value >= 0 {
+            expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, value, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        }
+        return;
+    }
+    if kind == AST_STMT_RETURN {
+        let value = ast_a(&*nd, stmt);
+        if value >= 0 {
+            expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, value, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        }
+        return;
+    }
+    if kind == AST_STMT_EXPR {
+        let value = ast_a(&*nd, stmt);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, value, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        return;
+    }
+    if kind == AST_STMT_ASSIGN {
+        let t = ast_a(&*nd, stmt);
+        let v = ast_b(&*nd, stmt);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, t, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, v, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        return;
+    }
+}
+
+fn expand_subst_body_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, e: i32, target: i32, fidx: i32, assoc_names: &Vec<String>, assoc_tys: &Vec<i32>, assoc_const_names: &Vec<String>, assoc_const_vals: &Vec<String>) {
+    let kind = ast_kind(&*nd, e);
+    if kind == AST_EXPR_IDENT {
+        // `Self::MAX` in expression position → the literal.
+        let t = ast_text(&*nd, e);
+        let name = format!("{}", ss[t]);
+        let parts = expand_split_assoc(&name);
+        if parts.len() == 2 && parts[0] == "Self" {
+            let mut j = 0;
+            while j < assoc_const_names.len() {
+                if assoc_const_names[j] == parts[1] {
+                    let lit = ast_ss_push(&mut *ss, format!("{}", assoc_const_vals[j]));
+                    nd[e * AST_STRIDE + 0] = AST_EXPR_INT;
+                    nd[e * AST_STRIDE + 1] = lit;
+                    return;
+                }
+                j += 1;
+            }
+        }
+        return;
+    }
+    if kind == AST_EXPR_INT || kind == AST_EXPR_FLOAT || kind == AST_EXPR_STR || kind == AST_EXPR_CHAR || kind == AST_EXPR_BOOL {
+        return;
+    }
+    if kind == AST_EXPR_BINARY {
+        let l = ast_a(&*nd, e);
+        let r = ast_b(&*nd, e);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, l, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, r, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        return;
+    }
+    if kind == AST_EXPR_UNARY || kind == AST_EXPR_TRY || kind == AST_EXPR_AWAIT {
+        let inner = ast_a(&*nd, e);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, inner, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        return;
+    }
+    if kind == AST_EXPR_CALL {
+        let callee = ast_a(&*nd, e);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, callee, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let mut j = 0;
+        while j < llen {
+            let a = ch[lst + j];
+            expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, a, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+            j += 1;
+        }
+        return;
+    }
+    if kind == AST_EXPR_INDEX {
+        let b = ast_a(&*nd, e);
+        let ix = ast_b(&*nd, e);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, b, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, ix, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        return;
+    }
+    if kind == AST_EXPR_STRUCT {
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let mut k = 0;
+        while k < llen {
+            let fval = ch[lst + k + 1];
+            expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, fval, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+            k += 2;
+        }
+        return;
+    }
+    if kind == AST_EXPR_FIELD || kind == AST_EXPR_RAW_ADDR {
+        let b = ast_a(&*nd, e);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, b, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        return;
+    }
+    if kind == AST_EXPR_IF {
+        let cond = ast_a(&*nd, e);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, cond, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        expand_subst_body_stmts(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, lst, llen, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        let els = ast_b(&*nd, e);
+        if els >= 0 {
+            expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, els, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        }
+        return;
+    }
+    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK || kind == AST_EXPR_LOOP {
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        expand_subst_body_stmts(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, lst, llen, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        return;
+    }
+    if kind == AST_EXPR_WHILE {
+        let cond = ast_a(&*nd, e);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, cond, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        expand_subst_body_stmts(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, lst, llen, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        return;
+    }
+    if kind == AST_EXPR_FOR {
+        let iter = ast_a(&*nd, e);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, iter, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        expand_subst_body_stmts(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, lst, llen, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        return;
+    }
+    if kind == AST_EXPR_MATCH {
+        let scrut = ast_a(&*nd, e);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, scrut, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let mut k = 0;
+        while k < llen {
+            let body = ch[lst + k + 1];
+            expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, body, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+            k += 2;
+        }
+        return;
+    }
+    if kind == AST_EXPR_ARRAY || kind == AST_EXPR_TUPLE {
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let mut j = 0;
+        while j < llen {
+            let el = ch[lst + j];
+            expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, el, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+            j += 1;
+        }
+        return;
+    }
+    if kind == AST_EXPR_CAST {
+        let ty = ast_b(&*nd, e);
+        let nt = expand_subst_trait_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, ty, target, fidx, assoc_names, assoc_tys);
+        if nt != ty {
+            nd[e * AST_STRIDE + 5] = nt;
+        }
+        let inner = ast_a(&*nd, e);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, inner, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        return;
+    }
+    if kind == AST_EXPR_RANGE {
+        let s = ast_a(&*nd, e);
+        let en = ast_b(&*nd, e);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, s, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, en, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        return;
+    }
+    if kind == AST_EXPR_ASM {
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let mut j = 0;
+        while j < llen {
+            let op = ch[lst + j];
+            let val = ast_a(&*nd, op);
+            expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, val, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+            j += 1;
+        }
+        return;
+    }
+}
+
+// Deep-copy a statement list (start/len in `ch`) into fresh
+// nodes; returns the new start (the length is unchanged).
+// Used for default trait method bodies: the trait's body
+// nodes are shared by every inheriting impl, so each impl
+// gets its own copy before substitution.
+fn expand_clone_stmt_list(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, start: i32, len: i32, fidx: i32) -> i32 {
+    let mut acc: Vec<i32> = Vec::new();
+    let mut j = 0;
+    while j < len {
+        let s = ch[start + j];
+        let ns = expand_clone_stmt(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, s, fidx);
+        acc.push(ns);
+        j += 1;
+    }
+    return ast_ch_append(&mut *ch, &acc);
+}
+
+fn expand_clone_stmt(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, stmt: i32, fidx: i32) -> i32 {
+    let kind = ast_kind(&*nd, stmt);
+    let text = ast_text(&*nd, stmt);
+    let chv = ast_ch(&*nd, stmt);
+    let i0 = ast_i0(&*nd, stmt);
+    let line = ast_line(&*nd, stmt);
+    let col = ast_col(&*nd, stmt);
+    if kind == AST_STMT_LET || kind == AST_STMT_LET_TUPLE {
+        let value = ast_a(&*nd, stmt);
+        let mut nv = -1;
+        if value >= 0 {
+            nv = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, value, fidx);
+        }
+        let ty = ast_b(&*nd, stmt);
+        let mut nt = -1;
+        if ty >= 0 {
+            nt = expand_clone_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, ty, fidx);
+        }
+        if kind == AST_STMT_LET {
+            let n = ast_node_new(&mut *nd, kind, text, chv, i0, nv, nt, -1, -1, 0, 0, line, col);
+            node_files.push(fidx);
+            return n;
+        }
+        // LetTuple: lst/llen are name strs indices (copied).
+        let lst = ast_lst(&*nd, stmt);
+        let llen = ast_llen(&*nd, stmt);
+        let mut acc: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            acc.push(ch[lst + j]);
+            j += 1;
+        }
+        let ns = ast_ch_append(&mut *ch, &acc);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, nv, nt, -1, -1, ns, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_STMT_RETURN {
+        let value = ast_a(&*nd, stmt);
+        let mut nv = -1;
+        if value >= 0 {
+            nv = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, value, fidx);
+        }
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, nv, -1, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_STMT_BREAK || kind == AST_STMT_CONTINUE {
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, -1, -1, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_STMT_EXPR {
+        let value = ast_a(&*nd, stmt);
+        let nv = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, value, fidx);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, nv, -1, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_STMT_ASSIGN {
+        let t = ast_a(&*nd, stmt);
+        let v = ast_b(&*nd, stmt);
+        let nt = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, t, fidx);
+        let nv = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, v, fidx);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, nt, nv, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    // Unknown stmt kind: copy the node verbatim (no children).
+    let n = ast_node_new(&mut *nd, kind, text, chv, i0, -1, -1, -1, -1, 0, 0, line, col);
+    node_files.push(fidx);
+    return n;
+}
+
+fn expand_clone_ty(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, ty: i32, fidx: i32) -> i32 {
+    let kind = ast_kind(&*nd, ty);
+    let text = ast_text(&*nd, ty);
+    let chv = ast_ch(&*nd, ty);
+    let i0 = ast_i0(&*nd, ty);
+    let line = ast_line(&*nd, ty);
+    let col = ast_col(&*nd, ty);
+    if kind == AST_TYPE_NAMED {
+        let lst = ast_lst(&*nd, ty);
+        let llen = ast_llen(&*nd, ty);
+        let mut acc: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            let hx0 = ch[lst + j];
+            let a = expand_clone_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx0, fidx);
+            acc.push(a);
+            j += 1;
+        }
+        let ns = ast_ch_append(&mut *ch, &acc);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, -1, -1, -1, -1, ns, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_TYPE_REF || kind == AST_TYPE_RAWPTR || kind == AST_TYPE_ARRAY || kind == AST_TYPE_SLICE {
+        let inner = ast_a(&*nd, ty);
+        let ni = expand_clone_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, inner, fidx);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, ni, -1, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_TYPE_TUPLE {
+        let lst = ast_lst(&*nd, ty);
+        let llen = ast_llen(&*nd, ty);
+        let mut acc: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            let hx1 = ch[lst + j];
+            let a = expand_clone_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx1, fidx);
+            acc.push(a);
+            j += 1;
+        }
+        let ns = ast_ch_append(&mut *ch, &acc);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, -1, -1, -1, -1, ns, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    // Unit / Dyn / ImplTrait: no children.
+    let n = ast_node_new(&mut *nd, kind, text, chv, i0, -1, -1, -1, -1, 0, 0, line, col);
+    node_files.push(fidx);
+    return n;
+}
+
+fn expand_clone_pattern(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, pat: i32, fidx: i32) -> i32 {
+    let kind = ast_kind(&*nd, pat);
+    let text = ast_text(&*nd, pat);
+    let chv = ast_ch(&*nd, pat);
+    let i0 = ast_i0(&*nd, pat);
+    let line = ast_line(&*nd, pat);
+    let col = ast_col(&*nd, pat);
+    if kind == AST_PAT_TUPLE || kind == AST_PAT_VARIANT {
+        let lst = ast_lst(&*nd, pat);
+        let llen = ast_llen(&*nd, pat);
+        let mut acc: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            let hx2 = ch[lst + j];
+            let a = expand_clone_pattern(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx2, fidx);
+            acc.push(a);
+            j += 1;
+        }
+        let ns = ast_ch_append(&mut *ch, &acc);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, -1, -1, -1, -1, ns, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    let n = ast_node_new(&mut *nd, kind, text, chv, i0, -1, -1, -1, -1, 0, 0, line, col);
+    node_files.push(fidx);
+    return n;
+}
+
+fn expand_clone_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, node_files: &mut Vec<i32>, e: i32, fidx: i32) -> i32 {
+    let kind = ast_kind(&*nd, e);
+    let text = ast_text(&*nd, e);
+    let chv = ast_ch(&*nd, e);
+    let i0 = ast_i0(&*nd, e);
+    let line = ast_line(&*nd, e);
+    let col = ast_col(&*nd, e);
+    if kind == AST_EXPR_INT || kind == AST_EXPR_FLOAT || kind == AST_EXPR_STR || kind == AST_EXPR_CHAR || kind == AST_EXPR_BOOL || kind == AST_EXPR_IDENT {
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, -1, -1, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_EXPR_BINARY {
+        let hx3 = ast_a(&*nd, e);
+        let l = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx3, fidx);
+        let hx4 = ast_b(&*nd, e);
+        let r = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx4, fidx);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, l, r, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_EXPR_UNARY || kind == AST_EXPR_TRY || kind == AST_EXPR_AWAIT || kind == AST_EXPR_FIELD || kind == AST_EXPR_RAW_ADDR {
+        let hx5 = ast_a(&*nd, e);
+        let inner = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx5, fidx);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, inner, -1, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_EXPR_CALL {
+        let hx6 = ast_a(&*nd, e);
+        let callee = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx6, fidx);
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let mut acc: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            let hx7 = ch[lst + j];
+            let a = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx7, fidx);
+            acc.push(a);
+            j += 1;
+        }
+        let ns = ast_ch_append(&mut *ch, &acc);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, callee, -1, -1, -1, ns, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_EXPR_INDEX {
+        let hx8 = ast_a(&*nd, e);
+        let b = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx8, fidx);
+        let hx9 = ast_b(&*nd, e);
+        let ix = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx9, fidx);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, b, ix, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_EXPR_STRUCT {
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let mut acc: Vec<i32> = Vec::new();
+        let mut k = 0;
+        while k < llen {
+            acc.push(ch[lst + k]);
+            let hx10 = ch[lst + k + 1];
+            let fv = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx10, fidx);
+            acc.push(fv);
+            k += 2;
+        }
+        let ns = ast_ch_append(&mut *ch, &acc);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, -1, -1, -1, -1, ns, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_EXPR_IF {
+        let hx11 = ast_a(&*nd, e);
+        let cond = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx11, fidx);
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let ns = expand_clone_stmt_list(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, lst, llen, fidx);
+        let els = ast_b(&*nd, e);
+        let mut nels = -1;
+        if els >= 0 {
+            nels = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, els, fidx);
+        }
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, cond, nels, -1, -1, ns, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK || kind == AST_EXPR_LOOP {
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let ns = expand_clone_stmt_list(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, lst, llen, fidx);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, -1, -1, -1, -1, ns, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_EXPR_WHILE {
+        let hx12 = ast_a(&*nd, e);
+        let cond = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx12, fidx);
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let ns = expand_clone_stmt_list(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, lst, llen, fidx);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, cond, -1, -1, -1, ns, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_EXPR_FOR {
+        let hx13 = ast_a(&*nd, e);
+        let iter = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx13, fidx);
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let ns = expand_clone_stmt_list(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, lst, llen, fidx);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, iter, -1, -1, -1, ns, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_EXPR_MATCH {
+        let hx14 = ast_a(&*nd, e);
+        let scrut = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx14, fidx);
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let mut acc: Vec<i32> = Vec::new();
+        let mut k = 0;
+        while k < llen {
+            let hx15 = ch[lst + k];
+            let pat = expand_clone_pattern(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx15, fidx);
+            let hx16 = ch[lst + k + 1];
+            let body = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx16, fidx);
+            acc.push(pat);
+            acc.push(body);
+            k += 2;
+        }
+        let ns = ast_ch_append(&mut *ch, &acc);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, scrut, -1, -1, -1, ns, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_EXPR_ARRAY || kind == AST_EXPR_TUPLE {
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let mut acc: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            let hx17 = ch[lst + j];
+            let el = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx17, fidx);
+            acc.push(el);
+            j += 1;
+        }
+        let ns = ast_ch_append(&mut *ch, &acc);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, -1, -1, -1, -1, ns, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_EXPR_CAST {
+        let hx18 = ast_a(&*nd, e);
+        let inner = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx18, fidx);
+        let hx19 = ast_b(&*nd, e);
+        let ty = expand_clone_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx19, fidx);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, inner, ty, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_EXPR_RANGE {
+        let hx20 = ast_a(&*nd, e);
+        let s = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx20, fidx);
+        let hx21 = ast_b(&*nd, e);
+        let en = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx21, fidx);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, s, en, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    if kind == AST_EXPR_ASM {
+        // Operands are nodes (cloned); options are strs
+        // indices in `ch` (copied, not nodes).
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let c = ast_c(&*nd, e);
+        let d = ast_d(&*nd, e);
+        let mut acc: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            let op = ch[lst + j];
+            let okind = ast_i0(&*nd, op);
+            let otext = ast_text(&*nd, op);
+            let hx22 = ast_a(&*nd, op);
+            let oval = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx22, fidx);
+            let oline = ast_line(&*nd, op);
+            let ocol = ast_col(&*nd, op);
+            let nop = ast_node_new(&mut *nd, AST_ASM_OPERAND, otext, -1, okind, oval, -1, -1, -1, 0, 0, oline, ocol);
+            node_files.push(fidx);
+            acc.push(nop);
+            j += 1;
+        }
+        let ns = ast_ch_append(&mut *ch, &acc);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, -1, -1, c, d, ns, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    // Unknown expr kind: copy the node verbatim.
+    let n = ast_node_new(&mut *nd, kind, text, chv, i0, -1, -1, -1, -1, 0, 0, line, col);
+    node_files.push(fidx);
+    return n;
+}
 pub fn expand_fmt_trait_sig(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, method_node: i32, target: i32) -> String {
     let pstart = ast_lst(nd, method_node);
     let plen = ast_llen(nd, method_node);
@@ -995,42 +1937,42 @@ fn exp_col(nd: &mut Vec<i32>, i: i32) -> i32 {
     return nd[i * AST_STRIDE + 11];
 }
 
-fn expand_rewrite_stmts(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, start: i32, len: i32, m_names: &Vec<String>, m_mangled: &Vec<String>, m_kind: &Vec<i32>) {
+fn expand_rewrite_stmts(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, start: i32, len: i32, m_names: &Vec<String>, m_mangled: &Vec<String>, m_kind: &Vec<i32>, ac_types: &Vec<String>, ac_names: &Vec<String>, ac_vals: &Vec<String>) {
     let mut k = 0;
     while k < len {
         let stmt = ch[start + k];
-        expand_rewrite_stmt(&mut *nd, &mut *ch, &mut *ss, stmt, m_names, m_mangled, m_kind);
+        expand_rewrite_stmt(&mut *nd, &mut *ch, &mut *ss, stmt, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         k += 1;
     }
 }
 
-fn expand_rewrite_stmt(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, stmt: i32, m_names: &Vec<String>, m_mangled: &Vec<String>, m_kind: &Vec<i32>) {
+fn expand_rewrite_stmt(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, stmt: i32, m_names: &Vec<String>, m_mangled: &Vec<String>, m_kind: &Vec<i32>, ac_types: &Vec<String>, ac_names: &Vec<String>, ac_vals: &Vec<String>) {
     let kind = exp_kind(&mut *nd, stmt);
     if kind == AST_STMT_LET {
         let v = exp_a(&mut *nd, stmt);
         if v >= 0 {
-            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind);
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         }
     } else if kind == AST_STMT_LET_TUPLE {
         // v1.3: tuple destructuring — rewrite the value only
         // (the names are plain identifiers, not expressions).
         let v = exp_a(&mut *nd, stmt);
         if v >= 0 {
-            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind);
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         }
     } else if kind == AST_STMT_RETURN {
         let v = exp_a(&mut *nd, stmt);
         if v >= 0 {
-            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind);
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         }
     } else if kind == AST_STMT_EXPR {
         let v = exp_a(&mut *nd, stmt);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
     } else if kind == AST_STMT_ASSIGN {
         let t = exp_a(&mut *nd, stmt);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, t, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, t, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         let v = exp_b(&mut *nd, stmt);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
     }
     // Break / Continue: nothing to rewrite.
 }
@@ -1092,33 +2034,54 @@ fn expand_rewrite_call(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String
     nd[call * AST_STRIDE + 9] = nargs;
 }
 
-fn expand_rewrite_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, e: i32, m_names: &Vec<String>, m_mangled: &Vec<String>, m_kind: &Vec<i32>) {
+fn expand_rewrite_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, e: i32, m_names: &Vec<String>, m_mangled: &Vec<String>, m_kind: &Vec<i32>, ac_types: &Vec<String>, ac_names: &Vec<String>, ac_vals: &Vec<String>) {
     let kind = exp_kind(&mut *nd, e);
-    if kind == AST_EXPR_BINARY {
+    if kind == AST_EXPR_IDENT {
+        // v4.0: `Concrete::NAME` in expression position → the
+        // associated-constant literal (§3.1). The node is
+        // rewritten to an Int literal in place; an unknown
+        // `Concrete::NAME` is left alone and the type checker
+        // reports it as an unknown variable.
+        let t = exp_text(&mut *nd, e);
+        let name = format!("{}", ss[t]);
+        let parts = expand_split_assoc(&name);
+        if parts.len() == 2 {
+            let mut j = 0;
+            while j < ac_types.len() {
+                if ac_types[j] == parts[0] && ac_names[j] == parts[1] {
+                    let lit = ast_ss_push(&mut *ss, format!("{}", ac_vals[j]));
+                    nd[e * AST_STRIDE + 0] = AST_EXPR_INT;
+                    nd[e * AST_STRIDE + 1] = lit;
+                    return;
+                }
+                j += 1;
+            }
+        }
+    } else if kind == AST_EXPR_BINARY {
         let l = exp_a(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, l, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, l, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         let r = exp_b(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, r, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, r, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
     } else if kind == AST_EXPR_UNARY {
         let x = exp_a(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, x, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, x, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
     } else if kind == AST_EXPR_CALL {
         let callee = exp_a(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, callee, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, callee, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         let lst = exp_lst(&mut *nd, e);
         let llen = exp_llen(&mut *nd, e);
         let mut k = 0;
         while k < llen {
             let arg = ch[lst + k];
-            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, arg, m_names, m_mangled, m_kind);
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, arg, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
             k += 1;
         }
         expand_rewrite_call(&mut *nd, &mut *ch, &mut *ss, e, m_names, m_mangled, m_kind);
     } else if kind == AST_EXPR_INDEX {
         let b = exp_a(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, b, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, b, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         let ix = exp_b(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, ix, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, ix, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
     } else if kind == AST_EXPR_STRUCT {
         // (name, value) pairs: rewrite the values.
         let lst = exp_lst(&mut *nd, e);
@@ -1126,29 +2089,29 @@ fn expand_rewrite_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String
         let mut k = 1;
         while k < llen {
             let v = ch[lst + k];
-            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind);
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, v, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
             k += 2;
         }
     } else if kind == AST_EXPR_FIELD {
         let b = exp_a(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, b, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, b, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
     } else if kind == AST_EXPR_IF {
         let c = exp_a(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, c, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, c, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         let lst = exp_lst(&mut *nd, e);
         let llen = exp_llen(&mut *nd, e);
-        expand_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, m_names, m_mangled, m_kind);
+        expand_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         let els = exp_b(&mut *nd, e);
         if els >= 0 {
-            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, els, m_names, m_mangled, m_kind);
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, els, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         }
     } else if kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK || kind == AST_EXPR_LOOP {
         let lst = exp_lst(&mut *nd, e);
         let llen = exp_llen(&mut *nd, e);
-        expand_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, m_names, m_mangled, m_kind);
+        expand_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
     } else if kind == AST_EXPR_RAW_ADDR {
         let pl = exp_a(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, pl, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, pl, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
     } else if kind == AST_EXPR_ASM {
         let lst = exp_lst(&mut *nd, e);
         let llen = exp_llen(&mut *nd, e);
@@ -1156,31 +2119,31 @@ fn expand_rewrite_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String
         while k < llen {
             let op_node = ch[lst + k];
             let oe = exp_a(&mut *nd, op_node);
-            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, oe, m_names, m_mangled, m_kind);
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, oe, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
             k += 1;
         }
     } else if kind == AST_EXPR_WHILE {
         let c = exp_a(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, c, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, c, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         let lst = exp_lst(&mut *nd, e);
         let llen = exp_llen(&mut *nd, e);
-        expand_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, m_names, m_mangled, m_kind);
+        expand_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
     } else if kind == AST_EXPR_FOR {
         let it = exp_a(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, it, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, it, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         let lst = exp_lst(&mut *nd, e);
         let llen = exp_llen(&mut *nd, e);
-        expand_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, m_names, m_mangled, m_kind);
+        expand_rewrite_stmts(&mut *nd, &mut *ch, &mut *ss, lst, llen, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
     } else if kind == AST_EXPR_MATCH {
         let s = exp_a(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, s, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, s, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         // (pattern, body) pairs: rewrite the bodies.
         let lst = exp_lst(&mut *nd, e);
         let llen = exp_llen(&mut *nd, e);
         let mut k = 1;
         while k < llen {
             let body = ch[lst + k];
-            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, body, m_names, m_mangled, m_kind);
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, body, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
             k += 2;
         }
     } else if kind == AST_EXPR_ARRAY || kind == AST_EXPR_TUPLE {
@@ -1189,17 +2152,17 @@ fn expand_rewrite_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String
         let mut k = 0;
         while k < llen {
             let el = ch[lst + k];
-            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, el, m_names, m_mangled, m_kind);
+            expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, el, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
             k += 1;
         }
     } else if kind == AST_EXPR_CAST || kind == AST_EXPR_TRY {
         let x = exp_a(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, x, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, x, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
     } else if kind == AST_EXPR_RANGE {
         let s = exp_a(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, s, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, s, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         let en = exp_b(&mut *nd, e);
-        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, en, m_names, m_mangled, m_kind);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, en, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
     }
     // Int / Float / Str / Char / Bool / Ident: leaves.
 }
@@ -1394,6 +2357,37 @@ pub fn expand_program(p: &Program) -> Program {
                     }
                     w += 1;
                 }
+                // v4.0: associated types/constants are validated
+                // too (unique names, no collision with method
+                // names). The Trait node's `a`/`b` slots are the
+                // assoc-type names (strs indices) in `children2`,
+                // `c`/`d` the assoc consts as (name, type) pairs.
+                let at_start = ast_a(&nodes2, item);
+                let at_len = ast_b(&nodes2, item);
+                let mut ai = 0;
+                while ai < at_len && es[0] == 1 {
+                    let an = format!("{}", strs2[children2[at_start + ai]]);
+                    if expand_str_in(&seen_methods, &an) {
+                        let msg = format!("duplicate associated type `{}` in trait `{}`", an, tname);
+                        expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                    } else {
+                        seen_methods.push(format!("{}", an));
+                    }
+                    ai += 1;
+                }
+                let ac_start = ast_c(&nodes2, item);
+                let ac_len = ast_d(&nodes2, item);
+                let mut aj = 0;
+                while aj < ac_len && es[0] == 1 {
+                    let an = format!("{}", strs2[children2[ac_start + aj * 2]]);
+                    if expand_str_in(&seen_methods, &an) {
+                        let msg = format!("duplicate associated constant `{}` in trait `{}`", an, tname);
+                        expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                    } else {
+                        seen_methods.push(format!("{}", an));
+                    }
+                    aj += 1;
+                }
             }
         }
         ta += 1;
@@ -1410,6 +2404,41 @@ pub fn expand_program(p: &Program) -> Program {
     while ti < p.trait_impls.len() {
         trait_impls2.push(p.trait_impls[ti]);
         ti += 1;
+    }
+    // v4.0: async functions recorded by earlier expansions are
+    // carried over the same way; new ones are appended below.
+    // Flat pairs `[name_str_idx, body_node_idx]` (see
+    // `Program.async_fns`).
+    let mut async_fns2: Vec<i32> = Vec::new();
+    let mut ai = 0;
+    while ai < p.async_fns.len() {
+        async_fns2.push(p.async_fns[ai]);
+        ai += 1;
+    }
+    // v4.0: associated-constant values for the `Concrete::NAME`
+    // substitution in the rewrite pass below: parallel triples
+    // (type name, const name, literal text). Carried-over impls
+    // contribute theirs too, so the substitution survives
+    // re-expansion.
+    let mut assoc_const_types: Vec<String> = Vec::new();
+    let mut assoc_const_names_all: Vec<String> = Vec::new();
+    let mut assoc_const_vals_all: Vec<String> = Vec::new();
+    let mut ci = 0;
+    while ci < trait_impls2.len() {
+        let rn = trait_impls2[ci + 3];
+        let rnat = trait_impls2[ci + 4 + rn];
+        let rnac = trait_impls2[ci + 5 + rn + 2 * rnat];
+        let rtarget = format!("{}", strs2[trait_impls2[ci + 2]]);
+        let mut cj = 0;
+        while cj < rnac {
+            let cn = format!("{}", strs2[trait_impls2[ci + 6 + rn + 2 * rnat + 2 * cj]]);
+            let cv = format!("{}", strs2[trait_impls2[ci + 7 + rn + 2 * rnat + 2 * cj]]);
+            assoc_const_types.push(format!("{}", rtarget));
+            assoc_const_names_all.push(cn);
+            assoc_const_vals_all.push(cv);
+            cj += 1;
+        }
+        ci += expand_trait_impl_len(&trait_impls2, ci);
     }
     // Method table: name -> (mangled name, self kind).
     let mut m_names: Vec<String> = Vec::new();
@@ -1465,7 +2494,7 @@ pub fn expand_program(p: &Program) -> Program {
                                     coll_other = rtarget;
                                 }
                             }
-                            pos += 4 + rn;
+                            pos += expand_trait_impl_len(&trait_impls2, pos);
                         }
                         if dup {
                             let msg = format!("trait `{}` is already implemented for `{}`", tname, tstr);
@@ -1478,11 +2507,138 @@ pub fn expand_program(p: &Program) -> Program {
                             let tm_len = ast_llen(&nodes2, trait_item);
                             let mstart = ast_lst(&nodes2, item);
                             let mlen = ast_llen(&nodes2, item);
+                            // v4.0: associated items. The trait
+                            // node's `a`/`b` are its assoc-type
+                            // names, `c`/`d` its assoc consts as
+                            // (name, type) pairs. The impl node's
+                            // `i0`/`b` are its assoc types as
+                            // (name, type) pairs, `c`/`d` its assoc
+                            // consts as (name, type, value) triples.
+                            // The tables below (assoc names +
+                            // definition type nodes, assoc const
+                            // names + literal texts) drive the
+                            // signature/body substitution.
+                            let mut assoc_names: Vec<String> = Vec::new();
+                            let mut assoc_tys: Vec<i32> = Vec::new();
+                            let mut assoc_const_names: Vec<String> = Vec::new();
+                            let mut assoc_const_vals: Vec<String> = Vec::new();
+                            let dat_start = ast_a(&nodes2, trait_item);
+                            let dat_len = ast_b(&nodes2, trait_item);
+                            let dac_start = ast_c(&nodes2, trait_item);
+                            let dac_len = ast_d(&nodes2, trait_item);
+                            let iat_start = ast_i0(&nodes2, item);
+                            let iat_len = ast_b(&nodes2, item);
+                            let iac_start = ast_c(&nodes2, item);
+                            let iac_len = ast_d(&nodes2, item);
+                            // Every declared associated type must
+                            // be defined, with a concrete
+                            // definition.
+                            let mut ai2 = 0;
+                            while ai2 < dat_len && es[0] == 1 {
+                                let an = format!("{}", strs2[children2[dat_start + ai2]]);
+                                let mut def_ty = -1;
+                                let mut k3 = 0;
+                                while k3 * 2 < iat_len {
+                                    let dn = format!("{}", strs2[children2[iat_start + k3 * 2]]);
+                                    if dn == an {
+                                        def_ty = children2[iat_start + k3 * 2 + 1];
+                                    }
+                                    k3 += 1;
+                                }
+                                if def_ty < 0 {
+                                    let msg = format!("impl of trait `{}` for `{}` does not define associated type `{}`", tname, tstr, an);
+                                    expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                                } else if !expand_assoc_is_concrete(&nodes2, &children2, &strs2, def_ty) {
+                                    let dstr = expand_type_to_string(&nodes2, &children2, &strs2, def_ty);
+                                    let msg = format!("associated type `{}` of trait `{}` must be a concrete type; found `{}`", an, tname, dstr);
+                                    expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                                } else {
+                                    assoc_names.push(format!("{}", an));
+                                    assoc_tys.push(def_ty);
+                                }
+                                ai2 += 1;
+                            }
+                            // No undeclared associated types.
+                            let mut ai3 = 0;
+                            while ai3 * 2 < iat_len && es[0] == 1 {
+                                let an = format!("{}", strs2[children2[iat_start + ai3 * 2]]);
+                                let mut declared = false;
+                                let mut k3 = 0;
+                                while k3 < dat_len {
+                                    let dn = format!("{}", strs2[children2[dat_start + k3]]);
+                                    if dn == an {
+                                        declared = true;
+                                    }
+                                    k3 += 1;
+                                }
+                                if !declared {
+                                    let msg = format!("associated type `{}` in `impl {} for {}` is not an associated type of trait `{}`", an, tname, tstr, tname);
+                                    expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                                }
+                                ai3 += 1;
+                            }
+                            // Every declared associated constant
+                            // must be defined with type `i32` and
+                            // an integer-literal value.
+                            let mut ai4 = 0;
+                            while ai4 * 2 < dac_len && es[0] == 1 {
+                                let an = format!("{}", strs2[children2[dac_start + ai4 * 2]]);
+                                let mut cty = -1;
+                                let mut cval = -1;
+                                let mut k3 = 0;
+                                while k3 * 3 < iac_len {
+                                    let dn = format!("{}", strs2[children2[iac_start + k3 * 3]]);
+                                    if dn == an {
+                                        cty = children2[iac_start + k3 * 3 + 1];
+                                        cval = children2[iac_start + k3 * 3 + 2];
+                                    }
+                                    k3 += 1;
+                                }
+                                if cty < 0 {
+                                    let msg = format!("impl of trait `{}` for `{}` does not define associated constant `{}`", tname, tstr, an);
+                                    expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                                } else {
+                                    let cty_s = expand_type_to_string(&nodes2, &children2, &strs2, cty);
+                                    if cty_s != "i32" {
+                                        let msg = format!("associated constant `{}` of trait `{}` must have type `i32`; found `{}`", an, tname, cty_s);
+                                        expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                                    } else if ast_kind(&nodes2, cval) != AST_EXPR_INT {
+                                        let msg = format!("associated constant `{}` of trait `{}` must be an integer literal", an, tname);
+                                        expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                                    } else {
+                                        let lit = format!("{}", strs2[ast_text(&nodes2, cval)]);
+                                        assoc_const_names.push(format!("{}", an));
+                                        assoc_const_vals.push(lit);
+                                    }
+                                }
+                                ai4 += 1;
+                            }
+                            // No undeclared associated constants.
+                            let mut ai5 = 0;
+                            while ai5 * 3 < iac_len && es[0] == 1 {
+                                let an = format!("{}", strs2[children2[iac_start + ai5 * 3]]);
+                                let mut declared = false;
+                                let mut k3 = 0;
+                                while k3 * 2 < dac_len {
+                                    let dn = format!("{}", strs2[children2[dac_start + k3 * 2]]);
+                                    if dn == an {
+                                        declared = true;
+                                    }
+                                    k3 += 1;
+                                }
+                                if !declared {
+                                    let msg = format!("associated constant `{}` in `impl {} for {}` is not an associated constant of trait `{}`", an, tname, tstr, tname);
+                                    expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                                }
+                                ai5 += 1;
+                            }
                             // Every trait method must be
-                            // implemented.
+                            // implemented (v4.0: a method with a
+                            // default body may be omitted — it is
+                            // synthesized below).
                             let mut missing = String::from("");
                             let mut q = 0;
-                            while q < tm_len && missing == "" {
+                            while q < tm_len && missing == "" && es[0] == 1 {
                                 let tm = children2[tm_start + q];
                                 let tmname = expand_node_text(&nodes2, &strs2, tm);
                                 let mut found = false;
@@ -1494,7 +2650,12 @@ pub fn expand_program(p: &Program) -> Program {
                                     }
                                     w2 += 1;
                                 }
-                                if !found {
+                                // A default body is present when
+                                // the TraitMethod node's `b` slot
+                                // (body start) is >= 0 (-1 =
+                                // signature-only).
+                                let has_default = ast_b(&nodes2, tm) >= 0;
+                                if !found && !has_default {
                                     missing = tmname;
                                 }
                                 q += 1;
@@ -1542,21 +2703,44 @@ pub fn expand_program(p: &Program) -> Program {
                                             } else {
                                                 // The signature must
                                                 // match the trait's
-                                                // (after `Self`
+                                                // (after `Self` /
+                                                // `Self::Item`
                                                 // substitution).
                                                 let tm_pstart = ast_lst(&nodes2, tm_node);
                                                 let tm_plen = ast_llen(&nodes2, tm_node);
                                                 let tm_ret = ast_a(&nodes2, tm_node);
                                                 let m_ret = ast_a(&nodes2, meth);
+                                                // v4.0: a generic trait
+                                                // method's type
+                                                // parameters must match
+                                                // the trait's
+                                                // declaration exactly
+                                                // (same names, bounds,
+                                                // order).
+                                                let tm_tp_start = ast_d(&nodes2, tm_node);
+                                                let tm_tp_len = ast_i0(&nodes2, tm_node);
+                                                let m_tp_start = ast_d(&nodes2, meth);
+                                                let m_tp_len = ast_i0(&nodes2, meth);
+                                                let tp_ok = expand_tp_eq(&children2, &strs2, tm_tp_start, tm_tp_len, m_tp_start, m_tp_len);
                                                 let mut sig_ok = true;
-                                                if tm_plen != plen {
+                                                if !tp_ok {
+                                                    sig_ok = false;
+                                                } else if tm_plen != plen {
                                                     sig_ok = false;
                                                 } else {
                                                     let mut k = 0;
                                                     while k * 2 < tm_plen && sig_ok {
                                                         let tm_ty = children2[tm_pstart + k * 2 + 1];
                                                         let m_ty = children2[pstart + k * 2 + 1];
-                                                        if !expand_type_eq_self(&nodes2, &children2, &strs2, tm_ty, m_ty, target) {
+                                                        // Substitute
+                                                        // Self /
+                                                        // Self::Item on
+                                                        // both sides,
+                                                        // then compare
+                                                        // structurally.
+                                                        let tm_ty2 = expand_subst_trait_ty(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, tm_ty, target, fidx, &assoc_names, &assoc_tys);
+                                                        let m_ty2 = expand_subst_trait_ty(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, m_ty, target, fidx, &assoc_names, &assoc_tys);
+                                                        if !expand_type_eq(&nodes2, &children2, &strs2, tm_ty2, m_ty2) {
                                                             sig_ok = false;
                                                         }
                                                         k += 1;
@@ -1566,14 +2750,23 @@ pub fn expand_program(p: &Program) -> Program {
                                                             sig_ok = false;
                                                         } else if tm_ret >= 0 && m_ret < 0 {
                                                             sig_ok = false;
-                                                        } else if tm_ret >= 0 && m_ret >= 0 && !expand_type_eq_self(&nodes2, &children2, &strs2, tm_ret, m_ret, target) {
-                                                            sig_ok = false;
+                                                        } else if tm_ret >= 0 && m_ret >= 0 {
+                                                            let tm_ret2 = expand_subst_trait_ty(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, tm_ret, target, fidx, &assoc_names, &assoc_tys);
+                                                            let m_ret2 = expand_subst_trait_ty(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, m_ret, target, fidx, &assoc_names, &assoc_tys);
+                                                            if !expand_type_eq(&nodes2, &children2, &strs2, tm_ret2, m_ret2) {
+                                                                sig_ok = false;
+                                                            }
                                                         }
                                                     }
                                                 }
-                                                if !sig_ok {
-                                                    let exp_sig = expand_fmt_trait_sig(&nodes2, &children2, &strs2, tm_node, target);
-                                                    let found_sig = expand_fmt_trait_sig(&nodes2, &children2, &strs2, meth, target);
+                                                if !tp_ok {
+                                                    let exp_tp = expand_fmt_tps(&children2, &strs2, tm_tp_start, tm_tp_len);
+                                                    let found_tp = expand_fmt_tps(&children2, &strs2, m_tp_start, m_tp_len);
+                                                    let msg = format!("method `{}` in `impl {} for {}` does not match trait `{}`'s type parameters: expected {}, found {}", mname, tname, tstr, tname, exp_tp, found_tp);
+                                                    expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
+                                                } else if !sig_ok {
+                                                    let exp_sig = expand_fmt_trait_sig_assoc(&nodes2, &children2, &strs2, tm_node, target, &assoc_names, &assoc_tys);
+                                                    let found_sig = expand_fmt_trait_sig_assoc(&nodes2, &children2, &strs2, meth, target, &assoc_names, &assoc_tys);
                                                     let msg = format!("method `{}` in `impl {} for {}` does not match trait `{}`'s signature: expected {}, found {}", mname, tname, tstr, tname, exp_sig, found_sig);
                                                     expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, meth, msg);
                                                 } else {
@@ -1624,9 +2817,11 @@ pub fn expand_program(p: &Program) -> Program {
                                                         // Generated free
                                                         // function: the
                                                         // method node with
-                                                        // `Self` replaced
-                                                        // by the target in
-                                                        // its signature (a
+                                                        // `Self` / `Self::Item`
+                                                        // replaced by the
+                                                        // target / the
+                                                        // impl's definition
+                                                        // in its signature (a
                                                         // raw `Self` would
                                                         // be an unknown type
                                                         // to the later
@@ -1644,7 +2839,7 @@ pub fn expand_program(p: &Program) -> Program {
                                                         while k2 * 2 < plen {
                                                             let pn = children2[pstart + k2 * 2];
                                                             let pt = children2[pstart + k2 * 2 + 1];
-                                                            let nt = expand_subst_self_ty(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, pt, target, fidx);
+                                                            let nt = expand_subst_trait_ty(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, pt, target, fidx, &assoc_names, &assoc_tys);
                                                             params_acc.push(pn);
                                                             params_acc.push(nt);
                                                             k2 += 1;
@@ -1653,7 +2848,7 @@ pub fn expand_program(p: &Program) -> Program {
                                                         let pl = params_acc.len();
                                                         let mut ret = -1;
                                                         if m_ret >= 0 {
-                                                            ret = expand_subst_self_ty(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, m_ret, target, fidx);
+                                                            ret = expand_subst_trait_ty(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, m_ret, target, fidx, &assoc_names, &assoc_tys);
                                                         }
                                                         let text_idx = ast_ss_push(&mut strs2, format!("{}", m_mangled));
                                                         // v3.1.0: the generated free fn keeps the
@@ -1665,12 +2860,95 @@ pub fn expand_program(p: &Program) -> Program {
                                                         let gen = ast_node_new(&mut nodes2, AST_ITEM_FN, text_idx, gen_ch, tp, ret, bs, bl, ds, ps, pl, mline, mcol);
                                                         node_files2.push(fidx);
                                                         gen_fns.push(gen);
+                                                        // v4.0: substitute
+                                                        // `Self` /
+                                                        // `Self::Item` in
+                                                        // the body's types
+                                                        // and `Self::MAX`
+                                                        // in its
+                                                        // expressions, in
+                                                        // place (the impl
+                                                        // node is discarded,
+                                                        // so the shared body
+                                                        // is safe to mutate).
+                                                        expand_subst_body_stmts(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, bs, bl, target, fidx, &assoc_names, &assoc_tys, &assoc_const_names, &assoc_const_vals);
                                                     }
                                                 }
                                             }
                                         }
                                     }
                                     w += 1;
+                                }
+                                // v4.0: synthesize the default
+                                // bodies (§4) for methods the impl
+                                // omits. The generated fn is built
+                                // from the trait's default body with
+                                // the same substitutions as a written
+                                // method. The body is CLONED first —
+                                // the trait's body nodes are shared
+                                // by every inheriting impl, so an
+                                // in-place substitution would corrupt
+                                // the next impl's copy.
+                                let mut q3 = 0;
+                                while q3 < tm_len && es[0] == 1 {
+                                    let tm = children2[tm_start + q3];
+                                    let tmname = expand_node_text(&nodes2, &strs2, tm);
+                                    let has_default = ast_b(&nodes2, tm) >= 0;
+                                    let mut implemented = false;
+                                    let mut w3 = 0;
+                                    while w3 < mlen {
+                                        let meth2 = children2[mstart + w3];
+                                        if expand_node_text(&nodes2, &strs2, meth2) == tmname {
+                                            implemented = true;
+                                        }
+                                        w3 += 1;
+                                    }
+                                    if has_default && !implemented {
+                                        let dm_mangled = expand_trait_method_fn_name(&tname, &mangled, &tmname);
+                                        if expand_str_in(&fn_names, &dm_mangled) {
+                                            let msg = format!("method `{}` on `{}` conflicts with an existing function named `{}`; rename one of them", tmname, tstr, dm_mangled);
+                                            expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, tm, msg);
+                                        } else {
+                                            trait_method_names.push(format!("{}", tmname));
+                                            impl_methods.push(ast_text(&nodes2, tm));
+                                            let tm_pstart = ast_lst(&nodes2, tm);
+                                            let tm_plen = ast_llen(&nodes2, tm);
+                                            let tm_ret = ast_a(&nodes2, tm);
+                                            let tm_tp = ast_i0(&nodes2, tm);
+                                            let tm_ds = ast_d(&nodes2, tm);
+                                            let tm_bs = ast_b(&nodes2, tm);
+                                            let tm_bl = ast_c(&nodes2, tm);
+                                            let tm_line = ast_line(&nodes2, tm);
+                                            let tm_col = ast_col(&nodes2, tm);
+                                            let mut dparams_acc: Vec<i32> = Vec::new();
+                                            let mut k4 = 0;
+                                            while k4 * 2 < tm_plen {
+                                                let pn = children2[tm_pstart + k4 * 2];
+                                                let pt = children2[tm_pstart + k4 * 2 + 1];
+                                                let nt = expand_subst_trait_ty(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, pt, target, fidx, &assoc_names, &assoc_tys);
+                                                dparams_acc.push(pn);
+                                                dparams_acc.push(nt);
+                                                k4 += 1;
+                                            }
+                                            let dps = ast_ch_append(&mut children2, &dparams_acc);
+                                            let dpl = dparams_acc.len();
+                                            let mut dret = -1;
+                                            if tm_ret >= 0 {
+                                                dret = expand_subst_trait_ty(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, tm_ret, target, fidx, &assoc_names, &assoc_tys);
+                                            }
+                                            // Clone the default body,
+                                            // then substitute in the
+                                            // clone.
+                                            let dbs = expand_clone_stmt_list(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, tm_bs, tm_bl, fidx);
+                                            expand_subst_body_stmts(&mut nodes2, &mut children2, &mut strs2, &mut node_files2, dbs, tm_bl, target, fidx, &assoc_names, &assoc_tys, &assoc_const_names, &assoc_const_vals);
+                                            let dtext_idx = ast_ss_push(&mut strs2, format!("{}", dm_mangled));
+                                            let dgen_ch = pubf | (ast_ch(&nodes2, tm) & 2);
+                                            let dgen = ast_node_new(&mut nodes2, AST_ITEM_FN, dtext_idx, dgen_ch, tm_tp, dret, dbs, tm_bl, tm_ds, dps, dpl, tm_line, tm_col);
+                                            node_files2.push(fidx);
+                                            gen_fns.push(dgen);
+                                        }
+                                    }
+                                    q3 += 1;
                                 }
                                 // Record the impl (only when every
                                 // method validated).
@@ -1687,6 +2965,42 @@ pub fn expand_program(p: &Program) -> Program {
                                         trait_impls2.push(impl_methods[z]);
                                         z += 1;
                                     }
+                                    // v4.0: the assoc tail (see
+                                    // `program_trait_impl_len`).
+                                    trait_impls2.push(assoc_names.len());
+                                    let mut z2 = 0;
+                                    while z2 < assoc_names.len() {
+                                        let an_ss = ast_ss_push(&mut strs2, format!("{}", assoc_names[z2]));
+                                        trait_impls2.push(an_ss);
+                                        trait_impls2.push(assoc_tys[z2]);
+                                        z2 += 1;
+                                    }
+                                    trait_impls2.push(assoc_const_names.len());
+                                    let mut z3 = 0;
+                                    while z3 < assoc_const_names.len() {
+                                        let cn_ss = ast_ss_push(&mut strs2, format!("{}", assoc_const_names[z3]));
+                                        let cv_ss = ast_ss_push(&mut strs2, format!("{}", assoc_const_vals[z3]));
+                                        trait_impls2.push(cn_ss);
+                                        trait_impls2.push(cv_ss);
+                                        z3 += 1;
+                                    }
+                                    // v4.0: `Concrete::NAME` in an
+                                    // expression means this impl's
+                                    // associated-constant value
+                                    // (§3.1). Record it for the
+                                    // rewrite pass below. Only a
+                                    // plain (non-generic) target
+                                    // type is nameable.
+                                    if ast_kind(&nodes2, target) == AST_TYPE_NAMED && ast_llen(&nodes2, target) <= 0 {
+                                        let tname2 = format!("{}", strs2[ast_text(&nodes2, target)]);
+                                        let mut z4 = 0;
+                                        while z4 < assoc_const_names.len() {
+                                            assoc_const_types.push(format!("{}", tname2));
+                                            assoc_const_names_all.push(format!("{}", assoc_const_names[z4]));
+                                            assoc_const_vals_all.push(format!("{}", assoc_const_vals[z4]));
+                                            z4 += 1;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1694,6 +3008,20 @@ pub fn expand_program(p: &Program) -> Program {
                 }
             } else {
                 let target = ast_a(&nodes2, item);
+                // v4.0: associated items are only allowed in
+                // `impl Trait for Type`, not in inherent impls.
+                let iat_len2 = ast_b(&nodes2, item);
+                let iac_len2 = ast_d(&nodes2, item);
+                let tstr2 = expand_type_to_string(&nodes2, &children2, &strs2, target);
+                if iat_len2 > 0 {
+                    let an = format!("{}", strs2[children2[ast_i0(&nodes2, item)]]);
+                    let msg = format!("associated type `{}` in an inherent `impl` for `{}`: associated types are only allowed in `impl Trait for Type`", an, tstr2);
+                    expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                } else if iac_len2 > 0 {
+                    let an = format!("{}", strs2[children2[ast_c(&nodes2, item)]]);
+                    let msg = format!("associated constant `{}` in an inherent `impl` for `{}`: associated constants are only allowed in `impl Trait for Type`", an, tstr2);
+                    expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                } else {
                 let chk = expand_check_target(&nodes2, &children2, &strs2, target, &struct_names, &enum_names);
                 if chk != "" {
                     expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, chk);
@@ -1809,12 +3137,57 @@ pub fn expand_program(p: &Program) -> Program {
                         w += 1;
                     }
                 }
+                }
             }
         } else if kind == AST_ITEM_TRAIT {
             // v1.1: trait declarations are kept — the type
             // checker registers their method signatures, and
             // trait method calls resolve against them.
             new_roots.push(item);
+        } else if kind == AST_ITEM_FN && (ast_ch(&nodes2, item) & 4) == 4 {
+            // v4.0: `async fn f` — the body is renamed to
+            // `__async_body_f` and the signature recorded in
+            // `Program.async_fns`. Calls to `f(...)` stay as
+            // plain calls; the type checker and IR resolve them
+            // from the record. The async bit (bit 2 of `ch`)
+            // is cleared on the renamed node so a re-expansion
+            // keeps it as a plain fn (idempotency).
+            let fname = expand_node_text(&nodes2, &strs2, item);
+            if fname == "main" {
+                let msg = String::from("`main` cannot be `async`; use `std::future::block_on(...)` inside `fn main` instead");
+                expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+            } else if ast_i0(&nodes2, item) > 0 {
+                let msg = format!("async function `{}` is generic; generic async functions are not supported in v4.0", fname);
+                expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+            } else {
+                let body_name = format!("__async_body_{}", fname);
+                if expand_str_in(&fn_names, &body_name) {
+                    let msg = format!("async function `{}` conflicts with an existing function named `{}`; rename one of them", fname, body_name);
+                    expand_fail(&mut es, &mut em, &nodes2, &node_files2, &files2, item, msg);
+                } else {
+                    // Record (name, body node) when new.
+                    let mut recorded = false;
+                    let mut ai2 = 0;
+                    while ai2 < async_fns2.len() {
+                        let rn = format!("{}", strs2[async_fns2[ai2]]);
+                        if rn == fname {
+                            recorded = true;
+                        }
+                        ai2 += 2;
+                    }
+                    if !recorded {
+                        async_fns2.push(ast_text(&nodes2, item));
+                        async_fns2.push(item);
+                    }
+                    // Rename in place: new name, async bit off.
+                    let body_ss = ast_ss_push(&mut strs2, format!("{}", body_name));
+                    let old_ch = ast_ch(&nodes2, item);
+                    nodes2[item * AST_STRIDE + 1] = body_ss;
+                    nodes2[item * AST_STRIDE + 2] = old_ch & 3;
+                    fn_names.push(body_name);
+                    new_roots.push(item);
+                }
+            }
         } else {
             new_roots.push(item);
         }
@@ -1837,7 +3210,7 @@ pub fn expand_program(p: &Program) -> Program {
             if ast_kind(&nodes2, item) == AST_ITEM_FN {
                 let bstart = ast_b(&nodes2, item);
                 let blen = ast_c(&nodes2, item);
-                expand_rewrite_stmts(&mut nodes2, &mut children2, &mut strs2, bstart, blen, &m_names, &m_mangled, &m_kind);
+                expand_rewrite_stmts(&mut nodes2, &mut children2, &mut strs2, bstart, blen, &m_names, &m_mangled, &m_kind, &assoc_const_types, &assoc_const_names_all, &assoc_const_vals_all);
             }
             f += 1;
         }
@@ -1874,7 +3247,7 @@ pub fn expand_program(p: &Program) -> Program {
     let efile = format!("{}", em[1]);
     let eline = es[1];
     let ecol = es[2];
-    return program_new(out_ok, emsg, efile, eline, ecol, new_roots, nodes2, children2, strs2, files2, file_modules2, node_files2, vis_names2, vis_modules2, vis_public2, vis_packages2, display_keys2, display_names2, package_names2, package_origs2, pkg_dep_pkgs2, pkg_dep_names2, trait_impls2);
+    return program_new(out_ok, emsg, efile, eline, ecol, new_roots, nodes2, children2, strs2, files2, file_modules2, node_files2, vis_names2, vis_modules2, vis_public2, vis_packages2, display_keys2, display_names2, package_names2, package_origs2, pkg_dep_pkgs2, pkg_dep_names2, trait_impls2, async_fns2);
 }
 
 // The float-printing prelude, as Ferra source (see `src/prelude.rs`:

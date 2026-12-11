@@ -1,0 +1,1079 @@
+// registry/registry.fer — v3.4 registry + git dependencies,
+// publishing, and the per-user cache (docs/design/V3.4.md;
+// mirrors src/registry.rs).
+//
+// The registry client speaks a local file-based registry only:
+// a directory with `index/<name>` files (lines
+// `<version> <checksum> <dirname>`, sorted ascending) and
+// `<name>-<version>/` package trees. `http(s)://` registry
+// URLs are rejected with a clear error until a remote fetch
+// exists. Git dependencies are cache-only in this compiler:
+// there is no process spawning (docs/self-hosting/BOOTSTRAP.md
+// G50), so a git checkout must already be in the cache
+// (populated by the Rust compiler); a missing cache entry is
+// the same "not in the offline cache" error the Rust compiler
+// reports under `--offline`.
+//
+// Checksums and fingerprints are FNV-1a 64-bit
+// (docs/design/V3.4.md §4): integrity only, not
+// cryptographic. The hash feeds raw file bytes via
+// `std::fs::read_to_string` — the runtime does no UTF-8
+// validation, so the bytes are exactly the file's bytes and
+// the hex agrees with the Rust compiler for any tree.
+//
+// The ferra home default is `./.ferra` under the current
+// directory: Ferra has no `std::env::var` (only `args` and
+// `current_dir`), so `$FERRA_HOME` / `$HOME` cannot be read;
+// `--ferra-home <dir>` selects any other home (the driver
+// threads it through; the Rust default is `$FERRA_HOME` else
+// `$HOME/.ferra`).
+//
+// The same Ferra pitfalls as `resolve_resolve.fer` apply (see
+// its header): no tuple destructuring in module code, no `&`
+// of struct fields / match-bound variables, string results
+// returned by value, statement-form `match`, struct `Vec`
+// fields never pushed to (accumulate in locals instead).
+
+mod manifest_manifest;
+
+// ---------- small helpers ----------
+
+fn registry_substr(s: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end && i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn registry_substr_from(s: &str, start: i32) -> String {
+    return registry_substr(s, start, s.len());
+}
+
+// Join a directory and a name with exactly one `/`.
+pub fn registry_join(dir: &str, name: &str) -> String {
+    if dir.ends_with("/") {
+        return format!("{}{}", dir, name);
+    }
+    return format!("{}/{}", dir, name);
+}
+
+// True when `path` names an existing file (a successful read).
+pub fn registry_file_exists(path: &str) -> bool {
+    let mut exists = false;
+    match std::fs::read_to_string(path) {
+        Ok(_c) => {
+            exists = true;
+        },
+        Err(_e) => {
+            exists = false;
+        },
+    }
+    return exists;
+}
+
+// True when `path` names an existing directory (a successful
+// directory listing).
+pub fn registry_dir_exists(path: &str) -> bool {
+    let mut exists = false;
+    match std::fs::read_dir(path) {
+        Ok(_names) => {
+            exists = true;
+        },
+        Err(_e) => {
+            exists = false;
+        },
+    }
+    return exists;
+}
+
+// Reproduce the Rust `Version::parse` error text for a bad
+// version string (same shape as `lockfile_version_err_text`
+// in `lockfile_lockfile.fer`); "" when the version is valid.
+fn registry_version_err_text(s: &str, path: &str, line: i32) -> String {
+    let mut i = 0;
+    let mut bad_char = false;
+    while i < s.len() {
+        if s[i] == '-' || s[i] == '+' {
+            bad_char = true;
+        }
+        i += 1;
+    }
+    if bad_char {
+        return format!("error: version '{}' in ferra.toml at {}:{}: prerelease versions are not supported in v2.0", s, path, line);
+    }
+    let parts = s.split(".");
+    let mut ok = true;
+    if parts.len() != 3 {
+        ok = false;
+    } else {
+        let mut j = 0;
+        while j < 3 {
+            let p = format!("{}", parts[j]);
+            if p.len() == 0 {
+                ok = false;
+            } else {
+                let mut k = 0;
+                while k < p.len() {
+                    let n = p[k] as i32;
+                    if n < 48 || n > 57 {
+                        ok = false;
+                    }
+                    k += 1;
+                }
+            }
+            j += 1;
+        }
+    }
+    if !ok {
+        return format!("error: invalid ferra.toml at {}:{}: version '{}' is not valid semver MAJOR.MINOR.PATCH", path, line, s);
+    }
+    return String::from("");
+}
+
+// ---------- FNV-1a 64-bit (docs/design/V3.4.md §4) ----------
+
+// NOTE: the offset basis (14695981039346656037) and the prime
+// (1099511628211) are written as literals at their use sites:
+// the Ferra-written compiler's const table only holds i32
+// values, so a `pub const ...: u64` is not visible to codegen.
+
+// The FNV-1a offset basis, 0xcbf29ce484222325. The value does
+// not fit in a signed 64-bit literal, so it is built from its
+// two 32-bit halves (high * 2^32 + low).
+pub fn registry_fnv1a_offset() -> u64 {
+    return 3421674724u64 * 4294967296u64 + 2216829733u64;
+}
+
+// Feed one byte (0–255) into a running FNV-1a state.
+pub fn registry_fnv1a_feed_byte(h: u64, b: i32) -> u64 {
+    let mut hh = h;
+    hh = hh ^ (b as u64);
+    hh = hh * 1099511628211u64;
+    return hh;
+}
+
+// Feed a string's bytes into a running FNV-1a state.
+pub fn registry_fnv1a_feed(h: u64, data: &str) -> u64 {
+    let mut hh = h;
+    let mut i = 0;
+    while i < data.len() {
+        hh = registry_fnv1a_feed_byte(hh, data[i] as i32);
+        i += 1;
+    }
+    return hh;
+}
+
+// FNV-1a 64-bit over a string's bytes.
+pub fn registry_fnv1a(data: &str) -> u64 {
+    return registry_fnv1a_feed(registry_fnv1a_offset(), data);
+}
+
+// Render a hash as 16 lowercase hex characters (nibble by
+// nibble from the most significant; `>>` on `u64` is a
+// logical shift, so the top nibble is correct even when the
+// high bit is set).
+pub fn registry_fnv1a_hex(h: u64) -> String {
+    let digits = "0123456789abcdef";
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < 16 {
+        let shift: u64 = (60 - i * 4) as u64;
+        let nib = ((h >> shift) & 15u64) as i32;
+        out.push(digits[nib]);
+        i += 1;
+    }
+    return out;
+}
+
+// ---------- ferra home / cache layout (docs/design/V3.4.md §8.1) ----------
+
+// The default ferra home: `./.ferra` under the current
+// directory (see the file header: no environment access).
+pub fn registry_ferra_home() -> String {
+    return String::from("./.ferra");
+}
+
+// The ferra home, with an explicit `--ferra-home` flag
+// winning over the default.
+pub fn registry_ferra_home_with(flag: &str, has_flag: i32) -> String {
+    if has_flag == 1 && flag != "" {
+        return format!("{}", flag);
+    }
+    return registry_ferra_home();
+}
+
+// `<ferra-home>/registry` — the default local registry (§2).
+pub fn registry_default_registry(home: &str) -> String {
+    return registry_join(home, "registry");
+}
+
+// `<ferra-home>/cache` (§8.1).
+pub fn registry_cache_dir(home: &str) -> String {
+    return registry_join(home, "cache");
+}
+
+// The registry cache dir for one package version (§8.1).
+pub fn registry_registry_cache_dir(home: &str, name: &str, version_text: &str) -> String {
+    let c = registry_cache_dir(home);
+    let r = registry_join(&c, "registry");
+    let n = registry_join(&r, name);
+    return registry_join(&n, version_text);
+}
+
+// The git cache dir for one (url, ref) pair (§8.1): the
+// FNV-1a hex of `"<url>@<ref>"`.
+pub fn registry_git_cache_dir(home: &str, url: &str, git_ref: &str) -> String {
+    let c = registry_cache_dir(home);
+    let g = registry_join(&c, "git");
+    let key = format!("{}@{}", url, git_ref);
+    let hex = registry_fnv1a_hex(registry_fnv1a(&key));
+    return registry_join(&g, &hex);
+}
+
+// Resolve a registry spec (§2, §3.4) to a local directory: a
+// plain path, or a `file://` URL with the prefix stripped.
+// `http(s)://` URLs are an error (remote registries are not
+// supported yet). Returns (ok, dir, err).
+pub fn registry_dir(spec: &str) -> (bool, String, String) {
+    if spec.starts_with("file://") {
+        return (true, registry_substr_from(spec, 7), String::from(""));
+    }
+    if spec.starts_with("http://") || spec.starts_with("https://") {
+        return (false, String::from(""), format!("error: remote registry '{}' is not supported yet; use a local file-based registry (a path or file:// URL)", spec));
+    }
+    return (true, format!("{}", spec), String::from(""));
+}
+
+// ---------- registry index ----------
+
+// One package's index: parallel vectors of versions
+// (major/minor/patch), checksums and directory names, sorted
+// by version ascending.
+pub struct RegistryIndex {
+    ok: bool,
+    err: String,
+    major: Vec<i32>,
+    minor: Vec<i32>,
+    patch: Vec<i32>,
+    checksums: Vec<String>,
+    dirnames: Vec<String>,
+}
+
+fn registry_index_failed(err: String) -> RegistryIndex {
+    let e_i1: Vec<i32> = Vec::new();
+    let e_i2: Vec<i32> = Vec::new();
+    let e_i3: Vec<i32> = Vec::new();
+    let e_s1: Vec<String> = Vec::new();
+    let e_s2: Vec<String> = Vec::new();
+    return RegistryIndex { ok: false, err: err, major: e_i1, minor: e_i2, patch: e_i3, checksums: e_s1, dirnames: e_s2 };
+}
+
+pub fn registry_index_ok(idx: &RegistryIndex) -> bool {
+    return idx.ok;
+}
+
+pub fn registry_index_err(idx: &RegistryIndex) -> String {
+    return format!("{}", idx.err);
+}
+
+pub fn registry_index_count(idx: &RegistryIndex) -> i32 {
+    return idx.major.len();
+}
+
+pub fn registry_index_version(idx: &RegistryIndex, i: i32) -> ManifestVersion {
+    return manifest_version_new(idx.major[i], idx.minor[i], idx.patch[i]);
+}
+
+pub fn registry_index_version_text(idx: &RegistryIndex, i: i32) -> String {
+    let v = registry_index_version(idx, i);
+    return manifest_version_to_string(&v);
+}
+
+pub fn registry_index_checksum(idx: &RegistryIndex, i: i32) -> String {
+    return format!("{}", idx.checksums[i]);
+}
+
+pub fn registry_index_dirname(idx: &RegistryIndex, i: i32) -> String {
+    return format!("{}", idx.dirnames[i]);
+}
+
+// Insertion sort of parallel index vectors by version
+// ascending (the index file order, §2).
+fn registry_sort_index_vecs(major: &mut Vec<i32>, minor: &mut Vec<i32>, patch: &mut Vec<i32>, checksums: &mut Vec<String>, dirnames: &mut Vec<String>) {
+    let mut a = 1;
+    while a < major.len() {
+        let kmaj = major[a];
+        let kmin = minor[a];
+        let kpat = patch[a];
+        let ksum = format!("{}", checksums[a]);
+        let kdir = format!("{}", dirnames[a]);
+        let kv = manifest_version_new(kmaj, kmin, kpat);
+        let mut j = a - 1;
+        while j >= 0 {
+            let cv = manifest_version_new(major[j], minor[j], patch[j]);
+            if manifest_version_cmp(&cv, &kv) <= 0 {
+                break;
+            }
+            major[j + 1] = major[j];
+            minor[j + 1] = minor[j];
+            patch[j + 1] = patch[j];
+            checksums[j + 1] = format!("{}", checksums[j]);
+            dirnames[j + 1] = format!("{}", dirnames[j]);
+            j -= 1;
+        }
+        major[j + 1] = kmaj;
+        minor[j + 1] = kmin;
+        patch[j + 1] = kpat;
+        checksums[j + 1] = format!("{}", ksum);
+        dirnames[j + 1] = format!("{}", kdir);
+        a += 1;
+    }
+}
+
+// Split one index line into its three fields (version,
+// checksum, dirname); (ok, version, checksum, dirname).
+fn registry_split_index_line(line: &str) -> (bool, String, String, String) {
+    let mut fields: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < line.len() {
+        let c = line[i];
+        if c == ' ' || c == '\t' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < line.len() && line[i] != ' ' && line[i] != '\t' {
+            i += 1;
+        }
+        fields.push(registry_substr(line, start, i));
+    }
+    if fields.len() != 3 {
+        return (false, String::from(""), String::from(""), String::from(""));
+    }
+    let v = format!("{}", fields[0]);
+    let c = format!("{}", fields[1]);
+    let d = format!("{}", fields[2]);
+    return (true, v, c, d);
+}
+
+// Read the index for a package (`<registry>/index/<name>`).
+// A missing index file means the package is not in the
+// registry (an empty index, not an error — the caller
+// reports "not found" with the requirement).
+pub fn registry_read_index(registry: &str, name: &str) -> RegistryIndex {
+    let index_dir = registry_join(registry, "index");
+    let path = registry_join(&index_dir, name);
+    if !registry_file_exists(&path) {
+        let e_i1: Vec<i32> = Vec::new();
+        let e_i2: Vec<i32> = Vec::new();
+        let e_i3: Vec<i32> = Vec::new();
+        let e_s1: Vec<String> = Vec::new();
+        let e_s2: Vec<String> = Vec::new();
+        return RegistryIndex { ok: true, err: String::from(""), major: e_i1, minor: e_i2, patch: e_i3, checksums: e_s1, dirnames: e_s2 };
+    }
+    let mut text = String::from("");
+    match std::fs::read_to_string(&path) {
+        Ok(c) => {
+            text = format!("{}", c);
+        },
+        Err(_e) => {
+            return registry_index_failed(format!("error: cannot read registry index {}: cannot read file", path));
+        },
+    }
+    let mut major: Vec<i32> = Vec::new();
+    let mut minor: Vec<i32> = Vec::new();
+    let mut patch: Vec<i32> = Vec::new();
+    let mut checksums: Vec<String> = Vec::new();
+    let mut dirnames: Vec<String> = Vec::new();
+    let lines = text.lines();
+    let mut li = 0;
+    while li < lines.len() {
+        let line_no = li + 1;
+        let raw = format!("{}", lines[li]);
+        let line = format!("{}", raw.trim());
+        if line.len() == 0 || line.starts_with("#") {
+            li += 1;
+            continue;
+        }
+        let sp = registry_split_index_line(&line);
+        if !sp.0 {
+            return registry_index_failed(format!("error: invalid registry index {}:{}: expected '<version> <checksum> <dirname>'", path, line_no));
+        }
+        let vs = format!("{}", sp.1);
+        let verr = registry_version_err_text(&vs, &path, line_no);
+        if verr != "" {
+            return registry_index_failed(format!("error: invalid registry index {}:{}: {}", path, line_no, verr));
+        }
+        let pv = manifest_version_try_parse(&vs);
+        if !pv.0 {
+            return registry_index_failed(format!("error: invalid registry index {}:{}: {}", path, line_no, verr));
+        }
+        let v = pv.1;
+        major.push(v.major);
+        minor.push(v.minor);
+        patch.push(v.patch);
+        checksums.push(format!("{}", sp.2));
+        dirnames.push(format!("{}", sp.3));
+        li += 1;
+    }
+    registry_sort_index_vecs(&mut major, &mut minor, &mut patch, &mut checksums, &mut dirnames);
+    return RegistryIndex { ok: true, err: String::from(""), major: major, minor: minor, patch: patch, checksums: checksums, dirnames: dirnames };
+}
+
+// Render an index file from parallel vectors (lines sorted
+// by version ascending — the caller sorts first).
+pub fn registry_index_text_from(major: &Vec<i32>, minor: &Vec<i32>, patch: &Vec<i32>, checksums: &Vec<String>, dirnames: &Vec<String>) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < major.len() {
+        let v = manifest_version_new(major[i], minor[i], patch[i]);
+        let vs = manifest_version_to_string(&v);
+        let cs = format!("{}", checksums[i]);
+        let dn = format!("{}", dirnames[i]);
+        out.push_str(&vs);
+        out.push_str(" ");
+        out.push_str(&cs);
+        out.push_str(" ");
+        out.push_str(&dn);
+        out.push_str("\n");
+        i += 1;
+    }
+    return out;
+}
+
+// Render an index file (lines sorted by version ascending).
+pub fn registry_index_text(idx: &RegistryIndex) -> String {
+    let mut major: Vec<i32> = Vec::new();
+    let mut minor: Vec<i32> = Vec::new();
+    let mut patch: Vec<i32> = Vec::new();
+    let mut checksums: Vec<String> = Vec::new();
+    let mut dirnames: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < idx.major.len() {
+        major.push(idx.major[i]);
+        minor.push(idx.minor[i]);
+        patch.push(idx.patch[i]);
+        checksums.push(format!("{}", idx.checksums[i]));
+        dirnames.push(format!("{}", idx.dirnames[i]));
+        i += 1;
+    }
+    registry_sort_index_vecs(&mut major, &mut minor, &mut patch, &mut checksums, &mut dirnames);
+    return registry_index_text_from(&major, &minor, &patch, &checksums, &dirnames);
+}
+
+// The highest version in the index satisfying the requirement
+// (`req_text`, or any version when `has_req` is 0). Returns
+// the entry index, or -1 when nothing matches.
+pub fn registry_pick_version(idx: &RegistryIndex, req_text: &str, has_req: i32) -> i32 {
+    let mut best = -1;
+    let mut best_v = manifest_version_new(0, 0, 0);
+    let mut req = manifest_req_zero();
+    let mut req_ok = false;
+    if has_req == 1 {
+        let pr = manifest_req_try_parse(req_text);
+        if pr.0 {
+            req = pr.1;
+            req_ok = true;
+        } else {
+            return -1;
+        }
+    }
+    let mut i = 0;
+    while i < registry_index_count(idx) {
+        let v = registry_index_version(idx, i);
+        let mut ok = true;
+        if has_req == 1 && req_ok {
+            if !manifest_req_satisfies(&req, &v) {
+                ok = false;
+            }
+        }
+        if ok {
+            if best < 0 || manifest_version_cmp(&v, &best_v) > 0 {
+                best = i;
+                best_v = v;
+            }
+        }
+        i += 1;
+    }
+    return best;
+}
+
+// ---------- package trees ----------
+
+// Collect the files of a package tree into parallel
+// (relative path, absolute path) vectors: (relative path
+// with `/` separators, absolute path). Skips `target/`,
+// `.git`, and hidden files/directories. When `source_only`
+// is set, only `ferra.toml` and `*.fer` files are collected
+// (the fingerprint set, §6.1). The walk itself is in
+// filesystem order; the caller sorts by relative path.
+fn registry_collect_into(root: &str, dir: &str, source_only: i32, rels: &mut Vec<String>, paths: &mut Vec<String>) {
+    match std::fs::read_dir(dir) {
+        Ok(names) => {
+            let mut i = 0;
+            while i < names.len() {
+                let name = format!("{}", names[i]);
+                if name == "target" || name == ".git" || name.starts_with(".") {
+                    i += 1;
+                    continue;
+                }
+                let full = registry_join(dir, &name);
+                match std::fs::read_dir(&full) {
+                    Ok(_n) => {
+                        registry_collect_into(root, &full, source_only, rels, paths);
+                    },
+                    Err(_e) => {
+                        match std::fs::read_to_string(&full) {
+                            Ok(_c) => {
+                                let rel = registry_substr_from(&full, root.len() + 1);
+                                if source_only == 1 {
+                                    if rel != "ferra.toml" && !rel.ends_with(".fer") {
+                                        i += 1;
+                                        continue;
+                                    }
+                                }
+                                rels.push(format!("{}", rel));
+                                paths.push(format!("{}", full));
+                            },
+                            Err(_e2) => {},
+                        }
+                    },
+                }
+                i += 1;
+            }
+        },
+        Err(_e) => {},
+    }
+}
+
+// Insertion sort of parallel (rel, path) vectors by rel.
+fn registry_sort_tree_files(rels: &mut Vec<String>, paths: &mut Vec<String>) {
+    let mut a = 1;
+    while a < rels.len() {
+        let krel = format!("{}", rels[a]);
+        let kpath = format!("{}", paths[a]);
+        let mut j = a - 1;
+        while j >= 0 {
+            let cur = format!("{}", rels[j]);
+            if registry_str_cmp(&cur, &krel) <= 0 {
+                break;
+            }
+            rels[j + 1] = format!("{}", rels[j]);
+            paths[j + 1] = format!("{}", paths[j]);
+            j -= 1;
+        }
+        rels[j + 1] = format!("{}", krel);
+        paths[j + 1] = format!("{}", kpath);
+        a += 1;
+    }
+}
+
+// Lexicographic comparison of two strings (-1 / 0 / 1).
+fn registry_str_cmp(a: &str, b: &str) -> i32 {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        let ca = a[i] as i32;
+        let cb = b[i] as i32;
+        if ca < cb {
+            return -1;
+        }
+        if ca > cb {
+            return 1;
+        }
+        i += 1;
+    }
+    if a.len() < b.len() {
+        return -1;
+    }
+    if a.len() > b.len() {
+        return 1;
+    }
+    return 0;
+}
+
+// Collect + sort the files of a package tree (see
+// `registry_collect_into`). Returns (rels, paths) via the
+// out-parameters.
+pub fn registry_collect_tree_files(dir: &str, source_only: i32, rels: &mut Vec<String>, paths: &mut Vec<String>) {
+    let root = format!("{}", dir);
+    registry_collect_into(&root, dir, source_only, &mut *rels, &mut *paths);
+    registry_sort_tree_files(rels, paths);
+}
+
+// The package checksum (§4): FNV-1a over the sorted file list
+// (relative path bytes, one `0` byte, file bytes, one `0`
+// byte per file), over every file in the tree except
+// `target/`, `.git`, and hidden entries. Returns (ok, hex or
+// err).
+pub fn registry_package_checksum(dir: &str) -> (bool, String) {
+    let mut rels: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    registry_collect_tree_files(dir, 0, &mut rels, &mut paths);
+    let mut h: u64 = registry_fnv1a_offset();
+    let mut i = 0;
+    while i < rels.len() {
+        let rel = format!("{}", rels[i]);
+        h = registry_fnv1a_feed(h, &rel);
+        h = registry_fnv1a_feed_byte(h, 0);
+        let full = format!("{}", paths[i]);
+        match std::fs::read_to_string(&full) {
+            Ok(content) => {
+                let c = format!("{}", content);
+                h = registry_fnv1a_feed(h, &c);
+                h = registry_fnv1a_feed_byte(h, 0);
+            },
+            Err(_e) => {
+                return (false, format!("error: cannot read {}: cannot read file", full));
+            },
+        }
+        i += 1;
+    }
+    return (true, registry_fnv1a_hex(h));
+}
+
+// The package fingerprint (§4, §6.1): the checksum of the
+// source set (`ferra.toml` + `*.fer`), mixed with the
+// compiler version and target triple. Returns (ok, hex or
+// err).
+pub fn registry_package_fingerprint(dir: &str, compiler_version: &str, target: &str) -> (bool, String) {
+    let seed = format!("ferra {} {}", compiler_version, target);
+    let mut h: u64 = registry_fnv1a_feed(registry_fnv1a_offset(), &seed);
+    h = registry_fnv1a_feed_byte(h, 0);
+    let mut rels: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    registry_collect_tree_files(dir, 1, &mut rels, &mut paths);
+    let mut i = 0;
+    while i < rels.len() {
+        let rel = format!("{}", rels[i]);
+        h = registry_fnv1a_feed(h, &rel);
+        h = registry_fnv1a_feed_byte(h, 0);
+        let full = format!("{}", paths[i]);
+        match std::fs::read_to_string(&full) {
+            Ok(content) => {
+                let c = format!("{}", content);
+                h = registry_fnv1a_feed(h, &c);
+                h = registry_fnv1a_feed_byte(h, 0);
+            },
+            Err(_e) => {
+                return (false, format!("error: cannot read {}: cannot read file", full));
+            },
+        }
+        i += 1;
+    }
+    return (true, registry_fnv1a_hex(h));
+}
+
+// Sort a Vec<String> in place (insertion sort; the local
+// copy of `resolve_sort_strings`, which lives in a module
+// this one cannot depend on).
+fn registry_sort_strings(v: &mut Vec<String>) {
+    let mut a = 1;
+    while a < v.len() {
+        let key = format!("{}", v[a]);
+        let mut j = a - 1;
+        while j >= 0 {
+            let cur = format!("{}", v[j]);
+            if registry_str_cmp(&cur, &key) <= 0 {
+                break;
+            }
+            v[j + 1] = format!("{}", v[j]);
+            j -= 1;
+        }
+        v[j + 1] = format!("{}", key);
+        a += 1;
+    }
+}
+
+// Recursively copy a directory tree, skipping `target/`,
+// `.git`, and hidden entries. Creates `dst` as needed.
+// Returns (ok, err).
+pub fn registry_copy_tree(src: &str, dst: &str) -> (bool, String) {
+    match std::fs::create_dir_all(dst) {
+        Ok(()) => {},
+        Err(_e) => {
+            return (false, format!("error: cannot create {}: cannot create directory", dst));
+        },
+    }
+    match std::fs::read_dir(src) {
+        Ok(names) => {
+            let mut sorted: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < names.len() {
+                sorted.push(format!("{}", names[i]));
+                i += 1;
+            }
+            registry_sort_strings(&mut sorted);
+            let mut j = 0;
+            while j < sorted.len() {
+                let name = format!("{}", sorted[j]);
+                if name == "target" || name == ".git" || name.starts_with(".") {
+                    j += 1;
+                    continue;
+                }
+                let from = registry_join(src, &name);
+                let to = registry_join(dst, &name);
+                match std::fs::read_dir(&from) {
+                    Ok(_n) => {
+                        let r = registry_copy_tree(&from, &to);
+                        if !r.0 {
+                            return r;
+                        }
+                    },
+                    Err(_e) => {
+                        match std::fs::read_to_string(&from) {
+                            Ok(content) => {
+                                let c = format!("{}", content);
+                                match std::fs::write(&to, &c) {
+                                    Ok(()) => {},
+                                    Err(_e2) => {
+                                        return (false, format!("error: cannot copy {} to {}: cannot write file", from, to));
+                                    },
+                                }
+                            },
+                            Err(_e2) => {},
+                        }
+                    },
+                }
+                j += 1;
+            }
+            return (true, String::from(""));
+        },
+        Err(_e) => {
+            return (false, format!("error: cannot read {}: cannot read directory", src));
+        },
+    }
+}
+
+// Recursively remove a file or directory tree (files via
+// `remove_file`, directories via `remove_dir` once empty).
+// Returns (ok, err).
+pub fn registry_remove_tree(path: &str) -> (bool, String) {
+    match std::fs::read_dir(path) {
+        Ok(names) => {
+            let mut i = 0;
+            while i < names.len() {
+                let child = registry_join(path, &names[i]);
+                let r = registry_remove_tree(&child);
+                if !r.0 {
+                    return r;
+                }
+                i += 1;
+            }
+            match std::fs::remove_dir(path) {
+                Ok(()) => {
+                    return (true, String::from(""));
+                },
+                Err(e) => {
+                    return (false, format!("error: cannot remove {}: {}", path, e));
+                },
+            }
+        },
+        Err(_e) => {
+            match std::fs::remove_file(path) {
+                Ok(()) => {
+                    return (true, String::from(""));
+                },
+                Err(e) => {
+                    return (false, format!("error: cannot remove {}: {}", path, e));
+                },
+            }
+        },
+    }
+}
+
+// ---------- fetch / git cache ----------
+
+// Fetch a registry package into the cache (§8.1): copy
+// `<registry>/<dirname>` to the cache dir and verify the
+// checksum. Under `--offline` the cache is used as-is (and a
+// missing or corrupt cache is an error, never a re-copy).
+// Returns (ok, cache dir, err).
+pub fn registry_fetch(registry: &str, name: &str, version_text: &str, checksum: &str, dirname: &str, home: &str, offline: i32) -> (bool, String, String) {
+    let cached = registry_registry_cache_dir(home, name, version_text);
+    let cached_toml = registry_join(&cached, "ferra.toml");
+    if registry_file_exists(&cached_toml) {
+        let c = registry_package_checksum(&cached);
+        if c.0 {
+            if c.1 == checksum {
+                return (true, format!("{}", cached), String::from(""));
+            }
+            if offline == 1 {
+                return (false, String::from(""), format!("error: cached package '{}' {} is corrupt (checksum mismatch: expected {}, got {}); remove {} and rebuild without --offline", name, version_text, checksum, c.1, cached));
+            }
+            let rm = registry_remove_tree(&cached);
+            let _ = rm;
+        } else {
+            if offline == 1 {
+                return (false, String::from(""), format!("error: package '{}' {} is not in the offline cache ({}); rebuild without --offline to populate it", name, version_text, cached));
+            }
+            let rm = registry_remove_tree(&cached);
+            let _ = rm;
+        }
+    }
+    if offline == 1 {
+        return (false, String::from(""), format!("error: package '{}' {} is not in the offline cache ({}); rebuild without --offline to populate it", name, version_text, cached));
+    }
+    let src_dir = registry_join(registry, dirname);
+    let src_toml = registry_join(&src_dir, "ferra.toml");
+    if !registry_file_exists(&src_toml) {
+        return (false, String::from(""), format!("error: registry package '{}' {} is missing its files (looked for {})", name, version_text, src_dir));
+    }
+    let cp = registry_copy_tree(&src_dir, &cached);
+    if !cp.0 {
+        return (false, String::from(""), cp.1);
+    }
+    let sum = registry_package_checksum(&cached);
+    if !sum.0 {
+        return (false, String::from(""), format!("{}", sum.1));
+    }
+    if sum.1 != checksum {
+        let rm = registry_remove_tree(&cached);
+        let _ = rm;
+        return (false, String::from(""), format!("error: checksum mismatch for package '{}' {} from registry '{}': expected {}, got {}; the registry copy is corrupt or tampered with", name, version_text, registry, checksum, sum.1));
+    }
+    return (true, cached, String::from(""));
+}
+
+// Ensure a git checkout exists in the cache (§8.3) and return
+// its directory. Cache-only in this compiler (see the file
+// header): a missing cache entry is the "not in the offline
+// cache" error, whether or not `--offline` was passed — the
+// Rust compiler populates the cache by cloning. Returns (ok,
+// cache dir, err).
+pub fn registry_ensure_git_checkout(url: &str, git_ref: &str, home: &str, offline: i32) -> (bool, String, String) {
+    let cached = registry_git_cache_dir(home, url, git_ref);
+    let toml = registry_join(&cached, "ferra.toml");
+    if registry_file_exists(&toml) {
+        return (true, format!("{}", cached), String::from(""));
+    }
+    let _ = offline;
+    return (false, String::from(""), format!("error: git dependency '{}@{}' is not in the offline cache ({}); rebuild without --offline to populate it", url, git_ref, cached));
+}
+
+// ---------- publish ----------
+
+// Publish a package to a local registry (§5): validate the
+// version rules, copy the tree to `<registry>/<name>-<version>/`,
+// and update the index. Returns (ok, checksum, err).
+// With `dry_run`, validates and computes the checksum without
+// writing anything.
+pub fn registry_publish(m: &Manifest, pkg_dir: &str, registry: &str, dry_run: i32) -> (bool, String, String) {
+    let mname = manifest_name(m);
+    let ver = manifest_version(m);
+    let ver_text = manifest_version_to_string(&ver);
+    // Validation (§5.1): no path deps, no branch git deps.
+    let mut di = 0;
+    while di < manifest_dep_count(m) {
+        let dname = manifest_dep_name(m, di);
+        if manifest_dep_is_path(m, di) {
+            return (false, String::from(""), format!("error: package '{}' cannot be published: it depends on '{}' by path; published packages may only depend on registry or git dependencies", mname, dname));
+        }
+        if manifest_dep_is_git(m, di) && manifest_dep_has_git_branch(m, di) {
+            let br = manifest_dep_git_branch(m, di);
+            return (false, String::from(""), format!("error: package '{}' cannot be published: git dependency '{}' uses branch '{}'; pin a 'rev' or 'tag'", mname, dname, br));
+        }
+        di += 1;
+    }
+    let idx = registry_read_index(registry, &mname);
+    if !registry_index_ok(&idx) {
+        return (false, String::from(""), registry_index_err(&idx));
+    }
+    // Version rules (§5.2): not already published, greater than
+    // the latest published version.
+    let mut latest = manifest_version_new(0, 0, 0);
+    let mut has_latest = false;
+    let mut i = 0;
+    while i < registry_index_count(&idx) {
+        let iv = registry_index_version(&idx, i);
+        if manifest_version_cmp(&iv, &ver) == 0 {
+            return (false, String::from(""), format!("error: package '{}' version {} is already published in registry '{}'; bump the version in ferra.toml", mname, ver_text, registry));
+        }
+        if !has_latest || manifest_version_cmp(&iv, &latest) > 0 {
+            latest = iv;
+            has_latest = true;
+        }
+        i += 1;
+    }
+    if has_latest && manifest_version_cmp(&ver, &latest) <= 0 {
+        let latest_text = manifest_version_to_string(&latest);
+        return (false, String::from(""), format!("error: package '{}' version {} is not greater than the latest published version {}; bump the version in ferra.toml", mname, ver_text, latest_text));
+    }
+    let sum = registry_package_checksum(pkg_dir);
+    if !sum.0 {
+        return (false, String::from(""), format!("{}", sum.1));
+    }
+    if dry_run == 1 {
+        return (true, format!("{}", sum.1), String::from(""));
+    }
+    let dirname = format!("{}-{}", mname, ver_text);
+    let dest = registry_join(registry, &dirname);
+    if registry_file_exists(&dest) || registry_dir_exists(&dest) {
+        return (false, String::from(""), format!("error: package '{}' version {} is already published in registry '{}'; bump the version in ferra.toml", mname, ver_text, registry));
+    }
+    let index_dir = registry_join(registry, "index");
+    match std::fs::create_dir_all(&index_dir) {
+        Ok(()) => {},
+        Err(_e) => {
+            return (false, String::from(""), format!("error: cannot write to registry '{}': cannot create directory", registry));
+        },
+    }
+    let cp = registry_copy_tree(pkg_dir, &dest);
+    if !cp.0 {
+        return (false, String::from(""), cp.1);
+    }
+    // Re-verify the checksum of the published copy: the copy
+    // must hash exactly like the source tree.
+    let copied = registry_package_checksum(&dest);
+    if !copied.0 {
+        return (false, String::from(""), format!("{}", copied.1));
+    }
+    if copied.1 != sum.1 {
+        let rm = registry_remove_tree(&dest);
+        let _ = rm;
+        return (false, String::from(""), format!("error: checksum mismatch while publishing package '{}' {}; the published copy does not match the source tree", mname, ver_text));
+    }
+    // Append the entry and write the index (sorted).
+    let mut major: Vec<i32> = Vec::new();
+    let mut minor: Vec<i32> = Vec::new();
+    let mut patch: Vec<i32> = Vec::new();
+    let mut checksums: Vec<String> = Vec::new();
+    let mut dirnames: Vec<String> = Vec::new();
+    let mut j = 0;
+    while j < registry_index_count(&idx) {
+        let v = registry_index_version(&idx, j);
+        major.push(v.major);
+        minor.push(v.minor);
+        patch.push(v.patch);
+        checksums.push(registry_index_checksum(&idx, j));
+        dirnames.push(registry_index_dirname(&idx, j));
+        j += 1;
+    }
+    major.push(ver.major);
+    minor.push(ver.minor);
+    patch.push(ver.patch);
+    checksums.push(format!("{}", sum.1));
+    dirnames.push(format!("{}", dirname));
+    registry_sort_index_vecs(&mut major, &mut minor, &mut patch, &mut checksums, &mut dirnames);
+    let text = registry_index_text_from(&major, &minor, &patch, &checksums, &dirnames);
+    let index_path = registry_join(&index_dir, &mname);
+    match std::fs::write(&index_path, &text) {
+        Ok(()) => {
+            return (true, sum.1, String::from(""));
+        },
+        Err(_e) => {
+            return (false, String::from(""), format!("error: cannot write to registry '{}': cannot write file", registry));
+        },
+    }
+}
+
+// ---------- incremental-build fingerprints ----------
+
+// Incremental builds (docs/design/V3.4.md §6; mirrors
+// `src/fingerprint.rs`): one fingerprint file per package,
+// under `<target>/.fingerprints/<normalized-name>.fp`,
+// containing one line: `<hex> <compiler-version>
+// <target-triple>`. A build is fresh when every package's
+// fingerprint matches its stored file and every expected
+// output binary exists.
+
+pub fn registry_fingerprints_dir(target_dir: &str) -> String {
+    return registry_join(target_dir, ".fingerprints");
+}
+
+pub fn registry_fingerprint_path(target_dir: &str, normalized_name: &str) -> String {
+    return registry_join(&registry_fingerprints_dir(target_dir), &format!("{}.fp", normalized_name));
+}
+
+pub fn registry_fingerprint_line(hex: &str, compiler_version: &str, target: &str) -> String {
+    return format!("{} {} {}\n", hex, compiler_version, target);
+}
+
+// Is the stored fingerprint for one package current?
+pub fn registry_fingerprint_is_current(target_dir: &str, normalized_name: &str, hex: &str, compiler_version: &str, target: &str) -> bool {
+    let path = registry_fingerprint_path(target_dir, normalized_name);
+    match std::fs::read_to_string(&path) {
+        Ok(c) => {
+            let line = registry_fingerprint_line(hex, compiler_version, target);
+            return format!("{}", c) == line;
+        },
+        Err(_e) => {
+            return false;
+        },
+    }
+}
+
+// Write the fingerprint file for one package (creating
+// `.fingerprints/` as needed). Returns (ok, err); a file that
+// already holds this line is left untouched.
+pub fn registry_write_fingerprint(target_dir: &str, normalized_name: &str, hex: &str, compiler_version: &str, target: &str) -> (bool, String) {
+    let dir = registry_fingerprints_dir(target_dir);
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => {},
+        Err(_e) => {
+            return (false, format!("error: cannot create {}: cannot create directory", dir));
+        },
+    }
+    let path = registry_fingerprint_path(target_dir, normalized_name);
+    let line = registry_fingerprint_line(hex, compiler_version, target);
+    match std::fs::read_to_string(&path) {
+        Ok(c) => {
+            if format!("{}", c) == line {
+                return (true, String::from(""));
+            }
+        },
+        Err(_e) => {},
+    }
+    match std::fs::write(&path, &line) {
+        Ok(()) => {
+            return (true, String::from(""));
+        },
+        Err(_e) => {
+            return (false, format!("error: cannot write {}: cannot write file", path));
+        },
+    }
+}
+
+// Check freshness for a whole build: every (package dir,
+// normalized name) pair must have a current fingerprint, and
+// every expected output binary must exist. Returns the stale
+// package names (empty = fresh). A missing binary invalidates
+// the whole build; the last package (the selected/root
+// package — the list is in graph order) is reported stale.
+pub fn registry_stale_packages(target_dir: &str, dirs: &Vec<String>, norms: &Vec<String>, compiler_version: &str, target: &str, outputs: &Vec<String>) -> Vec<String> {
+    let mut stale: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < dirs.len() {
+        let dir = format!("{}", dirs[i]);
+        let norm = format!("{}", norms[i]);
+        let fp = registry_package_fingerprint(&dir, compiler_version, target);
+        let mut current = false;
+        if fp.0 {
+            // Copy out of the tuple first: `&fp.1` (the address
+            // of a tuple field) miscompiles in the Ferra
+            // compiler, like `&struct.field`.
+            let hex = format!("{}", fp.1);
+            current = registry_fingerprint_is_current(target_dir, &norm, &hex, compiler_version, target);
+        }
+        if !current {
+            stale.push(format!("{}", norm));
+        }
+        i += 1;
+    }
+    if stale.len() == 0 {
+        let mut o = 0;
+        while o < outputs.len() {
+            let out = format!("{}", outputs[o]);
+            if !registry_file_exists(&out) && !registry_dir_exists(&out) {
+                if norms.len() > 0 {
+                    stale.push(format!("{}", norms[norms.len() - 1]));
+                }
+                break;
+            }
+            o += 1;
+        }
+    }
+    return stale;
+}

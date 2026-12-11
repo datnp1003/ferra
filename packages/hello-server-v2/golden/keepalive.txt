@@ -1,0 +1,19 @@
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+access-control-allow-origin: *
+Content-Length: 68
+Connection: keep-alive
+
+<!DOCTYPE html>
+<html>
+<body>
+<h1>hello, ferra</h1>
+</body>
+</html>
+HTTP/1.1 200 OK
+Content-Type: application/json
+access-control-allow-origin: *
+Content-Length: 26
+Connection: keep-alive
+
+{"message":"hello, ferra"}

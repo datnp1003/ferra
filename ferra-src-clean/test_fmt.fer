@@ -135,6 +135,30 @@ fn golden_already_formatted() -> bool {
     return check_golden("already_formatted", input, expected);
 }
 
+fn golden_unary_spacing() -> bool {
+    let input = "fn main() {\n    let a = --5;\n    let b = !!true;\n    let c = ---x;\n    let d = **p;\n    let e = a - -b;\n    let f = & &x;\n}\n";
+    let expected = "fn main() {\n    let a = - -5;\n    let b = ! !true;\n    let c = - - -x;\n    let d = * *p;\n    let e = a - -b;\n    let f = & &x;\n}\n";
+    return check_golden("unary_spacing", input, expected);
+}
+
+fn golden_generic_break() -> bool {
+    let input = "fn f<T: Clone + Send, U: Show>(a: Vec<Vec<i32>>, b: HashMap<String, Vec<i32>>, c: Option<Result<T, String>>) -> Vec<HashMap<String, i32>> {\n    return vec![1, 2, 3];\n}\n\nfn main() {\n    let v = combine(first_function_call(argument_one, argument_two), second_function_call(argument_three, argument_four), third_argument);\n    println!(\"{}\", v);\n}\n";
+    let expected = "fn f<T: Clone + Send, U: Show>(\n    a: Vec<Vec<i32>>,\n    b: HashMap<String, Vec<i32>>,\n    c: Option<Result<T, String>>,\n) -> Vec<HashMap<String, i32>> {\n    return vec![1, 2, 3];\n}\n\nfn main() {\n    let v = combine(\n        first_function_call(argument_one, argument_two),\n        second_function_call(argument_three, argument_four),\n        third_argument,\n    );\n    println!(\"{}\", v);\n}\n";
+    return check_golden("generic_break", input, expected);
+}
+
+fn golden_comment_struct_literal() -> bool {
+    let input = "fn main() {\n    let q = Point {\n        // comment inside struct literal\n        x: 3,\n        y: 4, // trailing comment\n    };\n    let r = Point {\n        // comment\n        x: 3,\n        y: 4,\n    };\n}\n";
+    let expected = "fn main() {\n    let q = Point {\n        // comment inside struct literal\n        x: 3,\n        y: 4, // trailing comment\n    };\n    let r = Point {\n        // comment\n        x: 3,\n        y: 4,\n    };\n}\n";
+    return check_golden("comment_struct_literal", input, expected);
+}
+
+fn golden_v4_syntax() -> bool {
+    let input = "async fn fetch(x:i32)->i32{\n    let y = compute(x).await;\n    return y;\n}\ntrait Counter {\n    type Item;\n    const MAX: i32;\n    fn next(&mut self) -> Option<Self::Item>;\n    fn reset(&mut self) { println!(\"reset\"); }\n    fn label<T>(&self, t: T) -> String;\n}\nfn use_it(c: dyn Counter) -> i32 {\n    return c.next().unwrap_or(0);\n}\nfn make() -> impl Counter {\n    return MyCounter { n: 0 };\n}\nstruct MyCounter { n: i32 }\nimpl Counter for MyCounter {\n    type Item = i32;\n    const MAX: i32 = 10;\n    fn next(&mut self) -> Option<i32> { self.n += 1; return Some(self.n); }\n    fn label<T>(&self, t: T) -> String { return String::from(\"x\"); }\n}\nunsafe fn poke(p: *mut i32, v: i32) {\n    write_volatile(p, v);\n    let x = read_volatile(p);\n    let q = &raw mut *p;\n    asm!(\"mov rax, rbx\", out(\"rax\") r, options(nostack));\n}\nfn main(){\n    let v = block_on(fetch(21));\n    println!(\"{}\",v);\n    let mut a = 5;\n    let p: *mut i32 = &raw mut a;\n    unsafe { poke(p, 42); }\n    let xs = vec![1,2,3,];\n    match xs.len() { 0 => println!(\"empty\"), _ => { println!(\"nonempty\"); }, }\n}\n";
+    let expected = "async fn fetch(x: i32) -> i32 {\n    let y = compute(x).await;\n    return y;\n}\n\ntrait Counter {\n    type Item;\n    const MAX: i32;\n    fn next(&mut self) -> Option<Self::Item>;\n    fn reset(&mut self) {\n        println!(\"reset\");\n    }\n    fn label<T>(&self, t: T) -> String;\n}\n\nfn use_it(c: dyn Counter) -> i32 {\n    return c.next().unwrap_or(0);\n}\n\nfn make() -> impl Counter {\n    return MyCounter { n: 0 };\n}\n\nstruct MyCounter {\n    n: i32,\n}\n\nimpl Counter for MyCounter {\n    type Item = i32;\n    const MAX: i32 = 10;\n    fn next(&mut self) -> Option<i32> {\n        self.n += 1;\n        return Some(self.n);\n    }\n    fn label<T>(&self, t: T) -> String {\n        return String::from(\"x\");\n    }\n}\n\nunsafe fn poke(p: *mut i32, v: i32) {\n    write_volatile(p, v);\n    let x = read_volatile(p);\n    let q = &raw mut *p;\n    asm!(\"mov rax, rbx\", out(\"rax\") r, options(nostack));\n}\n\nfn main() {\n    let v = block_on(fetch(21));\n    println!(\"{}\", v);\n    let mut a = 5;\n    let p: *mut i32 = &raw mut a;\n    unsafe {\n        poke(p, 42);\n    }\n    let xs = vec![1, 2, 3];\n    match xs.len() {\n        0 => println!(\"empty\"),\n        _ => {\n            println!(\"nonempty\");\n        },\n    }\n}\n";
+    return check_golden("v4_syntax", input, expected);
+}
+
 // ---------- hand-written cases (Rust src/fmt.rs unit tests) ----------
 
 fn case_worked_example() -> bool {
@@ -222,6 +246,10 @@ fn case_diff() -> bool {
     if d3 != "--- a.fer\n+++ a.fer\n@@ -0,0 +1 @@\n+a\n" { println!("FAIL diff_empty_old"); ok = false; } else { println!("PASS diff_empty_old"); }
     let d4 = fmt_unified_diff("a.fer", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n", "1\nX\n3\n4\n5\n6\n7\n8\n9\n10\n11\nY\n");
     if !d4.starts_with("--- a.fer\n+++ a.fer\n@@ -1,5 +1,5 @@\n") || !d4.contains("@@ -9,4 +9,4 @@\n") || !d4.contains("-2\n+X\n") || !d4.contains("-12\n+Y\n") { println!("FAIL diff_two_hunks"); ok = false; } else { println!("PASS diff_two_hunks"); }
+    let d5 = fmt_unified_diff("a.fer", "x", "x\n");
+    if d5 != "--- a.fer\n+++ a.fer\n@@ -1 +1 @@\n-x\n\\ No newline at end of file\n+x\n" { println!("FAIL diff_missing_trailing_newline"); ok = false; } else { println!("PASS diff_missing_trailing_newline"); }
+    let d6 = fmt_unified_diff("a.fer", "x\n", "x");
+    if d6 != "--- a.fer\n+++ a.fer\n@@ -1 +1 @@\n-x\n+x\n\\ No newline at end of file\n" { println!("FAIL diff_missing_trailing_newline_rev"); ok = false; } else { println!("PASS diff_missing_trailing_newline_rev"); }
     return ok;
 }
 
@@ -356,6 +384,10 @@ fn main() -> i32 {
     if golden_structs_enums() { passed += 1; } else { failed += 1; }
     if golden_no_reformat() { passed += 1; } else { failed += 1; }
     if golden_already_formatted() { passed += 1; } else { failed += 1; }
+    if golden_unary_spacing() { passed += 1; } else { failed += 1; }
+    if golden_generic_break() { passed += 1; } else { failed += 1; }
+    if golden_comment_struct_literal() { passed += 1; } else { failed += 1; }
+    if golden_v4_syntax() { passed += 1; } else { failed += 1; }
     }
     if only == "" || only == "hand" {
         println!("== hand ==");
