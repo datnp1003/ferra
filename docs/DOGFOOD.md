@@ -440,3 +440,34 @@ binary runs. Nothing else bit: no new limitation was found by
 this port. (The one known v2.0 limitation that did *not* bite
 here: cross-package inherent methods on builtin targets are
 not callable — `wc` uses free functions, so it never met it.)
+
+## 15. (High) Pushing to a Vec field of a struct does not persist (v4.3 GUI toolkit, 2026-12-11)
+
+Hit writing `packages/ui` (the v4.3 GUI toolkit arena). Direct
+push to a struct's Vec field loses the header update, owned or
+behind `&mut`:
+
+```ferra
+struct S { v: Vec<i32>, n: i32 }
+fn add(s: &mut S, x: i32) { s.v.push(x); s.n = x; }
+// after add(&mut s, 7): s.v.len() is still 0, s.n is 7.
+// A later s.v.push(9) on the owned struct segfaults.
+```
+
+Index assignment into a Vec field (`s.v[i] = x`, `fb.px[i] = c`)
+works, and routing the push through a `&mut Vec<T>` parameter
+persists correctly:
+
+```ferra
+fn push_col(v: &mut Vec<i32>, x: i32) { v.push(x); }
+push_col(&mut s.v, 3); // persists
+```
+
+This is why `packages/json` builds its arena columns as locals
+and only assigns them into the struct wholesale at the end. The
+toolkit routes every arena push through `ui_push_i32(&mut
+ui.kinds, kind)`-style helpers. Related, same session: a
+`&[u8]` parameter can be forwarded to a helper at most once
+(slices move), so `png_decode` copies its input into an owned
+`Vec<u8>` first. A compiler fix for the field-push header
+write-back is future work; the workaround is complete.

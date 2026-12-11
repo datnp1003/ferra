@@ -1,4 +1,4 @@
-# Ferra Language Specification — v4.1
+# Ferra Language Specification — v4.5.0
 > Name confirmed on 2026-12-08: **Ferra** (from *ferrum* = iron, evoking Rust without colliding). Rejected alternative: ByteLang (BL).
 > Goal: a compiler that compiles **straight to x86-64 machine code, as a Linux ELF executable**, and is **memory-safe like Rust** — no GC, no null, no use-after-free, no data race in safe code.
 > v2.1 (2026-12-10): version bump only — no language changes; the tree moved to 2.1.0 development after the v2.0.0 release prep (to be tagged at 37189d2).
@@ -6,7 +6,12 @@
 > v3.1.0 (2026-12-10): freestanding mode, raw pointers, inline asm, `volatile` — see docs/design/V3.1.md. Released 2026-12-10 (docs/releases/RELEASE-v3.1.0.md).
 > v3.2.0 (2026-12-10): concurrency complete — atomics (`std::sync::atomic`), `std::thread::sleep` / `yield_now`, scoped threads (`std::thread::scope`), channel `try_send` / `try_recv` / `select` / unbounded channels, `Mutex::try_lock` + poisoning rule (poisoned state currently unreachable — see §8.5), futex-based blocking Mutex (no more spinning under contention); `std::net` ported to the Ferra-written compiler (TCP only; UDP remains). See docs/design/V3.2.md and docs/self-hosting/PORT-V3.2.md. Send-on-closed (Q7/B8) still open pending Dat's decision.
 > v3.3.0 (2026-12-10): verification & distribution — no language changes. Intel macOS `ferra_argc` bug fixed (B1: the Mach-O writer used a 48-byte writable-quad tail for seven quads, so `ferra_argc` pointed into read-only `__const`; now 56 bytes, `__data` 64 bytes, with a regression test); verification report (`docs/VERIFICATION.md` — per-target execution record and Dat's manual steps for real-Intel-Mac, real-Apple-Silicon, real-Windows, `install.ps1`, real VS Code); benchmark pack re-run (`docs/BENCHMARK.md`); LSP harness + bench pack stale-version fixes. B3/B5/B6 still open (real-hardware execution, UDP `send_to`, Windows/VS Code).
-> v3.4.0 (2026-12-10, not yet released): packages that scale — registry dependencies (versioned deps resolved from a local file-based registry, checksum verified, exact version in `ferra.lock`) and git dependencies (git URL + `rev`/`tag`/`branch`), `ferra publish` (version rules, `ferra.toml` validation, `--dry-run`), `ferra clean` (removes `target/` and cached builds), incremental builds (fingerprint = source hash + compiler version; unchanged packages are a no-op — second build prints `fresh <path>`), caching under `~/.ferra/` (offline use from a populated cache via `--offline`), `std::fs::remove_file` / `remove_dir`. `[features]` deferred to v4.x (no `#[cfg(feature)]` mechanism yet). See docs/design/V3.4.md and docs/self-hosting/PORT-V3.4.md. B3/B5/B6 still open.
+> v3.4.0 (2026-12-10, not yet released): packages that scale — registry dependencies (versioned deps resolved from a local file-based registry, checksum verified, exact version in `ferra.lock`) and git dependencies (git URL + `rev`/`tag`/`branch`), `ferra publish` (version rules, `ferra.toml` validation, `--dry-run`), `ferra clean` (removes `target/` and cached builds), incremental builds (fingerprint = source hash + compiler version; unchanged packages are a no-op — second build prints `fresh <path>`), caching under `~/.ferra/` (offline use from a populated cache via `--offline`), `std::fs::remove_file` / `remove_dir`. `[features]` deferred to v4.x (no `#[cfg(feature)]` mechanism yet; implemented later as the v4.3.1 follow-up). See docs/design/V3.4.md and docs/self-hosting/PORT-V3.4.md. B3/B5/B6 still open.
+> v4.5.0 (2026-12-11, not yet released): unit tests — `#[test]` attribute on free functions, `ferra test` (package library+binary targets and modules, single-file mode, name-substring filter, `-p`/`--workspace`, v4.3.1 feature flags; each test compiled into its own harness and run in its own process, captured output shown for failures, exit 1 on failure/compile error, 2 on usage error), `assert!`/`assert_eq!` macros (usable in any function; operands evaluated once and borrowed; left/right shown for the types `==` supports in codegen), tests excluded from normal `build`/`run`/`check` (`ferra test` is the checker for tests; the LSP checks them), and the minimal Linux-only `std::process::run_capture` builtin the Ferra-written driver uses to execute harnesses. No `#[should_panic]`/`#[ignore]`/`#[cfg(test)]`, no `tests/` directory, no parallel runner/timeouts/JSON output. See §8.3, docs/design/V4.5.md, docs/self-hosting/PORT-V4.5.md, docs/releases/RELEASE-v4.5.0.md.
+> v4.4.0 (2026-12-11, not yet released): post-quantum crypto in `packages/crypto/` (version 0.2.0, called as `crypto::…`; no `std::crypto` builtin) — SHA3-256/512 + SHAKE128/256 (FIPS 202), ML-KEM-768 (FIPS 203; ek 1184 / dk 2400 / c 1088 / K 32, seeded internal APIs, implicit rejection), ML-DSA-65 (FIPS 204; pk 1952 / sk 4032 / sig 3309, hedged + deterministic signing with context, internal sign/verify), hybrid X25519+ML-KEM-768 combiner API (client share 1216, server share 1120, combined secret 64; TLS negotiation is a follow-up, not included). NIST ACVP vsId 42 KAT subset + PQClean interop (both directions) verified; constant-time contract and limits in docs/design/V4.4.md §6. No language/compiler changes. See docs/design/V4.4.md, docs/self-hosting/PORT-V4.4.md, docs/releases/RELEASE-v4.4.0.md.
+> v4.3.1 (2026-12-11, not yet released): `[features]` in `ferra.toml` (the v3.4 follow-up Dat decided on 2026-12-11) — Cargo-style optional features with `default = [...]`, feature-to-feature enablement, optional dependencies enabled only via `dep:<name>` (no implicit features), strong (`dep/feature`) and weak (`dep?/feature`) references, dependent-side `features = [...]` / `default-features = false`, feature unification across the dependency graph, `#[cfg(feature = "...")]` item/module gating (`not`/`all`/`any`), `--features` / `--no-default-features` / `--all-features` CLI flags, feature selection recorded in `ferra.lock` and mixed into the incremental fingerprint. Implemented in both compilers; see docs/design/V4.3.1.md and docs/self-hosting/PORT-V4.3.1.md.
+> v4.3.0 (2026-12-11, not yet released): GUI toolkit package (`packages/ui/`, version 0.1.0) — software framebuffer and drawing primitives, 8×8 bitmap text, PNG decoding (including DEFLATE inflate), file-based themes/icons, widget arena (button, text input, window, menu, list, scroll view), row/column layout, and a desktop shell (taskbar/dock, launcher, window management); demo in `packages/ui-demo/`. No language or compiler changes. The FerOS display-server protocol v0.1 is specified in docs/design/V4.3.md, but FerOS has no display server or framebuffer driver yet, so the QEMU desktop gate remains blocked and is not claimed. See docs/design/V4.3.md and docs/self-hosting/PORT-V4.3.md.
+> v4.2.0 (2026-12-11, not yet released): standard library for servers — DNS + IPv6 in `std::net` (shutdown, try_clone, timeouts, non-blocking, local_addr), regex (`std::regex`, Thompson NFA + Pike VM, linear-time, no backtracking), full JSON (nested objects/arrays, numbers, escaping, builder), crypto (`packages/crypto`, called `crypto::`: SHA-256/384/512, HMAC/HKDF, AES-GCM, ChaCha20-Poly1305, X25519, P-256/P-384/P-521 ECDHE + ECDSA, RSA bignum/PKCS1-v1_5/PSS), TLS 1.3 from scratch in Ferra (3 cipher suites, X25519 + secp256r1/secp384r1/secp521r1 ECDHE, ECDSA P-256/P-384/P-521, RSA certs, chain verification), HTTP library v2 (keep-alive, chunked, static files, router with path parameters, middleware). See docs/design/V4.2.md and docs/self-hosting/PORT-V4.2.md. Still missing (full TLS 1.3 gate): Ed25519, X448, PSK/resumption/tickets/0-RTT, client certificates, ALPN, HelloRetryRequest, KeyUpdate. B3/B5/B6/B8 still open; v3.2.0/v3.3.0/v3.4.0/v4.0.0/v4.1.0 still unpublished — Dat decides the publish order.
 > v4.1.0 (2026-12-11, not yet released): tooling that understands code — LSP `textDocument/references`, `rename` (with `prepareRename`), `signatureHelp`, document symbols, workspace symbols, semantic tokens, `completionItem/resolve`, incremental sync (replacing full sync); formatter edge cases F1–F6 (unary spacing, generic break, comment struct literal, `--diff` trailing newline, v3.1/v4.0 syntax golden, `unsafe fn` blank line); VS Code extension repackaged at 4.1.0. No language changes. See docs/design/V4.1.md. B3/B5/B6/B8 still open; v3.2.0/v3.3.0/v3.4.0/v4.0.0 still unpublished — Dat decides the publish order.
 > v4.0.0 (2026-12-11, not yet released): a more expressive language — `async fn` / `.await` with `std::future::block_on` (eager thread-backed futures built on the v3.2 thread primitives, one OS thread per live future; no state-machine executor yet), `dyn Trait` trait objects (vtable dispatch, bare `dyn Trait` only, object-safety rules in the type checker), `impl Trait` return types (opaque, one concrete type), associated types and associated constants in traits (`type Item;` / `const N: i32;`, no defaults), default trait method bodies (checked per inheriting impl), generic trait methods, and `std::sync::Condvar` (`new` / `wait` / `notify_one` / `notify_all`, Mesa semantics). See docs/design/V4.0.md and docs/self-hosting/PORT-V4.0.md. B3/B5/B6/B8 still open; v3.2.0/v3.3.0/v3.4.0 still unpublished — Dat decides the publish order.
 > v2.0 (2026-12-09): package manager — `ferra.toml` manifests, path dependencies, `ferra.lock` lockfile, workspaces, per-package name mangling (`__ferra__{pkg}__{module}__{item}`), qualified paths `pkg::item`, `ferra new` / `init` / `add`, project-mode `build` / `run` / `check` (§8.1 and docs/design/V2.0.md). Single-file mode is unchanged and unmangled. Formatter (`ferra fmt`, idempotent, 4-space indent, K&R braces) and language server (`ferra lsp`: diagnostics, hover, go-to-definition, completion with snippets — see docs/design/LSP-FMT.md).
@@ -396,7 +401,7 @@ fn main() {
 
 Full design: `docs/design/V2.0.md`. A **package** is a directory with a `ferra.toml` manifest and `src/` sources: a binary package has `src/main.fer` (or `src/bin/<name>.fer` for `[[bin]]` targets), a library package has a `[lib]` section and `src/lib.fer`. A **workspace** is a root manifest with `[workspace] members = [...]` (globs with single-segment `*`), optionally also a root package.
 
-**Manifest (`ferra.toml`).** Hand-written TOML subset; sections `[package]` (`name`, `version` semver `MAJOR.MINOR.PATCH`, `edition`), `[dependencies]` (path dependencies: `name = { path = "../text-utils", version = "^0.1.0" }`; registry dependencies: `name = { version = "^0.2.0" }` or `name = { version = "^0.2.0", registry = "<path-or-file://-URL>" }`; git dependencies: `name = { git = "<url>", tag = "v0.2.0" }` — `rev` for a pinned commit, `tag` or `branch` for a moving ref; exactly one source kind per entry), `[lib]`, `[[bin]]`, `[workspace]`. Package names are lowercase `a-z0-9` with `-`/`_` separators (`text-utils` and `text_utils` normalize to the same package); `std` is reserved. A version requirement is `^x.y.z` (caret), `=x.y.z` (exact), or absent (any version). A bare `version` is a registry dependency; `version` may also accompany `path` or `git` as a requirement on the resolved version. The default registry is `<ferra-home>/registry` (a local file-based registry: `<registry>/index/<name>` with lines `<version> <checksum> <dirname>`, package trees `<name>-<version>/`); `http(s)://` registry URLs are an error (remote registries are not supported yet). Git dependencies are cloned with the `git` CLI into `<ferra-home>/git/<fnv16(url@ref)>/` (`rev` is never re-fetched; `tag`/`branch` are re-fetched on non-offline builds). `[features]` is not a section (deferred to v4.x — unknown-section error). `ferra` (compiler version) and `edition` compatibility are checked at resolution time.
+**Manifest (`ferra.toml`).** Hand-written TOML subset; sections `[package]` (`name`, `version` semver `MAJOR.MINOR.PATCH`, `edition`), `[dependencies]` (path dependencies: `name = { path = "../text-utils", version = "^0.1.0" }`; registry dependencies: `name = { version = "^0.2.0" }` or `name = { version = "^0.2.0", registry = "<path-or-file://-URL>" }`; git dependencies: `name = { git = "<url>", tag = "v0.2.0" }` — `rev` for a pinned commit, `tag` or `branch` for a moving ref; exactly one source kind per entry), `[lib]`, `[[bin]]`, `[workspace]`. Package names are lowercase `a-z0-9` with `-`/`_` separators (`text-utils` and `text_utils` normalize to the same package); `std` is reserved. A version requirement is `^x.y.z` (caret), `=x.y.z` (exact), or absent (any version). A bare `version` is a registry dependency; `version` may also accompany `path` or `git` as a requirement on the resolved version. The default registry is `<ferra-home>/registry` (a local file-based registry: `<registry>/index/<name>` with lines `<version> <checksum> <dirname>`, package trees `<name>-<version>/`); `http(s)://` registry URLs are an error (remote registries are not supported yet). Git dependencies are cloned with the `git` CLI into `<ferra-home>/git/<fnv16(url@ref)>/` (`rev` is never re-fetched; `tag`/`branch` are re-fetched on non-offline builds). `[features]` declares optional features (v4.3.1): `default = [...]` plus named features whose entries enable other features, optional dependencies (`dep:<name>` — the only way an `optional = true` dependency is resolved; there are no implicit features), or dependency features (`dep/feature`, weak `dep?/feature`); dependents request features with `features = [...]` and may opt out of defaults with `default-features = false`; enabled features unify (union) across the graph, are recorded in `ferra.lock`, and gate items/modules with `#[cfg(feature = "...")]` (also `not(...)` / `all(...)` / `any(...)`); `--features` / `--no-default-features` / `--all-features` select root features. Unknown features are errors, never ignored. See docs/design/V4.3.1.md. `ferra` (compiler version) and `edition` compatibility are checked at resolution time.
 
 **Resolution and lockfile.** Dependencies resolve to exactly one version per package (single-version rule); conflicting requirements, cycles, same-name-different-paths, duplicate normalized names, and self-dependencies are errors. Registry dependencies resolve from the registry index (highest version satisfying the requirement); git dependencies resolve from the cached checkout (the checkout's manifest must name the declared package). The resolved graph is recorded in `ferra.lock` (format version 1, sorted, one entry per package with `source = "path+..."` relative to the lockfile directory, `source = "registry+<name>@<version>"` for registry deps, `source = "git+<url>@<ref>"` for git deps, and an optional `checksum = "<hex>"` line for registry/git entries — the FNV-1a 64-bit tree checksum, integrity only, not cryptographic). `ferra build --locked` fails instead of updating a missing or out-of-date lockfile, and compares the checksum when both sides have one.
 
@@ -404,7 +409,7 @@ Full design: `docs/design/V2.0.md`. A **package** is a directory with a `ferra.t
 
 **CLI.** `ferra new <name> [--lib]` / `ferra init [--lib]` scaffold a package (`ferra.toml`, `src/main.fer` or `src/lib.fer`, `.gitignore` with `/target`); `ferra add <name> --path <dir> [--version <req>]` adds a path dependency (textual insertion, rest of the file byte-preserved); `ferra add <name> --version <req> [--registry <spec>]` adds a registry dependency (verifies it resolves, prints a note with the resolved version); `ferra add <name> --git <url> [--rev <rev> | --tag <tag> | --branch <branch>]` adds a git dependency (verifies with `git ls-remote` unless `--offline`). `ferra publish [--manifest-path <path>] [--registry <spec>] [--token <token>] [--dry-run]` publishes a package to a registry (no path dependencies; no branch git dependencies — pin `rev`/`tag`; the version must not already exist and must exceed the latest published version; `--dry-run` prints `would publish … (checksum <hex>)` and writes nothing). `ferra clean [--cache] [--ferra-home <dir>]` removes `target/` (prints `removed <path>`), `--cache` also removes `<ferra-home>/cache`; prints `nothing to clean` when there is nothing. Project mode: `ferra build` / `run` / `check` with no `.fer` argument walk up from the current directory looking for `ferra.toml`; `--manifest-path` points at a manifest file, `-p <package>` selects a workspace member, `--workspace` builds/checks every member, `--locked` verifies the lockfile, `--bin <name>` selects one binary, `--offline` resolves registry/git dependencies from the populated cache only, `--registry <url>` overrides the default registry, `--ferra-home <dir>` sets the per-user Ferra directory (default `$FERRA_HOME` else `$HOME/.ferra`; the Ferra-written compiler defaults to `./.ferra` under the cwd), `--target windows-x86_64` cross-compiles. Binaries go to `target/<name>` (`.exe` on Windows) next to the discovered manifest. Incremental builds (v3.4): a fingerprint file `<target>/.fingerprints/<normalized-name>.fp` (one line `<hex> <compiler-version> <target-triple>`, FNV-1a over the source set `ferra.toml` + `*.fer` mixed with the compiler version and target) decides staleness per package; a build whose every package is current and whose binaries all exist prints `fresh <path>` per binary and skips compilation entirely, otherwise it prints `stale: <names>` and builds, then writes fingerprints. `ferra build foo.fer` remains single-file mode: unchanged v1.3 behaviour, no manifest lookup, no mangling.
 
-**Not in v2.0:** version ranges beyond caret/exact, `[dev-dependencies]` / `[build-dependencies]`, features, build scripts (a package cannot run code at build time — deliberate, for security), or loading projects in the Ferra-written compiler — that port is done (P0–P8, verified 2026-12-09: the Ferra-written compiler loads v2.0 projects, port-stage2 vs port-stage3 byte-identical; see docs/self-hosting/PORT-V2.0.md). Registry/git dependencies, `ferra publish`, `ferra clean`, and incremental builds landed in v3.4 (see above and docs/design/V3.4.md); `[features]` is deferred to v4.x.
+**Not in v2.0:** version ranges beyond caret/exact, `[dev-dependencies]` / `[build-dependencies]`, features, build scripts (a package cannot run code at build time — deliberate, for security), or loading projects in the Ferra-written compiler — that port is done (P0–P8, verified 2026-12-09: the Ferra-written compiler loads v2.0 projects, port-stage2 vs port-stage3 byte-identical; see docs/self-hosting/PORT-V2.0.md). Registry/git dependencies, `ferra publish`, `ferra clean`, and incremental builds landed in v3.4 (see above and docs/design/V3.4.md); `[features]` landed in v4.3.1 (docs/design/V4.3.1.md).
 - v1 stdlib (implemented as compiler builtins / runtime helpers, not Ferra source):
   - `println!`, `print!`, `eprintln!`, `eprint!` (v1.1: the `e` variants print to stderr), `panic!`
   - `format!` (B0b, see below)
@@ -600,6 +605,105 @@ Full design: `docs/design/V2.0.md`. A **package** is a directory with a `ferra.t
   `format!`, `String` / `Vec` / `Box`, traits and generics stay
   available. Full design: docs/design/V3.1.md §1, §6.
 
+### 8.3. Unit tests (v4.5)
+
+Full design: `docs/design/V4.5.md`. A **test** is a free function
+marked `#[test]` (exact spelling, no arguments; may sit in any
+order with `#[cfg(feature = "...")]` before `pub`). It must be
+parameterless, unit-returning (`-> ()` or no return type),
+non-generic, and neither `async` nor `unsafe`; `#[test]` on any
+other item kind (struct/enum/const/impl/trait/mod, methods) is a
+parse error, as are duplicate `#[test]`, `#[test(...)]`, unknown
+attributes, a same-file name collision involving a test (except a
+`#[test] fn main()` beside a normal `fn main`), and any function
+name starting with the reserved prefix `__ferra_test__`.
+
+`ferra test` discovers tests in a package (library target first,
+then every binary target, including their `mod` trees after cfg
+filtering; dependency-package tests never run; `--bin <name>`
+restricts to that binary; `-p`/`--workspace`, `--manifest-path`,
+`--locked`, `--offline`, `--registry`, `--ferra-home` and the
+feature flags `--features`/`--no-default-features`/
+`--all-features` behave as for `build`/`check`) or in one file
+(`ferra test <file.fer> [filter]`, `--features` is the cfg enabled
+set). The optional filter is a substring of the display name
+(`adds`, `util::adds`, `pkg::util::adds`); non-matching tests are
+counted as filtered out and are not run, but the whole target
+must still compile. The whole target is checked with tests
+included first; then each selected test is compiled into its own
+harness binary (normal `main` and other tests removed, the test
+renamed to `main`) and run sequentially in its own process with
+stdout+stderr captured merged. The report is deterministic:
+
+```console
+running 2 tests in target `app`
+test adds ... ok
+test fails ... FAILED
+
+failures:
+---- fails ----
+assertion failed: left == right
+  left: 1
+ right: 2
+
+test result: FAILED. 1 passed; 1 failed; 0 filtered out
+```
+
+Exit codes: 0 when every selected test passes (including zero
+tests), 1 on any test failure or compile error, 2 on usage error
+(including a non-Linux target or freestanding package; harnesses
+execute on the host, so `ferra test` is Linux x86-64 only).
+Signal deaths report `128 + signal` and an `exit code:` line
+unless the code is 101 (panic/assert). There is no timeout, no
+parallelism, and no structured output in v4.5.
+
+**Exclusion.** `#[test]` functions are excluded from normal
+`build`/`run`/`check` — not type-checked, not in the binary, not
+callable from normal code, helpers, or other tests. `ferra test`
+is the checker for tests; `ferra fmt` preserves them; the LSP
+includes them for diagnostics and document/workspace symbols
+(under their source name) but completion never offers them;
+`ferra publish` ships sources as-is. Helpers are ordinary
+functions (no attribute; there is no `#[cfg(test)]` — `test` is
+not a cfg predicate), callable from tests and included in normal
+builds even if only tests use them.
+
+**Assertions.** `assert!(cond)` and `assert!(cond, "fmt", args...)`
+evaluate `cond: bool` once; the message (a string-literal format
+with `{}` placeholders, like `panic!`) is evaluated only on
+failure, which panics with `assertion failed` /
+`assertion failed: <message>` (exit 101).
+`assert_eq!(left, right[, "fmt", args...])` evaluates each operand
+once, left first, borrowing both; comparability is exactly the
+`==` rule (including `String`/`&str` in either order) and codegen
+supports integers, `bool`, `char`, `f32`/`f64`, `String`, `&str`
+— aggregates (Vec, arrays, slices, structs, enums, tuples,
+Option/Result, Box) are rejected like `==`. Failure prints
+`assertion failed: left == right` (plus `: <message>` when given)
+and the `left:`/`right:` values with `println!` `{}` rules. Both
+macros return `()`, work in any function and in freestanding mode
+(freestanding `assert_eq!` records/halts with the template only,
+without values), and carry no file/line in v4.5 (expressions have
+no span; the test name is the location).
+
+**`std::process::run_capture(path, arg, capture) -> i32`**
+(Linux x86-64 only) forks and execs `path` with argv
+`[path, arg]`, inherited environment, stdout+stderr merged into
+the capture file (created/truncated, mode 0644), waits, and
+returns the child exit code, `128 + signal`, `-1` when the
+capture open/fork/wait fails, or 127 when exec fails. Arguments
+are borrowed (`&str` or `String`). It is a compile error in
+freestanding mode and on Windows/macOS targets. It is deliberately
+minimal — one path, one argument, capture to a file; there is no
+general process API in v4.5, and `ferra run` behaviour is
+unchanged.
+
+Not in v4.5: `#[should_panic]`, `#[ignore]`, `#[bench]`,
+`#[cfg(test)]`, async/parameterized tests, fixtures, doctests,
+coverage, benchmarks, a `tests/` integration directory,
+dependency-package tests, parallel execution, timeouts,
+JUnit/JSON output.
+
 ### Diagnostics — codegen error locations (B0c)
 
 - Errors from the codegen stage (IR lowering) now carry the source
@@ -794,7 +898,8 @@ source hash + compiler version; unchanged packages are a no-op),
 caching under `~/.ferra/` with `--offline` use from a populated
 cache; `std::fs::remove_file` / `remove_dir` (new language
 addition, so the Ferra-written compiler can implement `ferra
-clean`). `[features]` deferred to v4.x. Ported to the
+clean`). `[features]` deferred to v4.x (implemented as the v4.3.1
+follow-up, docs/design/V4.3.1.md). Ported to the
 Ferra-written compiler and verified 2026-12-10
 (docs/self-hosting/PORT-V3.4.md): re-bootstrap stage-2 vs
 stage-3 byte-identical (see docs/releases/RELEASE-v3.4.0.md

@@ -985,6 +985,46 @@ def test_robustness(cmd, fx):
     check("robust.exit0", code == 0)
 
 
+
+def test_unit_tests(cmd, fx):
+    # v4.5: #[test] functions are included for diagnostics and
+    # document symbols under their source name, but completion
+    # must not offer them (not callable).
+    src = open(os.path.join(fx, "test-attr.fer")).read()
+    uri = uri_of(os.path.join(fx, "test-attr.fer"))
+    s = Session(cmd)
+    s.initialize(uri_of(fx))
+    s.did_open(uri, src)
+    notif = s.expect_diagnostics_for(uri)
+    diags = Session.diagnostics_of(notif)
+    check("unittest.no-diags", diags == [], str(diags))
+    resp = s.document_symbols(2, uri)
+    syms = resp.get("result") or []
+    names = [sy["name"] for sy in syms]
+    check("unittest.docsym", names == ["add", "adds", "main"], str(names))
+    detail = hover_text(s.hover(3, uri, 5, 4))
+    check("unittest.hover", detail is not None and "fn adds" in detail
+          and "__ferra_test__" not in detail, str(detail))
+    with_blank = src.replace('    println!("{}", add(1, 2));\n}',
+                             '    println!("{}", add(1, 2));\n    \n}')
+    s.did_change(uri, 2, with_blank)
+    s.expect_diagnostics_for(uri)
+    items = completion_items(s.completion(4, uri, 11, 4))
+    check("unittest.completion-has-add",
+          find_label(items, "add") is not None,
+          str([it[0] for it in items]))
+    check("unittest.completion-excludes-test",
+          find_label(items, "adds") is None
+          and all("__ferra_test__" not in it[0] for it in items),
+          str([it[0] for it in items]))
+    broken = src.replace("assert_eq!(add(2, 3), 5);",
+                         "assert_eq!(add(2, 3), \"five\");")
+    s.did_change(uri, 3, broken)
+    notif = s.expect_diagnostics_for(uri)
+    diags = Session.diagnostics_of(notif)
+    check("unittest.broken-test-diagnosed", len(diags) > 0, str(diags))
+    check("unittest.exit0", s.shutdown_and_exit() == 0)
+
 def test_no_arguments(cmd, fx):
     p = subprocess.run(cmd + ["--bogus"], capture_output=True, timeout=10)
     check("no-args.exit2", p.returncode == 2, str(p.returncode))
@@ -1020,6 +1060,7 @@ def main():
     test_signature_help(cmd, fx)
     test_incremental_sync(cmd, fx)
     test_robustness(cmd, fx)
+    test_unit_tests(cmd, fx)
     test_no_arguments(cmd, fx)
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAILURES:

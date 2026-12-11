@@ -1,7 +1,7 @@
 # Ferra — Project Plan
 
 Living plan for the Ferra programming language. All docs in English.
-Updated: 2026-12-11. Current version: **4.1.0** (SPEC v4.1).
+Updated: 2026-12-11. Current version: **4.5.0** (SPEC v4.5.0).
 v3.1.0 was released 2026-12-10 (freestanding mode, raw pointers,
 inline asm, `volatile`); v3.2.0 adds concurrency complete
 (atomics, `sleep`/`yield_now`, scoped threads, channel
@@ -18,6 +18,78 @@ simplified borrow checker, no null, no raw pointers in safe code.
 Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
 ## Verified state (2026-12-11)
+
+- **v4.5.0 unit tests implemented in both compilers + verified
+  locally (2026-12-11, not yet pushed/tagged/released):**
+  `#[test]` attribute, `ferra test` (package lib+bin targets and
+  modules, single-file, substring filter, `-p`/`--workspace`,
+  feature flags; per-test harness process, captured output,
+  exit 0/1/2), `assert!`/`assert_eq!`, tests excluded from
+  normal build/run/check (LSP checks them, completion excludes
+  them), `std::process::run_capture` Linux-only builtin.
+  Design: `docs/design/V4.5.md`; port:
+  `docs/self-hosting/PORT-V4.5.md`. Measured: `cargo test
+  --release` 617 (534 unit + 83 integration), port e2e 175/175,
+  LSP 144/144 under port-stage3, re-bootstrap byte-identical
+  5,557,145 bytes SHA-256 `32bf7c4b…`, release binary 6,098,080
+  bytes SHA-256 `21f774ed…`. Release prep/numbers:
+  `docs/releases/RELEASE-v4.5.0.md`. Next: Dat decides publish
+  order / hybrid TLS negotiation timing.
+
+- **v4.4.0 post-quantum crypto implemented + port-verified
+  locally (2026-12-11, not yet pushed/tagged/released):**
+  `packages/crypto` 0.2.0 (no `std::crypto` builtin) —
+  SHA3-256/512 + SHAKE128/256, ML-KEM-768 only (ek 1184 /
+  dk 2400 / c 1088 / K 32, implicit rejection), ML-DSA-65
+  only (pk 1952 / sk 4032 / sig 3309, hedged + deterministic,
+  context, internal variants), hybrid X25519+ML-KEM combiner
+  API (TLS negotiation is the follow-up, not claimed).
+  Design: `docs/design/V4.4.md`; port:
+  `docs/self-hosting/PORT-V4.4.md`. Measured: `cargo test
+  --release -- --test-threads=1` 611 (528 unit + 83
+  integration), ACVP vsId 42 KAT subset + 51-check PQC
+  fixture and 39-check SHA3 fixture (direct, `--emit-asm`,
+  port-stage3), PQClean interop both directions
+  (`tools/pqc_interop.py`), LSP 137/137, port e2e 150/150
+  (pre-bump), re-bootstrap byte-identical 5,401,152 bytes
+  SHA-256 `3105fe91…`, release binary 6,012,576 bytes
+  SHA-256 `1cce8f00…`. Release prep/numbers:
+  `docs/releases/RELEASE-v4.4.0.md`. Next: hybrid TLS 1.3
+  negotiation follow-up (Dat to decide timing).
+
+- **v4.3.1 `[features]` implemented + ported + verified locally
+  (2026-12-11, not yet pushed/tagged/released):** the v3.4
+  follow-up Dat decided on 2026-12-11 (ROADMAP §13 item 3),
+  done before v4.4 PQC. Cargo-style `[features]` with
+  `default = [...]`, optional dependencies enabled only via
+  `dep:<name>` (no implicit features), strong/weak dependency
+  feature references, dependent-side `features = [...]` /
+  `default-features = false`, feature unification (union,
+  fixpoint resolver), `#[cfg(feature = "...")]` item/module
+  gating (`not`/`all`/`any`; unknown features are errors),
+  `--features` / `--no-default-features` / `--all-features`,
+  `ferra add --features/--no-default-features/--optional`,
+  feature selection in `ferra.lock` + incremental fingerprint.
+  Design: `docs/design/V4.3.1.md`; port:
+  `docs/self-hosting/PORT-V4.3.1.md`. Measured: `cargo test`
+  607 (528 unit + 79 integration), e2e harness 150/150 and LSP
+  137/137 under port-stage3, re-bootstrap stage-2 == stage-3
+  byte-identical 5,401,152 bytes. Release prep/numbers:
+  `docs/releases/RELEASE-v4.3.1.md`.
+
+- **v4.3.0 GUI toolkit implemented + verified locally (2026-12-11,
+  not yet released):** `packages/ui/` 0.1.0 (framebuffer/primitives,
+  8×8 bitmap font, PNG decoder with DEFLATE inflate, file themes +
+  generated icons, widget arena, layout, desktop shell) and
+  `packages/ui-demo/`. Pixel-exact fixtures pass in `tests/ui_e2e.rs`
+  (9/9, including local-registry publish + version dependency and
+  fmt) and under port-stage3 (`check_port_ui.sh` 5/5). No compiler
+  changes were needed; the Vec-field-push limitation is DOGFOOD
+  item 15. **QEMU desktop gate blocked, not claimed:** FerOS F8 is
+  done, but display server + GPU framebuffer driver do not exist
+  (M10 design-only); protocol v0.1 and missing FerOS pieces are in
+  `docs/design/V4.3.md` §0.1/§1. Release prep/numbers:
+  `docs/releases/RELEASE-v4.3.0.md`.
 
 - **v3.0.0 released 2026-12-10** (`docs/releases/RELEASE-v3.0.0.md`): Docker
   rust:latest on a fresh clone, `cargo test` 431/431 (415 + 7 + 9), all gates
@@ -56,7 +128,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   header, asm-path `load_addr`, stack-array layout, `as`
   precedence, contextual `&raw`, asm whitelist subset).
   docs/SPEC.md is v3.2.
-- `ferra --version`: `ferra 4.1.0`
+- `ferra --version`: `ferra 4.3.1`
 - HTTP library + example server (docs/design/NET.md §2 + §3, 2026-12-10,
   released in v3.0.0): Ferra package `packages/http/` — `Request` /
   `Response` structs (`HashMap<String, String>` headers,

@@ -2282,6 +2282,19 @@ pub fn expand_program(p: &Program) -> Program {
         pkg_dep_names2.push(format!("{}", p.pkg_dep_names[v2g]));
         v2g += 1;
     }
+    // v4.3.1: carry disabled optional deps through expansion.
+    let mut pkg_disabled_pkgs2: Vec<String> = Vec::new();
+    let mut v2h = 0;
+    while v2h < p.pkg_disabled_pkgs.len() {
+        pkg_disabled_pkgs2.push(format!("{}", p.pkg_disabled_pkgs[v2h]));
+        v2h += 1;
+    }
+    let mut pkg_disabled_names2: Vec<String> = Vec::new();
+    let mut v2i = 0;
+    while v2i < p.pkg_disabled_names.len() {
+        pkg_disabled_names2.push(format!("{}", p.pkg_disabled_names[v2i]));
+        v2i += 1;
+    }
     // Error state: `es` = [ok, line, col], `em` = [message, file].
     let mut es: Vec<i32> = Vec::new();
     es.push(1);
@@ -3247,7 +3260,7 @@ pub fn expand_program(p: &Program) -> Program {
     let efile = format!("{}", em[1]);
     let eline = es[1];
     let ecol = es[2];
-    return program_new(out_ok, emsg, efile, eline, ecol, new_roots, nodes2, children2, strs2, files2, file_modules2, node_files2, vis_names2, vis_modules2, vis_public2, vis_packages2, display_keys2, display_names2, package_names2, package_origs2, pkg_dep_pkgs2, pkg_dep_names2, trait_impls2, async_fns2);
+    return program_new(out_ok, emsg, efile, eline, ecol, new_roots, nodes2, children2, strs2, files2, file_modules2, node_files2, vis_names2, vis_modules2, vis_public2, vis_packages2, display_keys2, display_names2, package_names2, package_origs2, pkg_dep_pkgs2, pkg_dep_names2, trait_impls2, async_fns2, pkg_disabled_pkgs2, pkg_disabled_names2);
 }
 
 // The float-printing prelude, as Ferra source (see `src/prelude.rs`:

@@ -1,9 +1,9 @@
 {
   "tool": "ferra benchmark pack v1",
-  "date_utc": "2026-12-10T22:11:54+00:00",
-  "commit": "f48f4fa9a9cb95bc05eeac9c5d5fcf5d6a864cd6",
+  "date_utc": "2026-12-11T05:50:31+00:00",
+  "commit": "5e1b1d54f41569cadf8aa0a1129904bb83e224a1",
   "binary": "/home/hatch/workspace/work/ferra-lang/target/release/ferra",
-  "binary_sha256": "02f4c925b7bad35e62cc18e172e7291b9145ddc516b758afe03c8b57c295b45a",
+  "binary_sha256": "26f7740c6838a003ee1d8dd19f6801956597a3758c424048f19054bcd721c4c5",
   "machine": {
     "os": "Linux 7.0.0-56-generic",
     "arch": "x86_64",
@@ -16,38 +16,38 @@
       "name": "cli_startup_version",
       "samples": 20,
       "unit": "ms",
-      "p50": 1.317,
-      "min": 1.161,
-      "max": 2.533,
-      "mean": 1.434
+      "p50": 1.335,
+      "min": 1.164,
+      "max": 1.765,
+      "mean": 1.381
     },
     {
       "name": "tiny_build_hello",
       "samples": 8,
       "unit": "ms",
-      "p50": 3.557,
-      "min": 3.366,
-      "max": 5.756,
-      "mean": 3.811
+      "p50": 3.411,
+      "min": 3.239,
+      "max": 4.698,
+      "mean": 3.65
     },
     {
       "name": "runtime_fib30",
       "samples": 12,
       "unit": "ms",
-      "p50": 11.959,
-      "min": 11.735,
-      "max": 12.199,
-      "mean": 11.946,
+      "p50": 11.831,
+      "min": 11.528,
+      "max": 12.655,
+      "mean": 11.873,
       "expected_output": "832040"
     },
     {
       "name": "runtime_wc_1mb",
       "samples": 12,
       "unit": "ms",
-      "p50": 10.635,
-      "min": 10.359,
-      "max": 11.558,
-      "mean": 10.743,
+      "p50": 10.7,
+      "min": 10.347,
+      "max": 11.632,
+      "mean": 10.823,
       "fixture_bytes": 968000,
       "expected_output": "22000 198000 968000"
     },
@@ -55,28 +55,19 @@
       "name": "test_driver_check",
       "samples": 1,
       "unit": "s",
-      "p50": 0.8,
-      "min": 0.8,
-      "max": 0.8,
-      "mean": 0.8,
-      "max_rss_mb": 133.3,
-      "items": 1898
-    },
-    {
-      "name": "cargo_test",
-      "samples": 1,
-      "unit": "s",
-      "p50": 46.14,
-      "min": 46.14,
-      "max": 46.14,
-      "mean": 46.14,
-      "tests_passed": 518,
-      "dir": "/home/hatch/workspace/work/ferra-lang"
+      "p50": 0.94,
+      "min": 0.94,
+      "max": 0.94,
+      "mean": 0.94,
+      "max_rss_mb": 141.3,
+      "items": 1916
     }
   ],
   "gates": {
     "fib_55": true,
     "wc_4_13_75": true
   },
-  "failures": []
+  "failures": [
+    "cargo test failed (rc=101)"
+  ]
 }

@@ -131,6 +131,9 @@ pub enum TokenKind {
     // Kind codes 80 (line) / 81 (block).
     LineComment(String),
     BlockComment(String),
+    // v4.3.1: `#` of a `#[cfg(...)]` attribute. Kind code 82
+    // (appended; existing codes are a stable contract).
+    Hash,
 }
 
 pub struct Token {
@@ -241,6 +244,7 @@ pub fn token_kind_code(kind: TokenKind) -> i32 {
         TokenKind::Eof => { return 0; },
         TokenKind::LineComment(_) => { return 80; },
         TokenKind::BlockComment(_) => { return 81; },
+        TokenKind::Hash => { return 82; },
     }
 }
 
@@ -326,6 +330,7 @@ pub fn token_kind_from_code(code: i32, text: String, ch: i32) -> TokenKind {
     if code == 77 { return TokenKind::LBracket; }
     if code == 78 { return TokenKind::RBracket; }
     if code == 79 { return TokenKind::Question; }
+    if code == 82 { return TokenKind::Hash; }
     return TokenKind::Eof;
 }
 
@@ -404,6 +409,7 @@ pub fn token_kind_name(code: i32) -> String {
         79 => { return "Question".to_string(); },
         80 => { return "LineComment".to_string(); },
         81 => { return "BlockComment".to_string(); },
+        82 => { return "Hash".to_string(); },
         _ => { return format!("Unknown({})", code); },
     }
 }
@@ -494,5 +500,6 @@ pub fn token_describe(kind: TokenKind, span: Span) -> String {
         TokenKind::Eof => { return format!("Eof at {}:{}:{}", span.file, line, col); },
         TokenKind::LineComment(s) => { return format!("LineComment(\"{}\") at {}:{}:{}", s, span.file, line, col); },
         TokenKind::BlockComment(s) => { return format!("BlockComment(\"{}\") at {}:{}:{}", s, span.file, line, col); },
+        TokenKind::Hash => { return format!("Hash at {}:{}:{}", span.file, line, col); },
     }
 }

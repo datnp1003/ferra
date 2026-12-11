@@ -1,6 +1,6 @@
 # Ferra — Frequently Asked Questions
 
-> Status: 2026-12-11, Ferra **4.1.0**, `cargo test` **531/531**.
+> Status: 2026-12-11, Ferra **4.3.1**, `cargo test` **607**.
 > This page answers questions from the verified state of the project
 > only. Every section has a **Shipped / Not yet** table: "shipped"
 > means it is implemented and measured in this repository; "not yet"
@@ -10,7 +10,7 @@
 > page says so instead of guessing.
 >
 > See also: `README.md` (quick start), `docs/SPEC.md` (the language
-> specification, current: v2.0), `.agents/plan.md` (living project
+> specification, current: v4.3), `.agents/plan.md` (living project
 > status), `docs/INDEX.md` (full doc map).
 
 ---
@@ -53,8 +53,11 @@ Ferra is for developers who:
 - Want to follow a language growing toward self-hosting, and
   eventually toward writing an OS in it (see §10).
 
-Ferra is **not** (yet) for GUI, web servers, games, or mobile apps:
-there is no GUI/web/network library in the core language (see §6).
+Ferra now has library packages for HTTP servers (`packages/http/`)
+and software-rendered GUI programs (`packages/ui/`), but it is not
+yet a mobile/game platform, and the GUI desktop cannot boot on
+FerOS/QEMU until FerOS gains a display server and framebuffer
+driver (see §6).
 
 ---
 
@@ -74,7 +77,7 @@ other toolchain: it is a static ELF, so download it and run it.
 3. Check it works:
 
 ```sh
-ferra --version   # ferra 4.1.0
+ferra --version   # ferra 4.3.1
 ferra --help
 ```
 
@@ -217,9 +220,11 @@ All of these are in `examples/` and run correctly:
 | Path dependencies, `ferra.lock` lockfile, `--locked` | shipped |
 | Workspaces (`[workspace] members`, `-p`, `--workspace`) | shipped |
 | Qualified paths `pkg::item`, per-package mangling, `pub` visibility | shipped |
-| Registry / git dependencies | not yet |
-| `ferra publish`, `ferra install`, features, incremental builds, caching | not yet |
-| Project support in the Ferra-written compiler | not yet (port deferred) |
+| Registry / git dependencies | shipped (v3.4, local file-based registry) |
+| `ferra publish`, `ferra clean`, incremental builds, caching | shipped (v3.4) |
+| `[features]`, optional dependencies, `#[cfg(feature = "...")]` | shipped (v4.3.1, docs/design/V4.3.1.md) |
+| `ferra install` | not yet |
+| Project support in the Ferra-written compiler | shipped (ported, re-bootstrap byte-identical) |
 
 Example: a package `wc` using a `text-utils` library builds and
 runs in project mode and prints `4 13 75`. Cross-package inherent
@@ -251,7 +256,11 @@ buffer-only workflows show a "cannot read" diagnostic until saved).
 
 | Area | Status |
 |---|---|
-| GUI, web server, network, game libraries in the core language | not yet — planned as separate libraries, grouped in a monorepo (see §10) |
+| GUI library | shipped as `packages/ui/` (software rendering, PNG/themes/widgets/desktop shell); FerOS display-server/QEMU desktop not yet — blocked on FerOS framebuffer driver, input, shared memory, and display server |
+| Web server / network libraries | shipped as packages (`packages/http/`, `packages/hello-server/`) on `std::net` |
+| Post-quantum crypto | shipped in `packages/crypto/` (v4.4.0): SHA3/SHAKE, ML-KEM-768, ML-DSA-65, hybrid X25519+ML-KEM combiner API; hybrid TLS negotiation not yet |
+| Unit tests | shipped (v4.5.0): `#[test]` + `ferra test` (package/single-file, filter, feature flags, per-test process isolation), `assert!`/`assert_eq!`; no `#[should_panic]`/`#[ignore]`/`#[cfg(test)]`, no `tests/` directory, no parallel runner/timeouts yet |
+| Game library | not yet |
 | macOS target | implemented (Intel + ARM64), not yet executed on a real Mac |
 | Package registry / publishing | not yet |
 | Writing an OS (freestanding mode, raw pointers, inline asm, drivers) | not yet — long-term goal, see §10 |

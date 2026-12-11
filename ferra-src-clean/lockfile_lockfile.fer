@@ -115,6 +115,9 @@ pub struct LockEntries {
     // v3.4: per-entry checksum ("" = none — only registry/git
     // entries have one).
     checksums: Vec<String>,
+    // v4.3.1: per-entry enabled features (sorted CSV, "" =
+    // none recorded).
+    features: Vec<String>,
 }
 
 fn lockfile_entries_failed(err: String) -> LockEntries {
@@ -124,7 +127,8 @@ fn lockfile_entries_failed(err: String) -> LockEntries {
     let e_pat: Vec<i32> = Vec::new();
     let e_src: Vec<String> = Vec::new();
     let e_sum: Vec<String> = Vec::new();
-    return LockEntries { ok: false, err: err, names: e_n, major: e_maj, minor: e_min, patch: e_pat, sources: e_src, checksums: e_sum };
+    let e_feat: Vec<String> = Vec::new();
+    return LockEntries { ok: false, err: err, names: e_n, major: e_maj, minor: e_min, patch: e_pat, sources: e_src, checksums: e_sum, features: e_feat };
 }
 
 pub fn lockfile_entries_ok(e: &LockEntries) -> bool {
@@ -154,6 +158,10 @@ pub fn lockfile_entries_source(e: &LockEntries, i: i32) -> String {
 
 pub fn lockfile_entries_checksum(e: &LockEntries, i: i32) -> String {
     return format!("{}", e.checksums[i]);
+}
+
+pub fn lockfile_entries_features(e: &LockEntries, i: i32) -> String {
+    return format!("{}", e.features[i]);
 }
 
 // ---------- render ----------
@@ -212,6 +220,13 @@ pub fn lockfile_text(g: &ResolveGraph) -> String {
         if sum != "" {
             out.push_str("checksum = \"");
             out.push_str(&sum);
+            out.push_str("\"\n");
+        }
+        // v4.3.1: record the enabled feature set when non-empty.
+        let feats = resolve_graph_pkg_features(g, p);
+        if feats != "" {
+            out.push_str("features = \"");
+            out.push_str(&feats);
             out.push_str("\"\n");
         }
         k += 1;
@@ -277,12 +292,14 @@ pub fn lockfile_read(path: &str) -> LockEntries {
     let mut patch: Vec<i32> = Vec::new();
     let mut sources: Vec<String> = Vec::new();
     let mut checksums: Vec<String> = Vec::new();
+    let mut features: Vec<String> = Vec::new();
     let mut cur_name = String::from("");
     let mut cur_major = 0;
     let mut cur_minor = 0;
     let mut cur_patch = 0;
     let mut cur_source = String::from("");
     let mut cur_checksum = String::from("");
+    let mut cur_features = String::from("");
     let mut in_block = false;
     let lines = text.lines();
     let mut li = 0;
@@ -303,6 +320,7 @@ pub fn lockfile_read(path: &str) -> LockEntries {
                 patch.push(cur_patch);
                 sources.push(format!("{}", cur_source));
                 checksums.push(format!("{}", cur_checksum));
+                features.push(format!("{}", cur_features));
             }
             cur_name = String::from("");
             cur_major = 0;
@@ -310,6 +328,7 @@ pub fn lockfile_read(path: &str) -> LockEntries {
             cur_patch = 0;
             cur_source = String::from("");
             cur_checksum = String::from("");
+            cur_features = String::from("");
             in_block = true;
             li += 1;
             continue;
@@ -356,6 +375,8 @@ pub fn lockfile_read(path: &str) -> LockEntries {
             cur_source = format!("{}", inner);
         } else if key == "checksum" {
             cur_checksum = format!("{}", inner);
+        } else if key == "features" {
+            cur_features = manifest_csv_sorted(&inner);
         } else {
             return lockfile_entries_failed(format!("error: invalid ferra.lock at {}:{}: unknown key '{}'", path, line_no, key));
         }
@@ -368,6 +389,7 @@ pub fn lockfile_read(path: &str) -> LockEntries {
         patch.push(cur_patch);
         sources.push(format!("{}", cur_source));
         checksums.push(format!("{}", cur_checksum));
+        features.push(format!("{}", cur_features));
     }
     if version < 0 {
         return lockfile_entries_failed(format!("error: invalid ferra.lock at {}: missing 'version'", path));
@@ -375,7 +397,7 @@ pub fn lockfile_read(path: &str) -> LockEntries {
     if version != 1 {
         return lockfile_entries_failed(format!("error: unsupported ferra.lock format version {} (this compiler supports version 1); delete ferra.lock and rebuild", version));
     }
-    return LockEntries { ok: true, err: String::from(""), names: names, major: major, minor: minor, patch: patch, sources: sources, checksums: checksums };
+    return LockEntries { ok: true, err: String::from(""), names: names, major: major, minor: minor, patch: patch, sources: sources, checksums: checksums, features: features };
 }
 
 // ---------- --locked verification ----------
@@ -421,6 +443,20 @@ pub fn lockfile_verify(g: &ResolveGraph, path: &str) -> (bool, String) {
         let esum = lockfile_entries_checksum(&entries, found);
         if gsum != "" && esum != "" && esum != gsum {
             return (false, format!("error: ferra.lock is out of date: '{}' checksum in the lockfile is '{}' but resolves to '{}'; run `ferra build` to update it", name, esum, gsum));
+        }
+        // v4.3.1: the recorded feature set must match exactly.
+        let gfeat = resolve_graph_pkg_features(g, i);
+        let efeat = lockfile_entries_features(&entries, found);
+        if efeat != gfeat {
+            let mut edisp = format!("{}", efeat);
+            if edisp == "" {
+                edisp = String::from("-");
+            }
+            let mut gdisp = format!("{}", gfeat);
+            if gdisp == "" {
+                gdisp = String::from("-");
+            }
+            return (false, format!("error: ferra.lock is out of date: '{}' features in the lockfile are '{}' but resolve to '{}'; run `ferra build` to update it", name, edisp, gdisp));
         }
         i += 1;
     }

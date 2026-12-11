@@ -77,6 +77,9 @@ pub struct Analysis {
     sym_receivers: Vec<String>,
     sym_traits: Vec<String>,
     sym_target_files: Vec<String>,
+    // v4.5: indices of #[test] function symbols (not callable,
+    // so completion excludes them; symbols/hover keep them).
+    sym_test_idx: Vec<i32>,
     fld_syms: Vec<i32>,
     fld_names: Vec<String>,
     fld_tys: Vec<String>,
@@ -687,6 +690,7 @@ pub fn analysis_empty() -> Analysis {
     let sym_receivers: Vec<String> = Vec::new();
     let sym_traits: Vec<String> = Vec::new();
     let sym_target_files: Vec<String> = Vec::new();
+    let sym_test_idx: Vec<i32> = Vec::new();
     let fld_syms: Vec<i32> = Vec::new();
     let fld_names: Vec<String> = Vec::new();
     let fld_tys: Vec<String> = Vec::new();
@@ -720,7 +724,7 @@ pub fn analysis_empty() -> Analysis {
     let disp_names: Vec<String> = Vec::new();
     let idx_files: Vec<String> = Vec::new();
     let idx_texts: Vec<String> = Vec::new();
-    return Analysis { sym_names: sym_names, sym_qualified: sym_qualified, sym_kinds: sym_kinds, sym_files: sym_files, sym_lines: sym_lines, sym_cols: sym_cols, sym_details: sym_details, sym_packages: sym_packages, sym_is_pub: sym_is_pub, sym_modules: sym_modules, sym_receivers: sym_receivers, sym_traits: sym_traits, sym_target_files: sym_target_files, fld_syms: fld_syms, fld_names: fld_names, fld_tys: fld_tys, fld_lines: fld_lines, fld_cols: fld_cols, var_syms: var_syms, var_names: var_names, var_nfields: var_nfields, loc_names: loc_names, loc_files: loc_files, loc_lines: loc_lines, loc_cols: loc_cols, loc_tys: loc_tys, loc_fn_lines: loc_fn_lines, loc_depths: loc_depths, loc_mutables: loc_mutables, loc_is_params: loc_is_params, mc_methods: mc_methods, mc_files: mc_files, mc_lines: mc_lines, mc_recv_paths: mc_recv_paths, fn_files: fn_files, fn_lines: fn_lines, impl_files: impl_files, impl_lines: impl_lines, impl_end_lines: impl_end_lines, impl_targets: impl_targets, pkg_norms: pkg_norms, pkg_origs: pkg_origs, disp_keys: disp_keys, disp_names: disp_names, idx_files: idx_files, idx_texts: idx_texts };
+    return Analysis { sym_names: sym_names, sym_qualified: sym_qualified, sym_kinds: sym_kinds, sym_files: sym_files, sym_lines: sym_lines, sym_cols: sym_cols, sym_details: sym_details, sym_packages: sym_packages, sym_is_pub: sym_is_pub, sym_modules: sym_modules, sym_receivers: sym_receivers, sym_traits: sym_traits, sym_target_files: sym_target_files, sym_test_idx: sym_test_idx, fld_syms: fld_syms, fld_names: fld_names, fld_tys: fld_tys, fld_lines: fld_lines, fld_cols: fld_cols, var_syms: var_syms, var_names: var_names, var_nfields: var_nfields, loc_names: loc_names, loc_files: loc_files, loc_lines: loc_lines, loc_cols: loc_cols, loc_tys: loc_tys, loc_fn_lines: loc_fn_lines, loc_depths: loc_depths, loc_mutables: loc_mutables, loc_is_params: loc_is_params, mc_methods: mc_methods, mc_files: mc_files, mc_lines: mc_lines, mc_recv_paths: mc_recv_paths, fn_files: fn_files, fn_lines: fn_lines, impl_files: impl_files, impl_lines: impl_lines, impl_end_lines: impl_end_lines, impl_targets: impl_targets, pkg_norms: pkg_norms, pkg_origs: pkg_origs, disp_keys: disp_keys, disp_names: disp_names, idx_files: idx_files, idx_texts: idx_texts };
 }
 
 // Whether `norm` names a package in this index (for
@@ -774,11 +778,11 @@ fn analysis_source_name(prog: &Program, internal: &str) -> String {
                 out.push(disp[k]);
                 k += 1;
             }
-            return out;
+            return loader_strip_test_name(&out);
         }
         i += 1;
     }
-    return format!("{}", internal);
+    return loader_strip_test_name(internal);
 }
 
 // The qualified display name of an item, or the internal
@@ -787,11 +791,12 @@ fn analysis_qualified(prog: &Program, internal: &str) -> String {
     let mut i = 0;
     while i < prog.display_keys.len() {
         if prog.display_keys[i] == internal {
-            return format!("{}", prog.display_names[i]);
+            let disp = format!("{}", prog.display_names[i]);
+            return loader_strip_test_name(&disp);
         }
         i += 1;
     }
-    return format!("{}", internal);
+    return loader_strip_test_name(internal);
 }
 
 // The last segment of a `::` path (`foo::bar` -> `bar`).
@@ -1031,6 +1036,7 @@ pub fn analysis_build(prog: &Program, info: &ProgramInfo, texts: &Vec<String>) -
     let mut sym_receivers: Vec<String> = Vec::new();
     let mut sym_traits: Vec<String> = Vec::new();
     let mut sym_target_files: Vec<String> = Vec::new();
+    let mut sym_test_idx: Vec<i32> = Vec::new();
     let mut fld_syms: Vec<i32> = Vec::new();
     let mut fld_names: Vec<String> = Vec::new();
     let mut fld_tys: Vec<String> = Vec::new();
@@ -1097,6 +1103,9 @@ pub fn analysis_build(prog: &Program, info: &ProgramInfo, texts: &Vec<String>) -
             let detail = analysis_fn_sig(&pr, item, &src);
             let col = analysis_word_col_on_line(&text, nline, ncol, &src);
             if !analysis_sym_exists(&sym_names, &sym_files, &sym_kinds, &sym_lines, &src, &file, ANALYSIS_SYM_FN, nline) {
+                if loader_is_test_name(&internal) {
+                    sym_test_idx.push(sym_names.len());
+                }
                 sym_names.push(src);
                 sym_qualified.push(qual);
                 sym_kinds.push(ANALYSIS_SYM_FN);
@@ -1593,7 +1602,7 @@ pub fn analysis_build(prog: &Program, info: &ProgramInfo, texts: &Vec<String>) -
         fi += 1;
     }
 
-    return Analysis { sym_names: sym_names, sym_qualified: sym_qualified, sym_kinds: sym_kinds, sym_files: sym_files, sym_lines: sym_lines, sym_cols: sym_cols, sym_details: sym_details, sym_packages: sym_packages, sym_is_pub: sym_is_pub, sym_modules: sym_modules, sym_receivers: sym_receivers, sym_traits: sym_traits, sym_target_files: sym_target_files, fld_syms: fld_syms, fld_names: fld_names, fld_tys: fld_tys, fld_lines: fld_lines, fld_cols: fld_cols, var_syms: var_syms, var_names: var_names, var_nfields: var_nfields, loc_names: loc_names, loc_files: loc_files, loc_lines: loc_lines, loc_cols: loc_cols, loc_tys: loc_tys, loc_fn_lines: loc_fn_lines, loc_depths: loc_depths, loc_mutables: loc_mutables, loc_is_params: loc_is_params, mc_methods: mc_methods, mc_files: mc_files, mc_lines: mc_lines, mc_recv_paths: mc_recv_paths, fn_files: fn_files, fn_lines: fn_lines, impl_files: impl_files, impl_lines: impl_lines, impl_end_lines: impl_end_lines, impl_targets: impl_targets, pkg_norms: pkg_norms, pkg_origs: pkg_origs, disp_keys: disp_keys, disp_names: disp_names, idx_files: idx_files, idx_texts: idx_texts };
+    return Analysis { sym_names: sym_names, sym_qualified: sym_qualified, sym_kinds: sym_kinds, sym_files: sym_files, sym_lines: sym_lines, sym_cols: sym_cols, sym_details: sym_details, sym_packages: sym_packages, sym_is_pub: sym_is_pub, sym_modules: sym_modules, sym_receivers: sym_receivers, sym_traits: sym_traits, sym_target_files: sym_target_files, sym_test_idx: sym_test_idx, fld_syms: fld_syms, fld_names: fld_names, fld_tys: fld_tys, fld_lines: fld_lines, fld_cols: fld_cols, var_syms: var_syms, var_names: var_names, var_nfields: var_nfields, loc_names: loc_names, loc_files: loc_files, loc_lines: loc_lines, loc_cols: loc_cols, loc_tys: loc_tys, loc_fn_lines: loc_fn_lines, loc_depths: loc_depths, loc_mutables: loc_mutables, loc_is_params: loc_is_params, mc_methods: mc_methods, mc_files: mc_files, mc_lines: mc_lines, mc_recv_paths: mc_recv_paths, fn_files: fn_files, fn_lines: fn_lines, impl_files: impl_files, impl_lines: impl_lines, impl_end_lines: impl_end_lines, impl_targets: impl_targets, pkg_norms: pkg_norms, pkg_origs: pkg_origs, disp_keys: disp_keys, disp_names: disp_names, idx_files: idx_files, idx_texts: idx_texts };
 }
 
 // ---------- pass 2: locals + method calls ----------
@@ -2564,14 +2573,27 @@ pub fn analysis_methods_of(a: &Analysis, recv_ty: &str, names: &mut Vec<String>,
     }
 }
 
+// v4.5: is symbol `i` a #[test] function?
+fn analysis_is_test_sym(a: &Analysis, i: i32) -> bool {
+    let mut j = 0;
+    while j < a.sym_test_idx.len() {
+        if a.sym_test_idx[j] == i {
+            return true;
+        }
+        j += 1;
+    }
+    return false;
+}
+
 // All symbols visible from (file, pkg): same file, same
-// package, or public elsewhere.
+// package, or public elsewhere. v4.5: #[test] functions are
+// excluded (not callable, so completion must not offer them).
 pub fn analysis_visible_symbols(a: &Analysis, file: &str, pkg: &str, out: &mut Vec<i32>) {
     let mut i = 0;
     while i < a.sym_names.len() {
         let sf = format!("{}", a.sym_files[i]);
         let sp = format!("{}", a.sym_packages[i]);
-        if sf == file || sp == pkg || a.sym_is_pub[i] == 1 {
+        if (sf == file || sp == pkg || a.sym_is_pub[i] == 1) && !analysis_is_test_sym(a, i) {
             out.push(i);
         }
         i += 1;
@@ -2584,7 +2606,7 @@ pub fn analysis_pub_items_of_package(a: &Analysis, pkg: &str, out: &mut Vec<i32>
     let mut i = 0;
     while i < a.sym_names.len() {
         let sp = format!("{}", a.sym_packages[i]);
-        if sp == pkg && a.sym_is_pub[i] == 1 {
+        if sp == pkg && a.sym_is_pub[i] == 1 && !analysis_is_test_sym(a, i) {
             let k = a.sym_kinds[i];
             if k != ANALYSIS_SYM_MODULE && k != ANALYSIS_SYM_METHOD {
                 out.push(i);
@@ -3912,6 +3934,15 @@ fn analysis_assoc_fn_detail(path: &str) -> String {
     }
     if path == "std::fs::read_to_string" {
         return String::from("fn std::fs::read_to_string(path: &str) -> Result<String, String>");
+    }
+    if path == "std::fs::read_bytes" {
+        return String::from("fn std::fs::read_bytes(path: &str) -> Result<Vec<u8>, String>");
+    }
+    if path == "std::fs::read_up_to" {
+        return String::from("fn std::fs::read_up_to(path: &str, n: i32) -> Result<Vec<u8>, String>");
+    }
+    if path == "std::time::unix_now" {
+        return String::from("fn std::time::unix_now() -> i64");
     }
     return String::from("");
 }

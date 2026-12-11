@@ -1,7 +1,9 @@
 #!/bin/sh
 # check_port_e2e.sh — P7 e2e: V2.0.md §8.1 T1–T7 + §8.2 negatives
 # 1–16, Rust compiler vs Ferra-written compiler, plus v3.4
-# (registry/git deps, publish, clean, incremental builds).
+# (registry/git deps, publish, clean, incremental builds),
+# v4.3.1 ([features], optional deps, cfg gating) and v4.5
+# (#[test], ferra test, assert!/assert_eq!, run_capture).
 #
 # Usage: sh ferra-src-clean/check_port_e2e.sh
 #   FERRA_BIN — Ferra-written compiler under test
@@ -592,6 +594,168 @@ run_case_noloc v40-neg-dyn-objsafe v40 -- check neg-dyn-objsafe.fer
 run_case_noloc v40-neg-dyn-spawn v40 -- check neg-dyn-spawn.fer
 run_case_noloc v40-neg-cv-wait v40 -- check neg-cv-wait.fer
 run_case_noloc v40-neg-impl-param v40 -- check neg-impl-param.fer
+
+# ---------- v4.2: net extensions (IPv6, shutdown, try_clone, timeouts, nonblocking, local_addr, read_bytes, read_up_to, unix_now) ----------
+# The 11 fixtures from tests/ (the same programs the Rust e2e
+# tests in src/main.rs run): each is built by both compilers
+# and the built binary is executed; stdout + exit code must
+# match byte-for-byte.
+for _side in rust s1; do
+    mkdir -p "$WORK/$_side/v42"
+    for _f in net_ipv6_echo net_shutdown net_try_clone net_timeouts net_nonblocking net_local_addr net_addr_invalid fs_read_bytes fs_read_up_to time_now; do
+        cp "$ROOT/tests/$_f.fer" "$WORK/$_side/v42/$_f.fer"
+    done
+done
+for _f in net_ipv6_echo net_shutdown net_try_clone net_timeouts net_nonblocking net_local_addr net_addr_invalid fs_read_bytes fs_read_up_to time_now; do
+    run_case "v42-$_f-build" v42 -- build "$_f.fer" --output "$_f"
+    run_bin "v42-$_f-run" "v42/$_f"
+done
+
+# ---------- v4.3.1: [features] (docs/design/V4.3.1.md) ----------
+# Checked-in T6 features fixture: default build (optional dep
+# absent), --features secure (dep:tls on), --locked exactness,
+# unknown feature error, --no-default-features, --all-features.
+cp_fixture t6-features feat
+run_case feat-default-build feat/app -- build
+cmp_lock feat/app feat-default
+run_bin feat-default-output feat/app/target/app
+run_case feat-secure-build feat/app -- build --features secure
+cmp_lock feat/app feat-secure
+run_bin feat-secure-output feat/app/target/app
+run_case feat-locked-ok feat/app -- build --locked --features secure
+run_case feat-locked-mismatch feat/app -- build --locked
+run_case feat-unknown feat/app -- build --features nope
+run_case feat-no-default feat/app -- build --no-default-features
+cmp_lock feat/app feat-no-default
+run_bin feat-no-default-output feat/app/target/app
+run_case feat-all feat/app -- build --all-features
+cmp_lock feat/app feat-all
+run_bin feat-all-output feat/app/target/app
+run_case feat-all-plus-no-default feat/app -- build --all-features --no-default-features
+# Single-file cfg: --features is the enabled set.
+for _side in rust s1; do
+    mkdir -p "$WORK/$_side/feat-single"
+    cat >"$WORK/$_side/feat-single/single.fer" <<'EOF'
+#[cfg(feature = "x")]
+fn v() -> i32 { 1 }
+#[cfg(not(feature = "x"))]
+fn v() -> i32 { 2 }
+fn main() { println!("{}", v()); }
+EOF
+done
+run_case feat-single-default feat-single -- build single.fer --output single
+run_bin feat-single-default-output feat-single/single
+run_case feat-single-x feat-single -- build single.fer --features x --output single
+run_bin feat-single-x-output feat-single/single
+run_case feat-single-no-default-flag feat-single -- build single.fer --no-default-features
+# ferra add with feature keys (path dep validated pre-edit).
+for _side in rust s1; do
+    mkdir -p "$WORK/$_side/feat-add/app/src" "$WORK/$_side/feat-add/lib/src"
+    printf '[package]\nname = "app"\nversion = "0.1.0"\n' >"$WORK/$_side/feat-add/app/ferra.toml"
+    printf 'fn main() {}\n' >"$WORK/$_side/feat-add/app/src/main.fer"
+    printf '[package]\nname = "lib"\nversion = "0.1.0"\n\n[lib]\n\n[features]\nx = []\n' >"$WORK/$_side/feat-add/lib/ferra.toml"
+    printf 'pub fn f() -> i32 { 1 }\n' >"$WORK/$_side/feat-add/lib/src/lib.fer"
+done
+run_case feat-add-unknown feat-add/app -- add lib --path ../lib --features nope
+run_case feat-add feat-add/app -- add lib --path ../lib --features x --no-default-features --optional
+if cmp -s "$WORK/rust/feat-add/app/ferra.toml" "$WORK/s1/feat-add/app/ferra.toml"; then ok "feat-add-manifest"; else bad "feat-add-manifest"; diff "$WORK/rust/feat-add/app/ferra.toml" "$WORK/s1/feat-add/app/ferra.toml"; fi
+
+
+# ---------- v4.5: unit tests (docs/design/V4.5.md) ----------
+for _side in rust s1; do
+    mkdir -p "$WORK/$_side/v45-single"
+    cp "$ROOT/tests/test_pass.fer" "$WORK/$_side/v45-single/pass.fer"
+    cp "$ROOT/tests/test_fail.fer" "$WORK/$_side/v45-single/fail.fer"
+    cp "$ROOT/tests/test_none.fer" "$WORK/$_side/v45-single/none.fer"
+    cp "$ROOT/tests/test_compile_error.fer" "$WORK/$_side/v45-single/err.fer"
+    cp "$ROOT/tests/test_excluded.fer" "$WORK/$_side/v45-single/excluded.fer"
+    cp "$ROOT/tests/process_capture.fer" "$WORK/$_side/v45-single/capture.fer"
+    printf '#[test]\nfn bad(x: i32) {}\nfn main() {}\n' >"$WORK/$_side/v45-single/badattr.fer"
+    printf '#[test]\nstruct S { x: i32 }\nfn main() {}\n' >"$WORK/$_side/v45-single/badkind.fer"
+done
+run_case v45-test-pass v45-single -- test pass.fer
+run_case v45-test-filter v45-single -- test pass.fer adds
+run_case v45-test-fail v45-single -- test fail.fer
+run_case v45-test-none v45-single -- test none.fer
+# Diagnostic locations differ in format between the compilers
+# (pre-existing); compare message + exit code only.
+run_case_noloc v45-test-compile-error v45-single -- test err.fer
+run_case v45-check-excludes-test v45-single -- check err.fer
+run_case_noloc v45-test-badattr v45-single -- test badattr.fer
+run_case_noloc v45-test-badkind v45-single -- test badkind.fer
+run_case v45-test-usage-output v45-single -- test pass.fer --output x
+run_case v45-test-usage-dashdash v45-single -- test pass.fer -- arg
+run_case v45-test-usage-many v45-single -- test pass.fer a b
+run_case v45-test-missing v45-single -- test missing.fer
+# Normal build exclusion: failing test + marker string absent.
+run_case v45-build-excluded v45-single -- build excluded.fer --output excluded
+run_bin v45-excluded-output v45-single/excluded
+if grep -q FERRA_TEST_MARKER_STRING "$WORK/s1/v45-single/excluded"; then bad "v45-marker-absent"; else ok "v45-marker-absent"; fi
+# std::process::run_capture in a normal program.
+run_case v45-build-capture v45-single -- build capture.fer --output capture
+(cd "$WORK/rust/v45-single" && ./capture >"$WORK/tmp/r.out" 2>&1; echo $? >"$WORK/tmp/r.code")
+(cd "$WORK/s1/v45-single" && ./capture >"$WORK/tmp/s.out" 2>&1; echo $? >"$WORK/tmp/s.code")
+if cmp -s "$WORK/tmp/r.code" "$WORK/tmp/s.code" && cmp -s "$WORK/tmp/r.out" "$WORK/tmp/s.out" && cmp -s "$WORK/rust/v45-single/capture.txt" "$WORK/s1/v45-single/capture.txt"; then ok "v45-run-capture"; else bad "v45-run-capture"; cat "$WORK/tmp/r.out" "$WORK/tmp/s.out"; fi
+# Package: lib + module + bin tests, cfg-gated test, --bin, filter.
+for _side in rust s1; do
+    mkdir -p "$WORK/$_side/v45-pkg/src"
+    cat >"$WORK/$_side/v45-pkg/ferra.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+edition = "1"
+
+[features]
+default = []
+extra = []
+
+[lib]
+
+[[bin]]
+name = "app"
+path = "src/main.fer"
+
+[dependencies]
+EOF
+    cat >"$WORK/$_side/v45-pkg/src/lib.fer" <<'EOF'
+mod util;
+
+pub fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+#[test]
+fn lib_adds() {
+    assert_eq!(add(2, 3), 5);
+}
+
+#[cfg(feature = "extra")]
+#[test]
+fn gated() {
+    assert!(true);
+}
+EOF
+    printf '#[test]\nfn util_works() {\n    assert_eq!(1 + 1, 2);\n}\n' >"$WORK/$_side/v45-pkg/src/util.fer"
+    cat >"$WORK/$_side/v45-pkg/src/main.fer" <<'EOF'
+fn main() {
+    println!("{}", app::add(2, 3));
+}
+
+#[test]
+fn bin_runs() {
+    assert!(true);
+}
+EOF
+done
+run_case v45-pkg-test v45-pkg -- test
+cmp_lock v45-pkg v45-pkg
+run_case v45-pkg-test-features v45-pkg -- test --features extra
+run_case v45-pkg-test-bin v45-pkg -- test --bin app
+run_case v45-pkg-test-filter v45-pkg -- test lib
+run_case v45-pkg-build v45-pkg -- build
+run_bin v45-pkg-output v45-pkg/target/app
+if ls "$WORK/s1/v45-pkg/target" | grep -q ferra-test; then bad "v45-harness-cleaned"; else ok "v45-harness-cleaned"; fi
+
 
 echo "E2E: $PASS passed, $FAIL failed"
 if [ "$FAIL" -gt 0 ]; then exit 1; fi

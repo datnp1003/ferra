@@ -327,6 +327,77 @@ pub fn codegen_build_rodata(prog: &IrProgram, strs: &Vec<String>, rodata: &mut V
     codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln8);
     let idxn8 = data_off.len() - 1;
     data_off[idxn8] = data_off[idxn8] - n8.len();
+    // v4.2: the socket-extension error strings
+    // (docs/design/V4.2.md §1.2).
+    let n9 = "shutdown failed".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n9);
+    let ln9 = format!(".Lferra_net_shutdown_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln9);
+    let idxn9 = data_off.len() - 1;
+    data_off[idxn9] = data_off[idxn9] - n9.len();
+    let n10 = "invalid shutdown".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n10);
+    let ln10 = format!(".Lferra_net_invalid_shutdown");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln10);
+    let idxn10 = data_off.len() - 1;
+    data_off[idxn10] = data_off[idxn10] - n10.len();
+    let n11 = "clone failed".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n11);
+    let ln11 = format!(".Lferra_net_clone_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln11);
+    let idxn11 = data_off.len() - 1;
+    data_off[idxn11] = data_off[idxn11] - n11.len();
+    let n12 = "invalid timeout".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n12);
+    let ln12 = format!(".Lferra_net_invalid_timeout");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln12);
+    let idxn12 = data_off.len() - 1;
+    data_off[idxn12] = data_off[idxn12] - n12.len();
+    let n13 = "cannot set timeout".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n13);
+    let ln13 = format!(".Lferra_net_set_timeout_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln13);
+    let idxn13 = data_off.len() - 1;
+    data_off[idxn13] = data_off[idxn13] - n13.len();
+    let n14 = "cannot set nonblocking".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n14);
+    let ln14 = format!(".Lferra_net_set_nb_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln14);
+    let idxn14 = data_off.len() - 1;
+    data_off[idxn14] = data_off[idxn14] - n14.len();
+    let n15 = "would block".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n15);
+    let ln15 = format!(".Lferra_net_would_block");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln15);
+    let idxn15 = data_off.len() - 1;
+    data_off[idxn15] = data_off[idxn15] - n15.len();
+    let n16 = "timed out".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n16);
+    let ln16 = format!(".Lferra_net_timed_out");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln16);
+    let idxn16 = data_off.len() - 1;
+    data_off[idxn16] = data_off[idxn16] - n16.len();
+    let n17 = "cannot get local address".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n17);
+    let ln17 = format!(".Lferra_net_local_addr_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln17);
+    let idxn17 = data_off.len() - 1;
+    data_off[idxn17] = data_off[idxn17] - n17.len();
+    // v4.2: UDP — `send_to` / `recv_from` errors (the v3.2
+    // port left UDP unported; the v4.2 net fixtures need
+    // them under the Ferra-written compiler).
+    let n18 = "send failed".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n18);
+    let ln18 = format!(".Lferra_net_send_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln18);
+    let idxn18 = data_off.len() - 1;
+    data_off[idxn18] = data_off[idxn18] - n18.len();
+    let n19 = "recv failed".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n19);
+    let ln19 = format!(".Lferra_net_recv_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln19);
+    let idxn19 = data_off.len() - 1;
+    data_off[idxn19] = data_off[idxn19] - n19.len();
     // v4.0: `dyn Trait` vtables (§8.2) — one region per
     // (trait, concrete type) pair, `[kind, drop,
     // method_0, ...]`, 8 bytes per slot. The slots start

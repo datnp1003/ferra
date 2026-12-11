@@ -558,6 +558,9 @@ fn lex_impl(src: String, file: String, keep_comments: i32) -> LexResult {
             one = 78;
         } else if c == '?' {
             one = 79;
+        } else if c == '#' {
+            // v4.3.1: cfg attribute marker.
+            one = 82;
         }
         if one != 0 {
             i += 1;

@@ -1182,11 +1182,11 @@ fn bc_expr_borrow_of(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &
         let callee_kind = ast_kind(&p.nodes, callee);
         if callee_kind == AST_EXPR_IDENT {
             let name = program_node_text(p, callee);
-            if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" || name == "String::from" || name == "format!" {
+            if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" || name == "assert!" || name == "assert_eq!" || name == "std::process::run_capture" || name == "String::from" || name == "format!" {
                 let out: Vec<i32> = Vec::new();
                 return out;
             }
-            if name == "std::env::args" || name == "std::fs::read_to_string" || name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::remove_file" || name == "std::fs::remove_dir" || name == "std::fs::read_dir" || name == "std::env::current_dir" || name == "std::io::read_stdin_line" || name == "std::io::read_stdin_bytes" {
+            if name == "std::env::args" || name == "std::fs::read_to_string" || name == "std::fs::read_bytes" || name == "std::fs::read_up_to" || name == "std::time::unix_now" || name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::remove_file" || name == "std::fs::remove_dir" || name == "std::fs::read_dir" || name == "std::env::current_dir" || name == "std::io::read_stdin_line" || name == "std::io::read_stdin_bytes" || name == "std::net::UdpSocket::bind" {
                 let out: Vec<i32> = Vec::new();
                 return out;
             }
@@ -1533,7 +1533,7 @@ fn bc_check_escaped_value(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em
         let callee = ast_a(&p.nodes, e);
         if ast_kind(&p.nodes, callee) == AST_EXPR_IDENT {
             let name = program_node_text(p, callee);
-            if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" || name == "String::from" || name == "vec!" {
+            if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" || name == "assert!" || name == "assert_eq!" || name == "String::from" || name == "vec!" {
                 return;
             }
         }
@@ -2117,6 +2117,13 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         if name == "panic!" {
             return tc_info_find_ty(info, "!");
         }
+        // v4.5: assert macros return (); run_capture i32.
+        if name == "assert!" || name == "assert_eq!" {
+            return tc_info_find_ty(info, "()");
+        }
+        if name == "std::process::run_capture" {
+            return tc_info_find_ty(info, "i32");
+        }
         if name == "format!" {
             return tc_info_find_ty(info, "String");
         }
@@ -2125,6 +2132,14 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         }
         if name == "std::fs::read_to_string" || name == "std::env::current_dir" || name == "std::io::read_stdin_line" || name == "std::io::read_stdin_bytes" {
             return tc_info_find_ty(info, "Result<String, String>");
+        }
+        // v4.2: `read_bytes` / `read_up_to` return
+        // `Result<Vec<u8>, String>`; `unix_now` returns `i64`.
+        if name == "std::fs::read_bytes" || name == "std::fs::read_up_to" {
+            return tc_info_find_ty(info, "Result<Vec<u8>, String>");
+        }
+        if name == "std::time::unix_now" {
+            return tc_info_find_ty(info, "i64");
         }
         // v2.0 port (P0): `read_dir` lists entry names.
         if name == "std::fs::read_dir" {
@@ -2155,6 +2170,12 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         }
         if name == "std::net::TcpStream::connect" {
             return tc_info_find_ty(info, "Result<TcpStream, String>");
+        }
+        // v4.2: `UdpSocket::bind` returns
+        // `Result<UdpSocket, String>` (the v3.2 port left
+        // UDP unported).
+        if name == "std::net::UdpSocket::bind" {
+            return tc_info_find_ty(info, "Result<UdpSocket, String>");
         }
         if name == "Vec::new" {
             return tc_info_find_ty(info, "Vec<i32>");
@@ -2330,7 +2351,7 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         // `compare_exchange`, and the `std::net` methods) —
         // without the name here the arm below never runs and
         // the call's type stays unknown (-1).
-        if mname == "lock" || mname == "join" || mname == "send" || mname == "recv" || mname == "clone" || mname == "try_send" || mname == "try_recv" || mname == "try_lock" || mname == "is_poisoned" || mname == "load" || mname == "store" || mname == "compare_exchange" || mname == "accept" || mname == "read_up_to" || mname == "write_all" || mname == "write_all_str" {
+        if mname == "lock" || mname == "join" || mname == "send" || mname == "recv" || mname == "clone" || mname == "try_send" || mname == "try_recv" || mname == "try_lock" || mname == "is_poisoned" || mname == "load" || mname == "store" || mname == "compare_exchange" || mname == "accept" || mname == "read_up_to" || mname == "write_all" || mname == "write_all_str" || mname == "shutdown" || mname == "try_clone" || mname == "set_read_timeout" || mname == "set_write_timeout" || mname == "set_nonblocking" || mname == "local_addr" || mname == "send_to" || mname == "recv_from" {
             let base = ast_a(&p.nodes, callee);
             let bt = tc_info_ty_strip_refs(info, bc_expr_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  base));
             let nm = tc_info_ty_named_name(info, bt);
@@ -2431,6 +2452,57 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
             if mname == "write_all" || mname == "write_all_str" {
                 if nm == "TcpStream" {
                     return tc_info_find_ty(info, "Result<(), String>");
+                }
+                return -1;
+            }
+            // v4.2 (docs/design/V4.2.md §1.2): the socket
+            // extensions. `shutdown` is TcpStream-only;
+            // `try_clone` / `set_nonblocking` / `local_addr`
+            // work on all three socket types; the timeout
+            // setters work on TcpStream and UdpSocket.
+            if mname == "shutdown" {
+                if nm == "TcpStream" {
+                    return tc_info_find_ty(info, "Result<(), String>");
+                }
+                return -1;
+            }
+            if mname == "try_clone" {
+                if nm == "TcpListener" || nm == "TcpStream" || nm == "UdpSocket" {
+                    let s = format!("Result<{}, String>", nm);
+                    return tc_info_find_ty(info, &s);
+                }
+                return -1;
+            }
+            if mname == "set_read_timeout" || mname == "set_write_timeout" {
+                if nm == "TcpStream" || nm == "UdpSocket" {
+                    return tc_info_find_ty(info, "Result<(), String>");
+                }
+                return -1;
+            }
+            if mname == "set_nonblocking" {
+                if nm == "TcpListener" || nm == "TcpStream" || nm == "UdpSocket" {
+                    return tc_info_find_ty(info, "Result<(), String>");
+                }
+                return -1;
+            }
+            if mname == "local_addr" {
+                if nm == "TcpListener" || nm == "TcpStream" || nm == "UdpSocket" {
+                    return tc_info_find_ty(info, "Result<String, String>");
+                }
+                return -1;
+            }
+            // v4.2: UDP — `send_to` returns
+            // `Result<i32, String>`; `recv_from` returns
+            // `Result<(Vec<u8>, String), String>`.
+            if mname == "send_to" {
+                if nm == "UdpSocket" {
+                    return tc_info_find_ty(info, "Result<i32, String>");
+                }
+                return -1;
+            }
+            if mname == "recv_from" {
+                if nm == "UdpSocket" {
+                    return tc_info_find_ty(info, "Result<(Vec<u8>, String), String>");
                 }
                 return -1;
             }
@@ -3844,7 +3916,7 @@ fn bc_check_field(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut V
 fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, callee: i32, args_start: i32, args_len: i32, dest: i32) {
     if ast_kind(&p.nodes, callee) == AST_EXPR_IDENT {
         let name = program_node_text(p, callee);
-        if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" {
+        if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" || name == "assert!" || name == "assert_eq!" {
             let mut i = 0;
             while i < args_len {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_READ,  BC_DEST_TRANSIENT);
@@ -3866,7 +3938,7 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             }
             return;
         }
-        if name == "String::from" || name == "format!" || name == "std::env::args" || name == "std::fs::read_to_string" || name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::remove_file" || name == "std::fs::remove_dir" || name == "std::fs::read_dir" || name == "std::env::current_dir" || name == "std::io::read_stdin_line" || name == "std::io::read_stdin_bytes" {
+        if name == "String::from" || name == "format!" || name == "std::env::args" || name == "std::fs::read_to_string" || name == "std::fs::read_bytes" || name == "std::fs::read_up_to" || name == "std::time::unix_now" || name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::remove_file" || name == "std::fs::remove_dir" || name == "std::fs::read_dir" || name == "std::env::current_dir" || name == "std::io::read_stdin_line" || name == "std::io::read_stdin_bytes" || name == "std::net::UdpSocket::bind" || name == "std::process::run_capture" {
             let mut i = 0;
             while i < args_len {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_READ,  BC_DEST_TRANSIENT);
@@ -3975,7 +4047,7 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         // fallthrough at the end of this function reads the
         // base and the arguments, which is what their
         // lowering does.)
-        if name == "std::net::TcpListener::bind" || name == "std::net::TcpStream::connect" {
+        if name == "std::net::TcpListener::bind" || name == "std::net::TcpStream::connect" || name == "std::net::UdpSocket::bind" {
             let mut i = 0;
             while i < args_len {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_READ,  BC_DEST_TRANSIENT);

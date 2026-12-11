@@ -342,16 +342,45 @@ pub struct ParseResult {
     nodes: Vec<i32>,
     children: Vec<i32>,
     strs: Vec<String>,
+    // v4.3.1: cfg side table parallel to `roots` (same encoding
+    // as the Rust compiler's `Program::item_cfgs`): "" for an
+    // ungated item, else "<pub-flag><attr-line>:<predicate>"
+    // with predicates encoded `feature=NAME`, `not(...)`,
+    // `all(...)`, `any(...)`. The loader filters gated items
+    // before merging; nothing downstream ever sees cfg.
+    cfgs: Vec<String>,
 }
 
-pub fn ast_parse_result_new(file: String, ok: bool, err_message: String, err_line: i32, err_col: i32, roots: Vec<i32>, nodes: Vec<i32>, children: Vec<i32>, strs: Vec<String>) -> ParseResult {
-    return ParseResult { file: file, ok: ok, err_message: err_message, err_line: err_line, err_col: err_col, roots: roots, nodes: nodes, children: children, strs: strs };
+pub fn ast_parse_result_new(file: String, ok: bool, err_message: String, err_line: i32, err_col: i32, roots: Vec<i32>, nodes: Vec<i32>, children: Vec<i32>, strs: Vec<String>, cfgs: Vec<String>) -> ParseResult {
+    return ParseResult { file: file, ok: ok, err_message: err_message, err_line: err_line, err_col: err_col, roots: roots, nodes: nodes, children: children, strs: strs, cfgs: cfgs };
 }
 
 // Convert a failed result to the shared error type (stage
 // "parse"). Only call this when `r.ok` is false. Copies via
 // `format!` (not `str_copy`): see the BUG-2 note in
 // `lexer_token.fer`.
+// v4.3.1: a cfg side table of `n` empty (ungated) entries.
+pub fn cfgs_empty(n: i32) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        out.push(String::from(""));
+        i += 1;
+    }
+    return out;
+}
+
+// v4.3.1: copy a cfg side table.
+pub fn cfgs_copy(cfgs: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < cfgs.len() {
+        out.push(format!("{}", cfgs[i]));
+        i += 1;
+    }
+    return out;
+}
+
 pub fn ast_parse_to_error(r: &ParseResult) -> CompileError {
     return diag_at(format!("{}", r.err_message), format!("{}", r.file), r.err_line, r.err_col, "parse".to_string());
 }

@@ -105,7 +105,7 @@ fn fmt_t_mod() -> i32 { return 6; }
 // 65 Arrow, 66 FatArrow, 67 Dot, 68 DotDot, 69 Comma, 70 Colon,
 // 71 ColonColon, 72 Semi, 73 LParen, 74 RParen, 75 LBrace,
 // 76 RBrace, 77 LBracket, 78 RBracket, 79 Question,
-// 80 LineComment, 81 BlockComment.
+// 80 LineComment, 81 BlockComment, 82 Hash (v4.3.1 cfg).
 
 // ---------- result ----------
 
@@ -213,6 +213,7 @@ fn fmt_kind_text(code: i32) -> String {
         77 => { return "[".to_string(); },
         78 => { return "]".to_string(); },
         79 => { return "?".to_string(); },
+        82 => { return "#".to_string(); },
         _ => { return String::from(""); },
     }
 }
@@ -463,8 +464,9 @@ fn fmt_space_before(r: &LexResult, unary: &Vec<i32>, angle_generic: &Vec<i32>, b
         return 1;
     }
     // `[` after a value: `v[0]`, `f()[0]` — no space.
+    // v4.3.1: also after `#` in a cfg attribute: `#[cfg(...)]`.
     if ck == 77 {
-        if pk == 1 || pk == 74 || pk == 78 || pk == 76 || pk == 2 || pk == 3 || pk == 4 || pk == 5 || pk == 26 || pk == 27 || pk == 79 {
+        if pk == 82 || pk == 1 || pk == 74 || pk == 78 || pk == 76 || pk == 2 || pk == 3 || pk == 4 || pk == 5 || pk == 26 || pk == 27 || pk == 79 {
             return 0;
         }
         return 1;
@@ -587,7 +589,7 @@ fn fmt_bracket_is_list(r: &LexResult, grp_closer: &Vec<i32>, bracket_type: &Vec<
         return true;
     }
     let pc = r.kinds[p];
-    if pc == 1 || pc == 74 || pc == 78 || pc == 76 || pc == 2 || pc == 3 || pc == 4 || pc == 5 || pc == 26 || pc == 27 || pc == 79 {
+    if pc == 82 || pc == 1 || pc == 74 || pc == 78 || pc == 76 || pc == 2 || pc == 3 || pc == 4 || pc == 5 || pc == 26 || pc == 27 || pc == 79 {
         return false;
     }
     return true;
@@ -695,15 +697,65 @@ fn fmt_item_boundary_blanks(prev_top: i32, next_kind: i32) -> i32 {
     return 0;
 }
 
+// v4.3.1: is token `idx` the `]` closing a `#[cfg(...)]`
+// attribute? (Backward bracket-balance scan; the file parses.)
+fn fmt_is_cfg_close(r: &LexResult, idx: i32) -> bool {
+    if idx < 0 || r.kinds[idx] != 78 {
+        return false;
+    }
+    let mut depth = 0;
+    let mut j = idx;
+    while j >= 0 {
+        let code = r.kinds[j];
+        if code == 78 {
+            depth += 1;
+        } else if code == 77 {
+            depth -= 1;
+            if depth == 0 {
+                return j > 0 && r.kinds[j - 1] == 82;
+            }
+        }
+        j -= 1;
+    }
+    return false;
+}
+
 // The item kind starting at `idx` (`pub`/`unsafe` prefixes
 // skipped, in any combination), or -1.
 fn fmt_item_kind_at(r: &LexResult, idx: i32, ntok: i32) -> i32 {
     let mut j = idx;
-    while j < ntok && (r.kinds[j] == 30 || r.kinds[j] == 29) {
-        j += 1;
-        while j < ntok && fmt_is_comment(r.kinds[j]) {
-            j += 1;
+    while j < ntok {
+        // v4.3.1: skip `#[cfg(...)]` attributes — the item
+        // starts at its first attribute for blank-line rules.
+        if j + 1 < ntok && r.kinds[j] == 82 && r.kinds[j + 1] == 77 {
+            let mut depth = 0;
+            let mut k = j + 1;
+            while k < ntok {
+                let code = r.kinds[k];
+                if code == 77 {
+                    depth += 1;
+                } else if code == 78 {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                k += 1;
+            }
+            j = k + 1;
+            while j < ntok && fmt_is_comment(r.kinds[j]) {
+                j += 1;
+            }
+            continue;
         }
+        if r.kinds[j] == 30 || r.kinds[j] == 29 {
+            j += 1;
+            while j < ntok && fmt_is_comment(r.kinds[j]) {
+                j += 1;
+            }
+            continue;
+        }
+        break;
     }
     if j < ntok {
         return fmt_is_item_keyword(r.kinds[j]);
@@ -795,6 +847,11 @@ fn fmt_blanks_before(r: &LexResult, end_line: &Vec<i32>, completed: i32, stack_e
     if prev_idx >= 0 {
         let pk = r.kinds[prev_idx];
         if pk == 75 || pk == 73 || pk == 77 {
+            return 0;
+        }
+        // v4.3.1: never a blank line between a cfg attribute
+        // and the item it gates.
+        if fmt_is_cfg_close(r, prev_idx) {
             return 0;
         }
     }
@@ -1863,6 +1920,11 @@ fn fmt_run(src: &str, r: &LexResult, line_starts: &Vec<i32>, end_line: &Vec<i32>
             } else {
                 fmt_emit_spaced(&mut lines, r, src, line_starts, grp_closer, grp_kind, unary, angle_generic, bracket_type, opener_of, &*trailing, i, i);
                 prev_idx = i;
+            }
+            // v4.3.1: a cfg attribute sits on its own line
+            // directly above its item.
+            if sp == 0 && fmt_is_cfg_close(r, i) {
+                fmt_newline_deferred(&mut lines, r, end_line, &*grp_broken, &stack, sp, prev_idx, prev_top, i + 1, ntok);
             }
             i += 1;
         } else if code == 72 {
