@@ -11095,6 +11095,19 @@ impl FnLower {
                 self.emit(IrInstr::Const { dest: t, val: 0 });
                 Ok((t, IrTy::Unit))
             }
+            // v4.5 (docs/design/V4.5.md §5): assert macros.
+            "assert!" => {
+                self.lower_assert(args)?;
+                let t = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: t, val: 0 });
+                Ok((t, IrTy::Unit))
+            }
+            "assert_eq!" => {
+                self.lower_assert_eq(args)?;
+                let t = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: t, val: 0 });
+                Ok((t, IrTy::Unit))
+            }
             "vec!" => {
                 // Phase 5b: `vec![a, b, ...]` is `Vec::new()` plus one
                 // `push` per element. Elements are `i32`/`bool` only
@@ -12416,6 +12429,36 @@ impl FnLower {
                 });
                 Ok((dest, IrTy::Int))
             }
+            "std::process::run_capture" => {
+                // v4.5 (§7): run a child process with stdout+
+                // stderr captured to a file; returns the exit
+                // code (128+signal, or -1 on spawn failure).
+                if args.len() != 3 {
+                    return err(format!(
+                        "`std::process::run_capture` takes 3 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let mut temps = Vec::new();
+                for a in args {
+                    let (t, ty) = self.lower_expr(a)?;
+                    match ty {
+                        IrTy::Str | IrTy::String => temps.push(t),
+                        _ => {
+                            return err(format!(
+                                "`std::process::run_capture` expects `&str`, found `{ty}`"
+                            ))
+                        }
+                    }
+                }
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_process_run_capture".to_string(),
+                    args: temps,
+                });
+                Ok((dest, IrTy::Int))
+            }
             _ => {
                 if name.ends_with('!') {
                     return err(format!("unknown macro `{name}`"));
@@ -12880,9 +12923,9 @@ impl FnLower {
                         Box::new(IrTy::Unit),
                         Box::new(IrTy::String),
                     )),
-                    "println!" | "print!" | "eprintln!" | "eprint!" => {
-                        Some(IrTy::Unit)
-                    }
+                    "println!" | "print!" | "eprintln!" | "eprint!"
+                    | "assert!" | "assert_eq!" => Some(IrTy::Unit),
+                    "std::process::run_capture" => Some(IrTy::Int),
                     _ => {
                         if let Some((enum_name, _)) = name.split_once("::") {
                             if self.tables.enums.contains_key(enum_name) {
@@ -13671,6 +13714,181 @@ impl FnLower {
         }
         self.emit(IrInstr::PrintNewline { stderr: true });
         self.emit(IrInstr::Exit { code: 101 });
+        Ok(())
+    }
+
+    /// v4.5 (§5.1): lower `assert!(cond[, "fmt", args...])`.
+    /// The condition is evaluated once; message arguments only
+    /// on failure. Failure is a panic (exit 101; freestanding:
+    /// panic-to-halt via `lower_panic`).
+    fn lower_assert(&mut self, args: &[Expr]) -> Result<(), String> {
+        if args.is_empty() {
+            return err("`assert!` takes at least 1 argument, got 0".to_string());
+        }
+        let (cond, _ty) = self.lower_expr(&args[0])?;
+        let ok = self.fresh_label();
+        self.emit(IrInstr::JumpIf { cond, label: ok });
+        // Failure path.
+        let mut panic_args: Vec<Expr> = Vec::new();
+        if args.len() >= 2 {
+            let fmt = match &args[1] {
+                Expr::Str(s) => s.clone(),
+                _ => {
+                    return err(
+                        "second argument to `assert!` must be a string literal message"
+                            .to_string(),
+                    )
+                }
+            };
+            panic_args.push(Expr::Str(format!("assertion failed: {fmt}")));
+            panic_args.extend(args[2..].iter().cloned());
+        } else {
+            panic_args.push(Expr::Str("assertion failed".to_string()));
+        }
+        self.lower_panic(&panic_args)?;
+        self.emit(IrInstr::Label(ok));
+        Ok(())
+    }
+
+    /// v4.5 (§5.2): lower `assert_eq!(left, right[, "fmt",
+    /// args...])`. Operands are evaluated once, left first,
+    /// and only borrowed. On inequality, prints the left/right
+    /// values (println `{}` rules) and exits 101.
+    fn lower_assert_eq(&mut self, args: &[Expr]) -> Result<(), String> {
+        if args.len() < 2 {
+            return err(format!(
+                "`assert_eq!` takes at least 2 arguments, got {}",
+                args.len()
+            ));
+        }
+        let (lt, lty) = self.lower_expr(&args[0])?;
+        let (rt, rty) = self.lower_expr(&args[1])?;
+        // Equality on already-lowered temps: exactly the `==`
+        // lowering rules (floats, strings, aggregates rejected).
+        if matches!(
+            lty,
+            IrTy::Array(..)
+                | IrTy::Box(_)
+                | IrTy::Vec(_)
+                | IrTy::Slice(_)
+                | IrTy::Option(_)
+                | IrTy::Result(_, _)
+                | IrTy::Struct { .. }
+                | IrTy::Tuple(_)
+                | IrTy::Enum { .. }
+        ) || matches!(
+            rty,
+            IrTy::Array(..)
+                | IrTy::Box(_)
+                | IrTy::Vec(_)
+                | IrTy::Slice(_)
+                | IrTy::Option(_)
+                | IrTy::Result(_, _)
+                | IrTy::Struct { .. }
+                | IrTy::Tuple(_)
+                | IrTy::Enum { .. }
+        ) {
+            return err(format!(
+                "equality on `{lty}` is {NOT_SUPPORTED} in codegen v0.1; compare the fields (`p.x`, `t.0`) or the elements (`arr[i]`, `v[i]`) or the dereferenced values (`*a == *b`) instead"
+            ));
+        }
+        let cond = self.fresh_temp();
+        let ir_op = if lty == IrTy::Float || rty == IrTy::Float {
+            if lty != IrTy::Float || rty != IrTy::Float {
+                return err(format!(
+                    "operator `Eq` on `{lty}` and `{rty}` is {NOT_SUPPORTED}"
+                ));
+            }
+            IrBinOp::FEq
+        } else if matches!(lty, IrTy::Str | IrTy::String)
+            && matches!(rty, IrTy::Str | IrTy::String)
+        {
+            IrBinOp::StrEq
+        } else {
+            IrBinOp::Eq
+        };
+        self.emit(IrInstr::Bin {
+            dest: cond,
+            op: ir_op,
+            lhs: lt,
+            rhs: rt,
+        });
+        let ok = self.fresh_label();
+        self.emit(IrInstr::JumpIf { cond, label: ok });
+        // Failure path.
+        if self.freestanding {
+            // No stderr in freestanding mode: record the
+            // template and halt, like `panic!` (values are not
+            // recorded — docs/design/V4.5.md §5).
+            let mut panic_args: Vec<Expr> =
+                vec![Expr::Str("assertion failed: left == right".to_string())];
+            if args.len() >= 3 {
+                // Still evaluate message arguments for side
+                // effects, like freestanding `panic!`.
+                panic_args.extend(args[3..].iter().cloned());
+            }
+            self.lower_panic(&panic_args)?;
+            self.emit(IrInstr::Label(ok));
+            return Ok(());
+        }
+        if args.len() >= 3 {
+            let fmt = match &args[2] {
+                Expr::Str(s) => s.clone(),
+                _ => {
+                    return err(
+                        "third argument to `assert_eq!` must be a string literal message"
+                            .to_string(),
+                    )
+                }
+            };
+            let mut print_args: Vec<Expr> = vec![Expr::Str(format!(
+                "assertion failed: left == right: {fmt}"
+            ))];
+            print_args.extend(args[3..].iter().cloned());
+            self.lower_print(&print_args, false, true)?;
+        } else {
+            let label = self.intern_str("assertion failed: left == right");
+            self.emit(IrInstr::PrintLit { label, stderr: true });
+            self.emit(IrInstr::PrintNewline { stderr: true });
+        }
+        for (caption, t, ty) in [("  left: ", lt, &lty), (" right: ", rt, &rty)] {
+            let label = self.intern_str(caption);
+            self.emit(IrInstr::PrintLit { label, stderr: true });
+            self.print_value_temp(t, ty)?;
+            self.emit(IrInstr::PrintNewline { stderr: true });
+        }
+        self.emit(IrInstr::Exit { code: 101 });
+        self.emit(IrInstr::Label(ok));
+        Ok(())
+    }
+
+    /// Print one already-lowered temp to stderr with the
+    /// `println!` `{}` rules (v4.5 assert_eq failure output).
+    fn print_value_temp(&mut self, t: Temp, ty: &IrTy) -> Result<(), String> {
+        let (t, ty, drop_after) = if *ty == IrTy::Float {
+            let s = self.float_to_string(t);
+            (s, IrTy::String, Some(s))
+        } else {
+            (t, ty.clone(), None)
+        };
+        let kind = match ty {
+            IrTy::Int => PrintKind::Int,
+            IrTy::Bool => PrintKind::Bool,
+            IrTy::Str | IrTy::String => PrintKind::Str,
+            _ => {
+                return err(format!(
+                    "cannot print a value of type `{ty}` with `{{}}` in codegen v0.1"
+                ))
+            }
+        };
+        self.emit(IrInstr::Print {
+            kind,
+            src: t,
+            stderr: true,
+        });
+        if let Some(s) = drop_after {
+            self.emit_drop_value(s, &IrTy::String);
+        }
         Ok(())
     }
 }

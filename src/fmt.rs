@@ -1467,10 +1467,12 @@ impl Formatter {
             return 1;
         }
         // `[` after a value: `v[0]`, `f()[0]` — no space.
+        // v4.3.1: also after `#` in a cfg attribute: `#[cfg(...)]`.
         if *ck == TokenKind::LBracket {
             if matches!(
                 pk,
-                TokenKind::Ident(_)
+                TokenKind::Hash
+                    | TokenKind::Ident(_)
                     | TokenKind::RParen
                     | TokenKind::RBracket
                     | TokenKind::RBrace
@@ -1878,6 +1880,24 @@ impl Formatter {
         } else {
             self.emit_spaced(idx);
         }
+        // v4.3.1: a cfg attribute (`#[cfg(...)]`) sits on its own
+        // line directly above its item (§5.3 of V4.3.1).
+        if self.stack.is_empty() && self.is_cfg_close(idx) {
+            self.newline_deferred(idx + 1);
+        }
+    }
+
+    /// Is token `idx` the `]` closing a `#[cfg(...)]` attribute?
+    fn is_cfg_close(&self, idx: usize) -> bool {
+        if self.toks[idx].kind != TokenKind::RBracket {
+            return false;
+        }
+        match self.opener_of_closer.get(&idx) {
+            Some(&open) => {
+                open > 0 && self.toks[open - 1].kind == TokenKind::Hash
+            }
+            None => false,
+        }
     }
 
     fn pop_to(&mut self, open: usize) {
@@ -2069,6 +2089,13 @@ impl Formatter {
                 return 0;
             }
         }
+        // v4.3.1: never a blank line between a cfg attribute and
+        // the item it gates.
+        if let Some(p) = self.prev_idx {
+            if self.is_cfg_close(p) {
+                return 0;
+            }
+        }
         if self.stack.is_empty() {
             return self.top_level_blanks(next_idx);
         }
@@ -2124,6 +2151,20 @@ impl Formatter {
     /// like `fn`, and needs the same blank-line rule, F6), if any.
     fn item_kind_at(&self, mut idx: usize) -> Option<TopItem> {
         loop {
+            // v4.3.1: skip `#[cfg(...)]` attributes — the item
+            // starts at its first attribute for blank-line rules.
+            if idx + 1 < self.toks.len()
+                && self.toks[idx].kind == TokenKind::Hash
+                && self.toks[idx + 1].kind == TokenKind::LBracket
+            {
+                if let Some(g) = self.groups.get(&(idx + 1)) {
+                    idx = g.closer + 1;
+                    while idx < self.toks.len() && self.is_comment(idx) {
+                        idx += 1;
+                    }
+                    continue;
+                }
+            }
             if idx < self.toks.len()
                 && matches!(
                     self.toks[idx].kind,
@@ -2284,6 +2325,7 @@ fn kind_text(k: &TokenKind) -> &'static str {
         TokenKind::LBracket => "[",
         TokenKind::RBracket => "]",
         TokenKind::Question => "?",
+        TokenKind::Hash => "#",
         TokenKind::Eof => "",
         _ => unreachable!(),
     }
@@ -2307,6 +2349,11 @@ mod tests {
         // A golden output is a fixed point (§1.10).
         let twice = fmt(&got).unwrap();
         assert_eq!(twice, got, "{name}.fer: not idempotent");
+    }
+
+    #[test]
+    fn golden_test_attr() {
+        golden("test_attr");
     }
 
     #[test]

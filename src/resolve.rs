@@ -1,12 +1,15 @@
-// Ferra dependency resolution — v2.0 package manager (docs/design/V2.0.md §4).
+// Ferra dependency resolution — v2.0 package manager (docs/design/V2.0.md §4),
+// extended in v3.4 (registry/git sources) and v4.3.1 ([features],
+// optional dependencies, feature unification — docs/design/V4.3.1.md §6).
 //
-// Path-only dependencies, so resolution is a graph walk with
-// checks, not a search: there is exactly one candidate version per
-// package (the version in that directory's `ferra.toml`). The walk
-// records every edge and requirer, then checks version requirements
-// (conflict first, then per-edge satisfaction) so the §4.3 conflict
-// error wins over the per-edge mismatch error when two requirers
-// disagree.
+// There is exactly one candidate version per package, so resolution
+// is not a search: it is a fixpoint over the included graph
+// (enabling a feature can include an optional dependency, whose
+// features can include more packages), recording every included
+// edge and requirer, then checking version requirements (conflict
+// first, then per-edge satisfaction) so the §4.3 conflict error
+// wins over the per-edge mismatch error when two requirers
+// disagree. Disabled optional dependencies are never discovered.
 
 use crate::manifest::{check_compiler_compat, parse_manifest_file, Manifest, Version, VersionReq};
 use crate::registry;
@@ -22,6 +25,13 @@ pub struct ResolveOpts {
     pub ferra_home: PathBuf,
     pub offline: bool,
     pub registry_override: Option<String>,
+    /// v4.3.1: features requested on the root package from the
+    /// command line (`--features`, docs/design/V4.3.1.md §7).
+    pub root_features: Vec<String>,
+    /// v4.3.1: `--no-default-features` for the root package.
+    pub no_default_features: bool,
+    /// v4.3.1: `--all-features` for the root package.
+    pub all_features: bool,
 }
 
 impl Default for ResolveOpts {
@@ -30,6 +40,9 @@ impl Default for ResolveOpts {
             ferra_home: registry::ferra_home(),
             offline: false,
             registry_override: None,
+            root_features: Vec::new(),
+            no_default_features: false,
+            all_features: false,
         }
     }
 }
@@ -51,11 +64,19 @@ pub struct ResolvedPackage {
     /// v3.4: the §4 checksum of the resolved tree, for registry
     /// and git dependencies (`None` for path dependencies).
     pub checksum: Option<String>,
-    /// Direct dependencies, in manifest order:
-    /// (normalized dep name, requirement as written).
+    /// Direct dependencies, in manifest order, included edges
+    /// only: (normalized dep name, requirement as written).
     pub deps: Vec<(String, Option<VersionReq>)>,
     /// Who requires this package: (requirer original name, requirement).
+    /// Included edges only (v4.3.1).
     pub requirers: Vec<(String, Option<VersionReq>)>,
+    /// v4.3.1: the unified enabled feature set, sorted
+    /// (docs/design/V4.3.1.md §6). Recorded in `ferra.lock` and
+    /// mixed into the incremental fingerprint.
+    pub enabled_features: Vec<String>,
+    /// v4.3.1: normalized names of this package's optional
+    /// dependencies that are not enabled, sorted (§3.3).
+    pub disabled_deps: Vec<String>,
 }
 
 /// The resolved dependency graph. `packages` is in topological
@@ -117,102 +138,76 @@ pub fn relative_path(from_dir: &Path, to: &Path) -> String {
     }
 }
 
-struct Walker {
-    /// Canonical dir -> index into `packages` (post-order list).
-    visited: HashMap<PathBuf, usize>,
-    /// Original package name -> canonical dir (same-name check).
-    by_name: HashMap<String, PathBuf>,
-    /// Normalized name -> original name (normalization check).
-    by_normalized: HashMap<String, String>,
-    /// Canonical dir -> path as written by its requirer (for errors).
-    as_written: HashMap<PathBuf, String>,
-    /// Canonical dirs currently on the DFS stack (cycle check).
-    stack: Vec<(String, PathBuf)>,
-    /// Requirers per canonical dir, in discovery order.
-    requirers: HashMap<PathBuf, Vec<(String, Option<VersionReq>)>>,
-    packages: Vec<ResolvedPackage>,
-    lockfile_dir: PathBuf,
-    /// v3.4 resolution options (cache home, offline, registry).
-    opts: ResolveOpts,
-    /// v3.4: the (source, checksum) for the package about to be
-    /// visited, set by the caller just before the recursive
-    /// `visit` for a registry/git dependency and consumed
-    /// (`take()`) at the top of that `visit`. The root package
-    /// has none (its source is `path+.`).
-    next_source: Option<(String, Option<String>)>,
+// ---------- v4.3.1: feature-aware resolution ----------
+//
+// Resolution is a fixpoint (docs/design/V4.3.1.md §6): enabling a
+// feature can include an optional dependency, whose own features
+// can include more packages. A package state accumulates requested
+// features and default-feature enablements from every included
+// edge (unification: one enabled set per package, the union of all
+// requests); the loop runs until no package, request, or
+// enablement is new. Optional dependencies that are never enabled
+// are never discovered — their manifests are not even read (§3.3).
+
+struct PkgState {
+    manifest: Manifest,
+    dir: PathBuf,
+    source: String,
+    checksum: Option<String>,
+    /// Path/source as written by the first requirer (for errors).
+    as_written: String,
+    requirers: Vec<(String, Option<VersionReq>)>,
+    /// Features requested by included edges / feature entries /
+    /// the command line (root only).
+    requested: std::collections::BTreeSet<String>,
+    /// Some included edge (or the command line) enables `default`.
+    default_on: bool,
+    /// The closed enabled set from the last fixpoint round.
+    enabled: std::collections::BTreeSet<String>,
+    /// Normalized names of included direct dependencies.
+    included_deps: std::collections::BTreeSet<String>,
 }
 
-impl Walker {
-    fn visit(
+struct Resolver {
+    states: Vec<PkgState>,
+    /// Normalized name -> state index.
+    by_normalized: HashMap<String, usize>,
+    /// Original name -> state index (same-name check).
+    by_name: HashMap<String, usize>,
+    /// Canonical dir -> state index.
+    by_dir: HashMap<PathBuf, usize>,
+    /// (owner state, dependency name as written) -> target state,
+    /// so an included edge is discovered (fetched/read) only once.
+    discovered: HashMap<(usize, String), usize>,
+    lockfile_dir: PathBuf,
+    opts: ResolveOpts,
+}
+
+impl Resolver {
+    /// Register a package manifest as a state (or return the
+    /// existing state for the same directory), applying the
+    /// same-name / normalized-name / compiler-compat checks.
+    fn add_package(
         &mut self,
-        manifest_path: &Path,
-        requirer: Option<(String, Option<VersionReq>, String)>,
-    ) -> Result<(), String> {
-        // `requirer`: (requirer original name, requirement, path as written).
-        let manifest = parse_manifest_file(manifest_path)?;
-        if !manifest.has_package {
-            return Err(format!(
-                "error: invalid ferra.toml at {}: manifest has no [package] section; a dependency must be a package",
-                display_path(manifest_path)
-            ));
-        }
-        // v3.4: consume the (source, checksum) set by the caller
-        // for a registry/git dependency (take it first, so an
-        // already-visited package cannot leave a stale slot for
-        // its sibling).
-        let next_source = self.next_source.take();
+        manifest: Manifest,
+        source: Option<(String, Option<String>)>,
+        as_written: String,
+    ) -> Result<usize, String> {
         let dir = std::fs::canonicalize(&manifest.dir).unwrap_or_else(|_| manifest.dir.clone());
-        // Record the requirer edge (also for the root: no requirer).
-        if let Some((req_name, req, as_written)) = &requirer {
-            self.requirers
-                .entry(dir.clone())
-                .or_default()
-                .push((req_name.clone(), req.clone()));
-            self.as_written
-                .entry(dir.clone())
-                .or_insert_with(|| as_written.clone());
-        } else {
-            self.as_written.entry(dir.clone()).or_insert_with(|| ".".to_string());
+        if let Some(&idx) = self.by_dir.get(&dir) {
+            return Ok(idx);
         }
-        // Already resolved: nothing more to do (requirements are
-        // checked after the whole walk, §4.3).
-        if self.visited.contains_key(&dir) {
-            return Ok(());
-        }
-        // Cycle: this directory is on the DFS stack.
-        if let Some(pos) = self.stack.iter().position(|(_, d)| *d == dir) {
-            let mut chain: Vec<String> = self.stack[pos..]
-                .iter()
-                .map(|(n, _)| n.clone())
-                .collect();
-            chain.push(manifest.name.clone());
+        if let Some(&prev) = self.by_name.get(&manifest.name) {
+            let prev_written = self.states[prev].as_written.clone();
             return Err(format!(
-                "error: circular package dependency: {}",
-                chain.join(" -> ")
+                "error: package '{}' is provided by two different paths: {} and {}; rename one of them",
+                manifest.name, prev_written, as_written
             ));
         }
-        // Same name, different paths (§4.2 step 4).
-        if let Some(prev_dir) = self.by_name.get(&manifest.name) {
-            if *prev_dir != dir {
-                let prev_written = self
-                    .as_written
-                    .get(prev_dir)
-                    .cloned()
-                    .unwrap_or_else(|| prev_dir.display().to_string());
-                let this_written = requirer
-                    .as_ref()
-                    .map(|r| r.2.clone())
-                    .unwrap_or_else(|| dir.display().to_string());
-                return Err(format!(
-                    "error: package '{}' is provided by two different paths: {} and {}; rename one of them",
-                    manifest.name, prev_written, this_written
-                ));
-            }
-        }
-        // Normalized-name collision (§5.2).
         let normalized = crate::manifest::normalize_name(&manifest.name);
-        if let Some(prev_name) = self.by_normalized.get(&normalized) {
-            if *prev_name != manifest.name {
+        if let Some(&prev) = self.by_normalized.get(&normalized) {
+            let prev_name = self.states[prev].manifest.name.clone();
+            if prev_name != manifest.name {
                 return Err(format!(
                     "error: duplicate package name '{normalized}': packages '{prev_name}' and '{}' normalize to the same name; rename one of them",
                     manifest.name
@@ -220,179 +215,379 @@ impl Walker {
             }
         }
         check_compiler_compat(&manifest, crate::VERSION)?;
-        self.by_name.insert(manifest.name.clone(), dir.clone());
-        self.by_normalized
-            .insert(normalized.clone(), manifest.name.clone());
-        self.stack.push((manifest.name.clone(), dir.clone()));
-        let mut deps: Vec<(String, Option<VersionReq>)> = Vec::new();
-        for dep in &manifest.dependencies {
-            let dep_normalized = crate::manifest::normalize_name(&dep.name);
-            deps.push((dep_normalized, dep.version.clone()));
-            // v3.4 (docs/design/V3.4.md §3.1, §8): resolve the
-            // dependency's directory by source kind, then visit
-            // its manifest. Registry/git deps resolve through the
-            // cache; the lockfile source + checksum travel in
-            // `next_source` for the recursive visit.
-            let (dep_manifest_path, as_written) = if dep.is_path() {
-                let dep_path = dep.path.clone().unwrap_or_default();
-                let dep_dir_raw = manifest.dir.join(&dep_path);
-                if !dep_dir_raw.exists() {
-                    return Err(format!(
-                        "error: cannot find dependency '{}' (looked for {}) declared in ferra.toml at {}:{}",
-                        dep.name,
-                        dep_path,
-                        display_path(&manifest.path),
-                        dep.line
-                    ));
-                }
-                let dep_manifest_path = dep_dir_raw.join("ferra.toml");
-                if !dep_manifest_path.exists() {
-                    return Err(format!(
-                        "error: dependency '{}' at {} has no ferra.toml; a dependency must be a package (see docs/design/V2.0.md §2.1)",
-                        dep.name, dep_path
-                    ));
-                }
-                let dep_dir_canon = std::fs::canonicalize(&dep_dir_raw)
-                    .unwrap_or_else(|_| dep_dir_raw.clone());
-                if dep_dir_canon == dir {
-                    return Err(format!(
-                        "error: package '{}' depends on itself",
-                        manifest.name
-                    ));
-                }
-                (dep_manifest_path, dep_path)
-            } else if dep.is_registry() {
-                let (path, written) = self.resolve_registry_dep(dep, &manifest)?;
-                (path, written)
-            } else if dep.is_git() {
-                let (path, written) = self.resolve_git_dep(dep, &manifest)?;
-                (path, written)
-            } else {
-                return Err(format!(
-                    "error: dependency '{}' has no source; give it a 'path', a 'version' (registry), or a 'git' URL",
-                    dep.name
-                ));
-            };
-            self.visit(
-                &dep_manifest_path,
-                Some((
-                    manifest.name.clone(),
-                    dep.version.clone(),
-                    as_written,
-                )),
-            )?;
-        }
-        self.stack.pop();
-        let idx = self.packages.len();
-        self.visited.insert(dir.clone(), idx);
-        let requirers = self.requirers.get(&dir).cloned().unwrap_or_default();
-        // v3.4: a registry/git dependency keeps the source +
-        // checksum its resolver recorded; path deps (and the
-        // root) use the `path+…` source as before.
-        let (source, checksum) = match next_source {
+        let (source, checksum) = match source {
             Some((s, c)) => (s, c),
             None => (
                 format!("path+{}", relative_path(&self.lockfile_dir, &dir)),
                 None,
             ),
         };
-        self.packages.push(ResolvedPackage {
-            name: manifest.name.clone(),
-            normalized,
-            version: manifest.version,
-            dir,
+        let idx = self.states.len();
+        self.by_name.insert(manifest.name.clone(), idx);
+        self.by_normalized.insert(normalized, idx);
+        self.by_dir.insert(dir.clone(), idx);
+        self.states.push(PkgState {
             manifest,
+            dir,
             source,
             checksum,
-            deps,
-            requirers,
+            as_written,
+            requirers: Vec::new(),
+            requested: std::collections::BTreeSet::new(),
+            default_on: false,
+            enabled: std::collections::BTreeSet::new(),
+            included_deps: std::collections::BTreeSet::new(),
         });
-        Ok(())
+        Ok(idx)
     }
 
-    /// Resolve a registry dependency (§2, §8): pick the highest
-    /// version in the registry index satisfying the requirement,
-    /// fetch it into the cache, and return its manifest path plus
-    /// the lockfile source (`registry+<name>@<version>`). The
-    /// checksum travels in `next_source` for the recursive visit.
-    fn resolve_registry_dep(
+    /// Discover the target of an included dependency edge: resolve
+    /// its source (path / registry / git), read its manifest, and
+    /// register it. Cached per (owner, dependency name).
+    fn discover(
         &mut self,
+        owner: usize,
         dep: &crate::manifest::Dependency,
-        requirer: &Manifest,
-    ) -> Result<(PathBuf, String), String> {
-        let registry = match &dep.registry {
-            Some(spec) => registry::registry_dir(spec)?,
-            None => match &self.opts.registry_override {
-                Some(spec) => registry::registry_dir(spec)?,
-                None => registry::default_registry(&self.opts.ferra_home),
-            },
-        };
-        let entries = registry::read_index(&registry, &dep.name)?;
-        let Some(entry) = registry::pick_version(&entries, dep.version.as_ref()) else {
-            let req = dep
-                .version
-                .as_ref()
-                .map(|r| r.text.clone())
-                .unwrap_or_else(|| "any".to_string());
+    ) -> Result<usize, String> {
+        if let Some(&idx) = self.discovered.get(&(owner, dep.name.clone())) {
+            return Ok(idx);
+        }
+        let owner_manifest = self.states[owner].manifest.clone();
+        let owner_dir = self.states[owner].dir.clone();
+        let (manifest_path, as_written, source) = if dep.is_path() {
+            let dep_path = dep.path.clone().unwrap_or_default();
+            let dep_dir_raw = owner_manifest.dir.join(&dep_path);
+            if !dep_dir_raw.exists() {
+                return Err(format!(
+                    "error: cannot find dependency '{}' (looked for {}) declared in ferra.toml at {}:{}",
+                    dep.name,
+                    dep_path,
+                    display_path(&owner_manifest.path),
+                    dep.line
+                ));
+            }
+            let dep_manifest_path = dep_dir_raw.join("ferra.toml");
+            if !dep_manifest_path.exists() {
+                return Err(format!(
+                    "error: dependency '{}' at {} has no ferra.toml; a dependency must be a package (see docs/design/V2.0.md §2.1)",
+                    dep.name, dep_path
+                ));
+            }
+            let dep_dir_canon =
+                std::fs::canonicalize(&dep_dir_raw).unwrap_or_else(|_| dep_dir_raw.clone());
+            if dep_dir_canon == owner_dir {
+                return Err(format!(
+                    "error: package '{}' depends on itself",
+                    owner_manifest.name
+                ));
+            }
+            (dep_manifest_path, dep_path, None)
+        } else if dep.is_registry() {
+            let (path, written, source, checksum) =
+                resolve_registry_dep(&self.opts, dep, &owner_manifest)?;
+            (path, written, Some((source, Some(checksum))))
+        } else if dep.is_git() {
+            let (path, written, source, checksum) =
+                resolve_git_dep(&self.opts, dep, &owner_manifest)?;
+            (path, written, Some((source, checksum)))
+        } else {
             return Err(format!(
-                "error: package '{}' {} not found in registry '{}' (declared in ferra.toml at {}:{})",
-                dep.name,
-                req,
-                registry.display(),
-                display_path(&requirer.path),
-                dep.line
+                "error: dependency '{}' has no source; give it a 'path', a 'version' (registry), or a 'git' URL",
+                dep.name
             ));
         };
-        let cached = registry::fetch_registry_package(
-            &registry,
-            entry,
-            &dep.name,
-            &self.opts.ferra_home,
-            self.opts.offline,
-        )?;
-        let source = format!("registry+{}@{}", dep.name, entry.version);
-        self.next_source = Some((source.clone(), Some(entry.checksum.clone())));
-        Ok((cached.join("ferra.toml"), source))
-    }
-
-    /// Resolve a git dependency (§8.3): ensure the checkout
-    /// exists in the cache (clone it when needed, unless
-    /// `--offline`), and return its manifest path plus the
-    /// lockfile source (`git+<url>@<ref>`). The checkout's
-    /// checksum travels in `next_source` for the recursive visit.
-    /// A git package's own `ferra.toml` must name the package
-    /// the dependency declares.
-    fn resolve_git_dep(
-        &mut self,
-        dep: &crate::manifest::Dependency,
-        requirer: &Manifest,
-    ) -> Result<(PathBuf, String), String> {
-        let url = dep.git.clone().unwrap_or_default();
-        let (git_ref, is_pinned) = dep.git_ref();
-        let cached = registry::ensure_git_checkout(
-            &url,
-            &git_ref,
-            is_pinned,
-            &self.opts.ferra_home,
-            self.opts.offline,
-        )?;
-        let manifest_path = cached.join("ferra.toml");
-        let checked = parse_manifest_file(&manifest_path).map_err(|e| {
-            format!("error: git dependency '{url}@{git_ref}': {e}")
-        })?;
-        if checked.name != dep.name {
+        let manifest = parse_manifest_file(&manifest_path)?;
+        if !manifest.has_package {
             return Err(format!(
-                "error: git dependency '{}' at '{url}@{git_ref}' is a package named '{}', not '{}'",
-                dep.name, checked.name, dep.name
+                "error: invalid ferra.toml at {}: manifest has no [package] section; a dependency must be a package",
+                display_path(&manifest_path)
             ));
         }
-        let _ = requirer;
-        let source = format!("git+{url}@{git_ref}");
-        let checksum = registry::package_checksum(&cached).ok();
-        self.next_source = Some((source.clone(), checksum));
-        Ok((manifest_path, source))
+        if manifest.name != dep.name {
+            return Err(format!(
+                "error: dependency '{}' at {} is a package named '{}', not '{}'",
+                dep.name, as_written, manifest.name, dep.name
+            ));
+        }
+        let idx = self.add_package(manifest, source, as_written)?;
+        self.discovered.insert((owner, dep.name.clone()), idx);
+        // Record the requirer edge once.
+        let requirer = (owner_manifest.name.clone(), dep.version.clone());
+        if !self.states[idx].requirers.contains(&requirer) {
+            self.states[idx].requirers.push(requirer);
+        }
+        Ok(idx)
+    }
+
+    /// Request feature `feature` on package `idx`, validating it
+    /// against the package's declared features. `context` names
+    /// the requester for the error message.
+    fn request_feature(
+        &mut self,
+        idx: usize,
+        feature: &str,
+        context: &str,
+    ) -> Result<bool, String> {
+        if !self.states[idx].manifest.declares_feature(feature) {
+            let m = &self.states[idx].manifest;
+            return Err(format!(
+                "error: {context} requests feature '{feature}' of package '{}', but '{}' does not declare it; declared features are: {}",
+                m.name,
+                m.name,
+                m.declared_features().join(", ")
+            ));
+        }
+        Ok(self.states[idx].requested.insert(feature.to_string()))
+    }
+
+    /// Run the §6 fixpoint from the root state.
+    fn fixpoint(&mut self) -> Result<(), String> {
+        loop {
+            let mut changed = false;
+            let mut owner = 0;
+            while owner < self.states.len() {
+                // Close this package's enabled set under its
+                // [features] definitions, collecting the optional
+                // dependencies its enabled features turn on and the
+                // cross-package feature requests they make.
+                let manifest = self.states[owner].manifest.clone();
+                let mut enabled: std::collections::BTreeSet<String> =
+                    self.states[owner].requested.clone();
+                if self.states[owner].default_on {
+                    enabled.insert("default".to_string());
+                }
+                let mut work: Vec<String> = enabled.iter().cloned().collect();
+                let mut include_deps: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                // (dependency name, feature, weak, via feature)
+                let mut dep_requests: Vec<(String, String, bool, String)> = Vec::new();
+                while let Some(feature) = work.pop() {
+                    for entry in manifest.feature_enables(&feature) {
+                        if let Some(dep_name) = entry.strip_prefix("dep:") {
+                            include_deps.insert(dep_name.to_string());
+                        } else if entry.contains('/') {
+                            let (dep_part, feat) = entry.split_once('/').unwrap();
+                            let (dep_name, weak) = match dep_part.strip_suffix('?') {
+                                Some(d) => (d, true),
+                                None => (dep_part, false),
+                            };
+                            if !weak {
+                                include_deps.insert(dep_name.to_string());
+                            }
+                            dep_requests.push((
+                                dep_name.to_string(),
+                                feat.to_string(),
+                                weak,
+                                feature.clone(),
+                            ));
+                        } else if enabled.insert(entry.clone()) {
+                            work.push(entry.clone());
+                        }
+                    }
+                }
+                if enabled != self.states[owner].enabled {
+                    self.states[owner].enabled = enabled;
+                    changed = true;
+                }
+                // Included edges: non-optional always; optional
+                // only when an enabled feature turned it on (§3).
+                for dep in &manifest.dependencies {
+                    let included = !dep.optional || include_deps.contains(&dep.name);
+                    if !included {
+                        continue;
+                    }
+                    let target = self.discover(owner, dep)?;
+                    let dep_norm = crate::manifest::normalize_name(&dep.name);
+                    if self.states[owner].included_deps.insert(dep_norm) {
+                        changed = true;
+                    }
+                    // Per-edge feature requests (§4).
+                    for f in &dep.features {
+                        let context = format!(
+                            "package '{}' (ferra.toml at {}:{})",
+                            manifest.name,
+                            display_path(&manifest.path),
+                            dep.line
+                        );
+                        if self.request_feature(target, f, &context)? {
+                            changed = true;
+                        }
+                    }
+                    if dep.default_features && !self.states[target].default_on {
+                        self.states[target].default_on = true;
+                        changed = true;
+                    }
+                }
+                // Cross-package requests from enabled features.
+                for (dep_name, feat, weak, via) in &dep_requests {
+                    let dep_norm = crate::manifest::normalize_name(dep_name);
+                    if *weak && !self.states[owner].included_deps.contains(&dep_norm) {
+                        continue; // weak: only if included some other way
+                    }
+                    let dep_entry = manifest
+                        .dependencies
+                        .iter()
+                        .find(|d| &d.name == dep_name)
+                        .cloned();
+                    let Some(dep_entry) = dep_entry else {
+                        continue; // manifest validation already rejected this
+                    };
+                    let target = self.discover(owner, &dep_entry)?;
+                    let context = format!(
+                        "feature '{via}' of package '{}' (ferra.toml at {}:{})",
+                        manifest.name,
+                        display_path(&manifest.path),
+                        manifest
+                            .features
+                            .iter()
+                            .find(|f| &f.name == via)
+                            .map(|f| f.line)
+                            .unwrap_or(dep_entry.line)
+                    );
+                    if self.request_feature(target, feat, &context)? {
+                        changed = true;
+                    }
+                }
+                owner += 1;
+            }
+            if !changed {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Topological order (dependencies before dependents) over
+    /// included edges, with the circular-dependency error.
+    fn topo_order(&self, root: usize) -> Result<Vec<usize>, String> {
+        fn visit(
+            resolver: &Resolver,
+            idx: usize,
+            stack: &mut Vec<usize>,
+            done: &mut HashSet<usize>,
+            out: &mut Vec<usize>,
+        ) -> Result<(), String> {
+            if done.contains(&idx) {
+                return Ok(());
+            }
+            if let Some(pos) = stack.iter().position(|&i| i == idx) {
+                let mut chain: Vec<String> = stack[pos..]
+                    .iter()
+                    .map(|&i| resolver.states[i].manifest.name.clone())
+                    .collect();
+                chain.push(resolver.states[idx].manifest.name.clone());
+                return Err(format!(
+                    "error: circular package dependency: {}",
+                    chain.join(" -> ")
+                ));
+            }
+            stack.push(idx);
+            // Included deps in manifest order.
+            let deps: Vec<String> = resolver.states[idx]
+                .manifest
+                .dependencies
+                .iter()
+                .map(|d| crate::manifest::normalize_name(&d.name))
+                .filter(|n| resolver.states[idx].included_deps.contains(n))
+                .collect();
+            for dep_norm in deps {
+                if let Some(&target) = resolver.by_normalized.get(&dep_norm) {
+                    visit(resolver, target, stack, done, out)?;
+                }
+            }
+            stack.pop();
+            done.insert(idx);
+            out.push(idx);
+            Ok(())
+        }
+        let mut out = Vec::new();
+        let mut done = HashSet::new();
+        let mut stack = Vec::new();
+        visit(self, root, &mut stack, &mut done, &mut out)?;
+        Ok(out)
     }
 }
+
+/// Resolve a registry dependency (§2, §8 of V3.4): pick the highest
+/// version in the registry index satisfying the requirement, fetch
+/// it into the cache, and return its manifest path, the written
+/// source, and the checksum.
+fn resolve_registry_dep(
+    opts: &ResolveOpts,
+    dep: &crate::manifest::Dependency,
+    requirer: &Manifest,
+) -> Result<(PathBuf, String, String, String), String> {
+    let registry = match &dep.registry {
+        Some(spec) => registry::registry_dir(spec)?,
+        None => match &opts.registry_override {
+            Some(spec) => registry::registry_dir(spec)?,
+            None => registry::default_registry(&opts.ferra_home),
+        },
+    };
+    let entries = registry::read_index(&registry, &dep.name)?;
+    let Some(entry) = registry::pick_version(&entries, dep.version.as_ref()) else {
+        let req = dep
+            .version
+            .as_ref()
+            .map(|r| r.text.clone())
+            .unwrap_or_else(|| "any".to_string());
+        return Err(format!(
+            "error: package '{}' {} not found in registry '{}' (declared in ferra.toml at {}:{})",
+            dep.name,
+            req,
+            registry.display(),
+            display_path(&requirer.path),
+            dep.line
+        ));
+    };
+    let cached = registry::fetch_registry_package(
+        &registry,
+        entry,
+        &dep.name,
+        &opts.ferra_home,
+        opts.offline,
+    )?;
+    let source = format!("registry+{}@{}", dep.name, entry.version);
+    Ok((
+        cached.join("ferra.toml"),
+        source.clone(),
+        source,
+        entry.checksum.clone(),
+    ))
+}
+
+/// Resolve a git dependency (§8.3 of V3.4): ensure the checkout
+/// exists in the cache (clone it when needed, unless `--offline`),
+/// and return its manifest path, written source, and checksum. A
+/// git package's own `ferra.toml` must name the declared package.
+fn resolve_git_dep(
+    opts: &ResolveOpts,
+    dep: &crate::manifest::Dependency,
+    requirer: &Manifest,
+) -> Result<(PathBuf, String, String, Option<String>), String> {
+    let url = dep.git.clone().unwrap_or_default();
+    let (git_ref, is_pinned) = dep.git_ref();
+    let cached = registry::ensure_git_checkout(
+        &url,
+        &git_ref,
+        is_pinned,
+        &opts.ferra_home,
+        opts.offline,
+    )?;
+    let manifest_path = cached.join("ferra.toml");
+    let checked = parse_manifest_file(&manifest_path)
+        .map_err(|e| format!("error: git dependency '{url}@{git_ref}': {e}"))?;
+    if checked.name != dep.name {
+        return Err(format!(
+            "error: git dependency '{}' at '{url}@{git_ref}' is a package named '{}', not '{}'",
+            dep.name, checked.name, dep.name
+        ));
+    }
+    let _ = requirer;
+    let source = format!("git+{url}@{git_ref}");
+    let checksum = registry::package_checksum(&cached).ok();
+    Ok((manifest_path, source.clone(), source, checksum))
+}
+
 
 /// Resolve the dependency graph rooted at `root_manifest_path`
 /// (§4.2). `lockfile_dir` is the directory the lockfile lives in
@@ -406,54 +601,110 @@ pub fn resolve(
     resolve_with_opts(root_manifest_path, lockfile_dir, ResolveOpts::default())
 }
 
-/// Like `resolve`, with explicit v3.4 options (§8).
+/// Like `resolve`, with explicit options (v3.4 §8, v4.3.1 §7).
 pub fn resolve_with_opts(
     root_manifest_path: &Path,
     lockfile_dir: &Path,
     opts: ResolveOpts,
 ) -> Result<ResolvedGraph, String> {
+    if opts.all_features && opts.no_default_features {
+        return Err(
+            "error: --all-features and --no-default-features cannot be combined".to_string(),
+        );
+    }
     let lockfile_dir_canon =
         std::fs::canonicalize(lockfile_dir).unwrap_or_else(|_| lockfile_dir.to_path_buf());
-    let mut walker = Walker {
-        visited: HashMap::new(),
-        by_name: HashMap::new(),
-        by_normalized: HashMap::new(),
-        as_written: HashMap::new(),
-        stack: Vec::new(),
-        requirers: HashMap::new(),
-        packages: Vec::new(),
-        lockfile_dir: lockfile_dir_canon,
-        opts,
-        next_source: None,
-    };
-    walker.visit(root_manifest_path, None)?;
-    // Fix up requirers (they were recorded by canonical dir, but
-    // the push above looked them up by the manifest's raw dir).
-    for pkg in &mut walker.packages {
-        if let Some(reqs) = walker.requirers.get(&pkg.dir) {
-            pkg.requirers = reqs.clone();
+    let root_manifest = parse_manifest_file(root_manifest_path)?;
+    if !root_manifest.has_package {
+        return Err(format!(
+            "error: invalid ferra.toml at {}: manifest has no [package] section; a dependency must be a package",
+            display_path(root_manifest_path)
+        ));
+    }
+    // v4.3.1 §7: validate the command-line feature selection
+    // against the root package before resolving anything.
+    for f in &opts.root_features {
+        if !root_manifest.declares_feature(f) {
+            return Err(format!(
+                "error: package '{}' does not declare feature '{f}'; declared features are: {}",
+                root_manifest.name,
+                root_manifest.declared_features().join(", ")
+            ));
         }
     }
-    let root = walker
-        .packages
-        .iter()
-        .find(|p| {
-            // The root is the package whose manifest was passed in.
-            std::fs::canonicalize(root_manifest_path)
-                .ok()
-                .and_then(|c| c.parent().map(|d| d.to_path_buf()))
-                == Some(p.dir.clone())
-        })
-        .map(|p| p.normalized.clone())
-        .unwrap_or_else(|| walker.packages.last().map(|p| p.normalized.clone()).unwrap_or_default());
+    let mut resolver = Resolver {
+        states: Vec::new(),
+        by_normalized: HashMap::new(),
+        by_name: HashMap::new(),
+        by_dir: HashMap::new(),
+        discovered: HashMap::new(),
+        lockfile_dir: lockfile_dir_canon,
+        opts: opts.clone(),
+    };
+    let root = resolver.add_package(root_manifest, None, ".".to_string())?;
+    resolver.states[root].default_on = !opts.no_default_features;
+    for f in &opts.root_features {
+        resolver.states[root].requested.insert(f.clone());
+    }
+    if opts.all_features {
+        for f in resolver.states[root].manifest.declared_features() {
+            resolver.states[root].requested.insert(f);
+        }
+        resolver.states[root].default_on = true;
+    }
+    resolver.fixpoint()?;
+    let order = resolver.topo_order(root)?;
+    let root_norm = crate::manifest::normalize_name(&resolver.states[root].manifest.name);
+    let mut packages: Vec<ResolvedPackage> = Vec::new();
+    for idx in order {
+        let state = &resolver.states[idx];
+        let manifest = &state.manifest;
+        let deps: Vec<(String, Option<VersionReq>)> = manifest
+            .dependencies
+            .iter()
+            .filter(|d| {
+                state
+                    .included_deps
+                    .contains(&crate::manifest::normalize_name(&d.name))
+            })
+            .map(|d| (crate::manifest::normalize_name(&d.name), d.version.clone()))
+            .collect();
+        let mut disabled_deps: Vec<String> = manifest
+            .dependencies
+            .iter()
+            .filter(|d| {
+                d.optional
+                    && !state
+                        .included_deps
+                        .contains(&crate::manifest::normalize_name(&d.name))
+            })
+            .map(|d| crate::manifest::normalize_name(&d.name))
+            .collect();
+        disabled_deps.sort();
+        packages.push(ResolvedPackage {
+            name: manifest.name.clone(),
+            normalized: crate::manifest::normalize_name(&manifest.name),
+            version: manifest.version,
+            dir: state.dir.clone(),
+            manifest: manifest.clone(),
+            source: state.source.clone(),
+            checksum: state.checksum.clone(),
+            deps,
+            requirers: state.requirers.clone(),
+            enabled_features: state.enabled.iter().cloned().collect(),
+            disabled_deps,
+        });
+    }
     let graph = ResolvedGraph {
-        root,
-        packages: walker.packages,
+        root: root_norm,
+        packages,
     };
     check_requirements(&graph)?;
     // v3.1.0: a freestanding package may not depend on a hosted
     // package (see docs/design/V3.1.md §1) — a hosted dependency would pull
     // in Linux syscalls / stdout / threads the kernel has not got.
+    // v4.3.1: only included dependencies are in the graph, so a
+    // disabled optional hosted dependency does not trip this.
     if let Some(root_pkg) = graph.packages.iter().find(|p| p.normalized == graph.root) {
         if root_pkg.manifest.freestanding {
             for pkg in &graph.packages {
@@ -872,6 +1123,198 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// Write a package from raw manifest text (v4.3.1 tests).
+    fn write_raw_pkg(dir: &Path, toml: &str, lib: bool) {
+        let _ = fs::create_dir_all(dir.join("src"));
+        fs::write(dir.join("ferra.toml"), toml).unwrap();
+        if lib {
+            fs::write(dir.join("src/lib.fer"), "pub fn f() -> i32 { 1 }\n").unwrap();
+        } else {
+            fs::write(dir.join("src/main.fer"), "fn main() {}\n").unwrap();
+        }
+    }
+
+    #[test]
+    fn optional_dep_absent_until_enabled() {
+        // v4.3.1 §3.3: a disabled optional dependency is not
+        // resolved at all — its directory need not exist.
+        let base = tmp("optabsent");
+        let _ = fs::remove_dir_all(&base);
+        write_raw_pkg(
+            &base.join("app"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nghost = { path = \"../ghost\", optional = true }\n[features]\ndefault = []\nwith-ghost = [\"dep:ghost\"]\n",
+            false,
+        );
+        let g = resolve_root(&base.join("app")).unwrap();
+        assert_eq!(g.packages.len(), 1);
+        assert_eq!(g.root_package().disabled_deps, vec!["ghost"]);
+        assert_eq!(g.root_package().enabled_features, vec!["default"]);
+        // Enabling it (without creating it) is the missing-dep error.
+        let opts = ResolveOpts {
+            root_features: vec!["with-ghost".to_string()],
+            ..ResolveOpts::default()
+        };
+        let err = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts)
+            .unwrap_err();
+        assert!(err.contains("cannot find dependency 'ghost'"), "{err}");
+        // Create it: now the feature pulls it into the graph.
+        write_pkg(&base.join("ghost"), "ghost", "0.1.0", true, &[]);
+        let opts = ResolveOpts {
+            root_features: vec!["with-ghost".to_string()],
+            ..ResolveOpts::default()
+        };
+        let g = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts).unwrap();
+        assert_eq!(g.packages.len(), 2);
+        assert!(g.get("ghost").is_some());
+        assert!(g.root_package().disabled_deps.is_empty());
+        assert_eq!(
+            g.root_package().enabled_features,
+            vec!["default", "with-ghost"]
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn feature_unification_diamond_and_default_features() {
+        // v4.3.1 §6: b and c request different features of d;
+        // d is resolved once with the union. c also disables
+        // default, but b enables it, so default stays on.
+        let base = tmp("unify");
+        let _ = fs::remove_dir_all(&base);
+        write_raw_pkg(
+            &base.join("d"),
+            "[package]\nname = \"d\"\nversion = \"0.1.0\"\n[lib]\n[features]\ndefault = [\"base\"]\nbase = []\nx = []\ny = []\n",
+            true,
+        );
+        write_raw_pkg(
+            &base.join("b"),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\n[lib]\n[dependencies]\nd = { path = \"../d\", features = [\"x\"] }\n",
+            true,
+        );
+        write_raw_pkg(
+            &base.join("c"),
+            "[package]\nname = \"c\"\nversion = \"0.1.0\"\n[lib]\n[dependencies]\nd = { path = \"../d\", features = [\"y\"], default-features = false }\n",
+            true,
+        );
+        write_raw_pkg(
+            &base.join("a"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[dependencies]\nb = { path = \"../b\" }\nc = { path = \"../c\" }\n",
+            false,
+        );
+        let g = resolve_root(&base.join("a")).unwrap();
+        assert_eq!(g.packages.iter().filter(|p| p.normalized == "d").count(), 1);
+        assert_eq!(
+            g.get("d").unwrap().enabled_features,
+            vec!["base", "default", "x", "y"]
+        );
+        // With only c in the graph, default-features = false
+        // really does keep default (and base) off.
+        write_raw_pkg(
+            &base.join("a2"),
+            "[package]\nname = \"a2\"\nversion = \"0.1.0\"\n[dependencies]\nc = { path = \"../c\" }\n",
+            false,
+        );
+        let g = resolve_root(&base.join("a2")).unwrap();
+        assert_eq!(g.get("d").unwrap().enabled_features, vec!["y"]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn transitive_and_weak_feature_references() {
+        // v4.3.1 §2.2: `lib/tls` enables lib's tls feature (and
+        // lib's optional tls dep through it); `opt?/ring` only
+        // fires when opt is included some other way.
+        let base = tmp("transitive");
+        let _ = fs::remove_dir_all(&base);
+        write_raw_pkg(
+            &base.join("tls"),
+            "[package]\nname = \"tls\"\nversion = \"0.1.0\"\n[lib]\n[features]\nring = []\n",
+            true,
+        );
+        write_raw_pkg(
+            &base.join("lib"),
+            "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[lib]\n[dependencies]\ntls = { path = \"../tls\", optional = true }\n[features]\ndefault = []\ntls = [\"dep:tls\"]\nring = [\"tls?/ring\"]\n",
+            true,
+        );
+        write_raw_pkg(
+            &base.join("app"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nlib = { path = \"../lib\" }\n[features]\ndefault = []\nsecure = [\"lib/tls\"]\nring = [\"lib/ring\"]\n",
+            false,
+        );
+        // Default: no tls package at all.
+        let g = resolve_root(&base.join("app")).unwrap();
+        assert!(g.get("tls").is_none());
+        // ring alone: weak reference does not pull tls in.
+        let opts = ResolveOpts {
+            root_features: vec!["ring".to_string()],
+            ..ResolveOpts::default()
+        };
+        let g = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts).unwrap();
+        assert!(g.get("tls").is_none(), "weak ref must not enable the dep");
+        assert_eq!(g.get("lib").unwrap().enabled_features, vec!["default", "ring"]);
+        // secure + ring: tls included, and the weak ref fires.
+        let opts = ResolveOpts {
+            root_features: vec!["secure".to_string(), "ring".to_string()],
+            ..ResolveOpts::default()
+        };
+        let g = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts).unwrap();
+        assert_eq!(
+            g.get("lib").unwrap().enabled_features,
+            vec!["default", "ring", "tls"]
+        );
+        assert_eq!(
+            g.get("tls").unwrap().enabled_features,
+            vec!["default", "ring"]
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unknown_feature_requests_are_errors() {
+        let base = tmp("unknownfeat");
+        let _ = fs::remove_dir_all(&base);
+        write_raw_pkg(
+            &base.join("lib"),
+            "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[lib]\n[features]\nknown = []\n",
+            true,
+        );
+        // Edge request for an undeclared feature.
+        write_raw_pkg(
+            &base.join("app"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nlib = { path = \"../lib\", features = [\"nope\"] }\n",
+            false,
+        );
+        let err = resolve_root(&base.join("app")).unwrap_err();
+        assert!(err.contains("requests feature 'nope' of package 'lib'"), "{err}");
+        assert!(err.contains("declared features are: default, known"), "{err}");
+        // CLI request for an undeclared root feature.
+        write_raw_pkg(
+            &base.join("app"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nlib = { path = \"../lib\" }\n",
+            false,
+        );
+        let opts = ResolveOpts {
+            root_features: vec!["nope".to_string()],
+            ..ResolveOpts::default()
+        };
+        let err = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts)
+            .unwrap_err();
+        assert!(err.contains("package 'app' does not declare feature 'nope'"), "{err}");
+        // --all-features enables everything declared on the root.
+        write_raw_pkg(
+            &base.join("app"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[features]\ndefault = []\na = []\nb = [\"a\"]\n",
+            false,
+        );
+        let opts = ResolveOpts {
+            all_features: true,
+            ..ResolveOpts::default()
+        };
+        let g = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts).unwrap();
+        assert_eq!(g.root_package().enabled_features, vec!["a", "b", "default"]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn workspace_glob_expansion() {
         let base = tmp("wsglob");
@@ -919,8 +1362,7 @@ mod tests {
         fs::write(base.join("app/src/main.fer"), "fn main() {}\n").unwrap();
         let opts = ResolveOpts {
             ferra_home: home.clone(),
-            offline: false,
-            registry_override: None,
+            ..ResolveOpts::default()
         };
         let g = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts).unwrap();
         assert_eq!(g.packages.len(), 2);
@@ -932,7 +1374,7 @@ mod tests {
         let opts_off = ResolveOpts {
             ferra_home: home.clone(),
             offline: true,
-            registry_override: None,
+            ..ResolveOpts::default()
         };
         let g2 = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts_off).unwrap();
         assert_eq!(g2.get("shout").unwrap().version, Version::new(0, 1, 5));
@@ -947,8 +1389,7 @@ mod tests {
         .unwrap();
         let opts = ResolveOpts {
             ferra_home: home,
-            offline: false,
-            registry_override: None,
+            ..ResolveOpts::default()
         };
         let err = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts).unwrap_err();
         assert!(err.contains("not found in registry"), "{err}");
@@ -998,8 +1439,7 @@ mod tests {
         fs::write(base.join("app/src/main.fer"), "fn main() {}\n").unwrap();
         let opts = ResolveOpts {
             ferra_home: home.clone(),
-            offline: false,
-            registry_override: None,
+            ..ResolveOpts::default()
         };
         let g = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts).unwrap();
         let pkg = g.get("net_extra").unwrap();
@@ -1010,7 +1450,7 @@ mod tests {
         let opts_off = ResolveOpts {
             ferra_home: home.clone(),
             offline: true,
-            registry_override: None,
+            ..ResolveOpts::default()
         };
         let g2 = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts_off).unwrap();
         assert_eq!(g2.get("net_extra").unwrap().version, Version::new(0, 3, 0));
@@ -1025,8 +1465,7 @@ mod tests {
         .unwrap();
         let opts = ResolveOpts {
             ferra_home: home,
-            offline: false,
-            registry_override: None,
+            ..ResolveOpts::default()
         };
         let g3 = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts).unwrap();
         assert_eq!(g3.get("net_extra").unwrap().version, Version::new(0, 3, 0));

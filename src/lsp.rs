@@ -1145,7 +1145,7 @@ fn check_document(
     };
     let prog = match find_manifest(trigger) {
         Some(manifest_path) => check_project(trigger, &manifest_path, overrides)?,
-        None => crate::modules::load_program_with_overrides(trigger, overrides).map_err(|e| {
+        None => crate::modules::load_program_with_features_tests(trigger, overrides, &[], true).map_err(|e| {
             err(e.message, e.file, e.line, e.col)
         })?,
     };
@@ -1226,7 +1226,7 @@ fn check_project(
         .or_else(|| specs.iter().find(|s| !s.is_lib))
         .or_else(|| specs.first())
         .ok_or_else(|| err("package has no targets to check".to_string()))?;
-    let roots = crate::project_roots(&graph, &selected_norm, spec).map_err(|e| err(e))?;
+    let roots = crate::project_roots_tests(&graph, &selected_norm, spec, true, true).map_err(|e| err(e))?;
     crate::modules::load_project_with_overrides(&roots, overrides).map_err(|e| {
         Diagnostic {
             file: e.file.unwrap_or_else(|| trigger.to_path_buf()),

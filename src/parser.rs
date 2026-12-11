@@ -132,6 +132,16 @@ fn describe(kind: &TokenKind) -> String {
         TokenKind::LBracket => "'['".into(),
         TokenKind::RBracket => "']'".into(),
         TokenKind::Question => "'?'".into(),
+        TokenKind::Hash => "'#'".into(),
+    }
+}
+
+/// v4.3.1: one `Program::item_cfgs` entry: `""` for an ungated
+/// item, else `<pub-flag><attr-line>:<encoded-predicate>`.
+fn cfg_entry(cfg: &Option<(String, usize)>, is_pub: bool) -> String {
+    match cfg {
+        None => String::new(),
+        Some((pred, line)) => format!("{}{line}:{pred}", if is_pub { "1" } else { "0" }),
     }
 }
 
@@ -246,8 +256,17 @@ impl Parser {
 
     pub fn parse_program(&mut self) -> Result<Program, ParseError> {
         let mut items = Vec::new();
+        let mut item_cfgs: Vec<String> = Vec::new();
         let mut visibility = HashMap::new();
+        // v4.5: top-level fn names seen in this file, with their
+        // #[test] flag, for duplicate/reserved checks (§2.3).
+        let mut fn_names: Vec<(String, bool)> = Vec::new();
         while !self.check(&TokenKind::Eof) {
+            // v4.3.1: `#[cfg(feature = "...")]` attributes before
+            // a top-level item (docs/design/V4.3.1.md §5). The
+            // encoded predicate travels in `item_cfgs`, parallel
+            // to `items`; the module loader filters by it.
+            let (cfg, is_test, _test_line) = self.parse_attrs()?;
             // `pub` is allowed before any item; it is recorded in
             // the program's visibility map (Phase 7 modules).
             let is_pub = if self.check(&TokenKind::KwPub) {
@@ -260,7 +279,14 @@ impl Parser {
             if self.check(&TokenKind::KwUnsafe)
                 && matches!(self.peek_at(1).kind, TokenKind::KwFn)
             {
+                if is_test {
+                    return self.err(
+                        "#[test] cannot be applied to an `unsafe fn`; write a plain `fn` and use an `unsafe` block inside the body"
+                            .to_string(),
+                    );
+                }
                 let f = self.parse_fn()?;
+                self.register_fn_name(&mut fn_names, &f.name, false)?;
                 visibility.insert(
                     f.name.clone(),
                     ItemVis {
@@ -270,6 +296,7 @@ impl Parser {
                     },
                 );
                 items.push(Item::Fn(f));
+                item_cfgs.push(cfg_entry(&cfg, is_pub));
                 continue;
             }
             // v4.0: `async fn` at top level (`async` is a
@@ -277,8 +304,15 @@ impl Parser {
             if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "async")
                 && matches!(self.peek_at(1).kind, TokenKind::KwFn)
             {
+                if is_test {
+                    return self.err(
+                        "#[test] cannot be applied to an `async fn`; write a plain `fn` and use `std::future::block_on` inside the body"
+                            .to_string(),
+                    );
+                }
                 self.advance(); // 'async'
                 let f = self.parse_fn_async(true)?;
+                self.register_fn_name(&mut fn_names, &f.name, false)?;
                 visibility.insert(
                     f.name.clone(),
                     ItemVis {
@@ -288,11 +322,17 @@ impl Parser {
                     },
                 );
                 items.push(Item::Fn(f));
+                item_cfgs.push(cfg_entry(&cfg, is_pub));
                 continue;
             }
             match self.peek_kind() {
                 TokenKind::KwFn => {
-                    let f = self.parse_fn()?;
+                    let mut f = self.parse_fn()?;
+                    self.register_fn_name(&mut fn_names, &f.name, is_test)?;
+                    if is_test {
+                        self.validate_test_fn(&f)?;
+                        f.name = format!("{}{}", crate::ast::TEST_FN_PREFIX, f.name);
+                    }
                     visibility.insert(
                         f.name.clone(),
                         ItemVis {
@@ -301,9 +341,16 @@ impl Parser {
                             package: String::new(),
                         },
                     );
-                    items.push(Item::Fn(f))
+                    items.push(Item::Fn(f));
+                    item_cfgs.push(cfg_entry(&cfg, is_pub));
                 }
                 TokenKind::KwStruct => {
+                    if is_test {
+                        return self.err(
+                            "#[test] can only be applied to a free function, not a `struct`"
+                                .to_string(),
+                        );
+                    }
                     let s = self.parse_struct()?;
                     visibility.insert(
                         s.name.clone(),
@@ -313,9 +360,16 @@ impl Parser {
                             package: String::new(),
                         },
                     );
-                    items.push(Item::Struct(s))
+                    items.push(Item::Struct(s));
+                    item_cfgs.push(cfg_entry(&cfg, is_pub));
                 }
                 TokenKind::KwEnum => {
+                    if is_test {
+                        return self.err(
+                            "#[test] can only be applied to a free function, not an `enum`"
+                                .to_string(),
+                        );
+                    }
                     let e = self.parse_enum()?;
                     visibility.insert(
                         e.name.clone(),
@@ -325,9 +379,16 @@ impl Parser {
                             package: String::new(),
                         },
                     );
-                    items.push(Item::Enum(e))
+                    items.push(Item::Enum(e));
+                    item_cfgs.push(cfg_entry(&cfg, is_pub));
                 }
                 TokenKind::KwConst => {
+                    if is_test {
+                        return self.err(
+                            "#[test] can only be applied to a free function, not a `const`"
+                                .to_string(),
+                        );
+                    }
                     let c = self.parse_const()?;
                     visibility.insert(
                         c.name.clone(),
@@ -337,9 +398,16 @@ impl Parser {
                             package: String::new(),
                         },
                     );
-                    items.push(Item::Const(c))
+                    items.push(Item::Const(c));
+                    item_cfgs.push(cfg_entry(&cfg, is_pub));
                 }
                 TokenKind::KwImpl => {
+                    if is_test {
+                        return self.err(
+                            "#[test] can only be applied to a free function, not an `impl` block"
+                                .to_string(),
+                        );
+                    }
                     // Phase 8: `impl Type { ... }` / `impl Trait for Type`.
                     let imp = self.parse_impl()?;
                     // Visibility is recorded per method, under the
@@ -357,9 +425,16 @@ impl Parser {
                             );
                         }
                     }
-                    items.push(imp)
+                    items.push(imp);
+                    item_cfgs.push(cfg_entry(&cfg, is_pub));
                 }
                 TokenKind::KwTrait => {
+                    if is_test {
+                        return self.err(
+                            "#[test] can only be applied to a free function, not a `trait`"
+                                .to_string(),
+                        );
+                    }
                     let tr = self.parse_trait()?;
                     if let Item::Trait { name, .. } = &tr {
                         visibility.insert(
@@ -371,9 +446,16 @@ impl Parser {
                             },
                         );
                     }
-                    items.push(tr)
+                    items.push(tr);
+                    item_cfgs.push(cfg_entry(&cfg, is_pub));
                 }
                 TokenKind::KwMod => {
+                    if is_test {
+                        return self.err(
+                            "#[test] can only be applied to a free function, not a `mod` declaration"
+                                .to_string(),
+                        );
+                    }
                     // Phase 7: `mod foo;` loads `foo.fer` from the
                     // same directory as the current file (resolved
                     // by the module loader, not here). An inline
@@ -388,6 +470,7 @@ impl Parser {
                     }
                     self.expect(&TokenKind::Semi, "';'")?;
                     items.push(Item::Mod { name, line });
+                    item_cfgs.push(cfg_entry(&cfg, is_pub));
                 }
                 _ => {
                     let found = describe(self.peek_kind());
@@ -403,9 +486,180 @@ impl Parser {
             impl_trait_concrete: HashMap::new(),
             display_names: HashMap::new(),
             package_names: HashMap::new(),
+            pkg_disabled_deps: HashMap::new(),
             pkg_deps: HashMap::new(),
             item_files: HashMap::new(),
+            item_cfgs,
         })
+    }
+
+    /// v4.3.1/v4.5: parse the attribute run before a top-level
+    /// item: zero or more `#[cfg(...)]` attributes
+    /// (docs/design/V4.3.1.md §5.1) and at most one `#[test]`
+    /// (docs/design/V4.5.md §2), in any order. Returns the encoded
+    /// predicate (`feature=NAME`, `not(...)`, `all(...)`,
+    /// `any(...)`; multiple attributes AND together as
+    /// `all(...)`) and the line of the first attribute, or
+    /// `None` when the next item is ungated. Any other attribute
+    /// is a parse error — attributes are never silently ignored.
+    fn parse_attrs(
+        &mut self,
+    ) -> Result<(Option<(String, usize)>, bool, usize), ParseError> {
+        let mut preds: Vec<String> = Vec::new();
+        let mut first_line = 0usize;
+        let mut is_test = false;
+        let mut test_line = 0usize;
+        while self.check(&TokenKind::Hash) {
+            let hash = self.advance().clone();
+            if first_line == 0 {
+                first_line = hash.line;
+            }
+            self.expect(&TokenKind::LBracket, "'[' after '#'")?;
+            let (attr, attr_line, _) = self.expect_ident()?;
+            if attr == "test" {
+                if is_test {
+                    return self.err(
+                        "duplicate #[test] attribute on one item".to_string(),
+                    );
+                }
+                if self.check(&TokenKind::LParen) {
+                    return self.err(
+                        "#[test] takes no arguments; write plain #[test]"
+                            .to_string(),
+                    );
+                }
+                self.expect(&TokenKind::RBracket, "']' to close the #[test] attribute")?;
+                is_test = true;
+                test_line = attr_line;
+                continue;
+            }
+            if attr != "cfg" {
+                return self.err(format!(
+                    "unsupported attribute '#[{attr}]': only #[cfg(feature = \"...\")] and #[test] are supported"
+                ));
+            }
+            self.expect(&TokenKind::LParen, "'(' after 'cfg'")?;
+            let pred = self.parse_cfg_pred()?;
+            self.expect(&TokenKind::RParen, "')' to close 'cfg('")?;
+            self.expect(&TokenKind::RBracket, "']' to close the cfg attribute")?;
+            preds.push(pred);
+        }
+        let cfg = match preds.len() {
+            0 => None,
+            1 => Some((preds.pop().unwrap(), first_line)),
+            _ => Some((format!("all({})", preds.join(",")), first_line)),
+        };
+        Ok((cfg, is_test, test_line))
+    }
+
+    /// v4.5 (§2.3): register a top-level fn name in this file.
+    /// The `__ferra_test__` prefix is reserved, and a test may
+    /// not share a name with another fn (test or normal) in the
+    /// same file. Normal/normal duplicates keep the existing
+    /// downstream behaviour.
+    fn register_fn_name(
+        &self,
+        seen: &mut Vec<(String, bool)>,
+        name: &str,
+        is_test: bool,
+    ) -> Result<(), ParseError> {
+        if name.starts_with(crate::ast::TEST_FN_PREFIX) {
+            return self.err(format!(
+                "function name `{name}` uses the reserved prefix `__ferra_test__`; rename it"
+            ));
+        }
+        for (prev, prev_test) in seen.iter() {
+            // `#[test] fn main` may sit beside a normal `main`
+            // (§2.3); two test mains still collide.
+            let main_pair = name == "main" && is_test != *prev_test;
+            if prev == name && (is_test || *prev_test) && !main_pair {
+                return self.err(format!(
+                    "duplicate definition of `{name}`: a #[test] function cannot share its name with another function in the same file"
+                ));
+            }
+        }
+        seen.push((name.to_string(), is_test));
+        Ok(())
+    }
+
+    /// v4.5 (§2.2): a test fn is non-generic, parameterless and
+    /// unit-returning (`unsafe`/`async` are rejected earlier).
+    fn validate_test_fn(&self, f: &FnItem) -> Result<(), ParseError> {
+        if !f.type_params.is_empty() {
+            return self.err(format!(
+                "#[test] function `{}` must not be generic",
+                f.name
+            ));
+        }
+        if !f.params.is_empty() {
+            return self.err(format!(
+                "#[test] function `{}` must take no parameters",
+                f.name
+            ));
+        }
+        match &f.ret {
+            None | Some(Type::Unit) => Ok(()),
+            Some(t) => self.err(format!(
+                "#[test] function `{}` must return `()`, not `{}`",
+                f.name,
+                crate::ast::type_to_string(t)
+            )),
+        }
+    }
+
+    /// One cfg predicate (§5.1), encoded canonically.
+    fn parse_cfg_pred(&mut self) -> Result<String, ParseError> {
+        let (name, _, _) = self.expect_ident()?;
+        match name.as_str() {
+            "feature" => {
+                self.expect(&TokenKind::Eq, "'=' after 'feature' in cfg")?;
+                let tok = self.advance().clone();
+                match &tok.kind {
+                    TokenKind::Str(fname) => {
+                        if !crate::manifest::is_valid_feature_name(fname) {
+                            return self.err(format!(
+                                "invalid feature name '{fname}' in cfg: feature names must start with a lowercase letter and contain only lowercase letters, digits, '-' and '_'"
+                            ));
+                        }
+                        Ok(format!("feature={fname}"))
+                    }
+                    _ => self.err(
+                        "expected a string feature name in cfg, e.g. #[cfg(feature = \"tls\")]"
+                            .to_string(),
+                    ),
+                }
+            }
+            "not" | "all" | "any" => {
+                self.expect(
+                    &TokenKind::LParen,
+                    &format!("'(' after '{name}' in cfg"),
+                )?;
+                let mut args: Vec<String> = Vec::new();
+                if !self.check(&TokenKind::RParen) {
+                    loop {
+                        args.push(self.parse_cfg_pred()?);
+                        if self.check(&TokenKind::Comma) {
+                            self.advance();
+                            if self.check(&TokenKind::RParen) {
+                                break; // trailing comma
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "')' in cfg")?;
+                if name == "not" && args.len() != 1 {
+                    return self.err(
+                        "cfg 'not(...)' takes exactly one predicate".to_string(),
+                    );
+                }
+                Ok(format!("{name}({})", args.join(",")))
+            }
+            other => self.err(format!(
+                "unsupported cfg predicate '{other}': only feature = \"...\", not(...), all(...), and any(...) are supported"
+            )),
+        }
     }
 
     fn parse_fn(&mut self) -> Result<FnItem, ParseError> {
@@ -1987,6 +2241,77 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cfg_attributes_encode_predicates() {
+        // v4.3.1 §5: cfg predicates are encoded in the side
+        // table parallel to items; the AST itself is unchanged.
+        let src = "#[cfg(feature = \"tls\")]\npub fn f() -> i32 { 1 }\n#[cfg(all(feature = \"a\", not(feature = \"b\"), any()))]\nfn g() -> i32 { 2 }\nfn h() -> i32 { 3 }\n";
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.items.len(), 3);
+        assert_eq!(prog.item_cfgs[0], "11:feature=tls");
+        assert_eq!(prog.item_cfgs[1], "03:all(feature=a,not(feature=b),any())");
+        assert_eq!(prog.item_cfgs[2], "");
+    }
+
+    #[test]
+    fn cfg_attribute_errors_are_not_ignored() {
+        for (src, needle) in [
+            ("#[derive(Debug)]\nfn f() {}\n", "unsupported attribute"),
+            ("#[cfg(target_os = \"linux\")]\nfn f() {}\n", "unsupported cfg predicate"),
+            ("#[cfg(feature = \"Bad\")]\nfn f() {}\n", "invalid feature name"),
+            ("#[cfg(not(feature = \"a\", feature = \"b\"))]\nfn f() {}\n", "exactly one"),
+            ("fn f() {\n    #[cfg(feature = \"a\")]\n    let x = 1;\n}\n", "expected expression"),
+        ] {
+            let err = parse(src).unwrap_err();
+            assert!(err.message.contains(needle), "{src}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn test_attribute_renames_and_validates() {
+        // v4.5 §2: #[test] renames to the reserved internal
+        // name; cfg order and pub are free.
+        let prog = parse("#[test]\nfn adds() { assert!(true); }\n#[cfg(feature = \"tls\")]\n#[test]\npub fn tls_works() -> () {}\nfn main() {}\n").unwrap();
+        let names: Vec<&str> = prog
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Fn(f) => Some(f.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["__ferra_test__adds", "__ferra_test__tls_works", "main"]);
+        assert!(prog.item_cfgs[1].ends_with("feature=tls"), "{}", prog.item_cfgs[1]);
+        // A #[test] fn main coexists with a normal main.
+        let prog = parse("#[test]\nfn main() {}\nfn main() {}\n").unwrap();
+        assert_eq!(prog.items.len(), 2);
+    }
+
+    #[test]
+    fn test_attribute_errors_are_not_ignored() {
+        for (src, needle) in [
+            ("#[test]\n#[test]\nfn f() {}\n", "duplicate #[test]"),
+            ("#[test(x)]\nfn f() {}\n", "#[test] takes no arguments"),
+            ("#[should_panic]\nfn f() {}\n", "unsupported attribute"),
+            ("#[test]\nstruct S { x: i32 }\n", "only be applied to a free function"),
+            ("#[test]\nenum E { A }\n", "only be applied to a free function"),
+            ("#[test]\nconst C: i32 = 1;\n", "only be applied to a free function"),
+            ("#[test]\nmod m;\n", "only be applied to a free function"),
+            ("#[test]\nunsafe fn f() {}\n", "cannot be applied to an `unsafe fn`"),
+            ("#[test]\nasync fn f() {}\n", "cannot be applied to an `async fn`"),
+            ("#[test]\nfn f<T>(x: T) {}\n", "must not be generic"),
+            ("#[test]\nfn f(x: i32) {}\n", "must take no parameters"),
+            ("#[test]\nfn f() -> i32 { 1 }\n", "must return `()`"),
+            ("#[test]\nfn f() {}\nfn f() {}\n", "duplicate definition"),
+            ("#[test]\nfn f() {}\n#[test]\nfn f() {}\n", "duplicate definition"),
+            ("fn __ferra_test__f() {}\n", "reserved"),
+            ("struct S { x: i32 }\nimpl S { #[test] fn m(&self) {} }\n", "expected 'fn'"),
+        ] {
+            let err = parse(src).unwrap_err();
+            assert!(err.message.contains(needle), "{src}: {}", err.message);
+        }
+    }
 
     #[test]
     fn parse_hello_and_fib() {

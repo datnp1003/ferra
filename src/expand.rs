@@ -894,6 +894,10 @@ pub fn expand_program(prog: &Program) -> Result<Program, ExpandError> {
         package_names: prog.package_names.clone(),
         pkg_deps: prog.pkg_deps.clone(),
         item_files: prog.item_files.clone(),
+        // v4.3.1: cfg filtering happens in the loader, before
+        // expansion; the expanded program is cfg-free.
+        item_cfgs: Vec::new(),
+        pkg_disabled_deps: prog.pkg_disabled_deps.clone(),
     })
 }
 

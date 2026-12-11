@@ -3090,6 +3090,8 @@ impl Emitter {
         // LSP port (P0): the two new stdin std functions.
         self.emit_read_stdin_line();
         self.emit_read_stdin_bytes();
+        // v4.5 (docs/design/V4.5.md §7): process capture.
+        self.emit_process_run_capture();
         // v1.2: threads and mutexes (see docs/design/V1.2.md §3–§4).
         self.emit_mutex_new();
         self.emit_mutex_lock();
@@ -5989,7 +5991,7 @@ impl Emitter {
         self.reg_op(&[0xFF], 1, RCX); // dec %rcx
         self.shift_imm8(4, RCX, 1); // shl $1, %rcx
         self.rr(&[0x01], RSI, RCX); // add %rsi, %rcx (addr)
-        self.bytes(&[0x45, 0x88, 0x19]); // mov %r11b, (%rcx) (octet 1)
+        self.bytes(&[0x44, 0x88, 0x19]); // mov %r11b, (%rcx) (octet 1)
         self.reg_op(&[0xFF], 0, RCX); // inc %rcx (addr++)
         // Keep the write pointer in %r11: the digit loop below
         // clobbers %rcx. %r11's group value is spent.
@@ -5999,7 +6001,7 @@ impl Emitter {
         self.local("p6_v4_octet");
         self.rr(&[0x39], R10, RAX); // cmp %r10, %rax (i vs len)
         self.jcc_local(CC_JAE, "p6_v4_fail");
-        self.bytes(&[0x48, 0x0F, 0xB6, 0x0C, 0x07]); // movzbq (%rdi,%rax), %rdx
+        self.bytes(&[0x48, 0x0F, 0xB6, 0x14, 0x07]); // movzbq (%rdi,%rax), %rdx
         self.mov_imm32_reg(RCX, 0x2E); // '.'
         self.rr(&[0x39], RCX, RDX); // cmp %rcx, %rdx
         self.jcc_local(CC_JNE, "p6_v4_fail");
@@ -9280,6 +9282,139 @@ impl Emitter {
         self.call_sym("ferra_enum_new");
         self.b(0xC9); // leave
         self.ret();
+    }
+
+
+    /// v4.5 (docs/design/V4.5.md §7):
+    /// `ferra_process_run_capture(path in %rdi, arg in %rsi,
+    /// capture in %rdx) -> %rax`: fork+exec `path` with argv
+    /// `[path, arg]` and the inherited environment, stdout and
+    /// stderr merged into the capture file (created/truncated,
+    /// 0644); wait and return the exit code, `128 + signal`,
+    /// or -1 when the capture file cannot be opened or the
+    /// fork/wait fails. Exec failure in the child exits 127.
+    /// Linux x86-64 only — other targets get a `-1` stub and
+    /// `build_program` rejects the builtin there before emit.
+    /// Frame slots: -8 pathbuf, -16 argbuf, -24 capbuf, -32 fd,
+    /// -40 pid, -48 status, -56 result, -64 arg src, -72 cap
+    /// src, argv at -96/-88/-80.
+    fn emit_process_run_capture(&mut self) {
+        self.sym("ferra_process_run_capture");
+        if self.is_windows() || self.is_macos() {
+            self.bytes(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov $-1, %rax
+            self.ret();
+            return;
+        }
+        self.b(0x55); // push %rbp
+        self.rr(&[0x89], RSP, RBP);
+        self.imm8_reg(5, RSP, 96); // sub $96, %rsp
+        self.mem_rbp(&[0x89], RSI, -64); // arg src
+        self.mem_rbp(&[0x89], RDX, -72); // capture src
+        self.call_sym("ferra_path_to_cstr"); // path (already in %rdi)
+        self.mem_rbp(&[0x89], RAX, -8); // pathbuf
+        self.mem_rbp(&[0x8B], RDI, -64);
+        self.call_sym("ferra_path_to_cstr");
+        self.mem_rbp(&[0x89], RAX, -16); // argbuf
+        self.mem_rbp(&[0x8B], RDI, -72);
+        self.call_sym("ferra_path_to_cstr");
+        self.mem_rbp(&[0x89], RAX, -24); // capbuf
+        // open(capbuf, O_WRONLY|O_CREAT|O_TRUNC=577, 0644)
+        self.mem_rbp(&[0x8B], RDI, -24);
+        self.mov_imm32_reg(RSI, 577);
+        self.mov_imm32_reg(RDX, 420);
+        self.mov_imm32_reg(RAX, 2); // SYS_open
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JS, "fprc_fail");
+        self.mem_rbp(&[0x89], RAX, -32); // fd
+        self.mov_imm32_reg(RAX, 57); // SYS_fork
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JS, "fprc_fail_close");
+        self.jcc_local(CC_JE, "fprc_child");
+        // Parent: save pid, close the capture fd, wait.
+        self.mem_rbp(&[0x89], RAX, -40); // pid
+        self.mem_rbp(&[0x8B], RDI, -32);
+        self.mov_imm32_reg(RAX, 3); // SYS_close
+        self.syscall();
+        self.local("fprc_wait");
+        self.mem_rbp(&[0x8B], RDI, -40); // pid
+        self.mem_rbp(&[0x8D], RSI, -48); // &status
+        self.mov_imm32_reg(RDX, 0); // options
+        self.mov_imm32_reg(R10, 0); // rusage = NULL
+        self.mov_imm32_reg(RAX, 61); // SYS_wait4
+        self.syscall();
+        self.imm8_reg(7, RAX, 0xFC); // cmp $-4, %rax (EINTR)
+        self.jcc_local(CC_JE, "fprc_wait");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JS, "fprc_fail");
+        // Decode status: signalled -> 128+signal, else exit code.
+        self.mem_rbp(&[0x8B], RAX, -48); // status
+        self.rr(&[0x89], RAX, RCX);
+        self.bytes(&[0x48, 0x81, 0xE1, 0x7F, 0x00, 0x00, 0x00]); // and $0x7f, %rcx
+        self.jcc_local(CC_JNE, "fprc_signal");
+        self.shift_imm8(5, RAX, 8); // shr $8, %rax
+        self.bytes(&[0x25, 0xFF, 0x00, 0x00, 0x00]); // and $0xff, %eax
+        self.jmp_local("fprc_done");
+        self.local("fprc_signal");
+        self.rr(&[0x89], RCX, RAX);
+        self.imm8_reg(0, RAX, 0x7F); // add $127, %rax (imm8 max)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax -> 128 + signal
+        self.jmp_local("fprc_done");
+        self.local("fprc_fail_close");
+        self.mem_rbp(&[0x8B], RDI, -32);
+        self.mov_imm32_reg(RAX, 3); // SYS_close
+        self.syscall();
+        self.local("fprc_fail");
+        self.bytes(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov $-1, %rax
+        self.local("fprc_done");
+        self.mem_rbp(&[0x89], RAX, -56); // result
+        self.mem_rbp(&[0x8B], RDI, -8);
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RDI, -16);
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RDI, -24);
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RAX, -56); // result
+        self.b(0xC9); // leave
+        self.ret();
+        // Child: dup2(fd, 1), dup2(fd, 2), execve.
+        self.local("fprc_child");
+        self.mem_rbp(&[0x8B], RDI, -32);
+        self.mov_imm32_reg(RSI, 1);
+        self.mov_imm32_reg(RAX, 33); // SYS_dup2
+        self.syscall();
+        self.mem_rbp(&[0x8B], RDI, -32);
+        self.mov_imm32_reg(RSI, 2);
+        self.mov_imm32_reg(RAX, 33); // SYS_dup2
+        self.syscall();
+        self.mem_rbp(&[0x8B], RAX, -32); // fd
+        self.imm8_reg(7, RAX, 2); // cmp $2, %rax
+        self.jcc_local(CC_JBE, "fprc_exec");
+        self.rr(&[0x89], RAX, RDI);
+        self.mov_imm32_reg(RAX, 3); // SYS_close
+        self.syscall();
+        self.local("fprc_exec");
+        self.mem_rbp(&[0x8B], RAX, -8); // pathbuf
+        self.mem_rbp(&[0x89], RAX, -96); // argv[0]
+        self.mem_rbp(&[0x8B], RAX, -16); // argbuf
+        self.mem_rbp(&[0x89], RAX, -88); // argv[1]
+        self.mem_rbp(&[0xC7], 0, -80);
+        self.u32(0); // argv[2] = NULL
+        self.mem_rbp(&[0x8B], RDI, -8); // path
+        self.mem_rbp(&[0x8D], RSI, -96); // argv
+        // envp = argv + (argc + 1) * 8, from the saved globals.
+        self.load_rip(RAX, "ferra_argc");
+        self.shift_imm8(4, RAX, 3); // shl $3, %rax
+        self.load_rip(RDX, "ferra_argv");
+        self.rr(&[0x01], RAX, RDX); // add %rax, %rdx
+        self.imm8_reg(0, RDX, 8); // add $8, %rdx
+        self.mov_imm32_reg(RAX, 59); // SYS_execve
+        self.syscall();
+        // Exec failed: exit 127.
+        self.mov_imm32_reg(RDI, 127);
+        self.mov_imm32_reg(RAX, 231); // SYS_exit_group
+        self.syscall();
     }
 
     /// `ferra_args() -> %rax`: build a `Vec<String>` from the

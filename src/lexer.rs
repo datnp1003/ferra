@@ -80,6 +80,9 @@ pub enum TokenKind {
     LBracket,
     RBracket,
     Question,
+    /// v4.3.1: `#` — only valid as the start of a
+    /// `#[cfg(feature = "...")]` attribute (docs/design/V4.3.1.md §5).
+    Hash,
     Eof,
 }
 
@@ -470,6 +473,7 @@ fn lex_inner(src: &str, keep_comments: bool) -> Result<Vec<Token>, LexError> {
             '[' => TokenKind::LBracket,
             ']' => TokenKind::RBracket,
             '?' => TokenKind::Question,
+            '#' => TokenKind::Hash,
             _ => {
                 return Err(LexError {
                     message: format!("unexpected character '{c}'"),

@@ -104,6 +104,7 @@ fn print_help() {
     println!("        Refuses a non-empty directory (except one that");
     println!("        contains only a .git directory).");
     println!("    ferra add <name> --path <dir> [--version <req>]");
+    println!("            [--features <a,b>] [--no-default-features] [--optional]");
     println!("        Add a path dependency to this package's ferra.toml");
     println!("        (a targeted textual insertion: comments and");
     println!("        formatting survive). Verifies the target exists");
@@ -139,6 +140,16 @@ fn print_help() {
     println!("        (`fresh <path>` per binary).");
     println!("    ferra build [--manifest-path <path>] [-p <pkg>] [--locked]");
     println!("            [--target <triple>] [--emit-asm] [--dump-ir]");
+    println!("            [--features <a,b>] [--no-default-features]");
+    println!("            [--all-features]");
+    println!("        v4.3.1 features (docs/design/V4.3.1.md): [features]");
+    println!("        in ferra.toml, optional dependencies enabled via");
+    println!("        dep:<name>, #[cfg(feature = \"...\")] item gating.");
+    println!("        --features enables root-package features (repeatable,");
+    println!("        comma/space separated; also accepted in single-file");
+    println!("        mode as the cfg enabled set). --no-default-features");
+    println!("        skips the root 'default' feature; --all-features");
+    println!("        enables every declared root feature.");
     println!("        Build the project found by walking up from the");
     println!("        current directory (or --manifest-path). Binaries");
     println!("        go to target/<bin-name> (target/<bin-name>.exe");
@@ -158,6 +169,17 @@ fn print_help() {
     println!("        Check the project: the library (if any) plus all");
     println!("        binary targets, no codegen. Still writes/updates");
     println!("        ferra.lock.");
+    println!("    ferra test [file.fer] [filter] [--features <a,b>]");
+    println!("            [--no-default-features] [--all-features]");
+    println!("            [-p <pkg>] [--workspace] [--bin <name>] [--locked]");
+    println!("        Run #[test] unit tests (docs/design/V4.5.md): with a");
+    println!("        .fer file, that file's tests; otherwise the selected");
+    println!("        package's library + binary targets (dependency tests");
+    println!("        do not run). An optional filter substring selects");
+    println!("        tests by display name. Each test runs in its own");
+    println!("        process; exit 0 = all pass, 1 = failure/compile");
+    println!("        error, 2 = usage error. Tests are excluded from");
+    println!("        normal build/run/check. Linux x86-64 only.");
     println!("    ferra fmt [path ...] [--check] [--diff]");
     println!("        Format .fer files in place (4-space indent, K&R braces,");
     println!("        max 100 columns). A path is a .fer file or a directory");
@@ -277,7 +299,22 @@ fn parse_and_check(file: &str) -> Result<ast::Program, String> {
 
 /// v3.1.0: like `parse_and_check`, with freestanding mode.
 fn parse_and_check_opts(file: &str, freestanding: bool) -> Result<ast::Program, String> {
-    let prog = modules::load_program(Path::new(file))?;
+    parse_and_check_features(file, freestanding, &[])
+}
+
+/// v4.3.1: like `parse_and_check_opts`, with the single-file cfg
+/// enabled set (`--features`, docs/design/V4.3.1.md §5.2).
+fn parse_and_check_features(
+    file: &str,
+    freestanding: bool,
+    features: &[String],
+) -> Result<ast::Program, String> {
+    let prog = modules::load_program_with_features(
+        Path::new(file),
+        &std::collections::HashMap::new(),
+        features,
+    )
+    .map_err(|e| e.legacy)?;
     check_program_opts(&prog, file, freestanding)
 }
 
@@ -401,6 +438,17 @@ struct Flags {
     /// v3.4: `--ferra-home <dir>` (the per-user Ferra directory;
     /// default `$HOME/.ferra`, or `$FERRA_HOME` when set).
     ferra_home: Option<String>,
+    /// v4.3.1: `--features <list>` (repeatable) — root-package
+    /// features to enable (docs/design/V4.3.1.md §7). In
+    /// single-file mode this is the cfg enabled set (§5.2).
+    features: Vec<String>,
+    /// v4.3.1: `--no-default-features` (project mode only).
+    no_default_features: bool,
+    /// v4.3.1: `--all-features` (project mode only).
+    all_features: bool,
+    /// v4.5: suppress the `assembly: <path>` notice (test
+    /// harness builds, whose stdout is the test report).
+    quiet_asm: bool,
 }
 
 impl Flags {
@@ -415,6 +463,8 @@ impl Flags {
             || self.offline
             || self.registry.is_some()
             || self.ferra_home.is_some()
+            || self.no_default_features
+            || self.all_features
     }
 
     /// The v3.4 resolution options for this build.
@@ -423,8 +473,31 @@ impl Flags {
             ferra_home: registry::ferra_home_with(self.ferra_home.as_deref()),
             offline: self.offline,
             registry_override: self.registry.clone(),
+            root_features: self.features.clone(),
+            no_default_features: self.no_default_features,
+            all_features: self.all_features,
         }
     }
+}
+
+/// v4.3.1: parse a `--features` list (comma- and/or
+/// space-separated, docs/design/V4.3.1.md §7) into `out`,
+/// deduplicated, validating feature-name shape.
+fn parse_feature_list(list: &str, out: &mut Vec<String>) -> Result<(), String> {
+    for name in list.split(|c: char| c == ',' || c.is_whitespace()) {
+        if name.is_empty() {
+            continue;
+        }
+        if !manifest::is_valid_feature_name(name) {
+            return Err(format!(
+                "error: invalid feature name '{name}': feature names must start with a lowercase letter and contain only lowercase letters, digits, '-' and '_'"
+            ));
+        }
+        if !out.iter().any(|f| f == name) {
+            out.push(name.to_string());
+        }
+    }
+    Ok(())
 }
 
 fn parse_flags(args: &[String]) -> Result<Flags, String> {
@@ -535,6 +608,18 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             other if other.starts_with("--bin=") => {
                 flags.bin = Some(other["--bin=".len()..].to_string());
             }
+            "--features" => {
+                i += 1;
+                match args.get(i) {
+                    Some(list) => parse_feature_list(list, &mut flags.features)?,
+                    None => return Err("error: --features needs a value".to_string()),
+                }
+            }
+            other if other.starts_with("--features=") => {
+                parse_feature_list(&other["--features=".len()..], &mut flags.features)?;
+            }
+            "--no-default-features" => flags.no_default_features = true,
+            "--all-features" => flags.all_features = true,
             "--lib" => flags.lib = true,
             other => return Err(format!("error: unknown flag: {other}")),
         }
@@ -654,6 +739,16 @@ fn ir_uses_net(prog: &ir::IrProgram) -> bool {
             ir::IrInstr::Drop { kind, .. } => {
                 matches!(kind, ir::DropKind::NetSocket)
             }
+            _ => false,
+        })
+    })
+}
+
+/// v4.5: whether the program uses `std::process::run_capture`.
+fn ir_uses_process(prog: &ir::IrProgram) -> bool {
+    prog.fns.iter().any(|f| {
+        f.instrs.iter().any(|ins| match ins {
+            ir::IrInstr::Call { name, .. } => name == "ferra_process_run_capture",
             _ => false,
         })
     })
@@ -803,6 +898,14 @@ fn build_program(
                 .to_string(),
         );
     }
+    // v4.5: `std::process::run_capture` is Linux x86-64 only
+    // (docs/design/V4.5.md §7).
+    if flags.target != Target::LinuxX86_64 && ir_uses_process(&ir_prog) {
+        return Err(
+            "error: std::process::run_capture is only supported on linux-x86_64 yet"
+                .to_string(),
+        );
+    }
     if flags.dump_ir {
         println!("{ir_prog}");
     }
@@ -930,7 +1033,7 @@ fn build_program(
     };
     fs::write(&asm_path, &asm)
         .map_err(|e| format!("error: cannot write {}: {e}", asm_path.display()))?;
-    if flags.emit_asm {
+    if flags.emit_asm && !flags.quiet_asm {
         println!("assembly: {}", asm_path.display());
     }
     let obj_path = temp_path("o");
@@ -1219,13 +1322,46 @@ fn resolve_workspace_union(
     for (m, _) in members {
         let g = resolve::resolve_with_opts(&m.path, lockfile_dir, opts.clone())?;
         for pkg in g.packages {
-            if let Some(existing) = merged.iter().find(|p| p.normalized == pkg.normalized) {
+            if let Some(existing) = merged.iter_mut().find(|p| p.normalized == pkg.normalized) {
                 if existing.version != pkg.version || existing.source != pkg.source {
                     return Err(format!(
                         "error: version conflict for package '{}' across workspace members: {} vs {}",
                         pkg.name, existing.version, pkg.version
                     ));
                 }
+                // v4.3.1 §6: workspace unification — a package
+                // shared by several members gets the union of its
+                // enabled features and included edges.
+                for f in &pkg.enabled_features {
+                    if !existing.enabled_features.contains(f) {
+                        existing.enabled_features.push(f.clone());
+                    }
+                }
+                existing.enabled_features.sort();
+                for d in &pkg.deps {
+                    if !existing.deps.iter().any(|(n, _)| n == &d.0) {
+                        existing.deps.push(d.clone());
+                    }
+                }
+                for r in &pkg.requirers {
+                    if !existing.requirers.contains(r) {
+                        existing.requirers.push(r.clone());
+                    }
+                }
+                existing.disabled_deps = existing
+                    .manifest
+                    .dependencies
+                    .iter()
+                    .filter(|d| {
+                        d.optional
+                            && !existing
+                                .deps
+                                .iter()
+                                .any(|(n, _)| n == &manifest::normalize_name(&d.name))
+                    })
+                    .map(|d| manifest::normalize_name(&d.name))
+                    .collect();
+                existing.disabled_deps.sort();
                 continue;
             }
             merged.push(pkg);
@@ -1251,6 +1387,22 @@ fn project_roots(
     graph: &resolve::ResolvedGraph,
     selected_norm: &str,
     spec: &TargetSpec,
+) -> Result<Vec<modules::ProjectPackage>, String> {
+    project_roots_tests(graph, selected_norm, spec, false, false)
+}
+
+/// Like `project_roots`, with v4.5 test inclusion: under
+/// `ferra test` the selected package's own target root keeps
+/// its tests (the library root only when the library itself is
+/// the target being tested); dependency roots never do. The
+/// LSP passes `keep_lib_tests` too, so library test bodies get
+/// diagnostics even when a binary target is selected.
+fn project_roots_tests(
+    graph: &resolve::ResolvedGraph,
+    selected_norm: &str,
+    spec: &TargetSpec,
+    test_mode: bool,
+    keep_lib_tests: bool,
 ) -> Result<Vec<modules::ProjectPackage>, String> {
     let selected = graph.get(selected_norm).ok_or_else(|| {
         format!("error: package '{selected_norm}' is not in the resolved graph")
@@ -1302,6 +1454,10 @@ fn project_roots(
             is_lib: true,
             is_main_target: false,
             direct_deps: pkg.deps.iter().map(|(n, _)| n.clone()).collect(),
+            enabled_features: pkg.enabled_features.clone(),
+            declared_features: pkg.manifest.declared_features(),
+            disabled_deps: pkg.disabled_deps.clone(),
+            keep_tests: false,
         });
     }
     // The package's own library (for a binary target; the lib
@@ -1324,6 +1480,10 @@ fn project_roots(
             is_lib: true,
             is_main_target: false,
             direct_deps: selected.deps.iter().map(|(n, _)| n.clone()).collect(),
+            enabled_features: selected.enabled_features.clone(),
+            declared_features: selected.manifest.declared_features(),
+            disabled_deps: selected.disabled_deps.clone(),
+            keep_tests: keep_lib_tests,
         });
     }
     if !spec.root.exists() {
@@ -1353,6 +1513,10 @@ fn project_roots(
         is_lib: spec.is_lib,
         is_main_target: !spec.is_lib,
         direct_deps: selected.deps.iter().map(|(n, _)| n.clone()).collect(),
+        enabled_features: selected.enabled_features.clone(),
+        declared_features: selected.manifest.declared_features(),
+        disabled_deps: selected.disabled_deps.clone(),
+        keep_tests: test_mode,
     });
     Ok(roots)
 }
@@ -1364,7 +1528,17 @@ fn load_and_check_target(
     spec: &TargetSpec,
     freestanding: bool,
 ) -> Result<ast::Program, String> {
-    let roots = project_roots(graph, selected_norm, spec)?;
+    load_and_check_target_tests(graph, selected_norm, spec, freestanding, false)
+}
+
+fn load_and_check_target_tests(
+    graph: &resolve::ResolvedGraph,
+    selected_norm: &str,
+    spec: &TargetSpec,
+    freestanding: bool,
+    test_mode: bool,
+) -> Result<ast::Program, String> {
+    let roots = project_roots_tests(graph, selected_norm, spec, test_mode, false)?;
     let prog = modules::load_project(&roots)?;
     let label = spec.root.display().to_string();
     check_program_opts(&prog, &label, freestanding)
@@ -1565,9 +1739,9 @@ fn run_one_package(
             })
             .collect();
         let pkgs = graph_packages_for(&graph, &selected_norm);
-        let pkg_inputs: Vec<(PathBuf, String)> = pkgs
+        let pkg_inputs: Vec<(PathBuf, String, Vec<String>)> = pkgs
             .iter()
-            .map(|p| (p.dir.clone(), p.normalized.clone()))
+            .map(|p| (p.dir.clone(), p.normalized.clone(), p.enabled_features.clone()))
             .collect();
         let stale = fingerprint::stale_packages(
             &target_dir,
@@ -1621,15 +1795,19 @@ fn run_one_package(
     // so the next build can be a no-op (§6.1).
     if action == "build" || action == "run" {
         for p in graph_packages_for(&graph, &selected_norm) {
-            if let Ok(hex) =
-                fingerprint::compute_fingerprint(&p.dir, VERSION, flags.target.name())
-            {
+            if let Ok(hex) = fingerprint::compute_fingerprint(
+                &p.dir,
+                VERSION,
+                flags.target.name(),
+                &p.enabled_features,
+            ) {
                 let _ = fingerprint::write_fingerprint(
                     &target_dir,
                     &p.normalized,
                     &hex,
                     VERSION,
                     flags.target.name(),
+                    &p.enabled_features,
                 );
             }
         }
@@ -1702,6 +1880,10 @@ fn run_workspace(
 
 /// Project-mode `build` / `run` / `check` (§6.2).
 fn run_project(action: &str, flags: &Flags, prog_args: &[String]) -> ExitCode {
+    if flags.all_features && flags.no_default_features {
+        eprintln!("error: --all-features and --no-default-features cannot be combined");
+        return ExitCode::from(2);
+    }
     let manifest_path = match discover_manifest(flags.manifest_path.as_deref()) {
         Ok(p) => p,
         Err(e) => {
@@ -1722,6 +1904,462 @@ fn run_project(action: &str, flags: &Flags, prog_args: &[String]) -> ExitCode {
             members,
             lockfile_dir,
         }) => run_workspace(action, flags, prog_args, &members, &lockfile_dir),
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+// ---------- v4.5: `ferra test` (docs/design/V4.5.md) ----------
+
+/// Discover the tests in a checked program: (internal name,
+/// display name) in item order (§3.6).
+fn discover_tests(prog: &ast::Program) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for item in &prog.items {
+        if let ast::Item::Fn(f) = item {
+            if ast::is_test_fn_name(&f.name) {
+                let display = match prog.display_names.get(&f.name) {
+                    Some(d) => ast::strip_test_prefix(d),
+                    None => {
+                        let bare = ast::strip_test_prefix(&f.name);
+                        match prog.visibility.get(&f.name) {
+                            Some(vis) if !vis.module.is_empty() => {
+                                format!("{}::{bare}", vis.module)
+                            }
+                            _ => bare,
+                        }
+                    }
+                };
+                out.push((f.name.clone(), display));
+            }
+        }
+    }
+    out
+}
+
+/// Run one target's tests (§4): print the report block, return
+/// (passed, failed). `Err` is a compile/spawn error message;
+/// results already printed stand.
+fn run_target_tests(
+    prog: &ast::Program,
+    target_name: &str,
+    label: &str,
+    harness_path: &Path,
+    capture_path: &Path,
+    flags: &Flags,
+    filter: Option<&str>,
+) -> Result<(usize, usize), String> {
+    let tests = discover_tests(prog);
+    let selected: Vec<&(String, String)> = tests
+        .iter()
+        .filter(|(_, display)| filter.map_or(true, |f| display.contains(f)))
+        .collect();
+    let filtered_out = tests.len() - selected.len();
+    let noun = if selected.len() == 1 { "test" } else { "tests" };
+    println!(
+        "running {} {noun} in target `{target_name}`",
+        selected.len()
+    );
+    let mut passed = 0usize;
+    let mut failures: Vec<(String, String, i32)> = Vec::new();
+    for (internal, display) in &selected {
+        // Harness program: drop the normal main and every other
+        // test, rename the chosen test to `main` (§4.1).
+        let mut harness = prog.clone();
+        harness.items.retain(|item| match item {
+            ast::Item::Fn(f) => {
+                f.name != "main"
+                    && (!ast::is_test_fn_name(&f.name) || &f.name == internal)
+            }
+            _ => true,
+        });
+        for item in &mut harness.items {
+            if let ast::Item::Fn(f) = item {
+                if &f.name == internal {
+                    f.name = "main".to_string();
+                }
+            }
+        }
+        let mut bflags = flags.clone();
+        bflags.output = Some(harness_path.to_string_lossy().into_owned());
+        bflags.quiet_asm = true;
+        build_program(&harness, label, &bflags)?;
+        // Run with stdout+stderr merged into the capture file,
+        // exactly the `run_capture` semantics (§4.2/§7), so both
+        // compilers report identical output.
+        let capture_file = fs::File::create(capture_path).map_err(|e| {
+            format!(
+                "error: cannot create capture file {}: {e}",
+                capture_path.display()
+            )
+        })?;
+        let capture_err = capture_file.try_clone().map_err(|e| {
+            format!(
+                "error: cannot create capture file {}: {e}",
+                capture_path.display()
+            )
+        })?;
+        let mut run_path = harness_path.to_path_buf();
+        if run_path
+            .parent()
+            .map(|p| p.as_os_str().is_empty())
+            .unwrap_or(false)
+        {
+            run_path = PathBuf::from(".").join(run_path);
+        }
+        let status = Command::new(&run_path)
+            .stdout(capture_file)
+            .stderr(capture_err)
+            .status()
+            .map_err(|e| {
+                format!("error: cannot run test harness {}: {e}", run_path.display())
+            })?;
+        #[cfg(unix)]
+        let code = {
+            use std::os::unix::process::ExitStatusExt;
+            status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+        };
+        #[cfg(not(unix))]
+        let code = status.code().unwrap_or(1);
+        if code == 0 {
+            passed += 1;
+            println!("test {display} ... ok");
+        } else {
+            println!("test {display} ... FAILED");
+            let output = fs::read_to_string(capture_path).unwrap_or_default();
+            failures.push((display.clone(), output, code));
+        }
+    }
+    let failed = failures.len();
+    if failed > 0 {
+        println!();
+        println!("failures:");
+        for (display, output, code) in &failures {
+            println!("---- {display} ----");
+            if output.is_empty() {
+                println!("(no output)");
+            } else {
+                print!("{output}");
+                if !output.ends_with('\n') {
+                    println!();
+                }
+            }
+            if *code != 101 {
+                println!("exit code: {code}");
+            }
+        }
+    }
+    println!();
+    let verdict = if failed == 0 { "ok" } else { "FAILED" };
+    println!(
+        "test result: {verdict}. {passed} passed; {failed} failed; {filtered_out} filtered out"
+    );
+    let _ = fs::remove_file(harness_path);
+    let _ = fs::remove_file(capture_path);
+    Ok((passed, failed))
+}
+
+/// Test one package (§3.1). Returns the exit code; a compile
+/// error stops the run (like `check`), test failures do not.
+fn run_one_package_test(
+    flags: &Flags,
+    filter: Option<&str>,
+    manifest: &manifest::Manifest,
+    lockfile_dir: &Path,
+    graph: Option<resolve::ResolvedGraph>,
+) -> ExitCode {
+    match effective_target(flags, manifest) {
+        Ok(t) if t == Target::LinuxX86_64 => {}
+        Ok(_) => {
+            eprintln!("error: 'ferra test' requires the linux-x86_64 target (the harness must execute on this host)");
+            return ExitCode::from(2);
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    }
+    let graph = match graph {
+        Some(g) => g,
+        None => match resolve_and_lock(
+            &manifest.path,
+            lockfile_dir,
+            flags.locked,
+            &flags.resolve_opts(),
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+    let selected_norm = manifest.normalized_name();
+    let mut specs = targets_for(manifest, true);
+    if let Some(bin) = &flags.bin {
+        match specs.iter().position(|s| !s.is_lib && s.name == *bin) {
+            Some(pos) => specs = vec![specs.remove(pos)],
+            None => {
+                eprintln!(
+                    "error: package '{}' has no binary target '{bin}'",
+                    manifest.name
+                );
+                return ExitCode::from(1);
+            }
+        }
+    }
+    let target_dir = lockfile_dir.join("target");
+    if let Err(e) = fs::create_dir_all(&target_dir) {
+        eprintln!("error: cannot create {}: {e}", target_dir.display());
+        return ExitCode::from(1);
+    }
+    let mut any_failed = false;
+    for spec in &specs {
+        let prog = match load_and_check_target_tests(
+            &graph,
+            &selected_norm,
+            spec,
+            false,
+            true,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        let harness_path = target_dir.join(format!("ferra-test-{}", spec.name));
+        let capture_path = target_dir.join(format!("ferra-test-{}.out", spec.name));
+        match run_target_tests(
+            &prog,
+            &spec.name,
+            &spec.root.display().to_string(),
+            &harness_path,
+            &capture_path,
+            flags,
+            filter,
+        ) {
+            Ok((_, failed)) => {
+                if failed > 0 {
+                    any_failed = true;
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if any_failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// `ferra test [file.fer] [filter] [flags]` (§3).
+fn cmd_test(args: &[String]) -> ExitCode {
+    let mut positionals: Vec<String> = Vec::new();
+    let mut flag_args: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            eprintln!("error: 'ferra test' does not take program arguments after `--`");
+            return ExitCode::from(2);
+        } else if a.starts_with('-') {
+            flag_args.push(a.clone());
+            // Flags taking a separate value: consume it too.
+            if matches!(
+                a.as_str(),
+                "--output"
+                    | "--target"
+                    | "--boot"
+                    | "--linker-script"
+                    | "--manifest-path"
+                    | "-p"
+                    | "--package"
+                    | "--bin"
+                    | "--registry"
+                    | "--ferra-home"
+                    | "--features"
+            ) && i + 1 < args.len()
+            {
+                flag_args.push(args[i + 1].clone());
+                i += 1;
+            }
+        } else {
+            positionals.push(a.clone());
+        }
+        i += 1;
+    }
+    let flags = match parse_flags(&flag_args) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    if flags.output.is_some() {
+        eprintln!("error: --output is not valid for 'ferra test'");
+        return ExitCode::from(2);
+    }
+    if flags.dump_ast || flags.dump_ir {
+        eprintln!("error: --dump-ast/--dump-ir are not valid for 'ferra test'");
+        return ExitCode::from(2);
+    }
+    if flags.lib {
+        eprintln!("error: --lib is only valid with 'ferra new' / 'ferra init'");
+        return ExitCode::from(2);
+    }
+    if flags.boot.is_some() || flags.linker_script.is_some() {
+        eprintln!("error: --boot/--linker-script are not valid for 'ferra test'");
+        return ExitCode::from(2);
+    }
+    if flags.target != Target::LinuxX86_64 {
+        eprintln!("error: 'ferra test' requires the linux-x86_64 target (the harness must execute on this host)");
+        return ExitCode::from(2);
+    }
+    if flags.all_features && flags.no_default_features {
+        eprintln!("error: --all-features and --no-default-features cannot be combined");
+        return ExitCode::from(2);
+    }
+    // Positionals: [file.fer] [filter] (§3.2/§3.5).
+    let (file, filter): (Option<String>, Option<String>) = match positionals.len() {
+        0 => (None, None),
+        1 => {
+            if positionals[0].ends_with(".fer") {
+                (Some(positionals[0].clone()), None)
+            } else {
+                (None, Some(positionals[0].clone()))
+            }
+        }
+        2 => {
+            if positionals[0].ends_with(".fer") {
+                (Some(positionals[0].clone()), Some(positionals[1].clone()))
+            } else {
+                eprintln!("error: usage: ferra test [file.fer] [filter]");
+                return ExitCode::from(2);
+            }
+        }
+        _ => {
+            eprintln!("error: usage: ferra test [file.fer] [filter]");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(file) = file {
+        if flags.has_project_flags() {
+            eprintln!("error: cannot combine a .fer file argument with project flags (-p, --manifest-path, --locked, --no-default-features, --all-features)");
+            return ExitCode::from(2);
+        }
+        if !Path::new(&file).exists() {
+            eprintln!("error: file not found: {file}");
+            return ExitCode::from(2);
+        }
+        let prog = match modules::load_program_with_features_tests(
+            Path::new(&file),
+            &std::collections::HashMap::new(),
+            &flags.features,
+            true,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{}", e.legacy);
+                return ExitCode::from(1);
+            }
+        };
+        let prog = match check_program_opts(&prog, &file, false) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        let stem = Path::new(&file)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "test".to_string());
+        let harness_path = Path::new(&file).with_extension("ferra-test");
+        let capture_path = Path::new(&file).with_extension("ferra-test.out");
+        return match run_target_tests(
+            &prog,
+            &stem,
+            &file,
+            &harness_path,
+            &capture_path,
+            &flags,
+            filter.as_deref(),
+        ) {
+            Ok((_, failed)) => {
+                if failed > 0 {
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    // Project mode.
+    let manifest_path = match discover_manifest(flags.manifest_path.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    match select_package(&manifest_path, &flags) {
+        Ok(Selection::One {
+            manifest,
+            lockfile_dir,
+        }) => run_one_package_test(&flags, filter.as_deref(), &manifest, &lockfile_dir, None),
+        Ok(Selection::All {
+            members,
+            lockfile_dir,
+        }) => {
+            let graph = match resolve_workspace_union(
+                &members,
+                &lockfile_dir,
+                flags.locked,
+                &flags.resolve_opts(),
+            ) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let mut code = ExitCode::SUCCESS;
+            for (manifest, _) in &members {
+                let c = run_one_package_test(
+                    &flags,
+                    filter.as_deref(),
+                    manifest,
+                    &lockfile_dir,
+                    Some(graph.clone()),
+                );
+                if c != ExitCode::SUCCESS {
+                    if c == ExitCode::from(2) {
+                        return c;
+                    }
+                    code = c;
+                    // Compile errors (also exit 1) stop the
+                    // workspace run only via the summary counts
+                    // being absent; test failures continue. The
+                    // distinction is not observable here, so a
+                    // failure of either kind continues to the
+                    // next member — except usage errors above.
+                }
+            }
+            code
+        }
         Err(e) => {
             eprintln!("{e}");
             ExitCode::from(1)
@@ -1921,6 +2559,42 @@ fn cmd_init(lib: bool) -> ExitCode {
 /// --branch <b>] [--version <req>]`: a targeted textual
 /// insertion into the current package's `ferra.toml` (§6.1, §11).
 /// Comments and formatting survive: the file is never re-emitted.
+/// v4.3.1: the feature-key suffix for a `ferra add` dependency
+/// entry (`features = [...]`, `default-features = false`,
+/// `optional = true`), each present only when requested.
+fn add_feature_suffix(features: &[String], no_default: bool, optional: bool) -> String {
+    let mut suffix = String::new();
+    if !features.is_empty() {
+        let quoted: Vec<String> = features.iter().map(|f| format!("\"{f}\"")).collect();
+        suffix.push_str(&format!(", features = [{}]", quoted.join(", ")));
+    }
+    if no_default {
+        suffix.push_str(", default-features = false");
+    }
+    if optional {
+        suffix.push_str(", optional = true");
+    }
+    suffix
+}
+
+/// v4.3.1: validate `ferra add --features` against the target
+/// package's declared features before editing the manifest.
+fn validate_add_features(
+    target: &manifest::Manifest,
+    features: &[String],
+) -> Result<(), String> {
+    for f in features {
+        if !target.declares_feature(f) {
+            return Err(format!(
+                "error: package '{}' does not declare feature '{f}'; declared features are: {}",
+                target.name,
+                target.declared_features().join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn cmd_add(args: &[String]) -> ExitCode {
     // Parse: `add <name> (--path <dir> | --version <req> |
     // --git <url>) [--version <req>] [--registry <url>]
@@ -1934,6 +2608,11 @@ fn cmd_add(args: &[String]) -> ExitCode {
     let mut registry: Option<String> = None;
     let mut version: Option<String> = None;
     let mut offline = false;
+    // v4.3.1 (docs/design/V4.3.1.md §7): feature keys for the new
+    // dependency entry.
+    let mut add_features: Vec<String> = Vec::new();
+    let mut add_no_default = false;
+    let mut add_optional = false;
     let mut i = 0;
     macro_rules! take_value {
         ($slot:ident, $flag:expr) => {{
@@ -1978,6 +2657,31 @@ fn cmd_add(args: &[String]) -> ExitCode {
                 version = Some(other["--version=".len()..].to_string());
             }
             "--offline" => offline = true,
+            "--features" => {
+                i += 1;
+                match args.get(i) {
+                    Some(list) => {
+                        if let Err(e) = parse_feature_list(list, &mut add_features) {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    }
+                    None => {
+                        eprintln!("error: --features needs a value");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other if other.starts_with("--features=") => {
+                if let Err(e) =
+                    parse_feature_list(&other["--features=".len()..], &mut add_features)
+                {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            }
+            "--no-default-features" => add_no_default = true,
+            "--optional" => add_optional = true,
             other if other.starts_with('-') => {
                 eprintln!("error: unknown flag for 'ferra add': {other}");
                 return ExitCode::from(2);
@@ -2075,9 +2779,14 @@ fn cmd_add(args: &[String]) -> ExitCode {
             );
             return ExitCode::from(1);
         }
+        if let Err(e) = validate_add_features(&target_manifest, &add_features) {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+        let suffix = add_feature_suffix(&add_features, add_no_default, add_optional);
         entry = match &version {
-            Some(v) => format!("{name} = {{ path = \"{dep_path}\", version = \"{v}\" }}"),
-            None => format!("{name} = {{ path = \"{dep_path}\" }}"),
+            Some(v) => format!("{name} = {{ path = \"{dep_path}\", version = \"{v}\"{suffix} }}"),
+            None => format!("{name} = {{ path = \"{dep_path}\"{suffix} }}"),
         };
         // The version warning below needs the target manifest.
         let text = match read_manifest_for_add(&manifest_path, &name) {
@@ -2120,7 +2829,10 @@ fn cmd_add(args: &[String]) -> ExitCode {
         if let Some(v) = &version {
             parts.push(format!("version = \"{v}\""));
         }
-        entry = format!("{name} = {{ {} }}", parts.join(", "));
+        // Git target features are validated at build time (the
+        // checkout is not fetched by `ferra add`).
+        let suffix = add_feature_suffix(&add_features, add_no_default, add_optional);
+        entry = format!("{name} = {{ {}{suffix} }}", parts.join(", "));
         let text = match read_manifest_for_add(&manifest_path, &name) {
             Ok(t) => t,
             Err(code) => return code,
@@ -2150,11 +2862,29 @@ fn cmd_add(args: &[String]) -> ExitCode {
     let req = manifest::VersionReq::parse(&req_text, &name, &manifest_path, 1).unwrap();
     match registry::pick_version(&entries, Some(&req)) {
         Some(found) => {
+            // v4.3.1: validate requested features against the
+            // resolved version's manifest in the registry tree.
+            let target_manifest_path = registry_dir.join(&found.dirname).join("ferra.toml");
+            if target_manifest_path.exists() {
+                match manifest::parse_manifest_file(&target_manifest_path) {
+                    Ok(target_manifest) => {
+                        if let Err(e) = validate_add_features(&target_manifest, &add_features) {
+                            eprintln!("{e}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            let suffix = add_feature_suffix(&add_features, add_no_default, add_optional);
             entry = match &registry {
                 Some(spec) => format!(
-                    "{name} = {{ version = \"{req_text}\", registry = \"{spec}\" }}"
+                    "{name} = {{ version = \"{req_text}\", registry = \"{spec}\"{suffix} }}"
                 ),
-                None => format!("{name} = {{ version = \"{req_text}\" }}"),
+                None => format!("{name} = {{ version = \"{req_text}\"{suffix} }}"),
             };
             println!(
                 "note: registry dependency '{name}' {} resolves to {} in '{}'",
@@ -2746,6 +3476,9 @@ fn main() -> ExitCode {
         Some("fmt") => {
             return cmd_fmt(&args[2..]);
         }
+        Some("test") => {
+            return cmd_test(&args[2..]);
+        }
         Some("lsp") => {
             return lsp::run_lsp(&args[2..]);
         }
@@ -2785,7 +3518,7 @@ fn main() -> ExitCode {
             }
             let file = file_arg.unwrap();
             if flags.has_project_flags() {
-                eprintln!("error: cannot combine a .fer file argument with project flags (-p, --manifest-path, --locked)");
+                eprintln!("error: cannot combine a .fer file argument with project flags (-p, --manifest-path, --locked, --no-default-features, --all-features)");
                 return ExitCode::from(2);
             }
             if !Path::new(&file).exists() {
@@ -2816,7 +3549,11 @@ fn main() -> ExitCode {
                 eprintln!("error: cannot run a macos-x86_64 binary on this host; build it and run it on an Intel Mac");
                 return ExitCode::from(2);
             }
-            let prog = match parse_and_check_opts(file, flags.target.is_freestanding()) {
+            let prog = match parse_and_check_features(
+                file,
+                flags.target.is_freestanding(),
+                &flags.features,
+            ) {
                 Ok(p) => p,
                 Err(msg) => {
                     eprintln!("{msg}");
@@ -7783,6 +8520,279 @@ mod project_tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// v4.3.1 fixture: app -> lib (features base/tls), lib's
+    /// optional tls dependency, cfg-gated variants in lib.
+    const FEAT: &[(&str, &str)] = &[
+        (
+            "app/ferra.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib = { path = \"../lib\" }\n\n[features]\ndefault = []\nsecure = [\"lib/tls\"]\n",
+        ),
+        (
+            "app/src/main.fer",
+            "fn main() {\n    println!(\"{}\", lib::value());\n    println!(\"{}\", lib::secure());\n}\n",
+        ),
+        (
+            "lib/ferra.toml",
+            "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n\n[lib]\n\n[dependencies]\ntls = { path = \"../tls\", optional = true }\n\n[features]\ndefault = [\"base\"]\nbase = []\ntls = [\"dep:tls\"]\n",
+        ),
+        (
+            "lib/src/lib.fer",
+            "#[cfg(feature = \"base\")]\npub fn value() -> i32 { 1 }\n\n#[cfg(not(feature = \"base\"))]\npub fn value() -> i32 { 2 }\n\n#[cfg(feature = \"tls\")]\npub fn secure() -> i32 { tls::handshake() }\n\n#[cfg(not(feature = \"tls\"))]\npub fn secure() -> i32 { 0 }\n",
+        ),
+        (
+            "tls/ferra.toml",
+            "[package]\nname = \"tls\"\nversion = \"0.1.0\"\n\n[lib]\n",
+        ),
+        ("tls/src/lib.fer", "pub fn handshake() -> i32 { 7 }\n"),
+    ];
+
+    #[test]
+    fn e2e_proj_features_default_and_opt_in() {
+        // v4.3.1: default features on, optional dep absent; then
+        // --features secure pulls tls in through lib/tls.
+        let base = proj_tmp("feat");
+        write_tree(&base, FEAT);
+        let app_dir = base.join("app");
+        let manifest = manifest_at(&app_dir);
+        assert_eq!(run_pkg("build", &manifest, &app_dir, Flags::default()), ExitCode::SUCCESS);
+        let out = run_binary(&app_dir.join("target/app"));
+        assert_eq!(stdout_of(&out), "1\n0\n");
+        let lock = fs::read_to_string(app_dir.join("ferra.lock")).unwrap();
+        assert!(!lock.contains("name = \"tls\""), "tls must be absent: {lock}");
+        assert!(lock.contains("features = \"base,default\""), "{lock}");
+        // Opt in.
+        let mut flags = Flags::default();
+        flags.features = vec!["secure".to_string()];
+        assert_eq!(run_pkg("build", &manifest, &app_dir, flags.clone()), ExitCode::SUCCESS);
+        let out = run_binary(&app_dir.join("target/app"));
+        assert_eq!(stdout_of(&out), "1\n7\n");
+        let lock = fs::read_to_string(app_dir.join("ferra.lock")).unwrap();
+        assert!(lock.contains("name = \"tls\""), "{lock}");
+        assert!(lock.contains("features = \"base,default,tls\""), "{lock}");
+        // --locked with the same selection passes; with the
+        // default selection it fails (feature sets differ).
+        let mut locked = flags.clone();
+        locked.locked = true;
+        assert_eq!(run_pkg("build", &manifest, &app_dir, locked), ExitCode::SUCCESS);
+        let mut locked_default = Flags::default();
+        locked_default.locked = true;
+        assert_eq!(run_pkg("build", &manifest, &app_dir, locked_default), ExitCode::FAILURE);
+        // Back to default: rebuilds and tls drops out again.
+        assert_eq!(run_pkg("build", &manifest, &app_dir, Flags::default()), ExitCode::SUCCESS);
+        let out = run_binary(&app_dir.join("target/app"));
+        assert_eq!(stdout_of(&out), "1\n0\n");
+        // Unknown root feature is an error, never ignored.
+        let mut bad = Flags::default();
+        bad.features = vec!["nope".to_string()];
+        assert_eq!(run_pkg("build", &manifest, &app_dir, bad), ExitCode::FAILURE);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn e2e_proj_features_no_default_and_gated_mod() {
+        // default-features = false on the edge: lib's base is
+        // off, so the not(base) variant is compiled. A gated-off
+        // `mod` whose file does not exist is never loaded.
+        let base = proj_tmp("featnodef");
+        write_tree(
+            &base,
+            &[
+                (
+                    "app/ferra.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib = { path = \"../lib\", default-features = false }\n",
+                ),
+                (
+                    "app/src/main.fer",
+                    "fn main() {\n    println!(\"{}\", lib::value());\n}\n",
+                ),
+                (
+                    "lib/ferra.toml",
+                    "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n\n[lib]\n\n[features]\ndefault = [\"base\"]\nbase = []\nextra = []\n",
+                ),
+                (
+                    "lib/src/lib.fer",
+                    "#[cfg(feature = \"base\")]\npub fn value() -> i32 { 1 }\n\n#[cfg(not(feature = \"base\"))]\npub fn value() -> i32 { 2 }\n\n#[cfg(feature = \"extra\")]\nmod missing;\n",
+                ),
+            ],
+        );
+        let app_dir = base.join("app");
+        let manifest = manifest_at(&app_dir);
+        assert_eq!(run_pkg("build", &manifest, &app_dir, Flags::default()), ExitCode::SUCCESS);
+        let out = run_binary(&app_dir.join("target/app"));
+        assert_eq!(stdout_of(&out), "2\n");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn e2e_proj_cfg_unknown_feature_and_disabled_dep_errors() {
+        // cfg naming an undeclared feature: hard error.
+        let base = proj_tmp("cfgunknown");
+        write_tree(
+            &base,
+            &[
+                (
+                    "app/ferra.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[features]\nknown = []\n",
+                ),
+                (
+                    "app/src/main.fer",
+                    "#[cfg(feature = \"nope\")]\nfn f() -> i32 { 1 }\n\nfn main() {}\n",
+                ),
+            ],
+        );
+        let app_dir = base.join("app");
+        let manifest = manifest_at(&app_dir);
+        assert_eq!(run_pkg("check", &manifest, &app_dir, Flags::default()), ExitCode::FAILURE);
+        // Referencing a disabled optional dependency by name:
+        // specific diagnostic, not "unknown package".
+        write_tree(
+            &base,
+            &[
+                (
+                    "app/ferra.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ntls = { path = \"../tls\", optional = true }\n\n[features]\ntls = [\"dep:tls\"]\n",
+                ),
+                (
+                    "app/src/main.fer",
+                    "fn main() {\n    println!(\"{}\", tls::handshake());\n}\n",
+                ),
+                (
+                    "tls/ferra.toml",
+                    "[package]\nname = \"tls\"\nversion = \"0.1.0\"\n\n[lib]\n",
+                ),
+                ("tls/src/lib.fer", "pub fn handshake() -> i32 { 7 }\n"),
+            ],
+        );
+        let manifest = manifest_at(&app_dir);
+        let graph =
+            resolve_and_lock(&manifest.path, &app_dir, false, &resolve::ResolveOpts::default())
+                .unwrap();
+        let specs = targets_for(&manifest, true);
+        let err = load_and_check_target(&graph, "app", &specs[0], false).unwrap_err();
+        assert!(err.contains("optional dependency of 'app' that is not enabled"), "{err}");
+        // With the feature on, the same code checks clean.
+        let opts = resolve::ResolveOpts {
+            root_features: vec!["tls".to_string()],
+            ..resolve::ResolveOpts::default()
+        };
+        let graph = resolve_and_lock(&manifest.path, &app_dir, false, &opts).unwrap();
+        assert!(load_and_check_target(&graph, "app", &specs[0], false).is_ok());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn e2e_proj_add_with_feature_flags() {
+        // v4.3.1 §9: `ferra add --features/--no-default-features/
+        // --optional` writes the dependency keys; unknown feature
+        // names are rejected before the manifest is touched.
+        let Some(_) = ferra_bin() else {
+            eprintln!("skipping add-features: ferra binary not built");
+            return;
+        };
+        let base = proj_tmp("addfeat");
+        write_tree(
+            &base,
+            &[
+                (
+                    "app/ferra.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n",
+                ),
+                ("app/src/main.fer", "fn main() {}\n"),
+                (
+                    "lib/ferra.toml",
+                    "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n\n[lib]\n\n[features]\ndefault = []\nfast = []\n",
+                ),
+                ("lib/src/lib.fer", "pub fn f() -> i32 { 1 }\n"),
+            ],
+        );
+        let app_dir = base.join("app");
+        let out = run_ferra(
+            &app_dir,
+            &["add", "lib", "--path", "../lib", "--features", "fast", "--no-default-features", "--optional"],
+        );
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let toml = fs::read_to_string(app_dir.join("ferra.toml")).unwrap();
+        assert!(
+            toml.contains("lib = { path = \"../lib\", features = [\"fast\"], default-features = false, optional = true }"),
+            "{toml}"
+        );
+        // Unknown feature: error, manifest unchanged.
+        let out = run_ferra(&app_dir, &["add", "lib", "--path", "../lib", "--features", "nope"]);
+        assert_ne!(out.status.code(), Some(0));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("does not declare feature 'nope'"), "{stderr}");
+        assert_eq!(fs::read_to_string(app_dir.join("ferra.toml")).unwrap(), toml);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn e2e_proj_workspace_feature_unification() {
+        // v4.3.1 §6: --workspace unifies the shared lib's
+        // features across members (a wants x, b wants y, lib is
+        // compiled once with both); -p a alone sees only x.
+        let base = proj_tmp("wsfeat");
+        write_tree(
+            &base,
+            &[
+                ("ferra.toml", "[workspace]\nmembers = [\"a\", \"b\", \"lib\"]\n"),
+                (
+                    "lib/ferra.toml",
+                    "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n\n[lib]\n\n[features]\ndefault = []\nx = []\ny = []\n",
+                ),
+                (
+                    "lib/src/lib.fer",
+                    "#[cfg(all(feature = \"x\", feature = \"y\"))]\npub fn value() -> i32 { 3 }\n\n#[cfg(all(feature = \"x\", not(feature = \"y\")))]\npub fn value() -> i32 { 1 }\n\n#[cfg(all(not(feature = \"x\"), feature = \"y\"))]\npub fn value() -> i32 { 2 }\n\n#[cfg(all(not(feature = \"x\"), not(feature = \"y\")))]\npub fn value() -> i32 { 0 }\n",
+                ),
+                (
+                    "a/ferra.toml",
+                    "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib = { path = \"../lib\", features = [\"x\"] }\n",
+                ),
+                (
+                    "a/src/main.fer",
+                    "fn main() {\n    println!(\"{}\", lib::value());\n}\n",
+                ),
+                (
+                    "b/ferra.toml",
+                    "[package]\nname = \"b\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib = { path = \"../lib\", features = [\"y\"] }\n",
+                ),
+                (
+                    "b/src/main.fer",
+                    "fn main() {\n    println!(\"{}\", lib::value());\n}\n",
+                ),
+            ],
+        );
+        let root_manifest = base.join("ferra.toml");
+        // -p a alone: lib has x only.
+        let flags = Flags {
+            package: Some("a".to_string()),
+            ..Default::default()
+        };
+        let sel = select_package(&root_manifest, &flags).unwrap();
+        let (manifest, lockfile_dir) = match sel {
+            Selection::One { manifest, lockfile_dir } => (manifest, lockfile_dir),
+            Selection::All { .. } => panic!("expected One"),
+        };
+        assert_eq!(run_one_package("build", &flags, &[], &manifest, &lockfile_dir, None), ExitCode::SUCCESS);
+        let out = run_binary(&base.join("target/a"));
+        assert_eq!(stdout_of(&out), "1\n");
+        // --workspace: lib unified to x+y for both members.
+        let flags = Flags {
+            workspace: true,
+            ..Default::default()
+        };
+        let sel = select_package(&root_manifest, &flags).unwrap();
+        let (members, lockfile_dir) = match sel {
+            Selection::All { members, lockfile_dir } => (members, lockfile_dir),
+            Selection::One { .. } => panic!("expected All"),
+        };
+        assert_eq!(run_workspace("build", &flags, &[], &members, &lockfile_dir), ExitCode::SUCCESS);
+        assert_eq!(stdout_of(&run_binary(&base.join("target/a"))), "3\n");
+        assert_eq!(stdout_of(&run_binary(&base.join("target/b"))), "3\n");
+        let lock = fs::read_to_string(base.join("ferra.lock")).unwrap();
+        assert!(lock.contains("features = \"default,x,y\""), "{lock}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn e2e_proj_t2_diamond() {
         let base = proj_tmp("t2");
@@ -8483,6 +9493,25 @@ mod project_tests {
         let out = run_ferra(&t5.join("tool"), &["run", "--bin", "tool-a"]);
         assert_eq!(out.status.code(), Some(0), "T5 run stderr: {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8(out.stdout).unwrap(), "a 1\n");
+        // T6 features (v4.3.1): default build has no tls package
+        // (1, 0); --features secure pulls it in through lib/tls
+        // (1, 7) and --locked reproduces that selection.
+        let t6 = base.join("t6-features");
+        copy_tree(&fixtures.join("t6-features"), &t6);
+        let out = run_ferra(&t6.join("app"), &["build"]);
+        assert_eq!(out.status.code(), Some(0), "T6 build stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(stdout_of(&run_binary(&t6.join("app/target/app"))), "1\n0\n");
+        let lock = fs::read_to_string(t6.join("app/ferra.lock")).unwrap();
+        assert!(!lock.contains("name = \"tls\""), "{lock}");
+        let out = run_ferra(&t6.join("app"), &["build", "--features", "secure"]);
+        assert_eq!(out.status.code(), Some(0), "T6 secure stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(stdout_of(&run_binary(&t6.join("app/target/app"))), "1\n7\n");
+        let lock = fs::read_to_string(t6.join("app/ferra.lock")).unwrap();
+        assert!(lock.contains("features = \"base,default,tls\""), "{lock}");
+        let out = run_ferra(&t6.join("app"), &["build", "--features", "secure", "--locked"]);
+        assert_eq!(out.status.code(), Some(0), "T6 locked stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let out = run_ferra(&t6.join("app"), &["build", "--locked"]);
+        assert_ne!(out.status.code(), Some(0), "T6 default --locked must fail after a secure build");
         let _ = fs::remove_dir_all(&base);
         let _ = bin;
     }
@@ -8724,4 +9753,205 @@ mod project_tests {
         );
         let _ = fs::remove_dir_all(&base);
     }
+
+    // ---------- v4.5: unit tests (docs/design/V4.5.md) ----------
+
+    #[test]
+    fn e2e_v45_test_single_file() {
+        let Some(_) = ferra_bin() else {
+            eprintln!("skipping v4.5 single-file: ferra binary not built");
+            return;
+        };
+        let base = proj_tmp("v45-single");
+        write_tree(
+            &base,
+            &[
+                (
+                    "pass.fer",
+                    "fn add(a: i32, b: i32) -> i32 { a + b }\n#[test]\nfn adds() { assert_eq!(add(2, 3), 5); }\n#[test]\nfn strings() { let s: String = String::from(\"hi\"); assert_eq!(s, \"hi\"); assert_eq!(s.len(), 2); }\nfn main() { println!(\"{}\", add(2, 3)); }\n",
+                ),
+                (
+                    "fail.fer",
+                    "#[test]\nfn passes() { assert!(true); }\n#[test]\nfn assert_fails() { assert!(1 == 2, \"one is not {}\", 2); }\n#[test]\nfn eq_fails() { assert_eq!(1 + 1, 3); }\n#[test]\nfn panics() { panic!(\"boom\"); }\nfn main() { println!(\"main\"); }\n",
+                ),
+                ("none.fer", "fn main() { println!(\"hi\"); }\n"),
+                (
+                    "broken.fer",
+                    "#[test]\nfn broken() { let x: i32 = \"no\"; assert!(x == 1); }\nfn main() { println!(\"main ok\"); }\n",
+                ),
+                (
+                    "excluded.fer",
+                    "#[test]\nfn never() { println!(\"FERRA_TEST_MARKER_STRING\"); assert!(false); }\nfn main() { println!(\"normal main\"); }\n",
+                ),
+            ],
+        );
+        // Passing file: exact report, exit 0, harness cleaned up.
+        let out = run_ferra(&base, &["test", "pass.fer"]);
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "running 2 tests in target `pass`\ntest adds ... ok\ntest strings ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 filtered out\n"
+        );
+        assert!(!base.join("pass.ferra-test").exists());
+        assert!(!base.join("pass.ferra-test.out").exists());
+        // Filter: substring, filtered-out counted.
+        let out = run_ferra(&base, &["test", "pass.fer", "adds"]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "running 1 test in target `pass`\ntest adds ... ok\n\ntest result: ok. 1 passed; 0 failed; 1 filtered out\n"
+        );
+        // Failing file: every test reported, failures section,
+        // exit 1; a panic does not stop later tests.
+        let out = run_ferra(&base, &["test", "fail.fer"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "running 4 tests in target `fail`\ntest passes ... ok\ntest assert_fails ... FAILED\ntest eq_fails ... FAILED\ntest panics ... FAILED\n\nfailures:\n---- assert_fails ----\nassertion failed: one is not 2\n---- eq_fails ----\nassertion failed: left == right\n  left: 2\n right: 3\n---- panics ----\nboom\n\ntest result: FAILED. 1 passed; 3 failed; 0 filtered out\n"
+        );
+        // No tests: exit 0.
+        let out = run_ferra(&base, &["test", "none.fer"]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "running 0 tests in target `none`\n\ntest result: ok. 0 passed; 0 failed; 0 filtered out\n"
+        );
+        // Compile error in a test: exit 1, no summary; normal
+        // check/build/run exclude the test and succeed.
+        let out = run_ferra(&base, &["test", "broken.fer"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("test result:"));
+        let out = run_ferra(&base, &["check", "broken.fer"]);
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let out = run_ferra(&base, &["run", "broken.fer"]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "main ok\n");
+        // Exclusion: failing test does not break run; its marker
+        // string is absent from the normal binary.
+        let out = run_ferra(&base, &["build", "excluded.fer", "--output", "excluded-bin"]);
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let bin_bytes = fs::read(base.join("excluded-bin")).unwrap();
+        assert!(
+            !bin_bytes
+                .windows(b"FERRA_TEST_MARKER_STRING".len())
+                .any(|w| w == b"FERRA_TEST_MARKER_STRING"),
+            "test marker string leaked into normal binary"
+        );
+        // Usage errors exit 2.
+        for args in [
+            vec!["test", "pass.fer", "--output", "x"],
+            vec!["test", "pass.fer", "--target", "windows-x86_64"],
+            vec!["test", "missing.fer"],
+            vec!["test", "pass.fer", "--", "arg"],
+            vec!["test", "pass.fer", "a", "b"],
+        ] {
+            let out = run_ferra(&base, &args);
+            assert_eq!(out.status.code(), Some(2), "args {args:?}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn e2e_v45_test_package_and_features() {
+        let Some(_) = ferra_bin() else {
+            eprintln!("skipping v4.5 package: ferra binary not built");
+            return;
+        };
+        let base = proj_tmp("v45-pkg");
+        write_tree(
+            &base,
+            &[
+                (
+                    "ferra.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"1\"\n\n[lib]\n\n[[bin]]\nname = \"app\"\npath = \"src/main.fer\"\n\n[features]\ndefault = []\nextra = []\n\n[dependencies]\n",
+                ),
+                (
+                    "src/lib.fer",
+                    "pub mod util;\npub fn add(a: i32, b: i32) -> i32 { a + b }\n#[test]\nfn lib_adds() { assert_eq!(add(2, 3), 5); }\n#[cfg(feature = \"extra\")]\n#[test]\nfn extra_only() { assert!(true); }\n",
+                ),
+                (
+                    "src/util.fer",
+                    "pub fn twice(x: i32) -> i32 { x * 2 }\n#[test]\nfn util_twice() { assert_eq!(twice(3), 6); }\n",
+                ),
+                (
+                    "src/main.fer",
+                    "fn main() { println!(\"{}\", app::add(2, 3)); }\n#[test]\nfn bin_runs() { assert_eq!(app::add(1, 1), 2); }\n",
+                ),
+            ],
+        );
+        // Library then binary; cfg-gated test absent by default.
+        let out = run_ferra(&base, &["test"]);
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            String::from_utf8(out.stdout).unwrap().ends_with(
+                "running 2 tests in target `app`\ntest app::lib_adds ... ok\ntest app::util::util_twice ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 filtered out\nrunning 1 test in target `app`\ntest app::bin_runs ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 filtered out\n"
+            )
+        );
+        // --features enables the gated test.
+        let out = run_ferra(&base, &["test", "--features", "extra"]);
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("test app::extra_only ... ok"), "{stdout}");
+        assert!(stdout.contains("3 passed; 0 failed; 0 filtered out"), "{stdout}");
+        // --bin restricts to the binary target.
+        let out = run_ferra(&base, &["test", "--bin", "app"]);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(
+            String::from_utf8(out.stdout).unwrap().ends_with(
+                "running 1 test in target `app`\ntest app::bin_runs ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 filtered out\n"
+            )
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn e2e_v45_assert_and_run_capture() {
+        let Some(_) = ferra_bin() else {
+            eprintln!("skipping v4.5 assert: ferra binary not built");
+            return;
+        };
+        let base = proj_tmp("v45-assert");
+        write_tree(
+            &base,
+            &[
+                (
+                    "ok.fer",
+                    "fn main() { assert!(true); assert_eq!(2 + 2, 4); let s: String = String::from(\"hi\"); assert_eq!(s, \"hi\"); assert_eq!(s.len(), 2); println!(\"asserts ok\"); }\n",
+                ),
+                (
+                    "bad.fer",
+                    "fn main() { assert_eq!(1, 2); }\n",
+                ),
+                (
+                    "cap.fer",
+                    "fn main() { let code: i32 = std::process::run_capture(\"/bin/echo\", \"hello-child\", \"capture.txt\"); println!(\"code {}\", code); let bad: i32 = std::process::run_capture(\"/nonexistent/ferra-nope\", \"x\", \"capture2.txt\"); println!(\"bad {}\", bad); }\n",
+                ),
+            ],
+        );
+        for extra in [vec![], vec!["--emit-asm"]] {
+            let mut args = vec!["run", "ok.fer"];
+            args.extend(extra.iter().copied());
+            let out = run_ferra(&base, &args);
+            assert_eq!(out.status.code(), Some(0), "args {args:?} stderr: {}", String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("asserts ok"));
+            let mut args = vec!["run", "bad.fer"];
+            args.extend(extra.iter().copied());
+            let out = run_ferra(&base, &args);
+            assert_eq!(out.status.code(), Some(101), "args {args:?}");
+            assert!(
+                String::from_utf8(out.stderr)
+                    .unwrap()
+                    .ends_with("assertion failed: left == right\n  left: 1\n right: 2\n")
+            );
+            let mut args = vec!["run", "cap.fer"];
+            args.extend(extra.iter().copied());
+            let out = run_ferra(&base, &args);
+            assert_eq!(out.status.code(), Some(0), "args {args:?} stderr: {}", String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("code 0"));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("bad 127"));
+            assert_eq!(fs::read_to_string(base.join("capture.txt")).unwrap(), "hello-child\n");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
 }

@@ -3,7 +3,10 @@
 // `ferra.lock` records the exact resolved graph (name, version,
 // source path) in the same TOML subset as the manifest. Format
 // version 1. No content hash in v2.0: the lockfile pins (name,
-// version, path), not content.
+// version, path), not content. v4.3.1 adds a `features = "a,b"`
+// line per package with a non-empty enabled feature set
+// (docs/design/V4.3.1.md §8); packages with no enabled features
+// produce byte-identical entries to before.
 
 use crate::manifest::Version;
 use crate::resolve::ResolvedGraph;
@@ -21,6 +24,9 @@ pub struct LockEntry {
     /// and git dependencies (`None` for path dependencies, and
     /// for lockfiles written before v3.4).
     pub checksum: Option<String>,
+    /// v4.3.1: the enabled feature set recorded for this package,
+    /// sorted (empty when the lockfile has no `features` line).
+    pub features: Vec<String>,
 }
 
 /// Render the lockfile text for a resolved graph (§4.4 exact
@@ -44,6 +50,13 @@ pub fn lockfile_text(graph: &ResolvedGraph) -> String {
         // v3.4: registry/git packages record their checksum.
         if let Some(checksum) = &p.checksum {
             out.push_str(&format!("checksum = \"{checksum}\"\n"));
+        }
+        // v4.3.1: record the enabled feature set when non-empty.
+        if !p.enabled_features.is_empty() {
+            out.push_str(&format!(
+                "features = \"{}\"\n",
+                p.enabled_features.join(",")
+            ));
         }
     }
     out
@@ -90,6 +103,7 @@ pub fn read_lockfile(path: &Path) -> Result<Vec<LockEntry>, String> {
                 version: Version::new(0, 0, 0),
                 source: String::new(),
                 checksum: None,
+                features: Vec::new(),
             });
             continue;
         }
@@ -136,6 +150,15 @@ pub fn read_lockfile(path: &Path) -> Result<Vec<LockEntry>, String> {
             "source" => entry.source = s.to_string(),
             // v3.4: optional checksum (registry/git packages).
             "checksum" => entry.checksum = Some(s.to_string()),
+            // v4.3.1: enabled feature set, comma-joined (§8).
+            "features" => {
+                entry.features = if s.is_empty() {
+                    Vec::new()
+                } else {
+                    s.split(',').map(|f| f.to_string()).collect()
+                };
+                entry.features.sort();
+            }
             _ => {
                 return Err(format!(
                     "error: invalid ferra.lock at {}:{line_no}: unknown key '{key}'",
@@ -187,6 +210,21 @@ pub fn verify_locked(graph: &ResolvedGraph, lockfile_path: &Path) -> Result<(), 
                 return Err(format!(
                     "error: ferra.lock is out of date: '{}' source in the lockfile is '{}' but resolves to '{}'; run `ferra build` to update it",
                     pkg.name, e.source, pkg.source
+                ));
+            }
+            // v4.3.1: the recorded feature set must match the
+            // resolved one exactly (§8) — including a lockfile
+            // written before features existed.
+            Some(e) if e.features != pkg.enabled_features => {
+                return Err(format!(
+                    "error: ferra.lock is out of date: '{}' features in the lockfile are '{}' but resolve to '{}'; run `ferra build` to update it",
+                    pkg.name,
+                    if e.features.is_empty() { "-".to_string() } else { e.features.join(",") },
+                    if pkg.enabled_features.is_empty() {
+                        "-".to_string()
+                    } else {
+                        pkg.enabled_features.join(",")
+                    }
                 ));
             }
             // v3.4: a checksum recorded in both places must match.
@@ -266,11 +304,13 @@ mod tests {
              name = \"app\"\n\
              version = \"0.1.0\"\n\
              source = \"path+.\"\n\
+             features = \"default\"\n\
              \n\
              [[package]]\n\
              name = \"text-utils\"\n\
              version = \"0.1.0\"\n\
-             source = \"path+../text-utils\"\n"
+             source = \"path+../text-utils\"\n\
+             features = \"default\"\n"
         );
         let _ = fs::remove_dir_all(&base);
     }
@@ -308,6 +348,50 @@ mod tests {
         );
         assert!(write_lockfile_if_changed(&g2, &lock).unwrap());
         assert!(verify_locked(&g2, &lock).is_ok());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lockfile_records_features_and_locked_checks_them() {
+        // v4.3.1 §8: the enabled set is recorded per package and
+        // --locked compares it exactly.
+        use crate::resolve::{resolve_with_opts, ResolveOpts};
+        let base = tmp("features");
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::create_dir_all(base.join("lib/src"));
+        fs::write(
+            base.join("lib/ferra.toml"),
+            "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[lib]\n[features]\ndefault = []\nextra = []\n",
+        )
+        .unwrap();
+        fs::write(base.join("lib/src/lib.fer"), "pub fn f() -> i32 { 1 }\n").unwrap();
+        let _ = fs::create_dir_all(base.join("app/src"));
+        fs::write(
+            base.join("app/ferra.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nlib = { path = \"../lib\", features = [\"extra\"] }\n",
+        )
+        .unwrap();
+        fs::write(base.join("app/src/main.fer"), "fn main() {}\n").unwrap();
+        let lock = base.join("app/ferra.lock");
+        let g = resolve(&base.join("app/ferra.toml"), &base.join("app")).unwrap();
+        let text = lockfile_text(&g);
+        assert!(text.contains("features = \"default,extra\""), "{text}");
+        assert!(write_lockfile_if_changed(&g, &lock).unwrap());
+        assert!(verify_locked(&g, &lock).is_ok());
+        // A different selection (no default on the root) does not
+        // match the recorded lockfile.
+        let opts = ResolveOpts {
+            no_default_features: true,
+            ..ResolveOpts::default()
+        };
+        let g2 = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts).unwrap();
+        let err = verify_locked(&g2, &lock).unwrap_err();
+        assert!(err.contains("'app' features in the lockfile are 'default' but resolve to '-'"), "{err}");
+        // An old lockfile without features lines is out of date
+        // for a graph that resolves features.
+        fs::write(&lock, text.replace("features = \"default,extra\"\n", "")).unwrap();
+        let err = verify_locked(&g, &lock).unwrap_err();
+        assert!(err.contains("'lib' features"), "{err}");
         let _ = fs::remove_dir_all(&base);
     }
 

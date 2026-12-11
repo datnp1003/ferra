@@ -1,10 +1,13 @@
 // Ferra manifest parser — v2.0 package manager (docs/design/V2.0.md §2).
 //
 // Hand-written TOML-subset parser (std only — Cargo.toml has no
-// dependencies). Parses exactly the five sections `[package]`,
-// `[dependencies]`, `[lib]`, `[[bin]]`, `[workspace]`; values are
-// double-quoted strings, arrays of double-quoted strings, or inline
-// tables (dependency values only). Everything else is an error with
+// dependencies). Parses exactly the six sections `[package]`,
+// `[dependencies]`, `[features]`, `[lib]`, `[[bin]]`, `[workspace]`;
+// values are double-quoted strings, booleans, arrays of
+// double-quoted strings, or inline tables (dependency values only,
+// whose values may themselves be strings, booleans, or string
+// arrays — v4.3.1 `optional` / `features` / `default-features`,
+// docs/design/V4.3.1.md §2-§3). Everything else is an error with
 // a line number: `error: invalid ferra.toml at <path>:<line>: <reason>`.
 
 use std::collections::HashSet;
@@ -180,7 +183,44 @@ pub struct Dependency {
     pub git_rev: Option<String>,
     pub git_tag: Option<String>,
     pub git_branch: Option<String>,
+    /// v4.3.1: `optional = true` — the dependency is resolved
+    /// only when an enabled feature turns it on via `dep:<name>`
+    /// or a strong `<name>/<feature>` reference
+    /// (docs/design/V4.3.1.md §3). No implicit feature is created.
+    pub optional: bool,
+    /// v4.3.1: `features = [...]` — features of the dependency
+    /// this edge requests whenever it is included (§4).
+    pub features: Vec<String>,
+    /// v4.3.1: `default-features = false` — this edge does not
+    /// enable the dependency's `default` feature (§4).
+    pub default_features: bool,
     pub line: usize,
+}
+
+/// One `[features]` entry (v4.3.1, docs/design/V4.3.1.md §2):
+/// enabling `name` enables each entry of `enables`, where an entry
+/// is a plain feature name, `dep:<dependency>`,
+/// `<dependency>/<feature>`, or `<dependency>?/<feature>`.
+#[derive(Debug, Clone)]
+pub struct Feature {
+    pub name: String,
+    pub enables: Vec<String>,
+    pub line: usize,
+}
+
+/// Is `name` a valid feature name (§2.1: `[a-z][a-z0-9_-]*`,
+/// at most 64 characters)?
+pub fn is_valid_feature_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .next()
+            .map(|b| b.is_ascii_lowercase())
+            .unwrap_or(false)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 impl Dependency {
@@ -242,6 +282,10 @@ pub struct Manifest {
     pub authors: Vec<String>,
     pub description: Option<String>,
     pub dependencies: Vec<Dependency>,
+    /// v4.3.1: `[features]` declarations, in manifest order.
+    /// `default` is always a declared feature (§2.1) even when it
+    /// does not appear here.
+    pub features: Vec<Feature>,
     pub lib: Option<LibTarget>,
     pub bins: Vec<BinTarget>,
     /// `None` when the manifest has no `[workspace]` section.
@@ -310,6 +354,33 @@ impl Manifest {
     pub fn has_lib(&self) -> bool {
         self.lib.is_some()
     }
+
+    /// Every declared feature name, sorted, always including
+    /// `default` (v4.3.1 §2.1).
+    pub fn declared_features(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.features.iter().map(|f| f.name.clone()).collect();
+        if !names.iter().any(|n| n == "default") {
+            names.push("default".to_string());
+        }
+        names.sort();
+        names
+    }
+
+    /// Does this package declare feature `name`? (`default`
+    /// always counts.)
+    pub fn declares_feature(&self, name: &str) -> bool {
+        name == "default" || self.features.iter().any(|f| f.name == name)
+    }
+
+    /// What enabling feature `name` enables (§2.2). Empty for an
+    /// undeclared `default` and for unknown names (callers
+    /// validate names before relying on this).
+    pub fn feature_enables(&self, name: &str) -> &[String] {
+        match self.features.iter().find(|f| f.name == name) {
+            Some(f) => &f.enables,
+            None => &[],
+        }
+    }
 }
 
 /// Hyphens → underscores (§2.3, §5.1).
@@ -367,8 +438,17 @@ enum Value {
     /// v3.1.0: a bare `true` / `false` value (`freestanding`).
     Bool(bool),
     StrArray(Vec<String>),
-    /// Inline table: (key, string value, line).
-    Table(Vec<(String, String, usize)>),
+    /// Inline table: (key, value, line). Values may be strings,
+    /// booleans, or string arrays (v4.3.1 dependency keys).
+    Table(Vec<(String, TableValue, usize)>),
+}
+
+/// One value inside a dependency inline table.
+#[derive(Debug, Clone)]
+enum TableValue {
+    Str(String),
+    Bool(bool),
+    StrArray(Vec<String>),
 }
 
 #[derive(Debug)]
@@ -439,6 +519,93 @@ fn parse_quoted(s: &str, path: &Path, line: usize) -> Result<(String, usize), St
     }
 }
 
+/// Parse `["a", "b"]` (already joined onto one line) into its
+/// string items. Trailing commas are allowed.
+fn parse_str_array(s: &str, path: &Path, line: usize) -> Result<Vec<String>, String> {
+    let rest = s
+        .strip_prefix('[')
+        .ok_or_else(|| parse_error(path, line, "expected an array of strings"))?;
+    let inner = rest.trim_end();
+    let inner = inner
+        .strip_suffix(']')
+        .ok_or_else(|| parse_error(path, line, "unterminated array"))?;
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut rest = inner;
+    loop {
+        let rest_t = rest.trim_start();
+        if !rest_t.starts_with('"') {
+            return Err(parse_error(
+                path,
+                line,
+                "array items must be double-quoted strings",
+            ));
+        }
+        let (v, used) = parse_quoted(rest_t, path, line)?;
+        items.push(v);
+        let after = rest_t[used..].trim_start();
+        if after.is_empty() {
+            break;
+        }
+        if let Some(a) = after.strip_prefix(',') {
+            rest = a;
+            if rest.trim().is_empty() {
+                break; // trailing comma
+            }
+            continue;
+        }
+        return Err(parse_error(path, line, "expected ',' between array items"));
+    }
+    Ok(items)
+}
+
+/// Split an inline table body on top-level commas: commas inside
+/// double-quoted strings or inside a `[...]` array value (v4.3.1
+/// `features = ["a", "b"]`) do not split.
+fn split_inline_table(inner: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for c in inner.chars() {
+        if in_str {
+            cur.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                cur.push(c);
+            }
+            '[' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ']' => {
+                depth = depth.saturating_sub(1);
+                cur.push(c);
+            }
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    parts
+}
+
 fn parse_value(
     s: &str,
     path: &Path,
@@ -453,44 +620,10 @@ fn parse_value(
         }
         return Ok(Value::Str(v));
     }
-    if let Some(rest) = s.strip_prefix('[') {
+    if s.starts_with('[') {
         // Array of double-quoted strings (single line here; the
         // caller joins multi-line arrays before calling).
-        let inner = rest.trim_end();
-        let inner = inner
-            .strip_suffix(']')
-            .ok_or_else(|| parse_error(path, line, "unterminated array"))?;
-        let inner = inner.trim();
-        if inner.is_empty() {
-            return Ok(Value::StrArray(Vec::new()));
-        }
-        let mut items = Vec::new();
-        let mut rest = inner;
-        loop {
-            let rest_t = rest.trim_start();
-            if !rest_t.starts_with('"') {
-                return Err(parse_error(
-                    path,
-                    line,
-                    "array items must be double-quoted strings",
-                ));
-            }
-            let (v, used) = parse_quoted(rest_t, path, line)?;
-            items.push(v);
-            let after = rest_t[used..].trim_start();
-            if after.is_empty() {
-                break;
-            }
-            if let Some(a) = after.strip_prefix(',') {
-                rest = a;
-                if rest.trim().is_empty() {
-                    break; // trailing comma
-                }
-                continue;
-            }
-            return Err(parse_error(path, line, "expected ',' between array items"));
-        }
-        return Ok(Value::StrArray(items));
+        return Ok(Value::StrArray(parse_str_array(s, path, line)?));
     }
     if s == "true" || s == "false" {
         return Ok(Value::Bool(s == "true"));
@@ -509,7 +642,7 @@ fn parse_value(
         let inner = inner[1..].trim();
         let mut entries = Vec::new();
         if !inner.is_empty() {
-            for part in inner.split(',') {
+            for part in split_inline_table(inner) {
                 let part = part.trim();
                 if part.is_empty() {
                     continue;
@@ -524,16 +657,28 @@ fn parse_value(
                 {
                     return Err(parse_error(path, line, &format!("invalid key '{k}' in inline table")));
                 }
-                if !v.starts_with('"') {
+                // v4.3.1: values may be strings, booleans
+                // (`optional`, `default-features`), or string
+                // arrays (`features`).
+                let val = if v.starts_with('"') {
+                    let (val, used) = parse_quoted(v, path, line)?;
+                    if !v[used..].trim().is_empty() {
+                        return Err(parse_error(path, line, "unexpected text after string value"));
+                    }
+                    TableValue::Str(val)
+                } else if v == "true" || v == "false" {
+                    TableValue::Bool(v == "true")
+                } else if v.starts_with('[') {
+                    TableValue::StrArray(parse_str_array(v, path, line)?)
+                } else {
                     return Err(parse_error(
                         path,
                         line,
-                        "inline table values must be double-quoted strings",
+                        "inline table values must be double-quoted strings, booleans, or arrays of strings",
                     ));
-                }
-                let (val, used) = parse_quoted(v, path, line)?;
-                if !v[used..].trim().is_empty() {
-                    return Err(parse_error(path, line, "unexpected text after string value"));
+                };
+                if entries.iter().any(|(ek, _, _): &(String, TableValue, usize)| ek == k) {
+                    return Err(parse_error(path, line, &format!("duplicate key '{k}' in inline table")));
                 }
                 entries.push((k.to_string(), val, line));
             }
@@ -581,7 +726,7 @@ fn parse_sections(text: &str, path: &Path) -> Result<Vec<Section>, String> {
                 return Err(parse_error(path, lineno, &format!("invalid section name '[{name}]'")));
             }
             match name.as_str() {
-                "package" | "dependencies" | "lib" | "bin" | "workspace" => {}
+                "package" | "dependencies" | "features" | "lib" | "bin" | "workspace" => {}
                 _ => {
                     return Err(parse_error(
                         path,
@@ -756,6 +901,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
         authors: Vec::new(),
         description: None,
         dependencies: Vec::new(),
+        features: Vec::new(),
         lib: None,
         bins: Vec::new(),
         workspace_members: None,
@@ -839,20 +985,81 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
             let mut dep_rev: Option<String> = None;
             let mut dep_tag: Option<String> = None;
             let mut dep_branch: Option<String> = None;
+            // v4.3.1 (docs/design/V4.3.1.md §3-§4): optional
+            // dependencies and per-edge feature requests.
+            let mut dep_optional = false;
+            let mut dep_features: Vec<String> = Vec::new();
+            let mut dep_default_features = true;
             for (tk, tv, tline) in table {
-                match tk.as_str() {
-                    "path" => dep_path = Some(tv.clone()),
-                    "version" => {
-                        dep_version = Some(VersionReq::parse(tv, key, path, *tline)?);
+                // String-valued keys share one extraction.
+                let tv_str = match tv {
+                    TableValue::Str(v) => Some(v.as_str()),
+                    _ => None,
+                };
+                let need_str = |tk: &str| -> Result<String, String> {
+                    match tv_str {
+                        Some(v) => Ok(v.to_string()),
+                        None => Err(parse_error(
+                            path,
+                            *tline,
+                            &format!("key '{tk}' of dependency '{key}' must be a double-quoted string"),
+                        )),
                     }
-                    "registry" => dep_registry = Some(tv.clone()),
-                    "git" => dep_git = Some(tv.clone()),
-                    "rev" => dep_rev = Some(tv.clone()),
-                    "tag" => dep_tag = Some(tv.clone()),
-                    "branch" => dep_branch = Some(tv.clone()),
+                };
+                match tk.as_str() {
+                    "path" => dep_path = Some(need_str(tk)?),
+                    "version" => {
+                        dep_version = Some(VersionReq::parse(&need_str(tk)?, key, path, *tline)?);
+                    }
+                    "registry" => dep_registry = Some(need_str(tk)?),
+                    "git" => dep_git = Some(need_str(tk)?),
+                    "rev" => dep_rev = Some(need_str(tk)?),
+                    "tag" => dep_tag = Some(need_str(tk)?),
+                    "branch" => dep_branch = Some(need_str(tk)?),
+                    "optional" | "default-features" => {
+                        let b = match tv {
+                            TableValue::Bool(b) => *b,
+                            _ => {
+                                return Err(parse_error(
+                                    path,
+                                    *tline,
+                                    &format!("key '{tk}' of dependency '{key}' must be 'true' or 'false'"),
+                                ))
+                            }
+                        };
+                        if tk == "optional" {
+                            dep_optional = b;
+                        } else {
+                            dep_default_features = b;
+                        }
+                    }
+                    "features" => {
+                        let items = match tv {
+                            TableValue::StrArray(items) => items,
+                            _ => {
+                                return Err(parse_error(
+                                    path,
+                                    *tline,
+                                    &format!("key 'features' of dependency '{key}' must be an array of strings"),
+                                ))
+                            }
+                        };
+                        for f in items {
+                            if !is_valid_feature_name(f) {
+                                return Err(parse_error(
+                                    path,
+                                    *tline,
+                                    &format!("invalid feature name '{f}' in 'features' of dependency '{key}': feature names must start with a lowercase letter and contain only lowercase letters, digits, '-' and '_' (dep: and dep/feature forms belong in [features], not here)"),
+                                ));
+                            }
+                            if !dep_features.contains(f) {
+                                dep_features.push(f.clone());
+                            }
+                        }
+                    }
                     other => {
                         return Err(format!(
-                            "error: unsupported dependency key '{other}' for '{key}' in ferra.toml at {}:{tline}: only 'path', 'version', 'registry', 'git', 'rev', 'tag', and 'branch' are supported in v3.4",
+                            "error: unsupported dependency key '{other}' for '{key}' in ferra.toml at {}:{tline}: only 'path', 'version', 'registry', 'git', 'rev', 'tag', 'branch', 'optional', 'features', and 'default-features' are supported",
                             path.display()
                         ));
                     }
@@ -921,6 +1128,46 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
                 git_rev: dep_rev,
                 git_tag: dep_tag,
                 git_branch: dep_branch,
+                optional: dep_optional,
+                features: dep_features,
+                default_features: dep_default_features,
+                line: *line,
+            });
+        }
+    }
+    if let Some(feats) = section(&sections, "features") {
+        // v4.3.1 (docs/design/V4.3.1.md §2): each key is a
+        // feature name, each value the array of what enabling it
+        // enables. Cross-references are validated after the whole
+        // manifest is parsed (validate_features), because section
+        // order in the file is free.
+        for (key, value, line) in &feats.entries {
+            if !is_valid_feature_name(key) {
+                return Err(parse_error(
+                    path,
+                    *line,
+                    &format!("invalid feature name '{key}' in [features]: feature names must start with a lowercase letter and contain only lowercase letters, digits, '-' and '_'"),
+                ));
+            }
+            let items = match value {
+                Value::StrArray(items) => items.clone(),
+                _ => {
+                    return Err(parse_error(
+                        path,
+                        *line,
+                        &format!("key '{key}' in [features] must be an array of strings"),
+                    ))
+                }
+            };
+            let mut enables: Vec<String> = Vec::new();
+            for e in items {
+                if !enables.contains(&e) {
+                    enables.push(e);
+                }
+            }
+            manifest.features.push(Feature {
+                name: key.clone(),
+                enables,
                 line: *line,
             });
         }
@@ -994,7 +1241,102 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
         };
         manifest.workspace_members = Some(members);
     }
+    validate_features(&manifest, path)?;
     Ok(manifest)
+}
+
+/// Validate `[features]` cross-references that need only this
+/// manifest (v4.3.1 §2.2): plain entries must name declared
+/// features, `dep:<name>` must name an optional dependency,
+/// `<dep>/<feature>` / `<dep>?/<feature>` must name a declared
+/// dependency (weak references only to optional ones). The
+/// `<feature>` part of a `<dep>/<feature>` entry is checked at
+/// resolution time against the dependency's own manifest.
+fn validate_features(manifest: &Manifest, path: &Path) -> Result<(), String> {
+    for feature in &manifest.features {
+        for entry in &feature.enables {
+            let malformed = || {
+                parse_error(
+                    path,
+                    feature.line,
+                    &format!("invalid entry '{entry}' in feature '{}': expected a feature name, 'dep:<dependency>', '<dependency>/<feature>', or '<dependency>?/<feature>'", feature.name),
+                )
+            };
+            if let Some(dep_name) = entry.strip_prefix("dep:") {
+                if dep_name.is_empty() || dep_name.contains('/') || dep_name.contains('?') {
+                    return Err(malformed());
+                }
+                match manifest.dependencies.iter().find(|d| d.name == dep_name) {
+                    None => {
+                        return Err(parse_error(
+                            path,
+                            feature.line,
+                            &format!("feature '{}' enables 'dep:{dep_name}' but '{dep_name}' is not a dependency of package '{}'", feature.name, manifest.name),
+                        ))
+                    }
+                    Some(d) if !d.optional => {
+                        return Err(parse_error(
+                            path,
+                            feature.line,
+                            &format!("feature '{}' enables 'dep:{dep_name}' but dependency '{dep_name}' is not optional; mark it 'optional = true' or drop the 'dep:' entry", feature.name),
+                        ))
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if entry.contains('/') {
+                let (dep_part, feat_part) = entry.split_once('/').unwrap();
+                if feat_part.contains('/') || feat_part.contains('?') || feat_part.contains(':') {
+                    return Err(malformed());
+                }
+                let (dep_name, weak) = match dep_part.strip_suffix('?') {
+                    Some(d) => (d, true),
+                    None => (dep_part, false),
+                };
+                if dep_name.is_empty() || dep_name.contains('?') || dep_name.contains(':') {
+                    return Err(malformed());
+                }
+                if !is_valid_feature_name(feat_part) {
+                    return Err(parse_error(
+                        path,
+                        feature.line,
+                        &format!("invalid feature name '{feat_part}' in entry '{entry}' of feature '{}': feature names must start with a lowercase letter and contain only lowercase letters, digits, '-' and '_'", feature.name),
+                    ));
+                }
+                match manifest.dependencies.iter().find(|d| d.name == dep_name) {
+                    None => {
+                        return Err(parse_error(
+                            path,
+                            feature.line,
+                            &format!("feature '{}' enables '{entry}' but '{dep_name}' is not a dependency of package '{}'", feature.name, manifest.name),
+                        ))
+                    }
+                    Some(d) if weak && !d.optional => {
+                        return Err(parse_error(
+                            path,
+                            feature.line,
+                            &format!("feature '{}' enables '{entry}' but dependency '{dep_name}' is not optional; weak references ('{dep_name}?/...') need an optional dependency — use '{dep_name}/{feat_part}' instead", feature.name),
+                        ))
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            // Plain feature name.
+            if !is_valid_feature_name(entry) {
+                return Err(malformed());
+            }
+            if !manifest.declares_feature(entry) {
+                return Err(parse_error(
+                    path,
+                    feature.line,
+                    &format!("feature '{}' enables unknown feature '{entry}'; package '{}' declares: {}", feature.name, manifest.name, manifest.declared_features().join(", ")),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Read and parse a manifest file.
@@ -1038,7 +1380,7 @@ pub fn check_compiler_compat(manifest: &Manifest, compiler_version: &str) -> Res
 
 /// The set of section names the parser accepts.
 pub fn known_sections() -> HashSet<&'static str> {
-    ["package", "dependencies", "lib", "bin", "workspace"]
+    ["package", "dependencies", "features", "lib", "bin", "workspace"]
         .into_iter()
         .collect()
 }
@@ -1176,13 +1518,20 @@ mod tests {
     #[test]
     fn unsupported_dependency_key_is_error() {
         let err = parse(
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = { path = \"../text-utils\", features = \"x\" }\n",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = { path = \"../text-utils\", bogus = \"x\" }\n",
         )
         .unwrap_err();
         assert_eq!(
             err,
-            "error: unsupported dependency key 'features' for 'text-utils' in ferra.toml at ferra.toml:5: only 'path', 'version', 'registry', 'git', 'rev', 'tag', and 'branch' are supported in v3.4"
+            "error: unsupported dependency key 'bogus' for 'text-utils' in ferra.toml at ferra.toml:5: only 'path', 'version', 'registry', 'git', 'rev', 'tag', 'branch', 'optional', 'features', and 'default-features' are supported"
         );
+        // v4.3.1: `features` is a real key now, but it must be an
+        // array of strings, not a bare string.
+        let err = parse(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = { path = \"../text-utils\", features = \"x\" }\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("key 'features' of dependency 'text-utils' must be an array of strings"), "{err}");
     }
 
     #[test]
@@ -1240,9 +1589,11 @@ mod tests {
         );
         // A bare version is a registry dep — valid, not an error.
         assert!(err.is_ok(), "bare version is a registry dep");
-        // [features] is deferred (docs/design/V3.4.md §9).
+        // [features] landed in v4.3.1 (docs/design/V4.3.1.md):
+        // `default = ["a"]` with no `a` declared is the
+        // unknown-feature error, not an unknown section.
         let err = parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[features]\ndefault = [\"a\"]\n").unwrap_err();
-        assert!(err.contains("unknown section '[features]'"), "{err}");
+        assert!(err.contains("enables unknown feature 'a'"), "{err}");
     }
 
     #[test]
@@ -1289,6 +1640,62 @@ mod tests {
             err,
             "error: package 'app' requires edition 2, but this compiler supports edition 1"
         );
+    }
+
+    #[test]
+    fn features_section_and_dep_keys_parse() {
+        // v4.3.1 (docs/design/V4.3.1.md §2-§4).
+        let m = parse(
+            "[package]\nname = \"http\"\nversion = \"0.2.0\"\n[dependencies]\ntls = { path = \"../tls\", optional = true }\njson = { path = \"../json\", features = [\"pretty\", \"fast\"], default-features = false }\n[features]\ndefault = [\"json-helpers\"]\njson-helpers = []\ntls = [\"dep:tls\"]\nfull = [\"tls\", \"json/pretty\", \"tls?/ring\"]\n",
+        )
+        .unwrap();
+        assert_eq!(m.features.len(), 4);
+        assert_eq!(m.declared_features(), vec!["default", "full", "json-helpers", "tls"]);
+        assert!(m.declares_feature("default"));
+        assert_eq!(m.feature_enables("tls"), ["dep:tls".to_string()].as_slice());
+        let tls = &m.dependencies[0];
+        assert!(tls.optional);
+        assert!(tls.default_features);
+        let json = &m.dependencies[1];
+        assert!(!json.optional);
+        assert_eq!(json.features, vec!["pretty", "fast"]);
+        assert!(!json.default_features);
+        // No [features] at all: only the implicit empty default.
+        let bare = parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        assert_eq!(bare.declared_features(), vec!["default"]);
+        assert!(bare.feature_enables("default").is_empty());
+    }
+
+    #[test]
+    fn features_validation_errors() {
+        // Unknown plain feature.
+        let err = parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[features]\na = [\"nope\"]\n").unwrap_err();
+        assert!(err.contains("feature 'a' enables unknown feature 'nope'"), "{err}");
+        // dep: naming a non-optional dependency.
+        let err = parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { path = \"../x\" }\n[features]\na = [\"dep:x\"]\n").unwrap_err();
+        assert!(err.contains("dependency 'x' is not optional"), "{err}");
+        // dep: naming a non-dependency.
+        let err = parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[features]\na = [\"dep:ghost\"]\n").unwrap_err();
+        assert!(err.contains("'ghost' is not a dependency"), "{err}");
+        // Weak reference to a non-optional dependency.
+        let err = parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { path = \"../x\" }\n[features]\na = [\"x?/f\"]\n").unwrap_err();
+        assert!(err.contains("weak references"), "{err}");
+        // <dep>/<feature> naming a non-dependency.
+        let err = parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[features]\na = [\"ghost/f\"]\n").unwrap_err();
+        assert!(err.contains("'ghost' is not a dependency"), "{err}");
+        // Malformed entries and names.
+        for bad in ["a = [\"dep:\"]", "a = [\"x/y/z\"]", "Bad = []", "a = \"x\""] {
+            let text = format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[features]\n{bad}\n");
+            assert!(parse(&text).is_err(), "{bad} must be an error");
+        }
+        // optional / default-features must be booleans; dep
+        // `features` entries must be plain feature names.
+        let err = parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { path = \"../x\", optional = \"yes\" }\n").unwrap_err();
+        assert!(err.contains("must be 'true' or 'false'"), "{err}");
+        let err = parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { path = \"../x\", features = [\"dep:x\"] }\n").unwrap_err();
+        assert!(err.contains("invalid feature name 'dep:x'"), "{err}");
+        // Feature cycles are legal (fixpoint semantics).
+        assert!(parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[features]\na = [\"b\"]\nb = [\"a\"]\n").is_ok());
     }
 
     #[test]

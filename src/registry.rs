@@ -676,6 +676,48 @@ mod tests {
     }
 
     #[test]
+    fn publish_validates_features_and_optional_deps() {
+        // v4.3.1 §9: [features] publish as-is; the existing
+        // no-path-deps / pinned-git rules apply to optional
+        // dependencies exactly like required ones.
+        let base = tmp("pubfeat");
+        let _ = fs::remove_dir_all(&base);
+        let pkg = base.join("http");
+        let _ = fs::create_dir_all(pkg.join("src"));
+        fs::write(pkg.join("src/lib.fer"), "pub fn f() -> i32 { 1 }\n").unwrap();
+        let registry = base.join("registry");
+        // Optional path dep: rejected.
+        fs::write(
+            pkg.join("ferra.toml"),
+            "[package]\nname = \"http\"\nversion = \"0.1.0\"\n[lib]\n[dependencies]\ntls = { path = \"../tls\", optional = true }\n[features]\ntls = [\"dep:tls\"]\n",
+        )
+        .unwrap();
+        let m = crate::manifest::parse_manifest_file(&pkg.join("ferra.toml")).unwrap();
+        let err = publish_package(&m, &pkg, &registry, true).unwrap_err();
+        assert!(err.contains("depends on 'tls' by path"), "{err}");
+        // Optional branch git dep: rejected.
+        fs::write(
+            pkg.join("ferra.toml"),
+            "[package]\nname = \"http\"\nversion = \"0.1.0\"\n[lib]\n[dependencies]\ntls = { git = \"https://example.invalid/tls.git\", branch = \"main\", optional = true }\n[features]\ntls = [\"dep:tls\"]\n",
+        )
+        .unwrap();
+        let m = crate::manifest::parse_manifest_file(&pkg.join("ferra.toml")).unwrap();
+        let err = publish_package(&m, &pkg, &registry, true).unwrap_err();
+        assert!(err.contains("pin a 'rev' or 'tag'"), "{err}");
+        // Optional registry dep + features: publishes.
+        fs::write(
+            pkg.join("ferra.toml"),
+            "[package]\nname = \"http\"\nversion = \"0.1.0\"\n[lib]\n[dependencies]\ntls = { version = \"^0.1.0\", optional = true }\n[features]\ndefault = []\ntls = [\"dep:tls\"]\n",
+        )
+        .unwrap();
+        let m = crate::manifest::parse_manifest_file(&pkg.join("ferra.toml")).unwrap();
+        assert!(publish_package(&m, &pkg, &registry, false).is_ok());
+        let published = fs::read_to_string(registry.join("http-0.1.0/ferra.toml")).unwrap();
+        assert!(published.contains("[features]"), "{published}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn publish_and_resolve_round_trip() {
         let base = tmp("pub");
         let _ = fs::remove_dir_all(&base);

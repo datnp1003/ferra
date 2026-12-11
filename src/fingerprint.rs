@@ -2,11 +2,14 @@
 //
 // One fingerprint file per package, under
 // `<target>/.fingerprints/<normalized-name>.fp`, containing one
-// line: `<hex> <compiler-version> <target-triple>`. A build is
-// fresh when every package's fingerprint matches its stored
-// file and every expected output binary exists.
+// line: `<hex> <compiler-version> <target-triple> <features>`.
+// A build is fresh when every package's fingerprint matches its
+// stored file and every expected output binary exists. v4.3.1:
+// the enabled feature set is mixed into the hash and recorded as
+// the fourth field (`-` when empty), so changing `--features`
+// makes the package stale (docs/design/V4.3.1.md §8).
 
-use crate::registry::package_fingerprint;
+use crate::registry::{fnv1a_hex, package_fingerprint};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,18 +23,44 @@ pub fn fingerprint_path(target_dir: &Path, normalized_name: &str) -> PathBuf {
     fingerprints_dir(target_dir).join(format!("{normalized_name}.fp"))
 }
 
-/// The stored fingerprint line for one package.
-pub fn fingerprint_line(hex: &str, compiler_version: &str, target: &str) -> String {
-    format!("{hex} {compiler_version} {target}\n")
+/// The feature field of a fingerprint line: the sorted enabled
+/// features comma-joined, or `-` when the set is empty.
+pub fn features_field(features: &[String]) -> String {
+    if features.is_empty() {
+        "-".to_string()
+    } else {
+        let mut sorted = features.to_vec();
+        sorted.sort();
+        sorted.join(",")
+    }
 }
 
-/// Compute a package's fingerprint hex (§4).
+/// The stored fingerprint line for one package.
+pub fn fingerprint_line(
+    hex: &str,
+    compiler_version: &str,
+    target: &str,
+    features: &[String],
+) -> String {
+    format!("{hex} {compiler_version} {target} {}\n", features_field(features))
+}
+
+/// Compute a package's fingerprint hex (§4), with the v4.3.1
+/// enabled feature set mixed in: the same sources built with
+/// different features fingerprint differently.
 pub fn compute_fingerprint(
     pkg_dir: &Path,
     compiler_version: &str,
     target: &str,
+    features: &[String],
 ) -> Result<String, String> {
-    package_fingerprint(pkg_dir, compiler_version, target)
+    let base = package_fingerprint(pkg_dir, compiler_version, target)?;
+    if features.is_empty() {
+        return Ok(base);
+    }
+    Ok(fnv1a_hex(
+        format!("{base}\0features\0{}", features_field(features)).as_bytes(),
+    ))
 }
 
 /// Write the fingerprint file for one package. Creates
@@ -43,12 +72,13 @@ pub fn write_fingerprint(
     hex: &str,
     compiler_version: &str,
     target: &str,
+    features: &[String],
 ) -> Result<bool, String> {
     let dir = fingerprints_dir(target_dir);
     fs::create_dir_all(&dir)
         .map_err(|e| format!("error: cannot create {}: {e}", dir.display()))?;
     let path = fingerprint_path(target_dir, normalized_name);
-    let line = fingerprint_line(hex, compiler_version, target);
+    let line = fingerprint_line(hex, compiler_version, target, features);
     if let Ok(existing) = fs::read_to_string(&path) {
         if existing == line {
             return Ok(false);
@@ -66,29 +96,30 @@ pub fn fingerprint_is_current(
     hex: &str,
     compiler_version: &str,
     target: &str,
+    features: &[String],
 ) -> bool {
     match fs::read_to_string(fingerprint_path(target_dir, normalized_name)) {
-        Ok(existing) => existing == fingerprint_line(hex, compiler_version, target),
+        Ok(existing) => existing == fingerprint_line(hex, compiler_version, target, features),
         Err(_) => false,
     }
 }
 
 /// Check freshness for a whole build: every (package dir,
-/// normalized name) pair must have a current fingerprint, and
-/// every expected output binary must exist. Returns the list of
-/// stale package names (empty = fresh).
+/// normalized name, enabled features) triple must have a current
+/// fingerprint, and every expected output binary must exist.
+/// Returns the list of stale package names (empty = fresh).
 pub fn stale_packages(
     target_dir: &Path,
-    packages: &[(PathBuf, String)],
+    packages: &[(PathBuf, String, Vec<String>)],
     compiler_version: &str,
     target: &str,
     outputs: &[PathBuf],
 ) -> Vec<String> {
     let mut stale = Vec::new();
-    for (dir, name) in packages {
-        match compute_fingerprint(dir, compiler_version, target) {
+    for (dir, name, features) in packages {
+        match compute_fingerprint(dir, compiler_version, target, features) {
             Ok(hex) => {
-                if !fingerprint_is_current(target_dir, name, &hex, compiler_version, target) {
+                if !fingerprint_is_current(target_dir, name, &hex, compiler_version, target, features) {
                     stale.push(name.clone());
                 }
             }
@@ -101,7 +132,7 @@ pub fn stale_packages(
                 // A missing binary invalidates the whole build;
                 // report the root package as stale so the caller
                 // has a name to print.
-                if let Some((_, name)) = packages.last() {
+                if let Some((_, name, _)) = packages.last() {
                     stale.push(name.clone());
                 }
                 break;
@@ -129,18 +160,47 @@ mod tests {
         fs::create_dir_all(pkg.join("src")).unwrap();
         fs::write(pkg.join("ferra.toml"), "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n").unwrap();
         fs::write(pkg.join("src/lib.fer"), "pub fn f() -> i32 { 1 }\n").unwrap();
-        let hex = compute_fingerprint(&pkg, "3.4.0", "linux-x86_64").unwrap();
-        assert!(!fingerprint_is_current(&target, "pkg", &hex, "3.4.0", "linux-x86_64"));
-        assert!(write_fingerprint(&target, "pkg", &hex, "3.4.0", "linux-x86_64").unwrap());
-        assert!(fingerprint_is_current(&target, "pkg", &hex, "3.4.0", "linux-x86_64"));
-        assert!(!write_fingerprint(&target, "pkg", &hex, "3.4.0", "linux-x86_64").unwrap());
+        let hex = compute_fingerprint(&pkg, "3.4.0", "linux-x86_64", &[]).unwrap();
+        assert!(!fingerprint_is_current(&target, "pkg", &hex, "3.4.0", "linux-x86_64", &[]));
+        assert!(write_fingerprint(&target, "pkg", &hex, "3.4.0", "linux-x86_64", &[]).unwrap());
+        assert!(fingerprint_is_current(&target, "pkg", &hex, "3.4.0", "linux-x86_64", &[]));
+        assert!(!write_fingerprint(&target, "pkg", &hex, "3.4.0", "linux-x86_64", &[]).unwrap());
         // Another target triple is not current.
-        assert!(!fingerprint_is_current(&target, "pkg", &hex, "3.4.0", "windows-x86_64"));
+        assert!(!fingerprint_is_current(&target, "pkg", &hex, "3.4.0", "windows-x86_64", &[]));
         // A source change makes it stale.
         fs::write(pkg.join("src/lib.fer"), "pub fn f() -> i32 { 2 }\n").unwrap();
-        let hex2 = compute_fingerprint(&pkg, "3.4.0", "linux-x86_64").unwrap();
+        let hex2 = compute_fingerprint(&pkg, "3.4.0", "linux-x86_64", &[]).unwrap();
         assert_ne!(hex, hex2);
-        assert!(!fingerprint_is_current(&target, "pkg", &hex2, "3.4.0", "linux-x86_64"));
+        assert!(!fingerprint_is_current(&target, "pkg", &hex2, "3.4.0", "linux-x86_64", &[]));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fingerprint_changes_with_features() {
+        // v4.3.1 §8: same sources, different enabled features ->
+        // different fingerprint, and the stored line records them.
+        let base = tmp("features");
+        let _ = fs::remove_dir_all(&base);
+        let target = base.join("target");
+        let pkg = base.join("pkg");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::write(pkg.join("ferra.toml"), "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n").unwrap();
+        fs::write(pkg.join("src/lib.fer"), "pub fn f() -> i32 { 1 }\n").unwrap();
+        let none: Vec<String> = Vec::new();
+        let tls = vec!["tls".to_string()];
+        let hex_none = compute_fingerprint(&pkg, "4.3.1", "linux-x86_64", &none).unwrap();
+        let hex_tls = compute_fingerprint(&pkg, "4.3.1", "linux-x86_64", &tls).unwrap();
+        assert_ne!(hex_none, hex_tls);
+        write_fingerprint(&target, "pkg", &hex_none, "4.3.1", "linux-x86_64", &none).unwrap();
+        assert!(fingerprint_is_current(&target, "pkg", &hex_none, "4.3.1", "linux-x86_64", &none));
+        // The tls build is stale against the no-features record...
+        assert!(!fingerprint_is_current(&target, "pkg", &hex_tls, "4.3.1", "linux-x86_64", &tls));
+        // ...and vice versa after recording tls.
+        write_fingerprint(&target, "pkg", &hex_tls, "4.3.1", "linux-x86_64", &tls).unwrap();
+        assert!(fingerprint_is_current(&target, "pkg", &hex_tls, "4.3.1", "linux-x86_64", &tls));
+        assert!(!fingerprint_is_current(&target, "pkg", &hex_none, "4.3.1", "linux-x86_64", &none));
+        let line = fs::read_to_string(fingerprint_path(&target, "pkg")).unwrap();
+        assert!(line.ends_with(" tls\n"), "{line}");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -155,14 +215,14 @@ mod tests {
         fs::write(pkg.join("ferra.toml"), "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n").unwrap();
         fs::write(pkg.join("src/lib.fer"), "pub fn f() -> i32 { 1 }\n").unwrap();
         let out = target.join("bin/pkg");
-        let pkgs = vec![(pkg.clone(), "pkg".to_string())];
+        let pkgs = vec![(pkg.clone(), "pkg".to_string(), Vec::new())];
         // No fingerprint yet: stale.
         assert_eq!(
             stale_packages(&target, &pkgs, "3.4.0", "linux-x86_64", &[out.clone()]),
             vec!["pkg".to_string()]
         );
-        let hex = compute_fingerprint(&pkg, "3.4.0", "linux-x86_64").unwrap();
-        write_fingerprint(&target, "pkg", &hex, "3.4.0", "linux-x86_64").unwrap();
+        let hex = compute_fingerprint(&pkg, "3.4.0", "linux-x86_64", &[]).unwrap();
+        write_fingerprint(&target, "pkg", &hex, "3.4.0", "linux-x86_64", &[]).unwrap();
         // Fingerprint current but the binary is missing: still stale.
         assert_eq!(
             stale_packages(&target, &pkgs, "3.4.0", "linux-x86_64", &[out.clone()]),

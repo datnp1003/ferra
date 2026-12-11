@@ -97,6 +97,30 @@ pub fn load_program_with_overrides(
     root: &Path,
     overrides: &HashMap<PathBuf, String>,
 ) -> Result<Program, LoadError> {
+    load_program_with_features(root, overrides, &[])
+}
+
+/// Like `load_program_with_overrides`, with the v4.3.1 cfg
+/// feature set for single-file mode (docs/design/V4.3.1.md §5.2:
+/// the `--features` list; no declared set to validate against).
+pub fn load_program_with_features(
+    root: &Path,
+    overrides: &HashMap<PathBuf, String>,
+    enabled_features: &[String],
+) -> Result<Program, LoadError> {
+    load_program_with_features_tests(root, overrides, enabled_features, false)
+}
+
+/// Like `load_program_with_features`, with v4.5 test inclusion
+/// (docs/design/V4.5.md §6.1): `keep_tests` is true only for
+/// `ferra test` and the LSP; normal loads drop `#[test]`
+/// functions entirely (not type-checked, not in the binary).
+pub fn load_program_with_features_tests(
+    root: &Path,
+    overrides: &HashMap<PathBuf, String>,
+    enabled_features: &[String],
+    keep_tests: bool,
+) -> Result<Program, LoadError> {
     let root_canon = fs::canonicalize(root).map_err(|e| {
         LoadError::with_legacy(
             format!("cannot read {}: {e}", root.display()),
@@ -113,6 +137,8 @@ pub fn load_program_with_overrides(
         visibility: HashMap::new(),
         item_files: HashMap::new(),
         overrides: overrides.clone(),
+        enabled_features: enabled_features.to_vec(),
+        keep_tests,
     };
     loader.load_file(&root_canon, "")?;
     Ok(Program {
@@ -124,7 +150,9 @@ pub fn load_program_with_overrides(
         display_names: HashMap::new(),
         package_names: HashMap::new(),
         pkg_deps: HashMap::new(),
+        pkg_disabled_deps: HashMap::new(),
         item_files: loader.item_files,
+        item_cfgs: Vec::new(),
     })
 }
 
@@ -141,6 +169,10 @@ struct Loader {
     item_files: HashMap<String, PathBuf>,
     /// LSP: canonical path -> buffer text (unsaved editor text).
     overrides: HashMap<PathBuf, String>,
+    /// v4.3.1: enabled cfg features (single-file mode).
+    enabled_features: Vec<String>,
+    /// v4.5: keep `#[test]` functions (test/LSP loads only).
+    keep_tests: bool,
 }
 
 impl Loader {
@@ -207,6 +239,12 @@ impl Loader {
                 format!("{e} in {}", path.display()),
             )
         })?;
+        // v4.3.1: drop cfg-gated-off items before merging (§5.1).
+        // Single-file mode has no declared set to validate (§5.2).
+        let mut prog = filter_cfg_items(prog, &self.enabled_features, None, "", path)?;
+        if !self.keep_tests {
+            prog.items.retain(|it| !is_test_item(it));
+        }
         // This file's own items first (root file first overall),
         // then its submodules.
         for item in &prog.items {
@@ -287,6 +325,163 @@ impl Loader {
     }
 }
 
+/// v4.3.1: evaluate one encoded cfg predicate
+/// (`feature=NAME` / `not(...)` / `all(...)` / `any(...)`, the
+/// parser's canonical encoding) against an enabled set. Returns
+/// the value and every feature name the predicate mentions (for
+/// the §5.2 unknown-feature check, which covers all branches).
+pub fn eval_cfg(pred: &str, enabled: &[String]) -> (bool, Vec<String>) {
+    fn parse(s: &[u8], pos: &mut usize, enabled: &[String], names: &mut Vec<String>) -> bool {
+        let rest = std::str::from_utf8(&s[*pos..]).unwrap_or("");
+        if let Some(r) = rest.strip_prefix("feature=") {
+            let name_len = r
+                .bytes()
+                .take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+                .count();
+            let name = &r[..name_len];
+            *pos += "feature=".len() + name_len;
+            names.push(name.to_string());
+            return enabled.iter().any(|f| f == name);
+        }
+        for (kw, is_all, is_any) in [("not", false, false), ("all", true, false), ("any", false, true)] {
+            if rest.starts_with(kw) && rest[kw.len()..].starts_with('(') {
+                *pos += kw.len() + 1;
+                let mut vals: Vec<bool> = Vec::new();
+                if s.get(*pos) == Some(&b')') {
+                    *pos += 1;
+                } else {
+                    loop {
+                        vals.push(parse(s, pos, enabled, names));
+                        if s.get(*pos) == Some(&b',') {
+                            *pos += 1;
+                            continue;
+                        }
+                        if s.get(*pos) == Some(&b')') {
+                            *pos += 1;
+                        }
+                        break;
+                    }
+                }
+                return if is_all {
+                    vals.iter().all(|v| *v)
+                } else if is_any {
+                    vals.iter().any(|v| *v)
+                } else {
+                    !vals.first().copied().unwrap_or(false)
+                };
+            }
+        }
+        // The parser only produces the shapes above; anything else
+        // is treated as false rather than panicking.
+        *pos = s.len();
+        false
+    }
+    let mut pos = 0usize;
+    let mut names = Vec::new();
+    let value = parse(pred.as_bytes(), &mut pos, enabled, &mut names);
+    (value, names)
+}
+
+/// v4.3.1: remove cfg-gated-off items from a freshly parsed file
+/// (docs/design/V4.3.1.md §5.1). `declared` is the owning
+/// package's declared feature set in project mode (unknown cfg
+/// features are an error, §5.2) and `None` in single-file mode.
+/// Visibility is rebuilt from the surviving items so complementary
+/// cfg variants of one item keep the surviving variant's `pub`.
+fn filter_cfg_items(
+    prog: Program,
+    enabled: &[String],
+    declared: Option<&[String]>,
+    pkg_orig: &str,
+    file: &Path,
+) -> Result<Program, LoadError> {
+    if prog.item_cfgs.iter().all(|c| c.is_empty()) {
+        return Ok(prog);
+    }
+    let mut keep: Vec<bool> = Vec::with_capacity(prog.items.len());
+    for (i, entry) in prog.item_cfgs.iter().enumerate() {
+        if entry.is_empty() {
+            keep.push(true);
+            continue;
+        }
+        // Entry shape: <pub-flag><attr-line>:<predicate>.
+        let (line_s, pred) = entry[1..].split_once(':').unwrap_or(("1", ""));
+        let line: usize = line_s.parse().unwrap_or(1);
+        let (value, names) = eval_cfg(pred, enabled);
+        if let Some(declared) = declared {
+            for name in &names {
+                if !declared.iter().any(|d| d == name) {
+                    return Err(LoadError::new(
+                        format!(
+                            "unknown feature '{name}' in cfg: package '{pkg_orig}' declares: {}",
+                            declared.join(", ")
+                        ),
+                        Some(file.to_path_buf()),
+                        line,
+                        1,
+                    ));
+                }
+            }
+        }
+        let _ = i;
+        keep.push(value);
+    }
+    let mut items: Vec<Item> = Vec::new();
+    let mut visibility: HashMap<String, ItemVis> = HashMap::new();
+    for ((item, entry), kept) in prog.items.iter().zip(prog.item_cfgs.iter()).zip(keep.iter()) {
+        if !kept {
+            continue;
+        }
+        // The surviving variant's pub flag: from the cfg entry
+        // when gated, else from the parser's visibility map.
+        let gated_pub = if entry.is_empty() {
+            None
+        } else {
+            Some(entry.starts_with('1'))
+        };
+        match item {
+            Item::Impl { target, methods, .. } => {
+                for m in methods {
+                    let key = crate::ast::method_fn_name(target, &m.name);
+                    let public = gated_pub
+                        .or_else(|| prog.visibility.get(&key).map(|v| v.public))
+                        .unwrap_or(false);
+                    visibility.insert(
+                        key,
+                        ItemVis { module: String::new(), public, package: String::new() },
+                    );
+                }
+            }
+            Item::Mod { .. } => {}
+            _ => {
+                let name = item_name(item).to_string();
+                let public = gated_pub
+                    .or_else(|| prog.visibility.get(&name).map(|v| v.public))
+                    .unwrap_or(false);
+                visibility.insert(
+                    name,
+                    ItemVis { module: String::new(), public, package: String::new() },
+                );
+            }
+        }
+        items.push(item.clone());
+    }
+    Ok(Program {
+        items,
+        visibility,
+        item_cfgs: Vec::new(),
+        ..prog
+    })
+}
+
+/// v4.5: is this item a `#[test]` function (parser-renamed)?
+pub fn is_test_item(item: &Item) -> bool {
+    match item {
+        Item::Fn(f) => crate::ast::is_test_fn_name(&f.name),
+        _ => false,
+    }
+}
+
 fn item_name(item: &Item) -> &str {
     match item {
         Item::Fn(f) => &f.name,
@@ -320,8 +515,23 @@ pub struct ProjectPackage {
     /// True when the root is the binary target whose `fn main`
     /// keeps the internal name `main` (§5.2 main exception).
     pub is_main_target: bool,
-    /// Normalized names of this package's direct dependencies.
+    /// Normalized names of this package's direct dependencies
+    /// (included edges only — v4.3.1 disabled optional
+    /// dependencies are not here).
     pub direct_deps: Vec<String>,
+    /// v4.3.1: this package's enabled feature set (sorted).
+    pub enabled_features: Vec<String>,
+    /// v4.3.1: this package's declared feature set (sorted,
+    /// always including `default`), for cfg validation (§5.2).
+    pub declared_features: Vec<String>,
+    /// v4.3.1: normalized names of this package's optional
+    /// dependencies that are not enabled (§3.3 diagnostic).
+    pub disabled_deps: Vec<String>,
+    /// v4.5: keep this root's `#[test]` functions. True only
+    /// for the selected package's own target root(s) under
+    /// `ferra test` (and for every root under the LSP);
+    /// dependency roots always drop their tests (§3.1).
+    pub keep_tests: bool,
 }
 
 /// The mangled internal name for an item (§5.2).
@@ -420,6 +630,9 @@ pub fn load_project_with_overrides(
 ) -> Result<Program, LoadError> {
     // Distinct packages, in first-seen order.
     let mut pkgs: Vec<(String, String, PathBuf, Vec<String>)> = Vec::new();
+    // v4.3.1, parallel to `pkgs`: (enabled features, declared
+    // features, disabled optional deps) per package.
+    let mut pkg_cfg: Vec<(Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
     let mut pkg_idx_of: HashMap<String, usize> = HashMap::new();
     for r in roots {
         if !pkg_idx_of.contains_key(&r.pkg) {
@@ -429,6 +642,11 @@ pub fn load_project_with_overrides(
                 r.pkg_orig.clone(),
                 r.pkg_dir.clone(),
                 r.direct_deps.clone(),
+            ));
+            pkg_cfg.push((
+                r.enabled_features.clone(),
+                r.declared_features.clone(),
+                r.disabled_deps.clone(),
             ));
         }
     }
@@ -441,6 +659,8 @@ pub fn load_project_with_overrides(
         cur_root: 0,
         pkg_table: pkgs.clone(),
         overrides: overrides.clone(),
+        pkg_cfg: pkg_cfg.clone(),
+        root_keep_tests: roots.iter().map(|r| r.keep_tests).collect(),
     };
     for (root_idx, r) in roots.iter().enumerate() {
         loader.cur_root = root_idx;
@@ -802,9 +1022,13 @@ pub fn load_project_with_overrides(
     }
     let mut package_names: HashMap<String, String> = HashMap::new();
     let mut pkg_deps: HashMap<String, Vec<String>> = HashMap::new();
-    for (pkg, orig, _, deps) in &pkgs {
+    let mut pkg_disabled_deps: HashMap<String, Vec<String>> = HashMap::new();
+    for (i, (pkg, orig, _, deps)) in pkgs.iter().enumerate() {
         package_names.insert(pkg.clone(), orig.clone());
         pkg_deps.insert(pkg.clone(), deps.clone());
+        if !pkg_cfg[i].2.is_empty() {
+            pkg_disabled_deps.insert(pkg.clone(), pkg_cfg[i].2.clone());
+        }
     }
     Ok(Program {
         items: out_items,
@@ -815,7 +1039,9 @@ pub fn load_project_with_overrides(
         display_names,
         package_names,
         pkg_deps,
+        pkg_disabled_deps,
         item_files,
+        item_cfgs: Vec::new(),
     })
 }
 
@@ -862,6 +1088,11 @@ struct ProjectLoader {
     pkg_table: Vec<(String, String, PathBuf, Vec<String>)>,
     /// LSP: canonical path -> buffer text (unsaved editor text).
     overrides: HashMap<PathBuf, String>,
+    /// v4.3.1, parallel to `pkg_table`: (enabled, declared,
+    /// disabled-deps) per package, for cfg filtering (§5).
+    pkg_cfg: Vec<(Vec<String>, Vec<String>, Vec<String>)>,
+    /// v4.5: per-root keep-tests flag, parallel to the roots.
+    root_keep_tests: Vec<bool>,
 }
 
 impl ProjectLoader {
@@ -943,6 +1174,20 @@ impl ProjectLoader {
                 format!("{e} in {}", path.display()),
             )
         })?;
+        // v4.3.1: filter cfg-gated items with the owning
+        // package's enabled/declared feature sets (§5). A
+        // gated-off `mod` therefore never loads its file.
+        let (enabled, declared, _) = &self.pkg_cfg[pkg_idx];
+        let mut prog = filter_cfg_items(
+            prog,
+            enabled,
+            Some(declared),
+            &self.pkg_table[pkg_idx].1.clone(),
+            path,
+        )?;
+        if !self.root_keep_tests.get(self.cur_root).copied().unwrap_or(false) {
+            prog.items.retain(|it| !is_test_item(it));
+        }
         let file_idx = self.files.len();
         self.files.push(RawFile {
             path: path.to_path_buf(),
@@ -2111,6 +2356,10 @@ mod tests {
             is_lib: lib,
             is_main_target: main_target,
             direct_deps: deps.iter().map(|s| s.to_string()).collect(),
+            enabled_features: Vec::new(),
+            declared_features: vec!["default".to_string()],
+            disabled_deps: Vec::new(),
+            keep_tests: false,
         }
     }
 
