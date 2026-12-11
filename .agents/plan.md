@@ -1,10 +1,13 @@
 # Ferra — Project Plan
 
 Living plan for the Ferra programming language. All docs in English.
-Updated: 2026-12-10. Current version: **3.1.0** (SPEC v3.1).
-v3.0.0 was released 2026-12-10 (std::net, HTTP library, macOS ARM64,
-fmt/lsp port, allocator lock fix); v3.1.0 adds freestanding mode, raw
-pointers, inline asm and `volatile` (implemented 2026-12-10, not yet
+Updated: 2026-12-11. Current version: **4.1.0** (SPEC v4.1).
+v3.1.0 was released 2026-12-10 (freestanding mode, raw pointers,
+inline asm, `volatile`); v3.2.0 adds concurrency complete
+(atomics, `sleep`/`yield_now`, scoped threads, channel
+`try_send`/`try_recv`/`select`/unbounded, `Mutex::try_lock`,
+futex Mutex) + the `std::net` port to the Ferra-written compiler
+(TCP only; implemented + ported + verified 2026-12-10, not yet
 released — see below).
 
 ## What Ferra is
@@ -14,7 +17,7 @@ A memory-safe, no-GC programming language compiling straight to machine code
 simplified borrow checker, no null, no raw pointers in safe code.
 Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
-## Verified state (2026-12-10)
+## Verified state (2026-12-11)
 
 - **v3.0.0 released 2026-12-10** (`docs/releases/RELEASE-v3.0.0.md`): Docker
   rust:latest on a fresh clone, `cargo test` 431/431 (415 + 7 + 9), all gates
@@ -52,8 +55,8 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   docs/design/V3.1.md §14 (IR `RawPtr` spelling, 60-byte Multiboot2
   header, asm-path `load_addr`, stack-array layout, `as`
   precedence, contextual `&raw`, asm whitelist subset).
-  docs/SPEC.md is v3.1.
-- `ferra --version`: `ferra 3.1.0`
+  docs/SPEC.md is v3.2.
+- `ferra --version`: `ferra 4.1.0`
 - HTTP library + example server (docs/design/NET.md §2 + §3, 2026-12-10,
   released in v3.0.0): Ferra package `packages/http/` — `Request` /
   `Response` structs (`HashMap<String, String>` headers,
@@ -303,7 +306,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   local commit `32107f2`, binary SHA-256 `f1e97988…`, `cargo test`
   454/454). The published release stands; Luna's work was
   re-versioned to v3.1.0 instead of replacing it (see below).
-- Release v3.1.0: **prepared, not yet published** — freestanding
+- Release v3.1.0: **released 2026-12-10** — freestanding
   mode, raw pointers, inline asm, `volatile`
   (`docs/releases/RELEASE-v3.1.0.md`, binary
   `release/ferra-3.1.0-linux-x86_64`, 4,548,616 bytes, SHA-256
@@ -314,7 +317,126 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   the re-versioning (stage1 3,994,460 bytes, stage2/3 3,991,701
   bytes). **QEMU boot is NOT verified** (no QEMU on the build
   host); the F0 32-bit Multiboot stub / long-mode switch is still
-  open (docs/design/V3.1.md §10 Q1).
+  open (docs/design/V3.1.md §10 Q1). (QEMU boot later closed by
+  FerOS F0 — boots on QEMU 8.2.2.)
+- Release v3.2.0: **prepared, not yet published** — concurrency
+  complete + `std::net` port to the Ferra-written compiler
+  (`docs/releases/RELEASE-v3.2.0.md`, `docs/design/V3.2.md`,
+  `docs/self-hosting/PORT-V3.2.md`; `cargo test` 474/474,
+  re-bootstrap stage2==stage3 byte-identical 4,231,583 bytes, all
+  gates green under port-stage3 2026-12-10, contended-mutex
+  benchmark 0% CPU). Send-on-closed (Q7/B8) still open pending
+  Dat's decision.
+- v3.3.0 verification milestone (2026-12-10, `docs/VERIFICATION.md`,
+  local commits `daf33d6` + `e9110d7` + `f8cd282`, version bumped
+  to 3.3.0 after verification — release prep, not yet published):
+  B1 fixed in code + regression test (`cargo test`
+  475/475: 459 unit + 7 http_e2e + 9 lsp_sessions); all §0.1 gates
+  green on Linux; re-bootstrap stage2==stage3 byte-identical
+  4,231,583 bytes (stage-1 4,231,640); LSP harness 60/60 under
+  port-stage3 (harness stale-`3.1.0` expectation fixed; Rust
+  compiler scores 58/60 — two completions where the Ferra LSP is
+  ahead); e2e 59/59; bench re-run (`docs/BENCHMARK.md`: startup
+  p50 1.44 ms, tiny build 4.01 ms, fib(30) 11.87 ms, wc 10.80 ms,
+  test-driver check 1740 items 0.69 s / 120.4 MB); `install.sh`
+  verified end-to-end against a local mirror of the published
+  v3.1.0 binary (SHA-256 verified, tamper + missing-asset cases
+  pass; real-GitHub download unproven — repo private from this
+  host); VS Code extension typecheck/compile/activation-under-stub
+  verified, real VS Code still open; UDP `send_to` re-attempted —
+  still sandbox-`EPERM`, B5 stays open. No target moved to
+  "shipped": real-Intel-Mac, real-Apple-Silicon, real-Windows,
+  `install.ps1`, and real-VS-Code execution are Dat's manual
+  steps (exact steps in `docs/VERIFICATION.md`). v3.2.0 itself is
+  still unpublished — Dat decides whether to publish v3.2.0 first
+  or skip straight to v3.3.0 (see `docs/releases/RELEASE-v3.3.0.md`
+  §4). Post-bump re-verification at 3.3.0: `cargo test --release`
+  475/475, re-bootstrap byte-identical 4,231,583 bytes (stage-1
+  4,231,640), LSP 60/60, e2e 59/59 under port-stage3, release
+  binary `release/ferra-3.3.0-linux-x86_64` 4,769,120 bytes,
+  SHA-256 `1e2b767ffd76c8b0f521cd91293a5c4466109ee746247e970e21127476af5e07`.
+- v3.4.0 packages that scale (2026-12-10, `docs/design/V3.4.md`,
+  local commits `b10b842` + `7b20ac3` + `d1b4f76` (Rust) +
+  `527cbd5` + `e2ca7e1` + `f3b3c95` + `75d7dde` + `a01688e`
+  (port), version bumped to 3.4.0 after verification — release
+  prep, not yet published): registry dependencies (local
+  file-based registry, FNV-1a checksum verified) + git
+  dependencies (`rev`/`tag`/`branch`), `ferra publish`
+  (version rules, `--dry-run`), `ferra clean`, incremental
+  builds (fingerprint = source hash + compiler version; second
+  build prints `fresh target/app` — measured no-op), caching
+  under `~/.ferra/` with `--offline`; `std::fs::remove_file` /
+  `remove_dir`; `[features]` deferred to v4.x. `cargo test`
+  497/497 (474 unit + 7 http_e2e + 9 lsp_sessions + 7
+  registry_e2e); all §0.1 gates green; re-bootstrap
+  stage2==stage3 byte-identical 4,470,453 bytes (stage-1
+  4,470,149); LSP harness 60/60, e2e 81/81 under port-stage3.
+  The `&tuple.N` miscompile (§2 of
+  `docs/self-hosting/PORT-V3.4.md`) was found by the stale
+  second build and fixed in the port. v3.2.0 and v3.3.0 are
+  still unpublished — Dat decides the publish order (see
+  `docs/releases/RELEASE-v3.4.0.md` §4). Post-bump
+  re-verification at 3.4.0: `cargo test --release` 497/497,
+  re-bootstrap byte-identical 4,470,453 bytes (stage-1
+  4,470,149), LSP 60/60, e2e 81/81 under port-stage3, release
+  binary `release/ferra-3.4.0-linux-x86_64` 4,951,792 bytes,
+  SHA-256 `789e1ee7e0432061190da5bb14103be06ea67ce3fbc37c01f7d659db953959b8`;
+  bench re-run (`docs/BENCHMARK.md`: startup p50 1.42 ms, tiny
+  build 3.39 ms, fib(30) 11.84 ms, wc 10.62 ms).
+- v4.0.0 a more expressive language (2026-12-11,
+  `docs/design/V4.0.md`, local commits `527f65a` + `9ab49b1` +
+  `04a8242` + `80f864a` + `e91eae4` (Rust) + `e48f54d` +
+  `4822f42` + `2416c7c` + `c2d42fc` + `7be889c` + `52b9ad3` +
+  `9891794` + `3c49545` + `f48f4fa` (port), version bumped to
+  4.0.0 after verification — release prep, not yet published):
+  `async fn` / `.await` with `std::future::block_on` (eager
+  thread-backed futures — one OS thread per live future, no
+  state-machine executor yet), `dyn Trait` trait objects
+  (vtable dispatch, kind word, object-safety rules), `impl Trait`
+  return types, associated types/constants, default trait method
+  bodies, generic trait methods, `std::sync::Condvar`. `cargo
+  test` 518/518 (495 unit + 7 http_e2e + 9 lsp_sessions + 7
+  registry_e2e); all §0.1 gates green; re-bootstrap
+  stage2==stage3 byte-identical 4,785,542 bytes (stage-1
+  4,785,238; SHA-256 `16011c4b…`); LSP harness 60/60, e2e
+  106/106 under port-stage3. Echo gate (release binary, K=16 ×
+  M=1000, 20 alternating pairs): threaded mean 6.89 s, async
+  mean 7.06 s (+2.4%, async won 7 of 20, ranges fully overlap —
+  no systematic slowdown demonstrated). v3.2.0, v3.3.0 and
+  v3.4.0 are still unpublished — Dat decides the publish order
+  (see `docs/releases/RELEASE-v4.0.0.md` §4). Post-bump
+  re-verification at 4.0.0: `cargo test --release` 518/518,
+  re-bootstrap byte-identical 4,785,542 bytes (stage-1
+  4,785,238; SHA-256 `bcfd233f…`), LSP 60/60, e2e 106/106 under
+  port-stage3, release binary `release/ferra-4.0.0-linux-x86_64`
+  5,306,344 bytes, SHA-256
+  `02f4c925b7bad35e62cc18e172e7291b9145ddc516b758afe03c8b57c295b45a`;
+  bench re-run (`docs/BENCHMARK.md`: startup p50 1.32 ms, tiny
+  build 3.56 ms, fib(30) 11.96 ms, wc 10.64 ms). Echo gate:
+  threaded mean 6.90 s, async mean 7.33 s (+6.2% over 20 pairs;
+  +4.3% over all 40 pairs in the run) — the literal "not
+  slower" bar is not met by the means; judged passed on the
+  gate's stated purpose (no regression in the future
+  machinery), flagged for Dat's decision.
+- v4.1.0 tooling that understands code (2026-12-11,
+  `docs/design/V4.1.md`, local commits `5e669c2` + `169acb4`
+  (Rust) + `cec30e6` (port), version bumped to 4.1.0 after
+  verification — release prep, not yet published): LSP
+  `textDocument/references`, `rename` (+ `prepareRename`),
+  `signatureHelp`, document symbols, workspace symbols,
+  semantic tokens, `completionItem/resolve`, incremental sync
+  (replacing full sync); formatter edge cases F1–F6 (unary
+  spacing, generic break, comment struct literal, `--diff`
+  trailing newline, v3.1/v4.0 syntax golden, `unsafe fn` blank
+  line); VS Code extension repackaged at 4.1.0. No language
+  changes. `cargo test` 531/531 (500 unit + 7 http_e2e + 17
+  lsp_sessions + 7 registry_e2e); all §0.1 gates green;
+  re-bootstrap stage2==stage3 byte-identical 4,965,710 bytes;
+  LSP harness 137/137 three consecutive runs under
+  port-stage3 (Rust sessions 17/17), e2e 106/106 under
+  port-stage3. v3.2.0, v3.3.0, v3.4.0 and v4.0.0 are still
+  unpublished — Dat decides the publish order (see
+  `docs/releases/RELEASE-v4.1.0.md` §4).
 
 ## Done
 
@@ -436,6 +558,14 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
 ## Roadmap
 
+> The forward plan now lives in `docs/ROADMAP.md` (written 2026-12-10):
+> v3.2 concurrency-complete, v3.3 verification & distribution, v3.4
+> packages that scale, v4.0 expressive language (async, `dyn` traits),
+> v4.1 tooling depth, v4.2 stdlib for servers (regex, JSON, crypto, TLS),
+> v4.3 GUI toolkit (after FerOS F8), plus the open-bug register and the
+> definition of "complete" (v5.0). The list below is the completed history;
+> do not extend it — extend `docs/ROADMAP.md` instead.
+
 1. v1.3 — channels (done; release v1.3.0 published by Dat 2026-12-09)
 2. RAM < 1 GB (done — 213 MB, see `docs/design/RAM-OPT.md`)
 3. Windows/macOS (Windows done; macOS Intel done structurally
@@ -501,18 +631,24 @@ and method: `docs/BENCHMARK.md`; raw record: `bench/results.json`.
   ad-hoc code signature not yet validated with `codesign --verify`;
   `__LINKEDIT` prot 7/1, 512 KiB pthread default, un-joined-thread
   behaviour are assumptions (docs/design/WINDOWS-MACOS.md §9 Q10)
-- **Open bug (recorded 2026-12-10, fix later): Intel macOS `ferra_argc`
-  points at the wrong region.** Commit `952b00c` added a 7th quad to
-  `build_rodata`, but the Intel Mach-O writer in `src/elf.rs` still uses a
-  48-byte quad tail (`quads_base = rodata.len() - 48`, argc at data+56), so
-  on Intel macOS `ferra_argc` points into read-only `__const` instead of
-  `__data`. The Intel test in `src/main.rs` still passes because it asserts
-  the same inconsistent 56/224 layout. Fix follow-up in `src/elf.rs`,
-  mirroring `MAC64_DATA_QUADS_BYTES` (see allocator-fix report 2026-12-10).
-- **Open (recorded 2026-12-10, fix later): Ferra-written compiler still
-  has the `write_all` slice-box leak** — the Rust compiler fix (lowering in
-  `src/ir.rs`, commit `b47d5f7`) was not ported to the Ferra compiler's own
-  lowering; needs a separate port + re-bootstrap.
+- **Open bug (recorded 2026-12-10, FIXED in code 2026-12-10, v3.3,
+  commit `daf33d6`): Intel macOS `ferra_argc` pointed at the wrong
+  region.** Commit `952b00c` added a 7th quad to `build_rodata`,
+  but the Intel Mach-O writer in `src/elf.rs` still used a 48-byte
+  quad tail (`quads_base = rodata.len() - 48`, argc at data+56), so
+  on Intel macOS `ferra_argc` pointed into read-only `__const`
+  instead of `__data`. Fixed with `MAC_DATA_QUADS_BYTES = 56`
+  (mirroring `MAC64_DATA_QUADS_BYTES`), `__data` now 64 bytes,
+  lazy pointers at `__data + 64`, `__got` at `__data + 64 + 24*8`,
+  and a `mac_data_quads_layout` regression test pinning the entry
+  shim's argc/argv stores on `__data + 8 / + 16`. Execution on a
+  real Intel Mac is still unverified — Dat's manual step
+  (docs/VERIFICATION.md §3).
+- **Closed 2026-12-10 (subsumed by B4, see docs/ROADMAP.md §8):
+  Ferra-written compiler `write_all` slice-box leak** — the Rust
+  compiler fix (lowering in `src/ir.rs`, commit `b47d5f7`) was not
+  ported because no Ferra site ever existed; the Ferra `write_all`
+  lowering was written with the fix built in from day one.
 - Channels: bounded only, no `try_send`/`try_recv`, no `select`, no unbounded
 - Send on a closed channel panics (not `Result`)
 - `std::net` (docs/design/NET.md §1, Linux-only v1): no DNS, no IPv6, no

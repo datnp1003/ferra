@@ -124,10 +124,32 @@ pub struct Program {
     // `ast_ss_push` does not dedup, so the same name may sit
     // at several indices.)
     trait_impls: Vec<i32>,
+    // v4.0: async functions recorded by expansion: flat
+    // pairs `[name_str_idx, body_node_idx]` — the user-visible
+    // name `f` and the node of the renamed body fn
+    // `__async_body_f` (whose params/ret are the signature).
+    // A call to `f(...)` returns `Future<T>`; the type
+    // checker and IR resolve it from this record. Carried
+    // over unchanged on re-expansion (idempotency).
+    async_fns: Vec<i32>,
 }
 
-pub fn program_new(ok: bool, err_message: String, err_file: String, err_line: i32, err_col: i32, roots: Vec<i32>, nodes: Vec<i32>, children: Vec<i32>, strs: Vec<String>, files: Vec<String>, file_modules: Vec<String>, node_files: Vec<i32>, vis_names: Vec<String>, vis_modules: Vec<String>, vis_public: Vec<i32>, vis_packages: Vec<String>, display_keys: Vec<String>, display_names: Vec<String>, package_names: Vec<String>, package_origs: Vec<String>, pkg_dep_pkgs: Vec<String>, pkg_dep_names: Vec<String>, trait_impls: Vec<i32>) -> Program {
-    return Program { ok: ok, err_message: err_message, err_file: err_file, err_line: err_line, err_col: err_col, roots: roots, nodes: nodes, children: children, strs: strs, files: files, file_modules: file_modules, node_files: node_files, vis_names: vis_names, vis_modules: vis_modules, vis_public: vis_public, vis_packages: vis_packages, display_keys: display_keys, display_names: display_names, package_names: package_names, package_origs: package_origs, pkg_dep_pkgs: pkg_dep_pkgs, pkg_dep_names: pkg_dep_names, trait_impls: trait_impls };
+pub fn program_new(ok: bool, err_message: String, err_file: String, err_line: i32, err_col: i32, roots: Vec<i32>, nodes: Vec<i32>, children: Vec<i32>, strs: Vec<String>, files: Vec<String>, file_modules: Vec<String>, node_files: Vec<i32>, vis_names: Vec<String>, vis_modules: Vec<String>, vis_public: Vec<i32>, vis_packages: Vec<String>, display_keys: Vec<String>, display_names: Vec<String>, package_names: Vec<String>, package_origs: Vec<String>, pkg_dep_pkgs: Vec<String>, pkg_dep_names: Vec<String>, trait_impls: Vec<i32>, async_fns: Vec<i32>) -> Program {
+    return Program { ok: ok, err_message: err_message, err_file: err_file, err_line: err_line, err_col: err_col, roots: roots, nodes: nodes, children: children, strs: strs, files: files, file_modules: file_modules, node_files: node_files, vis_names: vis_names, vis_modules: vis_modules, vis_public: vis_public, vis_packages: vis_packages, display_keys: display_keys, display_names: display_names, package_names: package_names, package_origs: package_origs, pkg_dep_pkgs: pkg_dep_pkgs, pkg_dep_names: pkg_dep_names, trait_impls: trait_impls, async_fns: async_fns };
+}
+
+// v4.0: length of one trait_impls record starting at `pos`:
+// `[trait, mangled, target, n_methods, m1..mn,
+//  n_assoc_types, (name_str_idx, ty_node)...,
+//  n_assoc_consts, (name_str_idx, val_str_idx)...]`.
+// The assoc tail is appended by expansion (see
+// `expand_program`); readers that walk records must use
+// this stride, not the old `4 + n_methods`.
+pub fn program_trait_impl_len(p: &Program, pos: i32) -> i32 {
+    let n = p.trait_impls[pos + 3];
+    let nat = p.trait_impls[pos + 4 + n];
+    let nac = p.trait_impls[pos + 5 + n + 2 * nat];
+    return 4 + n + 1 + 2 * nat + 1 + 2 * nac;
 }
 
 // All traits implemented for the erased target mangle
@@ -153,9 +175,115 @@ pub fn program_trait_impls_for(p: &Program, mangled: &str, method: &str) -> Vec<
                 j += 1;
             }
         }
-        pos += 4 + n;
+        pos += program_trait_impl_len(p, pos);
     }
     return out;
+}
+
+// v4.0: the associated-type definition node of `assoc` in the
+// impl of trait `trait_name` for the erased target mangle
+// `mangled`, or -1 when no such impl/assoc exists. The
+// returned node is a type node in the program's arena.
+pub fn program_trait_impl_assoc_ty(p: &Program, trait_name: &str, mangled: &str, assoc: &str) -> i32 {
+    let mut pos = 0;
+    while pos < p.trait_impls.len() {
+        let tss = p.trait_impls[pos];
+        let mss = p.trait_impls[pos + 1];
+        let n = p.trait_impls[pos + 3];
+        let tn = format!("{}", p.strs[tss]);
+        let ms = format!("{}", p.strs[mss]);
+        if tn == trait_name && ms == mangled {
+            let nat = p.trait_impls[pos + 4 + n];
+            let mut j = 0;
+            while j < nat {
+                let an = format!("{}", p.strs[p.trait_impls[pos + 5 + n + 2 * j]]);
+                if an == assoc {
+                    return p.trait_impls[pos + 6 + n + 2 * j];
+                }
+                j += 1;
+            }
+            return -1;
+        }
+        pos += program_trait_impl_len(p, pos);
+    }
+    return -1;
+}
+
+// v4.0: the associated-constant value (literal text) of
+// `assoc` in the impl of trait `trait_name` for the erased
+// target mangle `mangled`, or "" when no such impl/assoc
+// exists.
+pub fn program_trait_impl_assoc_const(p: &Program, trait_name: &str, mangled: &str, assoc: &str) -> String {
+    let mut pos = 0;
+    while pos < p.trait_impls.len() {
+        let tss = p.trait_impls[pos];
+        let mss = p.trait_impls[pos + 1];
+        let n = p.trait_impls[pos + 3];
+        let tn = format!("{}", p.strs[tss]);
+        let ms = format!("{}", p.strs[mss]);
+        if tn == trait_name && ms == mangled {
+            let nat = p.trait_impls[pos + 4 + n];
+            let nac = p.trait_impls[pos + 5 + n + 2 * nat];
+            let mut j = 0;
+            while j < nac {
+                let an = format!("{}", p.strs[p.trait_impls[pos + 6 + n + 2 * nat + 2 * j]]);
+                if an == assoc {
+                    let vss = p.trait_impls[pos + 7 + n + 2 * nat + 2 * j];
+                    return format!("{}", p.strs[vss]);
+                }
+                j += 1;
+            }
+            return String::from("");
+        }
+        pos += program_trait_impl_len(p, pos);
+    }
+    return String::from("");
+}
+
+// v4.0: the associated-type definition node of `assoc` in
+// ANY impl for the erased target mangle `mangled`, or -1
+// when no impl for the target defines it. The trait name of
+// the FIRST impl for the target ("" when none) is appended
+// to `trait_out` — the caller uses it for the "not an
+// associated type of trait ..." error.
+pub fn program_assoc_ty_for_target(p: &Program, mangled: &str, assoc: &str, trait_out: &mut Vec<String>) -> i32 {
+    let mut pos = 0;
+    while pos < p.trait_impls.len() {
+        let tss = p.trait_impls[pos];
+        let mss = p.trait_impls[pos + 1];
+        let n = p.trait_impls[pos + 3];
+        let ms = format!("{}", p.strs[mss]);
+        if ms == mangled {
+            trait_out.push(format!("{}", p.strs[tss]));
+            let nat = p.trait_impls[pos + 4 + n];
+            let mut j = 0;
+            while j < nat {
+                let an = format!("{}", p.strs[p.trait_impls[pos + 5 + n + 2 * j]]);
+                if an == assoc {
+                    return p.trait_impls[pos + 6 + n + 2 * j];
+                }
+                j += 1;
+            }
+            return -1;
+        }
+        pos += program_trait_impl_len(p, pos);
+    }
+    return -1;
+}
+
+// v4.0: body node index of the async fn `name`, or -1 when
+// the program has no async fn of that name.
+pub fn program_async_fn_body(p: &Program, name: &str) -> i32 {
+    let mut pos = 0;
+    while pos < p.async_fns.len() {
+        let nss = p.async_fns[pos];
+        let nm = format!("{}", p.strs[nss]);
+        if nm == name {
+            return p.async_fns[pos + 1];
+        }
+        pos += 2;
+    }
+    return -1;
 }
 
 // The method node of `method` in the trait item `trait_item`
@@ -597,6 +725,7 @@ pub fn loader_module_first_seg(module: &str) -> String {
 //     lists, Fn bodies -> + `n0`.
 //   * (strs, node) pairs: Fn params, Struct fields, struct
 //     literal fields -> strs + `soff`, node + `n0`.
+//   * strs indices: `let (a, b)` names -> + `soff`.
 //   * (strs, children-index, len) triples: Enum variants; the
 //     nested field-type list holds node indices -> + `n0`, and
 //     its start moves by `coff`.
@@ -701,6 +830,23 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
                 while k < llen {
                     let old = ch[lst + k];
                     ch[lst + k] = old + n0;
+                    k += 1;
+                }
+            } else if kind == AST_STMT_LET_TUPLE {
+                // `let (a, b) = ...` — every entry is a strs
+                // index (a bound name). Missing here until
+                // v3.2 (B4): in a merged program the names
+                // kept their file-local string indices, so
+                // the type checker declared garbage names and
+                // every later use reported "unknown variable"
+                // — visible as soon as any dependency was
+                // present (`net_http_smoke`'s
+                // `let (tx, rx) = channel(1)`). Standalone
+                // builds never merge, so they never hit it.
+                let mut k = 0;
+                while k < llen {
+                    let old = ch[lst + k];
+                    ch[lst + k] = old + soff;
                     k += 1;
                 }
             } else if kind == AST_EXPR_STRUCT || kind == AST_ITEM_FN || kind == AST_ITEM_STRUCT || kind == AST_ITEM_TRAIT_METHOD {
@@ -2058,11 +2204,12 @@ fn loader_load_project_inner(g: &ResolveGraph, target_roots: &Vec<String>, targe
         pd += 1;
     }
     let trait_impls: Vec<i32> = Vec::new();
+    let async_fns: Vec<i32> = Vec::new();
     // NOTE (P4): `bim_pkg` / `bim_name` (inherent methods on
     // builtin targets, per package) are NOT part of `Program`:
     // the P4 rewriter runs inside this function's pass 2, where
     // the tables are in scope as locals.
-    return program_new(true, String::from(""), String::from(""), 0, 0, roots, nodes, children, strs, pfiles, pfile_modules, node_files, vis_names, vis_modules, vis_public, vis_packages, display_keys, display_names, package_names, package_origs, pkg_dep_pkgs, pkg_dep_names, trait_impls);
+    return program_new(true, String::from(""), String::from(""), 0, 0, roots, nodes, children, strs, pfiles, pfile_modules, node_files, vis_names, vis_modules, vis_public, vis_packages, display_keys, display_names, package_names, package_origs, pkg_dep_pkgs, pkg_dep_names, trait_impls, async_fns);
 }
 
 // ---------- entry point ----------
@@ -2164,7 +2311,8 @@ fn loader_load_program_inner(root: String, ov_paths: &Vec<String>, ov_texts: &Ve
     let package_origs_e: Vec<String> = Vec::new();
     let pkg_dep_pkgs_e: Vec<String> = Vec::new();
     let pkg_dep_names_e: Vec<String> = Vec::new();
-    return program_new(err_ok, emsg, efile, eline, ecol, roots, nodes, children, strs, files, file_modules, node_files, vis_names, vis_modules, vis_public, vis_packages, display_keys_e, display_names_e, package_names_e, package_origs_e, pkg_dep_pkgs_e, pkg_dep_names_e, trait_impls);
+    let async_fns: Vec<i32> = Vec::new();
+    return program_new(err_ok, emsg, efile, eline, ecol, roots, nodes, children, strs, files, file_modules, node_files, vis_names, vis_modules, vis_public, vis_packages, display_keys_e, display_names_e, package_names_e, package_origs_e, pkg_dep_pkgs_e, pkg_dep_names_e, trait_impls, async_fns);
 }
 
 // ---------- v2.0: project loading (P3) ----------
@@ -2279,7 +2427,8 @@ pub fn loader_program_failed(msg: String, file: String, line: i32, col: i32) -> 
     let e_dp: Vec<String> = Vec::new();
     let e_dn2: Vec<String> = Vec::new();
     let e_ti: Vec<i32> = Vec::new();
-    return program_new(false, msg, file, line, col, e_r, e_n, e_c, e_s, e_f, e_m, e_nf, e_vn, e_vm, e_vp, e_vpk, e_dk, e_dn, e_pn, e_po, e_dp, e_dn2, e_ti);
+    let e_af: Vec<i32> = Vec::new();
+    return program_new(false, msg, file, line, col, e_r, e_n, e_c, e_s, e_f, e_m, e_nf, e_vn, e_vm, e_vp, e_vpk, e_dk, e_dn, e_pn, e_po, e_dp, e_dn2, e_ti, e_af);
 }
 
 // Phase A: parse one file of a project package and record it
@@ -2628,6 +2777,24 @@ fn rw_rewrite_type(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, t
             let elem = ch[lst + i];
             rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, elem, tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
             i += 1;
+        }
+        return;
+    }
+    // v4.0: `dyn Trait` / `impl Trait` — the trait name
+    // resolves like a bound (Rust `rewrite_type`); left as
+    // written when unresolvable.
+    if kind == AST_TYPE_DYN || kind == AST_TYPE_IMPL_TRAIT {
+        let name = rw_node_text(&*nd, &*ss, ty);
+        if rw_starts_with(&name, "std::") {
+            return;
+        }
+        let r = rw_resolve_trait_path(&name, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        if r.0 {
+            let internal = format!("{}", r.1);
+            rw_set_text(&mut *nd, &mut *ss, ty, &internal);
         }
         return;
     }

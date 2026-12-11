@@ -101,6 +101,9 @@ fn run_probe_fixture_asm(fixture: &str) -> (String, String, i32) {
 fn run_probe_fixture_flags(fixture: &str, emit_asm: bool) -> (String, String, i32) {
     let dir = temp_dir("probe");
     copy_dir(&repo_root().join("packages/http"), &dir.join("http"));
+    // `http` depends on `json` (V4.2.md §7), so the probe
+    // needs it too.
+    copy_dir(&repo_root().join("packages/json"), &dir.join("json"));
     let probe = dir.join("probe");
     fs::create_dir_all(probe.join("src")).unwrap();
     fs::write(
@@ -125,7 +128,7 @@ fn run_probe_fixture_flags(fixture: &str, emit_asm: bool) -> (String, String, i3
     (stdout, stderr, code)
 }
 
-const EXPECTED_PARSE: &str = "GET\n/api/hello\nx=1&y=2\nHTTP/1.1\nValue\nexample.com\nbody=[]\nPOST\n/submit\nbody=[hello]\n/a\nb?c\nbad header\nbad request line\nbad content-length\nchunked transfer encoding is not supported\nincomplete request\nheaders too large\nbody too large\nincomplete body\nunsupported http version\nbad request line\n";
+const EXPECTED_PARSE: &str = "GET\n/api/hello\nx=1&y=2\nHTTP/1.1\nValue\nexample.com\nbody=[]\nPOST\n/submit\nbody=[hello]\n/a\nb?c\nbad header\nbad request line\nbad content-length\nchunked body=[hello ferra]\nbad request\nbad request\nincomplete body\nincomplete request\nheaders too large\nbody too large\nincomplete body\nunsupported http version\nbad request line\n";
 
 const EXPECTED_JSON: &str = r#"{"message":"hello, ferra"}
 "a\"b\\c\nd\te\rf"
@@ -146,6 +149,11 @@ none
 none
 none
 s:A
+s:é
+i:42
+i:2
+s:y
+none
 none
 "#;
 
@@ -229,6 +237,9 @@ fn drain_to_log<R: Read + Send + 'static>(mut r: R, log: Arc<Mutex<Vec<u8>>>) {
 fn start_hello_server() -> ServerGuard {
     let dir = temp_dir("hello-server");
     copy_dir(&repo_root().join("packages/http"), &dir.join("http"));
+    // `http` depends on `json` (V4.2.md §7), so the server
+    // needs it too.
+    copy_dir(&repo_root().join("packages/json"), &dir.join("json"));
     copy_dir(
         &repo_root().join("packages/hello-server"),
         &dir.join("hello-server"),
@@ -388,6 +399,155 @@ fn hello_server_survival() {
     }
 }
 
+// ---------- hello-server-v2 (V4.2.md §6.6) ----------
+
+fn start_hello_server_v2() -> ServerGuard {
+    let dir = temp_dir("hello-server-v2");
+    copy_dir(&repo_root().join("packages/http"), &dir.join("http"));
+    copy_dir(&repo_root().join("packages/json"), &dir.join("json"));
+    copy_dir(
+        &repo_root().join("packages/hello-server-v2"),
+        &dir.join("hello-server-v2"),
+    );
+    let pkg = dir.join("hello-server-v2");
+    run_cmd(
+        Command::new(ferra_bin())
+            .arg("build")
+            .arg("--manifest-path")
+            .arg(pkg.join("ferra.toml")),
+        "ferra build hello-server-v2",
+    );
+    let bin = pkg.join("target/hello-server-v2");
+    assert!(bin.is_file(), "server binary missing at {}", bin.display());
+    let mut child = Command::new(&bin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .current_dir(&pkg)
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to spawn hello-server-v2: {e}"));
+    let stdout_log = Arc::new(Mutex::new(Vec::new()));
+    let stderr_log = Arc::new(Mutex::new(Vec::new()));
+    drain_to_log(child.stdout.take().unwrap(), stdout_log.clone());
+    drain_to_log(child.stderr.take().unwrap(), stderr_log.clone());
+    let guard = ServerGuard {
+        child,
+        stdout_log,
+        stderr_log,
+        dir,
+    };
+    let start = Instant::now();
+    loop {
+        if TcpStream::connect("127.0.0.1:18081").is_ok() {
+            return guard;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!(
+                "hello-server-v2 did not start listening within 10 s\n{}",
+                guard.logs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn golden_v2(name: &str) -> Vec<u8> {
+    fs::read(repo_root().join(format!("packages/hello-server-v2/golden/{name}")))
+        .unwrap_or_else(|e| panic!("cannot read golden {name}: {e}"))
+}
+
+#[test]
+fn hello_server_v2_golden() {
+    let _guard = port_lock();
+    let mut server = start_hello_server_v2();
+    let cases: [(&[&str], &str, usize); 5] = [
+        (&["http://127.0.0.1:18081/users/42"], "users.txt", 138),
+        (
+            &["http://127.0.0.1:18081/static/style.css"],
+            "static_css.txt",
+            155,
+        ),
+        (&["http://127.0.0.1:18081/nope"], "404.txt", 153),
+        (&["-X", "POST", "http://127.0.0.1:18081/"], "405.txt", 171),
+        (
+            &["--path-as-is", "http://127.0.0.1:18081/static/../secret.txt"],
+            "403.txt",
+            153,
+        ),
+    ];
+    for round in 1..=2 {
+        for (args, golden_name, len) in &cases {
+            let got = curl_i(args);
+            let want = golden_v2(golden_name);
+            assert_eq!(want.len(), *len, "golden {golden_name} has wrong length");
+            assert_eq!(
+                got.len(),
+                *len,
+                "round {round} {args:?}: got {} bytes, want {len}\nserver logs:\n{}",
+                got.len(),
+                server.logs(),
+            );
+            assert_eq!(
+                got, want,
+                "round {round} {args:?}: response differs from golden {golden_name}\nserver logs:\n{}",
+                server.logs(),
+            );
+        }
+    }
+    // Chunked POST /api/echo (curl sends it chunked with
+    // -H "Transfer-Encoding: chunked" + --data-binary).
+    let got = Command::new("curl")
+        .args(["-s", "-i", "--max-time", "5"])
+        .args(["-X", "POST"])
+        .args(["-H", "Transfer-Encoding: chunked"])
+        .args(["--data-binary", "hello chunked"])
+        .args(["http://127.0.0.1:18081/api/echo"])
+        .output()
+        .expect("failed to spawn curl");
+    assert!(got.status.success(), "chunked echo curl failed");
+    assert_eq!(got.stdout, golden_v2("echo_chunked.txt"));
+    match server.child.try_wait() {
+        Ok(None) => {}
+        other => panic!("server exited early: {other:?}\n{}", server.logs()),
+    }
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[test]
+fn hello_server_v2_keepalive() {
+    // Two requests on ONE connection, both 200 (V4.2.md §6.6):
+    // the keep-alive golden is the exact byte stream.
+    let _guard = port_lock();
+    let mut server = start_hello_server_v2();
+    let mut s = TcpStream::connect("127.0.0.1:18081").unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    s.write_all(b"GET /api/hello HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => data.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => break,
+            Err(e) => panic!("keep-alive read failed: {e}"),
+        }
+        if data.len() >= golden_v2("keepalive.txt").len() {
+            break;
+        }
+    }
+    assert_eq!(data, golden_v2("keepalive.txt"), "server logs:\n{}", server.logs());
+    match server.child.try_wait() {
+        Ok(None) => {}
+        other => panic!("server exited early: {other:?}\n{}", server.logs()),
+    }
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
 #[test]
 fn fmt_check_new_files() {
     // `ferra fmt --check` on every new .fer file (exit 0 = canonical).
@@ -397,6 +557,17 @@ fn fmt_check_new_files() {
         "tests/http_parse.fer",
         "tests/http_json.fer",
         "tests/net_http_smoke.fer",
+        "packages/regex/src/lib.fer",
+        "tests/regex_basic.fer",
+        "packages/json/src/lib.fer",
+        "tests/json_basic.fer",
+        "tests/fs_read_up_to.fer",
+        "packages/crypto/src/lib.fer",
+        "tests/crypto_basic.fer",
+        "tests/crypto_p256.fer",
+        "packages/hello-server-v2/src/main.fer",
+        "tests/tls_client.fer",
+        "tests/tls_server.fer",
     ];
     for f in files {
         let out = Command::new(ferra_bin())

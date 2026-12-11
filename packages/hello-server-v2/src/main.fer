@@ -1,0 +1,134 @@
+// hello-server-v2 — the HTTP v2 example server (V4.2.md §6.6).
+//
+// Binds 127.0.0.1:18081 (loopback only), keep-alive, one thread
+// per connection. Routes (via the §6.4 router):
+//   GET /              -> 200, the hello page (HTML)
+//   GET /api/hello     -> 200, {"message":"hello, ferra"} (JSON, §3 builder)
+//   GET /users/{id}    -> 200, {"id":"<id>"} (JSON)
+//   GET /static/*      -> the §6.3 file server, rooted at static/
+//   POST /api/echo     -> 200, {"echo":"<body>"} (JSON, body escaped)
+//   anything else      -> 404, "not found\n"
+//   known path, wrong method -> 405, "method not allowed\n"
+// Middleware: logger + CORS *. The logger in run_before /
+// run_after writes the per-request lines (no eprintln! here).
+//
+// The route ids are the registration order: 0 "/", 1
+// "/api/hello", 2 "/users/{id}", 3 "/static/*", 4
+// "/api/echo". `route` returns -1 (no match) or -2 (method
+// mismatch, the 405 case).
+
+fn build_router() -> http::Router {
+    let mut router = http::new_router();
+    let _ = router.add("GET", "/");
+    let _ = router.add("GET", "/api/hello");
+    let _ = router.add("GET", "/users/{id}");
+    let _ = router.add("GET", "/static/*");
+    let _ = router.add("POST", "/api/echo");
+    return router;
+}
+
+fn build_middlewares() -> http::Middlewares {
+    let mut mws = http::new_middlewares();
+    mws.add_logger();
+    mws.add_cors("*");
+    return mws;
+}
+
+fn route(router: &mut http::Router, req: &http::Request) -> http::Response {
+    let method = req.method.clone();
+    let path = req.path.clone();
+    let id = router.route(&method, &path);
+    if id == 0 {
+        return http::response_html(
+            String::from(
+                "<!DOCTYPE html>\n<html>\n<body>\n<h1>hello, ferra</h1>\n</body>\n</html>\n",
+            ),
+        );
+    }
+    if id == 1 {
+        let mut obj = json::new_object();
+        let root = json::root(&obj);
+        let _ = json::set(&mut obj, root, "message", json::string("hello, ferra"));
+        return http::response_json(json::to_string(&obj));
+    }
+    if id == 2 {
+        let uid = router.param("id");
+        let mut obj = json::new_object();
+        let root = json::root(&obj);
+        let _ = json::set(&mut obj, root, "id", json::string(&uid));
+        return http::response_json(json::to_string(&obj));
+    }
+    if id == 3 {
+        let p = router.param("path");
+        return http::serve_file("static", &p);
+    }
+    if id == 4 {
+        let body = req.body.clone();
+        let mut obj = json::new_object();
+        let root = json::root(&obj);
+        let _ = json::set(&mut obj, root, "echo", json::string(&body));
+        return http::response_json(json::to_string(&obj));
+    }
+    if id == -2 {
+        return http::response_status(405, String::from("method not allowed\n"));
+    }
+    return http::response_status(404, String::from("not found\n"));
+}
+
+fn handle_connection(stream: TcpStream) -> i32 {
+    let mut stream = stream;
+    let mut router = build_router();
+    let mws = build_middlewares();
+    loop {
+        let mut req = http::empty_request();
+        let res = http::read_request(&mut stream, &mut req);
+        match res {
+            Ok(()) => {
+                // Route first, then the before-hooks (which may
+                // short-circuit to 401), then the after-hooks
+                // (CORS + logger). The response is written with
+                // keep-alive: the loop reads the next request on
+                // the same connection until "connection closed".
+                let mut resp = route(&mut router, &req);
+                let ok = http::run_before(&mws, &req, &mut resp);
+                if ok {
+                    http::run_after(&mws, &req, &mut resp);
+                }
+                let _ = http::write_response_keep_alive(&mut stream, &resp);
+            },
+            Err(e) => {
+                if e == "connection closed" {
+                    return 0;
+                }
+                let status = if e == "headers too large" || e == "body too large" {
+                    413
+                } else {
+                    400
+                };
+                let resp = http::response_status(status, String::from("bad request\n"));
+                let _ = http::write_response(&mut stream, &resp);
+                return 0;
+            },
+        }
+    }
+}
+
+fn main() {
+    let listener = match std::net::TcpListener::bind("127.0.0.1:18081") {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("cannot bind: {}", e);
+            panic!("cannot bind address");
+        },
+    };
+    loop {
+        match listener.accept() {
+            Ok(stream) => {
+                let _h = std::thread::spawn(handle_connection, stream);
+            },
+            Err(e) => {
+                eprintln!("accept failed: {}", e);
+            },
+        }
+    }
+}

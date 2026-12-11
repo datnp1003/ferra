@@ -1,0 +1,39 @@
+async fn fetch(x:i32)->i32{
+    let y = compute(x).await;
+    return y;
+}
+trait Counter {
+    type Item;
+    const MAX: i32;
+    fn next(&mut self) -> Option<Self::Item>;
+    fn reset(&mut self) { println!("reset"); }
+    fn label<T>(&self, t: T) -> String;
+}
+fn use_it(c: dyn Counter) -> i32 {
+    return c.next().unwrap_or(0);
+}
+fn make() -> impl Counter {
+    return MyCounter { n: 0 };
+}
+struct MyCounter { n: i32 }
+impl Counter for MyCounter {
+    type Item = i32;
+    const MAX: i32 = 10;
+    fn next(&mut self) -> Option<i32> { self.n += 1; return Some(self.n); }
+    fn label<T>(&self, t: T) -> String { return String::from("x"); }
+}
+unsafe fn poke(p: *mut i32, v: i32) {
+    write_volatile(p, v);
+    let x = read_volatile(p);
+    let q = &raw mut *p;
+    asm!("mov rax, rbx", out("rax") r, options(nostack));
+}
+fn main(){
+    let v = block_on(fetch(21));
+    println!("{}",v);
+    let mut a = 5;
+    let p: *mut i32 = &raw mut a;
+    unsafe { poke(p, 42); }
+    let xs = vec![1,2,3,];
+    match xs.len() { 0 => println!("empty"), _ => { println!("nonempty"); }, }
+}

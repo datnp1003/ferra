@@ -234,6 +234,10 @@ pub const AST_EXPR_ASM: i32 = 25;
 // name `strs` idx, or -1 for `reg` / `const`; a = value or
 // place expression node).
 pub const AST_ASM_OPERAND: i32 = 500;
+// v4.0: `.await` on a `Future<T>` (a = the future
+// expression node; consumes the future, only valid inside
+// an `async fn` body).
+pub const AST_EXPR_AWAIT: i32 = 26;
 pub const AST_ASM_IN: i32 = 0;
 pub const AST_ASM_OUT: i32 = 1;
 pub const AST_ASM_INOUT: i32 = 2;
@@ -262,6 +266,11 @@ pub const AST_TYPE_TUPLE: i32 = 205;
 // v3.1.0: raw pointer type `*const T` / `*mut T` (ch = mutable
 // 0/1, a = inner type node).
 pub const AST_TYPE_RAWPTR: i32 = 206;
+// v4.0: `dyn Trait` (text = trait name `strs` idx) and
+// `impl Trait` (text = trait name `strs` idx) — a trait
+// object and an opaque return type.
+pub const AST_TYPE_DYN: i32 = 207;
+pub const AST_TYPE_IMPL_TRAIT: i32 = 208;
 
 // Pattern kind codes.
 pub const AST_PAT_WILDCARD: i32 = 300;
@@ -541,6 +550,7 @@ pub fn ast_kind_name(kind: i32) -> String {
         23 => { return "UnsafeBlock".to_string(); },
         24 => { return "RawAddr".to_string(); },
         25 => { return "Asm".to_string(); },
+        26 => { return "Await".to_string(); },
         500 => { return "AsmOperand".to_string(); },
         100 => { return "Let".to_string(); },
         101 => { return "Return".to_string(); },
@@ -555,6 +565,8 @@ pub fn ast_kind_name(kind: i32) -> String {
         204 => { return "Slice".to_string(); },
         205 => { return "TupleType".to_string(); },
         206 => { return "RawPtr".to_string(); },
+        207 => { return "Dyn".to_string(); },
+        208 => { return "ImplTrait".to_string(); },
         300 => { return "Wildcard".to_string(); },
         301 => { return "PatIdent".to_string(); },
         302 => { return "PatInt".to_string(); },
@@ -640,6 +652,15 @@ pub fn ast_type_to_string(r: &ParseResult, ty: i32) -> String {
         let inner_s = ast_type_to_string(r, inner);
         return format!("[{}]", inner_s);
     }
+    // v4.0: `dyn Trait` / `impl Trait` (text = trait name).
+    if kind == AST_TYPE_DYN {
+        let name = ast_text_str(r, ty);
+        return format!("dyn {}", name);
+    }
+    if kind == AST_TYPE_IMPL_TRAIT {
+        let name = ast_text_str(r, ty);
+        return format!("impl {}", name);
+    }
     if kind == AST_TYPE_TUPLE {
         let lst = ast_lst(&r.nodes, ty);
         let llen = ast_llen(&r.nodes, ty);
@@ -711,6 +732,17 @@ pub fn ast_type_mangle(r: &ParseResult, ty: i32) -> String {
         let inner = ast_a(&r.nodes, ty);
         let inner_s = ast_type_mangle(r, inner);
         return format!("slice_{}", inner_s);
+    }
+    // v4.0: `dyn Trait` / `impl Trait` mangle to their trait
+    // name (they never appear in a generated function name,
+    // but the mangle must be total).
+    if kind == AST_TYPE_DYN {
+        let name = ast_text_str(r, ty);
+        return format!("dyn_{}", name);
+    }
+    if kind == AST_TYPE_IMPL_TRAIT {
+        let name = ast_text_str(r, ty);
+        return format!("impl_{}", name);
     }
     if kind == AST_TYPE_TUPLE {
         let lst = ast_lst(&r.nodes, ty);

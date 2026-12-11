@@ -28,6 +28,8 @@ impl std::error::Error for ParseError {}
 /// functions, `impl` methods and `trait` method signatures.
 struct FnHeader {
     is_unsafe: bool,
+    /// v4.0: `async fn`.
+    is_async: bool,
     name: String,
     type_params: Vec<TypeParam>,
     params: Vec<Param>,
@@ -270,6 +272,24 @@ impl Parser {
                 items.push(Item::Fn(f));
                 continue;
             }
+            // v4.0: `async fn` at top level (`async` is a
+            // contextual keyword — an identifier everywhere else).
+            if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "async")
+                && matches!(self.peek_at(1).kind, TokenKind::KwFn)
+            {
+                self.advance(); // 'async'
+                let f = self.parse_fn_async(true)?;
+                visibility.insert(
+                    f.name.clone(),
+                    ItemVis {
+                        module: String::new(),
+                        public: is_pub,
+                        package: String::new(),
+                    },
+                );
+                items.push(Item::Fn(f));
+                continue;
+            }
             match self.peek_kind() {
                 TokenKind::KwFn => {
                     let f = self.parse_fn()?;
@@ -379,6 +399,8 @@ impl Parser {
             items,
             visibility,
             trait_impls: Vec::new(),
+            async_fns: Vec::new(),
+            impl_trait_concrete: HashMap::new(),
             display_names: HashMap::new(),
             package_names: HashMap::new(),
             pkg_deps: HashMap::new(),
@@ -387,10 +409,17 @@ impl Parser {
     }
 
     fn parse_fn(&mut self) -> Result<FnItem, ParseError> {
-        let h = self.parse_fn_header(None, false)?;
+        self.parse_fn_async(false)
+    }
+
+    /// v4.0: parse an `async fn` — the `async` keyword has already
+    /// been consumed by the caller (`parse_program`).
+    fn parse_fn_async(&mut self, is_async: bool) -> Result<FnItem, ParseError> {
+        let h = self.parse_fn_header(None, false, is_async)?;
         let body = self.parse_block()?;
         Ok(FnItem {
             is_unsafe: h.is_unsafe,
+            is_async: h.is_async,
             name: h.name,
             type_params: h.type_params,
             params: h.params,
@@ -406,12 +435,21 @@ impl Parser {
     /// receiver type; `in_trait` is true for a `trait` method
     /// signature (no body, `self` gets a placeholder type — trait
     /// items are dropped by the expansion pass before typechecking).
+    /// `is_async` is true for an `async fn` header (the `async`
+    /// keyword was consumed by the caller).
     fn parse_fn_header(
         &mut self,
         self_ty: Option<Type>,
         in_trait: bool,
+        is_async: bool,
     ) -> Result<FnHeader, ParseError> {
         let is_unsafe = if self.check(&TokenKind::KwUnsafe) {
+            if is_async {
+                return self.err(
+                    "an `async fn` cannot be `unsafe fn`; use an `unsafe` block inside the body instead"
+                        .to_string(),
+                );
+            }
             self.advance();
             true
         } else {
@@ -422,13 +460,10 @@ impl Parser {
         // Phase 8: generic parameters `fn id<T>(x: T) -> T`.
         // v1.1: trait bounds `fn f<T: Trait>(x: T)`,
         // `fn f<T: A + B, U: C>(...)`.
+        // v4.0: generic trait methods are allowed — the v1.1
+        // rejection is removed (see docs/design/V4.0.md §5).
         let mut type_params = Vec::new();
         if self.check(&TokenKind::Lt) {
-            if in_trait {
-                return self.err(
-                    "generic trait methods are not supported in v1.1".to_string(),
-                );
-            }
             self.advance();
             loop {
                 let (tp, _, _) = self.expect_ident()?;
@@ -480,6 +515,7 @@ impl Parser {
         };
         Ok(FnHeader {
             is_unsafe,
+            is_async,
             name,
             type_params,
             params,
@@ -573,6 +609,11 @@ impl Parser {
         };
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut methods = Vec::new();
+        // v4.0: associated-type / associated-constant definitions
+        // (`type Item = i32;`, `const MAX: i32 = 5;`) — trait impls
+        // only; an inherent impl defining one is an expand error.
+        let mut assoc_types: Vec<(String, Type)> = Vec::new();
+        let mut assoc_consts: Vec<(String, Type, Expr)> = Vec::new();
         while !self.check(&TokenKind::RBrace) {
             if self.check(&TokenKind::Eof) {
                 return self.err("expected '}', found end of file".to_string());
@@ -581,10 +622,42 @@ impl Parser {
             if self.check(&TokenKind::KwPub) {
                 self.advance();
             }
-            let h = self.parse_fn_header(Some(target.clone()), false)?;
+            // v4.0: `type Name = T;` — an associated-type definition.
+            if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "type")
+                && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+            {
+                self.advance(); // 'type'
+                let (aname, _, _) = self.expect_ident()?;
+                self.expect(&TokenKind::Eq, "'='")?;
+                let aty = self.parse_type()?;
+                self.expect(&TokenKind::Semi, "';'")?;
+                assoc_types.push((aname, aty));
+                continue;
+            }
+            // v4.0: `const NAME: T = expr;` — an associated-constant
+            // definition.
+            if self.check(&TokenKind::KwConst) {
+                self.advance(); // 'const'
+                let (cname, _, _) = self.expect_ident()?;
+                self.expect(&TokenKind::Colon, "':'")?;
+                let cty = self.parse_type()?;
+                self.expect(&TokenKind::Eq, "'='")?;
+                let cval = self.parse_expr()?;
+                self.expect(&TokenKind::Semi, "';'")?;
+                assoc_consts.push((cname, cty, cval));
+                continue;
+            }
+            if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "async") {
+                return self.err(
+                    "async methods are not supported in v4.0; only free `async fn` functions exist"
+                        .to_string(),
+                );
+            }
+            let h = self.parse_fn_header(Some(target.clone()), false, false)?;
             let body = self.parse_block()?;
             methods.push(FnItem {
                 is_unsafe: h.is_unsafe,
+                is_async: h.is_async,
                 name: h.name,
                 type_params: h.type_params,
                 params: h.params,
@@ -599,33 +672,85 @@ impl Parser {
             target,
             trait_name,
             methods,
+            assoc_types,
+            assoc_consts,
             line: impl_tok.line,
         })
     }
 
     /// Parse `trait Name { fn sig; ... }` (Phase 8). Method bodies
     /// are not supported in v1.0.
+    ///
+    /// v4.0: a trait may declare associated types (`type Item;`)
+    /// and associated constants (`const MAX: i32;`), and a method
+    /// may have a default body (`fn m(...) { ... }` — see
+    /// docs/design/V4.0.md §3–§4). Generic trait methods
+    /// (`fn m<T>(...)`) are allowed (the v1.1 rejection is gone).
     fn parse_trait(&mut self) -> Result<Item, ParseError> {
         let trait_tok = self.expect(&TokenKind::KwTrait, "'trait'")?;
         let (name, _, _) = self.expect_ident()?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut methods = Vec::new();
+        let mut assoc_types: Vec<String> = Vec::new();
+        let mut assoc_consts: Vec<(String, Type)> = Vec::new();
         while !self.check(&TokenKind::RBrace) {
             if self.check(&TokenKind::Eof) {
                 return self.err("expected '}', found end of file".to_string());
             }
-            let h = self.parse_fn_header(None, true)?;
-            if self.check(&TokenKind::LBrace) {
+            // v4.0: `type Name;` — an associated-type declaration.
+            if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "type")
+                && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+            {
+                self.advance(); // 'type'
+                let (aname, _, _) = self.expect_ident()?;
+                if self.check(&TokenKind::Eq) {
+                    return self.err(
+                        "associated-type defaults (`type Name = T;`) are not supported in v4.0; declare `type Name;` and define it in each `impl`"
+                            .to_string(),
+                    );
+                }
+                self.expect(&TokenKind::Semi, "';'")?;
+                assoc_types.push(aname);
+                continue;
+            }
+            // v4.0: `const NAME: Type;` — an associated-constant
+            // declaration (no value in the trait).
+            if self.check(&TokenKind::KwConst) {
+                self.advance(); // 'const'
+                let (cname, _, _) = self.expect_ident()?;
+                self.expect(&TokenKind::Colon, "':'")?;
+                let cty = self.parse_type()?;
+                if self.check(&TokenKind::Eq) {
+                    return self.err(
+                        "an associated constant has no value in the trait; define it in each `impl`"
+                            .to_string(),
+                    );
+                }
+                self.expect(&TokenKind::Semi, "';'")?;
+                assoc_consts.push((cname, cty));
+                continue;
+            }
+            if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "async") {
                 return self.err(
-                    "trait methods with a default body are not supported in v1.0; write the signature followed by `;`"
+                    "async trait methods are not supported in v4.0; only free `async fn` functions exist"
                         .to_string(),
                 );
             }
-            self.expect(&TokenKind::Semi, "';'")?;
+            let h = self.parse_fn_header(None, true, false)?;
+            // v4.0: a `{ ... }` body is a default method body;
+            // otherwise the method is signature-only (`;`).
+            let body = if self.check(&TokenKind::LBrace) {
+                Some(self.parse_block()?)
+            } else {
+                self.expect(&TokenKind::Semi, "';'")?;
+                None
+            };
             methods.push(TraitMethod {
                 name: h.name,
+                type_params: h.type_params,
                 params: h.params,
                 ret: h.ret,
+                body,
                 line: h.line,
             });
         }
@@ -633,6 +758,8 @@ impl Parser {
         Ok(Item::Trait {
             name,
             methods,
+            assoc_types,
+            assoc_consts,
             line: trait_tok.line,
         })
     }
@@ -868,6 +995,14 @@ impl Parser {
                 }
             }
             TokenKind::Ident(_) => {
+                // v4.0: `dyn Trait` — a trait object type
+                // (docs/design/V4.0.md §2). `dyn` is a contextual
+                // keyword: an identifier everywhere else.
+                if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "dyn") {
+                    self.advance(); // 'dyn'
+                    let (tname, _, _) = self.expect_ident()?;
+                    return Ok(Type::Dyn(tname));
+                }
                 let path = self.parse_path()?;
                 let mut args = Vec::new();
                 if self.check(&TokenKind::Lt) {
@@ -885,6 +1020,15 @@ impl Parser {
                     self.expect_gt()?;
                 }
                 Ok(Type::Named(path, args))
+            }
+            // v4.0: `impl Trait` — an opaque return type
+            // (docs/design/V4.0.md §8.5). Only valid as a
+            // function's return type; the type checker enforces
+            // the position.
+            TokenKind::KwImpl => {
+                self.advance(); // 'impl'
+                let (tname, _, _) = self.expect_ident()?;
+                Ok(Type::ImplTrait(tname))
             }
             _ => {
                 let found = describe(self.peek_kind());
@@ -1330,10 +1474,18 @@ impl Parser {
                             ));
                         }
                     };
-                    expr = Expr::Field {
-                        base: Box::new(expr),
-                        name,
-                    };
+                    // v4.0: `.await` — await a `Future<T>`
+                    // (docs/design/V4.0.md §1). `await` is a
+                    // contextual keyword: a field of that name is
+                    // not accessible in v4.0 (it always means await).
+                    if name == "await" {
+                        expr = Expr::Await(Box::new(expr));
+                    } else {
+                        expr = Expr::Field {
+                            base: Box::new(expr),
+                            name,
+                        };
+                    }
                 }
                 TokenKind::LBrace => {
                     // Struct literal `Point { x: 1, y: 2 }` — only when the
@@ -2274,12 +2426,19 @@ fn main() {
             }
             _ => panic!("expected fn"),
         }
-        // A generic trait method is still a parse error.
-        let err = parse("trait T { fn m<U>(x: U); }").unwrap_err();
-        assert!(
-            err.message.contains("generic trait methods are not supported"),
-            "{}",
-            err.message
-        );
+        // v4.0 (§5): a generic trait method parses — its type
+        // parameters are recorded on the method.
+        let prog = parse("trait T { fn m<U>(x: U); }").unwrap();
+        match &prog.items[0] {
+            Item::Trait { methods, .. } => {
+                assert_eq!(methods.len(), 1);
+                assert_eq!(methods[0].name, "m");
+                assert_eq!(
+                    methods[0].type_params,
+                    vec![TypeParam::unbounded("U")]
+                );
+            }
+            _ => panic!("expected trait"),
+        }
     }
 }

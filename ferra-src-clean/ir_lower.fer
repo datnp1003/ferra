@@ -579,6 +579,10 @@ pub fn ir_ty_from_tc(info: &ProgramInfo, irt: &mut Vec<i32>, irch: &mut Vec<i32>
                 }
                 i += 1;
             }
+            // v4.0: `std::sync::Condvar` (a unit type).
+            if name == "Condvar" {
+                return ir_ty_condvar(&mut *irt);
+            }
             // A concrete struct / enum with no arguments.
             if tc_info_is_struct(info, &name) {
                 let fields = tc_info_struct_fields(info, &name);
@@ -596,6 +600,32 @@ pub fn ir_ty_from_tc(info: &ProgramInfo, irt: &mut Vec<i32>, irch: &mut Vec<i32>
             }
             if tc_info_is_enum(info, &name) {
                 return ir_ty_enum_of(info, &mut *irt, &mut *irch, &mut *iss, &name, sname, sty);
+            }
+            // v3.2: the atomic types (unit types, no inner
+            // type). The typechecker normalises the
+            // `std::sync::atomic::` prefix away, so only the
+            // bare names arrive here.
+            if name == "AtomicBool" {
+                return ir_ty_atomic_bool(&mut *irt);
+            }
+            if name == "AtomicI32" {
+                return ir_ty_atomic_i32(&mut *irt);
+            }
+            if name == "AtomicUsize" {
+                return ir_ty_atomic_usize(&mut *irt);
+            }
+            // v3.2 (B4): the socket types (unit types, no
+            // inner type). The typechecker normalises the
+            // `std::net::` prefix away, so only the bare
+            // names arrive here.
+            if name == "TcpListener" {
+                return ir_ty_tcp_listener(&mut *irt);
+            }
+            if name == "TcpStream" {
+                return ir_ty_tcp_stream(&mut *irt);
+            }
+            if name == "UdpSocket" {
+                return ir_ty_udp_socket(&mut *irt);
             }
             // Unknown bare name: fall back to Int (the
             // typechecker already rejected it; this path is
@@ -648,6 +678,13 @@ pub fn ir_ty_from_tc(info: &ProgramInfo, irt: &mut Vec<i32>, irch: &mut Vec<i32>
             let na = ir_ty_from_tc(info, &mut *irt, &mut *irch, &mut *iss, a0, sname, sty);
             return ir_ty_receiver(&mut *irt, na);
         }
+        // v4.0: `Future<T>` — the async return type (a
+        // single-slot handle around the inner type).
+        if name == "Future" {
+            let a0 = tc_info_ty_arg(info, t, 0);
+            let na = ir_ty_from_tc(info, &mut *irt, &mut *irch, &mut *iss, a0, sname, sty);
+            return ir_ty_future(&mut *irt, na);
+        }
         if tc_info_is_struct(info, &name) {
             // Generic struct: substitute the arguments into
             // the field types.
@@ -680,6 +717,24 @@ pub fn ir_ty_from_tc(info: &ProgramInfo, irt: &mut Vec<i32>, irch: &mut Vec<i32>
         let inner = tc_info_ty_a(info, t);
         let ni = ir_ty_from_tc(info, &mut *irt, &mut *irch, &mut *iss, inner, sname, sty);
         return ir_ty_vec(&mut *irt, ni);
+    }
+    // v4.0: `dyn Trait` — the trait name is slot `a` (an
+    // `ss` index). `impl Trait` converts its recorded
+    // concrete type when one is known (the record lives on
+    // the producing function, so this arm is only reached
+    // for nested `impl Trait` payloads); without one it
+    // falls through to the `i32` fallback below, matching
+    // the existing unknown-kind behaviour.
+    if k == TY_DYN {
+        let a = tc_info_ty_a(info, t);
+        let name = format!("{}", info.ss[a]);
+        return ir_ty_dyn(&mut *irt, &mut *iss, &name);
+    }
+    if k == TY_IMPL_TRAIT {
+        let c = tc_info_ty_b(info, t);
+        if c >= 0 {
+            return ir_ty_from_tc(info, &mut *irt, &mut *irch, &mut *iss, c, sname, sty);
+        }
     }
     return ir_ty_int(&mut *irt);
 }
@@ -945,6 +1000,64 @@ pub fn ir_ast_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut 
             }
             return ir_ty_receiver(&mut *irt, inner);
         }
+        // v3.2: the atomic types — no type arguments, bare or
+        // `std::sync::atomic::`-prefixed (mirrors `resolve_ty`
+        // in `src/ir.rs`).
+        if name == "AtomicBool" || name == "std::sync::atomic::AtomicBool" {
+            if llen != 0 {
+                ir_err(&mut *st, &mut *errs, "type 'AtomicBool' takes no type arguments".to_string());
+                return -1;
+            }
+            return ir_ty_atomic_bool(&mut *irt);
+        }
+        if name == "AtomicI32" || name == "std::sync::atomic::AtomicI32" {
+            if llen != 0 {
+                ir_err(&mut *st, &mut *errs, "type 'AtomicI32' takes no type arguments".to_string());
+                return -1;
+            }
+            return ir_ty_atomic_i32(&mut *irt);
+        }
+        if name == "AtomicUsize" || name == "std::sync::atomic::AtomicUsize" {
+            if llen != 0 {
+                ir_err(&mut *st, &mut *errs, "type 'AtomicUsize' takes no type arguments".to_string());
+                return -1;
+            }
+            return ir_ty_atomic_usize(&mut *irt);
+        }
+        // v3.2 (B4): the socket types — no type arguments,
+        // bare or `std::net::`-prefixed (mirrors `resolve_ty`
+        // in `src/ir.rs`).
+        if name == "TcpListener" || name == "std::net::TcpListener" {
+            if llen != 0 {
+                ir_err(&mut *st, &mut *errs, "type 'TcpListener' takes no type arguments".to_string());
+                return -1;
+            }
+            return ir_ty_tcp_listener(&mut *irt);
+        }
+        if name == "TcpStream" || name == "std::net::TcpStream" {
+            if llen != 0 {
+                ir_err(&mut *st, &mut *errs, "type 'TcpStream' takes no type arguments".to_string());
+                return -1;
+            }
+            return ir_ty_tcp_stream(&mut *irt);
+        }
+        if name == "UdpSocket" || name == "std::net::UdpSocket" {
+            if llen != 0 {
+                ir_err(&mut *st, &mut *errs, "type 'UdpSocket' takes no type arguments".to_string());
+                return -1;
+            }
+            return ir_ty_udp_socket(&mut *irt);
+        }
+        // v4.0: `std::sync::Condvar` — no type arguments,
+        // bare or `std::sync::`-prefixed (mirrors `resolve_ty`
+        // in `src/ir.rs`).
+        if name == "Condvar" || name == "std::sync::Condvar" {
+            if llen != 0 {
+                ir_err(&mut *st, &mut *errs, "type 'Condvar' takes no type arguments".to_string());
+                return -1;
+            }
+            return ir_ty_condvar(&mut *irt);
+        }
         if tc_info_is_struct(info, &name) {
             // Build the (possibly generic) struct IrTy from
             // the definition, substituting arguments.
@@ -1057,6 +1170,18 @@ pub fn ir_ast_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut 
             i += 1;
         }
         return ir_ty_tuple(&mut *irt, &mut *irch, &elems);
+    }
+    // v4.0: `dyn Trait` — the trait name is the node's text
+    // (mirrors `resolve_ty` in `src/ir.rs`). `impl Trait`
+    // never reaches here: the return type is resolved from
+    // the type checker's concrete-type record in
+    // `ir_register_fn` / `ir_register_mono` / the generic
+    // call path, and every other position is rejected by
+    // the type checker — so it falls through to the error
+    // below.
+    if kind == AST_TYPE_DYN {
+        let name = program_node_text(p, ty);
+        return ir_ty_dyn(&mut *irt, &mut *iss, &name);
     }
     ir_err(&mut *st, &mut *errs, format!("unsupported type (kind {})", kind));
     return -1;
@@ -1739,6 +1864,46 @@ pub fn ir_call_runtime_3(st: &mut Vec<i32>, ins: &mut Vec<i32>, ich: &mut Vec<i3
     return ir_call_runtime(&mut *st, &mut *ins, &mut *ich, &mut *cnames, name, &args);
 }
 
+// v4.0: coerce a single-slot value `t` of IrTy `ty` to
+// `dyn Trait` — allocate the 16-byte box `[vtable:8]
+// [data:8]`, store the vtable address (an `IR_VTABLEADDR`
+// row; its trait name and concrete IrTy are recovered at
+// the end of lowering to build `IrProgram.dyn_vtables`)
+// and the data value. Returns the box temp and sets
+// `st[IR_ST_EXPR_TY]` to the `dyn` IrTy. The type checker
+// guarantees the coercion is valid (single-slot, and the
+// concrete type implements the trait), so there is no
+// error path here. Mirrors `coerce_to_dyn` in `src/ir.rs`.
+pub fn ir_coerce_to_dyn(st: &mut Vec<i32>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, cnames: &mut Vec<String>, t: i32, ty: i32, trait_name: &str) -> i32 {
+    let size = ir_const_val(&mut *st, &mut *ins, 16);
+    let box_t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_alloc", size);
+    let nidx = ir_ss_intern(&mut *cnames, trait_name);
+    let vt = ir_fresh_temp(&mut *st);
+    ir_emit(&mut *ins, IR_VTABLEADDR, vt, nidx, ty, -1, -1);
+    ir_emit(&mut *ins, IR_STOREOFF, -1, box_t, 0, vt, -1);
+    ir_emit(&mut *ins, IR_STOREOFF, -1, box_t, 8, t, -1);
+    st[IR_ST_EXPR_TY] = ir_ty_dyn(&mut *irt, &mut *iss, trait_name);
+    return box_t;
+}
+
+// v4.0: coerce `(t, ty)` to `expected` when `expected` is
+// a `dyn Trait` and the value is not one already.
+// Returns the (possibly new) temp; `st[IR_ST_EXPR_TY]`
+// holds the (possibly new) type. Mirrors
+// `maybe_coerce_to_dyn` in `src/ir.rs`.
+pub fn ir_maybe_coerce_to_dyn(st: &mut Vec<i32>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, cnames: &mut Vec<String>, t: i32, ty: i32, expected: i32) -> i32 {
+    if expected < 0 || ir_ty_kind(&*irt, expected) != IR_TY_DYN {
+        st[IR_ST_EXPR_TY] = ty;
+        return t;
+    }
+    if ir_ty_kind(&*irt, ty) == IR_TY_DYN {
+        st[IR_ST_EXPR_TY] = ty;
+        return t;
+    }
+    let tr = ir_ty_name(&*irt, &*iss, expected);
+    return ir_coerce_to_dyn(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, t, ty, &tr);
+}
+
 // The return IrTy of the registered function at index `fi`
 // (`fn_meta` stride 9, slot 0).
 pub fn ir_fn_ret_ty(fmeta: &Vec<i32>, fi: i32) -> i32 {
@@ -1969,6 +2134,13 @@ pub fn ir_lower_fn(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mu
             rt = ir_coerce_vec_ptr_to_slice(&mut *st, &mut *ins, &mut *ich, &mut *cnames, tail, tty, &*irt, &*irch);
             rty = ir_ref_vec_slice(&mut *irt, tty);
         }
+        // v4.0: coerce the tail value to a `dyn Trait`
+        // return type (mirrors Rust `lower_fn`).
+        if rk == IR_TY_DYN && ir_ty_kind(&*irt, rty) != IR_TY_DYN {
+            let tr = ir_ty_name(&*irt, &*iss, ret_ty);
+            rt = ir_coerce_to_dyn(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, rt, rty, &tr);
+            rty = st[IR_ST_EXPR_TY];
+        }
         ir_drop_scopes_above(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, &*vars, &*scopes, 0, rt);
         ir_emit_return(&mut *st, &mut *ins, rt, rty, &*irt, &*irch);
     } else {
@@ -2054,7 +2226,7 @@ pub fn ir_lower_stmt(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
             }
         }
         if value >= 0 {
-            let vt = ir_with_expected(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, value, IR_CTX_MOVE, ann_ty);
+            let mut vt = ir_with_expected(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, value, IR_CTX_MOVE, ann_ty);
             if st[IR_ST_ERR] == 1 {
                 return;
             }
@@ -2081,6 +2253,13 @@ pub fn ir_lower_stmt(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
                 // stores 2-byte elements, not 8-byte slots).
                 if ak == vk && (ak == IR_TY_VEC || ak == IR_TY_OPTION || ak == IR_TY_RESULT || ak == IR_TY_MAP || ak == IR_TY_RAWPTR) {
                     vty = ann_ty;
+                }
+                // v4.0: coerce the value to a `dyn Trait`
+                // annotation (mirrors Rust `lower_let`).
+                if ak == IR_TY_DYN && vk != IR_TY_DYN {
+                    let tr = ir_ty_name(&*irt, &*iss, ann_ty);
+                    vt = ir_coerce_to_dyn(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, vt, vty, &tr);
+                    vty = st[IR_ST_EXPR_TY];
                 }
             }
             let owned = ir_ty_is_heap(&*irt, &*irch, vty);
@@ -2170,6 +2349,13 @@ pub fn ir_lower_stmt(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
                 rt = ir_coerce_vec_ptr_to_slice(&mut *st, &mut *ins, &mut *ich, &mut *cnames, t, rty, &*irt, &*irch);
                 rty = ir_ref_vec_slice(&mut *irt, rty);
             }
+            // v4.0: coerce the returned value to a `dyn Trait`
+            // return type (mirrors Rust `lower_return`).
+            if ir_ty_kind(&*irt, ret_ty) == IR_TY_DYN && ir_ty_kind(&*irt, rty) != IR_TY_DYN {
+                let tr = ir_ty_name(&*irt, &*iss, ret_ty);
+                rt = ir_coerce_to_dyn(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, rt, rty, &tr);
+                rty = st[IR_ST_EXPR_TY];
+            }
             ir_drop_scopes_above(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, &*vars, &*scopes, 0, rt);
             ir_emit_return(&mut *st, &mut *ins, rt, rty, &*irt, &*irch);
             return;
@@ -2234,7 +2420,23 @@ pub fn ir_lower_stmt(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
                 let vi = ir_var_lookup(&*vars, &*vnames, &tname);
                 if vi >= 0 {
                     let vty2 = ir_var_ty(&*vars, vi);
-                    if ir_ty_kind(&*irt, vty2) == IR_TY_SLICE && ir_is_ref_vec(&*irt, vty) {
+                    // (The kinds are read into locals first:
+                    // the borrow checker rejects `&*irt` in
+                    // an `if`/`else if` chain with `&mut *irt`
+                    // in one of its bodies, so the two cases
+                    // are separate `if`s guarded by `done`.)
+                    let k2 = ir_ty_kind(&*irt, vty2);
+                    let kv = ir_ty_kind(&*irt, vty);
+                    let mut done = 0;
+                    // v4.0: coerce the assigned value to a `dyn
+                    // Trait` variable (mirrors Rust
+                    // `lower_assign`).
+                    if k2 == IR_TY_DYN && kv != IR_TY_DYN {
+                        let tr = ir_ty_name(&*irt, &*iss, vty2);
+                        svt = ir_coerce_to_dyn(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, vt, vty, &tr);
+                        done = 1;
+                    }
+                    if done == 0 && k2 == IR_TY_SLICE && ir_is_ref_vec(&*irt, vty) {
                         svt = ir_coerce_vec_ptr_to_slice(&mut *st, &mut *ins, &mut *ich, &mut *cnames, vt, vty, &*irt, &*irch);
                     }
                 }
@@ -3131,6 +3333,30 @@ pub fn ir_lower_expr(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
     if kind == AST_EXPR_TRY {
         let inner = ast_a(&p.nodes, e);
         return ir_lower_try(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, inner);
+    }
+    // v4.0: `.await` on a `Future<T>` joins the future's
+    // task and yields its result (docs/design/V4.0.md
+    // §8.1). The future is lowered in `Move` ctx — it is
+    // consumed by the await. The type checker guarantees
+    // the operand is a `Future<T>` and the enclosing
+    // function is `async`; the kind check below is defence
+    // in depth.
+    if kind == AST_EXPR_AWAIT {
+        let inner = ast_a(&p.nodes, e);
+        let ft = ir_lower_expr_move(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, inner);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let fty = st[IR_ST_EXPR_TY];
+        if ir_ty_kind(&*irt, fty) != IR_TY_FUTURE {
+            let fs = ir_ty_to_string(&*irt, &*irch, &*iss, fty);
+            ir_err(&mut *st, &mut *errs, format!("internal error: `.await` on a value of type `{}` reached codegen; the type checker should have rejected this", fs));
+            return -1;
+        }
+        let inner_ty = ir_ty_a(&*irt, fty);
+        let dest = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_thread_join", ft);
+        st[IR_ST_EXPR_TY] = inner_ty;
+        return dest;
     }
     if kind == AST_EXPR_RANGE {
         ir_err(&mut *st, &mut *errs, "ranges are only supported as `for` loop iterators in codegen v0.1".to_string());
@@ -4715,11 +4941,20 @@ pub fn ir_lower_struct_lit(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, e
         if need_infer == 0 {
             fty = ftys[di];
         }
-        let vt = ir_with_expected(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, vexpr, IR_CTX_MOVE, fty);
+        let mut vt = ir_with_expected(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, vexpr, IR_CTX_MOVE, fty);
         if st[IR_ST_ERR] == 1 {
             return -1;
         }
-        let aty = st[IR_ST_EXPR_TY];
+        let mut aty = st[IR_ST_EXPR_TY];
+        // v4.0: coerce the field value to a `dyn Trait`
+        // field type (mirrors Rust `lower_struct`). In the
+        // infer path `fty` is -1 here; the coercion then
+        // happens after the field types are computed below.
+        if need_infer == 0 && fty >= 0 && ir_ty_kind(&*irt, fty) == IR_TY_DYN && ir_ty_kind(&*irt, aty) != IR_TY_DYN {
+            let tr = ir_ty_name(&*irt, &*iss, fty);
+            vt = ir_coerce_to_dyn(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, vt, aty, &tr);
+            aty = st[IR_ST_EXPR_TY];
+        }
         if need_infer == 1 {
             ir_unify_ty(info, &mut *irt, &mut *irch, &mut *iss, decl_tys[di], aty, &tps, &mut sub_names, &mut sub_tys);
         }
@@ -4752,6 +4987,20 @@ pub fn ir_lower_struct_lit(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, e
             let fty = ir_ty_from_tc(info, &mut *irt, &mut *irch, &mut *iss, decl_tys[i3], &sub_names, &sub_tys);
             ftys.push(fty);
             i3 += 1;
+        }
+        // v4.0: in the infer path the field types are only
+        // known now — coerce any value whose field type is
+        // a `dyn Trait` before the types are rewritten below.
+        let mut k3 = 0;
+        while k3 < ldi.len() {
+            let fty3 = ftys[ldi[k3]];
+            if ir_ty_kind(&*irt, fty3) == IR_TY_DYN && ir_ty_kind(&*irt, ltys[k3]) != IR_TY_DYN {
+                let tr = ir_ty_name(&*irt, &*iss, fty3);
+                let nt = ir_coerce_to_dyn(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, ltemps[k3], ltys[k3], &tr);
+                ltemps[k3] = nt;
+                ltys[k3] = st[IR_ST_EXPR_TY];
+            }
+            k3 += 1;
         }
         // Copies use the substituted field types.
         let mut k2 = 0;
@@ -4813,11 +5062,19 @@ pub fn ir_lower_tuple_lit(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, er
         if exp >= 0 && ir_ty_kind(&*irt, exp) == IR_TY_TUPLE && ir_ty_nfields(&*irt, exp) == list_len {
             ety = ir_ty_field(&*irt, &*irch, exp, i);
         }
-        let vt = ir_with_expected(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, el, IR_CTX_MOVE, ety);
+        let mut vt = ir_with_expected(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, el, IR_CTX_MOVE, ety);
         if st[IR_ST_ERR] == 1 {
             return -1;
         }
-        let ty = st[IR_ST_EXPR_TY];
+        let mut ty = st[IR_ST_EXPR_TY];
+        // v4.0: coerce the element to a `dyn Trait` element
+        // type from the expected tuple type (mirrors Rust
+        // `lower_tuple`).
+        if ety >= 0 && ir_ty_kind(&*irt, ety) == IR_TY_DYN && ir_ty_kind(&*irt, ty) != IR_TY_DYN {
+            let tr = ir_ty_name(&*irt, &*iss, ety);
+            vt = ir_coerce_to_dyn(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, vt, ty, &tr);
+            ty = st[IR_ST_EXPR_TY];
+        }
         etys.push(ty);
         etemps.push(vt);
         i += 1;
@@ -6065,6 +6322,18 @@ pub fn ir_base_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         }
         return -1;
     }
+    // v4.0: `.await` on a `Future<T>` has type `T`.
+    if kind == AST_EXPR_AWAIT {
+        let inner = ast_a(&p.nodes, e);
+        let t = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, inner);
+        if t < 0 {
+            return -1;
+        }
+        if ir_ty_kind(&*irt, t) == IR_TY_FUTURE {
+            return ir_ty_a(&*irt, t);
+        }
+        return -1;
+    }
     if kind == AST_EXPR_LOOP || kind == AST_EXPR_WHILE || kind == AST_EXPR_FOR {
         return ir_ty_unit(&mut *irt);
     }
@@ -6222,6 +6491,43 @@ pub fn ir_call_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
             elems.push(rcv);
             return ir_ty_tuple(&mut *irt, &mut *irch, &elems);
         }
+        // v4.0: async functions return `Future<T>` (the body
+        // signature lives under `__async_body_{name}`).
+        if program_async_fn_body(p, &name) >= 0 {
+            let body = format!("__async_body_{}", name);
+            let bi = ir_fn_lookup(&*fnames, &body);
+            if bi < 0 {
+                return -1;
+            }
+            let ret_ty = ir_fn_ret_ty(&*fmeta, bi);
+            return ir_ty_future(&mut *irt, ret_ty);
+        }
+        // v4.0: `std::future::block_on(fut)` returns the
+        // future's inner type.
+        if name == "std::future::block_on" {
+            if llen != 1 {
+                return -1;
+            }
+            let first = p.children[lst + 0];
+            let t = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, first);
+            if t < 0 {
+                return -1;
+            }
+            if ir_ty_kind(&*irt, t) == IR_TY_FUTURE {
+                return ir_ty_a(&*irt, t);
+            }
+            return -1;
+        }
+        // v4.0: `std::future::sleep(ms)` returns
+        // `Future<()>`.
+        if name == "std::future::sleep" {
+            let unit = ir_ty_unit(&mut *irt);
+            return ir_ty_future(&mut *irt, unit);
+        }
+        // v4.0: `Condvar::new()` returns `Condvar`.
+        if name == "std::sync::Condvar::new" || name == "Condvar::new" {
+            return ir_ty_condvar(&mut *irt);
+        }
         let fi = ir_fn_lookup(&*fnames, &name);
         if fi >= 0 {
             return ir_fn_ret_ty(&*fmeta, fi);
@@ -6329,7 +6635,12 @@ pub fn ir_call_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         }
         // v1.2/v1.3 (threads/channels): method result types,
         // resolved from the receiver's IrTy.
-        if mname == "lock" || mname == "join" || mname == "send" || mname == "recv" || mname == "clone" {
+        // v3.2: `try_lock` / `is_poisoned` / `try_send` /
+        // `try_recv` and the atomic `load` / `store` /
+        // `compare_exchange`.
+        // v3.2 (B4): the `std::net` methods — `accept` /
+        // `read_up_to` / `write_all` / `write_all_str`.
+        if mname == "lock" || mname == "join" || mname == "send" || mname == "recv" || mname == "clone" || mname == "try_lock" || mname == "is_poisoned" || mname == "try_send" || mname == "try_recv" || mname == "load" || mname == "store" || mname == "compare_exchange" || mname == "accept" || mname == "read_up_to" || mname == "write_all" || mname == "write_all_str" {
             let bt = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, base);
             if bt < 0 {
                 return -1;
@@ -6338,18 +6649,64 @@ pub fn ir_call_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
                 let inner = ir_ty_a(&*irt, bt);
                 return ir_ty_guard(&mut *irt, inner);
             }
+            if mname == "try_lock" && ir_ty_kind(&*irt, bt) == IR_TY_MUTEX {
+                let inner = ir_ty_a(&*irt, bt);
+                let g = ir_ty_guard(&mut *irt, inner);
+                return ir_ty_option(&mut *irt, g);
+            }
+            if mname == "is_poisoned" && ir_ty_kind(&*irt, bt) == IR_TY_MUTEX {
+                return ir_ty_bool(&mut *irt);
+            }
             if mname == "join" && ir_ty_kind(&*irt, bt) == IR_TY_HANDLE {
                 return ir_ty_a(&*irt, bt);
             }
             if mname == "send" && ir_ty_kind(&*irt, bt) == IR_TY_SENDER {
                 return ir_ty_unit(&mut *irt);
             }
+            if mname == "try_send" && ir_ty_kind(&*irt, bt) == IR_TY_SENDER {
+                return ir_ty_bool(&mut *irt);
+            }
             if mname == "recv" && ir_ty_kind(&*irt, bt) == IR_TY_RECEIVER {
                 let inner = ir_ty_a(&*irt, bt);
                 return ir_ty_option(&mut *irt, inner);
             }
+            if mname == "try_recv" && ir_ty_kind(&*irt, bt) == IR_TY_RECEIVER {
+                let inner = ir_ty_a(&*irt, bt);
+                return ir_ty_option(&mut *irt, inner);
+            }
+            if mname == "load" && (ir_ty_kind(&*irt, bt) == IR_TY_ATOMIC_BOOL || ir_ty_kind(&*irt, bt) == IR_TY_ATOMIC_I32 || ir_ty_kind(&*irt, bt) == IR_TY_ATOMIC_USIZE) {
+                if ir_ty_kind(&*irt, bt) == IR_TY_ATOMIC_BOOL {
+                    return ir_ty_bool(&mut *irt);
+                }
+                return ir_ty_int(&mut *irt);
+            }
+            if mname == "store" && (ir_ty_kind(&*irt, bt) == IR_TY_ATOMIC_BOOL || ir_ty_kind(&*irt, bt) == IR_TY_ATOMIC_I32 || ir_ty_kind(&*irt, bt) == IR_TY_ATOMIC_USIZE) {
+                return ir_ty_unit(&mut *irt);
+            }
+            if mname == "compare_exchange" && (ir_ty_kind(&*irt, bt) == IR_TY_ATOMIC_BOOL || ir_ty_kind(&*irt, bt) == IR_TY_ATOMIC_I32 || ir_ty_kind(&*irt, bt) == IR_TY_ATOMIC_USIZE) {
+                return ir_ty_bool(&mut *irt);
+            }
             if mname == "clone" && ir_ty_kind(&*irt, bt) == IR_TY_SENDER {
                 return bt;
+            }
+            // v3.2 (B4): `std::net` — `accept` on a listener,
+            // `read_up_to` / `write_all` / `write_all_str` on
+            // a stream.
+            if mname == "accept" && ir_ty_kind(&*irt, bt) == IR_TY_TCP_LISTENER {
+                let stream = ir_ty_tcp_stream(&mut *irt);
+                let err = ir_ty_string(&mut *irt);
+                return ir_ty_result(&mut *irt, stream, err);
+            }
+            if mname == "read_up_to" && ir_ty_kind(&*irt, bt) == IR_TY_TCP_STREAM {
+                let int_ty = ir_ty_int(&mut *irt);
+                let vec = ir_ty_vec(&mut *irt, int_ty);
+                let err = ir_ty_string(&mut *irt);
+                return ir_ty_result(&mut *irt, vec, err);
+            }
+            if (mname == "write_all" || mname == "write_all_str") && ir_ty_kind(&*irt, bt) == IR_TY_TCP_STREAM {
+                let unit = ir_ty_unit(&mut *irt);
+                let err = ir_ty_string(&mut *irt);
+                return ir_ty_result(&mut *irt, unit, err);
             }
         }
         if mname == "clone" {
@@ -6369,11 +6726,66 @@ pub fn ir_call_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
             }
             return -1;
         }
+        // v4.0: `Condvar` methods — `wait` returns the
+        // guard type, `notify_one` / `notify_all` return
+        // `()`.
+        if mname == "wait" || mname == "notify_one" || mname == "notify_all" {
+            let bt = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, base);
+            if bt < 0 {
+                return -1;
+            }
+            if ir_ty_kind(&*irt, bt) == IR_TY_CONDVAR {
+                if mname == "wait" {
+                    if llen != 1 {
+                        return -1;
+                    }
+                    let ae = p.children[lst + 0];
+                    return ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, ae);
+                }
+                return ir_ty_unit(&mut *irt);
+            }
+            return -1;
+        }
         // A trait method call: resolve it and take its return
         // type (with `Self` replaced by the receiver type).
         let bt = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, base);
         if bt < 0 {
             return -1;
+        }
+        // v4.0: a trait method call on a `dyn Trait`
+        // receiver — resolve through the trait declaration
+        // (there is no concrete impl to look up), with
+        // `Self` replaced by `i32` (object-safety
+        // guarantees no `Self` in the signature, so the
+        // dummy is never observed).
+        if ir_ty_kind(&*irt, bt) == IR_TY_DYN {
+            let tr = ir_ty_name(&*irt, &*iss, bt);
+            let titem = tc_trait_item(p, &tr);
+            if titem < 0 {
+                return -1;
+            }
+            let mnode = program_trait_method(p, titem, &mname);
+            if mnode < 0 {
+                return -1;
+            }
+            let ret_node = ast_a(&p.nodes, mnode);
+            if ret_node < 0 {
+                return ir_ty_unit(&mut *irt);
+            }
+            let mut sn2: Vec<String> = Vec::new();
+            let mut st2: Vec<i32> = Vec::new();
+            let mut i = 0;
+            while i < sname.len() {
+                sn2.push(format!("{}", sname[i]));
+                st2.push(sty[i]);
+                i += 1;
+            }
+            let dummy = ir_ty_int(&mut *irt);
+            sn2.push(String::from("Self"));
+            st2.push(dummy);
+            sn2.push(String::from("__Self"));
+            st2.push(dummy);
+            return ir_ast_ty_noerr(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, ret_node, &sn2, &st2);
         }
         let mut recv_ty = bt;
         if ir_ty_kind(&*irt, bt) == IR_TY_PTR {
@@ -6435,6 +6847,126 @@ pub fn ir_ast_ty_noerr(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs:
     return t;
 }
 
+// v4.0: call an `async fn` — lower the arguments in Move
+// ctx with the body fn's parameter types as the expected
+// types, pack them into an args box, and spawn the
+// trampoline; the result is a `Future<ret>` (mirrors
+// `lower_async_call` in `src/ir.rs`). The trampoline is
+// synthesized at the end of lowering from the
+// `__async_tramp_` names in `call_names`, so it need not
+// be registered yet. Async parameters are always
+// single-slot (the type checker enforces the spawn rules
+// at declaration time), so no `dyn` coercion is needed
+// for the arguments.
+pub fn ir_lower_async_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, lst: i32, llen: i32, param_tys: &Vec<i32>, ret_ty: i32, tramp_name: &str) -> i32 {
+    let mut arg_temps: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < llen {
+        let ae = p.children[lst + i];
+        let mut exp_ty = -1;
+        if i < param_tys.len() {
+            exp_ty = param_tys[i];
+        }
+        let at = ir_with_expected(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae, IR_CTX_MOVE, exp_ty);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        arg_temps.push(at);
+        i += 1;
+    }
+    let mut n = llen;
+    if n < 1 {
+        n = 1;
+    }
+    let size = ir_const_val(&mut *st, &mut *ins, n * 8);
+    let box_ptr = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_alloc", size);
+    let mut j = 0;
+    while j < arg_temps.len() {
+        ir_emit(&mut *ins, IR_STOREOFF, -1, box_ptr, j * 8, arg_temps[j], -1);
+        j += 1;
+    }
+    let ft = ir_fresh_temp(&mut *st);
+    let nidx = ir_ss_intern(&mut *cnames, tramp_name);
+    ir_emit(&mut *ins, IR_FNADDR, ft, nidx, -1, -1, -1);
+    let handle = ir_call_runtime_2(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_thread_spawn", ft, box_ptr);
+    st[IR_ST_EXPR_TY] = ir_ty_future(&mut *irt, ret_ty);
+    return handle;
+}
+
+// v4.0: extend a generic-call substitution with
+// associated-type entries — for each type parameter with
+// an inferred concrete type, for each bound trait, for
+// each associated type the trait declares, add
+// `"T::Assoc" -> <resolved def>` (mirrors Rust
+// `add_assoc_subst` in `src/typecheck.rs`, applied here
+// at the IR level so `ir_ast_ty` resolves `T::Item`
+// through the `sname`/`sty` lookup). The def is resolved
+// with the caller's substitution; when it cannot be
+// resolved (e.g. it mentions the impl's own type
+// parameters — a generic-impl edge case), the entry is
+// skipped and the use site reports `unknown type
+// 'T::Item'`.
+pub fn ir_add_assoc_subst(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, groot: i32, tps: &Vec<String>, sub_names: &mut Vec<String>, sub_tys: &mut Vec<i32>) {
+    let tp_start = ast_d(&p.nodes, groot);
+    let tp_len = ast_i0(&p.nodes, groot);
+    let mut t = 0;
+    let mut tpos = tp_start;
+    while t < tp_len {
+        let tp_name = format!("{}", p.strs[p.children[tpos]]);
+        let nb = p.children[tpos + 1];
+        // The inferred concrete type for this parameter.
+        let mut ct = -1;
+        let mut q = 0;
+        while q < sub_names.len() {
+            if sub_names[q] == tp_name {
+                ct = sub_tys[q];
+            }
+            q += 1;
+        }
+        if ct >= 0 {
+            let mangled = ir_ty_mangle(&*irt, &*irch, &*iss, ct);
+            let mut b = 0;
+            while b < nb {
+                let bound_ss = p.children[tpos + 2 + b];
+                let bound = format!("{}", p.strs[bound_ss]);
+                let titem = tc_trait_item(p, &bound);
+                if titem >= 0 {
+                    let a_start = ast_a(&p.nodes, titem);
+                    let a_len = ast_b(&p.nodes, titem);
+                    let mut a = 0;
+                    while a < a_len {
+                        let an_ss = p.children[a_start + a];
+                        let an = format!("{}", p.strs[an_ss]);
+                        let def = program_trait_impl_assoc_ty(p, &bound, &mangled, &an);
+                        if def >= 0 {
+                            let key = format!("{}::{}", tp_name, an);
+                            let mut exists = 0;
+                            let mut q2 = 0;
+                            while q2 < sub_names.len() {
+                                if sub_names[q2] == key {
+                                    exists = 1;
+                                }
+                                q2 += 1;
+                            }
+                            if exists == 0 {
+                                let dt = ir_ast_ty_noerr(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, def, &*sub_names, &*sub_tys);
+                                if dt >= 0 {
+                                    sub_names.push(key);
+                                    sub_tys.push(dt);
+                                }
+                            }
+                        }
+                        a += 1;
+                    }
+                }
+                b += 1;
+            }
+        }
+        tpos += 2 + nb;
+        t += 1;
+    }
+}
+
 // Lower a call by name from already-lowered (temp, type)
 // arguments (v1.1): a generic function monomorphizes for the
 // argument types, otherwise the callee's signature is looked
@@ -6469,6 +7001,11 @@ pub fn ir_lower_call_from_temps(p: &Program, info: &ProgramInfo, st: &mut Vec<i3
             at = ir_coerce_vec_ptr_to_slice(&mut *st, &mut *ins, &mut *ich, &mut *cnames, at, aty, &*irt, &*irch);
             aty = ir_ref_vec_slice(&mut *irt, aty);
         }
+        // v4.0: coerce the argument to a `dyn Trait`
+        // parameter (mirrors Rust `lower_call_from_temps`).
+        let ct0 = ir_maybe_coerce_to_dyn(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, at, aty, pty);
+        at = ct0;
+        aty = st[IR_ST_EXPR_TY];
         let ct = ir_call_arg_temp(&mut *st, &mut *ins, at, aty, &*irt, &*irch);
         call_args.push(ct);
         k += 1;
@@ -6540,13 +7077,24 @@ pub fn ir_lower_generic_call_temps(p: &Program, info: &ProgramInfo, st: &mut Vec
         subst_tys.push(found);
         u += 1;
     }
+    // v4.0: associated-type entries (`"T::Item"`) for the
+    // substitution, so parameter and return types
+    // mentioning them resolve (mirrors Rust
+    // `lower_generic_call_temps`). The entries are appended
+    // to `sub_names`/`sub_tys`, so the computations below
+    // use the extended substitution instead of the bare
+    // `(tps, subst_tys)` pairs.
+    ir_add_assoc_subst(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, groot, &tps, &mut sub_names, &mut sub_tys);
+    if st[IR_ST_ERR] == 1 {
+        return -1;
+    }
     // Substituted parameter types, for the mono name and the
     // registered signature.
     let mut mono_param_tys: Vec<i32> = Vec::new();
     let mut j2 = 0;
     while j2 * 2 < params_len {
         let ty_node = p.children[params_start + j2 * 2 + 1];
-        let mt = ir_ast_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, ty_node, &tps, &subst_tys);
+        let mt = ir_ast_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, ty_node, &sub_names, &sub_tys);
         if st[IR_ST_ERR] == 1 {
             return -1;
         }
@@ -6564,9 +7112,22 @@ pub fn ir_lower_generic_call_temps(p: &Program, info: &ProgramInfo, st: &mut Vec
     let ret_node = ast_a(&p.nodes, groot);
     let mut ret_ty = ir_ty_unit(&mut *irt);
     if ret_node >= 0 {
-        ret_ty = ir_ast_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, ret_node, &tps, &subst_tys);
-        if st[IR_ST_ERR] == 1 {
-            return -1;
+        // v4.0: `-> impl Trait` on a generic function (see
+        // `ir_register_mono` for the same rule at drain
+        // time).
+        if ast_kind(&p.nodes, ret_node) == AST_TYPE_IMPL_TRAIT {
+            let tr = program_node_text(p, ret_node);
+            let conc = tc_info_impl_trait_concrete(info, name);
+            if conc < 0 {
+                ir_err(&mut *st, &mut *errs, format!("internal error: generic fn `{}` returns `impl {}` but the type checker recorded no concrete type for it", name, tr));
+                return -1;
+            }
+            ret_ty = ir_ty_from_tc(info, &mut *irt, &mut *irch, &mut *iss, conc, &sub_names, &sub_tys);
+        } else {
+            ret_ty = ir_ast_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, ret_node, &sub_names, &sub_tys);
+            if st[IR_ST_ERR] == 1 {
+                return -1;
+            }
         }
     }
     // Queue the monomorphisation on first use (dedup against
@@ -6599,11 +7160,193 @@ pub fn ir_lower_generic_call_temps(p: &Program, info: &ProgramInfo, st: &mut Vec
     let mut call_args: Vec<i32> = Vec::new();
     let mut k = 0;
     while k < arg_temps.len() {
-        let ct = ir_call_arg_temp(&mut *st, &mut *ins, arg_temps[k], arg_tys[k], &*irt, &*irch);
+        let ct0 = ir_maybe_coerce_to_dyn(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, arg_temps[k], arg_tys[k], mono_param_tys[k]);
+        let ct = ir_call_arg_temp(&mut *st, &mut *ins, ct0, st[IR_ST_EXPR_TY], &*irt, &*irch);
         call_args.push(ct);
         k += 1;
     }
     let dest = ir_emit_call_with_ret(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &mono_name, &call_args, ret_ty, &*irt, &*irch);
+    if ir_ty_kind(&*irt, ret_ty) == IR_TY_UNIT {
+        let t = ir_fresh_temp(&mut *st);
+        ir_emit_const(&mut *ins, t, 0);
+        st[IR_ST_EXPR_TY] = ret_ty;
+        return t;
+    }
+    st[IR_ST_EXPR_TY] = ret_ty;
+    return dest;
+}
+
+// v4.0: emit an `IR_DYNCALL` row (an indirect call through
+// the `fn_ptr` temp, mirroring `ir_emit_call_with_ret`
+// but without a callee name — the function pointer is
+// already loaded from the vtable). Returns the result
+// temp, or -1 for a `()` return.
+pub fn ir_emit_dyn_call(st: &mut Vec<i32>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, fn_ptr: i32, args: &Vec<i32>, ret_ty: i32, irt: &Vec<i32>, irch: &Vec<i32>) -> i32 {
+    let k = ir_ty_kind(irt, ret_ty);
+    if k == IR_TY_UNIT {
+        let lst = ir_ich_append(&mut *ich, args);
+        ir_ins_push(&mut *ins, IR_DYNCALL, -1, fn_ptr, -1, -1, -1, lst, args.len());
+        return -1;
+    }
+    if k == IR_TY_STRUCT || k == IR_TY_TUPLE {
+        let dest = ir_alloc_for_ty(&mut *st, irt, irch, ret_ty);
+        let addr = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_ADDROF, addr, dest, -1, -1, -1);
+        let mut full: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            full.push(args[i]);
+            i += 1;
+        }
+        full.push(addr);
+        let lst = ir_ich_append(&mut *ich, &full);
+        ir_ins_push(&mut *ins, IR_DYNCALL, -1, fn_ptr, -1, -1, -1, lst, full.len());
+        return dest;
+    }
+    let dest = ir_fresh_temp(&mut *st);
+    let lst = ir_ich_append(&mut *ich, args);
+    ir_ins_push(&mut *ins, IR_DYNCALL, dest, fn_ptr, -1, -1, -1, lst, args.len());
+    return dest;
+}
+
+// v4.0: lower a trait method call on a `dyn Trait`
+// receiver (`recv_ty` is the Dyn IrTy; `has_fallback` /
+// `fb_temp` carry the already-lowered receiver when
+// `ir_base_ir_ty` could not determine its type). The
+// method resolves through the trait declaration; the
+// function pointer is loaded from the vtable at slot
+// `2 + idx` (slot 0 is the kind word, slot 1 the drop
+// fn), and the receiver is chosen by the kind word:
+// kind 1 (`String`) passes the loaded data value, kind
+// 0 passes `box + 8` (the address of the data slot).
+// Mirrors `try_lower_dyn_call` in `src/ir.rs`.
+pub fn ir_try_lower_dyn_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, base: i32, mname: &str, lst: i32, llen: i32, recv_ty: i32, has_fallback: bool, fb_temp: i32) -> i32 {
+    let tr = ir_ty_name(&*irt, &*iss, recv_ty);
+    let titem = tc_trait_item(p, &tr);
+    if titem < 0 {
+        return -1;
+    }
+    let mnode = program_trait_method(p, titem, mname);
+    if mnode < 0 {
+        return -1;
+    }
+    // The method's index in trait-declaration order.
+    let mut idx = -1;
+    let mstart = ast_lst(&p.nodes, titem);
+    let mlen = ast_llen(&p.nodes, titem);
+    let mut i = 0;
+    while i < mlen {
+        if p.children[mstart + i] == mnode {
+            idx = i;
+        }
+        i += 1;
+    }
+    if idx < 0 {
+        return -1;
+    }
+    let kind = program_trait_method_self_kind(p, mnode);
+    if kind < 0 {
+        ir_err(&mut *st, &mut *errs, format!("internal error: trait method `{}` of trait `{}` has no `self` parameter", mname, tr));
+        return -1;
+    }
+    if kind == 0 {
+        ir_err(&mut *st, &mut *errs, format!("internal error: `dyn {}` method `{}` takes `self` by value; trait objects only support `&self` / `&mut self` methods", tr, mname));
+        return -1;
+    }
+    // The receiver box (the `dyn` value itself, in Read
+    // ctx — the box is not moved).
+    let mut box_temp = -1;
+    if has_fallback {
+        box_temp = fb_temp;
+    } else {
+        let t = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        box_temp = t;
+    }
+    // vtable = *box, kind = *(vtable+0), fn ptr =
+    // *(vtable + 8*(2+idx)).
+    let vt = ir_fresh_temp(&mut *st);
+    ir_emit(&mut *ins, IR_LOAD, vt, box_temp, -1, -1, -1);
+    let kind_t = ir_fresh_temp(&mut *st);
+    ir_emit(&mut *ins, IR_LOADOFF, kind_t, vt, 0, -1, -1);
+    let fn_ptr = ir_fresh_temp(&mut *st);
+    ir_emit(&mut *ins, IR_LOADOFF, fn_ptr, vt, 8 * (2 + idx), -1, -1);
+    // The receiver: kind 1 (`String`) passes the loaded
+    // data value; kind 0 passes `box + 8` (the address of
+    // the data slot). The temp is assigned on both paths
+    // and read after the join label.
+    let recv_arg = ir_fresh_temp(&mut *st);
+    let one = ir_fresh_temp(&mut *st);
+    ir_emit_const(&mut *ins, one, 1);
+    let is_str = ir_fresh_temp(&mut *st);
+    ir_emit(&mut *ins, IR_BIN, is_str, IR_BIN_EQ, kind_t, one, -1);
+    let str_label = ir_fresh_label(&mut *st);
+    let done_label = ir_fresh_label(&mut *st);
+    ir_emit(&mut *ins, IR_JUMPIF, -1, str_label, is_str, -1, -1);
+    let eight = ir_fresh_temp(&mut *st);
+    ir_emit_const(&mut *ins, eight, 8);
+    ir_emit(&mut *ins, IR_BIN, recv_arg, IR_BIN_ADD, box_temp, eight, -1);
+    ir_emit(&mut *ins, IR_JUMP, -1, done_label, -1, -1, -1);
+    ir_emit(&mut *ins, IR_LABEL, -1, str_label, -1, -1, -1);
+    ir_emit(&mut *ins, IR_LOADOFF, recv_arg, box_temp, 8, -1, -1);
+    ir_emit(&mut *ins, IR_LABEL, -1, done_label, -1, -1, -1);
+    // The arguments, with the trait declaration's
+    // parameter types as the expected types (the receiver
+    // is params[0], so argument `a` is params[a+1]).
+    let mut call_args: Vec<i32> = Vec::new();
+    call_args.push(recv_arg);
+    let pstart = ast_lst(&p.nodes, mnode);
+    let mut a = 0;
+    while a < llen {
+        let ae = p.children[lst + a];
+        let pty_node = p.children[pstart + (a + 1) * 2 + 1];
+        let pty = ir_ast_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, pty_node, sname, sty);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let at = ir_with_expected(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae, IR_CTX_MOVE, pty);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let mut aty = st[IR_ST_EXPR_TY];
+        let mut at2 = at;
+        if ir_ty_kind(&*irt, pty) == IR_TY_SLICE && ir_is_ref_vec(&*irt, aty) {
+            at2 = ir_coerce_vec_ptr_to_slice(&mut *st, &mut *ins, &mut *ich, &mut *cnames, at, aty, &*irt, &*irch);
+            aty = ir_ref_vec_slice(&mut *irt, aty);
+        }
+        let ct0 = ir_maybe_coerce_to_dyn(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, at2, aty, pty);
+        at2 = ct0;
+        aty = st[IR_ST_EXPR_TY];
+        let ct = ir_call_arg_temp(&mut *st, &mut *ins, at2, aty, &*irt, &*irch);
+        call_args.push(ct);
+        a += 1;
+    }
+    // The return type, with `Self` replaced by `i32`
+    // (object-safety guarantees it never appears).
+    let ret_node = ast_a(&p.nodes, mnode);
+    let mut ret_ty = ir_ty_unit(&mut *irt);
+    if ret_node >= 0 {
+        let mut sn2: Vec<String> = Vec::new();
+        let mut st2: Vec<i32> = Vec::new();
+        let mut i2 = 0;
+        while i2 < sname.len() {
+            sn2.push(format!("{}", sname[i2]));
+            st2.push(sty[i2]);
+            i2 += 1;
+        }
+        let dummy = ir_ty_int(&mut *irt);
+        sn2.push(String::from("Self"));
+        st2.push(dummy);
+        sn2.push(String::from("__Self"));
+        st2.push(dummy);
+        ret_ty = ir_ast_ty_noerr(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, ret_node, &sn2, &st2);
+        if ret_ty < 0 {
+            return -1;
+        }
+    }
+    let dest = ir_emit_dyn_call(&mut *st, &mut *ins, &mut *ich, fn_ptr, &call_args, ret_ty, &*irt, &*irch);
     if ir_ty_kind(&*irt, ret_ty) == IR_TY_UNIT {
         let t = ir_fresh_temp(&mut *st);
         ir_emit_const(&mut *ins, t, 0);
@@ -6663,6 +7406,12 @@ pub fn ir_try_lower_trait_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32
         has_fallback = true;
         fb_temp = t;
         fb_ty = bty;
+    }
+    // v4.0: a `dyn Trait` receiver dispatches through the
+    // vtable, not through a concrete impl (mirrors Rust
+    // `try_lower_trait_call`).
+    if ir_ty_kind(&*irt, recv_ty) == IR_TY_DYN {
+        return ir_try_lower_dyn_call(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base, mname, lst, llen, recv_ty, has_fallback, fb_temp);
     }
     let mangled = ir_ty_mangle(&*irt, &*irch, &*iss, recv_ty);
     let traits = program_trait_impls_for(p, &mangled, mname);
@@ -6781,6 +7530,128 @@ pub fn ir_try_lower_trait_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32
         a += 1;
     }
     return ir_lower_call_from_temps(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, &gen_name, &arg_temps, &arg_tys);
+}
+
+// v3.2 (B4): the byte source of `write_all` —
+// `(data pointer, length)` for a `Vec<u8>` value or a
+// `&[u8]` slice, plus a fresh slice box to drop after the
+// call, if any. Appends `[data, len, slice_box_or_-1]` to
+// `out`; sets `IR_ST_ERR` on a bad source type (the caller
+// returns -1). A whole-`&Vec<u8>` borrow (`&v`, `v` a
+// variable) reads `(data, len)` straight from the Vec, with
+// no slice box at all — the box `&v` would build is
+// `[data, len]`, exactly the pair read back out of it, so
+// allocating it just to unpack it is pure waste, and the
+// box was never freed (docs/design/NET.md §7 Q15, the B2
+// leak — the Ferra lowering is written with the fix from
+// day one, so the leak never exists here). Every other
+// source is lowered normally, and when that creates a
+// fresh slice box (`&v[a..b]`, `&a`, a slice-returning
+// call) the box is returned for the caller to drop after
+// the helper call — the helper itself only receives
+// `(data, len)` and can never free it. Mirrors
+// `lower_net_data_arg` / `net_data_len` /
+// `net_whole_vec_borrow` / `slice_box_created_since` in
+// `src/ir.rs`.
+pub fn ir_lower_net_data_arg(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, arg: i32, out: &mut Vec<i32>) {
+    // Fast path: `&v` where `v` is a `Vec<i32>` variable.
+    // Only a plain `&v` borrow qualifies: `&mut v` is
+    // rejected by `lower_ref`, ranged borrows (`&v[a..b]`)
+    // need the box's bounds check.
+    let ak = ast_kind(&p.nodes, arg);
+    if ak == AST_EXPR_UNARY && ast_i0(&p.nodes, arg) == AST_UN_REF {
+        let inner_e = ast_a(&p.nodes, arg);
+        if ast_kind(&p.nodes, inner_e) == AST_EXPR_IDENT {
+            let vname = program_node_text(p, inner_e);
+            let vi = ir_var_lookup(&*vars, &*vnames, &vname);
+            if vi >= 0 {
+                let vty = ir_var_ty(&*vars, vi);
+                if ir_ty_kind(&*irt, vty) == IR_TY_VEC && ir_ty_kind(&*irt, ir_ty_a(&*irt, vty)) == IR_TY_INT {
+                    let vtemp = ir_var_temp(&*vars, vi);
+                    let data = ir_fresh_temp(&mut *st);
+                    ir_emit(&mut *ins, IR_VECDATA, data, vtemp, -1, -1, -1);
+                    let len = ir_fresh_temp(&mut *st);
+                    ir_emit(&mut *ins, IR_VECLEN, len, vtemp, -1, -1, -1);
+                    out.push(data);
+                    out.push(len);
+                    out.push(-1);
+                    return;
+                }
+            }
+        }
+    }
+    let mark = ins.len();
+    let dt = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg);
+    if st[IR_ST_ERR] == 1 {
+        return;
+    }
+    let dty = st[IR_ST_EXPR_TY];
+    let dk = ir_ty_kind(&*irt, dty);
+    let mut data = -1;
+    let mut len = -1;
+    if dk == IR_TY_VEC {
+        let inner = ir_ty_a(&*irt, dty);
+        if ir_ty_kind(&*irt, inner) != IR_TY_INT {
+            let ds = ir_ty_to_string(&*irt, &*irch, &*iss, dty);
+            ir_err(&mut *st, &mut *errs, format!("expected `Vec<u8>` or `&[u8]`, found `{}`", ds));
+            return;
+        }
+        data = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_VECDATA, data, dt, -1, -1, -1);
+        len = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_VECLEN, len, dt, -1, -1, -1);
+    } else if dk == IR_TY_SLICE {
+        let inner = ir_ty_a(&*irt, dty);
+        if ir_ty_kind(&*irt, inner) != IR_TY_INT {
+            let ds = ir_ty_to_string(&*irt, &*irch, &*iss, dty);
+            ir_err(&mut *st, &mut *errs, format!("expected `Vec<u8>` or `&[u8]`, found `{}`", ds));
+            return;
+        }
+        data = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_SLICEDATA, data, dt, -1, -1, -1);
+        len = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_SLICELEN, len, dt, -1, -1, -1);
+    } else if dk == IR_TY_PTR {
+        // A `&Vec<u8>` value (a parameter, a reborrow — the
+        // typechecker collapses `&r` to the pointer itself):
+        // load the Vec temp through the pointer, then read
+        // `(data, len)` from it.
+        let inner_ty = ir_ty_a(&*irt, dty);
+        if ir_ty_kind(&*irt, inner_ty) != IR_TY_VEC || ir_ty_kind(&*irt, ir_ty_a(&*irt, inner_ty)) != IR_TY_INT {
+            let ds = ir_ty_to_string(&*irt, &*irch, &*iss, dty);
+            ir_err(&mut *st, &mut *errs, format!("expected `Vec<u8>` or `&[u8]`, found `{}`", ds));
+            return;
+        }
+        let vec = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_LOAD, vec, dt, -1, -1, -1);
+        data = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_VECDATA, data, vec, -1, -1, -1);
+        len = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_VECLEN, len, vec, -1, -1, -1);
+    } else {
+        let ds = ir_ty_to_string(&*irt, &*irch, &*iss, dty);
+        ir_err(&mut *st, &mut *errs, format!("expected `Vec<u8>` or `&[u8]`, found `{}`", ds));
+        return;
+    }
+    // Fresh slice box? Scan the instructions emitted since
+    // `mark` (stride 8: `[kind, dest, ...]`) for a
+    // `SliceNew` / `SliceOfArray` whose dest is `dt`. A
+    // slice the caller already owns (a variable, a
+    // parameter, a reborrow) creates no box, so it must not
+    // be dropped here — its owner drops it exactly once.
+    let mut slice_box = -1;
+    if dk == IR_TY_SLICE {
+        let mut i = mark;
+        while i < ins.len() {
+            if (ins[i] == IR_SLICENEW || ins[i] == IR_SLICEOFARRAY) && ins[i + 1] == dt {
+                slice_box = dt;
+            }
+            i += IR_INS_STRIDE;
+        }
+    }
+    out.push(data);
+    out.push(len);
+    out.push(slice_box);
 }
 
 pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, e: i32) -> i32 {
@@ -6918,11 +7789,18 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         // trait-call / `String` / "no method" paths below.
         // The receiver type is queried first so `join` can
         // lower its base as a move while the others read it.
-        if name == "lock" || name == "join" || name == "send" || name == "recv" || name == "clone" {
+        // v3.2: `try_lock`, `is_poisoned`, `try_send`,
+        // `try_recv`, and the atomic `load` / `store` /
+        // `compare_exchange`.
+        // v3.2 (B4): `accept` / `read_up_to` / `write_all` /
+        // `write_all_str` — the outer name list must include
+        // every method with an arm below, or the call falls
+        // through to the "no method" error.
+        if name == "lock" || name == "join" || name == "send" || name == "recv" || name == "clone" || name == "try_lock" || name == "is_poisoned" || name == "try_send" || name == "try_recv" || name == "load" || name == "store" || name == "compare_exchange" || name == "accept" || name == "read_up_to" || name == "write_all" || name == "write_all_str" || name == "wait" || name == "notify_one" || name == "notify_all" {
             let bty0 = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, base);
             if bty0 >= 0 {
                 let bk0 = ir_ty_kind(&*irt, bty0);
-                if (name == "lock" && bk0 == IR_TY_MUTEX) || (name == "join" && bk0 == IR_TY_HANDLE) || (name == "send" && bk0 == IR_TY_SENDER) || (name == "recv" && bk0 == IR_TY_RECEIVER) || (name == "clone" && bk0 == IR_TY_SENDER) {
+                if (name == "lock" && bk0 == IR_TY_MUTEX) || (name == "join" && bk0 == IR_TY_HANDLE) || (name == "send" && bk0 == IR_TY_SENDER) || (name == "recv" && bk0 == IR_TY_RECEIVER) || (name == "clone" && bk0 == IR_TY_SENDER) || (name == "try_lock" && bk0 == IR_TY_MUTEX) || (name == "is_poisoned" && bk0 == IR_TY_MUTEX) || (name == "try_send" && bk0 == IR_TY_SENDER) || (name == "try_recv" && bk0 == IR_TY_RECEIVER) || ((name == "load" || name == "store" || name == "compare_exchange") && (bk0 == IR_TY_ATOMIC_BOOL || bk0 == IR_TY_ATOMIC_I32 || bk0 == IR_TY_ATOMIC_USIZE)) || (name == "accept" && bk0 == IR_TY_TCP_LISTENER) || ((name == "read_up_to" || name == "write_all" || name == "write_all_str") && bk0 == IR_TY_TCP_STREAM) || ((name == "wait" || name == "notify_one" || name == "notify_all") && bk0 == IR_TY_CONDVAR) {
                     let mut bctx = IR_CTX_READ;
                     if name == "join" {
                         bctx = IR_CTX_MOVE;
@@ -6937,9 +7815,50 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
                             ir_err(&mut *st, &mut *errs, format!("`lock` takes 0 arguments, got {}", llen));
                             return -1;
                         }
-                        let t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_mutex_lock", bt);
+                        // v3.2: `Mutex::lock` goes through the
+                        // poison-checking entry point (a
+                        // poisoned mutex panics); the channel
+                        // boxes keep calling `ferra_mutex_lock`
+                        // directly.
+                        let t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_mutex_lock_poisoned", bt);
                         let inner = ir_ty_a(&*irt, bty);
                         st[IR_ST_EXPR_TY] = ir_ty_guard(&mut *irt, inner);
+                        return t;
+                    }
+                    if name == "try_lock" {
+                        if llen != 0 {
+                            ir_err(&mut *st, &mut *errs, format!("`try_lock` takes 0 arguments, got {}", llen));
+                            return -1;
+                        }
+                        // v3.2: one non-blocking attempt — the
+                        // poison check first, then the lock
+                        // attempt; both failures build the same
+                        // `None` box in the shared `dest` temp.
+                        let dest = ir_fresh_temp(&mut *st);
+                        let none_label = ir_fresh_label(&mut *st);
+                        let done_label = ir_fresh_label(&mut *st);
+                        let poisoned = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_mutex_is_poisoned", bt);
+                        ir_emit(&mut *ins, IR_JUMPIF, -1, none_label, poisoned, -1, -1);
+                        let got = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_mutex_try_lock", bt);
+                        ir_emit(&mut *ins, IR_JUMPIFNOT, -1, none_label, got, -1, -1);
+                        ir_emit(&mut *ins, IR_ENUMNEW, dest, 1, got, -1, -1);
+                        ir_emit(&mut *ins, IR_JUMP, -1, done_label, -1, -1, -1);
+                        ir_emit(&mut *ins, IR_LABEL, -1, none_label, -1, -1, -1);
+                        let zero = ir_const_val(&mut *st, &mut *ins, 0);
+                        ir_emit(&mut *ins, IR_ENUMNEW, dest, 0, zero, -1, -1);
+                        ir_emit(&mut *ins, IR_LABEL, -1, done_label, -1, -1, -1);
+                        let inner = ir_ty_a(&*irt, bty);
+                        let g = ir_ty_guard(&mut *irt, inner);
+                        st[IR_ST_EXPR_TY] = ir_ty_option(&mut *irt, g);
+                        return dest;
+                    }
+                    if name == "is_poisoned" {
+                        if llen != 0 {
+                            ir_err(&mut *st, &mut *errs, format!("`is_poisoned` takes 0 arguments, got {}", llen));
+                            return -1;
+                        }
+                        let t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_mutex_is_poisoned", bt);
+                        st[IR_ST_EXPR_TY] = ir_ty_bool(&mut *irt);
                         return t;
                     }
                     if name == "join" {
@@ -6976,6 +7895,241 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
                         let t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_channel_recv", bt);
                         let inner = ir_ty_a(&*irt, bty);
                         st[IR_ST_EXPR_TY] = ir_ty_option(&mut *irt, inner);
+                        return t;
+                    }
+                    if name == "try_send" {
+                        if llen != 1 {
+                            ir_err(&mut *st, &mut *errs, "`try_send` takes 1 argument".to_string());
+                            return -1;
+                        }
+                        let ae = p.children[lst + 0];
+                        let at = ir_lower_expr_move(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae);
+                        if st[IR_ST_ERR] == 1 {
+                            return -1;
+                        }
+                        let mut sargs: Vec<i32> = Vec::new();
+                        sargs.push(bt);
+                        sargs.push(at);
+                        let t = ir_call_runtime(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_channel_try_send", &sargs);
+                        st[IR_ST_EXPR_TY] = ir_ty_bool(&mut *irt);
+                        return t;
+                    }
+                    if name == "try_recv" {
+                        if llen != 0 {
+                            ir_err(&mut *st, &mut *errs, format!("`try_recv` takes 0 arguments, got {}", llen));
+                            return -1;
+                        }
+                        let t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_channel_try_recv", bt);
+                        let inner = ir_ty_a(&*irt, bty);
+                        st[IR_ST_EXPR_TY] = ir_ty_option(&mut *irt, inner);
+                        return t;
+                    }
+                    // v4.0: `Condvar` — `wait` releases the
+                    // mutex and re-locks it before returning
+                    // the guard; `notify_one` / `notify_all`
+                    // wake one / all waiters.
+                    if name == "wait" {
+                        if llen != 1 {
+                            ir_err(&mut *st, &mut *errs, format!("`wait` takes 1 argument, got {}", llen));
+                            return -1;
+                        }
+                        let ae = p.children[lst + 0];
+                        let gt = ir_lower_expr_move(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae);
+                        if st[IR_ST_ERR] == 1 {
+                            return -1;
+                        }
+                        let gty = st[IR_ST_EXPR_TY];
+                        if ir_ty_kind(&*irt, gty) != IR_TY_GUARD {
+                            let gs = ir_ty_to_string(&*irt, &*irch, &*iss, gty);
+                            ir_err(&mut *st, &mut *errs, format!("`Condvar::wait` expects a `MutexGuard`, found `{}`", gs));
+                            return -1;
+                        }
+                        let mut wargs: Vec<i32> = Vec::new();
+                        wargs.push(bt);
+                        wargs.push(gt);
+                        let t = ir_call_runtime(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_condvar_wait", &wargs);
+                        st[IR_ST_EXPR_TY] = gty;
+                        return t;
+                    }
+                    if name == "notify_one" || name == "notify_all" {
+                        if llen != 0 {
+                            ir_err(&mut *st, &mut *errs, format!("`{}` takes 0 arguments, got {}", name, llen));
+                            return -1;
+                        }
+                        let mut rt = "ferra_condvar_notify_one";
+                        if name == "notify_all" {
+                            rt = "ferra_condvar_notify_all";
+                        }
+                        let t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, rt, bt);
+                        let _ = t;
+                        st[IR_ST_EXPR_TY] = ir_ty_unit(&mut *irt);
+                        return ir_const_val(&mut *st, &mut *ins, 0);
+                    }
+                    // v3.2 (B4): `std::net` — `accept` on a
+                    // listener, `read_up_to` / `write_all` /
+                    // `write_all_str` on a stream. The receiver
+                    // is only borrowed: a listener stays usable
+                    // after `accept()`, a stream after
+                    // `read_up_to` / `write_all`.
+                    if name == "accept" {
+                        if llen != 0 {
+                            ir_err(&mut *st, &mut *errs, format!("`accept` takes 0 arguments, got {}", llen));
+                            return -1;
+                        }
+                        let t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_net_tcp_accept", bt);
+                        let stream = ir_ty_tcp_stream(&mut *irt);
+                        let err = ir_ty_string(&mut *irt);
+                        st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, stream, err);
+                        return t;
+                    }
+                    if name == "read_up_to" {
+                        if llen != 1 {
+                            ir_err(&mut *st, &mut *errs, format!("`read_up_to` takes 1 argument, got {}", llen));
+                            return -1;
+                        }
+                        let ae = p.children[lst + 0];
+                        let at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae);
+                        if st[IR_ST_ERR] == 1 {
+                            return -1;
+                        }
+                        let mut sargs: Vec<i32> = Vec::new();
+                        sargs.push(bt);
+                        sargs.push(at);
+                        let t = ir_call_runtime(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_net_tcp_read", &sargs);
+                        let int_ty = ir_ty_int(&mut *irt);
+                        let vec = ir_ty_vec(&mut *irt, int_ty);
+                        let err = ir_ty_string(&mut *irt);
+                        st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, vec, err);
+                        return t;
+                    }
+                    if name == "write_all" {
+                        if llen != 1 {
+                            ir_err(&mut *st, &mut *errs, format!("`write_all` takes 1 argument, got {}", llen));
+                            return -1;
+                        }
+                        let ae = p.children[lst + 0];
+                        let mut ndata: Vec<i32> = Vec::new();
+                        ir_lower_net_data_arg(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae, &mut ndata);
+                        if st[IR_ST_ERR] == 1 {
+                            return -1;
+                        }
+                        let data = ndata[0];
+                        let len = ndata[1];
+                        let slice_box = ndata[2];
+                        let mut sargs: Vec<i32> = Vec::new();
+                        sargs.push(bt);
+                        sargs.push(data);
+                        sargs.push(len);
+                        let t = ir_call_runtime(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_net_tcp_write_all", &sargs);
+                        // Drop a fresh slice box, if any (the
+                        // B2 fix — see `ir_lower_net_data_arg`).
+                        // The helper returns a `Result` box, it
+                        // never aborts, so straight-line code
+                        // after the `Call` always executes.
+                        if slice_box >= 0 {
+                            let int_ty = ir_ty_int(&mut *irt);
+                            let slice_ty = ir_ty_slice(&mut *irt, int_ty);
+                            ir_emit_drop_value(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, slice_box, slice_ty);
+                        }
+                        let unit = ir_ty_unit(&mut *irt);
+                        let err = ir_ty_string(&mut *irt);
+                        st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, unit, err);
+                        return t;
+                    }
+                    if name == "write_all_str" {
+                        if llen != 1 {
+                            ir_err(&mut *st, &mut *errs, format!("`write_all_str` takes 1 argument, got {}", llen));
+                            return -1;
+                        }
+                        let ae = p.children[lst + 0];
+                        let at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae);
+                        if st[IR_ST_ERR] == 1 {
+                            return -1;
+                        }
+                        let aty = st[IR_ST_EXPR_TY];
+                        let ak = ir_ty_kind(&*irt, aty);
+                        if ak != IR_TY_STR && ak != IR_TY_STRING {
+                            let as_s = ir_ty_to_string(&*irt, &*irch, &*iss, aty);
+                            ir_err(&mut *st, &mut *errs, format!("`write_all_str` expects `&str` or `String`, found `{}`", as_s));
+                            return -1;
+                        }
+                        let mut sargs: Vec<i32> = Vec::new();
+                        sargs.push(bt);
+                        sargs.push(at);
+                        let t = ir_call_runtime(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_net_tcp_write_str", &sargs);
+                        let unit = ir_ty_unit(&mut *irt);
+                        let err = ir_ty_string(&mut *irt);
+                        st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, unit, err);
+                        return t;
+                    }
+                    if name == "load" {
+                        if llen != 0 {
+                            ir_err(&mut *st, &mut *errs, format!("`load` takes 0 arguments, got {}", llen));
+                            return -1;
+                        }
+                        let t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_atomic_load", bt);
+                        if bk0 == IR_TY_ATOMIC_BOOL {
+                            st[IR_ST_EXPR_TY] = ir_ty_bool(&mut *irt);
+                        } else {
+                            st[IR_ST_EXPR_TY] = ir_ty_int(&mut *irt);
+                        }
+                        return t;
+                    }
+                    if name == "store" {
+                        if llen != 1 {
+                            ir_err(&mut *st, &mut *errs, "`store` takes 1 argument".to_string());
+                            return -1;
+                        }
+                        let ae = p.children[lst + 0];
+                        let at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae);
+                        if st[IR_ST_ERR] == 1 {
+                            return -1;
+                        }
+                        let aty = st[IR_ST_EXPR_TY];
+                        let ak = ir_ty_kind(&*irt, aty);
+                        let want_bool = bk0 == IR_TY_ATOMIC_BOOL;
+                        if (want_bool && ak != IR_TY_BOOL) || (!want_bool && ak != IR_TY_INT) {
+                            let bs = ir_ty_to_string(&*irt, &*irch, &*iss, bty);
+                            let as_s = ir_ty_to_string(&*irt, &*irch, &*iss, aty);
+                            ir_err(&mut *st, &mut *errs, format!("`store` on `{}` expects a value of the atomic's payload type, found `{}`", bs, as_s));
+                            return -1;
+                        }
+                        let mut sargs: Vec<i32> = Vec::new();
+                        sargs.push(bt);
+                        sargs.push(at);
+                        ir_emit_call(&mut *ins, &mut *ich, &mut *cnames, -1, "ferra_atomic_store", &sargs);
+                        st[IR_ST_EXPR_TY] = ir_ty_unit(&mut *irt);
+                        return ir_const_val(&mut *st, &mut *ins, 0);
+                    }
+                    if name == "compare_exchange" {
+                        if llen != 2 {
+                            ir_err(&mut *st, &mut *errs, format!("`compare_exchange` takes 2 arguments, got {}", llen));
+                            return -1;
+                        }
+                        let e0 = p.children[lst + 0];
+                        let et = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, e0);
+                        if st[IR_ST_ERR] == 1 {
+                            return -1;
+                        }
+                        let ety = st[IR_ST_EXPR_TY];
+                        let e1 = p.children[lst + 1];
+                        let dt = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, e1);
+                        if st[IR_ST_ERR] == 1 {
+                            return -1;
+                        }
+                        let dty = st[IR_ST_EXPR_TY];
+                        let ek = ir_ty_kind(&*irt, ety);
+                        let dk = ir_ty_kind(&*irt, dty);
+                        let want_bool = bk0 == IR_TY_ATOMIC_BOOL;
+                        if (want_bool && (ek != IR_TY_BOOL || dk != IR_TY_BOOL)) || (!want_bool && (ek != IR_TY_INT || dk != IR_TY_INT)) {
+                            let bs = ir_ty_to_string(&*irt, &*irch, &*iss, bty);
+                            let es = ir_ty_to_string(&*irt, &*irch, &*iss, ety);
+                            let ds = ir_ty_to_string(&*irt, &*irch, &*iss, dty);
+                            ir_err(&mut *st, &mut *errs, format!("`compare_exchange` on `{}` expects two values of the atomic's payload type, found `{}` and `{}`", bs, es, ds));
+                            return -1;
+                        }
+                        let t = ir_call_runtime_3(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_atomic_compare_exchange", bt, et, dt);
+                        st[IR_ST_EXPR_TY] = ir_ty_bool(&mut *irt);
                         return t;
                     }
                     // `clone` on a `Sender<T>`.
@@ -7276,6 +8430,44 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, ir_ty117, ir_ty118);
         return t;
     }
+    // v3.4 (docs/design/V3.4.md §7): `std::fs::remove_file(path)`
+    // calls the `ferra_remove_file` helper (SYS_unlinkat),
+    // returning a `Result<(), String>` box.
+    if name == "std::fs::remove_file" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes 1 argument, got {}", name, llen));
+            return -1;
+        }
+        let a0 = p.children[lst + 0];
+        let t0 = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, a0);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_remove_file", t0);
+        let ir_ty_rmf1 = ir_ty_unit(&mut *irt);
+        let ir_ty_rmf2 = ir_ty_string(&mut *irt);
+        st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, ir_ty_rmf1, ir_ty_rmf2);
+        return t;
+    }
+    // v3.4 (docs/design/V3.4.md §7): `std::fs::remove_dir(path)`
+    // calls the `ferra_remove_dir` helper (SYS_rmdir),
+    // returning a `Result<(), String>` box.
+    if name == "std::fs::remove_dir" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes 1 argument, got {}", name, llen));
+            return -1;
+        }
+        let a0 = p.children[lst + 0];
+        let t0 = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, a0);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_remove_dir", t0);
+        let ir_ty_rmd1 = ir_ty_unit(&mut *irt);
+        let ir_ty_rmd2 = ir_ty_string(&mut *irt);
+        st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, ir_ty_rmd1, ir_ty_rmd2);
+        return t;
+    }
     // v2.0 port (P0): `std::fs::read_dir(path)` calls the
     // `ferra_read_dir` helper, returning a
     // `Result<Vec<String>, String>` box.
@@ -7485,6 +8677,308 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         st[IR_ST_EXPR_TY] = tty;
         return dest;
     }
+    // v3.2: `std::thread::scope(f, &x)` — spawn the thread
+    // function `f` with the borrow's pointer as its one
+    // argument, then join at once and return the join's
+    // value (mirrors Rust `lower_call`). The borrow is
+    // lowered with the thread function's parameter type as
+    // the expected type, so `&v` yields a `&Vec<T>` pointer
+    // when the parameter is one.
+    if name == "std::thread::scope" {
+        if llen != 2 {
+            ir_err(&mut *st, &mut *errs, format!("`std::thread::scope` takes 2 arguments, got {}", llen));
+            return -1;
+        }
+        let arg0 = p.children[lst + 0];
+        if ast_kind(&p.nodes, arg0) != AST_EXPR_IDENT {
+            ir_err(&mut *st, &mut *errs, "`std::thread::scope` expects a function name as its first argument".to_string());
+            return -1;
+        }
+        let fname = program_node_text(p, arg0);
+        // The second argument must be a borrow of a named
+        // place (a local, a parameter, or a field of one) —
+        // never a borrow of a call result or other temporary.
+        let arg1 = p.children[lst + 1];
+        let mut arg1_ok = false;
+        if ast_kind(&p.nodes, arg1) == AST_EXPR_UNARY {
+            let inner = ast_a(&p.nodes, arg1);
+            let ik = ast_kind(&p.nodes, inner);
+            if ik == AST_EXPR_IDENT || ik == AST_EXPR_FIELD || ik == AST_EXPR_INDEX {
+                arg1_ok = true;
+            }
+        }
+        if !arg1_ok {
+            ir_err(&mut *st, &mut *errs, "`std::thread::scope` expects a borrowed argument: pass `&x` or `&mut x`".to_string());
+            return -1;
+        }
+        let fi = ir_fn_lookup(&*fnames, &fname);
+        if fi < 0 {
+            ir_err(&mut *st, &mut *errs, format!("internal error: thread function `{}` has no signature", fname));
+            return -1;
+        }
+        // `fn_meta` slot 6 is the params length in i32s —
+        // one (name, type) pair per parameter.
+        let pcount = fmeta[fi * 9 + 6] / 2;
+        if pcount != 1 {
+            ir_err(&mut *st, &mut *errs, format!("thread function `{}` takes 1 argument, got {}", fname, pcount));
+            return -1;
+        }
+        let pty = ir_fn_param_ty(&*fmeta, &*fch, fi, 0);
+        let ret_ty = ir_fn_ret_ty(&*fmeta, fi);
+        let at = ir_with_expected(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg1, IR_CTX_READ, pty);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let ft = ir_fresh_temp(&mut *st);
+        let nidx = ir_ss_intern(&mut *cnames, &fname);
+        ir_emit(&mut *ins, IR_FNADDR, ft, nidx, -1, -1, -1);
+        let handle = ir_call_runtime_2(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_thread_spawn", ft, at);
+        let dest = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_thread_join", handle);
+        st[IR_ST_EXPR_TY] = ret_ty;
+        return dest;
+    }
+    // v3.2: atomics — one `ferra_atomic_new` call. The
+    // payload type is validated here: `bool` for
+    // `AtomicBool`, an integer for `AtomicI32` /
+    // `AtomicUsize` (any width — the doc's own example
+    // passes the literal `0` to both).
+    if name == "std::sync::atomic::AtomicBool::new" || name == "std::sync::atomic::AtomicI32::new" || name == "std::sync::atomic::AtomicUsize::new" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes 1 argument, got {}", name, llen));
+            return -1;
+        }
+        let ae = p.children[lst + 0];
+        let at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let aty = st[IR_ST_EXPR_TY];
+        let ak = ir_ty_kind(&*irt, aty);
+        let mut atomic_ty = -1;
+        if name == "std::sync::atomic::AtomicBool::new" {
+            if ak != IR_TY_BOOL {
+                let ts = ir_ty_to_string(&*irt, &*irch, &*iss, aty);
+                ir_err(&mut *st, &mut *errs, format!("`AtomicBool::new` expects a `bool`, found `{}`", ts));
+                return -1;
+            }
+            atomic_ty = ir_ty_atomic_bool(&mut *irt);
+        } else if name == "std::sync::atomic::AtomicI32::new" {
+            if ak != IR_TY_INT {
+                let ts = ir_ty_to_string(&*irt, &*irch, &*iss, aty);
+                ir_err(&mut *st, &mut *errs, format!("`AtomicI32::new` expects an integer, found `{}`", ts));
+                return -1;
+            }
+            atomic_ty = ir_ty_atomic_i32(&mut *irt);
+        } else {
+            if ak != IR_TY_INT {
+                let ts = ir_ty_to_string(&*irt, &*irch, &*iss, aty);
+                ir_err(&mut *st, &mut *errs, format!("`AtomicUsize::new` expects an integer, found `{}`", ts));
+                return -1;
+            }
+            atomic_ty = ir_ty_atomic_usize(&mut *irt);
+        }
+        let dest = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_atomic_new", at);
+        st[IR_ST_EXPR_TY] = atomic_ty;
+        return dest;
+    }
+    // v3.2: `std::thread::sleep(ms)` / `yield_now()` —
+    // one helper call each (`ferra_thread_sleep` /
+    // `ferra_thread_yield`); `sleep` takes an `i32` count
+    // of milliseconds.
+    if name == "std::thread::sleep" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, format!("`std::thread::sleep` takes 1 argument, got {}", llen));
+            return -1;
+        }
+        let ae = p.children[lst + 0];
+        let at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let aty = st[IR_ST_EXPR_TY];
+        if ir_ty_kind(&*irt, aty) != IR_TY_INT {
+            let ts = ir_ty_to_string(&*irt, &*irch, &*iss, aty);
+            ir_err(&mut *st, &mut *errs, format!("`std::thread::sleep` expects an integer, found `{}`", ts));
+            return -1;
+        }
+        let mut sargs: Vec<i32> = Vec::new();
+        sargs.push(at);
+        ir_emit_call(&mut *ins, &mut *ich, &mut *cnames, -1, "ferra_thread_sleep", &sargs);
+        st[IR_ST_EXPR_TY] = ir_ty_unit(&mut *irt);
+        return ir_const_val(&mut *st, &mut *ins, 0);
+    }
+    if name == "std::thread::yield_now" {
+        if llen != 0 {
+            ir_err(&mut *st, &mut *errs, format!("`std::thread::yield_now` takes 0 arguments, got {}", llen));
+            return -1;
+        }
+        let mut noargs: Vec<i32> = Vec::new();
+        ir_emit_call(&mut *ins, &mut *ich, &mut *cnames, -1, "ferra_thread_yield", &noargs);
+        st[IR_ST_EXPR_TY] = ir_ty_unit(&mut *irt);
+        return ir_const_val(&mut *st, &mut *ins, 0);
+    }
+    // v3.2: `std::sync::mpsc::unbounded_channel()` — the
+    // `channel()` shape with no capacity argument and the
+    // `ferra_channel_new_unbounded` helper (a 72-byte
+    // header, `cap = -1`, no ring buffer).
+    if name == "std::sync::mpsc::unbounded_channel" {
+        if llen != 0 {
+            ir_err(&mut *st, &mut *errs, format!("`std::sync::mpsc::unbounded_channel` takes 0 arguments, got {}", llen));
+            return -1;
+        }
+        let mut payload = ir_ty_int(&mut *irt);
+        let exp = st[IR_ST_EXPECTED];
+        if exp >= 0 && ir_ty_kind(&*irt, exp) == IR_TY_TUPLE && ir_ty_nfields(&*irt, exp) == 2 {
+            let first = ir_ty_field(&*irt, &*irch, exp, 0);
+            if ir_ty_kind(&*irt, first) == IR_TY_SENDER {
+                payload = ir_ty_a(&*irt, first);
+            }
+        }
+        let box_t = ir_call_runtime_0(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_channel_new_unbounded");
+        let snd = ir_ty_sender(&mut *irt, payload);
+        let rcv = ir_ty_receiver(&mut *irt, payload);
+        let mut elems: Vec<i32> = Vec::new();
+        elems.push(snd);
+        elems.push(rcv);
+        let tty = ir_ty_tuple(&mut *irt, &mut *irch, &elems);
+        let dest = ir_alloc_for_ty(&mut *st, &*irt, &*irch, tty);
+        ir_emit_copy(&mut *ins, dest, box_t);
+        ir_emit_copy(&mut *ins, dest + 1, box_t);
+        st[IR_ST_EXPR_TY] = tty;
+        return dest;
+    }
+    // v3.2: `std::sync::mpsc::select(&rx1, &rx2)` — the
+    // helper returns the ready receiver's index (0/1); the
+    // IR then `try_recv`s the chosen receiver and builds
+    // the `(i32, Option<T>)` tuple. Each borrow lowers to
+    // a pointer to the receiver's slot, so the box pointer
+    // is loaded out of it first. `T` comes from the first
+    // receiver's type; the type checker already enforced
+    // that both receivers share it.
+    if name == "std::sync::mpsc::select" {
+        if llen != 2 {
+            ir_err(&mut *st, &mut *errs, format!("`std::sync::mpsc::select` takes 2 arguments, got {}", llen));
+            return -1;
+        }
+        let mut box0 = -1;
+        let mut box1 = -1;
+        let mut payload = ir_ty_int(&mut *irt);
+        let mut i = 0;
+        while i < 2 {
+            let ae = p.children[lst + i];
+            let at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae);
+            if st[IR_ST_ERR] == 1 {
+                return -1;
+            }
+            let aty = st[IR_ST_EXPR_TY];
+            if ir_ty_kind(&*irt, aty) != IR_TY_PTR {
+                ir_err(&mut *st, &mut *errs, "`std::sync::mpsc::select` expects borrowed receivers (`&rx1`, `&rx2`)".to_string());
+                return -1;
+            }
+            let inner_ty = ir_ty_a(&*irt, aty);
+            if ir_ty_kind(&*irt, inner_ty) != IR_TY_RECEIVER {
+                ir_err(&mut *st, &mut *errs, "`std::sync::mpsc::select` expects borrowed receivers (`&rx1`, `&rx2`)".to_string());
+                return -1;
+            }
+            if i == 0 {
+                payload = ir_ty_a(&*irt, inner_ty);
+            }
+            let b = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_LOAD, b, at, -1, -1, -1);
+            if i == 0 {
+                box0 = b;
+            } else {
+                box1 = b;
+            }
+            i = i + 1;
+        }
+        let idx = ir_call_runtime_2(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_channel_select2", box0, box1);
+        let opt_ty = ir_ty_option(&mut *irt, payload);
+        let mut elems: Vec<i32> = Vec::new();
+        elems.push(ir_ty_int(&mut *irt));
+        elems.push(opt_ty);
+        let tty = ir_ty_tuple(&mut *irt, &mut *irch, &elems);
+        let dest = ir_alloc_for_ty(&mut *st, &*irt, &*irch, tty);
+        ir_emit_copy(&mut *ins, dest, idx);
+        let first_label = ir_fresh_label(&mut *st);
+        let done_label = ir_fresh_label(&mut *st);
+        let zero = ir_const_val(&mut *st, &mut *ins, 0);
+        let is_first = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_BIN, is_first, IR_BIN_EQ, idx, zero, -1);
+        ir_emit(&mut *ins, IR_JUMPIF, -1, first_label, is_first, -1, -1);
+        let opt2 = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_channel_try_recv", box1);
+        ir_emit_copy(&mut *ins, dest + 1, opt2);
+        ir_emit(&mut *ins, IR_JUMP, -1, done_label, -1, -1, -1);
+        ir_emit(&mut *ins, IR_LABEL, -1, first_label, -1, -1, -1);
+        let opt1 = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_channel_try_recv", box0);
+        ir_emit_copy(&mut *ins, dest + 1, opt1);
+        ir_emit(&mut *ins, IR_LABEL, -1, done_label, -1, -1, -1);
+        st[IR_ST_EXPR_TY] = tty;
+        return dest;
+    }
+    // v3.2 (B4): `std::net` — `String::from_utf8` moves a
+    // `Vec<u8>` in; `ferra_string_from_utf8` validates it
+    // and repacks it into a `String` (or `Err("invalid
+    // utf-8")`).
+    if name == "String::from_utf8" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, format!("`String::from_utf8` takes 1 argument, got {}", llen));
+            return -1;
+        }
+        let a0 = p.children[lst + 0];
+        let t0 = ir_lower_expr_move(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, a0);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let t0y = st[IR_ST_EXPR_TY];
+        // Split out of the `if` condition: the one-line form
+        // with the nested `ir_ty_a` call is not idempotent
+        // under `ferra fmt` (it rewraps differently on the
+        // second pass).
+        let t0k = ir_ty_kind(&*irt, t0y);
+        let t0a = ir_ty_a(&*irt, t0y);
+        let t0ak = ir_ty_kind(&*irt, t0a);
+        if t0k != IR_TY_VEC || t0ak != IR_TY_INT {
+            let ts = ir_ty_to_string(&*irt, &*irch, &*iss, t0y);
+            ir_err(&mut *st, &mut *errs, format!("`String::from_utf8` expects `Vec<u8>`, found `{}`", ts));
+            return -1;
+        }
+        let t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_string_from_utf8", t0);
+        let str_ty = ir_ty_string(&mut *irt);
+        let err_ty = ir_ty_string(&mut *irt);
+        st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, str_ty, err_ty);
+        return t;
+    }
+    // v3.2 (B4): `std::net` — `TcpListener::bind(addr)` /
+    // `TcpStream::connect(addr)`, one `&str` address,
+    // returning a `Result` with the fixed §1.4 messages.
+    // `UdpSocket::bind` is NOT ported yet (see
+    // docs/self-hosting/PORT-V3.2.md), so it has no arm
+    // here and fails as an unknown function.
+    if name == "std::net::TcpListener::bind" || name == "std::net::TcpStream::connect" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes 1 argument, got {}", name, llen));
+            return -1;
+        }
+        let a0 = p.children[lst + 0];
+        let t0 = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, a0);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let t0y = st[IR_ST_EXPR_TY];
+        let tk = ir_ty_kind(&*irt, t0y);
+        if tk != IR_TY_STR && tk != IR_TY_STRING {
+            let ts = ir_ty_to_string(&*irt, &*irch, &*iss, t0y);
+            ir_err(&mut *st, &mut *errs, format!("`{}` expects `&str`, found `{}`", name, ts));
+            return -1;
+        }
+        let helper = if name == "std::net::TcpListener::bind" { "ferra_net_tcp_bind" } else { "ferra_net_tcp_connect" };
+        let t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, helper, t0);
+        let handle = if name == "std::net::TcpListener::bind" { ir_ty_tcp_listener(&mut *irt) } else { ir_ty_tcp_stream(&mut *irt) };
+        let err = ir_ty_string(&mut *irt);
+        st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, handle, err);
+        return t;
+    }
     // Bare `Some` / `Ok` / `Err` / `None` constructors.
     if name == "Some" || name == "Ok" || name == "Err" || name == "None" {
         return ir_lower_some_ok_err(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, lst, llen, &name);
@@ -7492,6 +8986,76 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
     // Enum variant constructor `Enum::Variant(args)`.
     if ir_is_enum_variant_call(p, info, &name) {
         return ir_lower_enum_new(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, e, lst, llen, &name);
+    }
+    // v4.0: async functions — the call spawns the body on
+    // a thread via its trampoline and returns a
+    // `Future<T>` (mirrors Rust `lower_call`). The body
+    // signature lives under `__async_body_{name}`.
+    if program_async_fn_body(p, &name) >= 0 {
+        let body_name = format!("__async_body_{}", name);
+        let bi = ir_fn_lookup(&*fnames, &body_name);
+        if bi < 0 {
+            ir_err(&mut *st, &mut *errs, format!("internal error: missing signature for `{}`", body_name));
+            return -1;
+        }
+        let pcount = fmeta[bi * 9 + 6] / 2;
+        if llen != pcount {
+            ir_err(&mut *st, &mut *errs, format!("internal error: wrong argument count for async fn `{}` reached codegen", name));
+            return -1;
+        }
+        let mut param_tys: Vec<i32> = Vec::new();
+        let mut pi = 0;
+        while pi < pcount {
+            param_tys.push(ir_fn_param_ty(&*fmeta, &*fch, bi, pi));
+            pi += 1;
+        }
+        let ret_ty = ir_fn_ret_ty(&*fmeta, bi);
+        let tramp_name = format!("__async_tramp_{}", name);
+        return ir_lower_async_call(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, lst, llen, &param_tys, ret_ty, &tramp_name);
+    }
+    // v4.0: `std::future::block_on(fut)` joins the future
+    // and returns its inner type.
+    if name == "std::future::block_on" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, format!("`std::future::block_on` takes 1 argument, got {}", llen));
+            return -1;
+        }
+        let ae = p.children[lst + 0];
+        let ft = ir_lower_expr_move(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let fty = st[IR_ST_EXPR_TY];
+        if ir_ty_kind(&*irt, fty) != IR_TY_FUTURE {
+            let fs = ir_ty_to_string(&*irt, &*irch, &*iss, fty);
+            ir_err(&mut *st, &mut *errs, format!("internal error: `std::future::block_on` on a value of type `{}` reached codegen; the type checker should have rejected this", fs));
+            return -1;
+        }
+        let inner = ir_ty_a(&*irt, fty);
+        let t = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_thread_join", ft);
+        st[IR_ST_EXPR_TY] = inner;
+        return t;
+    }
+    // v4.0: `std::future::sleep(ms)` is an async call to
+    // the synthesized `__ferra_future_sleep_body` (mirrors
+    // Rust `lower_call`).
+    if name == "std::future::sleep" {
+        let int_ty = ir_ty_int(&mut *irt);
+        let mut ptys: Vec<i32> = Vec::new();
+        ptys.push(int_ty);
+        let unit = ir_ty_unit(&mut *irt);
+        return ir_lower_async_call(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, lst, llen, &ptys, unit, "__async_tramp_future_sleep");
+    }
+    // v4.0: `Condvar::new()` allocates the condition
+    // variable box.
+    if name == "std::sync::Condvar::new" || name == "Condvar::new" {
+        if llen != 0 {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes 0 arguments, got {}", name, llen));
+            return -1;
+        }
+        let t = ir_call_runtime_0(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_condvar_new");
+        st[IR_ST_EXPR_TY] = ir_ty_condvar(&mut *irt);
+        return t;
     }
     // A generic function call.
     if ir_gen_lookup(&*gnames, &name) >= 0 {
@@ -7536,7 +9100,8 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
     let mut call_args: Vec<i32> = Vec::new();
     let mut k = 0;
     while k < arg_temps.len() {
-        let ct = ir_call_arg_temp(&mut *st, &mut *ins, arg_temps[k], arg_tys[k], &*irt, &*irch);
+        let ct0 = ir_maybe_coerce_to_dyn(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, arg_temps[k], arg_tys[k], ir_fn_param_ty(&*fmeta, &*fch, fi, k));
+        let ct = ir_call_arg_temp(&mut *st, &mut *ins, ct0, st[IR_ST_EXPR_TY], &*irt, &*irch);
         call_args.push(ct);
         k += 1;
     }
@@ -8638,13 +10203,24 @@ pub fn ir_lower_generic_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>,
         subst_tys.push(found);
         u += 1;
     }
+    // v4.0: associated-type entries (`"T::Item"`) for the
+    // substitution, so parameter and return types
+    // mentioning them resolve (mirrors Rust
+    // `lower_generic_call_temps`). The entries are appended
+    // to `sub_names`/`sub_tys`, so the computations below
+    // use the extended substitution instead of the bare
+    // `(tps, subst_tys)` pairs.
+    ir_add_assoc_subst(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, groot, &tps, &mut sub_names, &mut sub_tys);
+    if st[IR_ST_ERR] == 1 {
+        return -1;
+    }
     // Substituted parameter types, for the mono name and the
     // registered signature.
     let mut mono_param_tys: Vec<i32> = Vec::new();
     let mut j2 = 0;
     while j2 * 2 < params_len {
         let ty_node = p.children[params_start + j2 * 2 + 1];
-        let mt = ir_ast_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, ty_node, &tps, &subst_tys);
+        let mt = ir_ast_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, ty_node, &sub_names, &sub_tys);
         if st[IR_ST_ERR] == 1 {
             return -1;
         }
@@ -8662,9 +10238,22 @@ pub fn ir_lower_generic_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>,
     let ret_node = ast_a(&p.nodes, groot);
     let mut ret_ty = ir_ty_unit(&mut *irt);
     if ret_node >= 0 {
-        ret_ty = ir_ast_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, ret_node, &tps, &subst_tys);
-        if st[IR_ST_ERR] == 1 {
-            return -1;
+        // v4.0: `-> impl Trait` on a generic function (see
+        // `ir_register_mono` for the same rule at drain
+        // time).
+        if ast_kind(&p.nodes, ret_node) == AST_TYPE_IMPL_TRAIT {
+            let tr = program_node_text(p, ret_node);
+            let conc = tc_info_impl_trait_concrete(info, name);
+            if conc < 0 {
+                ir_err(&mut *st, &mut *errs, format!("internal error: generic fn `{}` returns `impl {}` but the type checker recorded no concrete type for it", name, tr));
+                return -1;
+            }
+            ret_ty = ir_ty_from_tc(info, &mut *irt, &mut *irch, &mut *iss, conc, &sub_names, &sub_tys);
+        } else {
+            ret_ty = ir_ast_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, ret_node, &sub_names, &sub_tys);
+            if st[IR_ST_ERR] == 1 {
+                return -1;
+            }
         }
     }
     // Queue the monomorphisation on first use (dedup against
@@ -8699,7 +10288,8 @@ pub fn ir_lower_generic_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>,
     let mut call_args: Vec<i32> = Vec::new();
     let mut k = 0;
     while k < arg_temps.len() {
-        let ct = ir_call_arg_temp(&mut *st, &mut *ins, arg_temps[k], arg_tys[k], &*irt, &*irch);
+        let ct0 = ir_maybe_coerce_to_dyn(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, arg_temps[k], arg_tys[k], mono_param_tys[k]);
+        let ct = ir_call_arg_temp(&mut *st, &mut *ins, ct0, st[IR_ST_EXPR_TY], &*irt, &*irch);
         call_args.push(ct);
         k += 1;
     }
@@ -9411,7 +11001,12 @@ pub fn ir_lower_fail(errs: &Vec<String>, file: &str, line: i32, col: i32) -> IrL
     let iss: Vec<String> = Vec::new();
     let strs: Vec<String> = Vec::new();
     let asm_strs: Vec<String> = Vec::new();
-    let prog = ir_program_new(fn_names, fn_meta, fnch, fn_strs, ins, ich, call_names, irt, irch, iss, strs, asm_strs);
+    let dyn_vt_traits: Vec<String> = Vec::new();
+    let dyn_vt_mangles: Vec<String> = Vec::new();
+    let dyn_vt_kinds: Vec<i32> = Vec::new();
+    let dyn_vt_fns: Vec<String> = Vec::new();
+    let dyn_vt_fns_meta: Vec<i32> = Vec::new();
+    let prog = ir_program_new(fn_names, fn_meta, fnch, fn_strs, ins, ich, call_names, irt, irch, iss, strs, asm_strs, dyn_vt_traits, dyn_vt_mangles, dyn_vt_kinds, dyn_vt_fns, dyn_vt_fns_meta);
     let mut msg = "lowering failed".to_string();
     if errs.len() > 0 {
         msg = format!("{}", errs[0]);
@@ -9427,9 +11022,23 @@ pub fn ir_register_fn(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: 
     let ret_node = ast_a(&p.nodes, fn_root);
     let mut ret_ty = ir_ty_unit(&mut *irt);
     if ret_node >= 0 {
-        ret_ty = ir_ast_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, ret_node, sname, sty);
-        if st[IR_ST_ERR] == 1 {
-            return -1;
+        // v4.0: `-> impl Trait` — the concrete type comes
+        // from the type checker's record, keyed by the
+        // function name (mirrors Rust `lower_with_opts`,
+        // which errors when no concrete type was recorded).
+        if ast_kind(&p.nodes, ret_node) == AST_TYPE_IMPL_TRAIT {
+            let tr = program_node_text(p, ret_node);
+            let conc = tc_info_impl_trait_concrete(info, &name);
+            if conc < 0 {
+                ir_err(&mut *st, &mut *errs, format!("internal error: `fn {}` returns `impl {}` but the type checker recorded no concrete type for it", name, tr));
+                return -1;
+            }
+            ret_ty = ir_ty_from_tc(info, &mut *irt, &mut *irch, &mut *iss, conc, sname, sty);
+        } else {
+            ret_ty = ir_ast_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, ret_node, sname, sty);
+            if st[IR_ST_ERR] == 1 {
+                return -1;
+            }
         }
     }
     let params_start = ast_lst(&p.nodes, fn_root);
@@ -9482,9 +11091,25 @@ pub fn ir_register_mono(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs
     let ret_node = ast_a(&p.nodes, groot);
     let mut ret_ty = ir_ty_unit(&mut *irt);
     if ret_node >= 0 {
-        ret_ty = ir_ast_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, ret_node, sub_names, sub_tys);
-        if st[IR_ST_ERR] == 1 {
-            return -1;
+        // v4.0: `-> impl Trait` on a generic function — the
+        // concrete type comes from the type checker's record,
+        // keyed by the GENERIC function's name (not the mono
+        // name), substituted with this instantiation's types
+        // (mirrors Rust `lower_generic_call_temps`).
+        if ast_kind(&p.nodes, ret_node) == AST_TYPE_IMPL_TRAIT {
+            let tr = program_node_text(p, ret_node);
+            let gname = program_node_text(p, groot);
+            let conc = tc_info_impl_trait_concrete(info, &gname);
+            if conc < 0 {
+                ir_err(&mut *st, &mut *errs, format!("internal error: generic fn `{}` returns `impl {}` but the type checker recorded no concrete type for it", gname, tr));
+                return -1;
+            }
+            ret_ty = ir_ty_from_tc(info, &mut *irt, &mut *irch, &mut *iss, conc, sub_names, sub_tys);
+        } else {
+            ret_ty = ir_ast_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, ret_node, sub_names, sub_tys);
+            if st[IR_ST_ERR] == 1 {
+                return -1;
+            }
         }
     }
     let params_start = ast_lst(&p.nodes, groot);
@@ -9535,6 +11160,308 @@ pub fn ir_lower(p: &Program, info: &ProgramInfo) -> IrLowerResult {
 // v3.1.0: lowering with options. When `freestanding` is 1,
 // `kernel_main` is a valid entry point and `main() -> i32`
 // is rejected (mirrors Rust `lower_with_opts`).
+// v4.0 (E4): register a synthesized function (a
+// trampoline, the sleep body, or a dyn drop fn) in the
+// fn tables, mirroring `ir_register_fn`'s meta layout:
+// `[ret, ret_ptr, ins_start, ins_len, ntemps,
+// params_start, params_len, ptemps_start, ptemps_len]`,
+// with `(name_idx, ty)` param pairs in `fch` followed by
+// one ptemp slot per parameter.
+pub fn ir_synth_register(fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, name: &str, ret_ty: i32, param_names: &Vec<String>, param_tys: &Vec<i32>) -> i32 {
+    let fi = fnames.len();
+    fnames.push(format!("{}", name));
+    fmeta.push(ret_ty);
+    fmeta.push(-1);
+    fmeta.push(-1);
+    fmeta.push(-1);
+    fmeta.push(-1);
+    let ps = fch.len();
+    fmeta.push(ps);
+    fmeta.push(param_tys.len() * 2);
+    let pts = fch.len() + param_tys.len() * 2;
+    fmeta.push(pts);
+    fmeta.push(param_tys.len());
+    let mut j = 0;
+    while j < param_tys.len() {
+        let nidx = fstrs.len();
+        fstrs.push(format!("{}", param_names[j]));
+        fch.push(nidx);
+        fch.push(param_tys[j]);
+        j += 1;
+    }
+    let mut k = 0;
+    while k < param_tys.len() {
+        fch.push(-1);
+        k += 1;
+    }
+    return fi;
+}
+
+// v4.0 (E4): begin a synthesized function body — reset
+// the per-function temp counter (labels are NOT reset,
+// like `ir_lower_fn`), record the return type, and
+// allocate one temp per parameter slot, writing the
+// temps into the ptemp slots. Returns the instruction
+// index where the body starts.
+pub fn ir_synth_begin(st: &mut Vec<i32>, ins: &Vec<i32>, irt: &Vec<i32>, irch: &Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fi: i32, param_tys: &Vec<i32>, ret_ty: i32) -> i32 {
+    st[IR_ST_LINE] = 1;
+    st[IR_ST_COL] = 1;
+    st[IR_ST_NTEMPS] = 0;
+    st[IR_ST_EXPECTED] = -1;
+    st[IR_ST_CTX] = IR_CTX_READ;
+    st[IR_ST_RET_TY] = ret_ty;
+    st[IR_ST_RET_PTR] = -1;
+    let base = fi * IR_FN_STRIDE;
+    let ptemps_start = fmeta[base + 7] + 0;
+    let mut pi = 0;
+    while pi < param_tys.len() {
+        let t = ir_alloc_for_ty(&mut *st, &*irt, &*irch, param_tys[pi]);
+        fch[ptemps_start + pi] = t + 0;
+        pi += 1;
+    }
+    return ir_ins_count(ins) + 0;
+}
+
+// v4.0 (E4): finish a synthesized function body — fill
+// in the meta row's instruction range and temp count
+// (mirrors `ir_lower_fn`'s epilogue).
+pub fn ir_synth_end(st: &mut Vec<i32>, ins: &Vec<i32>, fmeta: &mut Vec<i32>, fi: i32, ins_start: i32) {
+    let base = fi * IR_FN_STRIDE;
+    fmeta[base + 2] = ins_start + 0;
+    fmeta[base + 3] = ir_ins_count(ins) - ins_start + 0;
+    fmeta[base + 4] = st[IR_ST_NTEMPS] + 0;
+}
+
+// v4.0 (E4): synthesize the trampoline for an async body
+// — one `i64` args-box parameter; load each body
+// parameter from the box at `8*i`, free the box, call
+// the body, and return its value (mirrors Rust
+// `synth_async_tramp_for`).
+pub fn ir_synth_async_tramp_for(st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, cnames: &mut Vec<String>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, body_name: &str, tramp_name: &str) {
+    let bi = ir_fn_lookup(&*fnames, body_name);
+    if bi < 0 {
+        ir_err(&mut *st, &mut *errs, format!("internal error: missing signature for `{}`", body_name));
+        return;
+    }
+    let pcount = fmeta[bi * IR_FN_STRIDE + 6] / 2;
+    let mut param_tys: Vec<i32> = Vec::new();
+    let mut pi = 0;
+    while pi < pcount {
+        param_tys.push(ir_fn_param_ty(&*fmeta, &*fch, bi, pi));
+        pi += 1;
+    }
+    let ret_ty = ir_fn_ret_ty(&*fmeta, bi);
+    let int_ty = ir_ty_int(&mut *irt);
+    let mut tptys: Vec<i32> = Vec::new();
+    tptys.push(int_ty);
+    let mut tpns: Vec<String> = Vec::new();
+    tpns.push(String::from("__async_box"));
+    let fi = ir_synth_register(&mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, tramp_name, ret_ty, &tpns, &tptys);
+    let ins_start = ir_synth_begin(&mut *st, &*ins, &*irt, &*irch, &mut *fmeta, &mut *fch, fi, &tptys, ret_ty);
+    let pts = fmeta[fi * IR_FN_STRIDE + 7] + 0;
+    let box_temp = fch[pts + 0];
+    let mut call_args: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < pcount {
+        let dest = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_LOADOFF, dest, box_temp, i * 8, -1, -1);
+        call_args.push(dest);
+        i += 1;
+    }
+    let _ = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_free", box_temp);
+    let dest = ir_emit_call_with_ret(&mut *st, &mut *ins, &mut *ich, &mut *cnames, body_name, &call_args, ret_ty, &*irt, &*irch);
+    if ir_ty_kind(&*irt, ret_ty) == IR_TY_UNIT {
+        ir_emit_return(&mut *st, &mut *ins, -1, ret_ty, &*irt, &*irch);
+    } else {
+        ir_emit_return(&mut *st, &mut *ins, dest, ret_ty, &*irt, &*irch);
+    }
+    ir_synth_end(&mut *st, &*ins, &mut *fmeta, fi, ins_start);
+}
+
+// v4.0 (E4): synthesize `__ferra_future_sleep_body(ms:
+// i64)` — the body of `std::future::sleep`, which sleeps
+// via the thread runtime (mirrors Rust
+// `synth_future_sleep_body`).
+pub fn ir_synth_future_sleep_body(st: &mut Vec<i32>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, cnames: &mut Vec<String>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>) {
+    let unit = ir_ty_unit(&mut *irt);
+    let int_ty = ir_ty_int(&mut *irt);
+    let mut tptys: Vec<i32> = Vec::new();
+    tptys.push(int_ty);
+    let mut tpns: Vec<String> = Vec::new();
+    tpns.push(String::from("ms"));
+    let fi = ir_synth_register(&mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, "__ferra_future_sleep_body", unit, &tpns, &tptys);
+    let ins_start = ir_synth_begin(&mut *st, &*ins, &*irt, &*irch, &mut *fmeta, &mut *fch, fi, &tptys, unit);
+    let pts = fmeta[fi * IR_FN_STRIDE + 7] + 0;
+    let ms_temp = fch[pts + 0];
+    let _ = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_thread_sleep", ms_temp);
+    ir_emit_return(&mut *st, &mut *ins, -1, unit, &*irt, &*irch);
+    ir_synth_end(&mut *st, &*ins, &mut *fmeta, fi, ins_start);
+}
+
+// v4.0 (E4): synthesize `__dyn_drop_{mangle}(data:
+// Concrete)` — the vtable drop function for one concrete
+// type: the parameter is owned, so the body just drops
+// it (mirrors Rust `synth_dyn_drop`).
+pub fn ir_synth_dyn_drop(st: &mut Vec<i32>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, cnames: &mut Vec<String>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, concrete_ty: i32, mangle: &str) {
+    let unit = ir_ty_unit(&mut *irt);
+    let mut tptys: Vec<i32> = Vec::new();
+    tptys.push(concrete_ty);
+    let mut tpns: Vec<String> = Vec::new();
+    tpns.push(String::from("data"));
+    let drop_name = format!("__dyn_drop_{}", mangle);
+    let fi = ir_synth_register(&mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, &drop_name, unit, &tpns, &tptys);
+    let ins_start = ir_synth_begin(&mut *st, &*ins, &*irt, &*irch, &mut *fmeta, &mut *fch, fi, &tptys, unit);
+    let pts = fmeta[fi * IR_FN_STRIDE + 7] + 0;
+    let data_temp = fch[pts + 0];
+    ir_emit_drop_value(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, data_temp, concrete_ty);
+    ir_emit_return(&mut *st, &mut *ins, -1, unit, &*irt, &*irch);
+    ir_synth_end(&mut *st, &*ins, &mut *fmeta, fi, ins_start);
+}
+
+// v4.0 (E4): the end-of-lowering synthesis — trampolines
+// for the called async fns, the sleep body + trampoline
+// iff `sleep` was used, and the dyn drop fns + vtable
+// tables. The called async fns are found by scanning
+// `call_names` for `__async_tramp_` names (the
+// trampoline is only referenced when the async fn is
+// actually called); the vtables are recovered by scanning
+// the instructions for `IR_VTABLEADDR` rows. The order
+// is deterministic (program order / first-use order);
+// the Rust compiler sorts by name, but only
+// determinism matters here (the bootstrap gate is
+// stage-2 vs stage-3 byte identity).
+pub fn ir_synth_v40(p: &Program, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, cnames: &mut Vec<String>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, dyn_vt_traits: &mut Vec<String>, dyn_vt_mangles: &mut Vec<String>, dyn_vt_kinds: &mut Vec<i32>, dyn_vt_fns: &mut Vec<String>, dyn_vt_fns_meta: &mut Vec<i32>) {
+    // 1. Async trampolines, in program order over
+    // `p.async_fns`.
+    let mut ai = 0;
+    while ai * 2 < p.async_fns.len() {
+        let name_ss = p.async_fns[ai * 2];
+        let aname = format!("{}", p.strs[name_ss]);
+        let tramp = format!("__async_tramp_{}", aname);
+        let mut called = false;
+        let mut ci = 0;
+        while ci < cnames.len() {
+            if format!("{}", cnames[ci]) == tramp {
+                called = true;
+            }
+            ci += 1;
+        }
+        if called {
+            let body = format!("__async_body_{}", aname);
+            ir_synth_async_tramp_for(&mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *cnames, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, &body, &tramp);
+            if st[IR_ST_ERR] == 1 {
+                return;
+            }
+        }
+        ai += 1;
+    }
+    // 2. The sleep body + trampoline, iff `sleep` was used.
+    let mut sleep_used = false;
+    let mut ci2 = 0;
+    while ci2 < cnames.len() {
+        if format!("{}", cnames[ci2]) == "__async_tramp_future_sleep" {
+            sleep_used = true;
+        }
+        ci2 += 1;
+    }
+    if sleep_used {
+        ir_synth_future_sleep_body(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *cnames, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs);
+        if st[IR_ST_ERR] == 1 {
+            return;
+        }
+        ir_synth_async_tramp_for(&mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *cnames, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, "__ferra_future_sleep_body", "__async_tramp_future_sleep");
+        if st[IR_ST_ERR] == 1 {
+            return;
+        }
+    }
+    // 3. Vtables: scan the instructions for
+    // `IR_VTABLEADDR` rows (trait name in slot `a` =
+    // index into `call_names`, concrete IrTy in slot
+    // `b`), dedup by (trait, mangle).
+    let mut vt_traits: Vec<String> = Vec::new();
+    let mut vt_mangles: Vec<String> = Vec::new();
+    let mut vt_concrete: Vec<i32> = Vec::new();
+    let mut r = 0;
+    while r < ir_ins_count(&*ins) {
+        if ir_ins_kind(&*ins, r) == IR_VTABLEADDR {
+            let a = ir_ins_a(&*ins, r);
+            let b = ir_ins_b(&*ins, r);
+            let tr = format!("{}", cnames[a]);
+            let mg = ir_ty_mangle(&*irt, &*irch, &*iss, b);
+            let mut seen = false;
+            let mut v = 0;
+            while v < vt_traits.len() {
+                if vt_traits[v] == tr && vt_mangles[v] == mg {
+                    seen = true;
+                }
+                v += 1;
+            }
+            if !seen {
+                vt_traits.push(tr);
+                vt_mangles.push(mg);
+                vt_concrete.push(b);
+            }
+        }
+        r += 1;
+    }
+    // One `__dyn_drop_` fn per concrete type (dedup by
+    // mangle), and the vtable tables: fns are the drop fn
+    // first, then the trait's methods in declaration order.
+    let mut drop_mangles: Vec<String> = Vec::new();
+    let mut v = 0;
+    while v < vt_traits.len() {
+        let tr = format!("{}", vt_traits[v]);
+        let mg = format!("{}", vt_mangles[v]);
+        let conc = vt_concrete[v];
+        let mut kind = 0;
+        if ir_ty_kind(&*irt, conc) == IR_TY_STRING {
+            kind = 1;
+        }
+        let mut fns: Vec<String> = Vec::new();
+        let drop_name = format!("__dyn_drop_{}", mg);
+        fns.push(format!("{}", drop_name));
+        let titem = tc_trait_item(p, &tr);
+        if titem >= 0 {
+            let mstart = ast_lst(&p.nodes, titem);
+            let mlen = ast_llen(&p.nodes, titem);
+            let mut mi = 0;
+            while mi < mlen {
+                let mnode = p.children[mstart + mi];
+                let mname = program_node_text(p, mnode);
+                fns.push(expand_trait_method_fn_name(&tr, &mg, &mname));
+                mi += 1;
+            }
+        }
+        let mut seen_drop = false;
+        let mut d = 0;
+        while d < drop_mangles.len() {
+            if drop_mangles[d] == mg {
+                seen_drop = true;
+            }
+            d += 1;
+        }
+        if !seen_drop {
+            drop_mangles.push(format!("{}", mg));
+            ir_synth_dyn_drop(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, conc, &mg);
+            if st[IR_ST_ERR] == 1 {
+                return;
+            }
+        }
+        dyn_vt_traits.push(tr);
+        dyn_vt_mangles.push(mg);
+        dyn_vt_kinds.push(kind);
+        let fstart = dyn_vt_fns.len();
+        let mut fi2 = 0;
+        while fi2 < fns.len() {
+            dyn_vt_fns.push(format!("{}", fns[fi2]));
+            fi2 += 1;
+        }
+        dyn_vt_fns_meta.push(fstart);
+        dyn_vt_fns_meta.push(fns.len());
+        v += 1;
+    }
+}
+
 pub fn ir_lower_freestanding(p: &Program, info: &ProgramInfo, freestanding: i32) -> IrLowerResult {
     if !info.ok {
         let mut errs: Vec<String> = Vec::new();
@@ -9720,19 +11647,29 @@ pub fn ir_lower_freestanding(p: &Program, info: &ProgramInfo, freestanding: i32)
         // skips each parameter's bounds.
         let tp_start = ast_d(&prog.nodes, groot);
         let tp_len = ast_i0(&prog.nodes, groot);
+        let mut tps: Vec<String> = Vec::new();
         let mut sub_names: Vec<String> = Vec::new();
         let mut sub_tys: Vec<i32> = Vec::new();
         let mut t = 0;
         let mut tpos = tp_start;
         while t < tp_len {
             let tp_ss = prog.children[tpos];
-            sub_names.push(format!("{}", prog.strs[tp_ss]));
+            let tp_name = format!("{}", prog.strs[tp_ss]);
+            tps.push(format!("{}", tp_name));
+            sub_names.push(format!("{}", tp_name));
             sub_tys.push(mch[subst_start + t]);
             let nb = prog.children[tpos + 1];
             tpos += 2 + nb;
             t += 1;
         }
         let _ = subst_len;
+        // v4.0: associated-type entries (`"T::Item"`) for
+        // the substitution, re-derived here (the queue only
+        // carries the bare type-parameter values).
+        ir_add_assoc_subst(&prog, info, &mut st, &mut errs, &mut irt, &mut irch, &mut iss, groot, &tps, &mut sub_names, &mut sub_tys);
+        if st[IR_ST_ERR] == 1 {
+            return ir_lower_fail(&errs, &main_file, st[IR_ST_LINE], st[IR_ST_COL]);
+        }
         // Register the mono signature now (drain order).
         let fi = ir_register_mono(&prog, info, &mut st, &mut errs, &mut irt, &mut irch, &mut iss, &mut fmeta, &mut fch, &mut fnames, &mut fstrs, groot, &sub_names, &sub_tys, &qname);
         if st[IR_ST_ERR] == 1 {
@@ -9752,6 +11689,18 @@ pub fn ir_lower_freestanding(p: &Program, info: &ProgramInfo, freestanding: i32)
     // carries them inline in `IrInstr::Asm`).
     let mut asm_strs: Vec<String> = Vec::new();
     let strs = ir_split_asm_strs(&mut ins, &mut ich, strs, &mut asm_strs);
-    let prog_out = ir_program_new(fnames, fmeta, fch, fstrs, ins, ich, cnames, irt, irch, iss, strs, asm_strs);
+    // v4.0 (E4): synthesize the async trampolines, the
+    // sleep body, and the dyn drop functions, and build
+    // the `dyn Trait` vtable tables (see `ir_synth_v40`).
+    let mut dyn_vt_traits: Vec<String> = Vec::new();
+    let mut dyn_vt_mangles: Vec<String> = Vec::new();
+    let mut dyn_vt_kinds: Vec<i32> = Vec::new();
+    let mut dyn_vt_fns: Vec<String> = Vec::new();
+    let mut dyn_vt_fns_meta: Vec<i32> = Vec::new();
+    ir_synth_v40(&prog, &mut st, &mut errs, &mut ins, &mut ich, &mut irt, &mut irch, &mut iss, &mut cnames, &mut fmeta, &mut fch, &mut fnames, &mut fstrs, &mut dyn_vt_traits, &mut dyn_vt_mangles, &mut dyn_vt_kinds, &mut dyn_vt_fns, &mut dyn_vt_fns_meta);
+    if st[IR_ST_ERR] == 1 {
+        return ir_lower_fail(&errs, &main_file, st[IR_ST_LINE], st[IR_ST_COL]);
+    }
+    let prog_out = ir_program_new(fnames, fmeta, fch, fstrs, ins, ich, cnames, irt, irch, iss, strs, asm_strs, dyn_vt_traits, dyn_vt_mangles, dyn_vt_kinds, dyn_vt_fns, dyn_vt_fns_meta);
     return ir_lower_result_new(true, String::from(""), String::from(""), 0, 0, prog_out);
 }

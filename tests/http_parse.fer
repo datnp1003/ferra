@@ -74,10 +74,44 @@ fn main() {
         Ok(()) => println!("ok?!"),
         Err(e) => println!("{}", e),
     }
-    // Chunked transfer encoding is rejected.
-    let mut bad4 = http::empty_request();
-    let r4 = http::parse_request("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", &mut bad4);
+    // Chunked transfer encoding is decoded (v2): two chunks
+    // plus a trailer, which is skipped.
+    let mut chunked = http::empty_request();
+    let r4 = http::parse_request(
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=x\r\n ferra\r\n0\r\nX-Trailer: y\r\n\r\n",
+        &mut chunked,
+    );
     match r4 {
+        Ok(()) => println!("chunked body=[{}]", chunked.body),
+        Err(e) => println!("{}", e),
+    }
+    // Chunked + Content-Length together is ambiguous.
+    let mut bad4b = http::empty_request();
+    let r4b = http::parse_request(
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+        &mut bad4b,
+    );
+    match r4b {
+        Ok(()) => println!("ok?!"),
+        Err(e) => println!("{}", e),
+    }
+    // A bad chunk size is a bad request.
+    let mut bad4c = http::empty_request();
+    let r4c = http::parse_request(
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n",
+        &mut bad4c,
+    );
+    match r4c {
+        Ok(()) => println!("ok?!"),
+        Err(e) => println!("{}", e),
+    }
+    // A chunked body cut short is an incomplete body.
+    let mut bad4d = http::empty_request();
+    let r4d = http::parse_request(
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel",
+        &mut bad4d,
+    );
+    match r4d {
         Ok(()) => println!("ok?!"),
         Err(e) => println!("{}", e),
     }

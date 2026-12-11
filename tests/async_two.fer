@@ -1,0 +1,23 @@
+// v4.0: two futures created first, then both awaited;
+// the sum proves both ran.
+// Expected stdout: `42`.
+async fn one() -> i32 {
+    return 20;
+}
+
+async fn two() -> i32 {
+    return 22;
+}
+
+async fn sum_both() -> i32 {
+    let a = one();
+    let b = two();
+    let x = a.await;
+    let y = b.await;
+    return x + y;
+}
+
+fn main() {
+    let r = std::future::block_on(sum_both());
+    println!("{}", r);
+}

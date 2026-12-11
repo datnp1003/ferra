@@ -17,10 +17,78 @@
 // method-call sites.
 
 use crate::ast::{type_to_string, Item, Program};
-use crate::lexer::{lex, Token, TokenKind};
+use crate::lexer::{lex, lex_with_comments, Token, TokenKind};
 use crate::typecheck::{LocalInfo, MethodCallInfo, ProgramInfo};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+// ---------- semantic tokens (v4.1, §1.6) ----------
+//
+// Token type indices into the legend advertised by `initialize`
+// (standard LSP order). Modifier bits likewise.
+
+pub const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "namespace", "type", "class", "enum", "interface", "struct", "typeParameter",
+    "parameter", "variable", "property", "enumMember", "event", "function",
+    "method", "macro", "keyword", "modifier", "comment", "string", "number",
+    "regexp", "operator",
+];
+pub const SEMANTIC_TOKEN_MODIFIERS: &[&str] = &[
+    "declaration", "definition", "readonly", "static", "deprecated", "abstract",
+    "async", "modification", "documentation", "defaultLibrary",
+];
+
+pub const ST_NAMESPACE: i64 = 0;
+pub const ST_TYPE: i64 = 1;
+pub const ST_ENUM: i64 = 3;
+pub const ST_INTERFACE: i64 = 4;
+pub const ST_STRUCT: i64 = 5;
+pub const ST_PARAMETER: i64 = 7;
+pub const ST_VARIABLE: i64 = 8;
+pub const ST_PROPERTY: i64 = 9;
+pub const ST_ENUM_MEMBER: i64 = 10;
+pub const ST_FUNCTION: i64 = 12;
+pub const ST_METHOD: i64 = 13;
+pub const ST_MACRO: i64 = 14;
+pub const ST_KEYWORD: i64 = 15;
+pub const ST_COMMENT: i64 = 17;
+pub const ST_STRING: i64 = 18;
+pub const ST_NUMBER: i64 = 19;
+pub const ST_OPERATOR: i64 = 21;
+
+pub const STM_DECLARATION: i64 = 1;
+pub const STM_READONLY: i64 = 4;
+
+/// One semantic token: 1-based char line/col and char length;
+/// the LSP layer converts to 0-based UTF-16 deltas.
+#[derive(Debug, Clone)]
+pub struct SemanticToken {
+    pub line: usize,
+    pub col: usize,
+    pub len: usize,
+    pub ty: i64,
+    pub modifiers: i64,
+}
+
+/// One document symbol: LSP `SymbolKind` in `kind`, 1-based char
+/// line/col of the name token, char length of the name.
+#[derive(Debug, Clone)]
+pub struct DocSymbol {
+    pub name: String,
+    pub kind: i64,
+    pub line: usize,
+    pub col: usize,
+    pub len: usize,
+    pub children: Vec<DocSymbol>,
+}
+
+/// Signature help for one call site.
+#[derive(Debug, Clone)]
+pub struct SignatureInfo {
+    pub label: String,
+    pub params: Vec<String>,
+    pub active_param: usize,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolKind {
@@ -50,6 +118,19 @@ impl SymbolKind {
         }
     }
 
+    /// LSP `SymbolKind` for document / workspace symbols (§1.4).
+    pub fn lsp_symbol_kind(&self) -> i64 {
+        match self {
+            SymbolKind::Function => 12,
+            SymbolKind::Struct => 23,
+            SymbolKind::Enum => 10,
+            SymbolKind::Trait => 11,
+            SymbolKind::Const => 14,
+            SymbolKind::Method => 6,
+            SymbolKind::Local | SymbolKind::Param => 13,
+            SymbolKind::Module => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +212,17 @@ pub struct Resolution {
     pub def: Option<(PathBuf, usize, usize)>,
     /// Hover text, when one is known.
     pub detail: Option<String>,
+    /// Stable identity of the resolved thing (v4.1, docs/design/V4.1.md
+    /// §1.1): two tokens refer to the same thing iff their identities
+    /// are equal (both `Some` and equal). `sym:<file>:<line>:<col>`
+    /// for items/methods/modules, `local:<file>:<line>:<col>` for
+    /// bindings, `field:<Struct>:<field>` for field accesses,
+    /// `variant:<Enum>:<Variant>` for variants,
+    /// `builtin:<ReceiverTy>:<method>` for builtin methods,
+    /// `self:<file>:<impl line>` for `self`.
+    pub identity: Option<String>,
+    /// Kind of the resolved symbol, when it is an indexed one.
+    pub kind: Option<SymbolKind>,
 }
 
 /// One parsed file, as the index sees it.
@@ -148,6 +240,11 @@ pub struct Analysis {
     pub symbols: Vec<Symbol>,
     pub locals: Vec<LocalSym>,
     pub method_calls: Vec<MethodCallInfo>,
+    /// Struct field definitions `(struct, field, file, line, col)`
+    /// (v4.1): fields are not symbols, but references and rename
+    /// need to resolve the definition token of a field, so their
+    /// positions are recorded while the index is built.
+    pub field_defs: Vec<(String, String, PathBuf, usize, usize)>,
     files: HashMap<PathBuf, FileInfo>,
     /// Normalized package name -> original package name
     /// (`text_utils` -> `text-utils`), from the program.
@@ -240,20 +337,29 @@ impl Analysis {
                     col >= t.col && col < t.col + len
                 })
         })?;
+        self.resolve_token(file, &tokens, idx)
+    }
+
+    /// Resolve the identifier token at `tokens[idx]` — the inner
+    /// form of `resolve_at`, for callers that already lexed the
+    /// file (references, semantic tokens, signature help scan one
+    /// lex per file, not one per token).
+    pub fn resolve_token(&self, file: &Path, tokens: &[Token], idx: usize) -> Option<Resolution> {
         let name = match &tokens[idx].kind {
             TokenKind::Ident(n) => n.clone(),
             _ => return None,
         };
+        let line = tokens[idx].line;
         let prev = if idx > 0 { Some(&tokens[idx - 1].kind) } else { None };
         let next = tokens.get(idx + 1).map(|t| &t.kind);
 
         // `recv.method` / `recv.field`
         if matches!(prev, Some(TokenKind::Dot)) {
-            return self.resolve_dot(file, text, line, &tokens, idx, &name);
+            return self.resolve_dot(file, tokens, idx, &name);
         }
         // `pkg::item`, `mod::item`, `Enum::Variant`
         if matches!(prev, Some(TokenKind::ColonColon)) {
-            return self.resolve_qualified(file, &tokens, idx, &name);
+            return self.resolve_qualified(file, tokens, idx, &name);
         }
         // A path prefix (`pkg::...`, `mod::...`): the module, if
         // it names one; otherwise nothing.
@@ -268,9 +374,48 @@ impl Analysis {
                     symbol: Some(sym),
                     def: s.target_file.as_ref().map(|f| (f.clone(), 1, 1)),
                     detail: Some(s.detail_for(&self.file_package(file))),
+                    identity: Some(format!("mod:{}:{}", s.file.display(), s.name)),
+                    kind: Some(SymbolKind::Module),
                 });
             }
             return None;
+        }
+        // A struct field definition (`x: i32` in `struct Point`):
+        // the field itself is the symbol here, so references and
+        // rename work from the definition site too (§1.2).
+        if let Some((struct_name, field_name)) = self.field_def_at(file, line, tokens[idx].col) {
+            return Some(Resolution {
+                symbol: None,
+                def: Some((file.to_path_buf(), line, tokens[idx].col)),
+                detail: Some(format!("{struct_name}.{field_name}")),
+                identity: Some(format!("field:{struct_name}:{field_name}")),
+                kind: None,
+            });
+        }
+        // A field name in a struct literal (`Point { x: 1 }`): the
+        // identifier before the literal's `{` names the struct.
+        if matches!(next, Some(TokenKind::Colon)) {
+            if let Some(struct_name) = struct_literal_name(tokens, idx) {
+                if let Some(sym) = self
+                    .symbols
+                    .iter()
+                    .find(|s| s.kind == SymbolKind::Struct && s.name == struct_name)
+                {
+                    let def = self
+                        .field_defs
+                        .iter()
+                        .find(|(st, f, _, _, _)| *st == struct_name && f == &name)
+                        .map(|(_, _, f, l, c)| (f.clone(), *l, *c))
+                        .unwrap_or_else(|| (sym.file.clone(), sym.line, sym.col));
+                    return Some(Resolution {
+                        symbol: None,
+                        def: Some(def),
+                        detail: Some(format!("{struct_name}.{name}")),
+                        identity: Some(format!("field:{struct_name}:{name}")),
+                        kind: None,
+                    });
+                }
+            }
         }
         // `self` — the enclosing impl's receiver type.
         if name == "self" {
@@ -279,6 +424,8 @@ impl Analysis {
                     symbol: None,
                     def: Some((file.to_path_buf(), l, c)),
                     detail: Some(target),
+                    identity: Some(format!("self:{}:{l}", file.display())),
+                    kind: None,
                 });
             }
             return None;
@@ -289,6 +436,13 @@ impl Analysis {
                 symbol: None,
                 def: Some((file.to_path_buf(), local.line, local.col)),
                 detail: Some(local.detail.clone()),
+                identity: Some(format!(
+                    "local:{}:{}:{}",
+                    file.display(),
+                    local.line,
+                    local.col
+                )),
+                kind: Some(local.kind()),
             });
         }
         // A top-level item by bare name (same file first, then
@@ -299,6 +453,8 @@ impl Analysis {
                 symbol: Some(sym),
                 def: Some((s.file.clone(), s.line, s.col)),
                 detail: Some(s.detail_for(&self.file_package(file))),
+                identity: Some(format!("sym:{}:{}:{}", s.file.display(), s.line, s.col)),
+                kind: Some(s.kind),
             });
         }
         // An enum variant used bare.
@@ -312,6 +468,8 @@ impl Analysis {
                 symbol: Some(sym),
                 def: Some((s.file.clone(), s.line, s.col)),
                 detail: Some(s.detail_for(&self.file_package(file))),
+                identity: Some(format!("variant:{}:{}", s.name, name)),
+                kind: Some(SymbolKind::Enum),
             });
         }
         None
@@ -388,6 +546,8 @@ impl Analysis {
                 symbol: Some(sym),
                 def: Some((s.file.clone(), s.line, s.col)),
                 detail: Some(s.detail_for(&self.file_package(file))),
+                identity: Some(format!("sym:{}:{}:{}", s.file.display(), s.line, s.col)),
+                kind: Some(s.kind),
             });
         }
         // `mod::item` — a module path inside the current package.
@@ -402,6 +562,8 @@ impl Analysis {
                     symbol: Some(sym),
                     def: Some((s.file.clone(), s.line, s.col)),
                     detail: Some(s.detail_for(&self.file_package(file))),
+                    identity: Some(format!("sym:{}:{}:{}", s.file.display(), s.line, s.col)),
+                    kind: Some(s.kind),
                 });
             }
             // `Enum::Variant` — the enum itself.
@@ -413,6 +575,8 @@ impl Analysis {
                     symbol: Some(sym),
                     def: Some((s.file.clone(), s.line, s.col)),
                     detail: Some(s.detail_for(&self.file_package(file))),
+                    identity: Some(format!("variant:{}:{}", s.name, last)),
+                    kind: Some(SymbolKind::Enum),
                 });
             }
         }
@@ -422,12 +586,11 @@ impl Analysis {
     fn resolve_dot(
         &self,
         file: &Path,
-        _text: &str,
-        line: usize,
         tokens: &[Token],
         idx: usize,
         name: &str,
     ) -> Option<Resolution> {
+        let line = tokens[idx].line;
         // Is this a call (`recv.method(...)`) or a field access?
         let is_call = matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(TokenKind::LParen));
         let receiver_ty = self.receiver_type(file, line, tokens, idx, name)?;
@@ -444,6 +607,8 @@ impl Analysis {
                     symbol: Some(sym),
                     def: Some((s.file.clone(), s.line, s.col)),
                     detail: Some(s.detail_for(&self.file_package(file))),
+                    identity: Some(format!("sym:{}:{}:{}", s.file.display(), s.line, s.col)),
+                    kind: Some(SymbolKind::Method),
                 });
             }
             // A builtin method: hover shows the signature, but
@@ -453,6 +618,8 @@ impl Analysis {
                     symbol: None,
                     def: None,
                     detail: Some(detail),
+                    identity: Some(format!("builtin:{}:{}", self.source_ty(&receiver_ty), name)),
+                    kind: None,
                 });
             }
             return None;
@@ -467,6 +634,8 @@ impl Analysis {
                     symbol: Some(sym),
                     def: Some((s.file.clone(), s.line, s.col)),
                     detail: Some(format!("{}.{}: {}", s.name, name, fty)),
+                    identity: Some(format!("field:{}:{}", s.name, name)),
+                    kind: None,
                 });
             }
         }
@@ -614,6 +783,426 @@ impl Analysis {
         self.pkg_names.get(normalized).map(|s| s.as_str())
     }
 
+    /// The current text of a file in the index, if it is one.
+    pub fn file_text(&self, file: &Path) -> Option<&str> {
+        self.files.get(file).map(|f| f.text.as_str())
+    }
+
+    /// The `(struct, field)` defined at this exact token, if the
+    /// token is a struct field definition.
+    pub fn field_def_at(&self, file: &Path, line: usize, col: usize) -> Option<(String, String)> {
+        self.field_defs
+            .iter()
+            .find(|(_, _, f, l, c)| f == file && *l == line && *c == col)
+            .map(|(s, f, _, _, _)| (s.clone(), f.clone()))
+    }
+
+    // ---------- references / rename (v4.1, §1.2-1.3) ----------
+
+    /// Every use of the symbol under the cursor, as
+    /// `(file, line, col, len)` (1-based line/col, char length),
+    /// in file order then source order — the definition site
+    /// included, unless `include_decl` is false. The cursor must
+    /// resolve to a symbol; otherwise the result is empty.
+    pub fn references_of(
+        &self,
+        file: &Path,
+        text: &str,
+        line: usize,
+        col: usize,
+        include_decl: bool,
+    ) -> Vec<(PathBuf, usize, usize, usize)> {
+        let Some(target) = self.resolve_at(file, text, line, col) else {
+            return Vec::new();
+        };
+        let Some(identity) = target.identity.clone() else {
+            return Vec::new();
+        };
+        let def_loc = target.def.clone();
+        let mut out: Vec<(PathBuf, usize, usize, usize)> = Vec::new();
+        let mut files: Vec<PathBuf> = self.files.keys().cloned().collect();
+        files.sort();
+        for f in &files {
+            let Some(ftext) = self.file_text(f) else {
+                continue;
+            };
+            let Ok(tokens) = lex(ftext) else {
+                continue;
+            };
+            for (i, tok) in tokens.iter().enumerate() {
+                let TokenKind::Ident(name) = &tok.kind else {
+                    continue;
+                };
+                let Some(res) = self.resolve_token(f, &tokens, i) else {
+                    continue;
+                };
+                if res.identity.as_deref() == Some(identity.as_str()) {
+                    let len = name.chars().count();
+                    out.push((f.clone(), tok.line, tok.col, len));
+                }
+            }
+        }
+        if !include_decl {
+            if let Some((df, dl, dc)) = def_loc {
+                out.retain(|(f, l, c, _)| !(f == &df && *l == dl && *c == dc));
+            }
+        }
+        out
+    }
+
+    // ---------- document / workspace symbols (v4.1, §1.4-1.5) ----------
+
+    /// Document symbols for one file: top-level items defined in
+    /// it, in source order, with struct fields / enum variants /
+    /// function locals as children.
+    pub fn document_symbols(&self, file: &Path) -> Vec<DocSymbol> {
+        let mut items: Vec<&Symbol> = self
+            .symbols
+            .iter()
+            .filter(|s| s.file == file)
+            .collect();
+        items.sort_by_key(|s| (s.line, s.col));
+        let mut out: Vec<DocSymbol> = Vec::new();
+        for s in items {
+            let mut children: Vec<DocSymbol> = Vec::new();
+            match s.kind {
+                SymbolKind::Struct => {
+                    let mut fields: Vec<&(String, String, PathBuf, usize, usize)> = self
+                        .field_defs
+                        .iter()
+                        .filter(|(st, _, f, _, _)| *st == s.name && f == file)
+                        .collect();
+                    fields.sort_by_key(|(_, _, _, l, c)| (*l, *c));
+                    for (_, fname, _, fline, fcol) in fields {
+                        children.push(DocSymbol {
+                            name: fname.clone(),
+                            kind: 8,
+                            line: *fline,
+                            col: *fcol,
+                            len: fname.chars().count(),
+                            children: vec![],
+                        });
+                    }
+                }
+                SymbolKind::Enum => {
+                    let text = self.file_text(file).unwrap_or("");
+                    for variant in &s.variants {
+                        if let Some((vline, vcol)) =
+                            enum_variant_token(text, s.line, variant)
+                        {
+                            children.push(DocSymbol {
+                                name: variant.clone(),
+                                kind: 22,
+                                line: vline,
+                                col: vcol,
+                                len: variant.chars().count(),
+                                children: vec![],
+                            });
+                        }
+                    }
+                }
+                SymbolKind::Function | SymbolKind::Method => {
+                    let mut locals: Vec<&LocalSym> = self
+                        .locals
+                        .iter()
+                        .filter(|l| {
+                            l.info.file.as_deref() == Some(file) && l.info.fn_line == s.line
+                        })
+                        .collect();
+                    locals.sort_by_key(|l| (l.line, l.col));
+                    for l in locals {
+                        children.push(DocSymbol {
+                            name: l.info.name.clone(),
+                            kind: 13,
+                            line: l.line,
+                            col: l.col,
+                            len: l.info.name.chars().count(),
+                            children: vec![],
+                        });
+                    }
+                }
+                _ => {}
+            }
+            out.push(DocSymbol {
+                name: s.name.clone(),
+                kind: s.kind.lsp_symbol_kind(),
+                line: s.line,
+                col: s.col,
+                len: s.name.chars().count(),
+                children,
+            });
+        }
+        out
+    }
+
+    /// Workspace symbols matching `query` (case-insensitive
+    /// substring of the bare name), top-level items only, capped
+    /// at 100, in file then source order.
+    pub fn workspace_symbols(&self, query: &str) -> Vec<&Symbol> {
+        let q = query.to_lowercase();
+        let mut out: Vec<&Symbol> = self
+            .symbols
+            .iter()
+            .filter(|s| {
+                !matches!(s.kind, SymbolKind::Local | SymbolKind::Param)
+                    && (q.is_empty() || s.name.to_lowercase().contains(&q))
+            })
+            .collect();
+        out.sort_by_key(|s| (s.file.clone(), s.line, s.col));
+        out.truncate(100);
+        out
+    }
+
+    // ---------- semantic tokens (v4.1, §1.6) ----------
+
+    /// Semantic tokens for one open document: `(line, col, len,
+    /// token type, modifiers)` with 1-based char line/col, in
+    /// source order. The caller converts to LSP's 0-based UTF-16
+    /// delta encoding.
+    pub fn semantic_tokens(&self, file: &Path, text: &str) -> Vec<SemanticToken> {
+        let Ok(tokens) = lex_with_comments(text) else {
+            return Vec::new();
+        };
+        let mut out: Vec<SemanticToken> = Vec::new();
+        for (i, tok) in tokens.iter().enumerate() {
+            match &tok.kind {
+                TokenKind::Eof => {}
+                TokenKind::LineComment(t) => {
+                    out.push(SemanticToken {
+                        line: tok.line,
+                        col: tok.col,
+                        len: 2 + t.chars().count(),
+                        ty: ST_COMMENT,
+                        modifiers: 0,
+                    });
+                }
+                TokenKind::BlockComment(t) => {
+                    // A multi-line comment is one token per line:
+                    // LSP tokens never span lines.
+                    let newlines = t.matches('\n').count();
+                    let mut line = tok.line;
+                    let mut first = true;
+                    for (n, segment) in t.split('\n').enumerate() {
+                        let len = if first {
+                            2 + segment.chars().count()
+                        } else if n == newlines {
+                            segment.chars().count() + 2
+                        } else {
+                            segment.chars().count()
+                        };
+                        out.push(SemanticToken {
+                            line,
+                            col: if first { tok.col } else { 1 },
+                            len,
+                            ty: ST_COMMENT,
+                            modifiers: 0,
+                        });
+                        line += 1;
+                        first = false;
+                    }
+                }
+                TokenKind::Int(_) | TokenKind::Float(_) => {
+                    out.push(SemanticToken {
+                        line: tok.line,
+                        col: tok.col,
+                        len: token_len(&tok.kind),
+                        ty: ST_NUMBER,
+                        modifiers: 0,
+                    });
+                }
+                TokenKind::Str(s) => {
+                    // The token holds the decoded string; its
+                    // source length is the raw literal, recovered
+                    // from the line text.
+                    out.push(SemanticToken {
+                        line: tok.line,
+                        col: tok.col,
+                        len: str_literal_len(text, tok.line, tok.col, s),
+                        ty: ST_STRING,
+                        modifiers: 0,
+                    });
+                }
+                TokenKind::Char(_) => {
+                    out.push(SemanticToken {
+                        line: tok.line,
+                        col: tok.col,
+                        len: token_len(&tok.kind),
+                        ty: ST_STRING,
+                        modifiers: 0,
+                    });
+                }
+                TokenKind::Ident(name) => {
+                    let (ty, modifiers) = self.classify_ident(file, &tokens, i, name);
+                    out.push(SemanticToken {
+                        line: tok.line,
+                        col: tok.col,
+                        len: name.chars().count(),
+                        ty,
+                        modifiers,
+                    });
+                }
+                k if is_keyword_kind(k) => {
+                    out.push(SemanticToken {
+                        line: tok.line,
+                        col: tok.col,
+                        len: token_len(k),
+                        ty: ST_KEYWORD,
+                        modifiers: 0,
+                    });
+                }
+                TokenKind::Not => {
+                    // `!` after an identifier is a macro bang
+                    // (`println!`); otherwise it is the not operator.
+                    let ty = if i > 0 && matches!(tokens[i - 1].kind, TokenKind::Ident(_)) {
+                        ST_MACRO
+                    } else {
+                        ST_OPERATOR
+                    };
+                    out.push(SemanticToken {
+                        line: tok.line,
+                        col: tok.col,
+                        len: 1,
+                        ty,
+                        modifiers: 0,
+                    });
+                }
+                k if is_operator_kind(k) => {
+                    out.push(SemanticToken {
+                        line: tok.line,
+                        col: tok.col,
+                        len: token_len(k),
+                        ty: ST_OPERATOR,
+                        modifiers: 0,
+                    });
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The semantic token type + modifiers for one identifier
+    /// token, from the same resolution hover uses.
+    fn classify_ident(&self, file: &Path, tokens: &[Token], idx: usize, name: &str) -> (i64, i64) {
+        let mut modifiers = 0i64;
+        if let Some(res) = self.resolve_token(file, tokens, idx) {
+            if let Some((df, dl, dc)) = &res.def {
+                if df == file && *dl == tokens[idx].line && *dc == tokens[idx].col {
+                    modifiers |= STM_DECLARATION;
+                }
+            }
+            if let Some(id) = &res.identity {
+                if id.starts_with("field:") {
+                    return (ST_PROPERTY, modifiers);
+                }
+                if id.starts_with("variant:") {
+                    return (ST_ENUM_MEMBER, modifiers);
+                }
+                if id.starts_with("builtin:") {
+                    return (ST_METHOD, modifiers);
+                }
+                if id.starts_with("mod:") {
+                    return (ST_NAMESPACE, modifiers);
+                }
+            }
+            if let Some(kind) = res.kind {
+                return (
+                    match kind {
+                        SymbolKind::Function => ST_FUNCTION,
+                        SymbolKind::Method => ST_METHOD,
+                        SymbolKind::Struct => ST_STRUCT,
+                        SymbolKind::Enum => ST_ENUM,
+                        SymbolKind::Trait => ST_INTERFACE,
+                        SymbolKind::Const => ST_VARIABLE,
+                        SymbolKind::Local => ST_VARIABLE,
+                        SymbolKind::Param => ST_PARAMETER,
+                        SymbolKind::Module => ST_NAMESPACE,
+                    },
+                    if kind == SymbolKind::Const {
+                        modifiers | STM_READONLY
+                    } else {
+                        modifiers
+                    },
+                );
+            }
+            return (ST_VARIABLE, modifiers);
+        }
+        // Unresolved: a macro name (`foo!`), a builtin type
+        // (`Vec`, `String`, `i32`), a call callee, or a plain
+        // unknown identifier.
+        let next = tokens.get(idx + 1).map(|t| &t.kind);
+        if matches!(next, Some(TokenKind::Not)) {
+            return (ST_MACRO, modifiers);
+        }
+        if is_builtin_type(name) {
+            return (ST_TYPE, modifiers);
+        }
+        if matches!(next, Some(TokenKind::LParen)) {
+            return (ST_FUNCTION, modifiers);
+        }
+        (ST_VARIABLE, modifiers)
+    }
+
+    // ---------- signature help (v4.1, §1.10) ----------
+
+    /// Signature help for the innermost unclosed call at the
+    /// cursor: `(label, parameter labels, active parameter)`.
+    /// `None` when the cursor is not inside a call, or the callee
+    /// does not resolve.
+    pub fn signature_at(&self, file: &Path, text: &str, line: usize, col: usize) -> Option<SignatureInfo> {
+        let (pline, pcol) = innermost_open_paren(text, line, col)?;
+        let tokens = lex(text).ok()?;
+        let open_idx = tokens
+            .iter()
+            .position(|t| t.line == pline && t.col == pcol && t.kind == TokenKind::LParen)?;
+        // The callee name is the identifier just before the `(`.
+        let mut name_idx = open_idx.checked_sub(1)?;
+        while matches!(
+            tokens[name_idx].kind,
+            TokenKind::LineComment(_) | TokenKind::BlockComment(_)
+        ) {
+            name_idx = name_idx.checked_sub(1)?;
+        }
+        let TokenKind::Ident(_) = &tokens[name_idx].kind else {
+            return None;
+        };
+        let label = match self.resolve_at(
+            file,
+            text,
+            tokens[name_idx].line,
+            tokens[name_idx].col,
+        ) {
+            Some(res) => res.detail?,
+            None => {
+                // A builtin associated function (`String::from`,
+                // `Vec::new`, ...) has no index entry; its
+                // signature comes from the checker-side table.
+                let path = qualified_path_before(&tokens, name_idx);
+                assoc_fn_detail(&path)?
+            }
+        };
+        let params = split_signature_params(&label);
+        // The active parameter is the number of top-level commas
+        // between the call's `(` and the cursor.
+        let mut active = 0usize;
+        let mut depth = 0i32;
+        for tok in tokens.iter().skip(open_idx + 1) {
+            if tok.line > line || (tok.line == line && tok.col >= col) {
+                break;
+            }
+            match tok.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => depth -= 1,
+                TokenKind::Comma if depth == 0 => active += 1,
+                _ => {}
+            }
+        }
+        Some(SignatureInfo {
+            label,
+            params,
+            active_param: active,
+        })
+    }
 }
 
 /// The source name of an item: the last segment of its
@@ -818,7 +1407,7 @@ pub fn build_analysis(
                     fields: vec![],
                 });
             }
-            Item::Trait { name, methods, line } => {
+            Item::Trait { name, methods, line, .. } => {
                 let v = vis(name);
                 let file = file_of(name, &first_file);
                 let src = source_name(prog, name);
@@ -877,7 +1466,7 @@ pub fn build_analysis(
                     });
                 }
             }
-            Item::Impl { target, trait_name, methods, line } => {
+            Item::Impl { target, trait_name, methods, line, .. } => {
                 // The merged program's impl target is the
                 // rewritten (mangled) type in project mode
                 // (`__ferra__app__Point`); the method symbol's
@@ -997,10 +1586,24 @@ pub fn build_analysis(
     for call in &mut method_calls {
         call.receiver_ty = source_ty_of(prog, &call.receiver_ty);
     }
+    // Struct field definitions, by a token scan of each struct's
+    // declaring block (§1.2).
+    let mut field_defs: Vec<(String, String, PathBuf, usize, usize)> = Vec::new();
+    for s in &symbols {
+        if s.kind != SymbolKind::Struct {
+            continue;
+        }
+        if let Some(fi) = files.get(&s.file) {
+            for (fname, fline, fcol) in struct_field_defs(&fi.text, s.line) {
+                field_defs.push((s.name.clone(), fname, s.file.clone(), fline, fcol));
+            }
+        }
+    }
     Analysis {
         symbols,
         locals,
         method_calls,
+        field_defs,
         files,
         pkg_names: prog.package_names.clone(),
         display_names: prog.display_names.clone(),
@@ -1126,6 +1729,109 @@ fn render_params(params: &[crate::ast::Param]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The struct named by the identifier before the `{` that opens
+/// the brace group containing the token at `idx` — the struct of
+/// a struct literal (`Point { x: 1 }`). `None` when the token is
+/// not inside a struct literal.
+fn struct_literal_name(tokens: &[Token], idx: usize) -> Option<String> {
+    let mut depth = 0i32;
+    let mut j = idx;
+    while j > 0 {
+        j -= 1;
+        match &tokens[j].kind {
+            TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => depth += 1,
+            TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => {
+                if depth == 0 {
+                    if tokens[j].kind != TokenKind::LBrace {
+                        return None;
+                    }
+                    let mut k = j;
+                    while k > 0 {
+                        k -= 1;
+                        match &tokens[k].kind {
+                            TokenKind::Ident(n) => return Some(n.clone()),
+                            TokenKind::LineComment(_) | TokenKind::BlockComment(_) => continue,
+                            _ => return None,
+                        }
+                    }
+                    return None;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Field definitions of the struct declared at `struct_line`:
+/// `(field name, line, col)` for each `name:` at the top level of
+/// the struct's `{...}` block. Comments are skipped, so a comment
+/// before the first field does not hide it.
+fn struct_field_defs(text: &str, struct_line: usize) -> Vec<(String, usize, usize)> {
+    let Ok(tokens) = lex(text) else {
+        return Vec::new();
+    };
+    let Some(open) = tokens
+        .iter()
+        .position(|t| t.line >= struct_line && t.kind == TokenKind::LBrace)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut i = open + 1;
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
+            TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => {
+                depth -= 1;
+                if depth < 0 {
+                    break;
+                }
+            }
+            TokenKind::Ident(name) if depth == 0 => {
+                if let Some(TokenKind::Colon) = tokens.get(i + 1).map(|t| &t.kind) {
+                    out.push((name.clone(), tokens[i].line, tokens[i].col));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The definition token of one enum variant: the `Ident(variant)`
+/// at the top level of the enum's `{...}` block.
+fn enum_variant_token(text: &str, enum_line: usize, variant: &str) -> Option<(usize, usize)> {
+    let Ok(tokens) = lex(text) else {
+        return None;
+    };
+    let open = tokens
+        .iter()
+        .position(|t| t.line >= enum_line && t.kind == TokenKind::LBrace)?;
+    let mut depth = 0i32;
+    let mut i = open + 1;
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
+            TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            TokenKind::Ident(name) if depth == 0 && name == variant => {
+                return Some((tokens[i].line, tokens[i].col));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The (line, col) of the name token of an item: scan the file's
@@ -1419,6 +2125,399 @@ pub fn builtin_method_detail(receiver_ty: &str, method: &str) -> Option<String> 
 fn generic_arg(ty: &str, n: usize) -> Option<String> {
     let inner = ty.split('<').nth(1)?.trim_end_matches('>').trim();
     inner.split(',').nth(n).map(|s| s.trim().to_string())
+}
+
+/// The source length (in chars) of a token kind with fixed
+/// spelling, for semantic tokens. Identifiers, strings and
+/// comments are measured by the caller.
+fn token_len(k: &TokenKind) -> usize {
+    match k {
+        TokenKind::Int(s) | TokenKind::Float(s) => s.chars().count(),
+        TokenKind::Char(c) => {
+            // `'x'` is 3 chars; an escape like `'\n'` is 4.
+            if *c == '\'' || *c == '\\' {
+                4
+            } else {
+                3
+            }
+        }
+        TokenKind::KwFn => 2,
+        TokenKind::KwLet | TokenKind::KwMut | TokenKind::KwFor => 3,
+        TokenKind::KwMod => 3,
+        TokenKind::KwIf | TokenKind::KwAs => 2,
+        TokenKind::KwIn => 2,
+        TokenKind::KwConst | TokenKind::KwWhile | TokenKind::KwBreak | TokenKind::KwTrait
+        | TokenKind::KwImpl => 5,
+        TokenKind::KwStruct => 6,
+        TokenKind::KwEnum | TokenKind::KwElse | TokenKind::KwLoop | TokenKind::KwTrue
+        | TokenKind::KwFalse => 4,
+        TokenKind::KwMatch => 5,
+        TokenKind::KwContinue => 8,
+        TokenKind::KwReturn => 6,
+        TokenKind::KwUnsafe => 6,
+        TokenKind::KwPub => 3,
+        TokenKind::Plus
+        | TokenKind::Minus
+        | TokenKind::Star
+        | TokenKind::Slash
+        | TokenKind::Percent
+        | TokenKind::Eq
+        | TokenKind::Lt
+        | TokenKind::Gt
+        | TokenKind::Not
+        | TokenKind::Amp
+        | TokenKind::Pipe
+        | TokenKind::Caret
+        | TokenKind::Question
+        | TokenKind::Comma
+        | TokenKind::Semi
+        | TokenKind::Colon
+        | TokenKind::Dot => 1,
+        TokenKind::PlusEq
+        | TokenKind::MinusEq
+        | TokenKind::StarEq
+        | TokenKind::SlashEq
+        | TokenKind::PercentEq
+        | TokenKind::EqEq
+        | TokenKind::NotEq
+        | TokenKind::LtEq
+        | TokenKind::GtEq
+        | TokenKind::AndAnd
+        | TokenKind::OrOr
+        | TokenKind::Shl
+        | TokenKind::Shr
+        | TokenKind::DotDot
+        | TokenKind::Arrow
+        | TokenKind::FatArrow
+        | TokenKind::ColonColon => 2,
+        TokenKind::LParen
+        | TokenKind::RParen
+        | TokenKind::LBracket
+        | TokenKind::RBracket
+        | TokenKind::LBrace
+        | TokenKind::RBrace => 1,
+        _ => 1,
+    }
+}
+
+/// The source length of a string literal starting at
+/// (line, col): scan the line for the closing quote, honouring
+/// escapes. Falls back to the decoded length + 2.
+fn str_literal_len(text: &str, line: usize, col: usize, decoded: &str) -> usize {
+    let Some(line_text) = text.lines().nth(line.saturating_sub(1)) else {
+        return decoded.chars().count() + 2;
+    };
+    let chars: Vec<char> = line_text.chars().collect();
+    let mut i = col.saturating_sub(1);
+    if i >= chars.len() || chars[i] != '"' {
+        return decoded.chars().count() + 2;
+    }
+    i += 1;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '"' => return i - (col - 1) + 1,
+            _ => i += 1,
+        }
+    }
+    decoded.chars().count() + 2
+}
+
+fn is_keyword_kind(k: &TokenKind) -> bool {
+    matches!(
+        k,
+        TokenKind::KwFn
+            | TokenKind::KwLet
+            | TokenKind::KwMut
+            | TokenKind::KwConst
+            | TokenKind::KwStruct
+            | TokenKind::KwEnum
+            | TokenKind::KwIf
+            | TokenKind::KwElse
+            | TokenKind::KwMatch
+            | TokenKind::KwLoop
+            | TokenKind::KwWhile
+            | TokenKind::KwFor
+            | TokenKind::KwIn
+            | TokenKind::KwBreak
+            | TokenKind::KwContinue
+            | TokenKind::KwReturn
+            | TokenKind::KwTrue
+            | TokenKind::KwFalse
+            | TokenKind::KwAs
+            | TokenKind::KwUnsafe
+            | TokenKind::KwPub
+            | TokenKind::KwMod
+            | TokenKind::KwImpl
+            | TokenKind::KwTrait
+    )
+}
+
+fn is_operator_kind(k: &TokenKind) -> bool {
+    matches!(
+        k,
+        TokenKind::Plus
+            | TokenKind::Minus
+            | TokenKind::Star
+            | TokenKind::Slash
+            | TokenKind::Percent
+            | TokenKind::Eq
+            | TokenKind::PlusEq
+            | TokenKind::MinusEq
+            | TokenKind::StarEq
+            | TokenKind::SlashEq
+            | TokenKind::PercentEq
+            | TokenKind::EqEq
+            | TokenKind::NotEq
+            | TokenKind::Lt
+            | TokenKind::LtEq
+            | TokenKind::Gt
+            | TokenKind::GtEq
+            | TokenKind::AndAnd
+            | TokenKind::OrOr
+            | TokenKind::Amp
+            | TokenKind::Pipe
+            | TokenKind::Caret
+            | TokenKind::Shl
+            | TokenKind::Shr
+            | TokenKind::Question
+            | TokenKind::DotDot
+            | TokenKind::Arrow
+            | TokenKind::FatArrow
+    )
+}
+
+/// Builtin type names: not symbols, but they are types, so a
+/// semantic token for one is `type`, not `variable`.
+fn is_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "String" | "str" | "Vec" | "HashMap" | "Option" | "Result" | "Box" | "Mutex"
+            | "Sender" | "Receiver" | "JoinHandle" | "Condvar" | "MutexGuard" | "TcpListener"
+            | "TcpStream" | "UdpSocket" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16"
+            | "u32" | "u64" | "isize" | "usize" | "f32" | "f64" | "bool" | "char"
+    )
+}
+
+/// The (line, col) of the innermost `(` that is still open at the
+/// cursor (1-based), from a forward scan that skips strings,
+/// line comments and block comments. `None` when the cursor is
+/// not inside a call.
+fn innermost_open_paren(text: &str, line: usize, col: usize) -> Option<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut in_string = false;
+    let mut in_char = false;
+    let mut escaped = false;
+    let mut in_block_comment = false;
+    let mut in_line_comment = false;
+    let mut cur_line = 1usize;
+    let mut cur_col = 1usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if cur_line > line || (cur_line == line && cur_col >= col) {
+            break;
+        }
+        let c = chars[i];
+        if c == '\n' {
+            in_line_comment = false;
+            cur_line += 1;
+            cur_col = 1;
+            i += 1;
+            continue;
+        }
+        if in_line_comment {
+            cur_col += 1;
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if c == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                in_block_comment = false;
+                cur_col += 2;
+                i += 2;
+                continue;
+            }
+            cur_col += 1;
+            i += 1;
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            cur_col += 1;
+            i += 1;
+            continue;
+        }
+        if in_char {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '\'' {
+                in_char = false;
+            }
+            cur_col += 1;
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            in_line_comment = true;
+            cur_col += 2;
+            i += 2;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            in_block_comment = true;
+            cur_col += 2;
+            i += 2;
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            cur_col += 1;
+            i += 1;
+            continue;
+        }
+        if c == '\'' {
+            in_char = true;
+            cur_col += 1;
+            i += 1;
+            continue;
+        }
+        if c == '(' {
+            stack.push((cur_line, cur_col));
+        } else if c == ')' {
+            stack.pop();
+        }
+        cur_col += 1;
+        i += 1;
+    }
+    stack.pop()
+}
+
+/// The `a::b::c` path ending at the identifier token `idx`
+/// (segments joined with `::`), for builtin associated-function
+/// lookup.
+fn qualified_path_before(tokens: &[Token], idx: usize) -> String {
+    let mut segments: Vec<String> = Vec::new();
+    let mut i = idx;
+    loop {
+        match &tokens[i].kind {
+            TokenKind::Ident(n) => segments.insert(0, n.clone()),
+            _ => return segments.join("::"),
+        }
+        if i < 2 {
+            return segments.join("::");
+        }
+        if !matches!(tokens[i - 1].kind, TokenKind::ColonColon) {
+            return segments.join("::");
+        }
+        i -= 2;
+    }
+}
+
+/// Signatures of the checker's builtin associated functions and
+/// std functions (the exact spellings `src/typecheck.rs`
+/// accepts). Only these exist: a name that is not here has no
+/// signature to show.
+fn assoc_fn_detail(path: &str) -> Option<String> {
+    let detail = match path {
+        "String::from" => "fn String::from(s: &str) -> String",
+        "String::from_utf8" => "fn String::from_utf8(bytes: Vec<u8>) -> Result<String, String>",
+        "Vec::new" => "fn Vec::new() -> Vec<T>",
+        "HashMap::new" => "fn HashMap::new() -> HashMap<String, V>",
+        "Box::new" => "fn Box::new(value: T) -> Box<T>",
+        "Box::from_raw" => "fn Box::from_raw(ptr: *mut T) -> Box<T>",
+        "Mutex::new" => "fn Mutex::new(value: T) -> Mutex<T>",
+        "Condvar::new" | "std::sync::Condvar::new" => "fn Condvar::new() -> Condvar",
+        "std::env::args" => "fn std::env::args() -> Vec<String>",
+        "std::fs::read_to_string" => {
+            "fn std::fs::read_to_string(path: &str) -> Result<String, String>"
+        }
+        "std::fs::read_bytes" => {
+            "fn std::fs::read_bytes(path: &str) -> Result<Vec<u8>, String>"
+        }
+        "std::fs::read_up_to" => {
+            "fn std::fs::read_up_to(path: &str, n: i32) -> Result<Vec<u8>, String>"
+        }
+        "std::time::unix_now" => "fn std::time::unix_now() -> i64",
+        _ => return None,
+    };
+    Some(detail.to_string())
+}
+
+/// Parameter labels of a signature detail string
+/// (`fn double(x: i32) -> i32` -> `["x: i32"]`): the items
+/// between the first `(` and its match, split on top-level
+/// commas (commas inside `<...>` or nested `(...)` do not split).
+fn split_signature_params(detail: &str) -> Vec<String> {
+    let Some(open) = detail.find('(') else {
+        return Vec::new();
+    };
+    let chars: Vec<char> = detail.chars().collect();
+    let mut depth = 0i32;
+    let mut angle = 0i32;
+    let mut close = chars.len();
+    let mut i = open;
+    while i < chars.len() {
+        match chars[i] {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = i;
+                    break;
+                }
+            }
+            '<' => angle += 1,
+            '>' => angle -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    let inner: String = chars[open + 1..close].iter().collect();
+    if inner.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut params = Vec::new();
+    let mut cur = String::new();
+    let mut d = 0i32;
+    let mut a = 0i32;
+    for c in inner.chars() {
+        match c {
+            '(' | '[' | '{' => {
+                d += 1;
+                cur.push(c);
+            }
+            ')' | ']' | '}' => {
+                d -= 1;
+                cur.push(c);
+            }
+            '<' => {
+                a += 1;
+                cur.push(c);
+            }
+            '>' => {
+                a -= 1;
+                cur.push(c);
+            }
+            ',' if d == 0 && a == 0 => {
+                params.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        params.push(cur.trim().to_string());
+    }
+    params
 }
 
 #[cfg(test)]

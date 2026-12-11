@@ -1,0 +1,249 @@
+// ferra-src-clean/test_registry.fer — test driver for the
+// v3.4 registry module (`registry_registry.fer`).
+//
+// The driver lives flat next to the module it tests, like
+// `test_manifest.fer` (`mod` resolves relative to the
+// declaring file's directory). Unit programs print PASS/FAIL
+// per case plus a "<n> passed, <n> failed" summary, and exit
+// 0 when all pass, 1 otherwise.
+//
+// Usage (run from the repo root, `workspace/work/ferra-lang`):
+//   ferra run ferra-src-clean/test_registry.fer
+//   (With the Rust-built compiler: prefix with
+//   `cargo run -q -- run`.)
+//
+// Test cases: the unit tests of Rust `src/registry.rs`
+// (fnv_is_stable_and_hex, checksum_changes_with_content_not_readme,
+// fingerprint_mixes_version_and_target,
+// publish_and_resolve_round_trip, pick_version_uses_caret_rules,
+// remote_registry_is_rejected, fetch_verifies_checksum_and_offline)
+// — with byte-identical error strings where the Rust test
+// asserts them — plus Ferra-side extras: git cache-only
+// behaviour and copy-tree skip rules.
+
+mod registry_registry;
+mod manifest_manifest;
+
+fn report(passed: bool, name: &str) -> bool {
+    if passed {
+        println!("PASS {}", name);
+    } else {
+        println!("FAIL {}", name);
+    }
+    return passed;
+}
+
+fn t_mkdir(dir: &str) {
+    match std::fs::create_dir_all(dir) {
+        Ok(()) => {},
+        Err(_e) => {},
+    }
+}
+
+fn t_write(path: &str, content: &str) {
+    match std::fs::write(path, content) {
+        Ok(()) => {},
+        Err(_e) => {},
+    }
+}
+
+fn t_write_pkg(dir: &str, name: &str, version: &str, lib_src: &str) {
+    t_mkdir(&format!("{}/src", dir));
+    t_write(&format!("{}/ferra.toml", dir), &format!("[package]\nname = \"{}\"\nversion = \"{}\"\n\n[lib]\n", name, version));
+    t_write(&format!("{}/src/lib.fer", dir), lib_src);
+}
+
+fn main() -> i32 {
+    let mut passed = 0;
+    let mut failed = 0;
+    let base = String::from("/tmp/ferra-registry-test");
+    // Fixtures must be fresh on every run: a previous run's
+    // published registry / populated cache would make the
+    // publish and offline cases fail spuriously.
+    let _ = registry_remove_tree(&base);
+    t_mkdir(&base);
+
+    // 1. fnv-empty: the offset basis, rendered.
+    let ok1 = registry_fnv1a_hex(registry_fnv1a("")) == "cbf29ce484222325";
+    if report(ok1, "fnv-empty") { passed += 1; } else { failed += 1; }
+
+    // 2. fnv-stable: same input, same hash; one byte differs.
+    let h_hello = registry_fnv1a_hex(registry_fnv1a("hello"));
+    let mut ok2 = h_hello == registry_fnv1a_hex(registry_fnv1a("hello"));
+    ok2 = ok2 && h_hello != registry_fnv1a_hex(registry_fnv1a("hellp"));
+    ok2 = ok2 && h_hello.len() == 16;
+    ok2 = ok2 && h_hello == "a430d84680aabd0b";
+    if report(ok2, "fnv-stable") { passed += 1; } else { failed += 1; }
+
+    // 3. checksum-changes: content changes the checksum;
+    // a target/ file does not.
+    let pkg3 = format!("{}/pkg3", base);
+    t_write_pkg(&pkg3, "pkg", "0.1.0", "pub fn f() -> i32 { 1 }\n");
+    let c3a = registry_package_checksum(&pkg3);
+    t_write(&format!("{}/src/lib.fer", pkg3), "pub fn f() -> i32 { 2 }\n");
+    let c3b = registry_package_checksum(&pkg3);
+    t_mkdir(&format!("{}/target", pkg3));
+    t_write(&format!("{}/target/pkg", pkg3), "binary");
+    let c3c = registry_package_checksum(&pkg3);
+    let mut ok3 = c3a.0 && c3b.0 && c3c.0;
+    ok3 = ok3 && c3a.1 != c3b.1 && c3b.1 == c3c.1;
+    if report(ok3, "checksum-changes") { passed += 1; } else { failed += 1; }
+
+    // 4. fingerprint-mix: version/target mixed in; README
+    // ignored; source changes matter.
+    let pkg4 = format!("{}/pkg4", base);
+    t_write_pkg(&pkg4, "pkg", "0.1.0", "pub fn f() -> i32 { 1 }\n");
+    let f4a = registry_package_fingerprint(&pkg4, "3.4.0", "linux-x86_64");
+    let f4b = registry_package_fingerprint(&pkg4, "3.4.0", "linux-x86_64");
+    let f4c = registry_package_fingerprint(&pkg4, "3.5.0", "linux-x86_64");
+    let f4d = registry_package_fingerprint(&pkg4, "3.4.0", "windows-x86_64");
+    t_write(&format!("{}/README.md", pkg4), "hello\n");
+    let f4e = registry_package_fingerprint(&pkg4, "3.4.0", "linux-x86_64");
+    t_write(&format!("{}/src/lib.fer", pkg4), "pub fn f() -> i32 { 2 }\n");
+    let f4f = registry_package_fingerprint(&pkg4, "3.4.0", "linux-x86_64");
+    let mut ok4 = f4a.0 && f4b.0 && f4c.0 && f4d.0 && f4e.0 && f4f.0;
+    ok4 = ok4 && f4a.1 == f4b.1 && f4a.1 != f4c.1 && f4a.1 != f4d.1 && f4a.1 == f4e.1 && f4a.1 != f4f.1;
+    if report(ok4, "fingerprint-mix") { passed += 1; } else { failed += 1; }
+
+    // 5. registry-dir-spec: file:// stripped, plain path kept,
+    // http(s) rejected.
+    let d5a = registry_dir("file:///srv/reg");
+    let d5b = registry_dir("/srv/reg");
+    let d5c = registry_dir("https://example.com/index");
+    let mut ok5 = d5a.0 && d5a.1 == "/srv/reg";
+    ok5 = ok5 && d5b.0 && d5b.1 == "/srv/reg";
+    ok5 = ok5 && !d5c.0 && d5c.2.contains("remote registry");
+    if report(ok5, "registry-dir-spec") { passed += 1; } else { failed += 1; }
+
+    // 6. publish-round-trip: publish 0.2.0, index holds it;
+    // republish fails; lower version fails; dry-run writes
+    // nothing.
+    let reg6 = format!("{}/registry6", base);
+    let shout6 = format!("{}/shout6", base);
+    t_write_pkg(&shout6, "shout", "0.2.0", "pub fn shout() -> i32 { 42 }\n");
+    let m6 = manifest_parse_file(&format!("{}/ferra.toml", shout6));
+    let p6 = registry_publish(&m6, &shout6, &reg6, 0);
+    let mut ok6 = p6.0 && p6.1 != "";
+    let idx6 = registry_read_index(&reg6, "shout");
+    ok6 = ok6 && registry_index_ok(&idx6) && registry_index_count(&idx6) == 1;
+    ok6 = ok6 && registry_index_version_text(&idx6, 0) == "0.2.0" && registry_index_checksum(&idx6, 0) == p6.1;
+    ok6 = ok6 && registry_index_dirname(&idx6, 0) == "shout-0.2.0";
+    let p6dup = registry_publish(&m6, &shout6, &reg6, 0);
+    ok6 = ok6 && !p6dup.0 && p6dup.2.contains("is already published");
+    t_write_pkg(&shout6, "shout", "0.1.0", "pub fn shout() -> i32 { 42 }\n");
+    let m6b = manifest_parse_file(&format!("{}/ferra.toml", shout6));
+    let p6low = registry_publish(&m6b, &shout6, &reg6, 0);
+    ok6 = ok6 && !p6low.0 && p6low.2.contains("is not greater than the latest published version");
+    t_write_pkg(&shout6, "shout", "0.3.0", "pub fn shout() -> i32 { 43 }\n");
+    let m6c = manifest_parse_file(&format!("{}/ferra.toml", shout6));
+    let p6dry = registry_publish(&m6c, &shout6, &reg6, 1);
+    ok6 = ok6 && p6dry.0 && !registry_dir_exists(&format!("{}/shout-0.3.0", reg6));
+    if report(ok6, "publish-round-trip") { passed += 1; } else { failed += 1; }
+
+    // 7. pick-version: caret rules over 0.1.0/0.2.0/0.2.5.
+    let reg7 = format!("{}/registry7", base);
+    let x7 = format!("{}/x7", base);
+    t_write_pkg(&x7, "x", "0.2.5", "pub fn f() -> i32 { 1 }\n");
+    let mx7 = manifest_parse_file(&format!("{}/ferra.toml", x7));
+    let _ = registry_publish(&mx7, &x7, &reg7, 0);
+    // Publish the other two versions by editing the manifest.
+    t_write_pkg(&x7, "x", "0.2.0", "pub fn f() -> i32 { 1 }\n");
+    // 0.2.0 < 0.2.5: publish fails the monotonic rule — so
+    // write the index entries by hand instead (the index
+    // file is plain text).
+    let idx7_path = format!("{}/index/x", reg7);
+    let idx7r = registry_read_index(&reg7, "x");
+    let c7 = registry_index_checksum(&idx7r, 0);
+    let idx7_text = format!("0.1.0 aaaa x-0.1.0\n0.2.0 bbbb x-0.2.0\n0.2.5 {} x-0.2.5\n", c7);
+    t_write(&idx7_path, &idx7_text);
+    let idx7 = registry_read_index(&reg7, "x");
+    let mut ok7 = registry_index_ok(&idx7) && registry_index_count(&idx7) == 3;
+    let pk1 = registry_pick_version(&idx7, "^0.2.0", 1);
+    ok7 = ok7 && pk1 >= 0 && registry_index_version_text(&idx7, pk1) == "0.2.5";
+    let pk2 = registry_pick_version(&idx7, "=0.1.0", 1);
+    ok7 = ok7 && pk2 >= 0 && registry_index_version_text(&idx7, pk2) == "0.1.0";
+    let pk3 = registry_pick_version(&idx7, "^0.3.0", 1);
+    ok7 = ok7 && pk3 < 0;
+    let pk4 = registry_pick_version(&idx7, "", 0);
+    ok7 = ok7 && pk4 >= 0 && registry_index_version_text(&idx7, pk4) == "0.2.5";
+    if report(ok7, "pick-version") { passed += 1; } else { failed += 1; }
+
+    // 8. fetch-offline: offline with an empty cache fails;
+    // online populates; offline works; tamper is reported
+    // offline and repaired online.
+    let reg8 = format!("{}/registry8", base);
+    let home8 = format!("{}/home8", base);
+    let shout8 = format!("{}/shout8", base);
+    t_write_pkg(&shout8, "shout", "0.2.0", "pub fn shout() -> i32 { 42 }\n");
+    let m8 = manifest_parse_file(&format!("{}/ferra.toml", shout8));
+    let _ = registry_publish(&m8, &shout8, &reg8, 0);
+    let idx8 = registry_read_index(&reg8, "shout");
+    let e8 = registry_index_checksum(&idx8, 0);
+    let f8a = registry_fetch(&reg8, "shout", "0.2.0", &e8, "shout-0.2.0", &home8, 1);
+    let mut ok8 = !f8a.0 && f8a.2.contains("not in the offline cache");
+    let f8b = registry_fetch(&reg8, "shout", "0.2.0", &e8, "shout-0.2.0", &home8, 0);
+    ok8 = ok8 && f8b.0 && registry_file_exists(&format!("{}/src/lib.fer", f8b.1));
+    let f8c = registry_fetch(&reg8, "shout", "0.2.0", &e8, "shout-0.2.0", &home8, 1);
+    ok8 = ok8 && f8c.0 && f8c.1 == f8b.1;
+    t_write(&format!("{}/src/lib.fer", f8b.1), "pub fn shout() -> i32 { 43 }\n");
+    let f8d = registry_fetch(&reg8, "shout", "0.2.0", &e8, "shout-0.2.0", &home8, 1);
+    ok8 = ok8 && !f8d.0 && f8d.2.contains("is corrupt");
+    let f8e = registry_fetch(&reg8, "shout", "0.2.0", &e8, "shout-0.2.0", &home8, 0);
+    ok8 = ok8 && f8e.0;
+    let mut back8 = String::from("");
+    match std::fs::read_to_string(&format!("{}/src/lib.fer", f8e.1)) {
+        Ok(c) => {
+            back8 = format!("{}", c);
+        },
+        Err(_e) => {},
+    }
+    ok8 = ok8 && back8 == "pub fn shout() -> i32 { 42 }\n";
+    if report(ok8, "fetch-offline") { passed += 1; } else { failed += 1; }
+
+    // 9. git-cache-only: a missing cache entry is the offline
+    // error; a hand-built cache dir is used as-is.
+    let home9 = format!("{}/home9", base);
+    let g9a = registry_ensure_git_checkout("/tmp/whisper", "v0.2.0", &home9, 0);
+    let mut ok9 = !g9a.0 && g9a.2.contains("not in the offline cache");
+    let want9 = registry_git_cache_dir(&home9, "/tmp/whisper", "v0.2.0");
+    ok9 = ok9 && g9a.2.contains(&want9);
+    t_mkdir(&format!("{}/src", want9));
+    t_write(&format!("{}/ferra.toml", want9), "[package]\nname = \"whisper\"\nversion = \"0.2.0\"\n\n[lib]\n");
+    t_write(&format!("{}/src/lib.fer", want9), "pub fn say() -> i32 { 1 }\n");
+    let g9b = registry_ensure_git_checkout("/tmp/whisper", "v0.2.0", &home9, 0);
+    ok9 = ok9 && g9b.0 && g9b.1 == want9;
+    if report(ok9, "git-cache-only") { passed += 1; } else { failed += 1; }
+
+    // 10. copy-tree-skips: target/ and hidden entries are
+    // not copied; everything else is.
+    let src10 = format!("{}/src10", base);
+    let dst10 = format!("{}/dst10", base);
+    t_write_pkg(&src10, "pkg", "0.1.0", "pub fn f() -> i32 { 1 }\n");
+    t_mkdir(&format!("{}/target", src10));
+    t_write(&format!("{}/target/pkg", src10), "binary");
+    t_write(&format!("{}/.hidden", src10), "secret");
+    t_mkdir(&format!("{}/.git", src10));
+    t_write(&format!("{}/.git/config", src10), "git");
+    t_write(&format!("{}/README.md", src10), "readme\n");
+    let c10 = registry_copy_tree(&src10, &dst10);
+    let mut ok10 = c10.0;
+    ok10 = ok10 && registry_file_exists(&format!("{}/src/lib.fer", dst10));
+    ok10 = ok10 && registry_file_exists(&format!("{}/README.md", dst10));
+    ok10 = ok10 && !registry_dir_exists(&format!("{}/target", dst10));
+    ok10 = ok10 && !registry_file_exists(&format!("{}/.hidden", dst10));
+    ok10 = ok10 && !registry_dir_exists(&format!("{}/.git", dst10));
+    if report(ok10, "copy-tree-skips") { passed += 1; } else { failed += 1; }
+
+    // 11. ferra-home-with: the flag wins, else ./.ferra.
+    let mut ok11 = registry_ferra_home_with("/srv/home", 1) == "/srv/home";
+    ok11 = ok11 && registry_ferra_home_with("", 0) == "./.ferra";
+    ok11 = ok11 && registry_default_registry("/srv/home") == "/srv/home/registry";
+    ok11 = ok11 && registry_registry_cache_dir("/srv/home", "shout", "0.1.0") == "/srv/home/cache/registry/shout/0.1.0";
+    if report(ok11, "ferra-home-with") { passed += 1; } else { failed += 1; }
+
+    println!("registry tests: {} passed, {} failed", passed, failed);
+    if failed > 0 {
+        return 1;
+    }
+    return 0;
+}

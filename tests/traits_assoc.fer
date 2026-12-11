@@ -1,0 +1,62 @@
+// v4.0: associated types and constants (§3.1) — the
+// `Iterator` / `Bounded` example. `Counter` iterated to
+// `None`, `limit()` via `Self::MAX`, `first` through
+// `T::Item`.
+// Expected stdout: `0`, `1`, `2`, `none`, `100`, `10`
+// (one per line).
+trait Iterator {
+    type Item;
+    fn next(&mut self) -> Option<Self::Item>;
+}
+
+trait Bounded {
+    const MAX: i32;
+    fn limit(&self) -> i32;
+}
+
+struct Counter {
+    n: i32,
+    max: i32,
+}
+
+impl Iterator for Counter {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.n >= self.max {
+            return None;
+        }
+        let v = self.n;
+        self.n += 1;
+        return Some(v);
+    }
+}
+
+impl Bounded for Counter {
+    const MAX: i32 = 100;
+    fn limit(&self) -> i32 {
+        return Self::MAX;
+    }
+}
+
+fn first<T: Iterator>(it: T) -> Option<T::Item> {
+    let mut m = it;
+    return m.next();
+}
+
+fn print_opt(v: Option<i32>) {
+    match v {
+        Some(x) => println!("{}", x),
+        None => println!("none"),
+    }
+}
+
+fn main() {
+    let mut c = Counter { n: 0, max: 3 };
+    print_opt(c.next());
+    print_opt(c.next());
+    print_opt(c.next());
+    print_opt(c.next());
+    println!("{}", c.limit());
+    let c2 = Counter { n: 10, max: 12 };
+    print_opt(first(c2));
+}

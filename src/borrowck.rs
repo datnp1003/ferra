@@ -840,7 +840,9 @@ impl<'a> BChecker<'a> {
                         "std::fs::write"
                         | "std::fs::write_bytes"
                         | "std::fs::set_executable"
-                        | "std::fs::create_dir_all" => {
+                        | "std::fs::create_dir_all"
+                        | "std::fs::remove_file"
+                        | "std::fs::remove_dir" => {
                             return Ty::Named(
                                 "Result".to_string(),
                                 vec![Ty::Unit, Ty::String],
@@ -921,6 +923,66 @@ impl<'a> BChecker<'a> {
                                 ),
                             ]);
                         }
+                        // v3.2: `std::thread::scope(f, &x)` returns
+                        // `T`, the thread function's return type.
+                        "std::thread::scope" => {
+                            let fname = match args.first() {
+                                Some(Expr::Ident(n)) => n.clone(),
+                                _ => return Ty::Error,
+                            };
+                            return match self.info.fns.get(&fname) {
+                                Some(sig) => sig.ret.clone(),
+                                None => Ty::Error,
+                            };
+                        }
+                        // v3.2: the atomic constructors return the
+                        // atomic type; `sleep` / `yield_now` return
+                        // `()`; `unbounded_channel` is the
+                        // `channel()` shape; `select` returns
+                        // `(i32, Option<T>)` with an unknowable `T`
+                        // (like `channel()`'s `Ty::Error` above).
+                        "std::sync::atomic::AtomicBool::new" => {
+                            return Ty::Named(
+                                "AtomicBool".to_string(),
+                                vec![],
+                            );
+                        }
+                        "std::sync::atomic::AtomicI32::new" => {
+                            return Ty::Named(
+                                "AtomicI32".to_string(),
+                                vec![],
+                            );
+                        }
+                        "std::sync::atomic::AtomicUsize::new" => {
+                            return Ty::Named(
+                                "AtomicUsize".to_string(),
+                                vec![],
+                            );
+                        }
+                        "std::thread::sleep" | "std::thread::yield_now" => {
+                            return Ty::Unit;
+                        }
+                        "std::sync::mpsc::unbounded_channel" => {
+                            return Ty::Tuple(vec![
+                                Ty::Named(
+                                    "Sender".to_string(),
+                                    vec![Ty::Error],
+                                ),
+                                Ty::Named(
+                                    "Receiver".to_string(),
+                                    vec![Ty::Error],
+                                ),
+                            ]);
+                        }
+                        "std::sync::mpsc::select" => {
+                            return Ty::Tuple(vec![
+                                Ty::Int(crate::typecheck::IntTy::I32),
+                                Ty::Named(
+                                    "Option".to_string(),
+                                    vec![Ty::Error],
+                                ),
+                            ]);
+                        }
                         "Some" => {
                             let t = args
                                 .first()
@@ -987,9 +1049,14 @@ impl<'a> BChecker<'a> {
                     }
                     // v1.3: `tx.send(v)` returns `()`; `rx.recv()`
                     // returns `Option<T>`; `tx.clone()` returns a
-                    // second `Sender<T>`.
+                    // second `Sender<T>`. v3.2: `tx.try_send(v)`
+                    // returns `bool`; `rx.try_recv()` returns
+                    // `Option<T>`.
                     if name == "send" {
                         return Ty::Unit;
+                    }
+                    if name == "try_send" {
+                        return Ty::Bool;
                     }
                     if name == "recv" {
                         return match strip_refs(self.expr_ty(base)) {
@@ -1003,6 +1070,60 @@ impl<'a> BChecker<'a> {
                             }
                             _ => Ty::Error,
                         };
+                    }
+                    if name == "try_recv" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, a)
+                                if n == "Receiver" && a.len() == 1 =>
+                            {
+                                Ty::Named(
+                                    "Option".to_string(),
+                                    vec![a[0].clone()],
+                                )
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    // v3.2: `m.try_lock()` returns
+                    // `Option<MutexGuard<T>>` (the `lock` shape
+                    // above); `m.is_poisoned()` returns `bool`;
+                    // the atomic methods return the payload type
+                    // (`load`), `()` (`store`) or `bool`
+                    // (`compare_exchange`).
+                    if name == "try_lock" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, a) if n == "Mutex" && a.len() == 1 => {
+                                Ty::Named(
+                                    "Option".to_string(),
+                                    vec![Ty::Named(
+                                        "MutexGuard".to_string(),
+                                        vec![a[0].clone()],
+                                    )],
+                                )
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "is_poisoned" {
+                        return Ty::Bool;
+                    }
+                    if name == "load" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, _) if n == "AtomicBool" => Ty::Bool,
+                            Ty::Named(n, _) if n == "AtomicI32" => {
+                                Ty::Int(crate::typecheck::IntTy::I32)
+                            }
+                            Ty::Named(n, _) if n == "AtomicUsize" => {
+                                Ty::Int(crate::typecheck::IntTy::I64)
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "store" {
+                        return Ty::Unit;
+                    }
+                    if name == "compare_exchange" {
+                        return Ty::Bool;
                     }
                     // `std::net` (docs/design/NET.md §1.1): the socket
                     // methods. `accept` / `read_up_to` return
@@ -1096,6 +1217,88 @@ impl<'a> BChecker<'a> {
                                         ]),
                                         Ty::String,
                                     ],
+                                )
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    // v4.2 (docs/design/V4.2.md §1.5/§4.1): the
+                    // socket extensions. `try_clone` returns the
+                    // receiver's own socket type; `local_addr`
+                    // returns `Result<String, String>`; the rest
+                    // return `Result<(), String>`.
+                    if name == "shutdown" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, _)
+                                if n == "TcpStream" =>
+                            {
+                                Ty::Named(
+                                    "Result".to_string(),
+                                    vec![Ty::Unit, Ty::String],
+                                )
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "try_clone" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, _)
+                                if n == "TcpListener"
+                                    || n == "TcpStream"
+                                    || n == "UdpSocket" =>
+                            {
+                                Ty::Named(
+                                    "Result".to_string(),
+                                    vec![
+                                        Ty::Named(n.to_string(), vec![]),
+                                        Ty::String,
+                                    ],
+                                )
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "set_read_timeout"
+                        || name == "set_write_timeout"
+                    {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, _)
+                                if n == "TcpStream"
+                                    || n == "UdpSocket" =>
+                            {
+                                Ty::Named(
+                                    "Result".to_string(),
+                                    vec![Ty::Unit, Ty::String],
+                                )
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "set_nonblocking" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, _)
+                                if n == "TcpListener"
+                                    || n == "TcpStream"
+                                    || n == "UdpSocket" =>
+                            {
+                                Ty::Named(
+                                    "Result".to_string(),
+                                    vec![Ty::Unit, Ty::String],
+                                )
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "local_addr" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, _)
+                                if n == "TcpListener"
+                                    || n == "TcpStream"
+                                    || n == "UdpSocket" =>
+                            {
+                                Ty::Named(
+                                    "Result".to_string(),
+                                    vec![Ty::String, Ty::String],
                                 )
                             }
                             _ => Ty::Error,
@@ -1216,6 +1419,11 @@ impl<'a> BChecker<'a> {
             Expr::Try(expr) => match self.expr_ty(expr) {
                 Ty::Named(n, args) if n == "Option" && args.len() == 1 => args[0].clone(),
                 Ty::Named(n, args) if n == "Result" && args.len() == 2 => args[0].clone(),
+                _ => Ty::Error,
+            },
+            // v4.0: `.await` unwraps a `Future<T>` to its `T`.
+            Expr::Await(expr) => match self.expr_ty(expr) {
+                Ty::Named(n, args) if n == "Future" && args.len() == 1 => args[0].clone(),
                 _ => Ty::Error,
             },
         }
@@ -1341,6 +1549,10 @@ impl<'a> BChecker<'a> {
                     }
                 }
             }
+            // v4.0: `dyn Trait` / `impl Trait` never appear in an
+            // `as` cast; the borrow checker has nothing to resolve
+            // here (the type checker has already validated them).
+            Type::Dyn(_) | Type::ImplTrait(_) => Ty::Error,
         }
     }
 
@@ -1849,6 +2061,8 @@ impl<'a> BChecker<'a> {
                         | "std::fs::write_bytes"
                         | "std::fs::set_executable"
                         | "std::fs::create_dir_all"
+                        | "std::fs::remove_file"
+                        | "std::fs::remove_dir"
                         | "std::fs::read_dir"
                         | "std::env::current_dir"
                         | "std::io::read_stdin_line"
@@ -1946,6 +2160,7 @@ impl<'a> BChecker<'a> {
                 arms.iter().map(|a| self.expr_borrow_of(&a.body)),
             ),
             Expr::Try(expr) => self.expr_borrow_of(expr),
+            Expr::Await(expr) => self.expr_borrow_of(expr),
         }
     }
 
@@ -2136,6 +2351,7 @@ impl<'a> BChecker<'a> {
                 Ok(())
             }
             Expr::Try(expr) => self.check_escaped_value(expr, max_depth, ctx),
+            Expr::Await(expr) => self.check_escaped_value(expr, max_depth, ctx),
         }
     }
 
@@ -3060,6 +3276,9 @@ impl<'a> BChecker<'a> {
                 // is live.
                 self.check_expr(expr, Ctx::Move, Dest::Transient)
             }
+            // v4.0: `.await` consumes the future (a second await
+            // on the same future is a use-after-move error).
+            Expr::Await(expr) => self.check_expr(expr, Ctx::Move, Dest::Transient),
         }
     }
 
@@ -3419,6 +3638,40 @@ impl<'a> BChecker<'a> {
                     }
                     return Ok(());
                 }
+                // v3.2: `std::thread::scope(f, &x)` — the first
+                // argument is a function name, not a value; the
+                // second is a borrow of its owner for the duration
+                // of the call (the ordinary call-argument borrow
+                // machinery — see `check_borrow` — with the
+                // thread-boundary reference ban exempted, because
+                // the join is inside the call).
+                "std::thread::scope" => {
+                    if let Some(arg) = args.get(1) {
+                        self.check_expr(arg, Ctx::Read, Dest::Transient)?;
+                    }
+                    return Ok(());
+                }
+                // v3.2: `std::thread::sleep(ms)` only reads its
+                // argument; `yield_now()` and
+                // `unbounded_channel()` take none.
+                "std::thread::sleep" => {
+                    for arg in args {
+                        self.check_expr(arg, Ctx::Read, Dest::Transient)?;
+                    }
+                    return Ok(());
+                }
+                "std::thread::yield_now"
+                | "std::sync::mpsc::unbounded_channel" => {
+                    return Ok(());
+                }
+                // v3.2: `std::sync::mpsc::select(&rx1, &rx2)` —
+                // both arguments are borrows, checked as reads.
+                "std::sync::mpsc::select" => {
+                    for arg in args {
+                        self.check_expr(arg, Ctx::Read, Dest::Transient)?;
+                    }
+                    return Ok(());
+                }
                 // v1.3: `std::sync::mpsc::channel(cap)` — the
                 // capacity is only read.
                 "std::sync::mpsc::channel" => {
@@ -3542,6 +3795,26 @@ impl<'a> BChecker<'a> {
                 }
                 return Ok(());
             }
+            // v3.2: `m.try_lock()` is a write use of the mutex
+            // exactly like `lock()` (the returned guard holds a
+            // mutable loan of the mutex until the guard's last
+            // use — conservative: the loan is created even when
+            // the `None` arm creates no guard). The IR drops the
+            // `Option<MutexGuard>` like any `Option`, unlocking
+            // on the `Some` path.
+            if name == "try_lock" {
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                if let Dest::Var(v) = dest {
+                    self.guard_vars.insert(v);
+                }
+                if self.mode == Mode::Check {
+                    let res = self.resolve_place(base);
+                    self.check_place_intermediates(&res)?;
+                    self.check_place_roots(&res.roots, UseKind::Write)?;
+                    self.create_borrow(&res, true, dest, self.cur_line)?;
+                }
+                return Ok(());
+            }
             // v1.2: `h.join()` consumes the handle (a move).
             if name == "join" {
                 self.check_expr(base, Ctx::Move, Dest::Transient)?;
@@ -3553,14 +3826,14 @@ impl<'a> BChecker<'a> {
             // next `recv`); `tx.clone()` reads the handle. No
             // loans: concurrent sends are the point, and mutual
             // exclusion is the runtime lock's job.
-            if name == "send" {
+            if name == "send" || name == "try_send" {
                 for arg in args {
                     self.check_expr(arg, Ctx::Move, Dest::Transient)?;
                 }
                 self.check_expr(base, Ctx::Read, Dest::Transient)?;
                 return Ok(());
             }
-            if name == "recv" || name == "clone" {
+            if name == "recv" || name == "clone" || name == "try_recv" {
                 self.check_expr(base, Ctx::Read, Dest::Transient)?;
                 return Ok(());
             }

@@ -1,0 +1,26 @@
+// v4.0: async basics — an async fn returning an i32,
+// an async fn awaiting another async fn, and
+// std::future::sleep awaited inside an async fn.
+// Expected stdout: `40`, `42`, `7` (one per line).
+async fn fetch() -> i32 {
+    return 40;
+}
+
+async fn double_it() -> i32 {
+    let v = fetch().await;
+    return v + 2;
+}
+
+async fn sleeper() -> i32 {
+    std::future::sleep(10).await;
+    return 7;
+}
+
+fn main() {
+    let a = std::future::block_on(fetch());
+    println!("{}", a);
+    let b = std::future::block_on(double_it());
+    println!("{}", b);
+    let c = std::future::block_on(sleeper());
+    println!("{}", c);
+}

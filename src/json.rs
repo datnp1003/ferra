@@ -60,6 +60,13 @@ impl Json {
         }
     }
 
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
     /// Serialize to compact JSON (no pretty-printing — the wire
     /// format is not for humans).
     pub fn to_string(&self) -> String {

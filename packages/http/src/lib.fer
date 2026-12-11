@@ -6,8 +6,13 @@
 // Ferra bug, debuggable with `ferra check` and `println!`.
 //
 // Limits (NET.md §2.8, fixed constants, not configuration):
-// header block 8192 bytes, request body 1 MiB, one request per
-// connection, no timeouts, no keep-alive.
+// header block 8192 bytes, request body 1 MiB. v2 (V4.2.md
+// §6): keep-alive (one request per `read_request` call, the
+// caller loops until "connection closed"), chunked request
+// bodies are decoded, chunked responses, static files, a
+// matcher-only router, declarative middleware hooks. Still
+// no pipelining beyond sequential reads, no timeouts in the
+// library (the caller sets `set_read_timeout` first).
 
 // ---------- limits ----------
 
@@ -22,15 +27,13 @@ pub struct Request {
     path: String,
     query: String,
     version: String,
-    headers: HashMap<String,
-    String>,
+    headers: HashMap<String, String>,
     body: String,
 }
 
 pub struct Response {
     status: i32,
-    headers: HashMap<String,
-    String>,
+    headers: HashMap<String, String>,
     body: String,
 }
 
@@ -144,11 +147,15 @@ pub fn empty_request() -> Request {
 
 // Parse the request line + headers out of `text` (the header
 // block without its trailing `\r\n\r\n`) into `req`. Returns
-// the parsed `Content-Length` (0 when absent). The body itself
-// is read by the caller — from a stream in `read_request`, from
-// a string in `parse_request`. Fields are assigned only after
-// every fallible step, so on error `req` is left untouched.
-fn parse_head(text: &str, req: &mut Request) -> Result<i32, String> {
+// `(content_length, chunked)`: the parsed `Content-Length`
+// (0 when absent) and 1 when the body is chunked
+// (Transfer-Encoding: chunked). The body itself is read by
+// the caller — from a stream in `read_request`, from a string
+// in `parse_request`. Fields are assigned only after every
+// fallible step, so on error `req` is left untouched.
+// Chunked + Content-Length together is "bad request" (RFC
+// 9112 §6.3); any other Transfer-Encoding is "bad request".
+fn parse_head(text: &str, req: &mut Request) -> Result<(i32, i32), String> {
     let lines = text.lines();
     if lines.len() == 0 {
         return Err(String::from("bad request line"));
@@ -194,11 +201,19 @@ fn parse_head(text: &str, req: &mut Request) -> Result<i32, String> {
         headers.insert(name, value);
         idx += 1;
     }
-    // Chunked transfer encoding is out of scope (NET.md §4):
-    // any `transfer-encoding` header is rejected, not misread.
+    // Chunked transfer encoding (V4.2.md §6.2): decoded by
+    // the caller, never rejected. A chunked request that
+    // also carries a Content-Length is ambiguous and is
+    // rejected; any other Transfer-Encoding is rejected.
+    let mut chunked = 0;
     match headers.get("transfer-encoding") {
-        Some(_) => {
-            return Err(String::from("chunked transfer encoding is not supported"));
+        Some(v) => {
+            let te = v.to_lowercase();
+            if te == "chunked" {
+                chunked = 1;
+            } else {
+                return Err(String::from("bad request"));
+            }
         },
         None => {},
     }
@@ -213,33 +228,45 @@ fn parse_head(text: &str, req: &mut Request) -> Result<i32, String> {
         },
         None => {},
     }
+    if chunked == 1 && content_length > 0 {
+        return Err(String::from("bad request"));
+    }
     req.method = method;
     req.path = path;
     req.query = query;
     req.version = version;
     req.headers = headers;
     req.body = String::from("");
-    return Ok(content_length);
+    return Ok((content_length, chunked));
 }
 
 // Read one request from `stream` (NET.md §2.3) into `req`.
 // Reads the header block (8 KiB cap), converts it with
-// `from_utf8`, parses the head, then reads exactly
-// `Content-Length` bytes of body (1 MiB cap) — consuming bytes
-// already read past the header terminator first, never
-// discarding them.
+// `from_utf8`, parses the head, then reads the body — either
+// exactly `Content-Length` bytes (1 MiB cap) or a chunked
+// body (§6.2) — consuming bytes already read past the header
+// terminator first, never discarding them.
 //
 // Error strings map to statuses in the handler (§2.4):
 // "headers too large" / "body too large" -> 413, anything
-// else -> 400.
+// else -> 400. One behaviour change in v2 (V4.2.md §6.1):
+// EOF on the *first* read (zero bytes before any request
+// byte) is `Err("connection closed")` — how a keep-alive
+// loop knows the peer went away cleanly. EOF mid-headers
+// stays `"incomplete request"`.
 pub fn read_request(stream: &mut TcpStream, req: &mut Request) -> Result<(), String> {
     let mut buf: Vec<u8> = Vec::new();
     let mut head_end: i32 = -1;
+    let mut first = true;
     while head_end < 0 {
         let chunk = (*stream).read_up_to(4096)?;
         if chunk.len() == 0 {
+            if first {
+                return Err(String::from("connection closed"));
+            }
             return Err(String::from("incomplete request"));
         }
+        first = false;
         for b in chunk {
             buf.push(b);
         }
@@ -255,7 +282,12 @@ pub fn read_request(stream: &mut TcpStream, req: &mut Request) -> Result<(), Str
         i += 1;
     }
     let head_text = String::from_utf8(head_bytes)?;
-    let content_length = parse_head(&head_text, &mut *req)?;
+    let (content_length, chunked) = parse_head(&head_text, &mut *req)?;
+    if chunked == 1 {
+        let body_bytes = decode_chunked_stream(&mut *stream, &buf, head_end + 4)?;
+        req.body = String::from_utf8(body_bytes)?;
+        return Ok(());
+    }
     if content_length > 0 {
         let mut body_bytes: Vec<u8> = Vec::new();
         let mut j = head_end + 4;
@@ -282,7 +314,7 @@ pub fn read_request(stream: &mut TcpStream, req: &mut Request) -> Result<(), Str
 // Parse a complete raw request from a string (headers + body)
 // into `req`. Same head parser and caps as `read_request`,
 // for tests and for callers that already hold the bytes. No
-// sockets involved.
+// sockets involved. A chunked body is decoded (§6.2).
 pub fn parse_request(raw: &str, req: &mut Request) -> Result<(), String> {
     let term = raw.find("\r\n\r\n");
     if term < 0 {
@@ -292,7 +324,11 @@ pub fn parse_request(raw: &str, req: &mut Request) -> Result<(), String> {
         return Err(String::from("headers too large"));
     }
     let head_text = substr(raw, 0, term);
-    let content_length = parse_head(&head_text, &mut *req)?;
+    let (content_length, chunked) = parse_head(&head_text, &mut *req)?;
+    if chunked == 1 {
+        req.body = decode_chunked_str(raw, term + 4)?;
+        return Ok(());
+    }
     if content_length > 0 {
         let body_start = term + 4;
         if raw.len() - body_start < content_length {
@@ -301,6 +337,207 @@ pub fn parse_request(raw: &str, req: &mut Request) -> Result<(), String> {
         req.body = substr(raw, body_start, body_start + content_length);
     }
     return Ok(());
+}
+
+// ---------- chunked transfer encoding (V4.2.md §6.2) ----------
+
+// Parse one chunk-size line (the part before any ';'
+// extension, trimmed). Hex digits only; an empty line or a
+// non-hex digit is "bad request". A size past the 1 MiB body
+// cap is "body too large" (the cap applies to the decoded
+// total, so a single oversized chunk is already too large).
+fn parse_chunk_size(line: &str) -> Result<i32, String> {
+    let mut end = line.len();
+    let mut i = 0;
+    while i < line.len() {
+        if line[i] == ';' {
+            end = i;
+            break;
+        }
+        i += 1;
+    }
+    let size_text = substr(line, 0, end).trim();
+    if size_text.is_empty() {
+        return Err(String::from("bad request"));
+    }
+    let mut n: i32 = 0;
+    let mut k = 0;
+    while k < size_text.len() {
+        let d = hex_value(size_text[k]);
+        if d < 0 {
+            return Err(String::from("bad request"));
+        }
+        if n > (MAX_BODY - d) / 16 {
+            return Err(String::from("body too large"));
+        }
+        n = n * 16 + d;
+        k += 1;
+    }
+    return Ok(n);
+}
+
+// Read from `stream` into `buf` until at least `n` bytes are
+// available starting at `pos`. EOF before that is
+// "incomplete body".
+fn ensure(stream: &mut TcpStream, buf: &mut Vec<u8>, pos: i32, n: i32) -> Result<(), String> {
+    while buf.len() - pos < n {
+        let chunk = (*stream).read_up_to(4096)?;
+        if chunk.len() == 0 {
+            return Err(String::from("incomplete body"));
+        }
+        for b in chunk {
+            buf.push(b);
+        }
+    }
+    return Ok(());
+}
+
+// Read one `\r\n`-terminated line from the buffered stream,
+// returning the line (without the `\r\n`) and the position
+// just past it. EOF before a terminator is "incomplete body".
+// `buf` starts with bytes already read past the header
+// terminator; more are read from the stream as needed.
+fn read_line_buf(stream: &mut TcpStream, buf: &mut Vec<u8>, pos: i32) -> Result<(String, i32), String> {
+    loop {
+        let mut i = pos;
+        while i + 1 < buf.len() {
+            if buf[i] == 13 && buf[i + 1] == 10 {
+                let mut line = String::from("");
+                let mut k = pos;
+                while k < i {
+                    line.push((buf[k] as char));
+                    k += 1;
+                }
+                return Ok((line, i + 2));
+            }
+            i += 1;
+        }
+        let chunk = (*stream).read_up_to(4096)?;
+        if chunk.len() == 0 {
+            return Err(String::from("incomplete body"));
+        }
+        for b in chunk {
+            buf.push(b);
+        }
+    }
+}
+
+// Decode a chunked request body from a stream. `initial` is
+// the bytes already read past the header terminator,
+// `start` the index where the body begins. Chunk-size lines
+// are hex (optional `;extensions` ignored), each chunk is
+// followed by `\r\n`, trailers after the `0` chunk are
+// skipped, and the 1 MiB cap applies to the decoded total.
+fn decode_chunked_stream(stream: &mut TcpStream, initial: &Vec<u8>, start: i32) -> Result<Vec<u8>, String> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = start;
+    while i < initial.len() {
+        buf.push(initial[i]);
+        i += 1;
+    }
+    let mut pos: i32 = 0;
+    let mut out: Vec<u8> = Vec::new();
+    let mut done = false;
+    while !done {
+        let (line, np) = read_line_buf(&mut *stream, &mut buf, pos)?;
+        pos = np;
+        let size = parse_chunk_size(&line)?;
+        if size == 0 {
+            // Trailers, one line each, until the empty line.
+            let mut trailers_done = false;
+            while !trailers_done {
+                let (tline, np2) = read_line_buf(&mut *stream, &mut buf, pos)?;
+                pos = np2;
+                if tline.is_empty() {
+                    trailers_done = true;
+                }
+            }
+            done = true;
+        } else {
+            if out.len() + size > MAX_BODY {
+                return Err(String::from("body too large"));
+            }
+            ensure(&mut *stream, &mut buf, pos, size + 2)?;
+            let mut k = 0;
+            while k < size {
+                out.push(buf[pos + k]);
+                k += 1;
+            }
+            if buf[pos + size] != 13 || buf[pos + size + 1] != 10 {
+                return Err(String::from("bad request"));
+            }
+            pos = pos + size + 2;
+        }
+    }
+    return Ok(out);
+}
+
+// Decode a chunked request body out of a complete raw request
+// string, starting at `start`. Same rules as
+// `decode_chunked_stream`, but over the string (no sockets).
+fn decode_chunked_str(raw: &str, start: i32) -> Result<String, String> {
+    let mut pos = start;
+    let mut out = String::from("");
+    let mut done = false;
+    while !done {
+        // Find the next \r\n from pos.
+        let mut i = pos;
+        let mut line_end = -1;
+        while i + 1 < raw.len() {
+            if raw[i] == '\r' && raw[i + 1] == '\n' {
+                line_end = i;
+                break;
+            }
+            i += 1;
+        }
+        if line_end < 0 {
+            return Err(String::from("incomplete body"));
+        }
+        let line = substr(raw, pos, line_end);
+        let size = parse_chunk_size(&line)?;
+        pos = line_end + 2;
+        if size == 0 {
+            // Trailers until the empty line.
+            let mut trailers_done = false;
+            while !trailers_done {
+                let mut j = pos;
+                let mut te = -1;
+                while j + 1 < raw.len() {
+                    if raw[j] == '\r' && raw[j + 1] == '\n' {
+                        te = j;
+                        break;
+                    }
+                    j += 1;
+                }
+                if te < 0 {
+                    return Err(String::from("incomplete body"));
+                }
+                if te == pos {
+                    trailers_done = true;
+                } else {
+                    pos = te + 2;
+                }
+            }
+            done = true;
+        } else {
+            if out.len() + size > MAX_BODY {
+                return Err(String::from("body too large"));
+            }
+            if raw.len() - pos < size + 2 {
+                return Err(String::from("incomplete body"));
+            }
+            let mut k = 0;
+            while k < size {
+                out.push(raw[pos + k]);
+                k += 1;
+            }
+            if raw[pos + size] != '\r' || raw[pos + size + 1] != '\n' {
+                return Err(String::from("bad request"));
+            }
+            pos = pos + size + 2;
+        }
+    }
+    return Ok(out);
 }
 
 // Read exactly `n` bytes from `stream`, looping `read_up_to`
@@ -368,6 +605,10 @@ fn reason_phrase(status: i32) -> String {
         return String::from("OK");
     } else if status == 400 {
         return String::from("Bad Request");
+    } else if status == 401 {
+        return String::from("Unauthorized");
+    } else if status == 403 {
+        return String::from("Forbidden");
     } else if status == 404 {
         return String::from("Not Found");
     } else if status == 405 {
@@ -381,20 +622,19 @@ fn reason_phrase(status: i32) -> String {
     }
 }
 
-// Serialise one response, in the fixed §2.5 order — status
-// line, Content-Type, user headers in insertion order,
-// Content-Length, `Connection: close`, blank line, body — as
-// one `String`, sent with one `write_all_str` call. User-set
-// `content-length` / `connection` / `content-type` values are
-// ignored: the first two are always computed here, and the
-// content type is emitted once, above.
-pub fn write_response(stream: &mut TcpStream, resp: &Response) -> Result<(), String> {
+// Serialise the response head — status line, Content-Type,
+// user headers in insertion order, then either
+// Content-Length (chunked=false) or Transfer-Encoding:
+// chunked (chunked=true), the Connection value, and the
+// blank line — as one `String`. `body_len` is passed in by
+// the caller (it owns a clone of the body; taking `&` of a
+// struct field miscompiles — NET.md §7 Q9). User-set
+// `content-length` / `connection` / `content-type` /
+// `transfer-encoding` values are ignored: the first three
+// are always computed here, and the content type is emitted
+// once, above.
+fn response_head(resp: &Response, body_len: i32, connection: &str, chunked: bool) -> String {
     let reason = reason_phrase(resp.status);
-    // Copy the body to a local first: taking `&` of a struct
-    // field (`&resp.body`) miscompiles — the borrow points at
-    // garbage (the "never take & of a struct field" rule,
-    // NET.md §7 Q9). A local `String` borrows fine.
-    let body = resp.body.clone();
     let mut out = String::from("");
     let status_line = format!("HTTP/1.1 {} {}\r\n", resp.status, reason);
     out.push_str(&status_line);
@@ -410,7 +650,7 @@ pub fn write_response(stream: &mut TcpStream, resp: &Response) -> Result<(), Str
     }
     let keys = resp.headers.keys();
     for k in keys {
-        if k == "content-length" || k == "connection" || k == "content-type" {
+        if k == "content-length" || k == "connection" || k == "content-type" || k == "transfer-encoding" {
             continue;
         }
         match resp.headers.get(&k) {
@@ -423,14 +663,531 @@ pub fn write_response(stream: &mut TcpStream, resp: &Response) -> Result<(), Str
             None => {},
         }
     }
-    out.push_str("Content-Length: ");
-    let body_len = body.len().to_string();
-    out.push_str(&body_len);
+    if chunked {
+        out.push_str("Transfer-Encoding: chunked\r\n");
+    } else {
+        out.push_str("Content-Length: ");
+        out.push_str(&body_len.to_string());
+        out.push_str("\r\n");
+    }
+    out.push_str("Connection: ");
+    out.push_str(connection);
     out.push_str("\r\n");
-    out.push_str("Connection: close\r\n");
     out.push_str("\r\n");
+    return out;
+}
+
+// Serialise one response, in the fixed §2.5 order — status
+// line, Content-Type, user headers in insertion order,
+// Content-Length, `Connection: close`, blank line, body — as
+// one `String`, sent with one `write_all_str` call.
+pub fn write_response(stream: &mut TcpStream, resp: &Response) -> Result<(), String> {
+    let body = resp.body.clone();
+    let body_len = body.len();
+    let mut out = response_head(resp, body_len, "close", false);
     out.push_str(&body);
     return (*stream).write_all_str(&out);
+}
+
+// Like `write_response`, but the response keeps the
+// connection open (`Connection: keep-alive`, V4.2.md §6.1).
+// The caller loops `read_request` on the same stream until
+// `"connection closed"`.
+pub fn write_response_keep_alive(stream: &mut TcpStream, resp: &Response) -> Result<(), String> {
+    let body = resp.body.clone();
+    let body_len = body.len();
+    let mut out = response_head(resp, body_len, "keep-alive", false);
+    out.push_str(&body);
+    return (*stream).write_all_str(&out);
+}
+
+// Like `write_response`, but the body is sent as one chunk
+// with `Transfer-Encoding: chunked` (no Content-Length) and
+// the terminating `0\r\n\r\n` (V4.2.md §6.2). The response
+// is still built as one `String` first (§2.5 of NET.md).
+pub fn write_response_chunked(stream: &mut TcpStream, resp: &Response) -> Result<(), String> {
+    let body = resp.body.clone();
+    let body_len = body.len();
+    let mut out = response_head(resp, body_len, "close", true);
+    out.push_str(&hex_len(body.len()));
+    out.push_str("\r\n");
+    out.push_str(&body);
+    out.push_str("\r\n0\r\n\r\n");
+    return (*stream).write_all_str(&out);
+}
+
+// The body length as lowercase hex (no leading zeros) for
+// the chunked size line.
+fn hex_len(n: i32) -> String {
+    if n == 0 {
+        return String::from("0");
+    }
+    let mut digits: Vec<char> = Vec::new();
+    let mut v = n;
+    while v > 0 {
+        digits.push(hex_digit(v % 16));
+        v = v / 16;
+    }
+    let mut out = String::from("");
+    let mut i = digits.len() - 1;
+    loop {
+        out.push(digits[i]);
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+    return out;
+}
+
+// ---------- static files (V4.2.md §6.3) ----------
+
+// Content-Type by file extension. All text types carry
+// "; charset=utf-8". Anything unlisted is
+// application/octet-stream. No directory listings, ever.
+fn mime_type(path: &str) -> String {
+    if path.ends_with(".html") {
+        return String::from("text/html; charset=utf-8");
+    } else if path.ends_with(".css") {
+        return String::from("text/css; charset=utf-8");
+    } else if path.ends_with(".js") {
+        return String::from("text/javascript; charset=utf-8");
+    } else if path.ends_with(".json") {
+        return String::from("application/json; charset=utf-8");
+    } else if path.ends_with(".png") {
+        return String::from("image/png");
+    } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+        return String::from("image/jpeg");
+    } else if path.ends_with(".gif") {
+        return String::from("image/gif");
+    } else if path.ends_with(".svg") {
+        return String::from("image/svg+xml; charset=utf-8");
+    } else if path.ends_with(".txt") {
+        return String::from("text/plain; charset=utf-8");
+    } else if path.ends_with(".ico") {
+        return String::from("image/x-icon");
+    } else if path.ends_with(".wasm") {
+        return String::from("application/wasm");
+    }
+    return String::from("application/octet-stream");
+}
+
+// Serve `root + path` from disk (read_bytes — binary-safe,
+// so .png/.ico work). A path containing a ".." segment is
+// 403 ("forbidden\n"); a missing file or a directory is 404
+// ("not found\n"); any other read error is 500. The body is
+// built byte-for-byte from the file (`String::push` appends
+// one byte, so binary content survives).
+pub fn serve_file(root: &str, path: &str) -> Response {
+    let segs = path.split("/");
+    for s in segs {
+        if s == ".." {
+            return response_status(403, String::from("forbidden\n"));
+        }
+    }
+    let full = if path.starts_with("/") {
+        format!("{}{}", root, path)
+    } else {
+        format!("{}/{}", root, path)
+    };
+    // A directory reads as an error, but so does a genuinely
+    // unreadable file: `read_dir` succeeds only on a
+    // directory, so it distinguishes the two.
+    match std::fs::read_dir(&full) {
+        Ok(_) => {
+            return response_status(404, String::from("not found\n"));
+        },
+        Err(_) => {},
+    }
+    match std::fs::read_bytes(&full) {
+        Ok(bytes) => {
+            let mut body = String::from("");
+            for b in bytes {
+                body.push((b as char));
+            }
+            let ct = mime_type(&full);
+            let resp = new_response(200, &ct, body);
+            return resp;
+        },
+        Err(e) => {
+            if e == "cannot open file" {
+                return response_status(404, String::from("not found\n"));
+            }
+            return response_status(500, String::from("internal server error\n"));
+        },
+    }
+}
+
+// ---------- router (V4.2.md §6.4) ----------
+
+// Ferra has no function pointers and no closures, and
+// `Vec<dyn Trait>` is a compile error, so a router cannot
+// hold handlers. It is a matcher: it turns a request into
+// a route id and captures the path parameters, and the
+// user's handler dispatches on the id with ordinary
+// `if`/`else` (the v1 routing shape, kept).
+pub struct Router {
+    methods: Vec<String>,
+    patterns: Vec<String>,
+    params: HashMap<String, String>,
+    matched: i32,
+}
+
+pub fn new_router() -> Router {
+    // `Vec::new()` in a struct literal infers `Vec<int>`;
+    // build the columns in annotated locals first.
+    let methods: Vec<String> = Vec::new();
+    let patterns: Vec<String> = Vec::new();
+    return Router {
+        methods: methods,
+        patterns: patterns,
+        params: HashMap::new(),
+        matched: -1,
+    };
+}
+
+// Split a '/'-separated path into segments. The leading
+// '/' produces an empty first segment, which is dropped.
+fn split_segments(path: &str) -> Vec<String> {
+    let parts = path.split("/");
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        if i == 0 && parts[i].is_empty() {
+            i += 1;
+            continue;
+        }
+        out.push(parts[i].clone());
+        i += 1;
+    }
+    return out;
+}
+
+// Match one pattern against a path, returning (1, captures)
+// on a match and (0, empty) otherwise. A literal segment
+// matches exactly; `{name}` captures one non-empty segment;
+// a trailing `*` captures the remainder (including '/')
+// into the parameter named "path".
+fn match_pattern(pattern: &str, path: &str) -> (i32, HashMap<String, String>) {
+    let psegs = split_segments(pattern);
+    let segs = split_segments(path);
+    let mut caps: HashMap<String, String> = HashMap::new();
+    let mut pi = 0;
+    let mut si = 0;
+    // `ok` is cleared and the loop broken on any mismatch;
+    // the (ok, caps) pair is returned once, after the loop
+    // (returning it from inside the loop moves `caps` while
+    // the loop body still uses it — a borrowck error).
+    let mut ok = 1;
+    while pi < psegs.len() {
+        let p = psegs[pi].clone();
+        if p == "*" {
+            // Trailing wildcard: the remainder is "path".
+            // `add` guarantees `*` is the last segment.
+            let mut rest = String::from("");
+            let mut k = si;
+            while k < segs.len() {
+                if k > si {
+                    rest.push('/');
+                }
+                rest.push_str(&segs[k]);
+                k += 1;
+            }
+            caps.insert(String::from("path"), rest);
+            pi += 1;
+            si = segs.len();
+            break;
+        }
+        if si >= segs.len() {
+            ok = 0;
+            break;
+        }
+        if p.starts_with("{") && p.ends_with("}") {
+            let name = substr(&p, 1, p.len() - 1);
+            if name.is_empty() || segs[si].is_empty() {
+                ok = 0;
+                break;
+            }
+            caps.insert(name, segs[si].clone());
+        } else if p != segs[si] {
+            ok = 0;
+            break;
+        }
+        pi += 1;
+        si += 1;
+    }
+    if ok == 1 && si != segs.len() {
+        ok = 0;
+    }
+    return (ok, caps);
+}
+
+pub impl Router {
+    // Register a route, returning its id (the index). A
+    // duplicate (method, pattern) is a panic ("duplicate
+    // route"). A pattern not starting with '/', an empty
+    // `{name}`, a `{` without a closing `}`, or a `*`
+    // anywhere but the last segment is a panic ("invalid
+    // route pattern").
+    pub fn add(&mut self, method: &str, pattern: &str) -> i32 {
+        if !pattern.starts_with("/") {
+            panic!("invalid route pattern");
+        }
+        let mut i = 0;
+        while i < self.patterns.len() {
+            let m = self.methods[i].clone();
+            let p = self.patterns[i].clone();
+            if m == method && p == pattern {
+                panic!("duplicate route");
+            }
+            i += 1;
+        }
+        let segs = split_segments(pattern);
+        let mut j = 0;
+        while j < segs.len() {
+            let s = segs[j].clone();
+            if s == "*" && j != segs.len() - 1 {
+                panic!("invalid route pattern");
+            }
+            if s.starts_with("{") {
+                if !s.ends_with("}") {
+                    panic!("invalid route pattern");
+                }
+                let name = substr(&s, 1, s.len() - 1);
+                if name.is_empty() {
+                    panic!("invalid route pattern");
+                }
+            }
+            j += 1;
+        }
+        let id = self.patterns.len();
+        // Pushes into a struct field are silently lost
+        // (codegen v0.1), so copy into locals, append,
+        // and assign the whole field back.
+        let mut methods: Vec<String> = Vec::new();
+        let mut k = 0;
+        while k < self.methods.len() {
+            methods.push(self.methods[k].clone());
+            k += 1;
+        }
+        methods.push(String::from(method));
+        self.methods = methods;
+        let mut patterns: Vec<String> = Vec::new();
+        let mut q = 0;
+        while q < self.patterns.len() {
+            patterns.push(self.patterns[q].clone());
+            q += 1;
+        }
+        patterns.push(String::from(pattern));
+        self.patterns = patterns;
+        return id;
+    }
+
+    // The id of the first matching route, or -1 when no
+    // pattern matches, or -2 when a pattern matches but no
+    // route for that method does (the 405 case). Sets
+    // `params` and `matched`.
+    pub fn route(&mut self, method: &str, path: &str) -> i32 {
+        let mut method_mismatch = false;
+        let mut i = 0;
+        while i < self.patterns.len() {
+            let pat = self.patterns[i].clone();
+            let (ok, caps) = match_pattern(&pat, path);
+            if ok == 1 {
+                let m = self.methods[i].clone();
+                if m == method {
+                    self.params = caps;
+                    self.matched = i;
+                    return i;
+                }
+                method_mismatch = true;
+            }
+            i += 1;
+        }
+        if method_mismatch {
+            return -2;
+        }
+        return -1;
+    }
+
+    // The captured value for the last match, or "" when the
+    // parameter was not captured.
+    pub fn param(&self, name: &str) -> String {
+        match self.params.get(name) {
+            Some(v) => {
+                return v.clone();
+            },
+            None => {
+                return String::from("");
+            },
+        }
+    }
+
+    pub fn has_param(&self, name: &str) -> bool {
+        match self.params.get(name) {
+            Some(_) => {
+                return true;
+            },
+            None => {
+                return false;
+            },
+        }
+    }
+}
+
+// ---------- middleware hooks (V4.2.md §6.5) ----------
+
+// Declarative, built-in hooks — a list of named behaviours
+// the server loop applies at the hook points, not user
+// functions (no closures exist to hold). Kinds: 1 logger,
+// 2 cors, 3 require-header, 4 add-header.
+pub struct Middlewares {
+    kinds: Vec<i32>,
+    args: Vec<String>,
+}
+
+pub fn new_middlewares() -> Middlewares {
+    // `Vec::new()` in a struct literal infers `Vec<int>`;
+    // build the columns in annotated locals first.
+    let kinds: Vec<i32> = Vec::new();
+    let args: Vec<String> = Vec::new();
+    return Middlewares {
+        kinds: kinds,
+        args: args,
+    };
+}
+
+pub impl Middlewares {
+    // Pushes into a struct field are silently lost
+    // (codegen v0.1), so each `add_*` copies the two
+    // columns into locals, appends, and assigns the whole
+    // fields back (the Router::add pattern).
+    pub fn add_logger(&mut self) {
+        let mut kinds: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < self.kinds.len() {
+            kinds.push(self.kinds[i]);
+            i += 1;
+        }
+        kinds.push(1);
+        self.kinds = kinds;
+        let mut args: Vec<String> = Vec::new();
+        let mut j = 0;
+        while j < self.args.len() {
+            args.push(self.args[j].clone());
+            j += 1;
+        }
+        args.push(String::from(""));
+        self.args = args;
+    }
+
+    pub fn add_cors(&mut self, origin: &str) {
+        let mut kinds: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < self.kinds.len() {
+            kinds.push(self.kinds[i]);
+            i += 1;
+        }
+        kinds.push(2);
+        self.kinds = kinds;
+        let mut args: Vec<String> = Vec::new();
+        let mut j = 0;
+        while j < self.args.len() {
+            args.push(self.args[j].clone());
+            j += 1;
+        }
+        args.push(String::from(origin));
+        self.args = args;
+    }
+
+    pub fn add_require_header(&mut self, name: &str) {
+        let mut kinds: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < self.kinds.len() {
+            kinds.push(self.kinds[i]);
+            i += 1;
+        }
+        kinds.push(3);
+        self.kinds = kinds;
+        let mut args: Vec<String> = Vec::new();
+        let mut j = 0;
+        while j < self.args.len() {
+            args.push(self.args[j].clone());
+            j += 1;
+        }
+        args.push(String::from(name).to_lowercase());
+        self.args = args;
+    }
+
+    pub fn add_header(&mut self, name: &str, value: &str) {
+        let mut kinds: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < self.kinds.len() {
+            kinds.push(self.kinds[i]);
+            i += 1;
+        }
+        kinds.push(4);
+        self.kinds = kinds;
+        let mut args: Vec<String> = Vec::new();
+        let mut j = 0;
+        while j < self.args.len() {
+            args.push(self.args[j].clone());
+            j += 1;
+        }
+        args.push(format!("{}: {}", name, value));
+        self.args = args;
+    }
+}
+
+// Run the before-hooks in order: logger (one eprintln!
+// line, method + path + status-so-far), require-header
+// (sets resp to 401 and returns false to short-circuit),
+// add-header (sets the response header). Returns false
+// when the request must not reach the route handler.
+pub fn run_before(mws: &Middlewares, req: &Request, resp: &mut Response) -> bool {
+    let mut i = 0;
+    while i < mws.kinds.len() {
+        let kind = mws.kinds[i];
+        let arg = mws.args[i].clone();
+        if kind == 1 {
+            eprintln!("{} {} -> {}", req.method, req.path, resp.status);
+        } else if kind == 3 {
+            match req.headers.get(&arg) {
+                Some(_) => {},
+                None => {
+                    resp.status = 401;
+                    resp.body = String::from("unauthorized\n");
+                    return false;
+                },
+            }
+        } else if kind == 4 {
+            let colon = arg.find(":");
+            if colon > 0 {
+                let name = substr(&arg, 0, colon);
+                let value = substr(&arg, colon + 1, arg.len()).trim();
+                resp.set_header(&name, &value);
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Run the after-hooks: cors (sets the ACAO header when the
+// origin argument is set), logger (the completed line with
+// the final status).
+pub fn run_after(mws: &Middlewares, req: &Request, resp: &mut Response) {
+    let mut i = 0;
+    while i < mws.kinds.len() {
+        let kind = mws.kinds[i];
+        let arg = mws.args[i].clone();
+        if kind == 1 {
+            eprintln!("{} {} -> {}", req.method, req.path, resp.status);
+        } else if kind == 2 {
+            resp.set_header("access-control-allow-origin", &arg);
+        }
+        i += 1;
+    }
 }
 
 // ---------- JSON helpers (NET.md §2.6) ----------
@@ -517,128 +1274,65 @@ pub fn json_array(items: Vec<String>) -> String {
     return out;
 }
 
-// Flat objects only: find `"key"`, skip whitespace, expect
-// `:`, skip whitespace, read a string value (with `\"` `\\`
-// `\n` `\r` `\t` `\b` `\f` `\/` and `\uXXXX` escapes decoded;
-// `\uXXXX` only when the code point is below 128) or `None`
-// for a missing key, a malformed value, or a non-string value.
+// Read a string field out of a JSON object, via the full
+// parser (V4.2.md §7 — the flat scanner is gone). Returns
+// `None` for a missing key, a malformed body, a non-object
+// top level, or a non-string value. Behaviour changes from
+// the v1 scanner (both bug fixes): a string value that
+// merely *contains* `"key"` no longer matches (the old
+// scanner matched inside string literals), and duplicate
+// keys now return the *last* value (§3.2) instead of the
+// first. `\uXXXX` escapes are decoded by the parser,
+// including non-ASCII code points (the v1 scanner returned
+// `None` for code points >= 128).
 pub fn json_get_string(body: &str, key: &str) -> Option<String> {
-    let needle = json_escape(key);
-    let at = body.find(&needle);
-    if at < 0 {
+    let mut doc = json::null();
+    match json::parse(body, &mut doc) {
+        Ok(()) => {},
+        Err(_) => {
+            return None;
+        },
+    }
+    let root = json::root(&doc);
+    if json::kind(&doc, root) != 5 {
         return None;
     }
-    let mut i = skip_ws(body, at + needle.len());
-    if i >= body.len() || body[i] != ':' {
+    let child = json::child(&doc, root, key);
+    if child < 0 {
         return None;
     }
-    i = skip_ws(body, i + 1);
-    if i >= body.len() || body[i] != '"' {
+    if json::kind(&doc, child) != 3 {
         return None;
     }
-    i += 1;
-    let mut out = String::from("");
-    while i < body.len() {
-        let c = body[i];
-        if c == '"' {
-            return Some(out);
-        } else if c == '\\' {
-            i += 1;
-            if i >= body.len() {
-                return None;
-            }
-            let e = body[i];
-            if e == '"' {
-                out.push('"');
-            } else if e == '\\' {
-                out.push('\\');
-            } else if e == '/' {
-                out.push('/');
-            } else if e == 'n' {
-                out.push('\n');
-            } else if e == 'r' {
-                out.push('\r');
-            } else if e == 't' {
-                out.push('\t');
-            } else if e == 'b' {
-                out.push((8 as char));
-            } else if e == 'f' {
-                out.push((12 as char));
-            } else if e == 'u' {
-                if i + 4 >= body.len() {
-                    return None;
-                }
-                let mut v: i32 = 0;
-                let mut k = 0;
-                while k < 4 {
-                    let d = hex_value(body[i + 1 + k]);
-                    if d < 0 {
-                        return None;
-                    }
-                    v = v * 16 + d;
-                    k += 1;
-                }
-                if v >= 128 {
-                    return None;
-                }
-                out.push((v as char));
-                i += 4;
-            } else {
-                return None;
-            }
-        } else {
-            out.push(c);
-        }
-        i += 1;
-    }
-    return None;
+    return Some(json::as_string(&doc, child));
 }
 
-// Flat objects only, `i32` numbers: find `"key"`, skip
-// whitespace, expect `:`, skip whitespace, read an optional
-// `-` plus digits (hand-rolled, overflow -> `None`).
+// Read an integer field out of a JSON object, via the full
+// parser (V4.2.md §7). Returns `None` for a missing key, a
+// malformed body, a non-object top level, a non-integer
+// value, or an integer outside `i32` range.
 pub fn json_get_int(body: &str, key: &str) -> Option<i32> {
-    let needle = json_escape(key);
-    let at = body.find(&needle);
-    if at < 0 {
-        return None;
-    }
-    let mut i = skip_ws(body, at + needle.len());
-    if i >= body.len() || body[i] != ':' {
-        return None;
-    }
-    i = skip_ws(body, i + 1);
-    if i >= body.len() {
-        return None;
-    }
-    let mut neg = false;
-    if body[i] == '-' {
-        neg = true;
-        i += 1;
-    }
-    if i >= body.len() {
-        return None;
-    }
-    let mut n: i32 = 0;
-    let mut any = false;
-    while i < body.len() {
-        let c = body[i];
-        if c < '0' || c > '9' {
-            break;
-        }
-        any = true;
-        let d = (c as i32) - 48;
-        if n > (2147483647 - d) / 10 {
+    let mut doc = json::null();
+    match json::parse(body, &mut doc) {
+        Ok(()) => {},
+        Err(_) => {
             return None;
-        }
-        n = n * 10 + d;
-        i += 1;
+        },
     }
-    if !any {
+    let root = json::root(&doc);
+    if json::kind(&doc, root) != 5 {
         return None;
     }
-    if neg {
-        return Some(0 - n);
+    let child = json::child(&doc, root, key);
+    if child < 0 {
+        return None;
     }
-    return Some(n);
+    if !json::is_int(&doc, child) {
+        return None;
+    }
+    let v = json::as_i64(&doc, child);
+    if v > 2147483647 || v < -2147483648 {
+        return None;
+    }
+    return Some(v as i32);
 }

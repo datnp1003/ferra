@@ -1,0 +1,1438 @@
+// regex — linear-time regular expressions.
+//
+// A Thompson NFA compiled to a small instruction program and run by
+// a Pike VM, so matching is always linear in the input length:
+// there is no backtracking, and no input can make matching blow up
+// (see the ReDoS fixture in tests/regex_basic.fer).
+//
+// Syntax: literals, `.` (any byte except '\n'), `* + ?`, `{m}`,
+// `{m,}`, `{m,n}` (m, n <= 1000, unrolled), `[...]`, `[^...]`
+// (never matches '\n'), `^ $` (text anchors only), `|` (leftmost
+// alternative wins), `(...)` capturing, `(?:...)` non-capturing,
+// `\d \D \w \W \s \S`, and escapes for the usual metacharacters.
+// Classes and `.` work on bytes, not characters.
+//
+// NOTE (codegen v0.1): a struct cannot be a `Result` payload, so
+// `compile` fills a caller-provided `Regex` instead of returning
+// one (the same out-parameter pattern `http::parse_request` uses).
+// `regex::new()` builds the empty value to pass in.
+
+// Instruction opcodes.
+const OP_CHAR: i32 = 0;
+
+const OP_ANY: i32 = 1;
+
+const OP_CLASS: i32 = 2;
+
+const OP_SPLIT: i32 = 3;
+
+const OP_JMP: i32 = 4;
+
+const OP_SAVE: i32 = 5;
+
+const OP_MATCH: i32 = 6;
+
+const OP_ASSERT_BOL: i32 = 7;
+
+const OP_ASSERT_EOL: i32 = 8;
+
+pub struct Regex {
+    ops: Vec<i32>,
+    args: Vec<i32>,
+    args2: Vec<i32>,
+    clo: Vec<i32>,
+    chi: Vec<i32>,
+    cfirst: Vec<i32>,
+    cn: Vec<i32>,
+    cneg: Vec<i32>,
+    ngroups: i32,
+    // The entry pc of the program (the start of the whole-match
+    // fragment); the instructions before it are only reached by
+    // jumps from it.
+    start: i32,
+}
+
+// An empty regex (no program). Fill it with `compile`.
+pub fn new() -> Regex {
+    let ops: Vec<i32> = Vec::new();
+    let args: Vec<i32> = Vec::new();
+    let args2: Vec<i32> = Vec::new();
+    let clo: Vec<i32> = Vec::new();
+    let chi: Vec<i32> = Vec::new();
+    let cfirst: Vec<i32> = Vec::new();
+    let cn: Vec<i32> = Vec::new();
+    let cneg: Vec<i32> = Vec::new();
+    return Regex {
+        ops: ops,
+        args: args,
+        args2: args2,
+        clo: clo,
+        chi: chi,
+        cfirst: cfirst,
+        cn: cn,
+        cneg: cneg,
+        ngroups: 0,
+        start: 0,
+    };
+}
+
+// A deep copy of a compiled regex.
+pub fn clone(re: &Regex) -> Regex {
+    let mut ops: Vec<i32> = Vec::new();
+    let mut args: Vec<i32> = Vec::new();
+    let mut args2: Vec<i32> = Vec::new();
+    let mut clo: Vec<i32> = Vec::new();
+    let mut chi: Vec<i32> = Vec::new();
+    let mut cfirst: Vec<i32> = Vec::new();
+    let mut cn: Vec<i32> = Vec::new();
+    let mut cneg: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < re.ops.len() {
+        ops.push(re.ops[i]);
+        args.push(re.args[i]);
+        args2.push(re.args2[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < re.clo.len() {
+        clo.push(re.clo[i]);
+        chi.push(re.chi[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < re.cfirst.len() {
+        cfirst.push(re.cfirst[i]);
+        cn.push(re.cn[i]);
+        cneg.push(re.cneg[i]);
+        i = i + 1;
+    }
+    return Regex {
+        ops: ops,
+        args: args,
+        args2: args2,
+        clo: clo,
+        chi: chi,
+        cfirst: cfirst,
+        cn: cn,
+        cneg: cneg,
+        ngroups: re.ngroups,
+        start: re.start,
+    };
+}
+
+// Append one instruction and return its pc.
+fn emit(
+    ops: &mut Vec<i32>,
+    args: &mut Vec<i32>,
+    args2: &mut Vec<i32>,
+    op: i32,
+    a: i32,
+    b: i32,
+) -> i32 {
+    let pc = ops.len();
+    ops.push(op);
+    args.push(a);
+    args2.push(b);
+    return pc;
+}
+
+// Patch every dangling slot in the out list `outs[first..first+n]`
+// to `target`. A Split slot patches its second arm; a Jmp slot
+// patches its (only) arm.
+fn patch(
+    ops: &Vec<i32>,
+    args: &mut Vec<i32>,
+    args2: &mut Vec<i32>,
+    outs: &Vec<i32>,
+    first: i32,
+    n: i32,
+    target: i32,
+) {
+    let mut k = 0;
+    while k < n {
+        let idx = outs[first + k];
+        if ops[idx] == OP_SPLIT {
+            args2[idx] = target;
+        } else {
+            args[idx] = target;
+        }
+        k = k + 1;
+    }
+}
+
+// Append the out lists (first1, n1) and (first2, n2) to `outs` and
+// return the (first, n) of the combined list.
+fn out_append(outs: &mut Vec<i32>, first1: i32, n1: i32, first2: i32, n2: i32) -> (i32, i32) {
+    let first = outs.len();
+    let mut k = 0;
+    while k < n1 {
+        let v = outs[first1 + k];
+        outs.push(v);
+        k = k + 1;
+    }
+    k = 0;
+    while k < n2 {
+        let v = outs[first2 + k];
+        outs.push(v);
+        k = k + 1;
+    }
+    return (first, n1 + n2);
+}
+
+// Push one entry onto the fragment stack (reusing a dead slot when
+// one exists). Returns the new stack height.
+//
+// Stack entry kinds: 0 = fragment (start, rep, out list),
+// 1 = alternation marker (split pc, accumulated out list),
+// 2 = group marker (group number, or -1 for non-capturing).
+fn st_push(
+    st_kind: &mut Vec<i32>,
+    st_start: &mut Vec<i32>,
+    st_rep: &mut Vec<i32>,
+    st_first: &mut Vec<i32>,
+    st_n: &mut Vec<i32>,
+    sp: i32,
+    kind: i32,
+    start: i32,
+    rep: i32,
+    first: i32,
+    n: i32,
+) -> i32 {
+    if sp < st_kind.len() {
+        st_kind[sp] = kind;
+        st_start[sp] = start;
+        st_rep[sp] = rep;
+        st_first[sp] = first;
+        st_n[sp] = n;
+    } else {
+        st_kind.push(kind);
+        st_start.push(start);
+        st_rep.push(rep);
+        st_first.push(first);
+        st_n.push(n);
+    }
+    return sp + 1;
+}
+
+// Copy the instructions in [s, e) to the end of the program,
+// remapping Split/Jmp targets inside [s, e) by the copy offset.
+// Returns (new_start, new_out_first, new_out_n) for the copy, or
+// (-1, -1, -1) when the program would grow past the size cap.
+// (Used to unroll `{m,n}` repetitions.)
+fn copy_frag(
+    ops: &mut Vec<i32>,
+    args: &mut Vec<i32>,
+    args2: &mut Vec<i32>,
+    outs: &mut Vec<i32>,
+    s: i32,
+    e: i32,
+    out_first: i32,
+    out_n: i32,
+) -> (i32, i32, i32) {
+    let new_start = ops.len();
+    let delta = new_start - s;
+    let mut k = s;
+    while k < e {
+        if ops.len() > 65536 {
+            return (-1, -1, -1);
+        }
+        let op = ops[k];
+        let mut a = args[k];
+        let mut b = args2[k];
+        if op == OP_SPLIT {
+            if a >= s && a < e {
+                a = a + delta;
+            }
+            if b >= s && b < e {
+                b = b + delta;
+            }
+        } else if op == OP_JMP {
+            if a >= s && a < e {
+                a = a + delta;
+            }
+        }
+        ops.push(op);
+        args.push(a);
+        args2.push(b);
+        k = k + 1;
+    }
+    let new_first = outs.len();
+    let mut j = 0;
+    while j < out_n {
+        let v = outs[out_first + j];
+        outs.push(v + delta);
+        j = j + 1;
+    }
+    return (new_start, new_first, out_n);
+}
+
+fn is_alnum(c: char) -> bool {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+// Parse an escape sequence at pattern[pos] ('\\'). Returns
+// (kind, value, new_pos): kind 0 = a literal byte, kind 1 = a
+// character-class index (already added to the class tables).
+// new_pos is just past the escape sequence.
+fn parse_escape(
+    pattern: &str,
+    pos: i32,
+    clo: &mut Vec<i32>,
+    chi: &mut Vec<i32>,
+    cfirst: &mut Vec<i32>,
+    cn: &mut Vec<i32>,
+    cneg: &mut Vec<i32>,
+) -> Result<(i32, i32, i32), String> {
+    if pos + 1 >= pattern.len() {
+        return Err(String::from("invalid escape"));
+    }
+    let e = pattern[pos + 1];
+    if e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S' {
+        let first = clo.len();
+        let mut count: i32 = 0;
+        if e == 'd' {
+            clo.push(48);
+            chi.push(57);
+            count = 1;
+        } else if e == 'D' {
+            clo.push(0);
+            chi.push(47);
+            clo.push(58);
+            chi.push(255);
+            count = 2;
+        } else if e == 'w' {
+            clo.push(48);
+            chi.push(57);
+            clo.push(65);
+            chi.push(90);
+            clo.push(95);
+            chi.push(95);
+            clo.push(97);
+            chi.push(122);
+            count = 4;
+        } else if e == 'W' {
+            clo.push(0);
+            chi.push(47);
+            clo.push(58);
+            chi.push(64);
+            clo.push(91);
+            chi.push(94);
+            clo.push(96);
+            chi.push(96);
+            clo.push(123);
+            chi.push(255);
+            count = 5;
+        } else if e == 's' {
+            clo.push(9);
+            chi.push(13);
+            clo.push(32);
+            chi.push(32);
+            count = 2;
+        } else {
+            clo.push(0);
+            chi.push(8);
+            clo.push(14);
+            chi.push(31);
+            clo.push(33);
+            chi.push(255);
+            count = 3;
+        }
+        let idx = cfirst.len();
+        cfirst.push(first);
+        cn.push(count);
+        cneg.push(0);
+        return Ok((1, idx, pos + 2));
+    }
+    if e == 'n' {
+        return Ok((0, 10, pos + 2));
+    }
+    if e == 'r' {
+        return Ok((0, 13, pos + 2));
+    }
+    if e == 't' {
+        return Ok((0, 9, pos + 2));
+    }
+    if e == '0' {
+        return Ok((0, 0, pos + 2));
+    }
+    if is_alnum(e) {
+        return Err(String::from("invalid escape"));
+    }
+    return Ok((0, e as i32, pos + 2));
+}
+
+// Parse a character class starting at pattern[pos] ('[').
+// Returns (class_index, new_pos) where new_pos is just past ']'.
+fn parse_class(
+    pattern: &str,
+    pos: i32,
+    clo: &mut Vec<i32>,
+    chi: &mut Vec<i32>,
+    cfirst: &mut Vec<i32>,
+    cn: &mut Vec<i32>,
+    cneg: &mut Vec<i32>,
+) -> Result<(i32, i32), String> {
+    let plen = pattern.len();
+    let mut i = pos + 1;
+    let mut neg: i32 = 0;
+    if i < plen && pattern[i] == '^' {
+        neg = 1;
+        i = i + 1;
+    }
+    let first = clo.len();
+    let mut count: i32 = 0;
+    let mut first_item = true;
+    while i < plen {
+        // ']' ends the class, except as the very first item, where
+        // it is a literal (so `[]]` matches ']').
+        if pattern[i] == ']' && !first_item {
+            let idx = cfirst.len();
+            cfirst.push(first);
+            cn.push(count);
+            cneg.push(neg);
+            return Ok((idx, i + 1));
+        }
+        if pattern[i] == '\\' {
+            if i + 1 >= plen {
+                return Err(String::from("unbalanced bracket"));
+            }
+            let e = pattern[i + 1];
+            if e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S' {
+                // A class escape contributes its ranges to the union.
+                if e == 'd' {
+                    clo.push(48);
+                    chi.push(57);
+                    count = count + 1;
+                } else if e == 'D' {
+                    clo.push(0);
+                    chi.push(47);
+                    clo.push(58);
+                    chi.push(255);
+                    count = count + 2;
+                } else if e == 'w' {
+                    clo.push(48);
+                    chi.push(57);
+                    clo.push(65);
+                    chi.push(90);
+                    clo.push(95);
+                    chi.push(95);
+                    clo.push(97);
+                    chi.push(122);
+                    count = count + 4;
+                } else if e == 'W' {
+                    clo.push(0);
+                    chi.push(47);
+                    clo.push(58);
+                    chi.push(64);
+                    clo.push(91);
+                    chi.push(94);
+                    clo.push(96);
+                    chi.push(96);
+                    clo.push(123);
+                    chi.push(255);
+                    count = count + 5;
+                } else if e == 's' {
+                    clo.push(9);
+                    chi.push(13);
+                    clo.push(32);
+                    chi.push(32);
+                    count = count + 2;
+                } else {
+                    clo.push(0);
+                    chi.push(8);
+                    clo.push(14);
+                    chi.push(31);
+                    clo.push(33);
+                    chi.push(255);
+                    count = count + 3;
+                }
+                i = i + 2;
+                first_item = false;
+                continue;
+            }
+            // An escaped literal character; it may start a range.
+            let mut lo: i32 = 0;
+            if e == 'n' {
+                lo = 10;
+            } else if e == 'r' {
+                lo = 13;
+            } else if e == 't' {
+                lo = 9;
+            } else if e == '0' {
+                lo = 0;
+            } else if is_alnum(e) {
+                return Err(String::from("invalid escape"));
+            } else {
+                lo = e as i32;
+            }
+            i = i + 2;
+            let hi = read_class_range_end(pattern, i, lo)?;
+            i = hi.1;
+            clo.push(lo);
+            chi.push(hi.0);
+            count = count + 1;
+            first_item = false;
+            continue;
+        }
+        // A plain character; it may start a range.
+        let lo = pattern[i] as i32;
+        i = i + 1;
+        let hi = read_class_range_end(pattern, i, lo)?;
+        i = hi.1;
+        clo.push(lo);
+        chi.push(hi.0);
+        count = count + 1;
+        first_item = false;
+    }
+    return Err(String::from("unbalanced bracket"));
+}
+
+// At pattern[i], check for `-x` (a range end) and return
+// (hi, new_pos). Without a range, returns (lo, i).
+fn read_class_range_end(pattern: &str, i: i32, lo: i32) -> Result<(i32, i32), String> {
+    let plen = pattern.len();
+    if i < plen && pattern[i] == '-' && i + 1 < plen && pattern[i + 1] != ']' {
+        let mut j = i + 1;
+        let mut hi: i32 = 0;
+        if pattern[j] == '\\' {
+            if j + 1 >= plen {
+                return Err(String::from("unbalanced bracket"));
+            }
+            let e = pattern[j + 1];
+            if e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S' {
+                return Err(String::from("unbalanced bracket"));
+            }
+            if e == 'n' {
+                hi = 10;
+            } else if e == 'r' {
+                hi = 13;
+            } else if e == 't' {
+                hi = 9;
+            } else if e == '0' {
+                hi = 0;
+            } else if is_alnum(e) {
+                return Err(String::from("invalid escape"));
+            } else {
+                hi = e as i32;
+            }
+            j = j + 2;
+        } else {
+            hi = pattern[j] as i32;
+            j = j + 1;
+        }
+        if hi < lo {
+            return Err(String::from("unbalanced bracket"));
+        }
+        return Ok((hi, j));
+    }
+    return Ok((lo, i));
+}
+
+// Collapse the consecutive fragments on top of the stack (down to
+// the nearest marker) into one fragment by concatenation.
+// Returns (base, f_start, f_first, f_n): `base` is the index of the
+// first fragment; the caller pops the fragments by setting sp = base
+// (or folds them into a marker at base-1). When there is no
+// fragment, the empty fragment (start = ops.len(), out = []) is
+// returned and base == sp.
+fn collapse_frags(
+    ops: &Vec<i32>,
+    args: &mut Vec<i32>,
+    args2: &mut Vec<i32>,
+    outs: &Vec<i32>,
+    st_kind: &Vec<i32>,
+    st_start: &Vec<i32>,
+    st_rep: &Vec<i32>,
+    st_first: &Vec<i32>,
+    st_n: &Vec<i32>,
+    sp: i32,
+) -> (i32, i32, i32, i32) {
+    let mut base = sp;
+    while base > 0 && st_kind[base - 1] == 0 {
+        base = base - 1;
+    }
+    if sp == base {
+        return (base, ops.len(), outs.len(), 0);
+    }
+    let top = sp - 1;
+    let mut f_start = st_start[top];
+    let f_first = st_first[top];
+    let f_n = st_n[top];
+    let mut k = top - 1;
+    while k >= base {
+        // Patch fragment k's out list to the start of the fragment
+        // that follows it.
+        let pf = st_first[k];
+        let pn = st_n[k];
+        let mut j = 0;
+        while j < pn {
+            let idx = outs[pf + j];
+            if ops[idx] == OP_SPLIT {
+                args2[idx] = f_start;
+            } else {
+                args[idx] = f_start;
+            }
+            j = j + 1;
+        }
+        f_start = st_start[k];
+        k = k - 1;
+    }
+    return (base, f_start, f_first, f_n);
+}
+
+// Compile a pattern into `out`. On error, `out` is left untouched
+// and the error is one of: "empty pattern", "pattern too large",
+// "unbalanced parenthesis", "unbalanced bracket",
+// "invalid repetition", "repetition out of range", "invalid escape".
+pub fn compile(pattern: &str, out: &mut Regex) -> Result<(), String> {
+    if pattern.is_empty() {
+        return Err(String::from("empty pattern"));
+    }
+    if pattern.len() > 4096 {
+        return Err(String::from("pattern too large"));
+    }
+    let plen = pattern.len();
+    let mut ops: Vec<i32> = Vec::new();
+    let mut args: Vec<i32> = Vec::new();
+    let mut args2: Vec<i32> = Vec::new();
+    let mut clo: Vec<i32> = Vec::new();
+    let mut chi: Vec<i32> = Vec::new();
+    let mut cfirst: Vec<i32> = Vec::new();
+    let mut cn: Vec<i32> = Vec::new();
+    let mut cneg: Vec<i32> = Vec::new();
+    let mut st_kind: Vec<i32> = Vec::new();
+    let mut st_start: Vec<i32> = Vec::new();
+    let mut st_rep: Vec<i32> = Vec::new();
+    let mut st_first: Vec<i32> = Vec::new();
+    let mut st_n: Vec<i32> = Vec::new();
+    let mut outs: Vec<i32> = Vec::new();
+    let mut sp: i32 = 0;
+    let mut ngroups: i32 = 0;
+    let mut i: i32 = 0;
+    while i < plen {
+        let c = pattern[i];
+        if c == '(' {
+            let mut grp: i32 = -1;
+            if i + 2 < plen && pattern[i + 1] == '?' && pattern[i + 2] == ':' {
+                i = i + 3;
+            } else {
+                ngroups = ngroups + 1;
+                grp = ngroups;
+                i = i + 1;
+                let save_pc = emit(&mut ops, &mut args, &mut args2, OP_SAVE, 2 * grp, 0);
+                sp = st_push(
+                    &mut st_kind,
+                    &mut st_start,
+                    &mut st_rep,
+                    &mut st_first,
+                    &mut st_n,
+                    sp,
+                    0,
+                    save_pc,
+                    1,
+                    0,
+                    0,
+                );
+            }
+            sp = st_push(
+                &mut st_kind,
+                &mut st_start,
+                &mut st_rep,
+                &mut st_first,
+                &mut st_n,
+                sp,
+                2,
+                grp,
+                0,
+                0,
+                0,
+            );
+            continue;
+        }
+        if c == ')' {
+            let (
+                base,
+                f_start,
+                f_first,
+                f_n,
+            ) = collapse_frags(
+                &ops,
+                &mut args,
+                &mut args2,
+                &outs,
+                &st_kind,
+                &st_start,
+                &st_rep,
+                &st_first,
+                &st_n,
+                sp,
+            );
+            let mut body_start = f_start;
+            let mut body_first = f_first;
+            let mut body_n = f_n;
+            if base > 0 && st_kind[base - 1] == 1 {
+                let m = base - 1;
+                let m_split = st_start[m];
+                args2[m_split] = f_start;
+                let (cf, cn2) = out_append(&mut outs, st_first[m], st_n[m], f_first, f_n);
+                body_start = m_split;
+                body_first = cf;
+                body_n = cn2;
+                sp = base - 1;
+            } else {
+                sp = base;
+            }
+            if sp == 0 || st_kind[sp - 1] != 2 {
+                return Err(String::from("unbalanced parenthesis"));
+            }
+            let grp = st_start[sp - 1];
+            sp = sp - 1;
+            if grp >= 0 {
+                let save_pc = st_start[sp - 1];
+                let save2 = emit(&mut ops, &mut args, &mut args2, OP_SAVE, 2 * grp + 1, 0);
+                patch(&ops, &mut args, &mut args2, &outs, body_first, body_n, save2);
+                sp = sp - 1;
+                sp = st_push(
+                    &mut st_kind,
+                    &mut st_start,
+                    &mut st_rep,
+                    &mut st_first,
+                    &mut st_n,
+                    sp,
+                    0,
+                    save_pc,
+                    1,
+                    outs.len(),
+                    0,
+                );
+            } else {
+                sp = st_push(
+                    &mut st_kind,
+                    &mut st_start,
+                    &mut st_rep,
+                    &mut st_first,
+                    &mut st_n,
+                    sp,
+                    0,
+                    body_start,
+                    1,
+                    body_first,
+                    body_n,
+                );
+            }
+            i = i + 1;
+            continue;
+        }
+        if c == '|' {
+            let (
+                base,
+                f_start,
+                f_first,
+                f_n,
+            ) = collapse_frags(
+                &ops,
+                &mut args,
+                &mut args2,
+                &outs,
+                &st_kind,
+                &st_start,
+                &st_rep,
+                &st_first,
+                &st_n,
+                sp,
+            );
+            let mut left_start = f_start;
+            let mut left_first = f_first;
+            let mut left_n = f_n;
+            let mut m: i32 = -1;
+            if base > 0 && st_kind[base - 1] == 1 {
+                m = base - 1;
+                let m_split = st_start[m];
+                args2[m_split] = f_start;
+                let (cf, cn2) = out_append(&mut outs, st_first[m], st_n[m], f_first, f_n);
+                left_start = m_split;
+                left_first = cf;
+                left_n = cn2;
+            }
+            sp = base;
+            // A jump over the next alternative and the split that
+            // chooses between the folded left side and the next
+            // alternative.
+            let jpc = emit(&mut ops, &mut args, &mut args2, OP_JMP, -1, 0);
+            let jf = outs.len();
+            outs.push(jpc);
+            let (lf, ln) = out_append(&mut outs, left_first, left_n, jf, 1);
+            let spc = emit(&mut ops, &mut args, &mut args2, OP_SPLIT, left_start, -1);
+            if m >= 0 {
+                st_start[m] = spc;
+                st_first[m] = lf;
+                st_n[m] = ln;
+            } else {
+                sp = st_push(
+                    &mut st_kind,
+                    &mut st_start,
+                    &mut st_rep,
+                    &mut st_first,
+                    &mut st_n,
+                    sp,
+                    1,
+                    spc,
+                    0,
+                    lf,
+                    ln,
+                );
+            }
+            i = i + 1;
+            continue;
+        }
+        if c == '*' || c == '+' || c == '?' {
+            if sp == 0 || st_kind[sp - 1] != 0 || st_rep[sp - 1] != 1 {
+                return Err(String::from("invalid repetition"));
+            }
+            let top = sp - 1;
+            let f_start = st_start[top];
+            let f_first = st_first[top];
+            let f_n = st_n[top];
+            if c == '*' {
+                let s = emit(&mut ops, &mut args, &mut args2, OP_SPLIT, f_start, -1);
+                patch(&ops, &mut args, &mut args2, &outs, f_first, f_n, s);
+                let nf = outs.len();
+                outs.push(s);
+                st_start[top] = s;
+                st_first[top] = nf;
+                st_n[top] = 1;
+                st_rep[top] = 0;
+            } else if c == '+' {
+                let s = emit(&mut ops, &mut args, &mut args2, OP_SPLIT, f_start, -1);
+                patch(&ops, &mut args, &mut args2, &outs, f_first, f_n, s);
+                let nf = outs.len();
+                outs.push(s);
+                st_first[top] = nf;
+                st_n[top] = 1;
+                st_rep[top] = 0;
+            } else {
+                // '?': the fragment is optional. A jump over the
+                // continuation and a split that either enters the
+                // fragment or skips it; both arms dangle until
+                // patched, so the fragment can never loop back
+                // through the split.
+                let jpc = emit(&mut ops, &mut args, &mut args2, OP_JMP, -1, 0);
+                let s = emit(&mut ops, &mut args, &mut args2, OP_SPLIT, f_start, -1);
+                let jf = outs.len();
+                outs.push(jpc);
+                outs.push(s);
+                let (nf, nn) = out_append(&mut outs, f_first, f_n, jf, 2);
+                st_start[top] = s;
+                st_first[top] = nf;
+                st_n[top] = nn;
+                st_rep[top] = 0;
+            }
+            i = i + 1;
+            continue;
+        }
+        if c == '{' {
+            // '{' is a literal unless it starts a repetition.
+            if i + 1 >= plen || pattern[i + 1] < '0' || pattern[i + 1] > '9' {
+                let pc = emit(&mut ops, &mut args, &mut args2, OP_CHAR, '{' as i32, 0);
+                sp = st_push(
+                    &mut st_kind,
+                    &mut st_start,
+                    &mut st_rep,
+                    &mut st_first,
+                    &mut st_n,
+                    sp,
+                    0,
+                    pc,
+                    1,
+                    0,
+                    0,
+                );
+                i = i + 1;
+                continue;
+            }
+            let mut j = i + 1;
+            let mut m: i32 = 0;
+            while j < plen && pattern[j] >= '0' && pattern[j] <= '9' {
+                m = m * 10 + (pattern[j] as i32 - 48);
+                if m > 1000 {
+                    return Err(String::from("repetition out of range"));
+                }
+                j = j + 1;
+            }
+            let mut n: i32 = -1;
+            let mut has_comma = false;
+            if j < plen && pattern[j] == ',' {
+                has_comma = true;
+                j = j + 1;
+                if j < plen && pattern[j] >= '0' && pattern[j] <= '9' {
+                    n = 0;
+                    while j < plen && pattern[j] >= '0' && pattern[j] <= '9' {
+                        n = n * 10 + (pattern[j] as i32 - 48);
+                        if n > 1000 {
+                            return Err(String::from("repetition out of range"));
+                        }
+                        j = j + 1;
+                    }
+                }
+            }
+            if j >= plen || pattern[j] != '}' {
+                return Err(String::from("invalid repetition"));
+            }
+            if !has_comma {
+                n = m;
+            }
+            if n >= 0 && n < m {
+                return Err(String::from("invalid repetition"));
+            }
+            if sp == 0 || st_kind[sp - 1] != 0 || st_rep[sp - 1] != 1 {
+                return Err(String::from("invalid repetition"));
+            }
+            let top = sp - 1;
+            let f_start = st_start[top];
+            let f_first = st_first[top];
+            let f_n = st_n[top];
+            let f_end = ops.len();
+            if m == 0 && n == 0 {
+                // {0}: matches empty; the fragment becomes dead code.
+                st_start[top] = ops.len();
+                st_first[top] = outs.len();
+                st_n[top] = 0;
+                st_rep[top] = 0;
+                i = j + 1;
+                continue;
+            }
+            let mut cur_first = f_first;
+            let mut cur_n = f_n;
+            let mut entry = f_start;
+            let mut copies: i32 = 1;
+            while copies < m {
+                let (
+                    ns,
+                    nf,
+                    nn,
+                ) = copy_frag(
+                    &mut ops,
+                    &mut args,
+                    &mut args2,
+                    &mut outs,
+                    f_start,
+                    f_end,
+                    f_first,
+                    f_n,
+                );
+                if ns == -1 {
+                    return Err(String::from("pattern too large"));
+                }
+                patch(&ops, &mut args, &mut args2, &outs, cur_first, cur_n, ns);
+                cur_first = nf;
+                cur_n = nn;
+                copies = copies + 1;
+            }
+            if n == -1 {
+                // {m,}: zero or more extra copies (a star on the
+                // fragment, after the m required copies).
+                let s = emit(&mut ops, &mut args, &mut args2, OP_SPLIT, -1, -1);
+                let (
+                    ns,
+                    nf,
+                    nn,
+                ) = copy_frag(
+                    &mut ops,
+                    &mut args,
+                    &mut args2,
+                    &mut outs,
+                    f_start,
+                    f_end,
+                    f_first,
+                    f_n,
+                );
+                if ns == -1 {
+                    return Err(String::from("pattern too large"));
+                }
+                args[s] = ns;
+                patch(&ops, &mut args, &mut args2, &outs, nf, nn, s);
+                patch(&ops, &mut args, &mut args2, &outs, cur_first, cur_n, s);
+                let nf2 = outs.len();
+                outs.push(s);
+                if m == 0 {
+                    entry = s;
+                }
+                st_start[top] = entry;
+                st_first[top] = nf2;
+                st_n[top] = 1;
+                st_rep[top] = 0;
+            } else if n > m {
+                // {m,n}: (n-m) optional copies after the m required
+                // ones.
+                let mut opt: i32 = 0;
+                while opt < n - m {
+                    let s = emit(&mut ops, &mut args, &mut args2, OP_SPLIT, -1, -1);
+                    let (
+                        ns,
+                        nf,
+                        nn,
+                    ) = copy_frag(
+                        &mut ops,
+                        &mut args,
+                        &mut args2,
+                        &mut outs,
+                        f_start,
+                        f_end,
+                        f_first,
+                        f_n,
+                    );
+                    if ns == -1 {
+                        return Err(String::from("pattern too large"));
+                    }
+                    args[s] = ns;
+                    patch(&ops, &mut args, &mut args2, &outs, cur_first, cur_n, s);
+                    let s_first = outs.len();
+                    outs.push(s);
+                    let (nf2, nn2) = out_append(&mut outs, s_first, 1, nf, nn);
+                    if opt == 0 && m == 0 {
+                        entry = s;
+                    }
+                    cur_first = nf2;
+                    cur_n = nn2;
+                    opt = opt + 1;
+                }
+                st_start[top] = entry;
+                st_first[top] = cur_first;
+                st_n[top] = cur_n;
+                st_rep[top] = 0;
+            } else {
+                st_start[top] = f_start;
+                st_first[top] = cur_first;
+                st_n[top] = cur_n;
+                st_rep[top] = 0;
+            }
+            i = j + 1;
+            continue;
+        }
+        if c == '.' {
+            let pc = emit(&mut ops, &mut args, &mut args2, OP_ANY, 0, 0);
+            sp = st_push(
+                &mut st_kind,
+                &mut st_start,
+                &mut st_rep,
+                &mut st_first,
+                &mut st_n,
+                sp,
+                0,
+                pc,
+                1,
+                0,
+                0,
+            );
+            i = i + 1;
+            continue;
+        }
+        if c == '^' {
+            let pc = emit(&mut ops, &mut args, &mut args2, OP_ASSERT_BOL, 0, 0);
+            sp = st_push(
+                &mut st_kind,
+                &mut st_start,
+                &mut st_rep,
+                &mut st_first,
+                &mut st_n,
+                sp,
+                0,
+                pc,
+                0,
+                0,
+                0,
+            );
+            i = i + 1;
+            continue;
+        }
+        if c == '$' {
+            let pc = emit(&mut ops, &mut args, &mut args2, OP_ASSERT_EOL, 0, 0);
+            sp = st_push(
+                &mut st_kind,
+                &mut st_start,
+                &mut st_rep,
+                &mut st_first,
+                &mut st_n,
+                sp,
+                0,
+                pc,
+                0,
+                0,
+                0,
+            );
+            i = i + 1;
+            continue;
+        }
+        if c == '[' {
+            let (
+                cls,
+                np,
+            ) = parse_class(pattern, i, &mut clo, &mut chi, &mut cfirst, &mut cn, &mut cneg)?;
+            let pc = emit(&mut ops, &mut args, &mut args2, OP_CLASS, cls, 0);
+            sp = st_push(
+                &mut st_kind,
+                &mut st_start,
+                &mut st_rep,
+                &mut st_first,
+                &mut st_n,
+                sp,
+                0,
+                pc,
+                1,
+                0,
+                0,
+            );
+            i = np;
+            continue;
+        }
+        if c == '\\' {
+            let (
+                kind,
+                val,
+                np,
+            ) = parse_escape(pattern, i, &mut clo, &mut chi, &mut cfirst, &mut cn, &mut cneg)?;
+            let mut pc: i32 = 0;
+            if kind == 0 {
+                pc = emit(&mut ops, &mut args, &mut args2, OP_CHAR, val, 0);
+            } else {
+                pc = emit(&mut ops, &mut args, &mut args2, OP_CLASS, val, 0);
+            }
+            sp = st_push(
+                &mut st_kind,
+                &mut st_start,
+                &mut st_rep,
+                &mut st_first,
+                &mut st_n,
+                sp,
+                0,
+                pc,
+                1,
+                0,
+                0,
+            );
+            i = np;
+            continue;
+        }
+        let pc = emit(&mut ops, &mut args, &mut args2, OP_CHAR, c as i32, 0);
+        sp = st_push(
+            &mut st_kind,
+            &mut st_start,
+            &mut st_rep,
+            &mut st_first,
+            &mut st_n,
+            sp,
+            0,
+            pc,
+            1,
+            0,
+            0,
+        );
+        i = i + 1;
+    }
+    let (
+        base,
+        f_start,
+        f_first,
+        f_n,
+    ) = collapse_frags(
+        &ops,
+        &mut args,
+        &mut args2,
+        &outs,
+        &st_kind,
+        &st_start,
+        &st_rep,
+        &st_first,
+        &st_n,
+        sp,
+    );
+    let mut body_start = f_start;
+    let mut body_first = f_first;
+    let mut body_n = f_n;
+    if base > 0 && st_kind[base - 1] == 1 {
+        let m = base - 1;
+        let m_split = st_start[m];
+        args2[m_split] = f_start;
+        let (cf, cn2) = out_append(&mut outs, st_first[m], st_n[m], f_first, f_n);
+        body_start = m_split;
+        body_first = cf;
+        body_n = cn2;
+        sp = base - 1;
+    } else {
+        sp = base;
+    }
+    if sp > 0 {
+        return Err(String::from("unbalanced parenthesis"));
+    }
+    let save1 = emit(&mut ops, &mut args, &mut args2, OP_SAVE, 1, 0);
+    patch(&ops, &mut args, &mut args2, &outs, body_first, body_n, save1);
+    emit(&mut ops, &mut args, &mut args2, OP_MATCH, 0, 0);
+    if ops.len() > 65536 {
+        return Err(String::from("pattern too large"));
+    }
+    out.ops = ops;
+    out.args = args;
+    out.args2 = args2;
+    out.clo = clo;
+    out.chi = chi;
+    out.cfirst = cfirst;
+    out.cn = cn;
+    out.cneg = cneg;
+    out.ngroups = ngroups;
+    out.start = body_start;
+    return Ok(());
+}
+
+// Push (pc, caps-block-start) onto the epsilon-closure work stack
+// (reusing a dead slot when one exists). Returns the new height.
+fn wst_push(wst_pc: &mut Vec<i32>, wst_cs: &mut Vec<i32>, wsp: i32, pc: i32, cs: i32) -> i32 {
+    if wsp < wst_pc.len() {
+        wst_pc[wsp] = pc;
+        wst_cs[wsp] = cs;
+    } else {
+        wst_pc.push(pc);
+        wst_cs.push(cs);
+    }
+    return wsp + 1;
+}
+
+// Add the epsilon closure of (pc, caps) at byte position `pos` to
+// `list` (pc list + flat caps), following Split/Jmp/Save/asserts.
+// `visited`/`gen` mark the instructions already added by this
+// closure, so a state is added at most once per step and the first
+// (highest-priority) path to it wins.
+fn add_state(
+    re: &Regex,
+    list_pc: &mut Vec<i32>,
+    list_cap: &mut Vec<i32>,
+    visited: &mut Vec<i32>,
+    gen: i32,
+    pc: i32,
+    caps: Vec<i32>,
+    pos: i32,
+    text_len: i32,
+) {
+    let nslots = (re.ngroups + 1) * 2;
+    let mut wst_pc: Vec<i32> = Vec::new();
+    let mut wst_cs: Vec<i32> = Vec::new();
+    let mut wst_cap: Vec<i32> = Vec::new();
+    let mut wsp: i32 = 0;
+    let mut k = 0;
+    while k < nslots {
+        wst_cap.push(caps[k]);
+        k = k + 1;
+    }
+    wsp = wst_push(&mut wst_pc, &mut wst_cs, wsp, pc, 0);
+    while wsp > 0 {
+        wsp = wsp - 1;
+        let p = wst_pc[wsp];
+        let cs = wst_cs[wsp];
+        if visited[p] == gen {
+            continue;
+        }
+        visited[p] = gen;
+        let op = re.ops[p];
+        if op == OP_SPLIT {
+            // Push the second arm first (lower priority), then the
+            // first arm, so the first arm is processed first.
+            let b2 = wst_cap.len();
+            let mut k2 = 0;
+            while k2 < nslots {
+                let v = wst_cap[cs + k2];
+                wst_cap.push(v);
+                k2 = k2 + 1;
+            }
+            wsp = wst_push(&mut wst_pc, &mut wst_cs, wsp, re.args2[p], b2);
+            let b3 = wst_cap.len();
+            let mut k3 = 0;
+            while k3 < nslots {
+                let v = wst_cap[cs + k3];
+                wst_cap.push(v);
+                k3 = k3 + 1;
+            }
+            wsp = wst_push(&mut wst_pc, &mut wst_cs, wsp, re.args[p], b3);
+        } else if op == OP_JMP {
+            wsp = wst_push(&mut wst_pc, &mut wst_cs, wsp, re.args[p], cs);
+        } else if op == OP_SAVE {
+            wst_cap[cs + re.args[p]] = pos;
+            wsp = wst_push(&mut wst_pc, &mut wst_cs, wsp, p + 1, cs);
+        } else if op == OP_ASSERT_BOL {
+            if pos == 0 {
+                wsp = wst_push(&mut wst_pc, &mut wst_cs, wsp, p + 1, cs);
+            }
+        } else if op == OP_ASSERT_EOL {
+            if pos == text_len {
+                wsp = wst_push(&mut wst_pc, &mut wst_cs, wsp, p + 1, cs);
+            }
+        } else {
+            list_pc.push(p);
+            let mut k4 = 0;
+            while k4 < nslots {
+                list_cap.push(wst_cap[cs + k4]);
+                k4 = k4 + 1;
+            }
+        }
+    }
+}
+
+// True when byte `b` is in class `k`.
+fn class_matches(re: &Regex, k: i32, b: i32) -> bool {
+    let first = re.cfirst[k];
+    let n = re.cn[k];
+    let mut inside = false;
+    let mut j = 0;
+    while j < n {
+        if b >= re.clo[first + j] && b <= re.chi[first + j] {
+            inside = true;
+        }
+        j = j + 1;
+    }
+    if re.cneg[k] == 1 {
+        // A negated class never matches '\n', even when its ranges
+        // would include it.
+        return !inside && b != 10;
+    }
+    return inside;
+}
+
+// Run the Pike VM and return the flat capture list
+// [s0, e0, s1, e1, ...] for the leftmost match, or an empty vec
+// when there is no match. Group 0 is the whole match; group i is
+// the i-th capturing group (-1, -1) when it did not participate.
+// The best match is the leftmost start, then the longest end; a
+// new start thread is seeded at every position, at the lowest
+// priority, so earlier starts always win.
+fn run(re: &Regex, text: &str) -> Vec<i32> {
+    let nslots = (re.ngroups + 1) * 2;
+    let tlen = text.len();
+    let prog_len = re.ops.len();
+    let mut visited: Vec<i32> = Vec::new();
+    let mut vi = 0;
+    while vi < prog_len {
+        visited.push(0);
+        vi = vi + 1;
+    }
+    let mut clist_pc: Vec<i32> = Vec::new();
+    let mut clist_cap: Vec<i32> = Vec::new();
+    let mut nlist_pc: Vec<i32> = Vec::new();
+    let mut nlist_cap: Vec<i32> = Vec::new();
+    let mut best: Vec<i32> = Vec::new();
+    let mut best_start: i32 = -1;
+    let mut best_end: i32 = -1;
+    let mut gen: i32 = 0;
+    gen = gen + 1;
+    let mut seed: Vec<i32> = Vec::new();
+    let mut si = 0;
+    while si < nslots {
+        seed.push(-1);
+        si = si + 1;
+    }
+    seed[0] = 0;
+    add_state(re, &mut clist_pc, &mut clist_cap, &mut visited, gen, re.start, seed, 0, tlen);
+    let mut pos: i32 = 0;
+    while true {
+        // The first Match thread in the list has the highest
+        // priority; record the best (leftmost, then longest) match.
+        let mut ti = 0;
+        while ti < clist_pc.len() {
+            if re.ops[clist_pc[ti]] == OP_MATCH {
+                let s = clist_cap[ti * nslots];
+                if best_start == -1 || s < best_start || (s == best_start && pos > best_end) {
+                    best_start = s;
+                    best_end = pos;
+                    let mut k = 0;
+                    while k < nslots {
+                        if k < best.len() {
+                            best[k] = clist_cap[ti * nslots + k];
+                        } else {
+                            best.push(clist_cap[ti * nslots + k]);
+                        }
+                        k = k + 1;
+                    }
+                }
+                break;
+            }
+            ti = ti + 1;
+        }
+        if pos == tlen {
+            break;
+        }
+        gen = gen + 1;
+        let b = text[pos] as i32;
+        nlist_pc = Vec::new();
+        nlist_cap = Vec::new();
+        let mut tj = 0;
+        while tj < clist_pc.len() {
+            let p = clist_pc[tj];
+            let op = re.ops[p];
+            let mut matched = false;
+            if op == OP_CHAR {
+                matched = re.args[p] == b;
+            } else if op == OP_ANY {
+                matched = b != 10;
+            } else if op == OP_CLASS {
+                matched = class_matches(re, re.args[p], b);
+            }
+            if matched {
+                let mut caps: Vec<i32> = Vec::new();
+                let mut k = 0;
+                while k < nslots {
+                    caps.push(clist_cap[tj * nslots + k]);
+                    k = k + 1;
+                }
+                add_state(
+                    re,
+                    &mut nlist_pc,
+                    &mut nlist_cap,
+                    &mut visited,
+                    gen,
+                    p + 1,
+                    caps,
+                    pos + 1,
+                    tlen,
+                );
+            }
+            tj = tj + 1;
+        }
+        clist_pc = nlist_pc;
+        clist_cap = nlist_cap;
+        nlist_pc = Vec::new();
+        nlist_cap = Vec::new();
+        pos = pos + 1;
+        gen = gen + 1;
+        let mut seed2: Vec<i32> = Vec::new();
+        let mut sj = 0;
+        while sj < nslots {
+            seed2.push(-1);
+            sj = sj + 1;
+        }
+        seed2[0] = pos;
+        add_state(re, &mut clist_pc, &mut clist_cap, &mut visited, gen, re.start, seed2, pos, tlen);
+    }
+    if best_start == -1 {
+        let empty: Vec<i32> = Vec::new();
+        return empty;
+    }
+    return best;
+}
+
+// True when the pattern matches anywhere in the text.
+pub fn is_match(re: &Regex, text: &str) -> bool {
+    let caps = run(re, text);
+    return caps.len() != 0;
+}
+
+// The (start, end) byte range of the leftmost match, or (-1, -1).
+pub fn find(re: &Regex, text: &str) -> (i32, i32) {
+    let caps = run(re, text);
+    if caps.len() == 0 {
+        return (-1, -1);
+    }
+    return (caps[0], caps[1]);
+}
+
+// The flat capture list [s0, e0, s1, e1, ...] for the leftmost
+// match, or an empty vec when there is no match.
+pub fn captures(re: &Regex, text: &str) -> Vec<i32> {
+    return run(re, text);
+}

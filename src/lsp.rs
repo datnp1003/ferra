@@ -12,7 +12,10 @@
 // message, an unknown method, or a handler error: it logs to
 // stderr and keeps running.
 
-use crate::analysis::{build_analysis, in_string_or_comment, word_at, Analysis};
+use crate::analysis::{
+    build_analysis, in_string_or_comment, word_at, Analysis, DocSymbol,
+    SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES,
+};
 use crate::json::{self, Json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -197,9 +200,52 @@ impl Server {
             (
                 "capabilities",
                 json::obj(vec![
-                    ("textDocumentSync", Json::Num(1.0)),
+                    ("textDocumentSync", Json::Num(2.0)),
                     ("hoverProvider", Json::Bool(true)),
                     ("definitionProvider", Json::Bool(true)),
+                    ("referencesProvider", Json::Bool(true)),
+                    (
+                        "renameProvider",
+                        json::obj(vec![("prepareProvider", Json::Bool(true))]),
+                    ),
+                    ("documentSymbolProvider", Json::Bool(true)),
+                    ("workspaceSymbolProvider", Json::Bool(true)),
+                    (
+                        "signatureHelpProvider",
+                        json::obj(vec![(
+                            "triggerCharacters",
+                            Json::Arr(vec![Json::Str("(".into()), Json::Str(",".into())]),
+                        )]),
+                    ),
+                    (
+                        "semanticTokensProvider",
+                        json::obj(vec![
+                            (
+                                "legend",
+                                json::obj(vec![
+                                    (
+                                        "tokenTypes",
+                                        Json::Arr(
+                                            SEMANTIC_TOKEN_TYPES
+                                                .iter()
+                                                .map(|t| Json::Str(t.to_string()))
+                                                .collect(),
+                                        ),
+                                    ),
+                                    (
+                                        "tokenModifiers",
+                                        Json::Arr(
+                                            SEMANTIC_TOKEN_MODIFIERS
+                                                .iter()
+                                                .map(|t| Json::Str(t.to_string()))
+                                                .collect(),
+                                        ),
+                                    ),
+                                ]),
+                            ),
+                            ("full", Json::Bool(true)),
+                        ]),
+                    ),
                     (
                         "completionProvider",
                         json::obj(vec![
@@ -207,7 +253,7 @@ impl Server {
                                 "triggerCharacters",
                                 Json::Arr(vec![Json::Str(".".into()), Json::Str(":".into())]),
                             ),
-                            ("resolveProvider", Json::Bool(false)),
+                            ("resolveProvider", Json::Bool(true)),
                         ]),
                     ),
                 ]),
@@ -332,6 +378,226 @@ impl Server {
             return Ok(Json::Arr(vec![]));
         };
         Ok(Json::Arr(self.completion_items(&path, &doc.text, line, col)))
+    }
+
+    // ---------- references / rename (v4.1, §1.2-1.3) ----------
+
+    fn handle_references(&self, params: &Json) -> Result<Json, String> {
+        let path = self.doc_path(params).ok_or("missing textDocument.uri")?;
+        let (line, col) = self.position(params).ok_or("missing position")?;
+        let include_decl = params
+            .get("context")
+            .and_then(|c| c.get("includeDeclaration"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let Some(doc) = self.documents.get(&path) else {
+            return Ok(Json::Arr(vec![]));
+        };
+        let Some(analysis) = &self.analysis else {
+            return Ok(Json::Arr(vec![]));
+        };
+        let refs = analysis.references_of(&path, &doc.text, line, col, include_decl);
+        let mut out = Vec::new();
+        for (file, l, c, len) in refs {
+            let text = analysis.file_text(&file).unwrap_or("");
+            out.push(location_json(&file, text, l, c, len));
+        }
+        Ok(Json::Arr(out))
+    }
+
+    fn handle_rename(&self, params: &Json) -> Result<Json, String> {
+        let path = self.doc_path(params).ok_or("missing textDocument.uri")?;
+        let (line, col) = self.position(params).ok_or("missing position")?;
+        let new_name = params
+            .get("newName")
+            .and_then(|v| v.as_str())
+            .ok_or("missing newName")?;
+        if !is_valid_rename(new_name) {
+            return Err(format!("'{new_name}' is not a valid Ferra identifier"));
+        }
+        let Some(doc) = self.documents.get(&path) else {
+            return Err("document is not open".to_string());
+        };
+        let Some(analysis) = &self.analysis else {
+            return Err("no analysis available".to_string());
+        };
+        let Some(res) = analysis.resolve_at(&path, &doc.text, line, col) else {
+            return Err("not a renameable symbol".to_string());
+        };
+        if res
+            .identity
+            .as_deref()
+            .map_or(true, |id| id.starts_with("builtin:"))
+        {
+            return Err("builtin methods cannot be renamed".to_string());
+        }
+        let refs = analysis.references_of(&path, &doc.text, line, col, true);
+        let mut changes: Vec<(String, Vec<Json>)> = Vec::new();
+        for (file, l, c, len) in refs {
+            let uri = path_to_uri(&file);
+            let text = analysis.file_text(&file).unwrap_or("");
+            let edit = json::obj(vec![
+                ("range", lsp_range(text, l, c, len)),
+                ("newText", Json::Str(new_name.to_string())),
+            ]);
+            if let Some((_, edits)) = changes.iter_mut().find(|(u, _)| *u == uri) {
+                edits.push(edit);
+            } else {
+                changes.push((uri, vec![edit]));
+            }
+        }
+        Ok(json::obj(vec![(
+            "changes",
+            Json::Obj(
+                changes
+                    .into_iter()
+                    .map(|(u, e)| (u, Json::Arr(e)))
+                    .collect(),
+            ),
+        )]))
+    }
+
+    fn handle_prepare_rename(&self, params: &Json) -> Result<Json, String> {
+        let path = self.doc_path(params).ok_or("missing textDocument.uri")?;
+        let (line, col) = self.position(params).ok_or("missing position")?;
+        let Some(doc) = self.documents.get(&path) else {
+            return Ok(Json::Null);
+        };
+        let Some(analysis) = &self.analysis else {
+            return Ok(Json::Null);
+        };
+        let Some((word, start, end)) = word_at(&doc.text, line, col) else {
+            return Ok(Json::Null);
+        };
+        let Some(res) = analysis.resolve_at(&path, &doc.text, line, col) else {
+            return Ok(Json::Null);
+        };
+        if res
+            .identity
+            .as_deref()
+            .map_or(true, |id| id.starts_with("builtin:"))
+        {
+            return Ok(Json::Null);
+        }
+        Ok(json::obj(vec![
+            ("range", lsp_range(&doc.text, line, start, end - start)),
+            ("placeholder", Json::Str(word)),
+        ]))
+    }
+
+    // ---------- document / workspace symbols (v4.1, §1.4-1.5) ----------
+
+    fn handle_document_symbols(&self, params: &Json) -> Result<Json, String> {
+        let path = self.doc_path(params).ok_or("missing textDocument.uri")?;
+        let Some(doc) = self.documents.get(&path) else {
+            return Ok(Json::Arr(vec![]));
+        };
+        let Some(analysis) = &self.analysis else {
+            return Ok(Json::Arr(vec![]));
+        };
+        let items = analysis.document_symbols(&path);
+        Ok(Json::Arr(
+            items
+                .iter()
+                .map(|s| doc_symbol_json(&doc.text, s))
+                .collect(),
+        ))
+    }
+
+    fn handle_workspace_symbols(&self, params: &Json) -> Result<Json, String> {
+        let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(analysis) = &self.analysis else {
+            return Ok(Json::Arr(vec![]));
+        };
+        let mut out = Vec::new();
+        for s in analysis.workspace_symbols(query) {
+            let text = analysis.file_text(&s.file).unwrap_or("");
+            out.push(json::obj(vec![
+                ("name", Json::Str(s.name.clone())),
+                (
+                    "kind",
+                    Json::Num(s.kind.lsp_symbol_kind() as f64),
+                ),
+                (
+                    "location",
+                    location_json(&s.file, text, s.line, s.col, s.name.chars().count()),
+                ),
+                ("containerName", Json::Str(s.module.clone())),
+            ]));
+        }
+        Ok(Json::Arr(out))
+    }
+
+    // ---------- semantic tokens (v4.1, §1.6) ----------
+
+    fn handle_semantic_tokens(&self, params: &Json) -> Result<Json, String> {
+        let path = self.doc_path(params).ok_or("missing textDocument.uri")?;
+        let empty = || json::obj(vec![("data", Json::Arr(vec![]))]);
+        let Some(doc) = self.documents.get(&path) else {
+            return Ok(empty());
+        };
+        let Some(analysis) = &self.analysis else {
+            return Ok(empty());
+        };
+        let tokens = analysis.semantic_tokens(&path, &doc.text);
+        let mut data: Vec<Json> = Vec::new();
+        let mut prev_line = 0usize;
+        let mut prev_col = 0usize;
+        for t in tokens {
+            let line_text = doc.text.lines().nth(t.line - 1).unwrap_or("");
+            let line0 = t.line - 1;
+            let col0 = char_col_to_utf16(line_text, t.col);
+            let len = utf16_len(line_text, t.col, t.len);
+            if len == 0 {
+                continue;
+            }
+            let delta_line = line0 - prev_line;
+            let delta_start = if delta_line == 0 {
+                col0 - prev_col
+            } else {
+                col0
+            };
+            data.push(Json::Num(delta_line as f64));
+            data.push(Json::Num(delta_start as f64));
+            data.push(Json::Num(len as f64));
+            data.push(Json::Num(t.ty as f64));
+            data.push(Json::Num(t.modifiers as f64));
+            prev_line = line0;
+            prev_col = col0;
+        }
+        Ok(json::obj(vec![("data", Json::Arr(data))]))
+    }
+
+    // ---------- signature help (v4.1, §1.10) ----------
+
+    fn handle_signature_help(&self, params: &Json) -> Result<Json, String> {
+        let path = self.doc_path(params).ok_or("missing textDocument.uri")?;
+        let (line, col) = self.position(params).ok_or("missing position")?;
+        let Some(doc) = self.documents.get(&path) else {
+            return Ok(Json::Null);
+        };
+        let Some(analysis) = &self.analysis else {
+            return Ok(Json::Null);
+        };
+        let Some(sig) = analysis.signature_at(&path, &doc.text, line, col) else {
+            return Ok(Json::Null);
+        };
+        let parameters: Vec<Json> = sig
+            .params
+            .iter()
+            .map(|p| json::obj(vec![("label", Json::Str(p.clone()))]))
+            .collect();
+        Ok(json::obj(vec![
+            (
+                "signatures",
+                Json::Arr(vec![json::obj(vec![
+                    ("label", Json::Str(sig.label)),
+                    ("parameters", Json::Arr(parameters)),
+                ])]),
+            ),
+            ("activeSignature", Json::Num(0.0)),
+            ("activeParameter", Json::Num(sig.active_param as f64)),
+        ]))
     }
 
     /// Completion items at (line, col) (§2.6).
@@ -648,6 +914,219 @@ fn diagnostic_json(diag: &Diagnostic) -> Json {
         ("source", Json::Str("ferra".into())),
         ("message", Json::Str(diag.message.clone())),
     ])
+}
+
+/// A 0-based LSP range object.
+fn range_json(sl: usize, sc: usize, el: usize, ec: usize) -> Json {
+    json::obj(vec![
+        (
+            "start",
+            json::obj(vec![
+                ("line", Json::Num(sl as f64)),
+                ("character", Json::Num(sc as f64)),
+            ]),
+        ),
+        (
+            "end",
+            json::obj(vec![
+                ("line", Json::Num(el as f64)),
+                ("character", Json::Num(ec as f64)),
+            ]),
+        ),
+    ])
+}
+
+/// The 0-based UTF-16 column of a 1-based char column on one line.
+fn char_col_to_utf16(line_text: &str, char_col: usize) -> usize {
+    let mut units = 0usize;
+    for (i, c) in line_text.chars().enumerate() {
+        if i + 1 >= char_col {
+            break;
+        }
+        units += if (c as u32) > 0xFFFF { 2 } else { 1 };
+    }
+    units
+}
+
+/// The number of UTF-16 code units of `char_len` chars starting at
+/// the 1-based char column `char_col` on one line.
+fn utf16_len(line_text: &str, char_col: usize, char_len: usize) -> usize {
+    line_text
+        .chars()
+        .skip(char_col.saturating_sub(1))
+        .take(char_len)
+        .map(|c| if (c as u32) > 0xFFFF { 2 } else { 1 })
+        .sum()
+}
+
+/// The char index of a 0-based UTF-16 column on one line (clamped
+/// to the end of the line).
+fn utf16_col_to_char_idx(line_text: &str, utf16_col: usize) -> usize {
+    let mut units = 0usize;
+    for (i, c) in line_text.chars().enumerate() {
+        if units >= utf16_col {
+            return i;
+        }
+        units += if (c as u32) > 0xFFFF { 2 } else { 1 };
+    }
+    line_text.chars().count()
+}
+
+/// A 0-based LSP range for a 1-based char (line, col, len) span in
+/// `text`, with columns converted to UTF-16 code units.
+fn lsp_range(text: &str, line: usize, col: usize, len: usize) -> Json {
+    let line_text = text.lines().nth(line.saturating_sub(1)).unwrap_or("");
+    let start = char_col_to_utf16(line_text, col);
+    let end = char_col_to_utf16(line_text, col + len);
+    range_json(line - 1, start, line - 1, end)
+}
+
+/// A `Location` for a 1-based char span in `text`.
+fn location_json(file: &Path, text: &str, line: usize, col: usize, len: usize) -> Json {
+    json::obj(vec![
+        ("uri", Json::Str(path_to_uri(file))),
+        ("range", lsp_range(text, line, col, len)),
+    ])
+}
+
+/// A document symbol as LSP `DocumentSymbol` JSON.
+fn doc_symbol_json(text: &str, s: &DocSymbol) -> Json {
+    let range = lsp_range(text, s.line, s.col, s.len);
+    json::obj(vec![
+        ("name", Json::Str(s.name.clone())),
+        ("kind", Json::Num(s.kind as f64)),
+        ("range", range.clone()),
+        ("selectionRange", range),
+        (
+            "children",
+            Json::Arr(
+                s.children
+                    .iter()
+                    .map(|c| doc_symbol_json(text, c))
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+/// Whether `name` is a valid rename target: a Ferra identifier
+/// that is not a keyword and not `self`.
+fn is_valid_rename(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    !matches!(
+        name,
+        "fn" | "let" | "mut" | "const" | "struct" | "enum" | "if" | "else" | "match"
+            | "loop" | "while" | "for" | "in" | "break" | "continue" | "return" | "true"
+            | "false" | "as" | "unsafe" | "pub" | "mod" | "impl" | "trait" | "self"
+    )
+}
+
+/// Byte offset of a 0-based LSP (line, UTF-16 character) position
+/// in `text`; clamps the character to the line end, fails when
+/// the line does not exist.
+fn lsp_pos_to_byte(text: &str, line: usize, character: usize) -> Option<usize> {
+    let mut byte = 0usize;
+    for (i, line_text) in text.split('\n').enumerate() {
+        if i == line {
+            let char_idx = utf16_col_to_char_idx(line_text, character);
+            let bytes: usize = line_text
+                .chars()
+                .take(char_idx)
+                .map(|c| c.len_utf8())
+                .sum();
+            return Some(byte + bytes);
+        }
+        byte += line_text.len() + 1;
+    }
+    None
+}
+
+/// Apply a `didChange` change list to the document text
+/// (incremental sync, §1.8). A change without a `range` replaces
+/// the whole text; a change with a `range` splices. Returns
+/// `None` (and the caller keeps the old text) when a range cannot
+/// be resolved.
+fn apply_incremental(text: &str, changes: &[Json]) -> Option<String> {
+    let mut cur = text.to_string();
+    for change in changes {
+        let Some(new_text) = change.get("text").and_then(|v| v.as_str()) else {
+            return None;
+        };
+        match change.get("range") {
+            None => cur = new_text.to_string(),
+            Some(range) => {
+                let start = range.get("start")?;
+                let end = range.get("end")?;
+                let sl = start.get("line")?.as_usize()?;
+                let sc = start.get("character")?.as_usize()?;
+                let el = end.get("line")?.as_usize()?;
+                let ec = end.get("character")?.as_usize()?;
+                let start = lsp_pos_to_byte(&cur, sl, sc)?;
+                let end = lsp_pos_to_byte(&cur, el, ec)?;
+                if end < start {
+                    return None;
+                }
+                cur.replace_range(start..end, new_text);
+            }
+        }
+    }
+    Some(cur)
+}
+
+/// `completionItem/resolve` (§1.7): enrich an item the server
+/// sent with `documentation`. Symbol items get their hover detail
+/// as a Markdown code block; snippets get a one-line description.
+/// Items the server did not create (unknown label, no `detail`)
+/// are returned unchanged.
+fn resolve_completion_item(params: &Json) -> Json {
+    let mut item = params.clone();
+    let Json::Obj(fields) = &mut item else {
+        return item;
+    };
+    if fields.iter().any(|(k, _)| k == "documentation") {
+        return item;
+    }
+    let detail = fields
+        .iter()
+        .find(|(k, _)| k == "detail")
+        .and_then(|(_, v)| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let label = fields
+        .iter()
+        .find(|(k, _)| k == "label")
+        .and_then(|(_, v)| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let kind = fields
+        .iter()
+        .find(|(k, _)| k == "kind")
+        .and_then(|(_, v)| v.as_i64())
+        .unwrap_or(0);
+    let doc = if kind == 15 {
+        format!("Snippet: `{label}`")
+    } else if !detail.is_empty() && detail != "snippet" {
+        format!("```ferra\n{detail}\n```")
+    } else {
+        String::new()
+    };
+    if !doc.is_empty() {
+        fields.push((
+            "documentation".to_string(),
+            json::obj(vec![
+                ("kind", Json::Str("markdown".into())),
+                ("value", Json::Str(doc)),
+            ]),
+        ));
+    }
+    item
 }
 
 /// Check one document: load (project or standalone, with open
@@ -974,20 +1453,22 @@ fn dispatch(server: &mut Server, method: &str, params: &Json) -> Result<Option<J
             let Some(changes) = params.get("contentChanges").and_then(|v| v.as_arr()) else {
                 return Err((-32602, "missing contentChanges".to_string()));
             };
-            // Full sync only (§2.2): a change carrying a `range`
-            // is an incremental edit — log it and keep the
-            // previous text (script 7).
-            if changes.iter().any(|c| c.get("range").is_some()) {
-                eprintln!("ferra-lsp: incremental didChange ignored (full sync only); document text unchanged");
+            if changes.is_empty() {
                 return Ok(None);
             }
-            let Some(last) = changes.last() else {
+            // Incremental sync (§1.8): apply each change in order.
+            // A change without a `range` is a full-text replace;
+            // a change with a `range` splices. An unresolvable
+            // range keeps the previous text and is logged.
+            let current = server
+                .documents
+                .get(&canon)
+                .map(|d| d.text.clone())
+                .unwrap_or_default();
+            let Some(text) = apply_incremental(&current, changes) else {
+                eprintln!("ferra-lsp: didChange range could not be applied; document text unchanged");
                 return Ok(None);
             };
-            let Some(text) = last.get("text").and_then(|v| v.as_str()) else {
-                return Err((-32602, "missing change text".to_string()));
-            };
-            let text = text.to_string();
             if let Some(doc) = server.documents.get_mut(&canon) {
                 doc.text = text;
                 doc.version = version;
@@ -1019,6 +1500,14 @@ fn dispatch(server: &mut Server, method: &str, params: &Json) -> Result<Option<J
         "textDocument/hover" => server.handle_hover(params).map(Some).map_err(|m| (-32602, m)),
         "textDocument/definition" => server.handle_definition(params).map(Some).map_err(|m| (-32602, m)),
         "textDocument/completion" => server.handle_completion(params).map(Some).map_err(|m| (-32602, m)),
+        "textDocument/references" => server.handle_references(params).map(Some).map_err(|m| (-32602, m)),
+        "textDocument/rename" => server.handle_rename(params).map(Some).map_err(|m| (-32602, m)),
+        "textDocument/prepareRename" => server.handle_prepare_rename(params).map(Some).map_err(|m| (-32602, m)),
+        "textDocument/documentSymbol" => server.handle_document_symbols(params).map(Some).map_err(|m| (-32602, m)),
+        "workspace/symbol" => server.handle_workspace_symbols(params).map(Some).map_err(|m| (-32602, m)),
+        "textDocument/semanticTokens/full" => server.handle_semantic_tokens(params).map(Some).map_err(|m| (-32602, m)),
+        "textDocument/signatureHelp" => server.handle_signature_help(params).map(Some).map_err(|m| (-32602, m)),
+        "completionItem/resolve" => Ok(Some(resolve_completion_item(params))),
         _ => Err((-32601, format!("Method not found: {method}"))),
     }
 }

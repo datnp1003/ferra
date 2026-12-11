@@ -250,6 +250,60 @@ fn json_str(s: &str) -> String {
     out
 }
 
+/// Locations from a `textDocument/references` result:
+/// (uri file name, 0-based line, 0-based start character, end character).
+fn ref_locations(resp: &JVal) -> Vec<(String, i64, i64, i64)> {
+    let mut out = Vec::new();
+    if let Some(items) = resp.get("result").and_then(|r| r.as_arr()) {
+        for it in items {
+            let uri = it.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            let name = uri.rsplit('/').next().unwrap_or(uri).to_string();
+            let range = it.get("range").expect("location range");
+            let start = range.get("start").expect("range start");
+            let end = range.get("end").expect("range end");
+            out.push((
+                name,
+                start.get("line").and_then(|v| v.as_i64()).unwrap_or(-1),
+                start.get("character").and_then(|v| v.as_i64()).unwrap_or(-1),
+                end.get("character").and_then(|v| v.as_i64()).unwrap_or(-1),
+            ));
+        }
+    }
+    out
+}
+
+/// Decoded semantic tokens: (0-based line, 0-based start char,
+/// length, token type index, modifier bits).
+fn decode_semantic_tokens(resp: &JVal) -> Vec<(i64, i64, i64, i64, i64)> {
+    let mut out = Vec::new();
+    let Some(data) = resp
+        .get("result")
+        .and_then(|r| r.get("data"))
+        .and_then(|v| v.as_arr())
+    else {
+        return out;
+    };
+    assert_eq!(data.len() % 5, 0, "token data is groups of five");
+    let mut line = 0i64;
+    let mut start = 0i64;
+    for chunk in data.chunks(5) {
+        let dl = chunk[0].as_i64().unwrap();
+        let ds = chunk[1].as_i64().unwrap();
+        let len = chunk[2].as_i64().unwrap();
+        let ty = chunk[3].as_i64().unwrap();
+        let mods = chunk[4].as_i64().unwrap();
+        if dl > 0 {
+            line += dl;
+            start = ds;
+        } else {
+            start += ds;
+        }
+        assert!(len > 0, "no zero-length token");
+        out.push((line, start, len, ty, mods));
+    }
+    out
+}
+
 // ---------- session harness ----------
 
 struct Session {
@@ -505,6 +559,104 @@ impl Session {
         )
     }
 
+    fn did_change_range(
+        &mut self,
+        uri: &str,
+        version: i64,
+        sl: i64,
+        sc: i64,
+        el: i64,
+        ec: i64,
+        text: &str,
+    ) {
+        self.send(format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":{},\"version\":{}}},\"contentChanges\":[{{\"range\":{{\"start\":{{\"line\":{sl},\"character\":{sc}}},\"end\":{{\"line\":{el},\"character\":{ec}}}}},\"text\":{}}}]}}}}",
+            json_str(uri),
+            version,
+            json_str(text)
+        ));
+    }
+
+    fn references(
+        &mut self,
+        id: i64,
+        uri: &str,
+        line: i64,
+        character: i64,
+        include_decl: bool,
+    ) -> JVal {
+        self.request(
+            id,
+            "textDocument/references",
+            format!(
+                "{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{line},\"character\":{character}}},\"context\":{{\"includeDeclaration\":{include_decl}}}}}",
+                json_str(uri)
+            ),
+        )
+    }
+
+    fn rename(&mut self, id: i64, uri: &str, line: i64, character: i64, new_name: &str) -> JVal {
+        self.request(
+            id,
+            "textDocument/rename",
+            format!(
+                "{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{line},\"character\":{character}}},\"newName\":{}}}",
+                json_str(uri),
+                json_str(new_name)
+            ),
+        )
+    }
+
+    fn prepare_rename(&mut self, id: i64, uri: &str, line: i64, character: i64) -> JVal {
+        self.request(
+            id,
+            "textDocument/prepareRename",
+            format!(
+                "{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{line},\"character\":{character}}}}}",
+                json_str(uri)
+            ),
+        )
+    }
+
+    fn document_symbols(&mut self, id: i64, uri: &str) -> JVal {
+        self.request(
+            id,
+            "textDocument/documentSymbol",
+            format!("{{\"textDocument\":{{\"uri\":{}}}}}", json_str(uri)),
+        )
+    }
+
+    fn workspace_symbols(&mut self, id: i64, query: &str) -> JVal {
+        self.request(
+            id,
+            "workspace/symbol",
+            format!("{{\"query\":{}}}", json_str(query)),
+        )
+    }
+
+    fn semantic_tokens(&mut self, id: i64, uri: &str) -> JVal {
+        self.request(
+            id,
+            "textDocument/semanticTokens/full",
+            format!("{{\"textDocument\":{{\"uri\":{}}}}}", json_str(uri)),
+        )
+    }
+
+    fn signature_help(&mut self, id: i64, uri: &str, line: i64, character: i64) -> JVal {
+        self.request(
+            id,
+            "textDocument/signatureHelp",
+            format!(
+                "{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{line},\"character\":{character}}}}}",
+                json_str(uri)
+            ),
+        )
+    }
+
+    fn resolve_item(&mut self, id: i64, item_json: &str) -> JVal {
+        self.request(id, "completionItem/resolve", item_json.to_string())
+    }
+
     fn shutdown_and_exit(&mut self) -> i32 {
         self.send("{\"jsonrpc\":\"2.0\",\"id\":900,\"method\":\"shutdown\",\"params\":null}".to_string());
         let resp = self.expect_response(900);
@@ -578,15 +730,26 @@ fn lsp_lifecycle() {
     let mut s = Session::start();
     let resp = s.initialize(&uri_of(&dir));
     let caps = resp.get("result").and_then(|r| r.get("capabilities")).expect("capabilities");
-    assert_eq!(caps.get("textDocumentSync").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(caps.get("textDocumentSync").and_then(|v| v.as_i64()), Some(2));
     assert_eq!(caps.get("hoverProvider"), Some(&JVal::Bool(true)));
     assert_eq!(caps.get("definitionProvider"), Some(&JVal::Bool(true)));
+    assert_eq!(caps.get("referencesProvider"), Some(&JVal::Bool(true)));
+    assert_eq!(caps.get("documentSymbolProvider"), Some(&JVal::Bool(true)));
+    assert_eq!(caps.get("workspaceSymbolProvider"), Some(&JVal::Bool(true)));
     let completion = caps.get("completionProvider").expect("completionProvider");
     assert_eq!(
         completion.get("triggerCharacters").and_then(|v| v.as_arr()).map(|a| a.len()),
         Some(2)
     );
-    assert_eq!(completion.get("resolveProvider"), Some(&JVal::Bool(false)));
+    assert_eq!(completion.get("resolveProvider"), Some(&JVal::Bool(true)));
+    let rename = caps.get("renameProvider").expect("renameProvider");
+    assert_eq!(rename.get("prepareProvider"), Some(&JVal::Bool(true)));
+    assert!(caps.get("signatureHelpProvider").is_some(), "signatureHelpProvider");
+    let sem = caps.get("semanticTokensProvider").expect("semanticTokensProvider");
+    let legend = sem.get("legend").expect("semantic token legend");
+    assert_eq!(legend.get("tokenTypes").and_then(|v| v.as_arr()).map(|a| a.len()), Some(22));
+    assert_eq!(legend.get("tokenModifiers").and_then(|v| v.as_arr()).map(|a| a.len()), Some(10));
+    assert_eq!(sem.get("full"), Some(&JVal::Bool(true)));
     assert_eq!(
         resp.get("result")
             .and_then(|r| r.get("serverInfo"))
@@ -952,7 +1115,7 @@ fn lsp_robustness() {
     let _ = s.expect_diagnostics_for(&uri);
 
     // An unknown method -> -32601, server stays alive.
-    let resp = s.request(2, "textDocument/references", format!("{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":5,\"character\":10}}}}", json_str(&uri)));
+    let resp = s.request(2, "textDocument/foldingRange", format!("{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":5,\"character\":10}}}}", json_str(&uri)));
     assert_eq!(
         resp.get("error").and_then(|e| e.get("code")).and_then(|v| v.as_i64()),
         Some(-32601),
@@ -967,18 +1130,14 @@ fn lsp_robustness() {
     let resp = s.hover(3, &uri, 5, 13);
     assert!(hover_text(&resp).map(|d| d.contains("fn double")).unwrap_or(false), "server alive after malformed frame: {resp:?}");
 
-    // didChange with a range (incremental edit) is rejected
-    // cleanly: logged to stderr, document keeps its text.
-    s.send(format!(
-        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":{},\"version\":2}},\"contentChanges\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":2}}}},\"text\":\"xx\"}}]}}}}",
-        json_str(&uri)
-    ));
-    std::thread::sleep(Duration::from_millis(200));
-    let stderr = s.stderr_lines.lock().unwrap().join("\n");
-    assert!(stderr.contains("incremental"), "incremental edit logged to stderr: {stderr}");
-    // Hover still resolves against the unchanged text.
+    // didChange with a range (incremental edit, §1.8) is applied:
+    // replace `21` with `22` on line 5 and hover still resolves.
+    s.did_change_range(&uri, 2, 5, 19, 5, 21, "22");
+    let _ = s.expect_diagnostics_for(&uri);
     let resp = s.hover(4, &uri, 5, 13);
-    assert!(hover_text(&resp).map(|d| d.contains("fn double")).unwrap_or(false), "text unchanged after ranged didChange: {resp:?}");
+    assert!(hover_text(&resp).map(|d| d.contains("fn double")).unwrap_or(false), "hover after ranged didChange: {resp:?}");
+    let stderr = s.stderr_lines.lock().unwrap().join("\n");
+    assert!(!stderr.contains("full sync only"), "no full-sync-only rejection: {stderr}");
 
     assert_eq!(s.shutdown_and_exit(), 0);
 }
@@ -988,4 +1147,522 @@ fn lsp_takes_no_arguments() {
     let bin = env!("CARGO_BIN_EXE_ferra");
     let status = Command::new(bin).arg("lsp").arg("--bogus").status().unwrap();
     assert_eq!(status.code(), Some(2));
+}
+
+// ---------- session script 8: references ----------
+
+#[test]
+fn lsp_references() {
+    let dir = temp_dir("references");
+    let (main_file, cli_file, _lib) = hover_project(&dir);
+    let uri = uri_of(&main_file);
+    let text = std::fs::read_to_string(&main_file).unwrap();
+    let mut s = Session::start();
+    s.initialize(&uri_of(&dir.join("app")));
+    s.did_open(&uri, &text);
+    let _ = s.expect_diagnostics_for(&uri);
+
+    // `double` call (13, 14): definition + call, both in main.fer.
+    // The library's `double` is a different symbol and must not appear.
+    let resp = s.references(2, &uri, 13, 14, true);
+    let locs = ref_locations(&resp);
+    assert_eq!(
+        locs,
+        vec![
+            ("main.fer".to_string(), 2, 3, 9),
+            ("main.fer".to_string(), 13, 12, 18),
+        ],
+        "references of double: {resp:?}"
+    );
+
+    // includeDeclaration: false drops the definition site.
+    let resp = s.references(3, &uri, 13, 14, false);
+    let locs = ref_locations(&resp);
+    assert_eq!(locs, vec![("main.fer".to_string(), 13, 12, 18)]);
+
+    // Local `v` use (15, 38): its `let` on line 13 + the use.
+    let resp = s.references(4, &uri, 15, 38, true);
+    let locs = ref_locations(&resp);
+    assert_eq!(
+        locs,
+        vec![
+            ("main.fer".to_string(), 13, 8, 9),
+            ("main.fer".to_string(), 15, 38, 39),
+        ]
+    );
+
+    // Cross-file: `cli::helper` (14, 18) -> def in cli.fer + call.
+    let resp = s.references(5, &uri, 14, 18, true);
+    let locs = ref_locations(&resp);
+    assert_eq!(
+        locs,
+        vec![
+            ("cli.fer".to_string(), 0, 7, 13),
+            ("main.fer".to_string(), 14, 17, 23),
+        ],
+        "references of cli::helper: {resp:?}"
+    );
+    assert_eq!(cli_file.file_name().unwrap(), "cli.fer");
+
+    // `Point` (12, 12): struct definition + construction site.
+    let resp = s.references(6, &uri, 12, 12, true);
+    let locs = ref_locations(&resp);
+    assert_eq!(
+        locs,
+        vec![
+            ("main.fer".to_string(), 6, 7, 12),
+            ("main.fer".to_string(), 12, 12, 17),
+        ]
+    );
+
+    // Field `x` in `p.x` (13, 21): field definition, the struct
+    // literal's field name, and the `p.x` use.
+    let resp = s.references(7, &uri, 13, 21, true);
+    let locs = ref_locations(&resp);
+    assert_eq!(
+        locs,
+        vec![
+            ("main.fer".to_string(), 7, 4, 5),
+            ("main.fer".to_string(), 12, 20, 21),
+            ("main.fer".to_string(), 13, 21, 22),
+        ],
+        "references of field x: {resp:?}"
+    );
+
+    // Whitespace -> empty array, not an error.
+    let resp = s.references(8, &uri, 1, 0, true);
+    assert_eq!(resp.get("result"), Some(&JVal::Arr(vec![])));
+    assert_eq!(s.shutdown_and_exit(), 0);
+}
+
+// ---------- session script 9: rename + prepareRename ----------
+
+fn edit_range(edit: &JVal) -> (i64, i64, i64, i64, String) {
+    let range = edit.get("range").expect("edit range");
+    let start = range.get("start").expect("range start");
+    let end = range.get("end").expect("range end");
+    (
+        start.get("line").and_then(|v| v.as_i64()).unwrap_or(-1),
+        start.get("character").and_then(|v| v.as_i64()).unwrap_or(-1),
+        end.get("line").and_then(|v| v.as_i64()).unwrap_or(-1),
+        end.get("character").and_then(|v| v.as_i64()).unwrap_or(-1),
+        edit.get("newText").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+    )
+}
+
+#[test]
+fn lsp_rename() {
+    let dir = temp_dir("rename");
+    let (main_file, _cli, _lib) = hover_project(&dir);
+    let uri = uri_of(&main_file);
+    let text = std::fs::read_to_string(&main_file).unwrap();
+    let mut s = Session::start();
+    s.initialize(&uri_of(&dir.join("app")));
+    s.did_open(&uri, &text);
+    let _ = s.expect_diagnostics_for(&uri);
+
+    // Rename `double` -> `triple`: exactly two edits in main.fer
+    // (definition + call), none in the library.
+    let resp = s.rename(2, &uri, 13, 14, "triple");
+    let changes = resp.get("result").and_then(|r| r.get("changes")).expect("rename changes");
+    let JVal::Obj(entries) = changes else {
+        panic!("changes is an object: {changes:?}");
+    };
+    assert_eq!(entries.len(), 1, "only main.fer changes: {entries:?}");
+    let (key, edits) = &entries[0];
+    assert!(key.ends_with("main.fer"), "changed file is main.fer: {key}");
+    let edits = edits.as_arr().expect("edits array");
+    assert_eq!(edits.len(), 2, "two edits: {edits:?}");
+    let ranges: Vec<(i64, i64, i64, i64, String)> = edits.iter().map(edit_range).collect();
+    assert!(ranges.contains(&(2, 3, 2, 9, "triple".to_string())), "definition edit: {ranges:?}");
+    assert!(ranges.contains(&(13, 12, 13, 18, "triple".to_string())), "call edit: {ranges:?}");
+
+    // Invalid name -> -32602.
+    let resp = s.rename(3, &uri, 13, 14, "not-an-ident");
+    assert_eq!(
+        resp.get("error").and_then(|e| e.get("code")).and_then(|v| v.as_i64()),
+        Some(-32602),
+        "invalid rename name: {resp:?}"
+    );
+
+    // A keyword is not a valid rename target either.
+    let resp = s.rename(4, &uri, 13, 14, "fn");
+    assert_eq!(
+        resp.get("error").and_then(|e| e.get("code")).and_then(|v| v.as_i64()),
+        Some(-32602),
+        "keyword rename name: {resp:?}"
+    );
+
+    // prepareRename on `double` returns the range + placeholder.
+    let resp = s.prepare_rename(5, &uri, 13, 14);
+    let result = resp.get("result").expect("prepareRename result");
+    assert_eq!(
+        result.get("placeholder").and_then(|v| v.as_str()),
+        Some("double")
+    );
+    let range = result.get("range").expect("prepareRename range");
+    let start = range.get("start").expect("range start");
+    let end = range.get("end").expect("range end");
+    assert_eq!(start.get("line").and_then(|v| v.as_i64()), Some(13));
+    assert_eq!(start.get("character").and_then(|v| v.as_i64()), Some(12));
+    assert_eq!(end.get("line").and_then(|v| v.as_i64()), Some(13));
+    assert_eq!(end.get("character").and_then(|v| v.as_i64()), Some(18));
+
+    // prepareRename on whitespace -> null.
+    let resp = s.prepare_rename(6, &uri, 1, 0);
+    assert_eq!(resp.get("result"), Some(&JVal::Null));
+
+    // Rename of a builtin method (`s.len`) -> -32602.
+    let with_len = COMPLETION_SRC.replace(
+        "    let v = double(p.x);\n}",
+        "    let v = double(p.x);\n    let n = s.len();\n}",
+    );
+    let file2 = dir.join("main2.fer");
+    write(&file2, &with_len);
+    let uri2 = uri_of(&file2);
+    s.did_open(&uri2, &with_len);
+    let _ = s.expect_diagnostics_for(&uri2);
+    let resp = s.rename(7, &uri2, 23, 15, "length");
+    assert_eq!(
+        resp.get("error").and_then(|e| e.get("code")).and_then(|v| v.as_i64()),
+        Some(-32602),
+        "builtin method rename: {resp:?}"
+    );
+    assert_eq!(s.shutdown_and_exit(), 0);
+}
+
+// ---------- session script 10: document symbols ----------
+
+fn symbol_names(symbols: &[JVal]) -> Vec<(String, i64, Vec<String>)> {
+    symbols
+        .iter()
+        .map(|sym| {
+            let name = sym.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let kind = sym.get("kind").and_then(|v| v.as_i64()).unwrap_or(0);
+            let children = sym
+                .get("children")
+                .and_then(|v| v.as_arr())
+                .map(|c| {
+                    c.iter()
+                        .map(|ch| ch.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (name, kind, children)
+        })
+        .collect()
+}
+
+#[test]
+fn lsp_document_symbols() {
+    let dir = temp_dir("doc-symbols");
+    let file = dir.join("main.fer");
+    write(&file, COMPLETION_SRC);
+    let uri = uri_of(&file);
+    let mut s = Session::start();
+    s.initialize(&uri_of(&dir));
+    s.did_open(&uri, COMPLETION_SRC);
+    let _ = s.expect_diagnostics_for(&uri);
+
+    let resp = s.document_symbols(2, &uri);
+    let symbols = resp.get("result").and_then(|r| r.as_arr()).expect("document symbols");
+    let names = symbol_names(symbols);
+    let top: Vec<&str> = names.iter().map(|(n, _, _)| n.as_str()).collect();
+    assert_eq!(top, vec!["Point", "get_x", "double", "make_point", "main"], "top-level symbols in source order: {top:?}");
+    let kinds: Vec<i64> = names.iter().map(|(_, k, _)| *k).collect();
+    assert_eq!(kinds, vec![23, 6, 12, 12, 12], "symbol kinds: {kinds:?}");
+    let point = names.iter().find(|(n, _, _)| n == "Point").unwrap();
+    assert_eq!(point.2, vec!["x", "y"], "struct children are its fields");
+    let double = names.iter().find(|(n, _, _)| n == "double").unwrap();
+    assert_eq!(double.2, vec!["x"], "fn children are its params");
+    let main = names.iter().find(|(n, _, _)| n == "main").unwrap();
+    assert_eq!(main.2, vec!["p", "s", "v"], "main children are its locals");
+    let make_point = names.iter().find(|(n, _, _)| n == "make_point").unwrap();
+    assert!(make_point.2.is_empty(), "make_point has no locals");
+    // selectionRange covers the name token: Point starts at (0, 7).
+    let point_sym = &symbols[0];
+    let sel = point_sym.get("selectionRange").expect("selectionRange");
+    assert_eq!(sel.get("start").and_then(|p| p.get("line")).and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(sel.get("start").and_then(|p| p.get("character")).and_then(|v| v.as_i64()), Some(7));
+    assert_eq!(s.shutdown_and_exit(), 0);
+}
+
+// ---------- session script 11: workspace symbols ----------
+
+#[test]
+fn lsp_workspace_symbols() {
+    let dir = temp_dir("workspace-symbols");
+    let (main_file, _cli, _lib) = hover_project(&dir);
+    let uri = uri_of(&main_file);
+    let text = std::fs::read_to_string(&main_file).unwrap();
+    let mut s = Session::start();
+    s.initialize(&uri_of(&dir.join("app")));
+    s.did_open(&uri, &text);
+    let _ = s.expect_diagnostics_for(&uri);
+
+    // "doub" matches the app's and the library's `double`.
+    let resp = s.workspace_symbols(2, "doub");
+    let items = resp.get("result").and_then(|r| r.as_arr()).expect("workspace symbols");
+    assert_eq!(items.len(), 2, "two doubles: {items:?}");
+    assert!(items.iter().all(|i| i.get("name").and_then(|v| v.as_str()) == Some("double")));
+
+    // Case-insensitive substring: "POINT" finds the struct.
+    let resp = s.workspace_symbols(3, "POINT");
+    let items = resp.get("result").and_then(|r| r.as_arr()).expect("workspace symbols");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].get("name").and_then(|v| v.as_str()), Some("Point"));
+    assert_eq!(items[0].get("kind").and_then(|v| v.as_i64()), Some(23));
+    assert_eq!(items[0].get("containerName").and_then(|v| v.as_str()), Some(""), "root file has no enclosing module");
+
+    // "helper" matches the module's and the library's helper.
+    let resp = s.workspace_symbols(4, "helper");
+    let items = resp.get("result").and_then(|r| r.as_arr()).expect("workspace symbols");
+    assert_eq!(items.len(), 2, "two helpers: {items:?}");
+
+    // Empty query lists every top-level symbol in the index.
+    let resp = s.workspace_symbols(5, "");
+    let items = resp.get("result").and_then(|r| r.as_arr()).expect("workspace symbols");
+    let mut names: Vec<&str> = items
+        .iter()
+        .map(|i| i.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["Point", "cli", "double", "double", "helper", "helper", "main"]);
+
+    // No match -> empty array.
+    let resp = s.workspace_symbols(6, "zzz-no-such-symbol");
+    assert_eq!(resp.get("result"), Some(&JVal::Arr(vec![])));
+    assert_eq!(s.shutdown_and_exit(), 0);
+}
+
+// ---------- session script 12: semantic tokens ----------
+
+#[test]
+fn lsp_semantic_tokens() {
+    let dir = temp_dir("semantic-tokens");
+    let file = dir.join("main.fer");
+    write(&file, COMPLETION_SRC);
+    let uri = uri_of(&file);
+    let mut s = Session::start();
+    s.initialize(&uri_of(&dir));
+    s.did_open(&uri, COMPLETION_SRC);
+    let _ = s.expect_diagnostics_for(&uri);
+
+    let resp = s.semantic_tokens(2, &uri);
+    let tokens = decode_semantic_tokens(&resp);
+    assert!(!tokens.is_empty(), "tokens returned");
+    // Strictly increasing positions (delta encoding is well-formed).
+    let mut prev = (0i64, -1i64);
+    for (line, col, len, _ty, _mods) in &tokens {
+        assert!(*len > 0);
+        assert!(
+            *line > prev.0 || (*line == prev.0 && *col > prev.1),
+            "tokens strictly ordered: {tokens:?}"
+        );
+        prev = (*line, *col);
+    }
+    let at = |line: i64, col: i64| tokens.iter().find(|(l, c, _, _, _)| *l == line && *c == col);
+    // Keywords: `struct` (0, 0) and `fn` (11, 0).
+    assert_eq!(at(0, 0).map(|t| t.3), Some(15), "struct is a keyword");
+    assert_eq!(at(11, 0).map(|t| t.3), Some(15), "fn is a keyword");
+    assert_eq!(at(20, 4).map(|t| t.3), Some(15), "let is a keyword");
+    // `Point` definition (0, 7): struct + declaration (modifier bit 1).
+    let point = at(0, 7).expect("Point token");
+    assert_eq!(point.3, 5, "Point is a struct");
+    assert_eq!(point.4 & 1, 1, "Point is a declaration");
+    assert_eq!(point.2, 5, "Point length");
+    // `double` definition (11, 3): function + declaration.
+    let dbl = at(11, 3).expect("double def token");
+    assert_eq!(dbl.3, 12, "double is a function");
+    assert_eq!(dbl.4 & 1, 1, "double is a declaration");
+    // `double` call (22, 12): function, no declaration bit.
+    let call = at(22, 12).expect("double call token");
+    assert_eq!(call.3, 12, "double call is a function");
+    assert_eq!(call.4 & 1, 0, "call is not a declaration");
+    // `get_x` definition (6, 7): method + declaration.
+    let get_x = at(6, 7).expect("get_x token");
+    assert_eq!(get_x.3, 13, "get_x is a method");
+    assert_eq!(get_x.4 & 1, 1, "get_x is a declaration");
+    // `self` (7, 8): variable; `x` in `self.x` (7, 13): property.
+    assert_eq!(at(7, 8).map(|t| t.3), Some(8), "self is a variable");
+    assert_eq!(at(7, 13).map(|t| t.3), Some(9), "x in self.x is a property");
+    // `p` use (22, 19): variable; `x` in `p.x` (22, 21): property.
+    assert_eq!(at(22, 19).map(|t| t.3), Some(8), "p is a variable");
+    assert_eq!(at(22, 21).map(|t| t.3), Some(9), "x in p.x is a property");
+    // `String` (21, 12): type; `"hi"` (21, 25): string, length 4.
+    assert_eq!(at(21, 12).map(|t| t.3), Some(1), "String is a type");
+    let hi = at(21, 25).expect("string token");
+    assert_eq!(hi.3, 18, "\"hi\" is a string");
+    assert_eq!(hi.2, 4, "string length includes quotes");
+    // `1` in `Point { x: 1, y: 2 }` (20, 23): number.
+    assert_eq!(at(20, 23).map(|t| t.3), Some(19), "1 is a number");
+    assert_eq!(s.shutdown_and_exit(), 0);
+}
+
+// ---------- session script 13: completionItem/resolve ----------
+
+#[test]
+fn lsp_completion_resolve() {
+    let dir = temp_dir("completion-resolve");
+    let file = dir.join("main.fer");
+    write(&file, COMPLETION_SRC);
+    let uri = uri_of(&file);
+    let mut s = Session::start();
+    s.initialize(&uri_of(&dir));
+    s.did_open(&uri, COMPLETION_SRC);
+    let _ = s.expect_diagnostics_for(&uri);
+
+    // A symbol item gains Markdown documentation with its detail.
+    let item = "{\"label\":\"double\",\"kind\":3,\"detail\":\"fn double(x: i32) -> i32\",\"insertText\":\"double\",\"insertTextFormat\":1}";
+    let resp = s.resolve_item(2, item);
+    let result = resp.get("result").expect("resolve result");
+    let doc = result.get("documentation").expect("documentation added");
+    assert_eq!(doc.get("kind").and_then(|v| v.as_str()), Some("markdown"));
+    let value = doc.get("value").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(value.contains("fn double(x: i32) -> i32"), "documentation has the signature: {value}");
+    assert_eq!(result.get("label").and_then(|v| v.as_str()), Some("double"), "label unchanged");
+
+    // A snippet item gains a one-line description.
+    let item = "{\"label\":\"fn\",\"kind\":15,\"detail\":\"snippet\",\"insertText\":\"fn ...\",\"insertTextFormat\":2}";
+    let resp = s.resolve_item(3, item);
+    let result = resp.get("result").expect("resolve result");
+    let doc = result.get("documentation").expect("snippet documentation");
+    let value = doc.get("value").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(value.contains("Snippet"), "snippet documentation: {value}");
+
+    // An item with no detail is returned unchanged.
+    let item = "{\"label\":\"mystery\",\"kind\":1}";
+    let resp = s.resolve_item(4, item);
+    let result = resp.get("result").expect("resolve result");
+    assert!(result.get("documentation").is_none(), "no documentation without detail");
+
+    // An item that already has documentation is returned unchanged.
+    let item = "{\"label\":\"double\",\"kind\":3,\"detail\":\"fn double(x: i32) -> i32\",\"documentation\":{\"kind\":\"markdown\",\"value\":\"custom\"}}";
+    let resp = s.resolve_item(5, item);
+    let result = resp.get("result").expect("resolve result");
+    let value = result
+        .get("documentation")
+        .and_then(|d| d.get("value"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert_eq!(value, "custom", "existing documentation kept");
+    assert_eq!(s.shutdown_and_exit(), 0);
+}
+
+// ---------- session script 14: signature help ----------
+
+const SIGNATURE_SRC: &str = "struct Point {\n    x: i32,\n    y: i32,\n}\n\nimpl Point {\n    fn get_x(&self) -> i32 {\n        self.x\n    }\n}\n\nfn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\nfn main() {\n    let p = Point { x: 1, y: 2 };\n    let s = add(1, 2);\n    let g = p.get_x();\n    let t = String::from(\"hi\");\n    println!(\"{}\", s + g);\n}\n";
+
+#[test]
+fn lsp_signature_help() {
+    let dir = temp_dir("signature-help");
+    let file = dir.join("main.fer");
+    write(&file, SIGNATURE_SRC);
+    let uri = uri_of(&file);
+    let mut s = Session::start();
+    s.initialize(&uri_of(&dir));
+    s.did_open(&uri, SIGNATURE_SRC);
+    let _ = s.expect_diagnostics_for(&uri);
+
+    // `add(1, 2)` line 17: cursor just after `(` (17, 16) -> first param.
+    let resp = s.signature_help(2, &uri, 17, 16);
+    let result = resp.get("result").expect("signature help result");
+    let sigs = result.get("signatures").and_then(|v| v.as_arr()).expect("signatures");
+    assert_eq!(sigs.len(), 1);
+    assert_eq!(sigs[0].get("label").and_then(|v| v.as_str()), Some("fn add(a: i32, b: i32) -> i32"));
+    assert_eq!(result.get("activeSignature").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(result.get("activeParameter").and_then(|v| v.as_i64()), Some(0));
+    let params = sigs[0].get("parameters").and_then(|v| v.as_arr()).expect("parameters");
+    assert_eq!(params.len(), 2);
+    assert_eq!(params[0].get("label").and_then(|v| v.as_str()), Some("a: i32"));
+    assert_eq!(params[1].get("label").and_then(|v| v.as_str()), Some("b: i32"));
+
+    // Cursor after the comma (17, 19) -> second param.
+    let resp = s.signature_help(3, &uri, 17, 19);
+    let result = resp.get("result").expect("signature help result");
+    assert_eq!(result.get("activeParameter").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(
+        result.get("signatures").and_then(|s| s.as_arr()).and_then(|a| a.first()).and_then(|s| s.get("label")).and_then(|v| v.as_str()),
+        Some("fn add(a: i32, b: i32) -> i32")
+    );
+
+    // Method call `p.get_x()` (18, 20): the receiver-qualified signature.
+    let resp = s.signature_help(4, &uri, 18, 20);
+    let result = resp.get("result").expect("signature help result");
+    assert_eq!(
+        result.get("signatures").and_then(|s| s.as_arr()).and_then(|a| a.first()).and_then(|s| s.get("label")).and_then(|v| v.as_str()),
+        Some("fn Point::get_x(&self) -> i32")
+    );
+    assert_eq!(result.get("activeParameter").and_then(|v| v.as_i64()), Some(0));
+
+    // Associated function `String::from(` (19, 25): builtin table fallback.
+    let resp = s.signature_help(5, &uri, 19, 25);
+    let result = resp.get("result").expect("signature help result");
+    assert_eq!(
+        result.get("signatures").and_then(|s| s.as_arr()).and_then(|a| a.first()).and_then(|s| s.get("label")).and_then(|v| v.as_str()),
+        Some("fn String::from(s: &str) -> String")
+    );
+
+    // Outside any call (16, 4) -> null.
+    let resp = s.signature_help(6, &uri, 16, 4);
+    assert_eq!(resp.get("result"), Some(&JVal::Null));
+    assert_eq!(s.shutdown_and_exit(), 0);
+}
+
+// ---------- session script 15: incremental sync ----------
+
+#[test]
+fn lsp_incremental_sync() {
+    let dir = temp_dir("incremental");
+    let file = dir.join("main.fer");
+    let src = "fn double(x: i32) -> i32 {\n    x * 2\n}\n\nfn main() {\n    let v = double(21);\n    println!(\"{}\", v);\n}\n";
+    write(&file, src);
+    let uri = uri_of(&file);
+    let mut s = Session::start();
+    s.initialize(&uri_of(&dir));
+    s.did_open(&uri, src);
+    let _ = s.expect_diagnostics_for(&uri);
+
+    // Ranged edit 1: replace `21` with `22` (line 5, chars 19-21).
+    // The file still checks and hover still resolves.
+    s.did_change_range(&uri, 2, 5, 19, 5, 21, "22");
+    let notif = s.expect_diagnostics_for(&uri);
+    assert!(Session::diagnostics_of(&notif).is_empty(), "clean after valid edit");
+    let resp = s.hover(2, &uri, 5, 13);
+    assert!(hover_text(&resp).map(|d| d.contains("fn double")).unwrap_or(false));
+
+    // Ranged edit 2: break the call (`double` -> `doubl`).
+    // A diagnostic is published for the edited text.
+    s.did_change_range(&uri, 3, 5, 12, 5, 18, "doubl");
+    let notif = s.expect_diagnostics_for(&uri);
+    assert_eq!(Session::diagnostics_of(&notif).len(), 1, "one diagnostic after breaking edit");
+
+    // Ranged edit 3: fix it back (`doubl` -> `double`).
+    s.did_change_range(&uri, 4, 5, 12, 5, 17, "double");
+    let notif = s.expect_diagnostics_for(&uri);
+    assert!(Session::diagnostics_of(&notif).is_empty(), "clean after fix");
+
+    // Two changes in one notification, applied in order:
+    // insert a space before `21`... (replace `double(22)` with
+    // `double(21)` then `21` with `23`).
+    s.send(format!(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":{},\"version\":5}},\"contentChanges\":[{{\"range\":{{\"start\":{{\"line\":5,\"character\":19}},\"end\":{{\"line\":5,\"character\":21}}}},\"text\":\"21\"}},{{\"range\":{{\"start\":{{\"line\":5,\"character\":19}},\"end\":{{\"line\":5,\"character\":21}}}},\"text\":\"23\"}}]}}}}",
+        json_str(&uri)
+    ));
+    let notif = s.expect_diagnostics_for(&uri);
+    assert!(Session::diagnostics_of(&notif).is_empty(), "clean after two ranged edits");
+
+    // An out-of-range edit is logged and ignored: hover still works.
+    s.did_change_range(&uri, 6, 99, 0, 99, 1, "x");
+    std::thread::sleep(Duration::from_millis(200));
+    let stderr = s.stderr_lines.lock().unwrap().join("\n");
+    assert!(stderr.contains("could not be applied"), "out-of-range edit logged: {stderr}");
+    let resp = s.hover(3, &uri, 5, 13);
+    assert!(hover_text(&resp).map(|d| d.contains("fn double")).unwrap_or(false));
+
+    // A full-text change (no range) still replaces the document.
+    s.did_change(&uri, 7, src);
+    let notif = s.expect_diagnostics_for(&uri);
+    assert!(Session::diagnostics_of(&notif).is_empty());
+    assert_eq!(s.shutdown_and_exit(), 0);
 }

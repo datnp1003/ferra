@@ -1,0 +1,15 @@
+[package]
+name = "hello-server-v2"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+http = { path = "../http" }
+json = { path = "../json" }
+
+# Explicit bin name: the default binary would be the normalized
+# package name (`hello_server_v2`); V4.2.md §6.6 names the output
+# `target/hello-server-v2`.
+[[bin]]
+name = "hello-server-v2"
+path = "src/main.fer"

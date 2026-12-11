@@ -1,0 +1,29 @@
+// v3.2: atomics — AtomicI32 new/store/load/compare_exchange
+// (success + failure), AtomicBool flip, AtomicUsize store/load.
+// Expected stdout: `43`, `1`, `0`, `99` (one line each).
+fn main() {
+    let a = std::sync::atomic::AtomicI32::new(0);
+    a.store(42);
+    let ok = a.compare_exchange(42, 43);
+    println!("{}", a.load());
+    let b = std::sync::atomic::AtomicBool::new(false);
+    b.store(true);
+    let b_i = if b.load() {
+        1
+    } else {
+        0
+    };
+    println!("{}", b_i);
+    let ok2 = a.compare_exchange(42, 44);
+    let ok2_i = if ok2 {
+        1
+    } else {
+        0
+    };
+    println!("{}", ok2_i);
+    let c = std::sync::atomic::AtomicUsize::new(99);
+    println!("{}", c.load());
+    if !ok {
+        println!("bad-cas");
+    }
+}

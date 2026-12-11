@@ -1186,7 +1186,7 @@ fn bc_expr_borrow_of(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &
                 let out: Vec<i32> = Vec::new();
                 return out;
             }
-            if name == "std::env::args" || name == "std::fs::read_to_string" || name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::read_dir" || name == "std::env::current_dir" || name == "std::io::read_stdin_line" || name == "std::io::read_stdin_bytes" {
+            if name == "std::env::args" || name == "std::fs::read_to_string" || name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::remove_file" || name == "std::fs::remove_dir" || name == "std::fs::read_dir" || name == "std::env::current_dir" || name == "std::io::read_stdin_line" || name == "std::io::read_stdin_bytes" {
                 let out: Vec<i32> = Vec::new();
                 return out;
             }
@@ -1311,6 +1311,11 @@ fn bc_expr_borrow_of(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &
         return out;
     }
     if kind == AST_EXPR_TRY {
+        let inner = ast_a(&p.nodes, e);
+        return bc_expr_borrow_of(p,  info,  vars,  scopes,  bc,  origins, &mut *paths,  inner);
+    }
+    // v4.0: `.await` borrows through to the future.
+    if kind == AST_EXPR_AWAIT {
         let inner = ast_a(&p.nodes, e);
         return bc_expr_borrow_of(p,  info,  vars,  scopes,  bc,  origins, &mut *paths,  inner);
     }
@@ -1618,6 +1623,12 @@ fn bc_check_escaped_value(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em
         bc_check_escaped_value(p,  info, &mut *bc, &mut *em,  vars,  scopes,  origins, &mut *paths,  inner,  max_depth,  ctx);
         return;
     }
+    // v4.0: `.await` escapes through to the future.
+    if kind == AST_EXPR_AWAIT {
+        let inner = ast_a(&p.nodes, e);
+        bc_check_escaped_value(p,  info, &mut *bc, &mut *em,  vars,  scopes,  origins, &mut *paths,  inner,  max_depth,  ctx);
+        return;
+    }
 }
 
 // ---------- types of expressions ----------
@@ -1904,6 +1915,16 @@ fn bc_expr_ty(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32
         }
         return -1;
     }
+    // v4.0: `.await` unwraps a `Future<T>` to its `T`.
+    if kind == AST_EXPR_AWAIT {
+        let inner = ast_a(&p.nodes, e);
+        let it = bc_expr_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  inner);
+        let nm = tc_info_ty_named_name(info, it);
+        if nm == "Future" && tc_info_ty_nargs(info, it) == 1 {
+            return tc_info_ty_arg(info, it, 0);
+        }
+        return -1;
+    }
     return -1;
 }
 
@@ -2109,7 +2130,7 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         if name == "std::fs::read_dir" {
             return tc_info_find_ty(info, "Result<Vec<String>, String>");
         }
-        if name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" {
+        if name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::remove_file" || name == "std::fs::remove_dir" {
             return tc_info_find_ty(info, "Result<(), String>");
         }
         if name == "vec!" {
@@ -2122,6 +2143,18 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         }
         if name == "String::from" {
             return tc_info_find_ty(info, "String");
+        }
+        // v3.2 (B4): `std::net` — `String::from_utf8`
+        // returns `Result<String, String>`; `bind` /
+        // `connect` return `Result<Handle, String>`.
+        if name == "String::from_utf8" {
+            return tc_info_find_ty(info, "Result<String, String>");
+        }
+        if name == "std::net::TcpListener::bind" {
+            return tc_info_find_ty(info, "Result<TcpListener, String>");
+        }
+        if name == "std::net::TcpStream::connect" {
+            return tc_info_find_ty(info, "Result<TcpStream, String>");
         }
         if name == "Vec::new" {
             return tc_info_find_ty(info, "Vec<i32>");
@@ -2164,6 +2197,46 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         // unknown (-1), like `Vec::new` above. Both handles are
         // `Move`, so the placeholder never affects move tracking.
         if name == "std::sync::mpsc::channel" {
+            return -1;
+        }
+        // v3.2: `std::thread::scope(f, &x)` returns `T`, the
+        // thread function's return type.
+        if name == "std::thread::scope" {
+            if llen == 0 {
+                return -1;
+            }
+            let fnode = p.children[lst];
+            if ast_kind(&p.nodes, fnode) != AST_EXPR_IDENT {
+                return -1;
+            }
+            let fname = program_node_text(p, fnode);
+            let fidx = tc_info_fn(info, &fname);
+            if fidx < 0 {
+                return -1;
+            }
+            return tc_info_fn_ret(info, fidx);
+        }
+        // v3.2: the atomic constructors return the atomic
+        // type; `sleep` / `yield_now` return `()`;
+        // `unbounded_channel` is the `channel()` shape;
+        // `select` returns `(i32, Option<T>)` with an
+        // unknowable `T` (like `channel()`'s -1 above).
+        if name == "std::sync::atomic::AtomicBool::new" {
+            return tc_info_find_ty(info, "AtomicBool");
+        }
+        if name == "std::sync::atomic::AtomicI32::new" {
+            return tc_info_find_ty(info, "AtomicI32");
+        }
+        if name == "std::sync::atomic::AtomicUsize::new" {
+            return tc_info_find_ty(info, "AtomicUsize");
+        }
+        if name == "std::thread::sleep" || name == "std::thread::yield_now" {
+            return tc_info_find_ty(info, "()");
+        }
+        if name == "std::sync::mpsc::unbounded_channel" {
+            return -1;
+        }
+        if name == "std::sync::mpsc::select" {
             return -1;
         }
         if name == "Box::new" {
@@ -2251,7 +2324,13 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         }
         // v1.2/v1.3: `m.lock()` / `h.join()` / `tx.send(v)` /
         // `rx.recv()` / `tx.clone()` — typed from the receiver.
-        if mname == "lock" || mname == "join" || mname == "send" || mname == "recv" || mname == "clone" {
+        // v3.2: the guard lists every method name with an arm
+        // inside this block (`try_send` / `try_recv` /
+        // `try_lock` / `is_poisoned` / `load` / `store` /
+        // `compare_exchange`, and the `std::net` methods) —
+        // without the name here the arm below never runs and
+        // the call's type stays unknown (-1).
+        if mname == "lock" || mname == "join" || mname == "send" || mname == "recv" || mname == "clone" || mname == "try_send" || mname == "try_recv" || mname == "try_lock" || mname == "is_poisoned" || mname == "load" || mname == "store" || mname == "compare_exchange" || mname == "accept" || mname == "read_up_to" || mname == "write_all" || mname == "write_all_str" {
             let base = ast_a(&p.nodes, callee);
             let bt = tc_info_ty_strip_refs(info, bc_expr_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  base));
             let nm = tc_info_ty_named_name(info, bt);
@@ -2275,11 +2354,83 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
                 }
                 return -1;
             }
+            // v3.2: `tx.try_send(v)` returns `bool`;
+            // `rx.try_recv()` returns `Option<T>`.
+            if mname == "try_send" {
+                if nm == "Sender" {
+                    return tc_info_find_ty(info, "bool");
+                }
+                return -1;
+            }
             if mname == "recv" {
                 if nm == "Receiver" && tc_info_ty_nargs(info, bt) == 1 {
                     let inner = tc_info_ty_string(info, tc_info_ty_arg(info, bt, 0));
                     let s = format!("Option<{}>", inner);
                     return tc_info_find_ty(info, &s);
+                }
+                return -1;
+            }
+            if mname == "try_recv" {
+                if nm == "Receiver" && tc_info_ty_nargs(info, bt) == 1 {
+                    let inner = tc_info_ty_string(info, tc_info_ty_arg(info, bt, 0));
+                    let s = format!("Option<{}>", inner);
+                    return tc_info_find_ty(info, &s);
+                }
+                return -1;
+            }
+            // v3.2: `m.try_lock()` returns
+            // `Option<MutexGuard<T>>` (the `lock` shape above);
+            // `m.is_poisoned()` returns `bool`; the atomic
+            // methods return the payload type (`load`), `()`
+            // (`store`) or `bool` (`compare_exchange`).
+            if mname == "try_lock" {
+                if nm == "Mutex" && tc_info_ty_nargs(info, bt) == 1 {
+                    let inner = tc_info_ty_string(info, tc_info_ty_arg(info, bt, 0));
+                    let s = format!("Option<MutexGuard<{}>>", inner);
+                    return tc_info_find_ty(info, &s);
+                }
+                return -1;
+            }
+            if mname == "is_poisoned" {
+                return tc_info_find_ty(info, "bool");
+            }
+            if mname == "load" {
+                if nm == "AtomicBool" {
+                    return tc_info_find_ty(info, "bool");
+                }
+                if nm == "AtomicI32" {
+                    return tc_info_find_ty(info, "i32");
+                }
+                if nm == "AtomicUsize" {
+                    return tc_info_find_ty(info, "i64");
+                }
+                return -1;
+            }
+            if mname == "store" {
+                return tc_info_find_ty(info, "()");
+            }
+            if mname == "compare_exchange" {
+                return tc_info_find_ty(info, "bool");
+            }
+            // v3.2 (B4): `std::net` — `accept()` returns
+            // `Result<TcpStream, String>`; `read_up_to(n)`
+            // returns `Result<Vec<u8>, String>`; `write_all`
+            // / `write_all_str` return `Result<(), String>`.
+            if mname == "accept" {
+                if nm == "TcpListener" {
+                    return tc_info_find_ty(info, "Result<TcpStream, String>");
+                }
+                return -1;
+            }
+            if mname == "read_up_to" {
+                if nm == "TcpStream" {
+                    return tc_info_find_ty(info, "Result<Vec<u8>, String>");
+                }
+                return -1;
+            }
+            if mname == "write_all" || mname == "write_all_str" {
+                if nm == "TcpStream" {
+                    return tc_info_find_ty(info, "Result<(), String>");
                 }
                 return -1;
             }
@@ -3466,6 +3617,13 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  inner,  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
         return;
     }
+    // v4.0: `.await` consumes the future (a second await on
+    // the same future is a use-after-move error).
+    if kind == AST_EXPR_AWAIT {
+        let inner = ast_a(&p.nodes, e);
+        bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  inner,  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
+        return;
+    }
 }
 
 // Use a variable as a value. A read is blocked only by a
@@ -3708,7 +3866,7 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             }
             return;
         }
-        if name == "String::from" || name == "format!" || name == "std::env::args" || name == "std::fs::read_to_string" || name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::read_dir" || name == "std::env::current_dir" || name == "std::io::read_stdin_line" || name == "std::io::read_stdin_bytes" {
+        if name == "String::from" || name == "format!" || name == "std::env::args" || name == "std::fs::read_to_string" || name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::remove_file" || name == "std::fs::remove_dir" || name == "std::fs::read_dir" || name == "std::env::current_dir" || name == "std::io::read_stdin_line" || name == "std::io::read_stdin_bytes" {
             let mut i = 0;
             while i < args_len {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_READ,  BC_DEST_TRANSIENT);
@@ -3762,6 +3920,69 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         if name == "std::thread::spawn" {
             if args_len > 1 {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + 1],  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
+            }
+            return;
+        }
+        // v3.2: `std::thread::scope(f, &x)` — the first
+        // argument is a function name, not a value; the
+        // second is a borrow of its owner for the duration
+        // of the call (the ordinary call-argument borrow
+        // machinery — see `bc_check_borrow` — with the
+        // thread-boundary reference ban exempted, because
+        // the join is inside the call).
+        if name == "std::thread::scope" {
+            if args_len > 1 {
+                bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + 1],  BC_CTX_READ,  BC_DEST_TRANSIENT);
+            }
+            return;
+        }
+        // v3.2: `std::thread::sleep(ms)` only reads its
+        // argument; `yield_now()` and `unbounded_channel()`
+        // take none.
+        if name == "std::thread::sleep" {
+            let mut i = 0;
+            while i < args_len {
+                bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_READ,  BC_DEST_TRANSIENT);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                i += 1;
+            }
+            return;
+        }
+        if name == "std::thread::yield_now" || name == "std::sync::mpsc::unbounded_channel" {
+            return;
+        }
+        // v3.2: `std::sync::mpsc::select(&rx1, &rx2)` — both
+        // arguments are borrows, checked as reads.
+        if name == "std::sync::mpsc::select" {
+            let mut i = 0;
+            while i < args_len {
+                bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_READ,  BC_DEST_TRANSIENT);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                i += 1;
+            }
+            return;
+        }
+        // v3.2 (B4): `std::net` — `bind` / `connect` only
+        // read their `&str` address argument. (`String::
+        // from_utf8` needs no arm: the default below moves
+        // its argument, which is what the lowering does —
+        // the bytes are consumed whether validation succeeds
+        // or not. The socket methods need no arm either: the
+        // fallthrough at the end of this function reads the
+        // base and the arguments, which is what their
+        // lowering does.)
+        if name == "std::net::TcpListener::bind" || name == "std::net::TcpStream::connect" {
+            let mut i = 0;
+            while i < args_len {
+                bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_READ,  BC_DEST_TRANSIENT);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                i += 1;
             }
             return;
         }
@@ -3894,6 +4115,30 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             }
             return;
         }
+        // v3.2: `m.try_lock()` is a write use of the mutex
+        // exactly like `lock()` (the returned guard holds a
+        // mutable loan of the mutex until the guard's last
+        // use — conservative: the loan is created even when
+        // the `None` arm creates no guard).
+        if mname == "try_lock" {
+            bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_READ,  BC_DEST_TRANSIENT);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+            if bc[BC_MODE] == BC_CHECK {
+                let res = bc_resolve_place(p,  info, &*vars, &*scopes, &*bc, &*origins, &*paths,  base);
+                bc_check_place_intermediates(p, &mut *bc, &mut *em, &*vars, &*loans, &*paths,  &res);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                bc_check_place_roots(p, &mut *bc, &mut *em, &*vars, &*loans, &*paths,  &res,  BC_USE_WRITE);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                bc_create_borrow(p, &mut *bc, &mut *em, &*vars, &mut *loans, &mut *paths,  &res,  true,  dest,  bc[BC_CUR_LINE]);
+            }
+            return;
+        }
         // v1.2: `h.join()` consumes the handle (a move).
         if mname == "join" {
             bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
@@ -3904,8 +4149,10 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         // the handle (it stays live for the next `recv`);
         // `tx.clone()` reads the handle. No loans: concurrent
         // sends are the point, and mutual exclusion is the runtime
-        // lock's job.
-        if mname == "send" {
+        // lock's job. v3.2: `tx.try_send(v)` moves the value in
+        // like `send`; `rx.try_recv()` reads the handle like
+        // `recv`.
+        if mname == "send" || mname == "try_send" {
             let mut i = 0;
             while i < args_len {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
@@ -3917,7 +4164,7 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_READ,  BC_DEST_TRANSIENT);
             return;
         }
-        if mname == "recv" || mname == "clone" {
+        if mname == "recv" || mname == "clone" || mname == "try_recv" {
             bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_READ,  BC_DEST_TRANSIENT);
             return;
         }

@@ -1,6 +1,6 @@
 # Ferra — Frequently Asked Questions
 
-> Status: 2026-12-10, Ferra **3.1.0**, `cargo test` **454/454**.
+> Status: 2026-12-11, Ferra **4.1.0**, `cargo test` **531/531**.
 > This page answers questions from the verified state of the project
 > only. Every section has a **Shipped / Not yet** table: "shipped"
 > means it is implemented and measured in this repository; "not yet"
@@ -74,7 +74,7 @@ other toolchain: it is a static ELF, so download it and run it.
 3. Check it works:
 
 ```sh
-ferra --version   # ferra 3.1.0
+ferra --version   # ferra 4.1.0
 ferra --help
 ```
 
@@ -205,7 +205,7 @@ All of these are in `examples/` and run correctly:
 |---|---|
 | Linux x86-64 (ELF64, System V ABI) — primary target | shipped |
 | Windows x86-64 (`--target windows-x86_64`, PE32+) | shipped (v1.3), verified under Wine 9.0: `fib` = 55, `hello, ferra`, `wc` = 4 13 75, threads 5050/4000, channels mpsc 1000 |
-| macOS (Mach-O) | not yet — design sketched in `docs/design/WINDOWS-MACOS.md` §2.5 only; no runner on the Linux build host, so verification would be structural only |
+| macOS (Mach-O) | implemented (Intel x86-64 + ARM64), **structural verification only** — no binary executed on a real Mac yet; see `docs/VERIFICATION.md` §§3–4 for the exact manual steps. The Intel `ferra_argc` bug (B1) is fixed in code + regression test in v3.3, execution still unproven |
 | Real-Windows execution (not Wine) | not verified |
 | Windows: console subsystem only, unsigned `.exe`, no `--emit-asm`, no `ferra run` for Windows binaries on Linux | known limits |
 
@@ -236,7 +236,7 @@ methods on builtin targets are not callable — use a free function.
 | VS Code extension (`editors/vscode/`): `.fer` language, TextMate grammar, the same 12 snippets, LSP client, Format/Run/Check commands | shipped (packaged as `ferra-2.0.0.vsix`, **not** published to the marketplace) |
 | LSP: references, rename, signature help, code actions, document/workspace symbols, semantic tokens, incremental sync, `completionItem/resolve` | not yet |
 | LSP: hover/definition/completion need a successful check (a file that never checked clean has no analysis; snippets still work) | known limit |
-| VS Code extension run inside real VS Code | not verified on the build host (no VS Code binary there) — install the `.vsix` on a machine with VS Code + the Ferra 2.0.0 binary and confirm |
+| VS Code extension run inside real VS Code | not verified — install the `.vsix` on a machine with VS Code + the Ferra binary and confirm (see `docs/VERIFICATION.md` §7 for what was checked without real VS Code: typecheck, compile, activation under a stub, grammar/snippets validity). The `.vsix` on disk is version 4.1.0, repackaged from the 4.1.0 source — real-VS-Code run still open |
 
 Use the LSP with any stdio JSON-RPC client: point it at the
 command `ferra lsp` for `.fer` files. In Neovim, for example:
@@ -252,7 +252,7 @@ buffer-only workflows show a "cannot read" diagnostic until saved).
 | Area | Status |
 |---|---|
 | GUI, web server, network, game libraries in the core language | not yet — planned as separate libraries, grouped in a monorepo (see §10) |
-| macOS target | not yet |
+| macOS target | implemented (Intel + ARM64), not yet executed on a real Mac |
 | Package registry / publishing | not yet |
 | Writing an OS (freestanding mode, raw pointers, inline asm, drivers) | not yet — long-term goal, see §10 |
 | Windows/macOS `.exe`/`.app` distribution, signed binaries | not yet |
@@ -261,13 +261,14 @@ buffer-only workflows show a "cannot read" diagnostic until saved).
 
 ## 7. How fast is Ferra? (measured numbers only)
 
-There is **no formal benchmark pack yet** — the numbers below are
-scattered measurements from the build host (Linux x86-64,
-2026-12-09). CLI startup time, tiny-program build time, and
-program runtime have **not been measured**. A formal benchmark
-pack (CLI startup p50, tiny build p50, native runtime p50, with
-the benchmark commit recorded) is a TODO for after the toolchain
-is complete.
+There is a formal benchmark pack (`./bench/run.sh`, raw record
+`bench/results.json`, full tables in `docs/BENCHMARK.md`). Latest
+run 2026-12-10, commit `e9110d7`, Linux x86-64 shared VM
+(AMD EPYC 9D25, 4 CPUs, 7,997 MB RAM), medians (p50): CLI startup
+**1.44 ms**, tiny build **4.01 ms**, native runtime fib(30) =
+832040 **11.87 ms**, `wc` on a 968,000-byte fixture **10.80 ms**.
+Re-run `./bench/run.sh` before quoting numbers — the older
+scattered measurements below are kept for history only.
 
 | Measurement | Result |
 |---|---|

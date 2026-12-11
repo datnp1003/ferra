@@ -1,0 +1,27 @@
+// v4.0: a `&mut self` trait method through a `dyn` value —
+// a counter incremented twice through the object, the value
+// read back through the object.
+// Expected stdout: `1`, `2`, `2` (one per line).
+trait Counter {
+    fn inc(&mut self) -> i32;
+    fn value(&self) -> i32;
+}
+
+impl Counter for i32 {
+    fn inc(&mut self) -> i32 {
+        *self = *self + 1;
+        return *self + 0;
+    }
+    fn value(&self) -> i32 {
+        return *self + 0;
+    }
+}
+
+fn main() {
+    let mut d: dyn Counter = 0;
+    let a = d.inc();
+    println!("{}", a);
+    let b = d.inc();
+    println!("{}", b);
+    println!("{}", d.value());
+}

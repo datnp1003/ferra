@@ -163,13 +163,58 @@ impl VersionReq {
     }
 }
 
-/// One `[dependencies]` entry (§2.4).
+/// One `[dependencies]` entry (§2.4, extended in v3.4 —
+/// docs/design/V3.4.md §3.1: exactly one source kind).
 #[derive(Debug, Clone)]
 pub struct Dependency {
     pub name: String,
-    pub path: String,
+    /// v2.0 path dependency (`None` for registry/git deps).
+    pub path: Option<String>,
     pub version: Option<VersionReq>,
+    /// v3.4 registry dependency: the registry URL/path as
+    /// written (`None` = the default registry).
+    pub registry: Option<String>,
+    /// v3.4 git dependency: the git URL.
+    pub git: Option<String>,
+    /// v3.4 git ref: exactly one of these may be set.
+    pub git_rev: Option<String>,
+    pub git_tag: Option<String>,
+    pub git_branch: Option<String>,
     pub line: usize,
+}
+
+impl Dependency {
+    /// True for a v2.0 path dependency.
+    pub fn is_path(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// True for a v3.4 registry dependency (a version
+    /// requirement with no `path` and no `git`).
+    pub fn is_registry(&self) -> bool {
+        self.path.is_none() && self.git.is_none() && self.version.is_some()
+    }
+
+    /// True for a v3.4 git dependency.
+    pub fn is_git(&self) -> bool {
+        self.git.is_some()
+    }
+
+    /// The git ref as written (`rev`, `tag`, or `branch`
+    /// value), or `"HEAD"` when none was given. The second
+    /// element is true when the ref is a pinned `rev`
+    /// (immutable, never re-fetched — docs/design/V3.4.md §8).
+    pub fn git_ref(&self) -> (String, bool) {
+        if let Some(r) = &self.git_rev {
+            (r.clone(), true)
+        } else if let Some(t) = &self.git_tag {
+            (t.clone(), false)
+        } else if let Some(b) = &self.git_branch {
+            (b.clone(), false)
+        } else {
+            ("HEAD".to_string(), false)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -788,31 +833,94 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
             };
             let mut dep_path: Option<String> = None;
             let mut dep_version: Option<VersionReq> = None;
+            // v3.4 (docs/design/V3.4.md §3.1): registry + git keys.
+            let mut dep_registry: Option<String> = None;
+            let mut dep_git: Option<String> = None;
+            let mut dep_rev: Option<String> = None;
+            let mut dep_tag: Option<String> = None;
+            let mut dep_branch: Option<String> = None;
             for (tk, tv, tline) in table {
                 match tk.as_str() {
                     "path" => dep_path = Some(tv.clone()),
                     "version" => {
                         dep_version = Some(VersionReq::parse(tv, key, path, *tline)?);
                     }
+                    "registry" => dep_registry = Some(tv.clone()),
+                    "git" => dep_git = Some(tv.clone()),
+                    "rev" => dep_rev = Some(tv.clone()),
+                    "tag" => dep_tag = Some(tv.clone()),
+                    "branch" => dep_branch = Some(tv.clone()),
                     other => {
                         return Err(format!(
-                            "error: unsupported dependency key '{other}' for '{key}' in ferra.toml at {}:{tline}: only 'path' and 'version' are supported in v2.0",
+                            "error: unsupported dependency key '{other}' for '{key}' in ferra.toml at {}:{tline}: only 'path', 'version', 'registry', 'git', 'rev', 'tag', and 'branch' are supported in v3.4",
                             path.display()
                         ));
                     }
                 }
             }
-            let Some(dep_path) = dep_path else {
+            // Exactly one source kind (§3.1).
+            let refs = [dep_rev.is_some(), dep_tag.is_some(), dep_branch.is_some()]
+                .iter()
+                .filter(|b| **b)
+                .count();
+            if refs > 1 {
                 return Err(parse_error(
                     path,
                     *line,
-                    &format!("dependency '{key}' requires a 'path'"),
+                    &format!("dependency '{key}' specifies more than one of 'rev', 'tag', 'branch'; pass exactly one (or none for the default branch)"),
                 ));
-            };
+            }
+            if dep_path.is_some() && dep_git.is_some() {
+                return Err(parse_error(
+                    path,
+                    *line,
+                    &format!("dependency '{key}' specifies both 'git' and 'path'; a dependency has exactly one source"),
+                ));
+            }
+            if dep_path.is_some() && dep_registry.is_some() {
+                return Err(parse_error(
+                    path,
+                    *line,
+                    &format!("dependency '{key}' specifies both 'registry' and 'path'; a dependency has exactly one source"),
+                ));
+            }
+            if dep_git.is_some() && dep_registry.is_some() {
+                return Err(parse_error(
+                    path,
+                    *line,
+                    &format!("dependency '{key}' specifies both 'registry' and 'git'; a dependency has exactly one source"),
+                ));
+            }
+            if dep_registry.is_some() && dep_version.is_none() {
+                return Err(parse_error(
+                    path,
+                    *line,
+                    &format!("dependency '{key}' has a 'registry' but no 'version'; a registry dependency needs a version requirement"),
+                ));
+            }
+            if dep_git.is_none() && refs > 0 {
+                return Err(parse_error(
+                    path,
+                    *line,
+                    &format!("dependency '{key}' has a git ref but no 'git'; 'rev', 'tag', and 'branch' need a 'git' URL"),
+                ));
+            }
+            if dep_path.is_none() && dep_version.is_none() && dep_git.is_none() {
+                return Err(parse_error(
+                    path,
+                    *line,
+                    &format!("dependency '{key}' requires one of 'path', 'version' (registry), or 'git'"),
+                ));
+            }
             manifest.dependencies.push(Dependency {
                 name: key.clone(),
                 path: dep_path,
                 version: dep_version,
+                registry: dep_registry,
+                git: dep_git,
+                git_rev: dep_rev,
+                git_tag: dep_tag,
+                git_branch: dep_branch,
                 line: *line,
             });
         }
@@ -961,7 +1069,7 @@ mod tests {
         assert_eq!(m.authors, vec!["Dat Nguyen"]);
         assert_eq!(m.dependencies.len(), 2);
         assert_eq!(m.dependencies[0].name, "text-utils");
-        assert_eq!(m.dependencies[0].path, "../text-utils");
+        assert_eq!(m.dependencies[0].path.as_deref(), Some("../text-utils"));
         assert_eq!(m.dependencies[0].version.as_ref().unwrap().text, "^0.1.0");
         assert!(m.dependencies[1].version.is_none());
         // Implicit bin (no [lib], no [[bin]]).
@@ -1068,13 +1176,73 @@ mod tests {
     #[test]
     fn unsupported_dependency_key_is_error() {
         let err = parse(
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = { path = \"../text-utils\", git = \"https://example.com\" }\n",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = { path = \"../text-utils\", features = \"x\" }\n",
         )
         .unwrap_err();
         assert_eq!(
             err,
-            "error: unsupported dependency key 'git' for 'text-utils' in ferra.toml at ferra.toml:5: only 'path' and 'version' are supported in v2.0"
+            "error: unsupported dependency key 'features' for 'text-utils' in ferra.toml at ferra.toml:5: only 'path', 'version', 'registry', 'git', 'rev', 'tag', and 'branch' are supported in v3.4"
         );
+    }
+
+    #[test]
+    fn registry_and_git_deps_parse() {
+        let m = parse(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nshout = { version = \"^0.2.0\" }\npinned = { version = \"=0.2.0\", registry = \"/srv/reg\" }\nnet-extra = { git = \"https://example.com/net-extra\", tag = \"v0.3.0\" }\nnet-dev = { git = \"/srv/git/net-extra\", rev = \"a1b2c3d4\" }\nplain-git = { git = \"https://example.com/plain\" }\n",
+        )
+        .unwrap();
+        assert_eq!(m.dependencies.len(), 5);
+        let shout = &m.dependencies[0];
+        assert!(shout.is_registry());
+        assert_eq!(shout.registry, None);
+        assert_eq!(shout.version.as_ref().unwrap().text, "^0.2.0");
+        let pinned = &m.dependencies[1];
+        assert!(pinned.is_registry());
+        assert_eq!(pinned.registry.as_deref(), Some("/srv/reg"));
+        let net = &m.dependencies[2];
+        assert!(net.is_git());
+        assert_eq!(net.git_ref(), ("v0.3.0".to_string(), false));
+        let dev = &m.dependencies[3];
+        assert_eq!(dev.git_ref(), ("a1b2c3d4".to_string(), true));
+        let plain = &m.dependencies[4];
+        assert_eq!(plain.git_ref(), ("HEAD".to_string(), false));
+    }
+
+    #[test]
+    fn dependency_source_conflicts_are_errors() {
+        // rev + tag together.
+        let err = parse(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { git = \"https://example.com/x\", rev = \"a\", tag = \"v1\" }\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("more than one of 'rev', 'tag', 'branch'"), "{err}");
+        // git + path.
+        let err = parse(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { git = \"https://example.com/x\", path = \"../x\" }\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("both 'git' and 'path'"), "{err}");
+        // registry without version.
+        let err = parse(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { registry = \"/srv/reg\" }\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("needs a version requirement"), "{err}");
+        // tag without git.
+        let err = parse(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { tag = \"v1\" }\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("need a 'git' URL"), "{err}");
+        // no source at all.
+        let err = parse(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { version = \"^0.1.0\" }\n",
+        );
+        // A bare version is a registry dep — valid, not an error.
+        assert!(err.is_ok(), "bare version is a registry dep");
+        // [features] is deferred (docs/design/V3.4.md §9).
+        let err = parse("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[features]\ndefault = [\"a\"]\n").unwrap_err();
+        assert!(err.contains("unknown section '[features]'"), "{err}");
     }
 
     #[test]

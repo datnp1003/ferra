@@ -1,0 +1,335 @@
+// regex package (docs/design/V4.2.md §2) end-to-end fixture.
+// Prints one labelled line per case; tests/regex_e2e.rs asserts
+// the exact output (direct and --emit-asm).
+
+fn main() {
+    let mut re = regex::new();
+
+    match regex::compile("hello", &mut re) {
+        Ok(()) => {
+            let f = regex::find(&re, "say hello");
+            println!("find hello {} {}", f.0, f.1);
+            println!("match hello {}", regex::is_match(&re, "say hello"));
+            println!("match bye {}", regex::is_match(&re, "bye"));
+        }
+        Err(e) => println!("compile hello err {}", e),
+    }
+
+    match regex::compile("(a+)(b+)", &mut re) {
+        Ok(()) => {
+            let caps = regex::captures(&re, "aabb");
+            println!("caps {} {} {} {} {} {}", caps[0], caps[1], caps[2], caps[3], caps[4], caps[5]);
+        }
+        Err(e) => println!("compile groups err {}", e),
+    }
+
+    match regex::compile("a|b", &mut re) {
+        Ok(()) => {
+            let f = regex::find(&re, "xb");
+            println!("alt {} {}", f.0, f.1);
+        }
+        Err(e) => println!("compile alt err {}", e),
+    }
+
+    match regex::compile("(a|ab)", &mut re) {
+        Ok(()) => {
+            let f = regex::find(&re, "ab");
+            println!("altfirst {} {}", f.0, f.1);
+        }
+        Err(e) => println!("compile altfirst err {}", e),
+    }
+
+    match regex::compile("(ab|a)", &mut re) {
+        Ok(()) => {
+            let f = regex::find(&re, "ab");
+            println!("altlong {} {}", f.0, f.1);
+        }
+        Err(e) => println!("compile altlong err {}", e),
+    }
+
+    match regex::compile("a?b", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "ab");
+            println!("qmark ab {} {}", a.0, a.1);
+            let b = regex::find(&re, "aab");
+            println!("qmark aab {} {}", b.0, b.1);
+            let c = regex::find(&re, "b");
+            println!("qmark b {} {}", c.0, c.1);
+        }
+        Err(e) => println!("compile qmark err {}", e),
+    }
+
+    match regex::compile("^hello$", &mut re) {
+        Ok(()) => {
+            let f = regex::find(&re, "hello");
+            println!("anchor {} {}", f.0, f.1);
+            println!("anchor no {}", regex::is_match(&re, "say hello"));
+        }
+        Err(e) => println!("compile anchor err {}", e),
+    }
+
+    match regex::compile("a.b", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "a\nb");
+            println!("dot nl {} {}", a.0, a.1);
+            let b = regex::find(&re, "axb");
+            println!("dot ok {} {}", b.0, b.1);
+        }
+        Err(e) => println!("compile dot err {}", e),
+    }
+
+    match regex::compile("[^a]+", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "bb\nbb");
+            println!("negclass {} {}", a.0, a.1);
+        }
+        Err(e) => println!("compile negclass err {}", e),
+    }
+
+    match regex::compile("[a-z]+", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "123abc456");
+            println!("class {} {}", a.0, a.1);
+        }
+        Err(e) => println!("compile class err {}", e),
+    }
+
+    match regex::compile("\\d+", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "abc123def");
+            println!("digit {} {}", a.0, a.1);
+        }
+        Err(e) => println!("compile digit err {}", e),
+    }
+
+    match regex::compile("\\w+", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "  hi_there! ");
+            println!("word {} {}", a.0, a.1);
+        }
+        Err(e) => println!("compile word err {}", e),
+    }
+
+    match regex::compile("a*", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "bbb");
+            println!("star empty {} {}", a.0, a.1);
+            let b = regex::find(&re, "aaab");
+            println!("star greedy {} {}", b.0, b.1);
+        }
+        Err(e) => println!("compile star err {}", e),
+    }
+
+    match regex::compile("a+", &mut re) {
+        Ok(()) => {
+            println!("plus no {}", regex::is_match(&re, "bbb"));
+            let a = regex::find(&re, "baaa");
+            println!("plus yes {} {}", a.0, a.1);
+        }
+        Err(e) => println!("compile plus err {}", e),
+    }
+
+    match regex::compile("a{2,3}", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "aaaa");
+            println!("brace23 {} {}", a.0, a.1);
+            let b = regex::find(&re, "a");
+            println!("brace few {} {}", b.0, b.1);
+        }
+        Err(e) => println!("compile brace23 err {}", e),
+    }
+
+    match regex::compile("a{2}", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "aaa");
+            println!("brace exact {} {}", a.0, a.1);
+        }
+        Err(e) => println!("compile brace exact err {}", e),
+    }
+
+    match regex::compile("a{0,2}", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "aaa");
+            println!("brace02 {} {}", a.0, a.1);
+            let b = regex::find(&re, "b");
+            println!("brace02 empty {} {}", b.0, b.1);
+        }
+        Err(e) => println!("compile brace02 err {}", e),
+    }
+
+    match regex::compile("(ab){2}", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "ababab");
+            println!("grouprep {} {}", a.0, a.1);
+            let caps = regex::captures(&re, "ababab");
+            println!("grouprep caps {} {} {} {}", caps[0], caps[1], caps[2], caps[3]);
+        }
+        Err(e) => println!("compile grouprep err {}", e),
+    }
+
+    match regex::compile("(?:ab)+", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "ababx");
+            println!("noncap {} {}", a.0, a.1);
+            let caps = regex::captures(&re, "ababx");
+            println!("noncap len {}", caps.len());
+        }
+        Err(e) => println!("compile noncap err {}", e),
+    }
+
+    match regex::compile("((a)(b))", &mut re) {
+        Ok(()) => {
+            let caps = regex::captures(&re, "ab");
+            println!(
+                "nested {} {} {} {} {} {} {} {}",
+                caps[0],
+                caps[1],
+                caps[2],
+                caps[3],
+                caps[4],
+                caps[5],
+                caps[6],
+                caps[7],
+            );
+        }
+        Err(e) => println!("compile nested err {}", e),
+    }
+
+    match regex::compile("(a)|(b)", &mut re) {
+        Ok(()) => {
+            let caps = regex::captures(&re, "b");
+            println!(
+                "nonpart {} {} {} {} {} {}",
+                caps[0],
+                caps[1],
+                caps[2],
+                caps[3],
+                caps[4],
+                caps[5],
+            );
+        }
+        Err(e) => println!("compile nonpart err {}", e),
+    }
+
+    match regex::compile("(a+)+$", &mut re) {
+        Ok(()) => {
+            let mut s = String::from("");
+            let mut k = 0;
+            while k < 30 {
+                s.push('a');
+                k = k + 1;
+            }
+            s.push('b');
+            println!("redos {}", regex::is_match(&re, &s));
+            let mut s2 = String::from("");
+            let mut k2 = 0;
+            while k2 < 30 {
+                s2.push('a');
+                k2 = k2 + 1;
+            }
+            println!("redos2 {}", regex::is_match(&re, &s2));
+        }
+        Err(e) => println!("compile redos err {}", e),
+    }
+
+    match regex::compile("", &mut re) {
+        Ok(()) => println!("err empty ok"),
+        Err(e) => println!("err empty {}", e),
+    }
+    match regex::compile("(", &mut re) {
+        Ok(()) => println!("err paren ok"),
+        Err(e) => println!("err paren {}", e),
+    }
+    match regex::compile("a)", &mut re) {
+        Ok(()) => println!("err close ok"),
+        Err(e) => println!("err close {}", e),
+    }
+    match regex::compile("[a", &mut re) {
+        Ok(()) => println!("err bracket ok"),
+        Err(e) => println!("err bracket {}", e),
+    }
+    match regex::compile("a**", &mut re) {
+        Ok(()) => println!("err starstar ok"),
+        Err(e) => println!("err starstar {}", e),
+    }
+    match regex::compile("*a", &mut re) {
+        Ok(()) => println!("err leadstar ok"),
+        Err(e) => println!("err leadstar {}", e),
+    }
+    match regex::compile("\\x", &mut re) {
+        Ok(()) => println!("err escape ok"),
+        Err(e) => println!("err escape {}", e),
+    }
+    match regex::compile("a{1001}", &mut re) {
+        Ok(()) => println!("err range ok"),
+        Err(e) => println!("err range {}", e),
+    }
+    match regex::compile("a{2,1}", &mut re) {
+        Ok(()) => println!("err 21 ok"),
+        Err(e) => println!("err 21 {}", e),
+    }
+    match regex::compile("a{1x}", &mut re) {
+        Ok(()) => println!("err 1x ok"),
+        Err(e) => println!("err 1x {}", e),
+    }
+    match regex::compile("[z-a]", &mut re) {
+        Ok(()) => println!("err za ok"),
+        Err(e) => println!("err za {}", e),
+    }
+
+    match regex::compile("a{b", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "xa{b");
+            println!("litbrace {} {}", a.0, a.1);
+        }
+        Err(e) => println!("compile litbrace err {}", e),
+    }
+
+    match regex::compile("a\\.b", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "a.b");
+            println!("escdot {} {}", a.0, a.1);
+            println!("escdot no {}", regex::is_match(&re, "axb"));
+        }
+        Err(e) => println!("compile escdot err {}", e),
+    }
+
+    match regex::compile("ab+c", &mut re) {
+        Ok(()) => {
+            let re2 = regex::clone(&re);
+            let a = regex::find(&re2, "abbbc");
+            println!("clone {} {}", a.0, a.1);
+        }
+        Err(e) => println!("compile clone err {}", e),
+    }
+
+    match regex::compile("a^b", &mut re) {
+        Ok(()) => {
+            println!("caret {}", regex::is_match(&re, "ab"));
+        }
+        Err(e) => println!("compile caret err {}", e),
+    }
+
+    match regex::compile("a$b", &mut re) {
+        Ok(()) => {
+            println!("dollar {}", regex::is_match(&re, "ab"));
+        }
+        Err(e) => println!("compile dollar err {}", e),
+    }
+
+    match regex::compile("[]]+", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "a]]b");
+            println!("classclose {} {}", a.0, a.1);
+        }
+        Err(e) => println!("compile classclose err {}", e),
+    }
+
+    match regex::compile("\\D+", &mut re) {
+        Ok(()) => {
+            let a = regex::find(&re, "12ab34");
+            println!("nondigit {} {}", a.0, a.1);
+        }
+        Err(e) => println!("compile nondigit err {}", e),
+    }
+}

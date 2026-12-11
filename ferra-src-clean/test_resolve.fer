@@ -19,11 +19,14 @@
 // self-dep, two-spellings, compiler-too-old, workspace glob,
 // lockfile exact text, write/verify/stale, unsupported version)
 // plus Ferra-side extras (lexical normalization matrix,
-// relative-path matrix, display-path stripping, string sort).
+// relative-path matrix, display-path stripping, string sort)
+// and v3.4 cases (registry/git resolution, offline cache,
+// lockfile checksums).
 
 mod manifest_manifest;
 mod resolve_resolve;
 mod lockfile_lockfile;
+mod registry_registry;
 
 fn report(passed: bool, name: &str) -> bool {
     if passed {
@@ -80,10 +83,18 @@ fn t_resolve_cwd(manifest_path: &str, lock_dir: &str, cwd: &str) -> ResolveGraph
     return resolve_resolve(manifest_path, lock_dir, cwd, "2.0.0");
 }
 
+fn t_resolve_opts(manifest_path: &str, lock_dir: &str, home: &str, offline: i32, registry_override: &str, has_registry_override: i32) -> ResolveGraph {
+    return resolve_resolve_with_opts(manifest_path, lock_dir, "", "2.0.0", home, offline, registry_override, has_registry_override);
+}
+
 fn main() -> i32 {
     let mut passed = 0;
     let mut failed = 0;
     let base = String::from("/tmp/ferra-resolve-test");
+    // Fixtures must be fresh on every run: a previous run's
+    // published registry / populated cache would make the v3.4
+    // cases fail spuriously.
+    let _ = registry_remove_tree(&base);
     t_mkdir(&base);
 
     // 1. normalize-matrix: lexical path normalization (G04).
@@ -467,6 +478,151 @@ fn main() -> i32 {
         println!("src mismatch err: {}", v26_err);
     }
     if report(ok26, "lockfile-source-mismatch") { passed += 1; } else { failed += 1; }
+
+    // 27. registry-resolve (v3.4): shout 0.2.0 published to the
+    // default registry under the test home; app depends on it by
+    // bare version. Source is `registry+shout@0.2.0` and the
+    // checksum is the published one.
+    let home27 = format!("{}/reg27/home", base);
+    let reg27 = format!("{}/registry", home27);
+    let shout27 = format!("{}/reg27/shout", base);
+    t_pkg(&shout27, "shout", "0.2.0", true, "");
+    let m27 = manifest_parse_file(&format!("{}/ferra.toml", shout27));
+    let p27 = registry_publish(&m27, &shout27, &reg27, 0);
+    let app27 = format!("{}/reg27/app", base);
+    t_pkg(&app27, "app", "0.1.0", false, "[dependencies]\nshout = { version = \"^0.2.0\" }\n");
+    let g27 = t_resolve_opts(&format!("{}/ferra.toml", app27), &app27, &home27, 0, "", 0);
+    let mut ok27 = p27.0 && resolve_graph_ok(&g27) && resolve_graph_count(&g27) == 2;
+    ok27 = ok27 && resolve_graph_pkg_name(&g27, 0) == "shout" && resolve_graph_pkg_source(&g27, 0) == "registry+shout@0.2.0";
+    ok27 = ok27 && resolve_graph_pkg_checksum(&g27, 0) == p27.1 && resolve_graph_pkg_checksum(&g27, 0) != "";
+    ok27 = ok27 && resolve_graph_pkg_source(&g27, 1) == "path+." && resolve_graph_pkg_checksum(&g27, 1) == "";
+    if !ok27 {
+        println!("reg27 err: {}", resolve_graph_err(&g27));
+    }
+    if report(ok27, "registry-resolve") { passed += 1; } else { failed += 1; }
+
+    // 28. registry-offline (v3.4): online populates the cache,
+    // offline reuses it; a fresh home with an empty cache fails
+    // naming the cache (registry shared via override).
+    let reg28 = format!("{}/reg28/registry", base);
+    let shout28 = format!("{}/reg28/shout", base);
+    t_pkg(&shout28, "shout", "0.2.0", true, "");
+    let m28 = manifest_parse_file(&format!("{}/ferra.toml", shout28));
+    let _ = registry_publish(&m28, &shout28, &reg28, 0);
+    let app28 = format!("{}/reg28/app", base);
+    t_pkg(&app28, "app", "0.1.0", false, "[dependencies]\nshout = { version = \"^0.2.0\" }\n");
+    let home28a = format!("{}/reg28/home-a", base);
+    let g28a = t_resolve_opts(&format!("{}/ferra.toml", app28), &app28, &home28a, 1, &reg28, 1);
+    let mut ok28 = !resolve_graph_ok(&g28a) && resolve_graph_err(&g28a).contains("not in the offline cache");
+    let home28b = format!("{}/reg28/home-b", base);
+    let g28b = t_resolve_opts(&format!("{}/ferra.toml", app28), &app28, &home28b, 0, &reg28, 1);
+    ok28 = ok28 && resolve_graph_ok(&g28b);
+    let g28c = t_resolve_opts(&format!("{}/ferra.toml", app28), &app28, &home28b, 1, &reg28, 1);
+    ok28 = ok28 && resolve_graph_ok(&g28c) && resolve_graph_pkg_source(&g28c, 0) == "registry+shout@0.2.0";
+    if report(ok28, "registry-offline") { passed += 1; } else { failed += 1; }
+
+    // 29. registry-not-found (v3.4): no index version satisfies
+    // ^0.3.0.
+    let app29 = format!("{}/reg28/app29", base);
+    t_pkg(&app29, "app", "0.1.0", false, "[dependencies]\nshout = { version = \"^0.3.0\" }\n");
+    let g29 = t_resolve_opts(&format!("{}/ferra.toml", app29), &app29, &home28b, 0, &reg28, 1);
+    let ok29 = !resolve_graph_ok(&g29) && resolve_graph_err(&g29).contains("package 'shout' ^0.3.0 not found in registry");
+    if !ok29 {
+        println!("reg29 err: {}", resolve_graph_err(&g29));
+    }
+    if report(ok29, "registry-not-found") { passed += 1; } else { failed += 1; }
+
+    // 30. git-resolve (v3.4, cache-only): a hand-built cache
+    // checkout is used as-is; a wrong package name in the
+    // checkout is an error.
+    let home30 = format!("{}/git30/home", base);
+    let cache30 = registry_git_cache_dir(&home30, "/tmp/whisper", "v0.2.0");
+    t_mkdir(&format!("{}/src", cache30));
+    t_write(&format!("{}/ferra.toml", cache30), "[package]\nname = \"whisper\"\nversion = \"0.2.0\"\n\n[lib]\n");
+    t_write(&format!("{}/src/lib.fer", cache30), "pub fn say() -> i32 { 1 }\n");
+    let app30 = format!("{}/git30/app", base);
+    t_pkg(&app30, "app", "0.1.0", false, "[dependencies]\nwhisper = { git = \"/tmp/whisper\", tag = \"v0.2.0\" }\n");
+    let g30 = t_resolve_opts(&format!("{}/ferra.toml", app30), &app30, &home30, 0, "", 0);
+    let mut ok30 = resolve_graph_ok(&g30) && resolve_graph_count(&g30) == 2;
+    ok30 = ok30 && resolve_graph_pkg_name(&g30, 0) == "whisper" && resolve_graph_pkg_source(&g30, 0) == "git+/tmp/whisper@v0.2.0";
+    ok30 = ok30 && resolve_graph_pkg_checksum(&g30, 0) != "";
+    let home30b = format!("{}/git30/home-b", base);
+    let cache30b = registry_git_cache_dir(&home30b, "/tmp/whisper", "v0.2.0");
+    t_mkdir(&format!("{}/src", cache30b));
+    t_write(&format!("{}/ferra.toml", cache30b), "[package]\nname = \"other\"\nversion = \"0.2.0\"\n\n[lib]\n");
+    t_write(&format!("{}/src/lib.fer", cache30b), "pub fn say() -> i32 { 1 }\n");
+    let g30b = t_resolve_opts(&format!("{}/ferra.toml", app30), &app30, &home30b, 0, "", 0);
+    ok30 = ok30 && !resolve_graph_ok(&g30b) && resolve_graph_err(&g30b).contains("is a package named 'other', not 'whisper'");
+    if !ok30 {
+        println!("git30 err: {} / {}", resolve_graph_err(&g30), resolve_graph_err(&g30b));
+    }
+    if report(ok30, "git-resolve") { passed += 1; } else { failed += 1; }
+
+    // 31. git-mismatch-message (v3.4): a requirement the git
+    // checkout cannot satisfy names the checkout, not a path.
+    let app31 = format!("{}/git30/app31", base);
+    t_pkg(&app31, "app", "0.1.0", false, "[dependencies]\nwhisper = { git = \"/tmp/whisper\", tag = \"v0.2.0\", version = \"=0.3.0\" }\n");
+    let g31 = t_resolve_opts(&format!("{}/ferra.toml", app31), &app31, &home30, 0, "", 0);
+    let ok31 = !resolve_graph_ok(&g31) && resolve_graph_err(&g31) == "error: package 'app' requires 'whisper' =0.3.0, but the git checkout at v0.2.0 is version 0.2.0";
+    if !ok31 {
+        println!("git31 err: {}", resolve_graph_err(&g31));
+    }
+    if report(ok31, "git-mismatch-message") { passed += 1; } else { failed += 1; }
+
+    // 32. lockfile-checksum (v3.4): the registry graph's
+    // lockfile carries a checksum line for shout only; it
+    // round-trips through lockfile_read and --locked verify,
+    // and a tampered checksum fails verification.
+    let mut ok32 = false;
+    if resolve_graph_ok(&g27) {
+        let text32 = lockfile_text(&g27);
+        let want_sum = format!("checksum = \"{}\"", resolve_graph_pkg_checksum(&g27, 0));
+        ok32 = text32.contains(&want_sum);
+        // Exactly one checksum line (shout's, not app's).
+        let mut nsum = 0;
+        let lns32 = text32.lines();
+        let mut li32 = 0;
+        while li32 < lns32.len() {
+            if format!("{}", lns32[li32]).starts_with("checksum = ") {
+                nsum += 1;
+            }
+            li32 += 1;
+        }
+        ok32 = ok32 && nsum == 1;
+        let lock32 = format!("{}/ferra.lock", app27);
+        t_write(&lock32, &text32);
+        let e32 = lockfile_read(&lock32);
+        let mut shout_entry = -1;
+        let mut ei32 = 0;
+        while ei32 < lockfile_entries_count(&e32) {
+            if lockfile_entries_name(&e32, ei32) == "shout" {
+                shout_entry = ei32;
+            }
+            ei32 += 1;
+        }
+        ok32 = ok32 && lockfile_entries_ok(&e32) && shout_entry >= 0 && lockfile_entries_checksum(&e32, shout_entry) == resolve_graph_pkg_checksum(&g27, 0);
+        let v32 = lockfile_verify(&g27, &lock32);
+        ok32 = ok32 && v32.0;
+        // Tamper the checksum line (rebuild the text line by
+        // line, like the source-mismatch case above).
+        let mut tampered = String::from("");
+        let lns32b = text32.lines();
+        let mut li32b = 0;
+        while li32b < lns32b.len() {
+            let ln32b = format!("{}", lns32b[li32b]);
+            if ln32b.starts_with("checksum = ") {
+                tampered.push_str("checksum = \"0000000000000000\"\n");
+            } else {
+                tampered.push_str(&ln32b);
+                tampered.push_str("\n");
+            }
+            li32b += 1;
+        }
+        t_write(&lock32, &tampered);
+        let v32b = lockfile_verify(&g27, &lock32);
+        ok32 = ok32 && !v32b.0 && v32b.1.contains("checksum in the lockfile is '0000000000000000'");
+    }
+    if report(ok32, "lockfile-checksum") { passed += 1; } else { failed += 1; }
 
     println!("{} passed, {} failed", passed, failed);
     if failed > 0 {

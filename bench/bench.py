@@ -140,7 +140,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ferra", default=None,
                     help="ferra binary to benchmark "
-                         "(default: release/ferra-2.0.0-linux-x86_64, "
+                         "(default: target/release/ferra, "
+                         "else release/ferra-2.0.0-linux-x86_64, "
                          "else target/debug/ferra)")
     ap.add_argument("--cargo-test-dir", default=str(REPO),
                     help="directory to run `cargo test` in "
@@ -155,7 +156,8 @@ def main():
     else:
         rel = REPO / "release" / "ferra-2.0.0-linux-x86_64"
         dbg = REPO / "target" / "debug" / "ferra"
-        ferra = rel if rel.exists() else dbg
+        tgt_rel = REPO / "target" / "release" / "ferra"
+        ferra = tgt_rel if tgt_rel.exists() else (rel if rel.exists() else dbg)
     if not ferra.exists():
         print(f"ERROR: no ferra binary found at {ferra}", file=sys.stderr)
         return 2
@@ -193,7 +195,9 @@ def main():
         samples = []
         for _ in range(N_STARTUP):
             dt, rc, out, _ = timed([str(ferra), "--version"])
-            if rc != 0 or "ferra 3.1.0" not in out:
+            # Was a hardcoded "ferra 3.1.0" until v3.3; accept any
+            # "ferra X.Y.Z" so the pack survives version bumps.
+            if rc != 0 or not out.strip().startswith("ferra "):
                 failures.append(f"--version failed (rc={rc}, out={out!r})")
                 break
             samples.append(dt)

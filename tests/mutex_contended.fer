@@ -1,0 +1,43 @@
+// v3.2: contended-mutex benchmark (not a cargo test gate
+// on output alone — see docs/design/V3.2.md §8.5).
+// One holder thread locks a Mutex<i32> and sleeps 2000 ms
+// holding it; four waiter threads block on lock(); after
+// the holder releases, each waiter does 1000 increments.
+// Prints `4000` (4 waiters x 1000), proving the lock still
+// serialises. The benchmark is the waiters' CPU while
+// blocked: measured from outside (e.g. /usr/bin/time -v),
+// the gate is waiter CPU < 5% of one core over the 2 s
+// hold — before the §5.3 futex change the same program
+// burned ~4 cores spinning.
+fn waiter(m: Mutex<i32>) -> i32 {
+    let mut i = 0;
+    while i < 1000 {
+        let g = m.lock();
+        *g += 1;
+        i += 1;
+    }
+    return 0;
+}
+
+fn holder(m: Mutex<i32>) -> i32 {
+    let g = m.lock();
+    std::thread::sleep(2000);
+    return 0;
+}
+
+fn main() {
+    let m = Mutex::new(0);
+    let h = std::thread::spawn(holder, m);
+    std::thread::sleep(50);
+    let w0 = std::thread::spawn(waiter, m);
+    let w1 = std::thread::spawn(waiter, m);
+    let w2 = std::thread::spawn(waiter, m);
+    let w3 = std::thread::spawn(waiter, m);
+    w0.join();
+    w1.join();
+    w2.join();
+    w3.join();
+    h.join();
+    let g = m.lock();
+    println!("{}", *g);
+}

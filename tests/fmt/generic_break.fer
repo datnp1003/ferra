@@ -1,0 +1,8 @@
+fn f<T: Clone + Send, U: Show>(a: Vec<Vec<i32>>, b: HashMap<String, Vec<i32>>, c: Option<Result<T, String>>) -> Vec<HashMap<String, i32>> {
+    return vec![1, 2, 3];
+}
+
+fn main() {
+    let v = combine(first_function_call(argument_one, argument_two), second_function_call(argument_three, argument_four), third_argument);
+    println!("{}", v);
+}

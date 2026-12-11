@@ -35,7 +35,7 @@ fn check_path(path: String) -> ProgramInfo {
         let ch: Vec<i32> = Vec::new();
         let defs: Vec<i32> = Vec::new();
         let vartypes: Vec<i32> = Vec::new();
-        return tc_info_new(false, em, ef, el, ec, tys, tych, ss, ch, defs, vartypes);
+        return tc_info_new(false, em, ef, el, ec, tys, tych, ss, ch, defs, vartypes, Vec::new());
     }
     return typecheck_check_with_info(&prog);
 }

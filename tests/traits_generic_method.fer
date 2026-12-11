@@ -1,0 +1,21 @@
+// v4.0: generic trait methods (§5) — the `Convert`
+// example. `convert` is called with an `i32` and a
+// `String`; `T` is inferred from the argument.
+// Expected stdout: `7`, `x` (one per line).
+trait Convert {
+    fn convert<T>(&self, x: T) -> T;
+}
+
+impl Convert for i32 {
+    fn convert<T>(&self, x: T) -> T {
+        return x;
+    }
+}
+
+fn main() {
+    let a = 42;
+    let v = a.convert(7);
+    println!("{}", v);
+    let s = a.convert(String::from("x"));
+    println!("{}", s);
+}

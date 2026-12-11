@@ -1,0 +1,71 @@
+// tls-server — example TLS 1.3 server for the v4.2 interop
+// tests (docs/design/V4.2.md §10.4). Binds 127.0.0.1:18443,
+// serves one TLS connection, reads a request, and answers
+// a fixed HTTP response. Usage:
+//   tls-server <cert.pem> <key.pem>
+// Defaults to the test fixtures in tests/tls-certs/ when
+// no arguments are given.
+fn main() {
+    let args = std::env::args();
+    let cert_path = if args.len() > 1 { args[1].clone() } else { String::from("tests/tls-certs/server-cert.pem") };
+    let key_path = if args.len() > 2 { args[2].clone() } else { String::from("tests/tls-certs/server-key.pem") };
+    let cert_pem = match std::fs::read_to_string(&cert_path) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("cert read: {}", e);
+            return;
+        }
+    };
+    let key_pem = match std::fs::read_to_string(&key_path) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("key read: {}", e);
+            return;
+        }
+    };
+    let listener = match std::net::TcpListener::bind("127.0.0.1:18443") {
+        Ok(v) => v,
+        Err(e) => {
+            println!("bind: {}", e);
+            return;
+        }
+    };
+    println!("listening");
+    let stream = match listener.accept() {
+        Ok(v) => v,
+        Err(e) => {
+            println!("accept: {}", e);
+            return;
+        }
+    };
+    println!("tcp accepted");
+    let mut ts = tls::new_stream(stream);
+    match tls::accept(&mut ts, &cert_pem, &key_pem) {
+        Ok(()) => println!("tls accepted"),
+        Err(e) => {
+            println!("tls accept: {}", e);
+            return;
+        }
+    }
+    let data = match ts.read(4096) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("read: {}", e);
+            return;
+        }
+    };
+    println!("read {} bytes", data.len());
+    let body = "hello from ferra tls";
+    let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\r\n{}", body.len(), body);
+    match ts.write_str(&resp) {
+        Ok(()) => println!("wrote"),
+        Err(e) => {
+            println!("write: {}", e);
+            return;
+        }
+    }
+    match ts.close() {
+        Ok(()) => println!("closed"),
+        Err(e) => println!("close: {}", e),
+    }
+}

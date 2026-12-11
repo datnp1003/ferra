@@ -1,0 +1,7 @@
+HTTP/1.1 200 OK
+Content-Type: text/css; charset=utf-8
+access-control-allow-origin: *
+Content-Length: 21
+Connection: keep-alive
+
+body { color: red; }

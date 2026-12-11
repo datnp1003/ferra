@@ -40,6 +40,7 @@
 // and editor columns coincide.
 
 mod ast_ast;
+mod lexer_lexer;
 mod modules_loader;
 mod types_typecheck;
 
@@ -52,6 +53,10 @@ pub const ANALYSIS_SYM_TRAIT: i32 = 3;
 pub const ANALYSIS_SYM_CONST: i32 = 4;
 pub const ANALYSIS_SYM_METHOD: i32 = 5;
 pub const ANALYSIS_SYM_MODULE: i32 = 6;
+// Locals are not symbols, but a resolution can point at one:
+// the kind of a resolved local (for semantic tokens).
+pub const ANALYSIS_SYM_LOCAL: i32 = 7;
+pub const ANALYSIS_SYM_PARAM: i32 = 8;
 
 // ---------- the index ----------
 
@@ -75,6 +80,10 @@ pub struct Analysis {
     fld_syms: Vec<i32>,
     fld_names: Vec<String>,
     fld_tys: Vec<String>,
+    // Definition line/col of each field (parallel to fld_*):
+    // references and rename work from the definition site too.
+    fld_lines: Vec<i32>,
+    fld_cols: Vec<i32>,
     var_syms: Vec<i32>,
     var_names: Vec<String>,
     var_nfields: Vec<i32>,
@@ -101,6 +110,12 @@ pub struct Analysis {
     pkg_origs: Vec<String>,
     disp_keys: Vec<String>,
     disp_names: Vec<String>,
+    // Every file in the checked program, in loader order, with
+    // its current text (open-document overrides applied): the
+    // file set `references` scans. The index is rebuilt on every
+    // successful check, so these are never stale.
+    idx_files: Vec<String>,
+    idx_texts: Vec<String>,
 }
 
 // The word under a cursor: the maximal `[A-Za-z0-9_]` run
@@ -117,7 +132,13 @@ pub struct AnalysisWord {
 
 // A resolution: what hover/definition show for a cursor.
 // `sym` is a symbol index or -1; `has_def` says whether a
-// jump target exists.
+// jump target exists. `identity` (when `has_identity`) is the
+// stable identity of the thing resolved (§1.1 of
+// docs/design/V4.1.md): two tokens refer to the same thing
+// iff their identities are equal. `kind` is the
+// ANALYSIS_SYM_* kind of the resolved thing, or -1 when the
+// resolution has no kind (a field, a variant, a builtin
+// method, `self`).
 pub struct AnalysisResolution {
     found: bool,
     sym: i32,
@@ -127,14 +148,18 @@ pub struct AnalysisResolution {
     def_col: i32,
     detail: String,
     has_detail: bool,
+    identity: String,
+    has_identity: bool,
+    kind: i32,
 }
 
 pub fn analysis_resolution_none() -> AnalysisResolution {
-    return AnalysisResolution { found: false, sym: -1, has_def: false, def_file: String::from(""), def_line: 0, def_col: 0, detail: String::from(""), has_detail: false };
+    return AnalysisResolution { found: false, sym: -1, has_def: false, def_file: String::from(""), def_line: 0, def_col: 0, detail: String::from(""), has_detail: false, identity: String::from(""), has_identity: false, kind: -1 };
 }
 
-fn analysis_resolution_new(sym: i32, has_def: bool, def_file: String, def_line: i32, def_col: i32, detail: String, has_detail: bool) -> AnalysisResolution {
-    return AnalysisResolution { found: true, sym: sym, has_def: has_def, def_file: def_file, def_line: def_line, def_col: def_col, detail: detail, has_detail: has_detail };
+fn analysis_resolution_new(sym: i32, has_def: bool, def_file: String, def_line: i32, def_col: i32, detail: String, has_detail: bool, identity: String, kind: i32) -> AnalysisResolution {
+    let has_identity = identity != "";
+    return AnalysisResolution { found: true, sym: sym, has_def: has_def, def_file: def_file, def_line: def_line, def_col: def_col, detail: detail, has_detail: has_detail, identity: identity, has_identity: has_identity, kind: kind };
 }
 
 // ---------- small text helpers ----------
@@ -665,6 +690,8 @@ pub fn analysis_empty() -> Analysis {
     let fld_syms: Vec<i32> = Vec::new();
     let fld_names: Vec<String> = Vec::new();
     let fld_tys: Vec<String> = Vec::new();
+    let fld_lines: Vec<i32> = Vec::new();
+    let fld_cols: Vec<i32> = Vec::new();
     let var_syms: Vec<i32> = Vec::new();
     let var_names: Vec<String> = Vec::new();
     let var_nfields: Vec<i32> = Vec::new();
@@ -691,7 +718,9 @@ pub fn analysis_empty() -> Analysis {
     let pkg_origs: Vec<String> = Vec::new();
     let disp_keys: Vec<String> = Vec::new();
     let disp_names: Vec<String> = Vec::new();
-    return Analysis { sym_names: sym_names, sym_qualified: sym_qualified, sym_kinds: sym_kinds, sym_files: sym_files, sym_lines: sym_lines, sym_cols: sym_cols, sym_details: sym_details, sym_packages: sym_packages, sym_is_pub: sym_is_pub, sym_modules: sym_modules, sym_receivers: sym_receivers, sym_traits: sym_traits, sym_target_files: sym_target_files, fld_syms: fld_syms, fld_names: fld_names, fld_tys: fld_tys, var_syms: var_syms, var_names: var_names, var_nfields: var_nfields, loc_names: loc_names, loc_files: loc_files, loc_lines: loc_lines, loc_cols: loc_cols, loc_tys: loc_tys, loc_fn_lines: loc_fn_lines, loc_depths: loc_depths, loc_mutables: loc_mutables, loc_is_params: loc_is_params, mc_methods: mc_methods, mc_files: mc_files, mc_lines: mc_lines, mc_recv_paths: mc_recv_paths, fn_files: fn_files, fn_lines: fn_lines, impl_files: impl_files, impl_lines: impl_lines, impl_end_lines: impl_end_lines, impl_targets: impl_targets, pkg_norms: pkg_norms, pkg_origs: pkg_origs, disp_keys: disp_keys, disp_names: disp_names };
+    let idx_files: Vec<String> = Vec::new();
+    let idx_texts: Vec<String> = Vec::new();
+    return Analysis { sym_names: sym_names, sym_qualified: sym_qualified, sym_kinds: sym_kinds, sym_files: sym_files, sym_lines: sym_lines, sym_cols: sym_cols, sym_details: sym_details, sym_packages: sym_packages, sym_is_pub: sym_is_pub, sym_modules: sym_modules, sym_receivers: sym_receivers, sym_traits: sym_traits, sym_target_files: sym_target_files, fld_syms: fld_syms, fld_names: fld_names, fld_tys: fld_tys, fld_lines: fld_lines, fld_cols: fld_cols, var_syms: var_syms, var_names: var_names, var_nfields: var_nfields, loc_names: loc_names, loc_files: loc_files, loc_lines: loc_lines, loc_cols: loc_cols, loc_tys: loc_tys, loc_fn_lines: loc_fn_lines, loc_depths: loc_depths, loc_mutables: loc_mutables, loc_is_params: loc_is_params, mc_methods: mc_methods, mc_files: mc_files, mc_lines: mc_lines, mc_recv_paths: mc_recv_paths, fn_files: fn_files, fn_lines: fn_lines, impl_files: impl_files, impl_lines: impl_lines, impl_end_lines: impl_end_lines, impl_targets: impl_targets, pkg_norms: pkg_norms, pkg_origs: pkg_origs, disp_keys: disp_keys, disp_names: disp_names, idx_files: idx_files, idx_texts: idx_texts };
 }
 
 // Whether `norm` names a package in this index (for
@@ -1005,6 +1034,8 @@ pub fn analysis_build(prog: &Program, info: &ProgramInfo, texts: &Vec<String>) -
     let mut fld_syms: Vec<i32> = Vec::new();
     let mut fld_names: Vec<String> = Vec::new();
     let mut fld_tys: Vec<String> = Vec::new();
+    let mut fld_lines: Vec<i32> = Vec::new();
+    let mut fld_cols: Vec<i32> = Vec::new();
     let mut var_syms: Vec<i32> = Vec::new();
     let mut var_names: Vec<String> = Vec::new();
     let mut var_nfields: Vec<i32> = Vec::new();
@@ -1126,15 +1157,33 @@ pub fn analysis_build(prog: &Program, info: &ProgramInfo, texts: &Vec<String>) -
                 sym_target_files.push(String::from(""));
             }
             if sym_idx >= 0 {
+                // Field definition positions, from a token scan
+                // of the struct declaration (same order as the
+                // AST fields, so index `f2` lines up).
+                let mut fdef_names: Vec<String> = Vec::new();
+                let mut fdef_lines: Vec<i32> = Vec::new();
+                let mut fdef_cols: Vec<i32> = Vec::new();
+                analysis_struct_field_defs(&text, nline, &mut fdef_names, &mut fdef_lines, &mut fdef_cols);
                 let mut f2 = 0;
                 while f2 * 2 < llen {
                     let fnm_idx = prog.children[lst + f2 * 2];
                     let fnm = format!("{}", prog.strs[fnm_idx]);
                     let fty_node = prog.children[lst + f2 * 2 + 1];
                     let fty = ast_type_to_string(&pr, fty_node);
+                    let mut fl = nline;
+                    let mut fc = col;
+                    if f2 < fdef_lines.len() {
+                        let dn = format!("{}", fdef_names[f2]);
+                        if dn == fnm {
+                            fl = fdef_lines[f2];
+                            fc = fdef_cols[f2];
+                        }
+                    }
                     fld_syms.push(sym_idx);
                     fld_names.push(fnm);
                     fld_tys.push(fty);
+                    fld_lines.push(fl);
+                    fld_cols.push(fc);
                     f2 += 1;
                 }
             }
@@ -1528,7 +1577,23 @@ pub fn analysis_build(prog: &Program, info: &ProgramInfo, texts: &Vec<String>) -
         wi += 1;
     }
 
-    return Analysis { sym_names: sym_names, sym_qualified: sym_qualified, sym_kinds: sym_kinds, sym_files: sym_files, sym_lines: sym_lines, sym_cols: sym_cols, sym_details: sym_details, sym_packages: sym_packages, sym_is_pub: sym_is_pub, sym_modules: sym_modules, sym_receivers: sym_receivers, sym_traits: sym_traits, sym_target_files: sym_target_files, fld_syms: fld_syms, fld_names: fld_names, fld_tys: fld_tys, var_syms: var_syms, var_names: var_names, var_nfields: var_nfields, loc_names: loc_names, loc_files: loc_files, loc_lines: loc_lines, loc_cols: loc_cols, loc_tys: loc_tys, loc_fn_lines: loc_fn_lines, loc_depths: loc_depths, loc_mutables: loc_mutables, loc_is_params: loc_is_params, mc_methods: mc_methods, mc_files: mc_files, mc_lines: mc_lines, mc_recv_paths: mc_recv_paths, fn_files: fn_files, fn_lines: fn_lines, impl_files: impl_files, impl_lines: impl_lines, impl_end_lines: impl_end_lines, impl_targets: impl_targets, pkg_norms: pkg_norms, pkg_origs: pkg_origs, disp_keys: disp_keys, disp_names: disp_names };
+    // The file index for references: every file in the checked
+    // program, in loader order, with its current text (the
+    // `texts` argument is parallel to `prog.files`).
+    let mut idx_files: Vec<String> = Vec::new();
+    let mut idx_texts: Vec<String> = Vec::new();
+    let mut fi = 0;
+    while fi < prog.files.len() {
+        idx_files.push(format!("{}", prog.files[fi]));
+        if fi < texts.len() {
+            idx_texts.push(format!("{}", texts[fi]));
+        } else {
+            idx_texts.push(String::from(""));
+        }
+        fi += 1;
+    }
+
+    return Analysis { sym_names: sym_names, sym_qualified: sym_qualified, sym_kinds: sym_kinds, sym_files: sym_files, sym_lines: sym_lines, sym_cols: sym_cols, sym_details: sym_details, sym_packages: sym_packages, sym_is_pub: sym_is_pub, sym_modules: sym_modules, sym_receivers: sym_receivers, sym_traits: sym_traits, sym_target_files: sym_target_files, fld_syms: fld_syms, fld_names: fld_names, fld_tys: fld_tys, fld_lines: fld_lines, fld_cols: fld_cols, var_syms: var_syms, var_names: var_names, var_nfields: var_nfields, loc_names: loc_names, loc_files: loc_files, loc_lines: loc_lines, loc_cols: loc_cols, loc_tys: loc_tys, loc_fn_lines: loc_fn_lines, loc_depths: loc_depths, loc_mutables: loc_mutables, loc_is_params: loc_is_params, mc_methods: mc_methods, mc_files: mc_files, mc_lines: mc_lines, mc_recv_paths: mc_recv_paths, fn_files: fn_files, fn_lines: fn_lines, impl_files: impl_files, impl_lines: impl_lines, impl_end_lines: impl_end_lines, impl_targets: impl_targets, pkg_norms: pkg_norms, pkg_origs: pkg_origs, disp_keys: disp_keys, disp_names: disp_names, idx_files: idx_files, idx_texts: idx_texts };
 }
 
 // ---------- pass 2: locals + method calls ----------
@@ -1943,6 +2008,140 @@ fn analysis_count_lines(text: &str) -> i32 {
 }
 
 // The maximal word run at (or just before) `col` on `line`.
+// ---------- struct field definitions ----------
+
+// Field definitions of the struct declared at `struct_line`:
+// (name, line, col) per field, in declaration order — a token
+// scan of the file text (the mirror of `struct_field_defs` in
+// the Rust compiler). The first `{` at or after the struct's
+// line opens the declaration; an `Ident` followed by `:` at
+// depth 0 inside it is a field.
+fn analysis_struct_field_defs(text: &str, struct_line: i32, out_names: &mut Vec<String>, out_lines: &mut Vec<i32>, out_cols: &mut Vec<i32>) {
+    let r = lex(format!("{}", text), String::from(""));
+    if !r.ok {
+        return;
+    }
+    let mut open = -1;
+    let mut i = 0;
+    while i < r.kinds.len() {
+        if r.lines[i] >= struct_line && r.kinds[i] == 75 {
+            open = i;
+            i = r.kinds.len();
+        } else {
+            i += 1;
+        }
+    }
+    if open < 0 {
+        return;
+    }
+    let mut depth = 0;
+    let mut j = open + 1;
+    while j < r.kinds.len() {
+        let code = r.kinds[j];
+        if code == 75 || code == 73 || code == 77 {
+            depth += 1;
+        } else if code == 76 || code == 74 || code == 78 {
+            depth -= 1;
+            if depth < 0 {
+                return;
+            }
+        } else if code == 1 && depth == 0 {
+            if j + 1 < r.kinds.len() && r.kinds[j + 1] == 70 {
+                out_names.push(format!("{}", r.texts[j]));
+                out_lines.push(r.lines[j]);
+                out_cols.push(r.cols[j]);
+            }
+        }
+        j += 1;
+    }
+}
+
+// The struct field defined at (file, line, col), if any:
+// (struct name, field name). A field definition is itself a
+// reference site, so references and rename work from it.
+pub struct AnalysisFieldDef {
+    found: bool,
+    struct_name: String,
+    field_name: String,
+}
+
+pub fn analysis_field_def_at(a: &Analysis, file: &str, line: i32, col: i32) -> AnalysisFieldDef {
+    let mut out = AnalysisFieldDef { found: false, struct_name: String::from(""), field_name: String::from("") };
+    let mut i = 0;
+    let mut done = false;
+    while i < a.fld_lines.len() && !done {
+        if a.fld_lines[i] == line && a.fld_cols[i] == col {
+            let si = a.fld_syms[i];
+            let sf = format!("{}", a.sym_files[si]);
+            if sf == file {
+                out.found = true;
+                out.struct_name = format!("{}", a.sym_names[si]);
+                out.field_name = format!("{}", a.fld_names[i]);
+                done = true;
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// The struct named by the identifier before the `{` that opens
+// the brace group containing the token at (line, col) — the
+// struct of a struct literal (`Point { x: 1 }`). Empty when the
+// token is not inside a struct literal. A token scan (like the
+// Rust `struct_literal_name`): walk back over the tokens with
+// depth counting; the first `{` at depth 0 whose preceding
+// non-comment token is an identifier names the struct.
+fn analysis_struct_literal_name(text: &str, line: i32, col: i32) -> String {
+    let r = lex(format!("{}", text), String::from(""));
+    if !r.ok {
+        return String::from("");
+    }
+    let mut idx = -1;
+    let mut i = 0;
+    while i < r.kinds.len() {
+        if r.kinds[i] == 1 && r.lines[i] == line && r.cols[i] == col {
+            idx = i;
+            i = r.kinds.len();
+        } else {
+            i += 1;
+        }
+    }
+    if idx < 0 {
+        return String::from("");
+    }
+    let mut depth = 0;
+    let mut j = idx;
+    while j > 0 {
+        j -= 1;
+        let code = r.kinds[j];
+        if code == 76 || code == 74 || code == 78 {
+            depth += 1;
+        } else if code == 75 || code == 73 || code == 77 {
+            if depth == 0 {
+                if code != 75 {
+                    return String::from("");
+                }
+                let mut k = j;
+                while k > 0 {
+                    k -= 1;
+                    let kc = r.kinds[k];
+                    if kc == 1 {
+                        return format!("{}", r.texts[k]);
+                    }
+                    if kc == 80 || kc == 81 {
+                        continue;
+                    }
+                    return String::from("");
+                }
+                return String::from("");
+            }
+            depth -= 1;
+        }
+    }
+    return String::from("");
+}
+
 pub fn analysis_word_at(text: &str, line: i32, col: i32) -> AnalysisWord {
     // Single exit: the borrow checker is flow-insensitive,
     // so `w` may only be moved once.
@@ -2438,7 +2637,70 @@ pub fn analysis_resolve_at(a: &Analysis, file: &str, text: &str, line: i32, col:
             let pkg = analysis_file_package(a, file);
             let detail = analysis_detail_for(a, best, &pkg);
             let tf = format!("{}", a.sym_target_files[best]);
-            return analysis_resolution_new(best, true, tf, 1, 1, detail, true);
+            let bf = format!("{}", a.sym_files[best]);
+            let mut id = String::from("mod:");
+            id.push_str(&bf);
+            id.push(':');
+            id.push_str(&w.word);
+            return analysis_resolution_new(best, true, tf, 1, 1, detail, true, id, ANALYSIS_SYM_MODULE);
+        }
+    }
+    // A struct field definition (`x: i32` in `struct Point`):
+    // the field itself is the symbol here, so references and
+    // rename work from the definition site too (§1.2).
+    let fdef = analysis_field_def_at(a, file, line, w.start);
+    if fdef.found {
+        // Copy the fields out first: taking `&` of a struct
+        // field miscompiles (PORT-V2.0.md P1), and this branch
+        // used to segfault on `&fdef.field_name`.
+        let sname = format!("{}", fdef.struct_name);
+        let fname = format!("{}", fdef.field_name);
+        let mut detail = format!("{}", sname);
+        detail.push('.');
+        detail.push_str(&fname);
+        let mut id = String::from("field:");
+        id.push_str(&sname);
+        id.push(':');
+        id.push_str(&fname);
+        return analysis_resolution_new(-1, true, format!("{}", file), line, w.start, detail, true, id, -1);
+    }
+    // A field name in a struct literal (`Point { x: 1 }`): the
+    // identifier before the literal's `{` names the struct.
+    // The word is followed by `:` on its line.
+    if w.end <= n && lt[w.end - 1] == ':' {
+        let sname = analysis_struct_literal_name(text, line, w.start);
+        if sname != "" {
+            let pkg2 = analysis_file_package(a, file);
+            let si2 = analysis_find_item(a, file, &sname, &pkg2);
+            if si2 >= 0 && a.sym_kinds[si2] == ANALYSIS_SYM_STRUCT {
+                let mut detail = format!("{}", sname);
+                detail.push('.');
+                detail.push_str(&word);
+                let mut id = String::from("field:");
+                id.push_str(&sname);
+                id.push(':');
+                id.push_str(&word);
+                // The definition site is the field's own
+                // definition when it is recorded, else the
+                // struct's.
+                let mut df = format!("{}", a.sym_files[si2]);
+                let mut dl = a.sym_lines[si2];
+                let mut dc = a.sym_cols[si2];
+                let mut fi2 = 0;
+                while fi2 < a.fld_syms.len() {
+                    if a.fld_syms[fi2] == si2 {
+                        let fnm = format!("{}", a.fld_names[fi2]);
+                        if fnm == word {
+                            df = format!("{}", a.sym_files[si2]);
+                            dl = a.fld_lines[fi2];
+                            dc = a.fld_cols[fi2];
+                            fi2 = a.fld_syms.len();
+                        }
+                    }
+                    fi2 += 1;
+                }
+                return analysis_resolution_new(-1, true, df, dl, dc, detail, true, id, -1);
+            }
         }
     }
     // `self`: the enclosing impl target.
@@ -2453,7 +2715,11 @@ pub fn analysis_resolve_at(a: &Analysis, file: &str, text: &str, line: i32, col:
                 detail = analysis_detail_for(a, si, &pkg);
             }
             let iline = a.impl_lines[impl_idx];
-            return analysis_resolution_new(si, true, format!("{}", file), iline, 1, detail, true);
+            let mut id = String::from("self:");
+            id.push_str(file);
+            id.push(':');
+            id.push_str(&format!("{}", iline));
+            return analysis_resolution_new(si, true, format!("{}", file), iline, 1, detail, true, id, -1);
         }
     }
     // Local.
@@ -2463,7 +2729,14 @@ pub fn analysis_resolve_at(a: &Analysis, file: &str, text: &str, line: i32, col:
         if li >= 0 {
             let detail = analysis_local_detail(a, li);
             let lf = format!("{}", a.loc_files[li]);
-            return analysis_resolution_new(-1, true, lf, a.loc_lines[li], a.loc_cols[li], detail, true);
+            let mut id = String::from("local:");
+            id.push_str(&lf);
+            id.push(':');
+            id.push_str(&format!("{}", a.loc_lines[li]));
+            id.push(':');
+            id.push_str(&format!("{}", a.loc_cols[li]));
+            let lkind = if a.loc_is_params[li] == 1 { ANALYSIS_SYM_PARAM } else { ANALYSIS_SYM_LOCAL };
+            return analysis_resolution_new(-1, true, lf, a.loc_lines[li], a.loc_cols[li], detail, true, id, lkind);
         }
     }
     // Top-level item.
@@ -2472,7 +2745,13 @@ pub fn analysis_resolve_at(a: &Analysis, file: &str, text: &str, line: i32, col:
     if si >= 0 {
         let detail = analysis_detail_for(a, si, &pkg);
         let sf = format!("{}", a.sym_files[si]);
-        return analysis_resolution_new(si, true, sf, a.sym_lines[si], a.sym_cols[si], detail, true);
+        let mut id = String::from("sym:");
+        id.push_str(&sf);
+        id.push(':');
+        id.push_str(&format!("{}", a.sym_lines[si]));
+        id.push(':');
+        id.push_str(&format!("{}", a.sym_cols[si]));
+        return analysis_resolution_new(si, true, sf, a.sym_lines[si], a.sym_cols[si], detail, true, id, a.sym_kinds[si]);
     }
     // Bare enum variant: the definition is the enum.
     let mut v = 0;
@@ -2481,7 +2760,11 @@ pub fn analysis_resolve_at(a: &Analysis, file: &str, text: &str, line: i32, col:
             let esym = a.var_syms[v];
             let detail = analysis_detail_for(a, esym, &pkg);
             let sf = format!("{}", a.sym_files[esym]);
-            return analysis_resolution_new(esym, true, sf, a.sym_lines[esym], a.sym_cols[esym], detail, true);
+            let mut id = String::from("variant:");
+            id.push_str(&a.sym_names[esym]);
+            id.push(':');
+            id.push_str(&word);
+            return analysis_resolution_new(esym, true, sf, a.sym_lines[esym], a.sym_cols[esym], detail, true, id, ANALYSIS_SYM_ENUM);
         }
         v += 1;
     }
@@ -2542,7 +2825,13 @@ fn analysis_resolve_dot(a: &Analysis, file: &str, text: &str, line: i32, w: &Ana
                 if rlast == want {
                     let detail = analysis_detail_for(a, i, &pkg);
                     let sf = format!("{}", a.sym_files[i]);
-                    return analysis_resolution_new(i, true, sf, a.sym_lines[i], a.sym_cols[i], detail, true);
+                    let mut id = String::from("sym:");
+                    id.push_str(&sf);
+                    id.push(':');
+                    id.push_str(&format!("{}", a.sym_lines[i]));
+                    id.push(':');
+                    id.push_str(&format!("{}", a.sym_cols[i]));
+                    return analysis_resolution_new(i, true, sf, a.sym_lines[i], a.sym_cols[i], detail, true, id, ANALYSIS_SYM_METHOD);
                 }
             }
             i += 1;
@@ -2550,7 +2839,11 @@ fn analysis_resolve_dot(a: &Analysis, file: &str, text: &str, line: i32, w: &Ana
         // Builtin method: detail only, no definition.
         let bdetail = analysis_builtin_method_detail(&recv_ty, &word);
         if bdetail != "" {
-            return analysis_resolution_new(-1, false, String::from(""), 0, 0, bdetail, true);
+            let mut id = String::from("builtin:");
+            id.push_str(&recv_ty);
+            id.push(':');
+            id.push_str(&word);
+            return analysis_resolution_new(-1, false, String::from(""), 0, 0, bdetail, true, id, -1);
         }
         return analysis_resolution_none();
     }
@@ -2572,7 +2865,11 @@ fn analysis_resolve_dot(a: &Analysis, file: &str, text: &str, line: i32, w: &Ana
                 let sname = format!("{}", a.sym_names[si]);
                 let detail = format!("{}.{}: {}", sname, fnm, ftyd);
                 let sf = format!("{}", a.sym_files[si]);
-                return analysis_resolution_new(si, true, sf, a.sym_lines[si], a.sym_cols[si], detail, true);
+                let mut id = String::from("field:");
+                id.push_str(&sname);
+                id.push(':');
+                id.push_str(&word);
+                return analysis_resolution_new(si, true, sf, a.sym_lines[si], a.sym_cols[si], detail, true, id, -1);
             }
         }
         f += 1;
@@ -2656,7 +2953,13 @@ fn analysis_resolve_qualified(a: &Analysis, file: &str, text: &str, line: i32, w
             if q == cand {
                 let detail = analysis_detail_for(a, i, &pkg);
                 let sf = format!("{}", a.sym_files[i]);
-                return analysis_resolution_new(i, true, sf, a.sym_lines[i], a.sym_cols[i], detail, true);
+                let mut id = String::from("sym:");
+                id.push_str(&sf);
+                id.push(':');
+                id.push_str(&format!("{}", a.sym_lines[i]));
+                id.push(':');
+                id.push_str(&format!("{}", a.sym_cols[i]));
+                return analysis_resolution_new(i, true, sf, a.sym_lines[i], a.sym_cols[i], detail, true, id, a.sym_kinds[i]);
             }
             i += 1;
         }
@@ -2671,7 +2974,11 @@ fn analysis_resolve_qualified(a: &Analysis, file: &str, text: &str, line: i32, w
                 if want == cand {
                     let detail = analysis_detail_for(a, esym, &pkg);
                     let sf = format!("{}", a.sym_files[esym]);
-                    return analysis_resolution_new(esym, true, sf, a.sym_lines[esym], a.sym_cols[esym], detail, true);
+                    let mut id = String::from("variant:");
+                    id.push_str(&a.sym_names[esym]);
+                    id.push(':');
+                    id.push_str(&word);
+                    return analysis_resolution_new(esym, true, sf, a.sym_lines[esym], a.sym_cols[esym], detail, true, id, ANALYSIS_SYM_ENUM);
                 }
             }
             v += 1;
@@ -2705,11 +3012,1219 @@ fn analysis_resolve_qualified(a: &Analysis, file: &str, text: &str, line: i32, w
                 if m == module || m.starts_with(&pref) {
                     let detail = analysis_detail_for(a, i, &pkg);
                     let sf = format!("{}", a.sym_files[i]);
-                    return analysis_resolution_new(i, true, sf, a.sym_lines[i], a.sym_cols[i], detail, true);
+                    let mut id = String::from("sym:");
+                    id.push_str(&sf);
+                    id.push(':');
+                    id.push_str(&format!("{}", a.sym_lines[i]));
+                    id.push(':');
+                    id.push_str(&format!("{}", a.sym_cols[i]));
+                    return analysis_resolution_new(i, true, sf, a.sym_lines[i], a.sym_cols[i], detail, true, id, a.sym_kinds[i]);
                 }
             }
             i += 1;
         }
     }
     return analysis_resolution_none();
+}
+
+// ---------- references / rename (v4.1, §1.2-1.3) ----------
+
+// LSP `SymbolKind` for a Ferra symbol kind (document and
+// workspace symbols).
+pub fn analysis_symbol_kind_lsp(kind: i32) -> i32 {
+    if kind == ANALYSIS_SYM_FN {
+        return 12;
+    }
+    if kind == ANALYSIS_SYM_STRUCT {
+        return 23;
+    }
+    if kind == ANALYSIS_SYM_ENUM {
+        return 10;
+    }
+    if kind == ANALYSIS_SYM_TRAIT {
+        return 11;
+    }
+    if kind == ANALYSIS_SYM_CONST {
+        return 14;
+    }
+    if kind == ANALYSIS_SYM_METHOD {
+        return 6;
+    }
+    if kind == ANALYSIS_SYM_LOCAL || kind == ANALYSIS_SYM_PARAM {
+        return 13;
+    }
+    if kind == ANALYSIS_SYM_MODULE {
+        return 2;
+    }
+    return 13;
+}
+
+// Byte-wise string order (for the workspace-symbol sort).
+fn analysis_str_less(a: &str, b: &str) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        let ca = a[i] as i32;
+        let cb = b[i] as i32;
+        if ca != cb {
+            return ca < cb;
+        }
+        i += 1;
+    }
+    return a.len() < b.len();
+}
+
+// ASCII-lowercase copy of `s`.
+fn analysis_lower(s: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c >= 'A' && c <= 'Z' {
+            out.push((c as i32 + 32) as char);
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Whether `hay` contains `needle` as a substring
+// (case-insensitive, ASCII).
+fn analysis_contains_lower(hay: &str, needle: &str) -> bool {
+    if needle == "" {
+        return true;
+    }
+    let h = analysis_lower(hay);
+    let n = analysis_lower(needle);
+    if n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        let mut ok = true;
+        let mut j = 0;
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                ok = false;
+                j = n.len();
+            } else {
+                j += 1;
+            }
+        }
+        if ok {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Every use of the symbol under the cursor, as parallel vecs
+// (file, 1-based line, 1-based byte col, name length in
+// bytes), in index-file order then source order — the
+// definition site included, unless `include_decl` is false.
+// The cursor must resolve to a symbol with an identity;
+// otherwise the result is empty. Words inside strings,
+// character literals and comments are not identifiers and are
+// skipped by the single-pass scanner.
+pub fn analysis_references_of(a: &Analysis, file: &str, text: &str, line: i32, col: i32, include_decl: bool, out_files: &mut Vec<String>, out_lines: &mut Vec<i32>, out_cols: &mut Vec<i32>, out_lens: &mut Vec<i32>) {
+    let target = analysis_resolve_at(a, file, text, line, col);
+    if !target.found || !target.has_identity {
+        return;
+    }
+    let identity = format!("{}", target.identity);
+    let def_file = format!("{}", target.def_file);
+    let def_line = target.def_line;
+    let def_col = target.def_col;
+    let has_def = target.has_def;
+    let mut fi = 0;
+    while fi < a.idx_files.len() {
+        let f = format!("{}", a.idx_files[fi]);
+        let ftext = format!("{}", a.idx_texts[fi]);
+        let n = ftext.len();
+        let mut i = 0;
+        let mut wline = 1;
+        let mut wcol = 1;
+        let mut in_string = false;
+        let mut in_char = false;
+        let mut escaped = false;
+        let mut in_line_comment = false;
+        let mut in_block_comment = false;
+        while i < n {
+            let c = ftext[i];
+            if c == '\n' {
+                in_line_comment = false;
+                wline += 1;
+                wcol = 1;
+                i += 1;
+                continue;
+            }
+            if in_line_comment {
+                wcol += 1;
+                i += 1;
+                continue;
+            }
+            if in_block_comment {
+                if c == '*' && i + 1 < n && ftext[i + 1] == '/' {
+                    in_block_comment = false;
+                    wcol += 2;
+                    i += 2;
+                    continue;
+                }
+                wcol += 1;
+                i += 1;
+                continue;
+            }
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_string = false;
+                }
+                wcol += 1;
+                i += 1;
+                continue;
+            }
+            if in_char {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '\'' {
+                    in_char = false;
+                }
+                wcol += 1;
+                i += 1;
+                continue;
+            }
+            if c == '/' && i + 1 < n && ftext[i + 1] == '/' {
+                in_line_comment = true;
+                wcol += 2;
+                i += 2;
+                continue;
+            }
+            if c == '/' && i + 1 < n && ftext[i + 1] == '*' {
+                in_block_comment = true;
+                wcol += 2;
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                in_string = true;
+                wcol += 1;
+                i += 1;
+                continue;
+            }
+            if c == '\'' {
+                in_char = true;
+                wcol += 1;
+                i += 1;
+                continue;
+            }
+            if analysis_is_word_char(c) {
+                let start_line = wline;
+                let start_col = wcol;
+                let mut word = String::from("");
+                while i < n && analysis_is_word_char(ftext[i]) {
+                    word.push(ftext[i]);
+                    wcol += 1;
+                    i += 1;
+                }
+                let wlen = word.len();
+                let r = analysis_resolve_at(a, &f, &ftext, start_line, start_col);
+                if r.found && r.has_identity && r.identity == identity {
+                    out_files.push(format!("{}", f));
+                    out_lines.push(start_line);
+                    out_cols.push(start_col);
+                    out_lens.push(wlen);
+                }
+                continue;
+            }
+            wcol += 1;
+            i += 1;
+        }
+        fi += 1;
+    }
+    if !include_decl && has_def {
+        let mut nf: Vec<String> = Vec::new();
+        let mut nl: Vec<i32> = Vec::new();
+        let mut nc: Vec<i32> = Vec::new();
+        let mut nlen: Vec<i32> = Vec::new();
+        let mut k = 0;
+        while k < out_files.len() {
+            if !(out_files[k] == def_file && out_lines[k] == def_line && out_cols[k] == def_col) {
+                nf.push(format!("{}", out_files[k]));
+                nl.push(out_lines[k]);
+                nc.push(out_cols[k]);
+                nlen.push(out_lens[k]);
+            }
+            k += 1;
+        }
+        // Rebuild the outputs without the definition site.
+        analysis_replace_ref_outputs(&mut *out_files, &mut *out_lines, &mut *out_cols, &mut *out_lens, nf, nl, nc, nlen);
+    }
+}
+
+
+// Replace four reference-output vecs wholesale (the
+// include-declaration filter in `analysis_references_of`
+// rebuilds them without the definition site).
+fn analysis_replace_ref_outputs(out_files: &mut Vec<String>, out_lines: &mut Vec<i32>, out_cols: &mut Vec<i32>, out_lens: &mut Vec<i32>, nf: Vec<String>, nl: Vec<i32>, nc: Vec<i32>, nlen: Vec<i32>) {
+    *out_files = nf;
+    *out_lines = nl;
+    *out_cols = nc;
+    *out_lens = nlen;
+}
+
+// ---------- document / workspace symbols (v4.1, §1.4-1.5) ----------
+
+// The (line, col) of the enum variant `variant` in the enum
+// declared at `enum_line`: the first `Ident` equal to the
+// variant at depth 0 inside the enum's `{...}`. -1/-1 when
+// not found.
+fn analysis_enum_variant_token(text: &str, enum_line: i32, variant: &str, out_line: &mut i32, out_col: &mut i32) -> bool {
+    let r = lex(format!("{}", text), String::from(""));
+    if !r.ok {
+        return false;
+    }
+    let mut open = -1;
+    let mut i = 0;
+    while i < r.kinds.len() {
+        if r.lines[i] >= enum_line && r.kinds[i] == 75 {
+            open = i;
+            i = r.kinds.len();
+        } else {
+            i += 1;
+        }
+    }
+    if open < 0 {
+        return false;
+    }
+    let mut depth = 0;
+    let mut j = open + 1;
+    while j < r.kinds.len() {
+        let code = r.kinds[j];
+        if code == 75 || code == 73 || code == 77 {
+            depth += 1;
+        } else if code == 76 || code == 74 || code == 78 {
+            depth -= 1;
+            if depth < 0 {
+                return false;
+            }
+        } else if code == 1 && depth == 0 {
+            let nm = format!("{}", r.texts[j]);
+            if nm == variant {
+                *out_line = r.lines[j];
+                *out_col = r.cols[j];
+                return true;
+            }
+        }
+        j += 1;
+    }
+    return false;
+}
+
+// Document symbols for one file: top-level items defined in
+// it, in source order, with struct fields / enum variants /
+// function locals as children. Parallel vecs; `out_parents`
+// holds the index of each symbol's parent, or -1 for a
+// top-level item.
+pub fn analysis_document_symbols(a: &Analysis, file: &str, out_names: &mut Vec<String>, out_kinds: &mut Vec<i32>, out_lines: &mut Vec<i32>, out_cols: &mut Vec<i32>, out_lens: &mut Vec<i32>, out_parents: &mut Vec<i32>) {
+    // The file's text (for enum variant positions).
+    let mut ftext = String::from("");
+    let mut fi = 0;
+    while fi < a.idx_files.len() {
+        if a.idx_files[fi] == file {
+            ftext = format!("{}", a.idx_texts[fi]);
+            fi = a.idx_files.len();
+        } else {
+            fi += 1;
+        }
+    }
+    // Top-level symbol indices for this file, in source order
+    // (insertion sort by (line, col): the index is built in
+    // AST order, but sort anyway — the contract is source
+    // order, not build order).
+    let mut tops: Vec<i32> = Vec::new();
+    let mut si = 0;
+    while si < a.sym_names.len() {
+        if a.sym_files[si] == file {
+            tops.push(si);
+        }
+        si += 1;
+    }
+    let mut s = 1;
+    while s < tops.len() {
+        let cur = tops[s];
+        let mut j = s;
+        while j > 0 && (a.sym_lines[tops[j - 1]] > a.sym_lines[cur] || (a.sym_lines[tops[j - 1]] == a.sym_lines[cur] && a.sym_cols[tops[j - 1]] > a.sym_cols[cur])) {
+            tops[j] = tops[j - 1];
+            j -= 1;
+        }
+        tops[j] = cur;
+        s += 1;
+    }
+    let mut t = 0;
+    while t < tops.len() {
+        let sym = tops[t];
+        let sname = format!("{}", a.sym_names[sym]);
+        let skind = a.sym_kinds[sym];
+        let parent = out_names.len();
+        out_names.push(format!("{}", sname));
+        out_kinds.push(analysis_symbol_kind_lsp(skind));
+        out_lines.push(a.sym_lines[sym]);
+        out_cols.push(a.sym_cols[sym]);
+        out_lens.push(sname.len());
+        out_parents.push(-1);
+        if skind == ANALYSIS_SYM_STRUCT {
+            let mut f = 0;
+            while f < a.fld_syms.len() {
+                if a.fld_syms[f] == sym {
+                    let fnm = format!("{}", a.fld_names[f]);
+                    out_names.push(format!("{}", fnm));
+                    out_kinds.push(8);
+                    out_lines.push(a.fld_lines[f]);
+                    out_cols.push(a.fld_cols[f]);
+                    out_lens.push(fnm.len());
+                    out_parents.push(parent);
+                }
+                f += 1;
+            }
+        } else if skind == ANALYSIS_SYM_ENUM {
+            let mut v = 0;
+            while v < a.var_names.len() {
+                if a.var_syms[v] == sym {
+                    let vnm = format!("{}", a.var_names[v]);
+                    let mut vl = -1;
+                    let mut vc = -1;
+                    if analysis_enum_variant_token(&ftext, a.sym_lines[sym], &vnm, &mut vl, &mut vc) {
+                        out_names.push(format!("{}", vnm));
+                        out_kinds.push(22);
+                        out_lines.push(vl);
+                        out_cols.push(vc);
+                        out_lens.push(vnm.len());
+                        out_parents.push(parent);
+                    }
+                }
+                v += 1;
+            }
+        } else if skind == ANALYSIS_SYM_FN || skind == ANALYSIS_SYM_METHOD {
+            let mut l = 0;
+            while l < a.loc_names.len() {
+                if a.loc_files[l] == file && a.loc_fn_lines[l] == a.sym_lines[sym] {
+                    let lnm = format!("{}", a.loc_names[l]);
+                    out_names.push(format!("{}", lnm));
+                    out_kinds.push(13);
+                    out_lines.push(a.loc_lines[l]);
+                    out_cols.push(a.loc_cols[l]);
+                    out_lens.push(lnm.len());
+                    out_parents.push(parent);
+                }
+                l += 1;
+            }
+        }
+        t += 1;
+    }
+}
+
+// Workspace symbols matching `query` (case-insensitive
+// substring of the bare name), top-level items only, capped
+// at 100, in file then source order.
+pub fn analysis_workspace_symbols(a: &Analysis, query: &str, out_names: &mut Vec<String>, out_kinds: &mut Vec<i32>, out_files: &mut Vec<String>, out_lines: &mut Vec<i32>, out_cols: &mut Vec<i32>, out_modules: &mut Vec<String>) {
+    let mut idxs: Vec<i32> = Vec::new();
+    let mut si = 0;
+    while si < a.sym_names.len() {
+        let nm = format!("{}", a.sym_names[si]);
+        if analysis_contains_lower(&nm, query) {
+            idxs.push(si);
+        }
+        si += 1;
+    }
+    // Sort by (file, line, col) with insertion sort.
+    let mut s = 1;
+    while s < idxs.len() {
+        let cur = idxs[s];
+        let cf = format!("{}", a.sym_files[cur]);
+        let cl = a.sym_lines[cur];
+        let cc = a.sym_cols[cur];
+        let mut j = s;
+        let mut done = false;
+        while j > 0 && !done {
+            let pf = format!("{}", a.sym_files[idxs[j - 1]]);
+            let pl = a.sym_lines[idxs[j - 1]];
+            let pc = a.sym_cols[idxs[j - 1]];
+            let prev_le = analysis_str_less(&pf, &cf) || (pf == cf && (pl < cl || (pl == cl && pc <= cc)));
+            if prev_le {
+                done = true;
+            } else {
+                idxs[j] = idxs[j - 1];
+                j -= 1;
+            }
+        }
+        idxs[j] = cur;
+        s += 1;
+    }
+    let mut n = 0;
+    while n < idxs.len() && n < 100 {
+        let sym = idxs[n];
+        let nm = format!("{}", a.sym_names[sym]);
+        out_names.push(format!("{}", nm));
+        out_kinds.push(analysis_symbol_kind_lsp(a.sym_kinds[sym]));
+        out_files.push(format!("{}", a.sym_files[sym]));
+        out_lines.push(a.sym_lines[sym]);
+        out_cols.push(a.sym_cols[sym]);
+        out_modules.push(format!("{}", a.sym_modules[sym]));
+        n += 1;
+    }
+}
+
+// ---------- semantic tokens (v4.1, §1.6) ----------
+
+// Token-type indices (standard LSP order, same as the Rust
+// compiler): namespace 0, type 1, enum 3, interface 4,
+// struct 5, parameter 7, variable 8, property 9,
+// enumMember 10, function 12, method 13, macro 14,
+// keyword 15, comment 17, string 18, number 19, operator 21.
+// Modifier bits: declaration 1, readonly 4.
+pub const ANALYSIS_ST_NAMESPACE: i32 = 0;
+pub const ANALYSIS_ST_TYPE: i32 = 1;
+pub const ANALYSIS_ST_ENUM: i32 = 3;
+pub const ANALYSIS_ST_INTERFACE: i32 = 4;
+pub const ANALYSIS_ST_STRUCT: i32 = 5;
+pub const ANALYSIS_ST_PARAMETER: i32 = 7;
+pub const ANALYSIS_ST_VARIABLE: i32 = 8;
+pub const ANALYSIS_ST_PROPERTY: i32 = 9;
+pub const ANALYSIS_ST_ENUM_MEMBER: i32 = 10;
+pub const ANALYSIS_ST_FUNCTION: i32 = 12;
+pub const ANALYSIS_ST_METHOD: i32 = 13;
+pub const ANALYSIS_ST_MACRO: i32 = 14;
+pub const ANALYSIS_ST_KEYWORD: i32 = 15;
+pub const ANALYSIS_ST_COMMENT: i32 = 17;
+pub const ANALYSIS_ST_STRING: i32 = 18;
+pub const ANALYSIS_ST_NUMBER: i32 = 19;
+pub const ANALYSIS_ST_OPERATOR: i32 = 21;
+pub const ANALYSIS_STM_DECLARATION: i32 = 1;
+pub const ANALYSIS_STM_READONLY: i32 = 4;
+
+// The semantic-token legend, in standard LSP order.
+pub fn analysis_semantic_token_types(out: &mut Vec<String>) {
+    out.push(String::from("namespace"));
+    out.push(String::from("type"));
+    out.push(String::from("class"));
+    out.push(String::from("enum"));
+    out.push(String::from("interface"));
+    out.push(String::from("struct"));
+    out.push(String::from("typeParameter"));
+    out.push(String::from("parameter"));
+    out.push(String::from("variable"));
+    out.push(String::from("property"));
+    out.push(String::from("enumMember"));
+    out.push(String::from("event"));
+    out.push(String::from("function"));
+    out.push(String::from("method"));
+    out.push(String::from("macro"));
+    out.push(String::from("keyword"));
+    out.push(String::from("modifier"));
+    out.push(String::from("comment"));
+    out.push(String::from("string"));
+    out.push(String::from("number"));
+    out.push(String::from("regexp"));
+    out.push(String::from("operator"));
+}
+
+pub fn analysis_semantic_token_modifiers(out: &mut Vec<String>) {
+    out.push(String::from("declaration"));
+    out.push(String::from("definition"));
+    out.push(String::from("readonly"));
+    out.push(String::from("static"));
+    out.push(String::from("deprecated"));
+    out.push(String::from("abstract"));
+    out.push(String::from("async"));
+    out.push(String::from("modification"));
+    out.push(String::from("documentation"));
+    out.push(String::from("defaultLibrary"));
+}
+
+// Whether a lexer kind code is a keyword (codes 10-33).
+fn analysis_is_keyword_code(code: i32) -> bool {
+    return code >= 10 && code <= 33;
+}
+
+// Whether a lexer kind code is an operator token (the
+// Rust `is_operator_kind` set, by code).
+fn analysis_is_operator_code(code: i32) -> bool {
+    if code == 40 || code == 41 || code == 42 || code == 43 || code == 44 || code == 45 || code == 46 || code == 47 || code == 48 || code == 49 || code == 50 || code == 51 || code == 52 || code == 53 || code == 54 || code == 55 || code == 56 || code == 57 || code == 58 || code == 60 || code == 61 || code == 62 || code == 63 || code == 64 || code == 79 || code == 68 || code == 65 || code == 66 {
+        return true;
+    }
+    return false;
+}
+
+// The source length of a keyword or operator token, by kind
+// code (the Rust `token_len` table).
+fn analysis_token_len_code(code: i32) -> i32 {
+    if code == 10 || code == 16 || code == 22 || code == 28 {
+        return 2;
+    }
+    if code == 11 || code == 12 || code == 21 || code == 30 {
+        return 3;
+    }
+    if code == 13 || code == 20 || code == 23 || code == 33 || code == 32 || code == 18 {
+        return 5;
+    }
+    if code == 14 || code == 25 || code == 29 {
+        return 6;
+    }
+    if code == 15 || code == 17 || code == 19 || code == 26 || code == 27 {
+        return 4;
+    }
+    if code == 24 {
+        return 8;
+    }
+    if code == 40 || code == 41 || code == 42 || code == 43 || code == 44 || code == 45 || code == 53 || code == 55 || code == 59 || code == 60 || code == 61 || code == 62 || code == 79 || code == 69 || code == 72 || code == 70 || code == 67 {
+        return 1;
+    }
+    if code == 46 || code == 47 || code == 48 || code == 49 || code == 50 || code == 51 || code == 52 || code == 54 || code == 56 || code == 57 || code == 58 || code == 63 || code == 64 || code == 68 || code == 65 || code == 66 || code == 71 {
+        return 2;
+    }
+    if code == 73 || code == 74 || code == 77 || code == 78 || code == 75 || code == 76 {
+        return 1;
+    }
+    return 1;
+}
+
+// Builtin type names: not symbols, but they are types, so a
+// semantic token for one is `type`, not `variable`.
+fn analysis_is_builtin_type(name: &str) -> bool {
+    if name == "String" || name == "str" || name == "Vec" || name == "HashMap" || name == "Option" || name == "Result" || name == "Box" || name == "Mutex" || name == "Sender" || name == "Receiver" || name == "JoinHandle" || name == "Condvar" || name == "MutexGuard" || name == "TcpListener" || name == "TcpStream" || name == "UdpSocket" {
+        return true;
+    }
+    if name == "i8" || name == "i16" || name == "i32" || name == "i64" || name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "isize" || name == "usize" || name == "f32" || name == "f64" || name == "bool" || name == "char" {
+        return true;
+    }
+    return false;
+}
+
+// The source length of a string literal starting at
+// (line, col): scan the line for the closing quote,
+// honouring escapes. Falls back to the decoded length + 2.
+fn analysis_str_literal_len(text: &str, line: i32, col: i32, decoded_len: i32) -> i32 {
+    let lt = analysis_line_text(text, line);
+    if lt == "" {
+        return decoded_len + 2;
+    }
+    let mut i = col - 1;
+    if i < 0 || i >= lt.len() || lt[i] != '"' {
+        return decoded_len + 2;
+    }
+    i += 1;
+    while i < lt.len() {
+        if lt[i] == '\\' {
+            i += 2;
+        } else if lt[i] == '"' {
+            return i - (col - 1) + 1;
+        } else {
+            i += 1;
+        }
+    }
+    return decoded_len + 2;
+}
+
+// The semantic token type + modifiers for one identifier
+// token, from the same resolution hover uses. `r` is the
+// comment-preserving lex of the file; `idx` the token index.
+// Single exit: the result is computed into locals and written
+// to the outputs once at the end.
+fn analysis_classify_ident(a: &Analysis, file: &str, text: &str, r: &LexResult, idx: i32, out_ty: &mut i32, out_mods: &mut i32) {
+    let name = format!("{}", r.texts[idx]);
+    let line = r.lines[idx];
+    let col = r.cols[idx];
+    let mut ty = ANALYSIS_ST_VARIABLE;
+    let mut mods = 0;
+    let res = analysis_resolve_at(a, file, text, line, col);
+    if res.found {
+        if res.has_def {
+            let df = format!("{}", res.def_file);
+            if df == file && res.def_line == line && res.def_col == col {
+                mods = ANALYSIS_STM_DECLARATION;
+            }
+        }
+        if res.has_identity {
+            // Copy the identity out first: a method call on a
+            // struct field borrows the field, which miscompiles
+            // like an explicit `&` of it (PORT-V2.0.md P1).
+            let ident = format!("{}", res.identity);
+            if ident.starts_with("field:") {
+                ty = ANALYSIS_ST_PROPERTY;
+            } else if ident.starts_with("variant:") {
+                ty = ANALYSIS_ST_ENUM_MEMBER;
+            } else if ident.starts_with("builtin:") {
+                ty = ANALYSIS_ST_METHOD;
+            } else if ident.starts_with("mod:") {
+                ty = ANALYSIS_ST_NAMESPACE;
+            } else if res.kind >= 0 {
+                ty = analysis_kind_to_token(res.kind);
+                if res.kind == ANALYSIS_SYM_CONST {
+                    mods = mods | ANALYSIS_STM_READONLY;
+                }
+            }
+        } else if res.kind >= 0 {
+            ty = analysis_kind_to_token(res.kind);
+            if res.kind == ANALYSIS_SYM_CONST {
+                mods = mods | ANALYSIS_STM_READONLY;
+            }
+        }
+    } else {
+        // Unresolved: a macro name (`foo!`), a builtin type
+        // (`Vec`, `String`, `i32`), a call callee, or a plain
+        // unknown identifier. The next token decides; comment
+        // tokens do not count.
+        let mut ni = idx + 1;
+        while ni < r.kinds.len() && (r.kinds[ni] == 80 || r.kinds[ni] == 81) {
+            ni += 1;
+        }
+        if ni < r.kinds.len() && r.kinds[ni] == 59 {
+            ty = ANALYSIS_ST_MACRO;
+        } else if analysis_is_builtin_type(&name) {
+            ty = ANALYSIS_ST_TYPE;
+        } else if ni < r.kinds.len() && r.kinds[ni] == 73 {
+            ty = ANALYSIS_ST_FUNCTION;
+        }
+    }
+    analysis_set_pair(&mut *out_ty, &mut *out_mods, ty, mods);
+}
+
+// Write two i32 outputs at once. This exists because a
+// statement starting with `*` (a deref-assign) directly after
+// an `if`/`while` block is mis-parsed as a continuation of
+// that block (`if-expr * x = ...` — "invalid assignment
+// target"); routing the write through a helper call (which
+// starts with an identifier) avoids the problem. The same
+// applies to the whole-Vec deref-assigns in
+// `analysis_replace_ref_outputs` below.
+fn analysis_set_pair(a: &mut i32, b: &mut i32, x: i32, y: i32) {
+    *a = x;
+    *b = y;
+}
+
+// A symbol kind (ANALYSIS_SYM_*) as a semantic token type.
+fn analysis_kind_to_token(kind: i32) -> i32 {
+    if kind == ANALYSIS_SYM_FN {
+        return ANALYSIS_ST_FUNCTION;
+    }
+    if kind == ANALYSIS_SYM_METHOD {
+        return ANALYSIS_ST_METHOD;
+    }
+    if kind == ANALYSIS_SYM_STRUCT {
+        return ANALYSIS_ST_STRUCT;
+    }
+    if kind == ANALYSIS_SYM_ENUM {
+        return ANALYSIS_ST_ENUM;
+    }
+    if kind == ANALYSIS_SYM_TRAIT {
+        return ANALYSIS_ST_INTERFACE;
+    }
+    if kind == ANALYSIS_SYM_CONST {
+        return ANALYSIS_ST_VARIABLE;
+    }
+    if kind == ANALYSIS_SYM_LOCAL {
+        return ANALYSIS_ST_VARIABLE;
+    }
+    if kind == ANALYSIS_SYM_PARAM {
+        return ANALYSIS_ST_PARAMETER;
+    }
+    if kind == ANALYSIS_SYM_MODULE {
+        return ANALYSIS_ST_NAMESPACE;
+    }
+    return ANALYSIS_ST_VARIABLE;
+}
+
+// Semantic tokens for one open document: parallel vecs
+// (1-based byte line/col, byte length, token type,
+// modifiers), in source order. The caller converts to LSP's
+// 0-based UTF-16 delta encoding.
+pub fn analysis_semantic_tokens(a: &Analysis, file: &str, text: &str, out_lines: &mut Vec<i32>, out_cols: &mut Vec<i32>, out_lens: &mut Vec<i32>, out_tys: &mut Vec<i32>, out_mods: &mut Vec<i32>) {
+    let r = lex_with_comments(format!("{}", text), String::from(""));
+    if !r.ok {
+        return;
+    }
+    let mut i = 0;
+    while i < r.kinds.len() {
+        let code = r.kinds[i];
+        let line = r.lines[i];
+        let col = r.cols[i];
+        if code == 0 {
+            // Eof: no token.
+        } else if code == 80 {
+            // Line comment: `//` + text.
+            let t = format!("{}", r.texts[i]);
+            out_lines.push(line);
+            out_cols.push(col);
+            out_lens.push(2 + t.len());
+            out_tys.push(ANALYSIS_ST_COMMENT);
+            out_mods.push(0);
+        } else if code == 81 {
+            // Block comment: one token per line (LSP tokens
+            // never span lines). The text excludes the
+            // delimiters: the first line gains `/*`, the last
+            // gains `*/` — mirroring the Rust formula
+            // (which is 2 short on a single-line comment:
+            // the closing `*/` is never added there).
+            let t = format!("{}", r.texts[i]);
+            let total = t.len();
+            let mut seg_start = 0;
+            let mut seg_line = line;
+            let mut first = true;
+            let mut p = 0;
+            while p <= total {
+                if p == total || t[p] == '\n' {
+                    let seg_len = p - seg_start;
+                    let mut len = seg_len;
+                    if first {
+                        len = 2 + seg_len;
+                    } else if p == total {
+                        len = seg_len + 2;
+                    }
+                    out_lines.push(seg_line);
+                    if first {
+                        out_cols.push(col);
+                    } else {
+                        out_cols.push(1);
+                    }
+                    out_lens.push(len);
+                    out_tys.push(ANALYSIS_ST_COMMENT);
+                    out_mods.push(0);
+                    seg_line += 1;
+                    first = false;
+                    seg_start = p + 1;
+                }
+                p += 1;
+            }
+        } else if code == 2 || code == 3 {
+            let t = format!("{}", r.texts[i]);
+            out_lines.push(line);
+            out_cols.push(col);
+            out_lens.push(t.len());
+            out_tys.push(ANALYSIS_ST_NUMBER);
+            out_mods.push(0);
+        } else if code == 4 {
+            let t = format!("{}", r.texts[i]);
+            let len = analysis_str_literal_len(text, line, col, t.len());
+            out_lines.push(line);
+            out_cols.push(col);
+            out_lens.push(len);
+            out_tys.push(ANALYSIS_ST_STRING);
+            out_mods.push(0);
+        } else if code == 5 {
+            // Char literal: `'x'` is 3, an escape like
+            // `'\n'` (or `'\''`) is 4.
+            let cv = r.chars[i];
+            let mut len = 3;
+            if cv == 39 || cv == 92 {
+                len = 4;
+            }
+            out_lines.push(line);
+            out_cols.push(col);
+            out_lens.push(len);
+            out_tys.push(ANALYSIS_ST_STRING);
+            out_mods.push(0);
+        } else if code == 1 {
+            let mut ty = ANALYSIS_ST_VARIABLE;
+            let mut mods = 0;
+            analysis_classify_ident(a, file, text, &r, i, &mut ty, &mut mods);
+            let nm = format!("{}", r.texts[i]);
+            out_lines.push(line);
+            out_cols.push(col);
+            out_lens.push(nm.len());
+            out_tys.push(ty);
+            out_mods.push(mods);
+        } else if analysis_is_keyword_code(code) {
+            out_lines.push(line);
+            out_cols.push(col);
+            out_lens.push(analysis_token_len_code(code));
+            out_tys.push(ANALYSIS_ST_KEYWORD);
+            out_mods.push(0);
+        } else if code == 59 {
+            // `!` after an identifier is a macro bang
+            // (`println!`); otherwise the not operator.
+            let mut ty = ANALYSIS_ST_OPERATOR;
+            if i > 0 && r.kinds[i - 1] == 1 {
+                ty = ANALYSIS_ST_MACRO;
+            }
+            out_lines.push(line);
+            out_cols.push(col);
+            out_lens.push(1);
+            out_tys.push(ty);
+            out_mods.push(0);
+        } else if analysis_is_operator_code(code) {
+            out_lines.push(line);
+            out_cols.push(col);
+            out_lens.push(analysis_token_len_code(code));
+            out_tys.push(ANALYSIS_ST_OPERATOR);
+            out_mods.push(0);
+        }
+        i += 1;
+    }
+}
+
+// ---------- signature help (v4.1, §1.10) ----------
+
+// Signature help for one call site.
+pub struct AnalysisSignature {
+    found: bool,
+    label: String,
+    params: Vec<String>,
+    active_param: i32,
+}
+
+// Signatures of the checker's builtin associated functions
+// and std functions (the exact spellings the checker
+// accepts). Empty when the path is not one of them.
+fn analysis_assoc_fn_detail(path: &str) -> String {
+    if path == "String::from" {
+        return String::from("fn String::from(s: &str) -> String");
+    }
+    if path == "String::from_utf8" {
+        return String::from("fn String::from_utf8(bytes: Vec<u8>) -> Result<String, String>");
+    }
+    if path == "Vec::new" {
+        return String::from("fn Vec::new() -> Vec<T>");
+    }
+    if path == "HashMap::new" {
+        return String::from("fn HashMap::new() -> HashMap<String, V>");
+    }
+    if path == "Box::new" {
+        return String::from("fn Box::new(value: T) -> Box<T>");
+    }
+    if path == "Box::from_raw" {
+        return String::from("fn Box::from_raw(ptr: *mut T) -> Box<T>");
+    }
+    if path == "Mutex::new" {
+        return String::from("fn Mutex::new(value: T) -> Mutex<T>");
+    }
+    if path == "Condvar::new" || path == "std::sync::Condvar::new" {
+        return String::from("fn Condvar::new() -> Condvar");
+    }
+    if path == "std::env::args" {
+        return String::from("fn std::env::args() -> Vec<String>");
+    }
+    if path == "std::fs::read_to_string" {
+        return String::from("fn std::fs::read_to_string(path: &str) -> Result<String, String>");
+    }
+    return String::from("");
+}
+
+// Parameter labels of a signature detail string
+// (`fn double(x: i32) -> i32` -> `["x: i32"]`): the items
+// between the first `(` and its match, split on top-level
+// commas (commas inside `<...>` or nested `(...)` do not split).
+fn analysis_split_signature_params(detail: &str, out: &mut Vec<String>) {
+    let mut open = -1;
+    let mut i = 0;
+    while i < detail.len() {
+        if detail[i] == '(' {
+            open = i;
+            i = detail.len();
+        } else {
+            i += 1;
+        }
+    }
+    if open < 0 {
+        return;
+    }
+    let mut depth = 0;
+    let mut angle = 0;
+    let mut close = detail.len();
+    let mut j = open;
+    while j < detail.len() {
+        let c = detail[j];
+        if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth -= 1;
+            if depth == 0 {
+                close = j;
+                j = detail.len();
+            }
+        } else if c == '<' {
+            angle += 1;
+        } else if c == '>' {
+            angle -= 1;
+        }
+        if j < detail.len() {
+            j += 1;
+        }
+    }
+    // The text between the parens.
+    let mut inner = String::from("");
+    let mut k = open + 1;
+    while k < close {
+        inner.push(detail[k]);
+        k += 1;
+    }
+    if inner.trim() == "" {
+        return;
+    }
+    let mut cur = String::from("");
+    let mut d = 0;
+    let mut a = 0;
+    let mut m = 0;
+    while m < inner.len() {
+        let c = inner[m];
+        if c == '(' || c == '[' || c == '{' {
+            d += 1;
+            cur.push(c);
+        } else if c == ')' || c == ']' || c == '}' {
+            d -= 1;
+            cur.push(c);
+        } else if c == '<' {
+            a += 1;
+            cur.push(c);
+        } else if c == '>' {
+            a -= 1;
+            cur.push(c);
+        } else if c == ',' && d == 0 && a == 0 {
+            out.push(format!("{}", cur.trim()));
+            cur = String::from("");
+        } else {
+            cur.push(c);
+        }
+        m += 1;
+    }
+    if cur.trim() != "" {
+        out.push(format!("{}", cur.trim()));
+    }
+}
+
+// The (line, col) of the innermost `(` that is still open at
+// the cursor (1-based), from a forward scan that skips
+// strings, character literals, line comments and block
+// comments. False when the cursor is not inside a call.
+fn analysis_innermost_open_paren(text: &str, line: i32, col: i32, out_line: &mut i32, out_col: &mut i32) -> bool {
+    // The stack as parallel vecs (a Vec of pairs is not
+    // representable); only the top ever matters, but the
+    // scan must pop correctly on `)`.
+    let mut stack_lines: Vec<i32> = Vec::new();
+    let mut stack_cols: Vec<i32> = Vec::new();
+    let mut in_string = false;
+    let mut in_char = false;
+    let mut escaped = false;
+    let mut in_block_comment = false;
+    let mut in_line_comment = false;
+    let mut cur_line = 1;
+    let mut cur_col = 1;
+    let n = text.len();
+    let mut i = 0;
+    while i < n {
+        if cur_line > line || (cur_line == line && cur_col >= col) {
+            i = n;
+            continue;
+        }
+        let c = text[i];
+        if c == '\n' {
+            in_line_comment = false;
+            cur_line += 1;
+            cur_col = 1;
+            i += 1;
+            continue;
+        }
+        if in_line_comment {
+            cur_col += 1;
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if c == '*' && i + 1 < n && text[i + 1] == '/' {
+                in_block_comment = false;
+                cur_col += 2;
+                i += 2;
+                continue;
+            }
+            cur_col += 1;
+            i += 1;
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            cur_col += 1;
+            i += 1;
+            continue;
+        }
+        if in_char {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '\'' {
+                in_char = false;
+            }
+            cur_col += 1;
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < n && text[i + 1] == '/' {
+            in_line_comment = true;
+            cur_col += 2;
+            i += 2;
+            continue;
+        }
+        if c == '/' && i + 1 < n && text[i + 1] == '*' {
+            in_block_comment = true;
+            cur_col += 2;
+            i += 2;
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            cur_col += 1;
+            i += 1;
+            continue;
+        }
+        if c == '\'' {
+            in_char = true;
+            cur_col += 1;
+            i += 1;
+            continue;
+        }
+        if c == '(' {
+            stack_lines.push(cur_line);
+            stack_cols.push(cur_col);
+        } else if c == ')' {
+            // Pop the top (rebuild without the last element:
+            // Vec has no pop).
+            if stack_lines.len() > 0 {
+                let mut nl: Vec<i32> = Vec::new();
+                let mut nc: Vec<i32> = Vec::new();
+                let mut k = 0;
+                while k + 1 < stack_lines.len() {
+                    nl.push(stack_lines[k]);
+                    nc.push(stack_cols[k]);
+                    k += 1;
+                }
+                stack_lines = nl;
+                stack_cols = nc;
+            }
+        }
+        cur_col += 1;
+        i += 1;
+    }
+    if stack_lines.len() == 0 {
+        return false;
+    }
+    analysis_set_pair(&mut *out_line, &mut *out_col, stack_lines[stack_lines.len() - 1], stack_cols[stack_cols.len() - 1]);
+    return true;
+}
+
+// The `a::b::c` path ending at the identifier token `idx`
+// (segments joined with `::`), for builtin associated-function
+// lookup. `r` is the plain lex of the file. Segments are
+// collected walking backwards, then joined in reverse.
+fn analysis_qualified_path_before(r: &LexResult, idx: i32) -> String {
+    let mut segs: Vec<String> = Vec::new();
+    let mut i = idx;
+    let mut done = false;
+    while !done {
+        if r.kinds[i] != 1 {
+            done = true;
+        } else {
+            segs.push(format!("{}", r.texts[i]));
+            if i < 2 || r.kinds[i - 1] != 71 {
+                done = true;
+            } else {
+                i -= 2;
+            }
+        }
+    }
+    let mut out = String::from("");
+    let mut s = segs.len();
+    while s > 0 {
+        s -= 1;
+        if out != "" {
+            out.push_str("::");
+        }
+        out.push_str(&segs[s]);
+    }
+    return out;
+}
+
+// Signature help for the innermost unclosed call at the
+// cursor: label, parameter labels, active parameter. Not
+// found when the cursor is not inside a call, or the callee
+// does not resolve. Single exit: the borrow checker is
+// flow-insensitive, so the result struct is built once.
+pub fn analysis_signature_at(a: &Analysis, file: &str, text: &str, line: i32, col: i32) -> AnalysisSignature {
+    let mut label = String::from("");
+    let mut params: Vec<String> = Vec::new();
+    let mut active = 0;
+    let mut found = false;
+    let mut pline = 0;
+    let mut pcol = 0;
+    if analysis_innermost_open_paren(text, line, col, &mut pline, &mut pcol) {
+        let r = lex(format!("{}", text), String::from(""));
+        if r.ok {
+            // The `(` token at (pline, pcol).
+            let mut open_idx = -1;
+            let mut i = 0;
+            while i < r.kinds.len() {
+                if r.lines[i] == pline && r.cols[i] == pcol && r.kinds[i] == 73 {
+                    open_idx = i;
+                    i = r.kinds.len();
+                } else {
+                    i += 1;
+                }
+            }
+            if open_idx >= 0 {
+                // The callee name is the identifier just before
+                // the `(`.
+                let mut name_idx = open_idx - 1;
+                while name_idx >= 0 && (r.kinds[name_idx] == 80 || r.kinds[name_idx] == 81) {
+                    name_idx -= 1;
+                }
+                if name_idx >= 0 && r.kinds[name_idx] == 1 {
+                    let nline = r.lines[name_idx];
+                    let ncol = r.cols[name_idx];
+                    let res = analysis_resolve_at(a, file, text, nline, ncol);
+                    if res.found && res.has_detail {
+                        label = format!("{}", res.detail);
+                    } else {
+                        let path = analysis_qualified_path_before(&r, name_idx);
+                        label = analysis_assoc_fn_detail(&path);
+                    }
+                    if label != "" {
+                        analysis_split_signature_params(&label, &mut params);
+                        // The active parameter is the number of
+                        // top-level commas between the call's
+                        // `(` and the cursor.
+                        let mut depth = 0;
+                        let mut t = open_idx + 1;
+                        while t < r.kinds.len() {
+                            if r.lines[t] > line || (r.lines[t] == line && r.cols[t] >= col) {
+                                t = r.kinds.len();
+                                continue;
+                            }
+                            let code = r.kinds[t];
+                            if code == 73 || code == 77 || code == 75 {
+                                depth += 1;
+                            } else if code == 74 || code == 78 || code == 76 {
+                                depth -= 1;
+                            } else if code == 69 && depth == 0 {
+                                active += 1;
+                            }
+                            t += 1;
+                        }
+                        found = true;
+                    }
+                }
+            }
+        }
+    }
+    return AnalysisSignature { found: found, label: label, params: params, active_param: active };
 }
