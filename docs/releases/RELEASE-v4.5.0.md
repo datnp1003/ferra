@@ -1,9 +1,12 @@
 # Ferra v4.5.0 — Release Notes
 
-> **Prepared 2026-12-11, not yet published.** Tag + release
-> creation are Dat's manual steps (§5). The agent did not push
-> to GitHub, did not tag, and did not create a release. Every
-> number below was measured in this release run (Rust 1.100.1).
+> **Published 2026-12-11:** https://github.com/datnp1003/ferra/releases/tag/v4.5.0.
+> The published asset was rebuilt and re-verified in Docker (`rust:latest`,
+> Rust 1.100.1, OpenSSL 3.5.10) on a fresh clone: full `cargo test` 613/617
+> before commit 858a122, then the 4 misses (2 TLS on OpenSSL 3.5 "Peer Temp Key",
+> 2 crypto on the old 30 s limit) green after it (tls 23/23, crypto 12/12), gates, PE32+/Mach-O outputs, bootstrap stage2 == stage3
+> (5,557,145 bytes) and the `ferra test` demo pass. LSP/port e2e harnesses,
+> QEMU and real Windows/macOS hardware are NOT re-verified.
 
 ## 1. What Ferra is
 
@@ -101,7 +104,7 @@ tests, parallel runner, timeouts, JUnit/JSON output.
 | Gates (Rust + port-stage3) | fib `55`, wc `4 13 75`, package wc `4 13 75`, threads_spawn `5050`, threads_mutex `4000`, channels_mpsc `1000`, channels_pipeline `110`, threads_alloc `22000 22000` (also `--emit-asm`) |
 | LSP / port e2e harnesses | LSP 144/144 under port-stage3 (7 new `unittest.*` cases); port e2e 175/175 (25 new v4.5 cases) |
 | Re-bootstrap | stage-2 == stage-3 byte-identical (`cmp` exit 0) before and after the bump, 5,557,145 bytes; after bump SHA-256 `32bf7c4b8344af32ddca41256910c939d05c1ecadd81e915443f82dfaca99c41`, reports `ferra 4.5.0` |
-| Release binary | `release/ferra-4.5.0-linux-x86_64`, 6,098,080 bytes, SHA-256 `21f774ed5e0ff5284f6110d08aa472e05f40188030ace1f9b5e5344905e7d4ca`, `--version` → `ferra 4.5.0` |
+| Release binary | `release/ferra-4.5.0-linux-x86_64`, 6,098,080 bytes, SHA-256 (published asset) `c7859bda0b79bb823eb0cc7ca5e53199938e05f524d20394ad7148911468f66b`, `--version` → `ferra 4.5.0` |
 | Warnings | 32 Rust warnings (pre-existing; not warning-free) |
 
 ## 4. Deviations and open items
