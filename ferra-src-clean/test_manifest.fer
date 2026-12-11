@@ -191,10 +191,10 @@ fn main() -> i32 {
     if report(ok12, "unsupported-requirement-is-error") { passed += 1; } else { failed += 1; }
 
     // 13. unsupported_dependency_key_is_error (exact string).
-    // v3.4: `git` is a supported key now; `features` is not
-    // ([features] is deferred to v4.x, docs/design/V3.4.md §3.1).
-    let m13 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = { path = \"../text-utils\", features = \"x\" }\n", "ferra.toml");
-    let ok13 = !m13.ok && m13.err == "error: unsupported dependency key 'features' for 'text-utils' in ferra.toml at ferra.toml:5: only 'path', 'version', 'registry', 'git', 'rev', 'tag', and 'branch' are supported in v3.4";
+    // v4.3.1: `features` is a supported key now (docs/design/
+    // V4.3.1.md); an unknown key still errors with the full list.
+    let m13 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = { path = \"../text-utils\", bogus = \"x\" }\n", "ferra.toml");
+    let ok13 = !m13.ok && m13.err == "error: unsupported dependency key 'bogus' for 'text-utils' in ferra.toml at ferra.toml:5: only 'path', 'version', 'registry', 'git', 'rev', 'tag', 'branch', 'optional', 'features', and 'default-features' are supported";
     if report(ok13, "unsupported-dependency-key-is-error") { passed += 1; } else { failed += 1; }
 
     // 14. missing_required_field_is_error.
@@ -439,8 +439,46 @@ fn main() -> i32 {
     ok45 = ok45 && !c45d.ok && c45d.err.contains("specifies both 'registry' and 'git'");
     ok45 = ok45 && !c45e.ok && c45e.err.contains("has a 'registry' but no 'version'");
     ok45 = ok45 && !c45f.ok && c45f.err.contains("has a git ref but no 'git'");
-    ok45 = ok45 && !c45g.ok && c45g.err.contains("unknown section '[features]'");
+    // v4.3.1: [features] parses; "a" is not declared, so the
+    // feature validation rejects it (not an unknown section).
+    ok45 = ok45 && !c45g.ok && c45g.err.contains("enables unknown feature 'a'");
     if report(ok45, "dependency-source-conflicts-are-errors") { passed += 1; } else { failed += 1; }
+
+
+    // 46. features_section_and_dep_keys_parse (v4.3.1).
+    let m46 = manifest_parse_text("[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[dependencies]\ntls = { path = \"../tls\", optional = true }\nbase = { path = \"../base\", features = [\"x\", \"y\"], default-features = false }\n[features]\ndefault = [\"base\"]\nbase = []\ntls = [\"dep:tls\"]\nfull = [\"tls\", \"base/x\", \"tls?/ring\"]\n", "ferra.toml");
+    let mut ok46 = m46.ok;
+    ok46 = ok46 && manifest_dep_optional(&m46, 0) && !manifest_dep_optional(&m46, 1);
+    ok46 = ok46 && manifest_dep_default_features(&m46, 0) && !manifest_dep_default_features(&m46, 1);
+    ok46 = ok46 && manifest_dep_features_csv(&m46, 1) == "x,y";
+    ok46 = ok46 && manifest_feature_count(&m46) == 4;
+    ok46 = ok46 && manifest_declared_features_csv(&m46) == "base,default,full,tls";
+    ok46 = ok46 && manifest_declares_feature(&m46, "default") && !manifest_declares_feature(&m46, "nope");
+    ok46 = ok46 && manifest_feature_enables_of(&m46, "tls") == "dep:tls";
+    ok46 = ok46 && manifest_feature_enables_of(&m46, "full") == "tls,base/x,tls?/ring";
+    if report(ok46, "features-section-and-dep-keys-parse") { passed += 1; } else { failed += 1; }
+
+    // 47. feature_validation_errors (v4.3.1): unknown plain
+    // feature, dep: of non-optional / non-dependency, weak
+    // reference to non-optional, malformed entries and names,
+    // bool/array type errors. Cycles are legal.
+    let e47a = manifest_parse_text("[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[features]\ndefault = [\"nope\"]\n", "ferra.toml");
+    let e47b = manifest_parse_text("[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[dependencies]\ntls = { path = \"../tls\" }\n[features]\nx = [\"dep:tls\"]\n", "ferra.toml");
+    let e47c = manifest_parse_text("[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[features]\nx = [\"dep:ghost\"]\n", "ferra.toml");
+    let e47d = manifest_parse_text("[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[dependencies]\nbase = { path = \"../base\" }\n[features]\nx = [\"base?/y\"]\n", "ferra.toml");
+    let e47e = manifest_parse_text("[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[features]\nBad = []\n", "ferra.toml");
+    let e47f = manifest_parse_text("[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[dependencies]\ntls = { path = \"../tls\", optional = \"yes\" }\n", "ferra.toml");
+    let e47g = manifest_parse_text("[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[dependencies]\ntls = { path = \"../tls\", features = \"x\" }\n", "ferra.toml");
+    let e47h = manifest_parse_text("[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[features]\na = [\"b\"]\nb = [\"a\"]\n", "ferra.toml");
+    let mut ok47 = !e47a.ok && e47a.err.contains("enables unknown feature 'nope'");
+    ok47 = ok47 && !e47b.ok && e47b.err.contains("is not optional");
+    ok47 = ok47 && !e47c.ok && e47c.err.contains("not a dependency");
+    ok47 = ok47 && !e47d.ok && e47d.err.contains("weak references");
+    ok47 = ok47 && !e47e.ok && e47e.err.contains("invalid feature name 'Bad'");
+    ok47 = ok47 && !e47f.ok && e47f.err.contains("key 'optional' of dependency 'tls' must be 'true' or 'false'");
+    ok47 = ok47 && !e47g.ok && e47g.err.contains("key 'features' of dependency 'tls' must be an array of strings");
+    ok47 = ok47 && e47h.ok;
+    if report(ok47, "feature-validation-errors") { passed += 1; } else { failed += 1; }
 
     println!("{} passed, {} failed", passed, failed);
     if failed > 0 {

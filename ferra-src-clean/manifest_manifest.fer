@@ -448,6 +448,18 @@ pub struct Manifest {
     dep_git_tag: Vec<String>,
     dep_git_branch: Vec<String>,
     dep_lines: Vec<i32>,
+    // v4.3.1 (docs/design/V4.3.1.md §3-§4): optional
+    // dependencies and per-edge feature requests.
+    // `dep_features` is a comma-joined list ("" = none).
+    dep_optional: Vec<bool>,
+    dep_default_features: Vec<bool>,
+    dep_features: Vec<String>,
+    // v4.3.1 §2: `[features]` declarations in manifest order;
+    // `feat_enables` is the comma-joined enable list (entries
+    // never contain a comma).
+    feat_names: Vec<String>,
+    feat_enables: Vec<String>,
+    feat_lines: Vec<i32>,
     has_lib: bool,
     lib_name: String,
     has_lib_name: bool,
@@ -508,6 +520,12 @@ pub fn manifest_empty(path: &str) -> Manifest {
     let dep_git_tag: Vec<String> = Vec::new();
     let dep_git_branch: Vec<String> = Vec::new();
     let dep_lines: Vec<i32> = Vec::new();
+    let dep_optional: Vec<bool> = Vec::new();
+    let dep_default_features: Vec<bool> = Vec::new();
+    let dep_features: Vec<String> = Vec::new();
+    let feat_names: Vec<String> = Vec::new();
+    let feat_enables: Vec<String> = Vec::new();
+    let feat_lines: Vec<i32> = Vec::new();
     let bin_names: Vec<String> = Vec::new();
     let bin_paths: Vec<String> = Vec::new();
     let bin_has_path: Vec<bool> = Vec::new();
@@ -541,6 +559,12 @@ pub fn manifest_empty(path: &str) -> Manifest {
         dep_git_tag: dep_git_tag,
         dep_git_branch: dep_git_branch,
         dep_lines: dep_lines,
+        dep_optional: dep_optional,
+        dep_default_features: dep_default_features,
+        dep_features: dep_features,
+        feat_names: feat_names,
+        feat_enables: feat_enables,
+        feat_lines: feat_lines,
         has_lib: false,
         lib_name: String::from(""),
         has_lib_name: false,
@@ -732,6 +756,202 @@ pub fn manifest_dep_git_ref(m: &Manifest, i: i32) -> (String, i32) {
     return (String::from("HEAD"), 0);
 }
 
+// ---------- v4.3.1: features ----------
+
+// Comma-joined string lists are the flat representation for
+// feature sets throughout the port (enabled sets, enable
+// lists, disabled deps). Feature names never contain a comma.
+
+pub fn manifest_csv_contains(csv: &str, name: &str) -> bool {
+    if csv.is_empty() {
+        return false;
+    }
+    let parts = csv.split(",");
+    let mut i = 0;
+    while i < parts.len() {
+        if parts[i] == name {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Add `name` to a CSV list if absent; returns the new list
+// (insertion order; callers sort with `manifest_csv_sorted`
+// when a canonical order is needed).
+pub fn manifest_csv_add(csv: &str, name: &str) -> String {
+    if manifest_csv_contains(csv, name) {
+        return format!("{}", csv);
+    }
+    if csv.is_empty() {
+        return format!("{}", name);
+    }
+    return format!("{},{}", csv, name);
+}
+
+fn manifest_str_cmp(a: &str, b: &str) -> i32 {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        let ca = a[i] as i32;
+        let cb = b[i] as i32;
+        if ca != cb {
+            if ca < cb {
+                return -1;
+            }
+            return 1;
+        }
+        i += 1;
+    }
+    if a.len() == b.len() {
+        return 0;
+    }
+    if a.len() < b.len() {
+        return -1;
+    }
+    return 1;
+}
+
+// The CSV list sorted lexicographically (canonical order for
+// lockfiles, fingerprints, and diagnostics).
+pub fn manifest_csv_sorted(csv: &str) -> String {
+    if csv.is_empty() {
+        return String::from("");
+    }
+    let parts = csv.split(",");
+    let mut v: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        v.push(format!("{}", parts[i]));
+        i += 1;
+    }
+    // Insertion sort (feature sets are small).
+    let mut a = 1;
+    while a < v.len() {
+        let mut b = a;
+        while b > 0 {
+            let x = format!("{}", v[b - 1]);
+            let y = format!("{}", v[b]);
+            if manifest_str_cmp(&x, &y) <= 0 {
+                break;
+            }
+            v[b - 1] = y;
+            v[b] = x;
+            b -= 1;
+        }
+        a += 1;
+    }
+    let mut out = String::from("");
+    let mut j = 0;
+    while j < v.len() {
+        if j > 0 {
+            out.push(',');
+        }
+        out.push_str(&v[j]);
+        j += 1;
+    }
+    return out;
+}
+
+// Feature name rule (§2.1): [a-z][a-z0-9_-]*, at most 64.
+pub fn manifest_is_valid_feature_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false;
+    }
+    if !manifest_is_lower(name[0] as i32) {
+        return false;
+    }
+    let mut i = 1;
+    while i < name.len() {
+        let c = name[i] as i32;
+        if !manifest_is_lower(c) && !manifest_is_digit(c) && c != 45 && c != 95 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn manifest_dep_optional(m: &Manifest, i: i32) -> bool {
+    return m.dep_optional[i];
+}
+
+pub fn manifest_dep_default_features(m: &Manifest, i: i32) -> bool {
+    return m.dep_default_features[i];
+}
+
+// Comma-joined `features = [...]` of dependency `i` ("" none).
+pub fn manifest_dep_features_csv(m: &Manifest, i: i32) -> String {
+    return format!("{}", m.dep_features[i]);
+}
+
+pub fn manifest_feature_count(m: &Manifest) -> i32 {
+    return m.feat_names.len();
+}
+
+pub fn manifest_feature_name(m: &Manifest, i: i32) -> String {
+    return format!("{}", m.feat_names[i]);
+}
+
+// Comma-joined enable list of declared feature `i`.
+pub fn manifest_feature_enables_csv(m: &Manifest, i: i32) -> String {
+    return format!("{}", m.feat_enables[i]);
+}
+
+// Does the package declare `name`? `default` is always
+// declared (§2.1), even with no [features] section.
+pub fn manifest_declares_feature(m: &Manifest, name: &str) -> bool {
+    if name == "default" {
+        return true;
+    }
+    let mut i = 0;
+    while i < m.feat_names.len() {
+        if m.feat_names[i] == name {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// All declared features, sorted, comma-joined (always
+// includes `default`).
+pub fn manifest_declared_features_csv(m: &Manifest) -> String {
+    let mut csv = String::from("default");
+    let mut i = 0;
+    while i < m.feat_names.len() {
+        let n = format!("{}", m.feat_names[i]);
+        csv = manifest_csv_add(&csv, &n);
+        i += 1;
+    }
+    return manifest_csv_sorted(&csv);
+}
+
+// The enable list (comma-joined) of feature `name`, or ""
+// when it enables nothing / is the implicit empty default.
+pub fn manifest_feature_enables_of(m: &Manifest, name: &str) -> String {
+    let mut i = 0;
+    while i < m.feat_names.len() {
+        if m.feat_names[i] == name {
+            return format!("{}", m.feat_enables[i]);
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+// Line of feature `name`'s declaration, or 0.
+pub fn manifest_feature_line_of(m: &Manifest, name: &str) -> i32 {
+    let mut i = 0;
+    while i < m.feat_names.len() {
+        if m.feat_names[i] == name {
+            return m.feat_lines[i];
+        }
+        i += 1;
+    }
+    return 0;
+}
+
 // ---------- field accessors ----------
 // (Struct fields are private; the driver and later phases —
 // resolution, the loader, the CLI — read them through these.)
@@ -920,7 +1140,55 @@ fn manifest_parse_quoted(s: &str, path: &str, line: i32) -> (bool, i32, String) 
 // codegen v0.1, so the (ok, ...) tuple plays that role.)
 // `items` / `tab_*` are `&mut Vec` arenas (`Vec::push` DOES work
 // through `&mut Vec`); the string payload is returned by value.
-fn manifest_parse_value(s: &str, path: &str, line: i32, allow_table: bool, items: &mut Vec<String>, tab_keys: &mut Vec<String>, tab_vals: &mut Vec<String>, tab_lines: &mut Vec<i32>) -> (bool, i32, String, i32, i32) {
+// Split an inline table body on top-level commas: commas
+// inside double-quoted strings or inside a `[...]` array
+// value (v4.3.1 `features = ["a", "b"]`) do not split.
+// Mirrors `src/manifest.rs::split_inline_table`.
+fn manifest_split_inline(inner: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::from("");
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut depth = 0;
+    let mut i = 0;
+    while i < inner.len() {
+        let c = inner[i];
+        if in_str {
+            cur.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            cur.push(c);
+        } else if c == '[' {
+            depth += 1;
+            cur.push(c);
+        } else if c == ']' {
+            if depth > 0 {
+                depth -= 1;
+            }
+            cur.push(c);
+        } else if c == ',' && depth == 0 {
+            parts.push(cur);
+            cur = String::from("");
+        } else {
+            cur.push(c);
+        }
+        i += 1;
+    }
+    parts.push(cur);
+    return parts;
+}
+
+fn manifest_parse_value(s: &str, path: &str, line: i32, allow_table: bool, items: &mut Vec<String>, tab_keys: &mut Vec<String>, tab_vals: &mut Vec<String>, tab_lines: &mut Vec<i32>, tab_kind: &mut Vec<i32>, tab_start: &mut Vec<i32>, tab_len: &mut Vec<i32>) -> (bool, i32, String, i32, i32) {
     let t = s.trim();
     if t.starts_with("\"") {
         let q = manifest_parse_quoted(&t, path, line);
@@ -993,7 +1261,7 @@ fn manifest_parse_value(s: &str, path: &str, line: i32, allow_table: bool, items
         let inner = inner_raw.trim();
         let start = tab_keys.len();
         if !inner.is_empty() {
-            let parts = inner.split(",");
+            let parts = manifest_split_inline(&inner);
             let mut pi = 0;
             while pi < parts.len() {
                 let part_raw = format!("{}", parts[pi]);
@@ -1010,21 +1278,57 @@ fn manifest_parse_value(s: &str, path: &str, line: i32, allow_table: bool, items
                     if k.is_empty() || !manifest_is_key_str(&k) {
                         return (false, 0, manifest_err(path, line, &format!("invalid key '{}' in inline table", k)), 0, 0);
                     }
-                    if !v.starts_with("\"") {
-                        return (false, 0, manifest_err(path, line, "inline table values must be double-quoted strings"), 0, 0);
-                    }
-                    let q = manifest_parse_quoted(&v, path, line);
-                    if q.0 {
-                        let vrest = manifest_substr_from(&v, q.1);
+                    // v4.3.1: values may be strings, booleans
+                    // (`optional`, `default-features`), or
+                    // string arrays (`features`).
+                    let mut vkind = MANIFEST_VAL_STR;
+                    let mut vstr = String::from("");
+                    let mut vstart = 0;
+                    let mut vlen = 0;
+                    if v.starts_with("\"") {
+                        let q = manifest_parse_quoted(&v, path, line);
+                        let qok = q.0;
+                        let qused = q.1;
+                        let qstr = q.2;
+                        if !qok {
+                            return (false, 0, format!("{}", qstr), 0, 0);
+                        }
+                        let vrest = manifest_substr_from(&v, qused);
                         if !vrest.trim().is_empty() {
                             return (false, 0, manifest_err(path, line, "unexpected text after string value"), 0, 0);
                         }
-                        tab_keys.push(format!("{}", k));
-                        tab_vals.push(q.2);
-                        tab_lines.push(line);
+                        vstr = qstr;
+                    } else if v == "true" || v == "false" {
+                        vkind = MANIFEST_VAL_BOOL;
+                        vstr = format!("{}", v);
+                    } else if v.starts_with("[") {
+                        let pv = manifest_parse_value(&v, path, line, false, &mut *items, &mut *tab_keys, &mut *tab_vals, &mut *tab_lines, &mut *tab_kind, &mut *tab_start, &mut *tab_len);
+                        let pvok = pv.0;
+                        let pvstart = pv.3;
+                        let pvlen = pv.4;
+                        let pverr = pv.2;
+                        if !pvok {
+                            return (false, 0, format!("{}", pverr), 0, 0);
+                        }
+                        vkind = MANIFEST_VAL_ARRAY;
+                        vstart = pvstart;
+                        vlen = pvlen;
                     } else {
-                        return (false, 0, q.2, 0, 0);
+                        return (false, 0, manifest_err(path, line, "inline table values must be double-quoted strings, booleans, or arrays of strings"), 0, 0);
                     }
+                    let mut di = start;
+                    while di < tab_keys.len() {
+                        if tab_keys[di] == k {
+                            return (false, 0, manifest_err(path, line, &format!("duplicate key '{}' in inline table", k)), 0, 0);
+                        }
+                        di += 1;
+                    }
+                    tab_keys.push(format!("{}", k));
+                    tab_vals.push(vstr);
+                    tab_lines.push(line);
+                    tab_kind.push(vkind);
+                    tab_start.push(vstart);
+                    tab_len.push(vlen);
                 }
                 pi += 1;
             }
@@ -1042,7 +1346,7 @@ fn manifest_parse_value(s: &str, path: &str, line: i32, allow_table: bool, items
 // array items (`items`), and inline-table pairs (`tab_*`).
 // `ent_start`/`ent_len` index `items` for arrays and `tab_*` for
 // inline tables; `sec_start`/`sec_len` index `ent_*`.
-fn manifest_parse_sections(text: &str, path: &str, sec_names: &mut Vec<String>, sec_is_array: &mut Vec<bool>, sec_lines: &mut Vec<i32>, sec_start: &mut Vec<i32>, sec_len: &mut Vec<i32>, ent_keys: &mut Vec<String>, ent_kind: &mut Vec<i32>, ent_str: &mut Vec<String>, ent_start: &mut Vec<i32>, ent_len: &mut Vec<i32>, ent_lines: &mut Vec<i32>, items: &mut Vec<String>, tab_keys: &mut Vec<String>, tab_vals: &mut Vec<String>, tab_lines: &mut Vec<i32>) -> Result<(), String> {
+fn manifest_parse_sections(text: &str, path: &str, sec_names: &mut Vec<String>, sec_is_array: &mut Vec<bool>, sec_lines: &mut Vec<i32>, sec_start: &mut Vec<i32>, sec_len: &mut Vec<i32>, ent_keys: &mut Vec<String>, ent_kind: &mut Vec<i32>, ent_str: &mut Vec<String>, ent_start: &mut Vec<i32>, ent_len: &mut Vec<i32>, ent_lines: &mut Vec<i32>, items: &mut Vec<String>, tab_keys: &mut Vec<String>, tab_vals: &mut Vec<String>, tab_lines: &mut Vec<i32>, tab_kind: &mut Vec<i32>, tab_start: &mut Vec<i32>, tab_len: &mut Vec<i32>) -> Result<(), String> {
     let lines = text.lines();
     // The file starts in an implicit "no section" state; a key/value
     // line before any section is an error.
@@ -1077,7 +1381,7 @@ fn manifest_parse_sections(text: &str, path: &str, sec_names: &mut Vec<String>, 
             if name.is_empty() || !manifest_is_key_str(&name) {
                 return Err(manifest_err(path, lineno, &format!("invalid section name '[{}]'", name)));
             }
-            if name != "package" && name != "dependencies" && name != "lib" && name != "bin" && name != "workspace" {
+            if name != "package" && name != "dependencies" && name != "features" && name != "lib" && name != "bin" && name != "workspace" {
                 return Err(manifest_err(path, lineno, &format!("unknown section '[{}]'", name)));
             }
             if is_array && name != "bin" {
@@ -1148,7 +1452,7 @@ fn manifest_parse_sections(text: &str, path: &str, sec_names: &mut Vec<String>, 
             value_text = joined;
         }
         let allow_table = sec_names[cur] == "dependencies";
-        let pv = manifest_parse_value(&value_text, path, value_line, allow_table, &mut *items, &mut *tab_keys, &mut *tab_vals, &mut *tab_lines);
+        let pv = manifest_parse_value(&value_text, path, value_line, allow_table, &mut *items, &mut *tab_keys, &mut *tab_vals, &mut *tab_lines, &mut *tab_kind, &mut *tab_start, &mut *tab_len);
         if !pv.0 {
             // Clone: `pv.2` is the error message here, but it is
             // still needed below as the entry's string payload.
@@ -1273,7 +1577,10 @@ pub fn manifest_parse_text(text: &str, path: &str) -> Manifest {
     let mut tab_keys: Vec<String> = Vec::new();
     let mut tab_vals: Vec<String> = Vec::new();
     let mut tab_lines: Vec<i32> = Vec::new();
-    match manifest_parse_sections(text, path, &mut sec_names, &mut sec_is_array, &mut sec_lines, &mut sec_start, &mut sec_len, &mut ent_keys, &mut ent_kind, &mut ent_str, &mut ent_start, &mut ent_len, &mut ent_lines, &mut items, &mut tab_keys, &mut tab_vals, &mut tab_lines) {
+    let mut tab_kind: Vec<i32> = Vec::new();
+    let mut tab_start: Vec<i32> = Vec::new();
+    let mut tab_len: Vec<i32> = Vec::new();
+    match manifest_parse_sections(text, path, &mut sec_names, &mut sec_is_array, &mut sec_lines, &mut sec_start, &mut sec_len, &mut ent_keys, &mut ent_kind, &mut ent_str, &mut ent_start, &mut ent_len, &mut ent_lines, &mut items, &mut tab_keys, &mut tab_vals, &mut tab_lines, &mut tab_kind, &mut tab_start, &mut tab_len) {
         Ok(()) => {},
         Err(e) => { return manifest_failed(path, e); },
     }
@@ -1305,6 +1612,12 @@ pub fn manifest_parse_text(text: &str, path: &str) -> Manifest {
     let mut dep_git_tag: Vec<String> = Vec::new();
     let mut dep_git_branch: Vec<String> = Vec::new();
     let mut dep_lines: Vec<i32> = Vec::new();
+    let mut dep_optional: Vec<bool> = Vec::new();
+    let mut dep_default_features: Vec<bool> = Vec::new();
+    let mut dep_features: Vec<String> = Vec::new();
+    let mut feat_names: Vec<String> = Vec::new();
+    let mut feat_enables: Vec<String> = Vec::new();
+    let mut feat_lines: Vec<i32> = Vec::new();
     let mut bin_names: Vec<String> = Vec::new();
     let mut bin_paths: Vec<String> = Vec::new();
     let mut bin_has_path: Vec<bool> = Vec::new();
@@ -1430,11 +1743,21 @@ pub fn manifest_parse_text(text: &str, path: &str) -> Manifest {
             let mut dep_rev_s = String::from("");
             let mut dep_tag_s = String::from("");
             let mut dep_branch_s = String::from("");
+            // v4.3.1: optional + per-edge feature requests.
+            let mut dep_optional_b = false;
+            let mut dep_default_features_b = true;
+            let mut dep_features_csv = String::from("");
             let mut k = 0;
             while k < tlen {
                 let tk = format!("{}", tab_keys[tstart + k]);
                 let tv = format!("{}", tab_vals[tstart + k]);
                 let tline = tab_lines[tstart + k];
+                let tkind = tab_kind[tstart + k];
+                // String-valued keys share one extraction.
+                let is_str_key = tk == "path" || tk == "version" || tk == "registry" || tk == "git" || tk == "rev" || tk == "tag" || tk == "branch";
+                if is_str_key && tkind != MANIFEST_VAL_STR {
+                    return manifest_failed(path, manifest_err(path, tline, &format!("key '{}' of dependency '{}' must be a double-quoted string", tk, dep_name)));
+                }
                 if tk == "path" {
                     dep_path = tv;
                     has_dep_path = true;
@@ -1456,8 +1779,32 @@ pub fn manifest_parse_text(text: &str, path: &str) -> Manifest {
                     dep_tag_s = tv;
                 } else if tk == "branch" {
                     dep_branch_s = tv;
+                } else if tk == "optional" || tk == "default-features" {
+                    if tkind != MANIFEST_VAL_BOOL {
+                        return manifest_failed(path, manifest_err(path, tline, &format!("key '{}' of dependency '{}' must be 'true' or 'false'", tk, dep_name)));
+                    }
+                    if tk == "optional" {
+                        dep_optional_b = tv == "true";
+                    } else {
+                        dep_default_features_b = tv == "true";
+                    }
+                } else if tk == "features" {
+                    if tkind != MANIFEST_VAL_ARRAY {
+                        return manifest_failed(path, manifest_err(path, tline, &format!("key 'features' of dependency '{}' must be an array of strings", dep_name)));
+                    }
+                    let fstart = tab_start[tstart + k];
+                    let flen = tab_len[tstart + k];
+                    let mut fi = 0;
+                    while fi < flen {
+                        let f = format!("{}", items[fstart + fi]);
+                        if !manifest_is_valid_feature_name(&f) {
+                            return manifest_failed(path, manifest_err(path, tline, &format!("invalid feature name '{}' in 'features' of dependency '{}': feature names must start with a lowercase letter and contain only lowercase letters, digits, '-' and '_' (dep: and dep/feature forms belong in [features], not here)", f, dep_name)));
+                        }
+                        dep_features_csv = manifest_csv_add(&dep_features_csv, &f);
+                        fi += 1;
+                    }
                 } else {
-                    return manifest_failed(path, format!("error: unsupported dependency key '{}' for '{}' in ferra.toml at {}:{}: only 'path', 'version', 'registry', 'git', 'rev', 'tag', and 'branch' are supported in v3.4", tk, dep_name, path, tline));
+                    return manifest_failed(path, format!("error: unsupported dependency key '{}' for '{}' in ferra.toml at {}:{}: only 'path', 'version', 'registry', 'git', 'rev', 'tag', 'branch', 'optional', 'features', and 'default-features' are supported", tk, dep_name, path, tline));
                 }
                 k += 1;
             }
@@ -1517,6 +1864,43 @@ pub fn manifest_parse_text(text: &str, path: &str) -> Manifest {
             dep_git_tag.push(dep_tag_s);
             dep_git_branch.push(dep_branch_s);
             dep_lines.push(dep_line);
+            dep_optional.push(dep_optional_b);
+            dep_default_features.push(dep_default_features_b);
+            dep_features.push(dep_features_csv);
+            j += 1;
+        }
+    }
+    // v4.3.1 §2: [features] declarations. Cross-references
+    // are validated after the whole manifest is assembled
+    // (manifest_validate_features), because section order in
+    // the file is free.
+    let feats = manifest_find_section(&sec_names, &sec_is_array, "features");
+    if feats >= 0 {
+        let fstart = sec_start[feats];
+        let flen = sec_len[feats];
+        let mut j = 0;
+        while j < flen {
+            let ent = fstart + j;
+            let fname = format!("{}", ent_keys[ent]);
+            let fline = ent_lines[ent];
+            if !manifest_is_valid_feature_name(&fname) {
+                return manifest_failed(path, manifest_err(path, fline, &format!("invalid feature name '{}' in [features]: feature names must start with a lowercase letter and contain only lowercase letters, digits, '-' and '_'", fname)));
+            }
+            if ent_kind[ent] != MANIFEST_VAL_ARRAY {
+                return manifest_failed(path, manifest_err(path, fline, &format!("key '{}' in [features] must be an array of strings", fname)));
+            }
+            let istart = ent_start[ent];
+            let ilen = ent_len[ent];
+            let mut enables_csv = String::from("");
+            let mut ii = 0;
+            while ii < ilen {
+                let e = format!("{}", items[istart + ii]);
+                enables_csv = manifest_csv_add(&enables_csv, &e);
+                ii += 1;
+            }
+            feat_names.push(fname);
+            feat_enables.push(enables_csv);
+            feat_lines.push(fline);
             j += 1;
         }
     }
@@ -1623,12 +2007,119 @@ pub fn manifest_parse_text(text: &str, path: &str) -> Manifest {
     m.dep_git_tag = dep_git_tag;
     m.dep_git_branch = dep_git_branch;
     m.dep_lines = dep_lines;
+    m.dep_optional = dep_optional;
+    m.dep_default_features = dep_default_features;
+    m.dep_features = dep_features;
+    m.feat_names = feat_names;
+    m.feat_enables = feat_enables;
+    m.feat_lines = feat_lines;
     m.bin_names = bin_names;
     m.bin_paths = bin_paths;
     m.bin_has_path = bin_has_path;
     m.bin_lines = bin_lines;
     m.workspace_members = workspace_members;
+    let verr = manifest_validate_features(&m, path);
+    if verr != "" {
+        return manifest_failed(path, verr);
+    }
     return m;
+}
+
+// Validate [features] cross-references that need only this
+// manifest (v4.3.1 §2.2), mirroring
+// `src/manifest.rs::validate_features`. Returns "" when
+// valid, else the full error message. The <feature> part of
+// a <dep>/<feature> entry is checked at resolution time.
+fn manifest_validate_features(m: &Manifest, path: &str) -> String {
+    let pkg_name = format!("{}", m.name);
+    let mut fi = 0;
+    while fi < m.feat_names.len() {
+        let fname = format!("{}", m.feat_names[fi]);
+        let fline = m.feat_lines[fi];
+        let enables = format!("{}", m.feat_enables[fi]);
+        if enables != "" {
+            let entries = enables.split(",");
+            let mut ei = 0;
+            while ei < entries.len() {
+                let entry = format!("{}", entries[ei]);
+                let malformed = manifest_err(path, fline, &format!("invalid entry '{}' in feature '{}': expected a feature name, 'dep:<dependency>', '<dependency>/<feature>', or '<dependency>?/<feature>'", entry, fname));
+                if entry.starts_with("dep:") {
+                    let dep_name = manifest_substr_from(&entry, 4);
+                    if dep_name.is_empty() || dep_name.contains("/") || dep_name.contains("?") {
+                        return format!("{}", malformed);
+                    }
+                    let mut found = -1;
+                    let mut di = 0;
+                    while di < m.dep_names.len() {
+                        if m.dep_names[di] == dep_name {
+                            found = di;
+                        }
+                        di += 1;
+                    }
+                    if found < 0 {
+                        return manifest_err(path, fline, &format!("feature '{}' enables 'dep:{}' but '{}' is not a dependency of package '{}'", fname, dep_name, dep_name, pkg_name));
+                    }
+                    if !m.dep_optional[found] {
+                        return manifest_err(path, fline, &format!("feature '{}' enables 'dep:{}' but dependency '{}' is not optional; mark it 'optional = true' or drop the 'dep:' entry", fname, dep_name, dep_name));
+                    }
+                } else if entry.contains("/") {
+                    let slash = entry.find("/");
+                    let dep_part = manifest_substr(&entry, 0, slash);
+                    let feat_part = manifest_substr_from(&entry, slash + 1);
+                    if feat_part.contains("/") || feat_part.contains("?") || feat_part.contains(":") {
+                        return format!("{}", malformed);
+                    }
+                    let mut dep_name = format!("{}", dep_part);
+                    let mut weak = false;
+                    if dep_part.ends_with("?") {
+                        dep_name = manifest_substr(&dep_part, 0, dep_part.len() - 1);
+                        weak = true;
+                    }
+                    if dep_name.is_empty() || dep_name.contains("?") || dep_name.contains(":") {
+                        return format!("{}", malformed);
+                    }
+                    if !manifest_is_valid_feature_name(&feat_part) {
+                        return manifest_err(path, fline, &format!("invalid feature name '{}' in entry '{}' of feature '{}': feature names must start with a lowercase letter and contain only lowercase letters, digits, '-' and '_'", feat_part, entry, fname));
+                    }
+                    let mut found = -1;
+                    let mut di = 0;
+                    while di < m.dep_names.len() {
+                        if m.dep_names[di] == dep_name {
+                            found = di;
+                        }
+                        di += 1;
+                    }
+                    if found < 0 {
+                        return manifest_err(path, fline, &format!("feature '{}' enables '{}' but '{}' is not a dependency of package '{}'", fname, entry, dep_name, pkg_name));
+                    }
+                    if weak && !m.dep_optional[found] {
+                        return manifest_err(path, fline, &format!("feature '{}' enables '{}' but dependency '{}' is not optional; weak references ('{}?/...') need an optional dependency — use '{}/{}' instead", fname, entry, dep_name, dep_name, dep_name, feat_part));
+                    }
+                } else {
+                    if !manifest_is_valid_feature_name(&entry) {
+                        return format!("{}", malformed);
+                    }
+                    if !manifest_declares_feature(m, &entry) {
+                        let declared_csv = manifest_declared_features_csv(m);
+                        let declared = declared_csv.split(",");
+                        let mut joined = String::from("");
+                        let mut ji = 0;
+                        while ji < declared.len() {
+                            if ji > 0 {
+                                joined.push_str(", ");
+                            }
+                            joined.push_str(&declared[ji]);
+                            ji += 1;
+                        }
+                        return manifest_err(path, fline, &format!("feature '{}' enables unknown feature '{}'; package '{}' declares: {}", fname, entry, pkg_name, joined));
+                    }
+                }
+                ei += 1;
+            }
+        }
+        fi += 1;
+    }
+    return String::from("");
 }
 
 // Read and parse a manifest file. Returns the `Manifest`

@@ -1,0 +1,117 @@
+// font — the built-in 8x8 bitmap font and text rendering
+// (docs/design/V4.3.md §4).
+//
+// Printable ASCII (32..126), 8 rows of 8 bits per glyph, MSB =
+// leftmost pixel. The glyph table was generated from DejaVu Sans
+// by tools/gen_font.py (checked in; the specimen render was
+// verified visually) and is embedded below as a hex string —
+// Ferra string literals have no \xNN escapes, so font_default()
+// hex-decodes it at runtime (the crypto::from_hex precedent,
+// reimplemented here so ui has no dependencies).
+
+pub struct Font {
+    data: Vec<u8>, // 95 glyphs x 8 rows, ASCII 32..=126
+}
+
+fn font_hex_val(c: char) -> i32 {
+    if c >= '0' && c <= '9' {
+        return (c - '0') as i32;
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c - 'a') as i32 + 10;
+    }
+    return 0;
+}
+
+// The built-in font, decoded from the embedded hex table.
+pub fn font_default() -> Font {
+    let hex = "" + "000000000000000010101010001000001818000000000000287c287c10500000" + "003830381838000064a868162a2600003820303a6c3a00000808000000000000" + "1010101010100000101008101010000024181824000000000010107c10100000" + "0000000000100000000000380000000000000000001000000810101010202000" + "3828444428380000301010101038000038080810207800003808081808380000" + "181828087c0800003820380808380000382020382c3800003808081010100000" + "382828382c38000038683c0c0838000000001000001000000000100000100000" + "000c70700c00000000007c007c00000000601818600000003804081000100000" + "3c621ca61e643800101828243c44000038242438243c00001c244040241c0000" + "3c242222243c00003c202038203c000038202038202000001c204e42221c0000" + "2424243c24240000080808080808000008080808080818302428303028240000" + "20202020203c0000446c6c74544400002434342c2c2400003c264242263c0000" + "382c3820202000003c264242263c0400382c382824240000386030080c780000" + "3e0808080808000024242424243800004424242818100000995a5a4a66240000" + "242818182864000022140808080800007c000810207c00001010101010101000" + "202010101010080018080808080818003048000000000000000000000000003c" + "10000000000000000000383868380000202038242438000000001c30301c0000" + "00003868683800000000387c6038000010103810101000000000386868380838" + "2020382820200000080008080808000008000808080808102020283030280000" + "080808080808000000007e5a5252000000003828202000000000386868380000" + "00003824243820200000386868380000000018101010000000001c100c3c0000" + "001038101018000000002020283800000000482828100000000094746c680000" + "0000283030280000000048283810102000003c00003c00001810103010101800" + "101010101010101030101018101030000000007418000000";
+    let mut data: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i + 1 < hex.len() {
+        let hi = font_hex_val(hex[i]);
+        let lo = font_hex_val(hex[i + 1]);
+        data.push((hi * 16 + lo) as u8);
+        i += 2;
+    }
+    return Font { data: data };
+}
+
+// Byte width of a string at a scale: 8 * scale * byte length.
+// Text is byte-indexed (SPEC §8); there is no wrapping or
+// kerning, so this is exact.
+pub fn text_width(s: &str, scale: i32) -> i32 {
+    if scale < 1 {
+        return 0;
+    }
+    return 8 * scale * s.len();
+}
+
+pub fn text_height(scale: i32) -> i32 {
+    if scale < 1 {
+        return 0;
+    }
+    return 8 * scale;
+}
+
+// Draw a string with its top-left at (x, y). A set glyph bit
+// draws fg; a clear bit draws nothing (transparent) or bg when
+// use_bg is set. Characters outside 32..126 draw as '?'. Clips
+// like every primitive. scale < 1 draws nothing.
+fn font_draw(
+    fb: &mut Fb,
+    font: &Font,
+    x: i32,
+    y: i32,
+    s: &str,
+    fg: u32,
+    bg: u32,
+    use_bg: bool,
+    scale: i32,
+) {
+    if scale < 1 {
+        return;
+    }
+    let mut i = 0;
+    while i < s.len() {
+        let mut code = s[i] as i32;
+        if code < 32 || code > 126 {
+            code = 63; // '?'
+        }
+        let base = (code - 32) * 8;
+        let gx = x + i * 8 * scale;
+        let mut row = 0;
+        while row < 8 {
+            let bits = font.data[base + row] as i32;
+            let mut col = 0;
+            while col < 8 {
+                let on = (bits >> (7 - col)) & 1;
+                if on == 1 {
+                    fb_fill_rect(&mut *fb, gx + col * scale, y + row * scale, scale, scale, fg);
+                } else if use_bg {
+                    fb_fill_rect(&mut *fb, gx + col * scale, y + row * scale, scale, scale, bg);
+                }
+                col += 1;
+            }
+            row += 1;
+        }
+        i += 1;
+    }
+}
+
+pub fn fb_text(fb: &mut Fb, font: &Font, x: i32, y: i32, s: &str, fg: u32, scale: i32) {
+    font_draw(&mut *fb, font, x, y, s, fg, 0u32, false, scale);
+}
+
+pub fn fb_text_bg(
+    fb: &mut Fb,
+    font: &Font,
+    x: i32,
+    y: i32,
+    s: &str,
+    fg: u32,
+    bg: u32,
+    scale: i32,
+) {
+    font_draw(&mut *fb, font, x, y, s, fg, bg, true, scale);
+}

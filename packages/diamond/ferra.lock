@@ -8,18 +8,22 @@ version = 1
 name = "a"
 version = "0.1.0"
 source = "path+a"
+features = "default"
 
 [[package]]
 name = "b"
 version = "0.1.0"
 source = "path+b"
+features = "default"
 
 [[package]]
 name = "c"
 version = "0.1.0"
 source = "path+c"
+features = "default"
 
 [[package]]
 name = "d"
 version = "0.1.0"
 source = "path+d"
+features = "default"

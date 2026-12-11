@@ -666,6 +666,27 @@ pub fn registry_package_fingerprint(dir: &str, compiler_version: &str, target: &
     return (true, registry_fnv1a_hex(h));
 }
 
+// v4.3.1: fingerprint with the enabled feature set mixed
+// in (mirrors `src/fingerprint.rs::compute_fingerprint`):
+// empty set = base fingerprint unchanged; otherwise
+// FNV-1a of "<base>\0features\0<sorted-csv>".
+pub fn registry_package_fingerprint_features(dir: &str, compiler_version: &str, target: &str, features_csv: &str) -> (bool, String) {
+    let base = registry_package_fingerprint(dir, compiler_version, target);
+    if !base.0 {
+        return (false, format!("{}", base.1));
+    }
+    let hex = format!("{}", base.1);
+    if features_csv == "" {
+        return (true, format!("{}", hex));
+    }
+    let mut h: u64 = registry_fnv1a_feed(registry_fnv1a_offset(), &hex);
+    h = registry_fnv1a_feed_byte(h, 0);
+    h = registry_fnv1a_feed(h, "features");
+    h = registry_fnv1a_feed_byte(h, 0);
+    h = registry_fnv1a_feed(h, features_csv);
+    return (true, registry_fnv1a_hex(h));
+}
+
 // Sort a Vec<String> in place (insertion sort; the local
 // copy of `resolve_sort_strings`, which lives in a module
 // this one cannot depend on).
@@ -987,16 +1008,22 @@ pub fn registry_fingerprint_path(target_dir: &str, normalized_name: &str) -> Str
     return registry_join(&registry_fingerprints_dir(target_dir), &format!("{}.fp", normalized_name));
 }
 
-pub fn registry_fingerprint_line(hex: &str, compiler_version: &str, target: &str) -> String {
-    return format!("{} {} {}\n", hex, compiler_version, target);
+pub fn registry_fingerprint_line(hex: &str, compiler_version: &str, target: &str, features_csv: &str) -> String {
+    // v4.3.1: fourth field is the sorted enabled features,
+    // or `-` when the set is empty.
+    let mut field = format!("{}", features_csv);
+    if field == "" {
+        field = String::from("-");
+    }
+    return format!("{} {} {} {}\n", hex, compiler_version, target, field);
 }
 
 // Is the stored fingerprint for one package current?
-pub fn registry_fingerprint_is_current(target_dir: &str, normalized_name: &str, hex: &str, compiler_version: &str, target: &str) -> bool {
+pub fn registry_fingerprint_is_current(target_dir: &str, normalized_name: &str, hex: &str, compiler_version: &str, target: &str, features_csv: &str) -> bool {
     let path = registry_fingerprint_path(target_dir, normalized_name);
     match std::fs::read_to_string(&path) {
         Ok(c) => {
-            let line = registry_fingerprint_line(hex, compiler_version, target);
+            let line = registry_fingerprint_line(hex, compiler_version, target, features_csv);
             return format!("{}", c) == line;
         },
         Err(_e) => {
@@ -1008,7 +1035,7 @@ pub fn registry_fingerprint_is_current(target_dir: &str, normalized_name: &str, 
 // Write the fingerprint file for one package (creating
 // `.fingerprints/` as needed). Returns (ok, err); a file that
 // already holds this line is left untouched.
-pub fn registry_write_fingerprint(target_dir: &str, normalized_name: &str, hex: &str, compiler_version: &str, target: &str) -> (bool, String) {
+pub fn registry_write_fingerprint(target_dir: &str, normalized_name: &str, hex: &str, compiler_version: &str, target: &str, features_csv: &str) -> (bool, String) {
     let dir = registry_fingerprints_dir(target_dir);
     match std::fs::create_dir_all(&dir) {
         Ok(()) => {},
@@ -1017,7 +1044,7 @@ pub fn registry_write_fingerprint(target_dir: &str, normalized_name: &str, hex: 
         },
     }
     let path = registry_fingerprint_path(target_dir, normalized_name);
-    let line = registry_fingerprint_line(hex, compiler_version, target);
+    let line = registry_fingerprint_line(hex, compiler_version, target, features_csv);
     match std::fs::read_to_string(&path) {
         Ok(c) => {
             if format!("{}", c) == line {
@@ -1042,20 +1069,21 @@ pub fn registry_write_fingerprint(target_dir: &str, normalized_name: &str, hex: 
 // package names (empty = fresh). A missing binary invalidates
 // the whole build; the last package (the selected/root
 // package — the list is in graph order) is reported stale.
-pub fn registry_stale_packages(target_dir: &str, dirs: &Vec<String>, norms: &Vec<String>, compiler_version: &str, target: &str, outputs: &Vec<String>) -> Vec<String> {
+pub fn registry_stale_packages(target_dir: &str, dirs: &Vec<String>, norms: &Vec<String>, features: &Vec<String>, compiler_version: &str, target: &str, outputs: &Vec<String>) -> Vec<String> {
     let mut stale: Vec<String> = Vec::new();
     let mut i = 0;
     while i < dirs.len() {
         let dir = format!("{}", dirs[i]);
         let norm = format!("{}", norms[i]);
-        let fp = registry_package_fingerprint(&dir, compiler_version, target);
+        let feats = format!("{}", features[i]);
+        let fp = registry_package_fingerprint_features(&dir, compiler_version, target, &feats);
         let mut current = false;
         if fp.0 {
             // Copy out of the tuple first: `&fp.1` (the address
             // of a tuple field) miscompiles in the Ferra
             // compiler, like `&struct.field`.
             let hex = format!("{}", fp.1);
-            current = registry_fingerprint_is_current(target_dir, &norm, &hex, compiler_version, target);
+            current = registry_fingerprint_is_current(target_dir, &norm, &hex, compiler_version, target, &feats);
         }
         if !current {
             stale.push(format!("{}", norm));

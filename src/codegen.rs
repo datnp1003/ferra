@@ -3554,6 +3554,115 @@ fn emit_runtime(out: &mut String, freestanding: bool) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    leave").unwrap();
     writeln!(out, "    ret").unwrap();
+
+    // v4.5 (docs/design/V4.5.md §7):
+    // `ferra_process_run_capture(path in %rdi, arg in %rsi,
+    // capture in %rdx) -> %rax`: fork+exec with stdout+stderr
+    // merged into the capture file; exit code / 128+signal /
+    // -1. Frame slots mirror the direct emitter's helper.
+    writeln!(out, "ferra_process_run_capture:").unwrap();
+    writeln!(out, "    push %rbp").unwrap();
+    writeln!(out, "    mov %rsp, %rbp").unwrap();
+    writeln!(out, "    sub $96, %rsp").unwrap();
+    writeln!(out, "    mov %rsi, -64(%rbp)            # arg src").unwrap();
+    writeln!(out, "    mov %rdx, -72(%rbp)            # capture src").unwrap();
+    writeln!(out, "    call ferra_path_to_cstr").unwrap();
+    writeln!(out, "    mov %rax, -8(%rbp)             # pathbuf").unwrap();
+    writeln!(out, "    mov -64(%rbp), %rdi").unwrap();
+    writeln!(out, "    call ferra_path_to_cstr").unwrap();
+    writeln!(out, "    mov %rax, -16(%rbp)            # argbuf").unwrap();
+    writeln!(out, "    mov -72(%rbp), %rdi").unwrap();
+    writeln!(out, "    call ferra_path_to_cstr").unwrap();
+    writeln!(out, "    mov %rax, -24(%rbp)            # capbuf").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi            # open(capbuf, 577, 0644)").unwrap();
+    writeln!(out, "    mov $577, %esi").unwrap();
+    writeln!(out, "    mov $420, %edx").unwrap();
+    writeln!(out, "    mov $2, %eax                   # SYS_open").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Lfprc_fail").unwrap();
+    writeln!(out, "    mov %rax, -32(%rbp)            # fd").unwrap();
+    writeln!(out, "    mov $57, %eax                  # SYS_fork").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Lfprc_fail_close").unwrap();
+    writeln!(out, "    je .Lfprc_child").unwrap();
+    writeln!(out, "    mov %rax, -40(%rbp)            # pid").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdi").unwrap();
+    writeln!(out, "    mov $3, %eax                   # SYS_close").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, ".Lfprc_wait:").unwrap();
+    writeln!(out, "    mov -40(%rbp), %rdi            # pid").unwrap();
+    writeln!(out, "    lea -48(%rbp), %rsi            # &status").unwrap();
+    writeln!(out, "    xor %edx, %edx                 # options").unwrap();
+    writeln!(out, "    xor %r10d, %r10d               # rusage").unwrap();
+    writeln!(out, "    mov $61, %eax                  # SYS_wait4").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    cmp $-4, %rax                  # EINTR").unwrap();
+    writeln!(out, "    je .Lfprc_wait").unwrap();
+    writeln!(out, "    test %rax, %rax").unwrap();
+    writeln!(out, "    js .Lfprc_fail").unwrap();
+    writeln!(out, "    mov -48(%rbp), %rax            # status").unwrap();
+    writeln!(out, "    mov %rax, %rcx").unwrap();
+    writeln!(out, "    and $127, %rcx").unwrap();
+    writeln!(out, "    jne .Lfprc_signal").unwrap();
+    writeln!(out, "    shr $8, %rax").unwrap();
+    writeln!(out, "    and $255, %eax").unwrap();
+    writeln!(out, "    jmp .Lfprc_done").unwrap();
+    writeln!(out, ".Lfprc_signal:").unwrap();
+    writeln!(out, "    mov %rcx, %rax").unwrap();
+    writeln!(out, "    add $128, %rax").unwrap();
+    writeln!(out, "    jmp .Lfprc_done").unwrap();
+    writeln!(out, ".Lfprc_fail_close:").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdi").unwrap();
+    writeln!(out, "    mov $3, %eax                   # SYS_close").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, ".Lfprc_fail:").unwrap();
+    writeln!(out, "    mov $-1, %rax").unwrap();
+    writeln!(out, ".Lfprc_done:").unwrap();
+    writeln!(out, "    mov %rax, -56(%rbp)            # result").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rdi").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    mov -24(%rbp), %rdi").unwrap();
+    writeln!(out, "    call ferra_free").unwrap();
+    writeln!(out, "    mov -56(%rbp), %rax            # result").unwrap();
+    writeln!(out, "    leave").unwrap();
+    writeln!(out, "    ret").unwrap();
+    writeln!(out, ".Lfprc_child:").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdi").unwrap();
+    writeln!(out, "    mov $1, %esi").unwrap();
+    writeln!(out, "    mov $33, %eax                  # SYS_dup2").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdi").unwrap();
+    writeln!(out, "    mov $2, %esi").unwrap();
+    writeln!(out, "    mov $33, %eax                  # SYS_dup2").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rax            # fd").unwrap();
+    writeln!(out, "    cmp $2, %rax").unwrap();
+    writeln!(out, "    jbe .Lfprc_exec").unwrap();
+    writeln!(out, "    mov %rax, %rdi").unwrap();
+    writeln!(out, "    mov $3, %eax                   # SYS_close").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, ".Lfprc_exec:").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rax             # pathbuf").unwrap();
+    writeln!(out, "    mov %rax, -96(%rbp)            # argv[0]").unwrap();
+    writeln!(out, "    mov -16(%rbp), %rax            # argbuf").unwrap();
+    writeln!(out, "    mov %rax, -88(%rbp)            # argv[1]").unwrap();
+    writeln!(out, "    movq $0, -80(%rbp)             # argv[2]").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # path").unwrap();
+    writeln!(out, "    lea -96(%rbp), %rsi            # argv").unwrap();
+    writeln!(out, "    mov ferra_argc(%rip), %rax").unwrap();
+    writeln!(out, "    shl $3, %rax").unwrap();
+    writeln!(out, "    mov ferra_argv(%rip), %rdx").unwrap();
+    writeln!(out, "    add %rax, %rdx").unwrap();
+    writeln!(out, "    add $8, %rdx                   # envp").unwrap();
+    writeln!(out, "    mov $59, %eax                  # SYS_execve").unwrap();
+    writeln!(out, "    syscall").unwrap();
+    writeln!(out, "    mov $127, %edi                 # exec failed").unwrap();
+    writeln!(out, "    mov $231, %eax                 # SYS_exit_group").unwrap();
+    writeln!(out, "    syscall").unwrap();
     }
 
     if freestanding {
@@ -7006,7 +7115,7 @@ mod tests {
     #[test]
     fn runtime_helpers_are_emitted() {
         let asm = asm_for("fn main() { println!(\"{}\", 1); }");
-        for helper in ["ferra_alloc:", "ferra_free:", "ferra_realloc:", "ferra_write_i64:", "ferra_write_bool:", "ferra_write_str:", "ferra_str_eq:", "ferra_str_cmp:", "ferra_str_lower:", "ferra_str_upper:", "ferra_char_lower:", "ferra_char_upper:", "ferra_panic_divzero:", "ferra_string_from:", "ferra_box_new:", "ferra_drop_string:", "ferra_drop_box:", "ferra_panic_index:", "ferra_panic_oom:", "ferra_vec_new:", "ferra_vec_push:", "ferra_slice_new:", "ferra_slice_of_array:", "ferra_drop_vec:", "ferra_drop_slice:", "ferra_enum_new:", "ferra_drop_vec_string:", "ferra_string_from_cstr:", "ferra_args:", "ferra_read_to_string:", "ferra_read_bytes:", "ferra_read_up_to:", "ferra_unix_now:", "ferra_string_from_bytes:", "ferra_str_concat:", "ferra_str_slice:", "ferra_string_from_char:", "ferra_int_to_string:", "ferra_bool_to_string:", "ferra_str_contains:", "ferra_str_find:", "ferra_path_to_cstr:", "ferra_write_to_string:", "ferra_write_bytes:", "ferra_set_executable:", "ferra_create_dir_all:", "ferra_read_dir:", "ferra_current_dir:", "ferra_remove_file:", "ferra_remove_dir:", "ferra_read_stdin_line:", "ferra_read_stdin_bytes:", "ferra_net_parse_addr:", "ferra_net_parse_addr6:", "ferra_net_sockaddr:", "ferra_net_sockaddr6:", "ferra_net_put_u32:", "ferra_net_put_ipv6:", "ferra_net_box_new:", "ferra_net_tcp_bind:", "ferra_net_udp_bind:", "ferra_net_tcp_accept:", "ferra_net_tcp_connect:", "ferra_net_tcp_read:", "ferra_net_tcp_write_all:", "ferra_net_tcp_write_str:", "ferra_net_udp_send_to:", "ferra_net_udp_recv_from:", "ferra_net_close:", "ferra_net_shutdown:", "ferra_net_clone:", "ferra_net_set_read_timeout:", "ferra_net_set_write_timeout:", "ferra_net_set_nonblocking:", "ferra_net_local_addr:", "ferra_utf8_validate:", "ferra_string_from_utf8:"] {
+        for helper in ["ferra_alloc:", "ferra_free:", "ferra_realloc:", "ferra_write_i64:", "ferra_write_bool:", "ferra_write_str:", "ferra_str_eq:", "ferra_str_cmp:", "ferra_str_lower:", "ferra_str_upper:", "ferra_char_lower:", "ferra_char_upper:", "ferra_panic_divzero:", "ferra_string_from:", "ferra_box_new:", "ferra_drop_string:", "ferra_drop_box:", "ferra_panic_index:", "ferra_panic_oom:", "ferra_vec_new:", "ferra_vec_push:", "ferra_slice_new:", "ferra_slice_of_array:", "ferra_drop_vec:", "ferra_drop_slice:", "ferra_enum_new:", "ferra_drop_vec_string:", "ferra_string_from_cstr:", "ferra_args:", "ferra_read_to_string:", "ferra_read_bytes:", "ferra_read_up_to:", "ferra_unix_now:", "ferra_string_from_bytes:", "ferra_str_concat:", "ferra_str_slice:", "ferra_string_from_char:", "ferra_int_to_string:", "ferra_bool_to_string:", "ferra_str_contains:", "ferra_str_find:", "ferra_path_to_cstr:", "ferra_write_to_string:", "ferra_write_bytes:", "ferra_set_executable:", "ferra_create_dir_all:", "ferra_read_dir:", "ferra_current_dir:", "ferra_remove_file:", "ferra_remove_dir:", "ferra_read_stdin_line:", "ferra_read_stdin_bytes:", "ferra_process_run_capture:", "ferra_net_parse_addr:", "ferra_net_parse_addr6:", "ferra_net_sockaddr:", "ferra_net_sockaddr6:", "ferra_net_put_u32:", "ferra_net_put_ipv6:", "ferra_net_box_new:", "ferra_net_tcp_bind:", "ferra_net_udp_bind:", "ferra_net_tcp_accept:", "ferra_net_tcp_connect:", "ferra_net_tcp_read:", "ferra_net_tcp_write_all:", "ferra_net_tcp_write_str:", "ferra_net_udp_send_to:", "ferra_net_udp_recv_from:", "ferra_net_close:", "ferra_net_shutdown:", "ferra_net_clone:", "ferra_net_set_read_timeout:", "ferra_net_set_write_timeout:", "ferra_net_set_nonblocking:", "ferra_net_local_addr:", "ferra_utf8_validate:", "ferra_string_from_utf8:"] {
             assert!(asm.contains(helper), "missing {helper}\n{asm}");
         }
         // `_start` saves argc/argv for `ferra_args`.

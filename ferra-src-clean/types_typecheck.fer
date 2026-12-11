@@ -1381,6 +1381,14 @@ fn tc_package_first_seg_error(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<Strin
     if cur_orig == "" {
         cur_orig = format!("{}", cur);
     }
+    // v4.3.1 (§3.3): a disabled optional dependency gets its
+    // own diagnostic.
+    let disabled_csv = program_pkg_disabled(p, &cur);
+    if manifest_csv_contains(&disabled_csv, first) {
+        let msg = format!("package '{}' is an optional dependency of '{}' that is not enabled; enable it with a feature (dep:{} in [features]) or gate this code with #[cfg(feature = \"...\")]", first, cur_orig, first);
+        tc_fail(&mut *ck, &mut *em, p, node, msg);
+        return true;
+    }
     let orig = program_pkg_orig(p, first);
     if orig != "" {
         if program_pkg_is_dep(p, &cur, first) {
@@ -6858,6 +6866,8 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
                 fs_msg = "std::fs is not available in freestanding mode: no filesystem exists yet (FerOS F4)".to_string();
             } else if tc_starts_with(&name, "std::net::") {
                 fs_msg = "std::net is not available in freestanding mode: no network stack exists yet (FerOS F6)".to_string();
+            } else if name == "std::process::run_capture" {
+                fs_msg = "std::process is not available in freestanding mode: no processes exist yet (FerOS user processes)".to_string();
             }
             if fs_msg != "" {
                 tc_fail(&mut *ck, &mut *em, p, expr, fs_msg);
@@ -6898,6 +6908,96 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
                 i += 1;
             }
             return ty_never(&mut *tys);
+        }
+        // v4.5 (docs/design/V4.5.md §5): `assert!(cond)` /
+        // `assert!(cond, "fmt", args...)`.
+        if name == "assert!" {
+            if llen == 0 {
+                tc_fail(&mut *ck, &mut *em, p, expr, "`assert!` takes at least 1 argument, got 0".to_string());
+                return tc_err_ty(&*ck);
+            }
+            let bool_ty = ty_bool(&mut *tys);
+            let ct = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], bool_ty);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, ct) != TY_BOOL && ty_kind(&*tys, ct) != TY_ERROR && ty_kind(&*tys, ct) != TY_NEVER {
+                let ct_s = ty_to_string(&*tys, &*tych, &*ss, ct);
+                let msg = format!("`assert!` condition must be `bool`, found `{}`", ct_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            if llen >= 2 {
+                if ast_kind(&p.nodes, p.children[lst + 1]) != AST_EXPR_STR {
+                    tc_fail(&mut *ck, &mut *em, p, expr, "second argument to `assert!` must be a string literal message".to_string());
+                    return tc_err_ty(&*ck);
+                }
+                let mut i = 1;
+                while i < llen {
+                    let _t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], -1);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    i += 1;
+                }
+            }
+            return ty_unit(&mut *tys);
+        }
+        // v4.5 (§5.2): `assert_eq!(left, right)` /
+        // `assert_eq!(left, right, "fmt", args...)`.
+        // Comparability is exactly the `==` rule.
+        if name == "assert_eq!" {
+            if llen < 2 {
+                let msg = format!("`assert_eq!` takes at least 2 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let _bt = tc_infer_binary(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, AST_BIN_EQ, p.children[lst], p.children[lst + 1], expr);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if llen >= 3 {
+                if ast_kind(&p.nodes, p.children[lst + 2]) != AST_EXPR_STR {
+                    tc_fail(&mut *ck, &mut *em, p, expr, "third argument to `assert_eq!` must be a string literal message".to_string());
+                    return tc_err_ty(&*ck);
+                }
+                let mut i = 2;
+                while i < llen {
+                    let _t = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], -1);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    i += 1;
+                }
+            }
+            return ty_unit(&mut *tys);
+        }
+        // v4.5 (§7): `std::process::run_capture(path, arg,
+        // capture) -> i32`, Linux x86-64 only (other targets
+        // rejected at build time).
+        if name == "std::process::run_capture" {
+            if llen != 3 {
+                let msg = format!("`std::process::run_capture` takes 3 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let mut i = 0;
+            while i < llen {
+                let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], str_ref);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                if !ty_match(&*tys, &*tych, at, str_ref) && ty_kind(&*tys, at) != TY_STRING {
+                    let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                    let msg = format!("`std::process::run_capture` expects `&str` arguments, found `{}`", at_s);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                i += 1;
+            }
+            return ty_int(&mut *tys, TY_I32);
         }
         if name == "format!" {
             if llen > 0 {
@@ -6975,15 +7075,19 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
         // associated functions — one `&str` address
         // (`"a.b.c.d:port"`, or `"localhost:port"`), returning
         // a `Result` with the fixed §1.4 messages.
-        // `UdpSocket::bind` is NOT ported yet (see
-        // docs/self-hosting/PORT-V3.2.md), so it has no arm
-        // here and fails as an unknown function.
-        if name == "std::net::TcpListener::bind" || name == "std::net::TcpStream::connect" {
+        // `UdpSocket::bind` is ported in v4.2 (the v3.2 port
+        // left UDP unported; the v4.2 net fixtures need it
+        // under the Ferra-written compiler).
+        if name == "std::net::TcpListener::bind" || name == "std::net::TcpStream::connect" || name == "std::net::UdpSocket::bind" {
             let mut handle = "TcpListener".to_string();
             let mut method = "bind".to_string();
             if name == "std::net::TcpStream::connect" {
                 handle = "TcpStream".to_string();
                 method = "connect".to_string();
+            }
+            if name == "std::net::UdpSocket::bind" {
+                handle = "UdpSocket".to_string();
+                method = "bind".to_string();
             }
             if llen != 1 {
                 let msg = format!("`std::net::{}::{} takes 1 argument, got {}", handle, method, llen);
@@ -7205,6 +7309,88 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             args.push(string_ty);
             args.push(string_ty);
             return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        // v4.2: `std::fs::read_bytes(path: &str)` -> the
+        // file's contents as `Vec<u8>` (binary-safe), or
+        // `Err` with a message (same errors as
+        // `read_to_string`).
+        if name == "std::fs::read_bytes" {
+            if llen != 1 {
+                let msg = format!("`std::fs::read_bytes` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, at, str_ref) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`std::fs::read_bytes` expects `&str`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            let u8_ty = ty_int(&mut *tys, TY_U8);
+            let vec_u8 = ty_vec(&mut *tys, u8_ty);
+            args.push(vec_u8);
+            args.push(ty_string(&mut *tys));
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        // v4.2: `std::fs::read_up_to(path: &str, n: i32)` ->
+        // at most `n` bytes of the file as `Vec<u8>` (stops
+        // at EOF; `n <= 0` is an empty Vec), or `Err` with a
+        // message (same errors as `read_to_string`).
+        if name == "std::fs::read_up_to" {
+            if llen != 2 {
+                let msg = format!("`std::fs::read_up_to` takes 2 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, at, str_ref) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`std::fs::read_up_to` expects `&str`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let i32_ty = ty_int(&mut *tys, TY_I32);
+            let nt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + 1], i32_ty);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match_or_coerce(&*tys, &*tych, nt, i32_ty) {
+                let nt_s = ty_to_string(&*tys, &*tych, &*ss, nt);
+                let msg = format!("`std::fs::read_up_to` expects `i32` as its second argument, found `{}`", nt_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            let u8_ty = ty_int(&mut *tys, TY_U8);
+            let vec_u8 = ty_vec(&mut *tys, u8_ty);
+            args.push(vec_u8);
+            args.push(ty_string(&mut *tys));
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        // v4.2: `std::time::unix_now()` -> seconds since the
+        // Unix epoch as `i64`. Linux only in the Ferra
+        // compiler (it emits Linux x86-64 only; the Rust
+        // compiler also allows macOS x86-64 and rejects
+        // Windows / macOS ARM64 / freestanding).
+        if name == "std::time::unix_now" {
+            if llen != 0 {
+                let msg = format!("`std::time::unix_now` takes 0 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return ty_int(&mut *tys, TY_I64);
         }
         if name == "std::fs::write" {
             if llen != 2 {
@@ -8599,6 +8785,277 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             }
             let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
             let msg = format!("type `{}` has no method `write_all_str()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if mname == "send_to" {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "UdpSocket" {
+                    if llen != 2 {
+                        let msg = format!("`send_to` takes 2 arguments, got {}", llen);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let dt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], -1);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    let stripped = ty_strip_refs(&*tys, dt);
+                    let mut is_bytes = false;
+                    if (ty_kind(&*tys, stripped) == TY_VEC || ty_kind(&*tys, stripped) == TY_SLICE) && ty_is_int(&*tys, ty_a(&*tys, stripped)) {
+                        is_bytes = true;
+                    }
+                    if !is_bytes {
+                        let dt_s = ty_to_string(&*tys, &*tych, &*ss, dt);
+                        let msg = format!("`send_to` expects `Vec<u8>` or `&[u8]` as its first argument, found `{}`", dt_s);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let s_inner = ty_str(&mut *tys);
+                    let str_ref = ty_ref(&mut *tys, 0, s_inner);
+                    let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + 1], str_ref);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    if !ty_match(&*tys, &*tych, at, str_ref) {
+                        let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                        let msg = format!("`send_to` expects `&str` as its second argument, found `{}`", at_s);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let mut rargs: Vec<i32> = Vec::new();
+                    rargs.push(ty_int(&mut *tys, TY_I32));
+                    rargs.push(ty_string(&mut *tys));
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &rargs);
+                }
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `send_to()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if mname == "recv_from" {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "UdpSocket" {
+                    if llen != 1 {
+                        let msg = format!("`recv_from` takes 1 argument, got {}", llen);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let i32_ty = ty_int(&mut *tys, TY_I32);
+                    let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], i32_ty);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    if !ty_match_or_coerce(&*tys, &*tych, at, i32_ty) {
+                        let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                        let msg = format!("argument to `recv_from` has wrong type: expected `i32`, found `{}`", at_s);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let mut elems: Vec<i32> = Vec::new();
+                    let u8_ty = ty_int(&mut *tys, TY_U8);
+                    elems.push(ty_vec(&mut *tys, u8_ty));
+                    elems.push(ty_string(&mut *tys));
+                    let pair = ty_tuple(&mut *tys, &mut *tych, &elems);
+                    let mut rargs: Vec<i32> = Vec::new();
+                    rargs.push(pair);
+                    rargs.push(ty_string(&mut *tys));
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &rargs);
+                }
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `recv_from()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        // v4.2 (docs/design/V4.2.md §1.2): the socket
+        // extensions. `shutdown` is TcpStream-only;
+        // `try_clone` / `set_nonblocking` / `local_addr`
+        // work on all three socket types; the timeout
+        // setters work on TcpStream and UdpSocket (not on a
+        // listener — `accept` has no timeout).
+        if mname == "shutdown" {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "TcpStream" {
+                    if llen != 1 {
+                        let msg = format!("`shutdown` takes 1 argument, got {}", llen);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let i32_ty = ty_int(&mut *tys, TY_I32);
+                    let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], i32_ty);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    if !ty_match_or_coerce(&*tys, &*tych, at, i32_ty) {
+                        let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                        let msg = format!("argument to `shutdown` has wrong type: expected `i32`, found `{}`", at_s);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let mut rargs: Vec<i32> = Vec::new();
+                    rargs.push(ty_unit(&mut *tys));
+                    rargs.push(ty_string(&mut *tys));
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &rargs);
+                }
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `shutdown()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if mname == "try_clone" {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "TcpListener" || nm == "TcpStream" || nm == "UdpSocket" {
+                    if llen != 0 {
+                        let msg = format!("`try_clone` takes 0 arguments, got {}", llen);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let mut rargs: Vec<i32> = Vec::new();
+                    rargs.push(ty_named0(&mut *tys, &mut *ss, &nm));
+                    rargs.push(ty_string(&mut *tys));
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &rargs);
+                }
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `try_clone()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if mname == "set_read_timeout" || mname == "set_write_timeout" {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "TcpStream" || nm == "UdpSocket" {
+                    if llen != 1 {
+                        let msg = format!("`{}` takes 1 argument, got {}", mname, llen);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let i32_ty = ty_int(&mut *tys, TY_I32);
+                    let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], i32_ty);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    if !ty_match_or_coerce(&*tys, &*tych, at, i32_ty) {
+                        let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                        let msg = format!("argument to `{}` has wrong type: expected `i32`, found `{}`", mname, at_s);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let mut rargs: Vec<i32> = Vec::new();
+                    rargs.push(ty_unit(&mut *tys));
+                    rargs.push(ty_string(&mut *tys));
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &rargs);
+                }
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `{}()`", bt_s, mname);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if mname == "set_nonblocking" {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "TcpListener" || nm == "TcpStream" || nm == "UdpSocket" {
+                    if llen != 1 {
+                        let msg = format!("`set_nonblocking` takes 1 argument, got {}", llen);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let bool_ty = ty_bool(&mut *tys);
+                    let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], bool_ty);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    if !ty_match(&*tys, &*tych, at, bool_ty) {
+                        let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                        let msg = format!("argument to `set_nonblocking` has wrong type: expected `bool`, found `{}`", at_s);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let mut rargs: Vec<i32> = Vec::new();
+                    rargs.push(ty_unit(&mut *tys));
+                    rargs.push(ty_string(&mut *tys));
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &rargs);
+                }
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `set_nonblocking()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if mname == "local_addr" {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "TcpListener" || nm == "TcpStream" || nm == "UdpSocket" {
+                    if llen != 0 {
+                        let msg = format!("`local_addr` takes 0 arguments, got {}", llen);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let mut rargs: Vec<i32> = Vec::new();
+                    rargs.push(ty_string(&mut *tys));
+                    rargs.push(ty_string(&mut *tys));
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &rargs);
+                }
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `local_addr()`", bt_s);
             tc_fail(&mut *ck, &mut *em, p, expr, msg);
             return tc_err_ty(&*ck);
         }

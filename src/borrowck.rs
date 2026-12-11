@@ -772,6 +772,12 @@ impl<'a> BChecker<'a> {
                     match name.as_str() {
                         "println!" | "print!" | "eprintln!" | "eprint!" => return Ty::Unit,
                         "panic!" => return Ty::Never,
+                        // v4.5: assert macros return `()`;
+                        // run_capture returns an exit code.
+                        "assert!" | "assert_eq!" => return Ty::Unit,
+                        "std::process::run_capture" => {
+                            return Ty::Int(crate::typecheck::IntTy::I32);
+                        }
                         // B0b: `format!` builds a `String`; the
                         // `std::fs` builtins return `Result`s (and
                         // `std::env::args` a `Vec<String>`).
@@ -2052,7 +2058,8 @@ impl<'a> BChecker<'a> {
                 if let Expr::Ident(name) = callee.as_ref() {
                     match name.as_str() {
                         "println!" | "print!" | "panic!" | "String::from"
-                        | "format!" => {
+                        | "format!" | "assert!" | "assert_eq!"
+                        | "std::process::run_capture" => {
                             return vec![];
                         }
                         "std::env::args"
@@ -2304,7 +2311,7 @@ impl<'a> BChecker<'a> {
                     return Ok(());
                 }
                 if let Expr::Ident(name) = callee.as_ref() {
-                    if matches!(name.as_str(), "println!" | "print!" | "panic!" | "String::from" | "vec!") {
+                    if matches!(name.as_str(), "println!" | "print!" | "panic!" | "String::from" | "vec!" | "assert!" | "assert_eq!" | "std::process::run_capture") {
                         return Ok(());
                     }
                 }
@@ -3560,7 +3567,11 @@ impl<'a> BChecker<'a> {
     ) -> Result<(), BorrowError> {
         if let Expr::Ident(name) = callee {
             match name.as_str() {
-                "println!" | "print!" | "panic!" | "eprintln!" | "eprint!" => {
+                "println!" | "print!" | "panic!" | "eprintln!" | "eprint!"
+                | "assert!" | "assert_eq!" | "std::process::run_capture" => {
+                    // v4.5: assert operands/conditions and
+                    // run_capture arguments are only read
+                    // (borrowed), never moved.
                     for arg in args {
                         self.check_expr(arg, Ctx::Read, Dest::Transient)?;
                     }

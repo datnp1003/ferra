@@ -1,0 +1,11 @@
+[package]
+name = "ui-demo"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+ui = { path = "../ui" }
+
+[[bin]]
+name = "ui-demo"
+path = "src/main.fer"

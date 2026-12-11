@@ -67,6 +67,7 @@ mod lexer_lexer;
 mod ast_ast;
 mod parser_parser;
 mod resolve_resolve;
+mod manifest_manifest;
 
 // ---------- the merged program ----------
 
@@ -113,6 +114,11 @@ pub struct Program {
     package_origs: Vec<String>,
     pkg_dep_pkgs: Vec<String>,
     pkg_dep_names: Vec<String>,
+    // v4.3.1: disabled optional dependencies per package
+    // (parallel rows like pkg_dep_*; normalized names), for
+    // the type checker's specific diagnostic.
+    pkg_disabled_pkgs: Vec<String>,
+    pkg_disabled_names: Vec<String>,
     // Trait implementations recorded by expansion (v1.1):
     // flat records, one per `impl Trait for Type`, of
     // `[trait_str_idx, mangled_str_idx, target_str_idx,
@@ -134,8 +140,8 @@ pub struct Program {
     async_fns: Vec<i32>,
 }
 
-pub fn program_new(ok: bool, err_message: String, err_file: String, err_line: i32, err_col: i32, roots: Vec<i32>, nodes: Vec<i32>, children: Vec<i32>, strs: Vec<String>, files: Vec<String>, file_modules: Vec<String>, node_files: Vec<i32>, vis_names: Vec<String>, vis_modules: Vec<String>, vis_public: Vec<i32>, vis_packages: Vec<String>, display_keys: Vec<String>, display_names: Vec<String>, package_names: Vec<String>, package_origs: Vec<String>, pkg_dep_pkgs: Vec<String>, pkg_dep_names: Vec<String>, trait_impls: Vec<i32>, async_fns: Vec<i32>) -> Program {
-    return Program { ok: ok, err_message: err_message, err_file: err_file, err_line: err_line, err_col: err_col, roots: roots, nodes: nodes, children: children, strs: strs, files: files, file_modules: file_modules, node_files: node_files, vis_names: vis_names, vis_modules: vis_modules, vis_public: vis_public, vis_packages: vis_packages, display_keys: display_keys, display_names: display_names, package_names: package_names, package_origs: package_origs, pkg_dep_pkgs: pkg_dep_pkgs, pkg_dep_names: pkg_dep_names, trait_impls: trait_impls, async_fns: async_fns };
+pub fn program_new(ok: bool, err_message: String, err_file: String, err_line: i32, err_col: i32, roots: Vec<i32>, nodes: Vec<i32>, children: Vec<i32>, strs: Vec<String>, files: Vec<String>, file_modules: Vec<String>, node_files: Vec<i32>, vis_names: Vec<String>, vis_modules: Vec<String>, vis_public: Vec<i32>, vis_packages: Vec<String>, display_keys: Vec<String>, display_names: Vec<String>, package_names: Vec<String>, package_origs: Vec<String>, pkg_dep_pkgs: Vec<String>, pkg_dep_names: Vec<String>, trait_impls: Vec<i32>, async_fns: Vec<i32>, pkg_disabled_pkgs: Vec<String>, pkg_disabled_names: Vec<String>) -> Program {
+    return Program { ok: ok, err_message: err_message, err_file: err_file, err_line: err_line, err_col: err_col, roots: roots, nodes: nodes, children: children, strs: strs, files: files, file_modules: file_modules, node_files: node_files, vis_names: vis_names, vis_modules: vis_modules, vis_public: vis_public, vis_packages: vis_packages, display_keys: display_keys, display_names: display_names, package_names: package_names, package_origs: package_origs, pkg_dep_pkgs: pkg_dep_pkgs, pkg_dep_names: pkg_dep_names, pkg_disabled_pkgs: pkg_disabled_pkgs, pkg_disabled_names: pkg_disabled_names, trait_impls: trait_impls, async_fns: async_fns };
 }
 
 // v4.0: length of one trait_impls record starting at `pos`:
@@ -550,6 +556,399 @@ pub fn program_pkg_is_dep(p: &Program, pkg_norm: &str, dep_norm: &str) -> bool {
 // For multi-file programs the per-node files are lost (the
 // printer only knows one file), so this is a single-file aid
 // for the --dump-ast oracle, not a general conversion.
+// v4.3.1: disabled optional dependencies of package
+// `pkg_norm` (normalized names, comma-joined; "" = none).
+pub fn program_pkg_disabled(p: &Program, pkg_norm: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < p.pkg_disabled_pkgs.len() {
+        if p.pkg_disabled_pkgs[i] == pkg_norm {
+            let n = format!("{}", p.pkg_disabled_names[i]);
+            out = manifest_csv_add(&out, &n);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ---------- v4.3.1: cfg filtering ----------
+// Mirrors `src/modules.rs::filter_cfg_items`/`eval_cfg`
+// (docs/design/V4.3.1.md §5). The parser records each item's
+// encoded predicate in `ParseResult.cfgs`; gated-off items
+// are dropped before merging/indexing/rewriting, so nothing
+// downstream ever sees cfg. A gated-off `mod` is never
+// followed (its file need not exist).
+
+// Evaluate one encoded predicate at `pos[0]`, advancing it.
+fn loader_cfg_eval_at(pred: &str, pos: &mut Vec<i32>, enabled_csv: &str) -> bool {
+    if resolve_substr(pred, pos[0], pos[0] + 8) == "feature=" {
+        pos[0] += 8;
+        let start = pos[0];
+        while pos[0] < pred.len() {
+            let c = pred[pos[0]];
+            let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+            if !ok {
+                break;
+            }
+            pos[0] += 1;
+        }
+        let name = resolve_substr(pred, start, pos[0]);
+        return manifest_csv_contains(enabled_csv, &name);
+    }
+    // not(...) / all(...) / any(...)
+    let mut kind = 0;
+    if resolve_substr(pred, pos[0], pos[0] + 4) == "not(" {
+        kind = 1;
+        pos[0] += 4;
+    } else if resolve_substr(pred, pos[0], pos[0] + 4) == "all(" {
+        kind = 2;
+        pos[0] += 4;
+    } else if resolve_substr(pred, pos[0], pos[0] + 4) == "any(" {
+        kind = 3;
+        pos[0] += 4;
+    } else {
+        return false;
+    }
+    let mut result = kind == 2;
+    let mut first = true;
+    while pos[0] < pred.len() && pred[pos[0]] != ')' {
+        if !first && pred[pos[0]] == ',' {
+            pos[0] += 1;
+        }
+        first = false;
+        let v = loader_cfg_eval_at(pred, &mut *pos, enabled_csv);
+        if kind == 1 {
+            result = !v;
+        } else if kind == 2 {
+            result = result && v;
+        } else {
+            result = result || v;
+        }
+    }
+    if pos[0] < pred.len() && pred[pos[0]] == ')' {
+        pos[0] += 1;
+    }
+    return result;
+}
+
+// Is root item `i` of `pr` kept under `enabled_csv`?
+fn loader_cfg_keep(pr: &ParseResult, i: i32, enabled_csv: &str) -> bool {
+    if i >= pr.cfgs.len() {
+        return true;
+    }
+    let entry = format!("{}", pr.cfgs[i]);
+    if entry == "" {
+        return true;
+    }
+    // Entry shape: <pub-flag><attr-line>:<predicate>.
+    let colon = entry.find(":");
+    if colon < 0 {
+        return true;
+    }
+    let pred = resolve_substr_from(&entry, colon + 1);
+    let mut pos: Vec<i32> = Vec::new();
+    pos.push(0);
+    return loader_cfg_eval_at(&pred, &mut pos, enabled_csv);
+}
+
+// Validate every cfg feature name in `pr` against the owning
+// package's declared set (project mode, §5.2). On an unknown
+// feature, sets the ld/em error channel and returns false.
+fn loader_cfg_validate(pr: &ParseResult, declared_csv: &str, pkg_orig: &str, file: &str, ld: &mut Vec<i32>, em: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i < pr.cfgs.len() {
+        let entry = format!("{}", pr.cfgs[i]);
+        if entry != "" {
+            let colon = entry.find(":");
+            let mut line = 1;
+            if colon > 1 {
+                let line_s = resolve_substr(&entry, 1, colon);
+                let mut v = 0;
+                let mut d = 0;
+                while d < line_s.len() {
+                    v = v * 10 + (line_s[d] as i32 - 48);
+                    d += 1;
+                }
+                if v > 0 {
+                    line = v;
+                }
+            }
+            // Scan for feature=NAME occurrences (including in
+            // short-circuit branches: all names are checked).
+            let mut j = 0;
+            while j + 8 <= entry.len() {
+                if resolve_substr(&entry, j, j + 8) == "feature=" {
+                    let start = j + 8;
+                    let mut end = start;
+                    while end < entry.len() {
+                        let c = entry[end];
+                        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+                        if !ok {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    let name = resolve_substr(&entry, start, end);
+                    if !manifest_csv_contains(declared_csv, &name) {
+                        let parts = declared_csv.split(",");
+                        let mut joined = String::from("");
+                        let mut k = 0;
+                        while k < parts.len() {
+                            if k > 0 {
+                                joined.push_str(", ");
+                            }
+                            joined.push_str(&parts[k]);
+                            k += 1;
+                        }
+                        em[0] = format!("unknown feature '{}' in cfg: package '{}' declares: {}", name, pkg_orig, joined);
+                        em[1] = format!("{}", file);
+                        ld[0] = 0;
+                        ld[1] = line;
+                        ld[2] = 1;
+                        return false;
+                    }
+                    j = end;
+                } else {
+                    j += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// v4.5: is this root item a #[test] function? The parser
+// renamed it to the reserved `__ferra_test__` internal name
+// (in project mode the name here is still unmangled — the
+// rewrite pass mangles it later).
+pub fn loader_is_test_item(pr: &ParseResult, i: i32) -> bool {
+    let item = pr.roots[i];
+    if ast_kind(&pr.nodes, item) != AST_ITEM_FN {
+        return false;
+    }
+    let name = ast_text_str(pr, item);
+    return name.starts_with("__ferra_test__");
+}
+
+// v4.5: is a merged-program item name a test function
+// (bare, package-mangled, or display form)?
+pub fn loader_is_test_name(name: &str) -> bool {
+    return name.starts_with("__ferra_test__")
+        || name.contains("____ferra_test__")
+        || name.contains("::__ferra_test__");
+}
+
+// v4.5: strip the test marker from an internal/display name.
+pub fn loader_strip_test_name(name: &str) -> String {
+    if name.starts_with("__ferra_test__") {
+        return resolve_substr_from(name, 14);
+    }
+    let rest = format!("{}", name);
+    let idx = rest.find("::__ferra_test__");
+    if idx >= 0 {
+        let head = resolve_substr(&rest, 0, idx + 2);
+        let tail = resolve_substr_from(&rest, idx + 16);
+        return format!("{}{}", head, tail);
+    }
+    let idx2 = rest.find("____ferra_test__");
+    if idx2 >= 0 {
+        let head = resolve_substr(&rest, 0, idx2);
+        let tail = resolve_substr_from(&rest, idx2 + 16);
+        return format!("{}{}", head, tail);
+    }
+    return rest;
+}
+
+// v4.5: the harness program for one test (docs/design/V4.5.md
+// §4.1): a copy of `p` with the normal `main` and every other
+// #[test] root dropped and the chosen test renamed to `main`
+// (a fresh interned string; the shared name entry is never
+// mutated). Visibility/display tables are copied unchanged —
+// stale entries for dropped tests are harmless because the
+// harness is re-expanded/re-checked and nothing resolves the
+// old test name.
+pub fn program_harness(p: &Program, test_name: &str) -> Program {
+    let mut nodes: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < p.nodes.len() {
+        nodes.push(p.nodes[i]);
+        i += 1;
+    }
+    let mut strs: Vec<String> = Vec::new();
+    let mut j = 0;
+    while j < p.strs.len() {
+        strs.push(format!("{}", p.strs[j]));
+        j += 1;
+    }
+    let main_idx = ast_ss_push(&mut strs, String::from("main"));
+    let mut roots: Vec<i32> = Vec::new();
+    let mut r = 0;
+    while r < p.roots.len() {
+        let node = p.roots[r];
+        let mut keep = true;
+        if ast_kind(&p.nodes, node) == AST_ITEM_FN {
+            let name = program_node_text(p, node);
+            if name == "main" {
+                keep = false;
+            } else if loader_is_test_name(&name) && name != test_name {
+                keep = false;
+            } else if name == test_name {
+                nodes[node * AST_STRIDE + 1] = main_idx;
+            }
+        }
+        if keep {
+            roots.push(node);
+        }
+        r += 1;
+    }
+    let mut children: Vec<i32> = Vec::new();
+    let mut c = 0;
+    while c < p.children.len() {
+        children.push(p.children[c]);
+        c += 1;
+    }
+    let mut files: Vec<String> = Vec::new();
+    let mut f = 0;
+    while f < p.files.len() {
+        files.push(format!("{}", p.files[f]));
+        f += 1;
+    }
+    let mut file_modules: Vec<String> = Vec::new();
+    let mut fm = 0;
+    while fm < p.file_modules.len() {
+        file_modules.push(format!("{}", p.file_modules[fm]));
+        fm += 1;
+    }
+    let mut node_files: Vec<i32> = Vec::new();
+    let mut nf = 0;
+    while nf < p.node_files.len() {
+        node_files.push(p.node_files[nf]);
+        nf += 1;
+    }
+    let mut vis_names: Vec<String> = Vec::new();
+    let mut vn = 0;
+    while vn < p.vis_names.len() {
+        vis_names.push(format!("{}", p.vis_names[vn]));
+        vn += 1;
+    }
+    let mut vis_modules: Vec<String> = Vec::new();
+    let mut vm = 0;
+    while vm < p.vis_modules.len() {
+        vis_modules.push(format!("{}", p.vis_modules[vm]));
+        vm += 1;
+    }
+    let mut vis_public: Vec<i32> = Vec::new();
+    let mut vp = 0;
+    while vp < p.vis_public.len() {
+        vis_public.push(p.vis_public[vp]);
+        vp += 1;
+    }
+    let mut vis_packages: Vec<String> = Vec::new();
+    let mut vk = 0;
+    while vk < p.vis_packages.len() {
+        vis_packages.push(format!("{}", p.vis_packages[vk]));
+        vk += 1;
+    }
+    let mut display_keys: Vec<String> = Vec::new();
+    let mut dk = 0;
+    while dk < p.display_keys.len() {
+        display_keys.push(format!("{}", p.display_keys[dk]));
+        dk += 1;
+    }
+    let mut display_names: Vec<String> = Vec::new();
+    let mut dn = 0;
+    while dn < p.display_names.len() {
+        display_names.push(format!("{}", p.display_names[dn]));
+        dn += 1;
+    }
+    let mut package_names: Vec<String> = Vec::new();
+    let mut pn = 0;
+    while pn < p.package_names.len() {
+        package_names.push(format!("{}", p.package_names[pn]));
+        pn += 1;
+    }
+    let mut package_origs: Vec<String> = Vec::new();
+    let mut po = 0;
+    while po < p.package_origs.len() {
+        package_origs.push(format!("{}", p.package_origs[po]));
+        po += 1;
+    }
+    let mut pkg_dep_pkgs: Vec<String> = Vec::new();
+    let mut dp = 0;
+    while dp < p.pkg_dep_pkgs.len() {
+        pkg_dep_pkgs.push(format!("{}", p.pkg_dep_pkgs[dp]));
+        dp += 1;
+    }
+    let mut pkg_dep_names: Vec<String> = Vec::new();
+    let mut dd = 0;
+    while dd < p.pkg_dep_names.len() {
+        pkg_dep_names.push(format!("{}", p.pkg_dep_names[dd]));
+        dd += 1;
+    }
+    let mut trait_impls: Vec<i32> = Vec::new();
+    let mut ti = 0;
+    while ti < p.trait_impls.len() {
+        trait_impls.push(p.trait_impls[ti]);
+        ti += 1;
+    }
+    let mut async_fns: Vec<i32> = Vec::new();
+    let mut af = 0;
+    while af < p.async_fns.len() {
+        async_fns.push(p.async_fns[af]);
+        af += 1;
+    }
+    let mut pkg_disabled_pkgs: Vec<String> = Vec::new();
+    let mut xp = 0;
+    while xp < p.pkg_disabled_pkgs.len() {
+        pkg_disabled_pkgs.push(format!("{}", p.pkg_disabled_pkgs[xp]));
+        xp += 1;
+    }
+    let mut pkg_disabled_names: Vec<String> = Vec::new();
+    let mut xn = 0;
+    while xn < p.pkg_disabled_names.len() {
+        pkg_disabled_names.push(format!("{}", p.pkg_disabled_names[xn]));
+        xn += 1;
+    }
+    return program_new(p.ok, format!("{}", p.err_message), format!("{}", p.err_file), p.err_line, p.err_col, roots, nodes, children, strs, files, file_modules, node_files, vis_names, vis_modules, vis_public, vis_packages, display_keys, display_names, package_names, package_origs, pkg_dep_pkgs, pkg_dep_names, trait_impls, async_fns, pkg_disabled_pkgs, pkg_disabled_names);
+}
+
+// A copy of `pr` with gated-off roots dropped (arena shared
+// by copy; cfgs cleared). Used before `loader_merge` in
+// single-file mode. v4.5: #[test] roots are also dropped
+// unless `keep_tests` is 1 (normal-build exclusion, §6.1).
+fn loader_cfg_filtered(pr: &ParseResult, enabled_csv: &str, keep_tests: i32) -> ParseResult {
+    let mut roots: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < pr.roots.len() {
+        if loader_cfg_keep(pr, i, enabled_csv)
+            && (keep_tests == 1 || !loader_is_test_item(pr, i)) {
+            roots.push(pr.roots[i]);
+        }
+        i += 1;
+    }
+    let mut nodes: Vec<i32> = Vec::new();
+    let mut j = 0;
+    while j < pr.nodes.len() {
+        nodes.push(pr.nodes[j]);
+        j += 1;
+    }
+    let mut children: Vec<i32> = Vec::new();
+    let mut k = 0;
+    while k < pr.children.len() {
+        children.push(pr.children[k]);
+        k += 1;
+    }
+    let mut strs: Vec<String> = Vec::new();
+    let mut m = 0;
+    while m < pr.strs.len() {
+        strs.push(format!("{}", pr.strs[m]));
+        m += 1;
+    }
+    let nroots = roots.len();
+    return ast_parse_result_new(format!("{}", pr.file), pr.ok, format!("{}", pr.err_message), pr.err_line, pr.err_col, roots, nodes, children, strs, cfgs_empty(nroots));
+}
+
 pub fn program_to_parse_result(p: &Program) -> ParseResult {
     let mut fname = String::from("");
     if p.files.len() > 0 {
@@ -579,7 +978,8 @@ pub fn program_to_parse_result(p: &Program) -> ParseResult {
         strs.push(format!("{}", p.strs[m]));
         m += 1;
     }
-    return ast_parse_result_new(fname, p.ok, format!("{}", p.err_message), p.err_line, p.err_col, roots, nodes, children, strs);
+    let roots_len = roots.len();
+    return ast_parse_result_new(fname, p.ok, format!("{}", p.err_message), p.err_line, p.err_col, roots, nodes, children, strs, cfgs_empty(roots_len));
 }
 
 // ---------- path helpers (plain string ops; no path API) ----------
@@ -1085,7 +1485,18 @@ pub fn loader_find_override(path: &str, ov_paths: &Vec<String>, ov_texts: &Vec<S
     return -1;
 }
 
-fn loader_load_file(path: String, module: String, pkg: &str, content: String, ld: &mut Vec<i32>, em: &mut Vec<String>, roots: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, files: &mut Vec<String>, file_modules: &mut Vec<String>, node_files: &mut Vec<i32>, vis_names: &mut Vec<String>, vis_modules: &mut Vec<String>, vis_public: &mut Vec<i32>, vis_packages: &mut Vec<String>, loading: &mut Vec<String>, loaded: &mut Vec<String>, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> i32 {
+// Project-mode cfg validation for one file: declared set
+// from the owning package's manifest.
+fn loader_cfg_validate_project(pr: &ParseResult, g: &ResolveGraph, pkg_idx: i32, file: &str, ld: &mut Vec<i32>, em: &mut Vec<String>) -> bool {
+    let pkg_dir = resolve_graph_pkg_dir(g, pkg_idx);
+    let mpath = format!("{}/ferra.toml", pkg_dir);
+    let m = manifest_parse_file(&mpath);
+    let declared = manifest_declared_features_csv(&m);
+    let pkg_orig = resolve_graph_pkg_name(g, pkg_idx);
+    return loader_cfg_validate(pr, &declared, &pkg_orig, file, &mut *ld, &mut *em);
+}
+
+fn loader_load_file(path: String, module: String, pkg: &str, content: String, enabled_csv: &str, keep_tests: i32, ld: &mut Vec<i32>, em: &mut Vec<String>, roots: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, files: &mut Vec<String>, file_modules: &mut Vec<String>, node_files: &mut Vec<i32>, vis_names: &mut Vec<String>, vis_modules: &mut Vec<String>, vis_public: &mut Vec<i32>, vis_packages: &mut Vec<String>, loading: &mut Vec<String>, loaded: &mut Vec<String>, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> i32 {
     let depth = ld[3];
     // Circular? The file is already on the loading stack.
     let mut i = 0;
@@ -1153,14 +1564,16 @@ fn loader_load_file(path: String, module: String, pkg: &str, content: String, ld
         let file_idx = files.len();
         files.push(format!("{}", path));
         file_modules.push(format!("{}", module));
-        loader_merge(&pr, &module, pkg, file_idx, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public, &mut *vis_packages);
+        // v4.3.1: drop cfg-gated-off items before merging.
+        let prf = loader_cfg_filtered(&pr, enabled_csv, keep_tests);
+        loader_merge(&prf, &module, pkg, file_idx, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public, &mut *vis_packages);
         // This file's own items first (root file first overall),
         // then its submodules, in declaration order.
         let mut m = 0;
         let mut mod_ok = true;
         while m < pr.roots.len() && mod_ok {
             let item = pr.roots[m];
-            if ast_kind(&pr.nodes, item) == AST_ITEM_MOD {
+            if ast_kind(&pr.nodes, item) == AST_ITEM_MOD && loader_cfg_keep(&pr, m, enabled_csv) {
                 let name = ast_text_str(&pr, item);
                 let mline = ast_line(&pr.nodes, item);
                 let mcol = ast_col(&pr.nodes, item);
@@ -1183,11 +1596,11 @@ fn loader_load_file(path: String, module: String, pkg: &str, content: String, ld
                 let ov = loader_find_override(&sub_path, ov_paths, ov_texts);
                 if ov >= 0 {
                     let c = format!("{}", ov_texts[ov]);
-                    sub_status = loader_load_file(sub_path_c, sub_module_a, pkg, c, &mut *ld, &mut *em, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *files, &mut *file_modules, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public, &mut *vis_packages, &mut *loading, &mut *loaded, ov_paths, ov_texts);
+                    sub_status = loader_load_file(sub_path_c, sub_module_a, pkg, c, enabled_csv, keep_tests, &mut *ld, &mut *em, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *files, &mut *file_modules, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public, &mut *vis_packages, &mut *loading, &mut *loaded, ov_paths, ov_texts);
                 } else {
                     match std::fs::read_to_string(&sub_path) {
                         Ok(c) => {
-                            sub_status = loader_load_file(sub_path_a, sub_module_b, pkg, c, &mut *ld, &mut *em, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *files, &mut *file_modules, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public, &mut *vis_packages, &mut *loading, &mut *loaded, ov_paths, ov_texts);
+                            sub_status = loader_load_file(sub_path_a, sub_module_b, pkg, c, enabled_csv, keep_tests, &mut *ld, &mut *em, &mut *roots, &mut *nd, &mut *ch, &mut *ss, &mut *files, &mut *file_modules, &mut *node_files, &mut *vis_names, &mut *vis_modules, &mut *vis_public, &mut *vis_packages, &mut *loading, &mut *loaded, ov_paths, ov_texts);
                         },
                         Err(_e) => {
                             let mut msg = String::from("cannot find module `");
@@ -1746,16 +2159,35 @@ fn loader_root_for_pkg(target_roots: &Vec<String>, target_pkgs: &Vec<i32>, pi: i
 pub fn loader_load_project(g: &ResolveGraph, target_roots: &Vec<String>, target_pkgs: &Vec<i32>, target_is_lib: &Vec<i32>, target_is_main: &Vec<i32>) -> Program {
     let empty_paths: Vec<String> = Vec::new();
     let empty_texts: Vec<String> = Vec::new();
-    return loader_load_project_inner(g, target_roots, target_pkgs, target_is_lib, target_is_main, &empty_paths, &empty_texts);
+    let keep_tests: Vec<i32> = Vec::new();
+    return loader_load_project_inner(g, target_roots, target_pkgs, target_is_lib, target_is_main, &keep_tests, &empty_paths, &empty_texts);
+}
+
+// v4.5: as `loader_load_project`, with a per-root keep-tests
+// flag parallel to `target_roots` (missing entries mean 0):
+// #[test] items are merged only for roots whose flag is 1
+// (the selected target under `ferra test`, the own package
+// under the LSP; dependency roots always 0).
+pub fn loader_load_project_tests(g: &ResolveGraph, target_roots: &Vec<String>, target_pkgs: &Vec<i32>, target_is_lib: &Vec<i32>, target_is_main: &Vec<i32>, target_keep_tests: &Vec<i32>) -> Program {
+    let empty_paths: Vec<String> = Vec::new();
+    let empty_texts: Vec<String> = Vec::new();
+    return loader_load_project_inner(g, target_roots, target_pkgs, target_is_lib, target_is_main, target_keep_tests, &empty_paths, &empty_texts);
 }
 
 // As `loader_load_project`, but file contents come from the
 // document-text overrides where one exists (LSP).
 pub fn loader_load_project_with_overrides(g: &ResolveGraph, target_roots: &Vec<String>, target_pkgs: &Vec<i32>, target_is_lib: &Vec<i32>, target_is_main: &Vec<i32>, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> Program {
-    return loader_load_project_inner(g, target_roots, target_pkgs, target_is_lib, target_is_main, ov_paths, ov_texts);
+    let keep_tests: Vec<i32> = Vec::new();
+    return loader_load_project_inner(g, target_roots, target_pkgs, target_is_lib, target_is_main, &keep_tests, ov_paths, ov_texts);
 }
 
-fn loader_load_project_inner(g: &ResolveGraph, target_roots: &Vec<String>, target_pkgs: &Vec<i32>, target_is_lib: &Vec<i32>, target_is_main: &Vec<i32>, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> Program {
+// v4.5: project load with overrides AND per-root keep-tests
+// (the LSP: own-package tests kept for diagnostics).
+pub fn loader_load_project_with_overrides_tests(g: &ResolveGraph, target_roots: &Vec<String>, target_pkgs: &Vec<i32>, target_is_lib: &Vec<i32>, target_is_main: &Vec<i32>, target_keep_tests: &Vec<i32>, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> Program {
+    return loader_load_project_inner(g, target_roots, target_pkgs, target_is_lib, target_is_main, target_keep_tests, ov_paths, ov_texts);
+}
+
+fn loader_load_project_inner(g: &ResolveGraph, target_roots: &Vec<String>, target_pkgs: &Vec<i32>, target_is_lib: &Vec<i32>, target_is_main: &Vec<i32>, target_keep_tests: &Vec<i32>, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> Program {
     let mut files: Vec<String> = Vec::new();
     let mut file_pkgs: Vec<i32> = Vec::new();
     let mut file_modules: Vec<String> = Vec::new();
@@ -2125,10 +2557,22 @@ fn loader_load_project_inner(g: &ResolveGraph, target_roots: &Vec<String>, targe
             let f0 = format!("{}", pr.file);
             return loader_program_failed(m0, f0, pr.err_line, pr.err_col);
         }
+        // v4.3.1: only cfg-kept items are rewritten/merged.
+        // v4.5: #[test] items only when this file's root keeps
+        // tests (§6.1 normal-build exclusion).
+        let enabled_csv = resolve_graph_pkg_features(g, file_pkgs[fi]);
+        let root_idx = file_root_idx[fi];
+        let mut keep_tests = 0;
+        if root_idx >= 0 && root_idx < target_keep_tests.len() {
+            keep_tests = target_keep_tests[root_idx];
+        }
         let mut rroots: Vec<i32> = Vec::new();
         let mut i2 = 0;
         while i2 < pr.roots.len() {
-            rroots.push(pr.roots[i2]);
+            if loader_cfg_keep(&pr, i2, &enabled_csv)
+                && (keep_tests == 1 || !loader_is_test_item(&pr, i2)) {
+                rroots.push(pr.roots[i2]);
+            }
             i2 += 1;
         }
         let mut nodes2: Vec<i32> = Vec::new();
@@ -2162,7 +2606,8 @@ fn loader_load_project_inner(g: &ResolveGraph, target_roots: &Vec<String>, targe
             let f0 = format!("{}", files[fi]);
             return loader_program_failed(m0, f0, rw[1], rw[2]);
         }
-        let pr2 = ast_parse_result_new(format!("{}", fpath), true, String::from(""), 0, 0, rroots, nodes2, children2, strs2);
+        let nrroots = rroots.len();
+        let pr2 = ast_parse_result_new(format!("{}", fpath), true, String::from(""), 0, 0, rroots, nodes2, children2, strs2, cfgs_empty(nrroots));
         let fidx = pfiles.len();
         pfiles.push(format!("{}", files[fi]));
         pfile_modules.push(format!("{}", file_modules[fi]));
@@ -2205,11 +2650,29 @@ fn loader_load_project_inner(g: &ResolveGraph, target_roots: &Vec<String>, targe
     }
     let trait_impls: Vec<i32> = Vec::new();
     let async_fns: Vec<i32> = Vec::new();
+    // v4.3.1: disabled optional deps per package.
+    let mut pkg_disabled_pkgs: Vec<String> = Vec::new();
+    let mut pkg_disabled_names: Vec<String> = Vec::new();
+    let mut pd2 = 0;
+    while pd2 < npkg {
+        let pkg2 = resolve_graph_pkg_norm(g, pd2);
+        let disabled_csv = resolve_graph_pkg_disabled(g, pd2);
+        if disabled_csv != "" {
+            let parts = disabled_csv.split(",");
+            let mut jd2 = 0;
+            while jd2 < parts.len() {
+                pkg_disabled_pkgs.push(format!("{}", pkg2));
+                pkg_disabled_names.push(format!("{}", parts[jd2]));
+                jd2 += 1;
+            }
+        }
+        pd2 += 1;
+    }
     // NOTE (P4): `bim_pkg` / `bim_name` (inherent methods on
     // builtin targets, per package) are NOT part of `Program`:
     // the P4 rewriter runs inside this function's pass 2, where
     // the tables are in scope as locals.
-    return program_new(true, String::from(""), String::from(""), 0, 0, roots, nodes, children, strs, pfiles, pfile_modules, node_files, vis_names, vis_modules, vis_public, vis_packages, display_keys, display_names, package_names, package_origs, pkg_dep_pkgs, pkg_dep_names, trait_impls, async_fns);
+    return program_new(true, String::from(""), String::from(""), 0, 0, roots, nodes, children, strs, pfiles, pfile_modules, node_files, vis_names, vis_modules, vis_public, vis_packages, display_keys, display_names, package_names, package_origs, pkg_dep_pkgs, pkg_dep_names, trait_impls, async_fns, pkg_disabled_pkgs, pkg_disabled_names);
 }
 
 // ---------- entry point ----------
@@ -2219,16 +2682,39 @@ fn loader_load_project_inner(g: &ResolveGraph, target_roots: &Vec<String>, targe
 pub fn loader_load_program(root: String) -> Program {
     let empty_paths: Vec<String> = Vec::new();
     let empty_texts: Vec<String> = Vec::new();
-    return loader_load_program_inner(root, &empty_paths, &empty_texts);
+    return loader_load_program_inner(root, &empty_paths, &empty_texts, "", 0);
+}
+
+// v4.3.1: single-file mode with a cfg enabled set (the CLI
+// `--features` list, comma-joined; §5.2 — names are not
+// validated in single-file mode).
+pub fn loader_load_program_with_features(root: String, enabled_csv: &str) -> Program {
+    let empty_paths: Vec<String> = Vec::new();
+    let empty_texts: Vec<String> = Vec::new();
+    return loader_load_program_inner(root, &empty_paths, &empty_texts, enabled_csv, 0);
+}
+
+// v4.5: single-file load keeping #[test] items (`ferra test
+// <file.fer>`).
+pub fn loader_load_program_with_features_tests(root: String, enabled_csv: &str) -> Program {
+    let empty_paths: Vec<String> = Vec::new();
+    let empty_texts: Vec<String> = Vec::new();
+    return loader_load_program_inner(root, &empty_paths, &empty_texts, enabled_csv, 1);
 }
 
 // As `loader_load_program`, but file contents come from the
 // document-text overrides where one exists (LSP).
 pub fn loader_load_program_with_overrides(root: String, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> Program {
-    return loader_load_program_inner(root, ov_paths, ov_texts);
+    return loader_load_program_inner(root, ov_paths, ov_texts, "", 0);
 }
 
-fn loader_load_program_inner(root: String, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> Program {
+// v4.5: single-file load with overrides keeping #[test]
+// items (the LSP).
+pub fn loader_load_program_with_overrides_tests(root: String, ov_paths: &Vec<String>, ov_texts: &Vec<String>) -> Program {
+    return loader_load_program_inner(root, ov_paths, ov_texts, "", 1);
+}
+
+fn loader_load_program_inner(root: String, ov_paths: &Vec<String>, ov_texts: &Vec<String>, enabled_csv: &str, keep_tests: i32) -> Program {
     let mut roots: Vec<i32> = Vec::new();
     let mut nodes: Vec<i32> = Vec::new();
     let mut children: Vec<i32> = Vec::new();
@@ -2283,7 +2769,7 @@ fn loader_load_program_inner(root: String, ov_paths: &Vec<String>, ov_texts: &Ve
         }
     }
     if have_content {
-        let st = loader_load_file(root_a, String::from(""), "", content, &mut ld, &mut em, &mut roots, &mut nodes, &mut children, &mut strs, &mut files, &mut file_modules, &mut node_files, &mut vis_names, &mut vis_modules, &mut vis_public, &mut vis_packages, &mut loading, &mut loaded, ov_paths, ov_texts);
+        let st = loader_load_file(root_a, String::from(""), "", content, enabled_csv, keep_tests, &mut ld, &mut em, &mut roots, &mut nodes, &mut children, &mut strs, &mut files, &mut file_modules, &mut node_files, &mut vis_names, &mut vis_modules, &mut vis_public, &mut vis_packages, &mut loading, &mut loaded, ov_paths, ov_texts);
         if st == 2 {
             // Defensive: a cycle reported at the top level
             // (cannot normally happen — the cycle is always
@@ -2312,7 +2798,9 @@ fn loader_load_program_inner(root: String, ov_paths: &Vec<String>, ov_texts: &Ve
     let pkg_dep_pkgs_e: Vec<String> = Vec::new();
     let pkg_dep_names_e: Vec<String> = Vec::new();
     let async_fns: Vec<i32> = Vec::new();
-    return program_new(err_ok, emsg, efile, eline, ecol, roots, nodes, children, strs, files, file_modules, node_files, vis_names, vis_modules, vis_public, vis_packages, display_keys_e, display_names_e, package_names_e, package_origs_e, pkg_dep_pkgs_e, pkg_dep_names_e, trait_impls, async_fns);
+    let pkg_disabled_pkgs_e: Vec<String> = Vec::new();
+    let pkg_disabled_names_e: Vec<String> = Vec::new();
+    return program_new(err_ok, emsg, efile, eline, ecol, roots, nodes, children, strs, files, file_modules, node_files, vis_names, vis_modules, vis_public, vis_packages, display_keys_e, display_names_e, package_names_e, package_origs_e, pkg_dep_pkgs_e, pkg_dep_names_e, trait_impls, async_fns, pkg_disabled_pkgs_e, pkg_disabled_names_e);
 }
 
 // ---------- v2.0: project loading (P3) ----------
@@ -2428,7 +2916,9 @@ pub fn loader_program_failed(msg: String, file: String, line: i32, col: i32) -> 
     let e_dn2: Vec<String> = Vec::new();
     let e_ti: Vec<i32> = Vec::new();
     let e_af: Vec<i32> = Vec::new();
-    return program_new(false, msg, file, line, col, e_r, e_n, e_c, e_s, e_f, e_m, e_nf, e_vn, e_vm, e_vp, e_vpk, e_dk, e_dn, e_pn, e_po, e_dp, e_dn2, e_ti, e_af);
+    let e_dpk: Vec<String> = Vec::new();
+    let e_dnm: Vec<String> = Vec::new();
+    return program_new(false, msg, file, line, col, e_r, e_n, e_c, e_s, e_f, e_m, e_nf, e_vn, e_vm, e_vp, e_vpk, e_dk, e_dn, e_pn, e_po, e_dp, e_dn2, e_ti, e_af, e_dpk, e_dnm);
 }
 
 // Phase A: parse one file of a project package and record it
@@ -2510,6 +3000,8 @@ fn loader_collect_file(path: String, module: String, pkg_idx: i32, root_idx: i32
         ld[1] = pr.err_line;
         ld[2] = pr.err_col;
         status = 0;
+    } else if !loader_cfg_validate_project(&pr, g, pkg_idx, &path, &mut *ld, &mut *em) {
+        status = 0;
     } else {
         let file_idx = files.len();
         files.push(format!("{}", path));
@@ -2520,11 +3012,12 @@ fn loader_collect_file(path: String, module: String, pkg_idx: i32, root_idx: i32
         file_is_main.push(is_main);
         file_root_idx.push(root_idx);
         // Extract item declarations (kinds 0-5) for Phase B.
+        let enabled_csv = resolve_graph_pkg_features(g, pkg_idx);
         let mut r = 0;
         while r < pr.roots.len() {
             let item = pr.roots[r];
             let kind = ast_kind(&pr.nodes, item);
-            if kind != AST_ITEM_MOD {
+            if kind != AST_ITEM_MOD && loader_cfg_keep(&pr, r, &enabled_csv) {
                 let line = ast_line(&pr.nodes, item);
                 // v3.1.0: a top-level `fn` node's `ch` is a bitmask
                 // (bit 0 = pub, bit 1 = `unsafe fn`); `decl_public`
@@ -2634,7 +3127,7 @@ fn loader_collect_file(path: String, module: String, pkg_idx: i32, root_idx: i32
         let mut mod_ok = true;
         while m < pr.roots.len() && mod_ok {
             let item = pr.roots[m];
-            if ast_kind(&pr.nodes, item) == AST_ITEM_MOD {
+            if ast_kind(&pr.nodes, item) == AST_ITEM_MOD && loader_cfg_keep(&pr, m, &enabled_csv) {
                 let name = ast_text_str(&pr, item);
                 let mline = ast_line(&pr.nodes, item);
                 let mcol = ast_col(&pr.nodes, item);

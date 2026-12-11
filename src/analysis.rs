@@ -162,6 +162,9 @@ pub struct Symbol {
     pub variants: Vec<String>,
     /// Struct fields `(name, type)` (structs only).
     pub fields: Vec<(String, String)>,
+    /// `#[test]` function (v4.5): indexed for symbols/hover,
+    /// never offered in completion (not callable).
+    pub is_test: bool,
 }
 
 impl Symbol {
@@ -750,7 +753,7 @@ impl Analysis {
         let pkg = self.file_package(file);
         let mut out: Vec<&Symbol> = Vec::new();
         for s in &self.symbols {
-            if matches!(s.kind, SymbolKind::Local | SymbolKind::Param) {
+            if matches!(s.kind, SymbolKind::Local | SymbolKind::Param) || s.is_test {
                 continue;
             }
             if s.file == file {
@@ -772,6 +775,7 @@ impl Analysis {
             .filter(|s| {
                 s.package == pkg_orig
                     && s.is_pub
+                    && !s.is_test
                     && !matches!(s.kind, SymbolKind::Local | SymbolKind::Param | SymbolKind::Module | SymbolKind::Method)
             })
             .collect()
@@ -1212,10 +1216,12 @@ impl Analysis {
 /// symbols would carry mangled names (`__ferra__app__double`)
 /// and no bare-name lookup could ever find them.
 fn source_name(prog: &Program, internal: &str) -> String {
-    prog.display_names
+    let bare = prog
+        .display_names
         .get(internal)
         .and_then(|d| d.rsplit("::").next().map(|s| s.to_string()))
-        .unwrap_or_else(|| internal.to_string())
+        .unwrap_or_else(|| internal.to_string());
+    crate::ast::strip_test_prefix(&bare)
 }
 
 /// Build the index from a checked program. `prog` is the merged
@@ -1268,7 +1274,7 @@ pub fn build_analysis(
                 let (line, col) = name_token(&files.get(&file).map(|fi| fi.text.clone()).unwrap_or_default(), f.line, TokenKind::KwFn, &src, f.col);
                 push(&mut symbols, Symbol {
                     name: source_name(prog, &f.name),
-                    qualified: prog.display_names.get(&f.name).cloned().unwrap_or_else(|| f.name.clone()),
+                    qualified: crate::ast::strip_test_prefix(&prog.display_names.get(&f.name).cloned().unwrap_or_else(|| f.name.clone())),
                     kind: SymbolKind::Function,
                     file: file.clone(),
                     line,
@@ -1282,6 +1288,7 @@ pub fn build_analysis(
                     target_file: None,
                     variants: vec![],
                     fields: vec![],
+                    is_test: crate::ast::is_test_fn_name(&f.name),
                 });
                 if let Some(fi) = files.get_mut(&file) {
                     if fi.package.is_empty() {
@@ -1320,6 +1327,7 @@ pub fn build_analysis(
                     target_file: None,
                     variants: vec![],
                     fields,
+                    is_test: false,
                 });
                 if let Some(fi) = files.get_mut(&file) {
                     if fi.package.is_empty() {
@@ -1368,6 +1376,7 @@ pub fn build_analysis(
                     target_file: None,
                     variants,
                     fields: vec![],
+                    is_test: false,
                 });
             }
             Item::Const(c) => {
@@ -1405,6 +1414,7 @@ pub fn build_analysis(
                     target_file: None,
                     variants: vec![],
                     fields: vec![],
+                    is_test: false,
                 });
             }
             Item::Trait { name, methods, line, .. } => {
@@ -1441,6 +1451,7 @@ pub fn build_analysis(
                     target_file: None,
                     variants: vec![],
                     fields: vec![],
+                    is_test: false,
                 });
                 // Trait methods (for hovering the declaration).
                 for m in methods {
@@ -1463,6 +1474,7 @@ pub fn build_analysis(
                         target_file: None,
                         variants: vec![],
                         fields: vec![],
+                        is_test: false,
                     });
                 }
             }
@@ -1504,6 +1516,7 @@ pub fn build_analysis(
                         target_file: None,
                         variants: vec![],
                         fields: vec![],
+                        is_test: false,
                     });
                 }
             }
@@ -1534,6 +1547,7 @@ pub fn build_analysis(
                         target_file: Some(resolved),
                         variants: vec![],
                         fields: vec![],
+                        is_test: false,
                     });
                 }
             }

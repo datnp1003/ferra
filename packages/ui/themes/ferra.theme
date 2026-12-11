@@ -1,0 +1,28 @@
+# Ferra theme (default) — the custom Ferra style.
+# Dark navy desktop, steel blue-grey windows, rust-orange accent:
+# the Ferra logo's palette, not a copy of any OS
+# (docs/design/V4.3.md §9.2). Same values as theme_default().
+name = ferra
+desktop_bg = #0E1A2B
+window_bg = #22344A
+title_bg = #2E4A68
+title_fg = #F2F5F9
+title_bg_unfocused = #1A2839
+title_fg_unfocused = #8FA3B8
+button_bg = #2E4A68
+button_fg = #F2F5F9
+button_border = #101E30
+button_bg_pressed = #C85A2E
+text_fg = #E8EEF4
+input_bg = #0E1A2B
+input_border = #3D5A7A
+menu_bg = #22344A
+menu_fg = #E8EEF4
+menu_highlight = #C85A2E
+list_bg = #16263A
+list_fg = #E8EEF4
+list_highlight = #2E4A68
+taskbar_bg = #0A1420
+taskbar_fg = #E8EEF4
+accent = #C85A2E
+icon_dir = themes/icons

@@ -8,8 +8,16 @@ version = 1
 name = "hello-server"
 version = "0.1.0"
 source = "path+."
+features = "default"
 
 [[package]]
 name = "http"
 version = "0.1.0"
 source = "path+../http"
+features = "default"
+
+[[package]]
+name = "json"
+version = "0.1.0"
+source = "path+../json"
+features = "default"

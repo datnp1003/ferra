@@ -98,7 +98,7 @@ fn parse_file(path: String) -> ParseResult {
             let strs: Vec<String> = Vec::new();
             let mut msg = String::from("cannot read ");
             msg.push_str(&path);
-            return ast_parse_result_new(path, false, msg, 0, 0, roots, nodes, children, strs);
+            return ast_parse_result_new(path, false, msg, 0, 0, roots, nodes, children, strs, cfgs_empty(0));
         },
     }
 }
@@ -517,6 +517,27 @@ fn check_impl_methods() -> bool {
 
 // ---------- main ----------
 
+// v4.3.1: cfg attribute encoding (docs/design/V4.3.1.md §5):
+// cfgs[i] is "<pub><line>:<predicate>" or "" when ungated;
+// unknown attributes/predicates are parse errors, never ignored.
+fn check_cfg() -> bool {
+    let src = "#[cfg(feature = \"tls\")]\npub fn f() -> i32 { 1 }\n#[cfg(all(feature = \"a\", not(feature = \"b\"), any()))]\nfn g() -> i32 { 2 }\nfn h() -> i32 { 3 }\n";
+    let r = parse_source(src.to_string(), "cfg.fer".to_string());
+    let mut ok = r.ok && r.roots.len() == 3 && r.cfgs.len() == 3;
+    if ok {
+        ok = ok && r.cfgs[0] == "11:feature=tls";
+        ok = ok && r.cfgs[1] == "03:all(feature=a,not(feature=b),any())";
+        ok = ok && r.cfgs[2] == "";
+    }
+    let bad1 = parse_source("#[derive(Debug)]\nfn f() {}\n".to_string(), "cfg.fer".to_string());
+    ok = ok && !bad1.ok && bad1.err_message.contains("unsupported attribute");
+    let bad2 = parse_source("#[cfg(target_os = \"linux\")]\nfn f() {}\n".to_string(), "cfg.fer".to_string());
+    ok = ok && !bad2.ok && bad2.err_message.contains("unsupported cfg predicate");
+    let bad3 = parse_source("#[cfg(feature = \"Bad\")]\nfn f() {}\n".to_string(), "cfg.fer".to_string());
+    ok = ok && !bad3.ok && bad3.err_message.contains("invalid feature name");
+    return ok;
+}
+
 fn main() -> i32 {
     let args = std::env::args();
     // dump mode: `test_parser.fer -- dump <file>` or `-- <file>`
@@ -593,6 +614,7 @@ fn main() -> i32 {
     if expect_err("fn f(x: fn) {}".to_string(), "expected type, found 'fn'", 1, 9, "err-bad-type") { passed += 1; } else { failed += 1; }
     if expect_err("fn main() {\n    match 1 {\n        0 1,\n    }\n}\n".to_string(), "expected '=>', found integer '1'", 3, 11, "err-match-arrow") { passed += 1; } else { failed += 1; }
     if expect_err("fn main() { let v = vec![1, 2; }".to_string(), "expected ']', found ';'", 1, 30, "err-vec-macro") { passed += 1; } else { failed += 1; }
+    if report(check_cfg(), "cfg-attribute-encoding") { passed += 1; } else { failed += 1; }
     println!("{} passed, {} failed", passed, failed);
     if failed > 0 {
         return 1;

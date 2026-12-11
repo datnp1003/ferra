@@ -406,6 +406,391 @@ pub fn hkdf_expand_label(secret: &[u8], label: &str, context: &[u8], len: i32) -
     return Ok(hkdf_expand(secret, &info, len));
 }
 
+// ---- SHA-512 / SHA-384 (FIPS 180-4) ----
+//
+// `u64` arithmetic wraps at 64 bits, which is exactly what
+// SHA-512 needs, so no masking is required after adds. `>>`
+// is a logical shift even for signed values, which the
+// rotations rely on. SHA-384 is SHA-512 with different
+// initial values and the 64-byte digest truncated to 48.
+
+fn rotr64(x: u64, n: i32) -> u64 {
+    return (x >> n) | (x << (64 - n));
+}
+
+fn shr64(x: u64, n: i32) -> u64 {
+    return x >> n;
+}
+
+// The SHA-512 round constants (FIPS 180-4 §4.2.3).
+fn sha512_k() -> Vec<u64> {
+    let mut k: Vec<u64> = Vec::new();
+    k.push(4794697086780616226u64);
+    k.push(8158064640168781261u64);
+    k.push(13096744586834688815u64);
+    k.push(16840607885511220156u64);
+    k.push(4131703408338449720u64);
+    k.push(6480981068601479193u64);
+    k.push(10538285296894168987u64);
+    k.push(12329834152419229976u64);
+    k.push(15566598209576043074u64);
+    k.push(1334009975649890238u64);
+    k.push(2608012711638119052u64);
+    k.push(6128411473006802146u64);
+    k.push(8268148722764581231u64);
+    k.push(9286055187155687089u64);
+    k.push(11230858885718282805u64);
+    k.push(13951009754708518548u64);
+    k.push(16472876342353939154u64);
+    k.push(17275323862435702243u64);
+    k.push(1135362057144423861u64);
+    k.push(2597628984639134821u64);
+    k.push(3308224258029322869u64);
+    k.push(5365058923640841347u64);
+    k.push(6679025012923562964u64);
+    k.push(8573033837759648693u64);
+    k.push(10970295158949994411u64);
+    k.push(12119686244451234320u64);
+    k.push(12683024718118986047u64);
+    k.push(13788192230050041572u64);
+    k.push(14330467153632333762u64);
+    k.push(15395433587784984357u64);
+    k.push(489312712824947311u64);
+    k.push(1452737877330783856u64);
+    k.push(2861767655752347644u64);
+    k.push(3322285676063803686u64);
+    k.push(5560940570517711597u64);
+    k.push(5996557281743188959u64);
+    k.push(7280758554555802590u64);
+    k.push(8532644243296465576u64);
+    k.push(9350256976987008742u64);
+    k.push(10552545826968843579u64);
+    k.push(11727347734174303076u64);
+    k.push(12113106623233404929u64);
+    k.push(14000437183269869457u64);
+    k.push(14369950271660146224u64);
+    k.push(15101387698204529176u64);
+    k.push(15463397548674623760u64);
+    k.push(17586052441742319658u64);
+    k.push(1182934255886127544u64);
+    k.push(1847814050463011016u64);
+    k.push(2177327727835720531u64);
+    k.push(2830643537854262169u64);
+    k.push(3796741975233480872u64);
+    k.push(4115178125766777443u64);
+    k.push(5681478168544905931u64);
+    k.push(6601373596472566643u64);
+    k.push(7507060721942968483u64);
+    k.push(8399075790359081724u64);
+    k.push(8693463985226723168u64);
+    k.push(9568029438360202098u64);
+    k.push(10144078919501101548u64);
+    k.push(10430055236837252648u64);
+    k.push(11840083180663258601u64);
+    k.push(13761210420658862357u64);
+    k.push(14299343276471374635u64);
+    k.push(14566680578165727644u64);
+    k.push(15097957966210449927u64);
+    k.push(16922976911328602910u64);
+    k.push(17689382322260857208u64);
+    k.push(500013540394364858u64);
+    k.push(748580250866718886u64);
+    k.push(1242879168328830382u64);
+    k.push(1977374033974150939u64);
+    k.push(2944078676154940804u64);
+    k.push(3659926193048069267u64);
+    k.push(4368137639120453308u64);
+    k.push(4836135668995329356u64);
+    k.push(5532061633213252278u64);
+    k.push(6448918945643986474u64);
+    k.push(6902733635092675308u64);
+    k.push(7801388544844847127u64);
+    return k;
+}
+
+// The byte at position `p` of the padded SHA-512 message:
+// the message itself, then 0x80, then zeros, then the
+// 16-byte big-endian bit length (the high 8 bytes are zero
+// — messages here are far below 2^64 bits).
+fn block_byte512(data: &[u8], total: i32, bitlen: i64, p: i32) -> u32 {
+    if p < data.len() {
+        return data[p] as u32;
+    }
+    if p == data.len() {
+        return 128u32;
+    }
+    if p >= total - 8 {
+        let shift = (total - 1 - p) * 8;
+        return ((bitlen >> shift) & 255) as u32;
+    }
+    return 0u32;
+}
+
+// SHA-512 compression with caller-supplied initial values.
+// Returns the full 64-byte digest.
+fn sha512_impl(data: &[u8], init: Vec<u64>) -> Vec<u8> {
+    let k = sha512_k();
+    let mut h: Vec<u64> = init;
+    let bitlen = data.len() as i64 * 8;
+    let mut total = data.len() + 1 + 16;
+    while total % 128 != 0 {
+        total = total + 1;
+    }
+    let mut w: Vec<u64> = Vec::new();
+    let mut wi = 0;
+    while wi < 80 {
+        w.push(0u64);
+        wi = wi + 1;
+    }
+    let mut block_start: i32 = 0;
+    while block_start < total {
+        let mut t = 0;
+        while t < 16 {
+            let p = block_start + t * 8;
+            let mut word: u64 = 0u64;
+            let mut b = 0;
+            while b < 8 {
+                let byte: u64 = block_byte512(data, total, bitlen, p + b) as u64;
+                word = (word << 8) | byte;
+                b = b + 1;
+            }
+            w[t] = word;
+            t = t + 1;
+        }
+        let mut t2 = 16;
+        while t2 < 80 {
+            let s0 = rotr64(w[t2 - 15], 1) ^ rotr64(w[t2 - 15], 8) ^ shr64(w[t2 - 15], 7);
+            let s1 = rotr64(w[t2 - 2], 19) ^ rotr64(w[t2 - 2], 61) ^ shr64(w[t2 - 2], 6);
+            w[t2] = s1 + w[t2 - 7] + s0 + w[t2 - 16];
+            t2 = t2 + 1;
+        }
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut hh = h[7];
+        let mut r = 0;
+        while r < 80 {
+            let big_s1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh + big_s1 + ch + k[r] + w[r];
+            let big_s0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = big_s0 + maj;
+            hh = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+            r = r + 1;
+        }
+        h[0] = h[0] + a;
+        h[1] = h[1] + b;
+        h[2] = h[2] + c;
+        h[3] = h[3] + d;
+        h[4] = h[4] + e;
+        h[5] = h[5] + f;
+        h[6] = h[6] + g;
+        h[7] = h[7] + hh;
+        block_start = block_start + 128;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 8 {
+        out.push(((h[i] >> 56) & 255u64) as u8);
+        out.push(((h[i] >> 48) & 255u64) as u8);
+        out.push(((h[i] >> 40) & 255u64) as u8);
+        out.push(((h[i] >> 32) & 255u64) as u8);
+        out.push(((h[i] >> 24) & 255u64) as u8);
+        out.push(((h[i] >> 16) & 255u64) as u8);
+        out.push(((h[i] >> 8) & 255u64) as u8);
+        out.push((h[i] & 255u64) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+// SHA-512 (FIPS 180-4). Returns the 64-byte digest.
+pub fn sha512(data: &[u8]) -> Vec<u8> {
+    let mut init: Vec<u64> = Vec::new();
+    init.push(7640891576956012808u64);
+    init.push(13503953896175478587u64);
+    init.push(4354685564936845355u64);
+    init.push(11912009170470909681u64);
+    init.push(5840696475078001361u64);
+    init.push(11170449401992604703u64);
+    init.push(2270897969802886507u64);
+    init.push(6620516959819538809u64);
+    return sha512_impl(data, init);
+}
+
+// SHA-384 (FIPS 180-4). Returns the 48-byte digest.
+pub fn sha384(data: &[u8]) -> Vec<u8> {
+    let mut init: Vec<u64> = Vec::new();
+    init.push(14680500436340154072u64);
+    init.push(7105036623409894663u64);
+    init.push(10473403895298186519u64);
+    init.push(1526699215303891257u64);
+    init.push(7436329637833083697u64);
+    init.push(10282925794625328401u64);
+    init.push(15784041429090275239u64);
+    init.push(5167115440072839076u64);
+    let full = sha512_impl(data, init);
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 48 {
+        out.push(full[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn sha512_hex(data: &[u8]) -> String {
+    let d = sha512(data);
+    return to_hex(&d);
+}
+
+pub fn sha384_hex(data: &[u8]) -> String {
+    let d = sha384(data);
+    return to_hex(&d);
+}
+
+// HMAC-SHA-384 (RFC 2104, block size 128). Returns the
+// 48-byte tag.
+pub fn hmac_sha384(key: &[u8], msg: &[u8]) -> Vec<u8> {
+    let mut k: Vec<u8> = Vec::new();
+    if key.len() > 128 {
+        k = sha384(key);
+    } else {
+        let mut i = 0;
+        while i < key.len() {
+            k.push(key[i]);
+            i = i + 1;
+        }
+    }
+    while k.len() < 128 {
+        k.push(0);
+    }
+    let mut inner: Vec<u8> = Vec::new();
+    let mut outer: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 128 {
+        inner.push((k[i] as i32 ^ 54) as u8);
+        outer.push((k[i] as i32 ^ 92) as u8);
+        i = i + 1;
+    }
+    let mut j = 0;
+    while j < msg.len() {
+        inner.push(msg[j]);
+        j = j + 1;
+    }
+    let inner_hash = sha384(&inner);
+    let mut k2 = 0;
+    while k2 < inner_hash.len() {
+        outer.push(inner_hash[k2]);
+        k2 = k2 + 1;
+    }
+    return sha384(&outer);
+}
+
+// HKDF-Expand with SHA-384 (RFC 5869 §2.3). `len` must
+// already be checked by the caller (at most 255 * 48).
+fn hkdf_expand384(prk: &[u8], info: &[u8], len: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut t: Vec<u8> = Vec::new();
+    let mut counter: i32 = 1;
+    while out.len() < len {
+        let mut msg: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < t.len() {
+            msg.push(t[i]);
+            i = i + 1;
+        }
+        let mut j = 0;
+        while j < info.len() {
+            msg.push(info[j]);
+            j = j + 1;
+        }
+        msg.push(counter as u8);
+        t = hmac_sha384(prk, &msg);
+        let mut k = 0;
+        while k < t.len() && out.len() < len {
+            out.push(t[k]);
+            k = k + 1;
+        }
+        counter = counter + 1;
+    }
+    return out;
+}
+
+// HKDF-SHA-384 (RFC 5869). An empty salt means 48 zero bytes.
+pub fn hkdf_sha384(salt: &[u8], ikm: &[u8], info: &[u8], len: i32) -> Result<Vec<u8>, String> {
+    if len < 0 || len > 12240 {
+        return Err(String::from("hkdf length too large"));
+    }
+    let mut salt_bytes: Vec<u8> = Vec::new();
+    if salt.len() == 0 {
+        let mut i = 0;
+        while i < 48 {
+            salt_bytes.push(0);
+            i = i + 1;
+        }
+    } else {
+        let mut i = 0;
+        while i < salt.len() {
+            salt_bytes.push(salt[i]);
+            i = i + 1;
+        }
+    }
+    let prk = hmac_sha384(&salt_bytes, ikm);
+    return Ok(hkdf_expand384(&prk, info, len));
+}
+
+// The TLS 1.3 labelled expansion with SHA-384 (RFC 8446
+// §7.1): HKDF-Expand(secret, HkdfLabel, len) where
+// HkdfLabel is the 2-byte length, "tls13 " + label, and
+// the context.
+pub fn hkdf_expand_label_sha384(
+    secret: &[u8],
+    label: &str,
+    context: &[u8],
+    len: i32,
+) -> Result<Vec<u8>, String> {
+    if len < 0 || len > 12240 {
+        return Err(String::from("hkdf length too large"));
+    }
+    let mut info: Vec<u8> = Vec::new();
+    info.push(((len >> 8) & 255) as u8);
+    info.push((len & 255) as u8);
+    let label_len = 6 + label.len();
+    info.push(label_len as u8);
+    info.push(116);
+    info.push(108);
+    info.push(115);
+    info.push(49);
+    info.push(51);
+    info.push(32);
+    let mut i = 0;
+    while i < label.len() {
+        let b = label[i] as i32;
+        info.push(b as u8);
+        i = i + 1;
+    }
+    info.push(context.len() as u8);
+    let mut j = 0;
+    while j < context.len() {
+        info.push(context[j]);
+        j = j + 1;
+    }
+    return Ok(hkdf_expand384(secret, &info, len));
+}
+
 // ---- ChaCha20 (RFC 8439 §2) ----
 
 fn rotl32(x: u32, n: i32) -> u32 {
@@ -2870,11 +3255,49 @@ pub fn p256_point_mult(scalar: &[u8], point: &[u8]) -> Result<Vec<u8>, String> {
     return Ok(out);
 }
 
+// P-256 ECDH (SEC 1 §3.3.1): the shared secret is the
+// x-coordinate of scalar * peer_point. Returns 32 bytes.
+pub fn p256_ecdh(scalar: &[u8], point: &[u8]) -> Result<Vec<u8>, String> {
+    if scalar.len() != 32 {
+        return Err(String::from("invalid key length"));
+    }
+    let mut sc: Vec<u8> = Vec::new();
+    let mut si = 0;
+    while si < 32 {
+        sc.push(scalar[si]);
+        si = si + 1;
+    }
+    let limbs = p256_from_bytes(&sc);
+    if !p256_scalar_valid(&limbs) {
+        return Err(String::from("invalid key"));
+    }
+    let (ok_p, px, py) = p256_parse_point(point);
+    if !ok_p {
+        return Err(String::from("invalid point"));
+    }
+    let z1 = p256_one();
+    let (rx, ry, rz) = p256_scalar_mult(&sc, &px, &py, &z1);
+    if p256_is_zero(&rz) {
+        return Err(String::from("invalid scalar"));
+    }
+    let (ax, ay) = p256_to_affine(&rx, &ry, &rz);
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 32 {
+        out.push(ax[i]);
+        i = i + 1;
+    }
+    return Ok(out);
+}
+
 pub fn ecdsa_p256_sign(key: &[u8], hash: &[u8]) -> Result<Vec<u8>, String> {
     if key.len() != 32 {
         return Err(String::from("invalid key length"));
     }
-    if hash.len() != 32 {
+    // A hash longer than 32 bytes is truncated to its leftmost
+    // 32 bytes (FIPS 186-4 §6.4): SHA-384 digests are 48 bytes
+    // and reduce to the 256-bit group order the same way.
+    if hash.len() != 32 && hash.len() != 48 {
         return Err(String::from("invalid hash length"));
     }
     // Copy the slices into locals: each is needed several times below.
@@ -2929,7 +3352,10 @@ pub fn ecdsa_p256_sign(key: &[u8], hash: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn ecdsa_p256_verify(point: &[u8], hash: &[u8], sig: &[u8]) -> bool {
-    if hash.len() != 32 {
+    // A 48-byte hash is truncated to its leftmost 32 bytes by
+    // `p256_scalar_to_modn` (FIPS 186-4 §6.4), so SHA-384
+    // digests verify here too.
+    if hash.len() != 32 && hash.len() != 48 {
         return false;
     }
     if sig.len() != 64 {
@@ -3124,4 +3550,3734 @@ pub fn random_bytes(n: i32) -> Result<Vec<u8>, String> {
         }
         Err(_) => Err(String::from("cannot read random")),
     }
+}
+
+// ---- Bignum (RSA, RFC 8017) ----
+// Arbitrary-precision unsigned integers as little-endian
+// Vec<u64> limbs of 32 bits each. Limbs are kept < 2^32;
+// Ferra's 64-bit slots hold the full product of two limbs
+// exactly, so schoolbook multiplication needs no splitting:
+// the accumulator bound t <= 2^64 - 1 is shown in bn_mul.
+// All functions trim trailing zero limbs; zero is the
+// empty Vec. Modular exponentiation uses Montgomery
+// multiplication (HAC 14.32), which needs only one
+// precomputed value per modulus (mp) plus R^2 mod m.
+
+// Big-endian bytes -> little-endian 32-bit limbs.
+fn bn_from_be(bytes: &[u8]) -> Vec<u64> {
+    let mut b: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        b.push(bytes[i]);
+        i = i + 1;
+    }
+    let mut out: Vec<u64> = Vec::new();
+    let mut pos = b.len();
+    while pos > 0 {
+        let mut limb: u64 = 0;
+        let mut j = 0;
+        while j < 4 && pos > 0 {
+            limb = limb | ((b[pos - 1] as u64) << (8 * j));
+            pos = pos - 1;
+            j = j + 1;
+        }
+        out.push(limb);
+        // Note: the loop above consumes bytes from the end,
+        // so the first limb built is the least significant.
+    }
+    return bn_trim(&out);
+}
+
+// Limbs -> big-endian bytes of exactly `nbytes` (zero-padded
+// on the left).
+fn bn_to_be(a: &Vec<u64>, nbytes: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < nbytes {
+        out.push(0);
+        i = i + 1;
+    }
+    let mut p = 0;
+    while p < nbytes {
+        let from_end = nbytes - 1 - p;
+        let limb = from_end / 4;
+        let off = from_end % 4;
+        if limb < a.len() {
+            out[p] = ((a[limb] >> (8 * off)) & 255) as u8;
+        }
+        p = p + 1;
+    }
+    return out;
+}
+
+// Effective limb length, ignoring trailing zero limbs.
+fn bn_len(a: &Vec<u64>) -> i32 {
+    let mut n = a.len();
+    while n > 0 && a[n - 1] == 0 {
+        n = n - 1;
+    }
+    return n;
+}
+
+fn bn_trim(a: &Vec<u64>) -> Vec<u64> {
+    let n = bn_len(a);
+    let mut out: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        out.push(a[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Compare: -1, 0, 1.
+fn bn_cmp(a: &Vec<u64>, b: &Vec<u64>) -> i32 {
+    let la = bn_len(a);
+    let lb = bn_len(b);
+    if la != lb {
+        if la > lb {
+            return 1;
+        }
+        return -1;
+    }
+    let mut i = la - 1;
+    while i >= 0 {
+        if a[i] != b[i] {
+            if a[i] > b[i] {
+                return 1;
+            }
+            return -1;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn bn_add(a: &Vec<u64>, b: &Vec<u64>) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    let n = if a.len() > b.len() {
+        a.len()
+    } else {
+        b.len()
+    };
+    let mut carry: u64 = 0;
+    let mut i = 0;
+    while i < n {
+        let av = if i < a.len() {
+            a[i]
+        } else {
+            0
+        };
+        let bv = if i < b.len() {
+            b[i]
+        } else {
+            0
+        };
+        let t = av + bv + carry;
+        out.push(t & 4294967295u64);
+        carry = t >> 32;
+        i = i + 1;
+    }
+    if carry > 0 {
+        out.push(carry);
+    }
+    return out;
+}
+
+// Requires a >= b.
+fn bn_sub(a: &Vec<u64>, b: &Vec<u64>) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    let mut borrow: u64 = 0;
+    let mut i = 0;
+    while i < a.len() {
+        let bv = if i < b.len() {
+            b[i]
+        } else {
+            0
+        };
+        let sub = bv + borrow;
+        if a[i] >= sub {
+            out.push(a[i] - sub);
+            borrow = 0;
+        } else {
+            out.push(a[i] + 4294967296u64 - sub);
+            borrow = 1;
+        }
+        i = i + 1;
+    }
+    return bn_trim(&out);
+}
+
+fn bn_mul(a: &Vec<u64>, b: &Vec<u64>) -> Vec<u64> {
+    let la = bn_len(a);
+    let lb = bn_len(b);
+    if la == 0 || lb == 0 {
+        let empty: Vec<u64> = Vec::new();
+        return empty;
+    }
+    let mut out: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < la + lb {
+        out.push(0);
+        i = i + 1;
+    }
+    let mut i = 0;
+    while i < la {
+        // Hoist a[i] out of the inner loop: reloading it on every
+        // j iteration costs a heap load per multiply and, on some
+        // stack layouts, stalls the store/load pipeline badly
+        // (a 20x slowdown was measured in the TLS client when the
+        // load was inside the loop). a[i] is loop-invariant over j.
+        let ai = a[i];
+        let mut carry: u64 = 0;
+        let mut j = 0;
+        while j < lb {
+            // t = ai*b[j] + out[i+j] + carry.
+            // ai*b[j] <= (2^32-1)^2 = 2^64-2^33+1 and
+            // out[i+j] + carry <= 2^33-2, so
+            // t <= 2^64-1: no u64 overflow.
+            let t = ai * b[j] + out[i + j] + carry;
+            out[i + j] = t & 4294967295u64;
+            carry = t >> 32;
+            j = j + 1;
+        }
+        let mut k = i + lb;
+        while carry > 0 {
+            let t2 = out[k] + carry;
+            out[k] = t2 & 4294967295u64;
+            carry = t2 >> 32;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return bn_trim(&out);
+}
+
+fn bn_bitlen(a: &Vec<u64>) -> i32 {
+    let n = bn_len(a);
+    if n == 0 {
+        return 0;
+    }
+    let top = a[n - 1];
+    let mut bits = (n - 1) * 32;
+    let mut t = top;
+    let mut b = 0;
+    while t > 0 {
+        b = b + 1;
+        t = t >> 1;
+    }
+    return bits + b;
+}
+
+fn bn_bit(a: &Vec<u64>, i: i32) -> i32 {
+    let limb = i / 32;
+    if limb >= a.len() {
+        return 0;
+    }
+    let bit = i % 32;
+    return ((a[limb] >> bit) & 1) as i32;
+}
+
+// Shift left by one bit.
+fn bn_shl1(a: &Vec<u64>) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    let mut carry: u64 = 0;
+    let mut i = 0;
+    while i < a.len() {
+        let t = (a[i] << 1) | carry;
+        out.push(t & 4294967295u64);
+        carry = t >> 32;
+        i = i + 1;
+    }
+    if carry > 0 {
+        out.push(carry);
+    }
+    return out;
+}
+
+// Remainder by binary long division (shift-and-subtract).
+// Used only to reduce inputs before Montgomery exponentiation
+// (base < 2m in practice), so the O(bits * limbs) cost is fine.
+fn bn_mod(a: &Vec<u64>, b: &Vec<u64>) -> Vec<u64> {
+    if bn_cmp(a, b) < 0 {
+        return bn_trim(a);
+    }
+    let mut rem: Vec<u64> = Vec::new();
+    let bits = bn_bitlen(a);
+    let mut i = bits - 1;
+    while i >= 0 {
+        rem = bn_shl1(&rem);
+        if bn_bit(a, i) == 1 {
+            if rem.len() == 0 {
+                rem.push(1);
+            } else {
+                rem[0] = rem[0] | 1;
+            }
+        }
+        if bn_cmp(&rem, b) >= 0 {
+            rem = bn_sub(&rem, b);
+        }
+        i = i - 1;
+    }
+    return bn_trim(&rem);
+}
+
+// mp = -m[0]^-1 mod 2^32 (Newton iteration; m[0] must be odd).
+fn bn_mont_mp(m0: u64) -> u64 {
+    let mut inv: u64 = 1;
+    let mut i = 0;
+    while i < 5 {
+        let t = (m0 * inv) & 4294967295u64;
+        let two_minus = (2u64 + 4294967296u64 - t) & 4294967295u64;
+        inv = (inv * two_minus) & 4294967295u64;
+        i = i + 1;
+    }
+    return (4294967296u64 - inv) & 4294967295u64;
+}
+
+// Montgomery reduction (HAC 14.32): T (2k limbs) ->
+// T * R^-1 mod m, where R = 2^(32k). Requires T < m*R.
+fn bn_mont_redc(t: &Vec<u64>, m: &Vec<u64>, mp: u64) -> Vec<u64> {
+    let k = bn_len(m);
+    let mut a: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < 2 * k + 1 {
+        if i < t.len() {
+            a.push(t[i]);
+        } else {
+            a.push(0);
+        }
+        i = i + 1;
+    }
+    let mut i = 0;
+    while i < k {
+        let u = (a[i] * mp) & 4294967295u64;
+        let mut carry: u64 = 0;
+        let mut j = 0;
+        while j < k {
+            // Same accumulator bound as bn_mul:
+            // u*m[j] <= 2^64-2^33+1, a[i+j] + carry <= 2^33-2.
+            let tt = a[i + j] + u * m[j] + carry;
+            a[i + j] = tt & 4294967295u64;
+            carry = tt >> 32;
+            j = j + 1;
+        }
+        let mut p = i + k;
+        while carry > 0 {
+            let tt2 = a[p] + carry;
+            a[p] = tt2 & 4294967295u64;
+            carry = tt2 >> 32;
+            p = p + 1;
+        }
+        i = i + 1;
+    }
+    let mut out: Vec<u64> = Vec::new();
+    let mut i2 = k;
+    while i2 < 2 * k + 1 {
+        out.push(a[i2]);
+        i2 = i2 + 1;
+    }
+    let mut res = bn_trim(&out);
+    if bn_cmp(&res, m) >= 0 {
+        res = bn_sub(&res, m);
+    }
+    return res;
+}
+
+// Montgomery multiplication: a * b * R^-1 mod m.
+fn bn_mont_mul(a: &Vec<u64>, b: &Vec<u64>, m: &Vec<u64>, mp: u64) -> Vec<u64> {
+    let t = bn_mul(a, b);
+    return bn_mont_redc(&t, m, mp);
+}
+
+// R^2 mod m by repeated doubling (2^(64k) mod m).
+fn bn_mont_r2(m: &Vec<u64>) -> Vec<u64> {
+    let k = bn_len(m);
+    let mut r: Vec<u64> = Vec::new();
+    r.push(1);
+    let mut i = 0;
+    while i < 64 * k {
+        r = bn_shl1(&r);
+        if bn_cmp(&r, m) >= 0 {
+            r = bn_sub(&r, m);
+        }
+        i = i + 1;
+    }
+    return r;
+}
+
+// Modular exponentiation (Montgomery square-and-multiply).
+// Returns base^exp mod m as big-endian bytes of the modulus
+// length. The modulus must be odd.
+pub fn bn_modexp(base_be: &[u8], exp_be: &[u8], mod_be: &[u8]) -> Result<Vec<u8>, String> {
+    let mut base_b: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < base_be.len() {
+        base_b.push(base_be[i]);
+        i = i + 1;
+    }
+    let mut exp_b: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < exp_be.len() {
+        exp_b.push(exp_be[i]);
+        i = i + 1;
+    }
+    let mut mod_b: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < mod_be.len() {
+        mod_b.push(mod_be[i]);
+        i = i + 1;
+    }
+    let m = bn_from_be(&mod_b);
+    if bn_len(&m) == 0 {
+        return Err(String::from("zero modulus"));
+    }
+    if m[0] & 1 == 0 {
+        return Err(String::from("even modulus"));
+    }
+    let mp = bn_mont_mp(m[0]);
+    let r2 = bn_mont_r2(&m);
+    let mut base = bn_from_be(&base_b);
+    if bn_cmp(&base, &m) >= 0 {
+        base = bn_mod(&base, &m);
+    }
+    // base * R mod m.
+    let base_mont = bn_mont_mul(&base, &r2, &m, mp);
+    // 1 * R mod m.
+    let mut one: Vec<u64> = Vec::new();
+    one.push(1);
+    let mut result_mont = bn_mont_mul(&one, &r2, &m, mp);
+    let exp = bn_from_be(&exp_b);
+    let bits = bn_bitlen(&exp);
+    let mut i = bits - 1;
+    while i >= 0 {
+        result_mont = bn_mont_mul(&result_mont, &result_mont, &m, mp);
+        if bn_bit(&exp, i) == 1 {
+            result_mont = bn_mont_mul(&result_mont, &base_mont, &m, mp);
+        }
+        i = i - 1;
+    }
+    let res = bn_mont_redc(&result_mont, &m, mp);
+    let nbytes = (bn_bitlen(&m) + 7) / 8;
+    return Ok(bn_to_be(&res, nbytes));
+}
+
+// ---- RSA (RFC 8017) ----
+
+// Minimal DER reader (same TLV rules as the TLS package's
+// DerReader: short/long-form lengths, no indefinite form).
+struct RsaDer {
+    data: Vec<u8>,
+    pos: i32,
+}
+
+fn rsa_der_new(data: &[u8]) -> RsaDer {
+    let mut d: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        d.push(data[i]);
+        i = i + 1;
+    }
+    return RsaDer { data: d, pos: 0 };
+}
+
+// Read one TLV: (tag, value_bytes, value_start); tag -1 on error.
+fn rsa_der_read(r: &mut RsaDer) -> (i32, Vec<u8>, i32) {
+    if r.pos + 2 > r.data.len() {
+        return (-1, Vec::new(), -1);
+    }
+    let tag = r.data[r.pos] as i32;
+    let mut p = r.pos + 1;
+    let lb = r.data[p] as i32;
+    p = p + 1;
+    let mut len: i32 = 0;
+    if lb & 128 == 0 {
+        len = lb;
+    } else {
+        let nbytes = lb & 127;
+        if nbytes == 0 || nbytes > 4 {
+            return (-1, Vec::new(), -1);
+        }
+        if p + nbytes > r.data.len() {
+            return (-1, Vec::new(), -1);
+        }
+        let mut k = 0;
+        while k < nbytes {
+            len = (len << 8) | (r.data[p + k] as i32);
+            k = k + 1;
+        }
+        p = p + nbytes;
+    }
+    if p + len > r.data.len() {
+        return (-1, Vec::new(), -1);
+    }
+    let start = p;
+    let mut val: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < len {
+        val.push(r.data[start + i]);
+        i = i + 1;
+    }
+    r.pos = p + len;
+    return (tag, val, start);
+}
+
+// An INTEGER's value bytes with a leading zero stripped
+// (DER pads the top bit); returns (ok, bytes).
+fn rsa_der_int(r: &mut RsaDer) -> (i32, Vec<u8>) {
+    let (tag, val, _) = rsa_der_read(r);
+    if tag != 2 {
+        return (0, Vec::new());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    // Strip leading zero bytes (at most one is expected, but
+    // tolerate more — an all-zero INTEGER becomes empty,
+    // which the caller rejects by length).
+    while i < val.len() && val[i] == 0 {
+        i = i + 1;
+    }
+    while i < val.len() {
+        out.push(val[i]);
+        i = i + 1;
+    }
+    return (1, out);
+}
+
+// OID equality against a byte list.
+fn rsa_oid_eq(oid: &[u8], want: &[u8]) -> i32 {
+    if oid.len() != want.len() {
+        return 0;
+    }
+    let mut i = 0;
+    while i < oid.len() {
+        if oid[i] != want[i] {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Parse an RSA SubjectPublicKeyInfo (DER): returns
+// (ok, modulus_bytes, exponent_bytes).
+// Also accepts a bare RSAPublicKey SEQUENCE (n, e).
+pub fn rsa_parse_public_key(der: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
+    let mut r = rsa_der_new(der);
+    let (tag, seq, _) = rsa_der_read(&mut r);
+    if tag != 48 {
+        return (0, Vec::new(), Vec::new());
+    }
+    let mut sr = rsa_der_new(&seq);
+    let (t1, first, _) = rsa_der_read(&mut sr);
+    if t1 == 48 {
+        // SPKI: first is the AlgorithmIdentifier SEQUENCE;
+        // check the rsaEncryption OID, then the BIT STRING.
+        let mut ar = rsa_der_new(&first);
+        let (t_oid, oid, _) = rsa_der_read(&mut ar);
+        // rsaEncryption 1.2.840.113549.1.1.1 =
+        // 06 09 2A 86 48 86 F7 0D 01 01 01
+        let mut want: Vec<u8> = Vec::new();
+        want.push(42);
+        want.push(134);
+        want.push(72);
+        want.push(134);
+        want.push(247);
+        want.push(13);
+        want.push(1);
+        want.push(1);
+        want.push(1);
+        if t_oid != 6 || rsa_oid_eq(&oid, &want) == 0 {
+            return (0, Vec::new(), Vec::new());
+        }
+        let (t_bit, bit, _) = rsa_der_read(&mut sr);
+        if t_bit != 3 || bit.len() == 0 || bit[0] != 0 {
+            return (0, Vec::new(), Vec::new());
+        }
+        // BIT STRING contents (after the unused-bits byte)
+        // are the RSAPublicKey SEQUENCE.
+        let mut inner: Vec<u8> = Vec::new();
+        let mut i = 1;
+        while i < bit.len() {
+            inner.push(bit[i]);
+            i = i + 1;
+        }
+        let mut ir = rsa_der_new(&inner);
+        let (t_seq, rsaseq, _) = rsa_der_read(&mut ir);
+        if t_seq != 48 {
+            return (0, Vec::new(), Vec::new());
+        }
+        let mut qr = rsa_der_new(&rsaseq);
+        let (ok_n, n) = rsa_der_int(&mut qr);
+        let (ok_e, e) = rsa_der_int(&mut qr);
+        if ok_n == 0 || ok_e == 0 || n.len() == 0 || e.len() == 0 {
+            return (0, Vec::new(), Vec::new());
+        }
+        return (1, n, e);
+    }
+    if t1 == 2 {
+        // Bare RSAPublicKey: first INTEGER was already read
+        // as `first`; the second follows in `sr`.
+        let mut n: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < first.len() && first[i] == 0 {
+            i = i + 1;
+        }
+        while i < first.len() {
+            n.push(first[i]);
+            i = i + 1;
+        }
+        let (ok_e, e) = rsa_der_int(&mut sr);
+        if n.len() == 0 || ok_e == 0 || e.len() == 0 {
+            return (0, Vec::new(), Vec::new());
+        }
+        return (1, n, e);
+    }
+    return (0, Vec::new(), Vec::new());
+}
+
+// An RSA private key (PKCS#1 or PKCS#8).
+pub struct RsaPrivateKey {
+    n: Vec<u8>,
+    e: Vec<u8>,
+    d: Vec<u8>,
+    p: Vec<u8>,
+    q: Vec<u8>,
+    dp: Vec<u8>,
+    dq: Vec<u8>,
+    qinv: Vec<u8>,
+}
+
+pub fn rsa_private_empty() -> RsaPrivateKey {
+    let n: Vec<u8> = Vec::new();
+    let e: Vec<u8> = Vec::new();
+    let d: Vec<u8> = Vec::new();
+    let p: Vec<u8> = Vec::new();
+    let q: Vec<u8> = Vec::new();
+    let dp: Vec<u8> = Vec::new();
+    let dq: Vec<u8> = Vec::new();
+    let qinv: Vec<u8> = Vec::new();
+    return RsaPrivateKey { n: n, e: e, d: d, p: p, q: q, dp: dp, dq: dq, qinv: qinv };
+}
+
+// Parse a PKCS#1 RSAPrivateKey body (the SEQUENCE contents
+// after the version INTEGER): 8 INTEGERs.
+fn rsa_parse_pkcs1_body(body: &[u8]) -> (i32, RsaPrivateKey) {
+    let mut r = rsa_der_new(body);
+    let (t_ver, _ver, _) = rsa_der_read(&mut r);
+    if t_ver != 2 {
+        return (0, rsa_private_empty());
+    }
+    let (ok_n, n) = rsa_der_int(&mut r);
+    let (ok_e, e) = rsa_der_int(&mut r);
+    let (ok_d, d) = rsa_der_int(&mut r);
+    let (ok_p, p) = rsa_der_int(&mut r);
+    let (ok_q, q) = rsa_der_int(&mut r);
+    let (ok_dp, dp) = rsa_der_int(&mut r);
+    let (ok_dq, dq) = rsa_der_int(&mut r);
+    let (ok_qi, qinv) = rsa_der_int(&mut r);
+    if ok_n == 0 || ok_e == 0 || ok_d == 0 || ok_p == 0 || ok_q == 0 || ok_dp == 0 || ok_dq == 0 || ok_qi == 0 {
+        return (0, rsa_private_empty());
+    }
+    if n.len() == 0 || d.len() == 0 || p.len() == 0 || q.len() == 0 {
+        return (0, rsa_private_empty());
+    }
+    return (1, RsaPrivateKey { n: n, e: e, d: d, p: p, q: q, dp: dp, dq: dq, qinv: qinv });
+}
+
+// Parse an RSA private key (DER): PKCS#8 PrivateKeyInfo
+// with rsaEncryption, or a bare PKCS#1 RSAPrivateKey.
+pub fn rsa_parse_private_key(der: &[u8]) -> (i32, RsaPrivateKey) {
+    let mut r = rsa_der_new(der);
+    let (tag, seq, _) = rsa_der_read(&mut r);
+    if tag != 48 {
+        return (0, rsa_private_empty());
+    }
+    let mut sr = rsa_der_new(&seq);
+    let (t_ver, _ver, _) = rsa_der_read(&mut sr);
+    if t_ver != 2 {
+        return (0, rsa_private_empty());
+    }
+    let (t_next, next, _) = rsa_der_read(&mut sr);
+    if t_next == 48 {
+        // PKCS#8: next is the AlgorithmIdentifier; check the
+        // rsaEncryption OID, then the OCTET STRING holds the
+        // PKCS#1 RSAPrivateKey.
+        let mut ar = rsa_der_new(&next);
+        let (t_oid, oid, _) = rsa_der_read(&mut ar);
+        let mut want: Vec<u8> = Vec::new();
+        want.push(42);
+        want.push(134);
+        want.push(72);
+        want.push(134);
+        want.push(247);
+        want.push(13);
+        want.push(1);
+        want.push(1);
+        want.push(1);
+        if t_oid != 6 || rsa_oid_eq(&oid, &want) == 0 {
+            return (0, rsa_private_empty());
+        }
+        let (t_key, key_der, _) = rsa_der_read(&mut sr);
+        if t_key != 4 {
+            return (0, rsa_private_empty());
+        }
+        let mut kr = rsa_der_new(&key_der);
+        let (t_s, s_seq, _) = rsa_der_read(&mut kr);
+        if t_s != 48 {
+            return (0, rsa_private_empty());
+        }
+        return rsa_parse_pkcs1_body(&s_seq);
+    }
+    if t_next == 2 {
+        // Bare PKCS#1: `next` is the modulus INTEGER, but the
+        // reader already consumed the version + modulus, so
+        // re-parse from the top-level SEQUENCE contents.
+        return rsa_parse_pkcs1_body(&seq);
+    }
+    return (0, rsa_private_empty());
+}
+
+// Hash selector: 1 = SHA-256, 2 = SHA-384, 3 = SHA-512.
+fn rsa_hash_len(alg: i32) -> i32 {
+    if alg == 2 {
+        return 48;
+    }
+    if alg == 3 {
+        return 64;
+    }
+    return 32;
+}
+
+fn rsa_hash(alg: i32, data: &[u8]) -> Vec<u8> {
+    // A &[u8] parameter moves on use, so copy it into a
+    // local first: the branches below each pass it onward.
+    let mut d: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        d.push(data[i]);
+        i = i + 1;
+    }
+    if alg == 2 {
+        return sha384(&d);
+    }
+    if alg == 3 {
+        return sha512(&d);
+    }
+    return sha256(&d);
+}
+
+// MGF1 (RFC 8017 §B.2.1) with the hash selected by `alg`.
+fn rsa_mgf1(alg: i32, seed: &[u8], len: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let hlen = rsa_hash_len(alg);
+    let mut counter: u32 = 0;
+    while out.len() < len {
+        let mut input: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < seed.len() {
+            input.push(seed[i]);
+            i = i + 1;
+        }
+        input.push(((counter >> 24) & 255) as u8);
+        input.push(((counter >> 16) & 255) as u8);
+        input.push(((counter >> 8) & 255) as u8);
+        input.push((counter & 255) as u8);
+        let block = rsa_hash(alg, &input);
+        let mut j = 0;
+        while j < block.len() && out.len() < len {
+            out.push(block[j]);
+            j = j + 1;
+        }
+        counter = counter + 1;
+    }
+    return out;
+}
+
+// DigestInfo prefix for RSASSA-PKCS1-v1_5 (RFC 8017 §9.2):
+// the DER prefix before the hash, per hash algorithm.
+fn rsa_digestinfo_prefix(alg: i32) -> Vec<u8> {
+    // The three prefixes share everything except the total
+    // length, the hash OID's last byte and the hash length:
+    // SHA-256: 30 31 ... 02 01 05 00 04 20
+    // SHA-384: 30 41 ... 02 02 05 00 04 30
+    // SHA-512: 30 51 ... 02 03 05 00 04 40
+    // (One return only: returning the Vec from several
+    // branches trips the move checker.)
+    let total_len: u8 = if alg == 2 {
+        65
+    } else if alg == 3 {
+        81
+    } else {
+        49
+    };
+    let hash_oid: u8 = if alg == 2 {
+        2
+    } else if alg == 3 {
+        3
+    } else {
+        1
+    };
+    let hash_len: u8 = if alg == 2 {
+        48
+    } else if alg == 3 {
+        64
+    } else {
+        32
+    };
+    let mut out: Vec<u8> = Vec::new();
+    out.push(48);
+    out.push(total_len);
+    out.push(48);
+    out.push(13);
+    out.push(6);
+    out.push(9);
+    out.push(96);
+    out.push(134);
+    out.push(72);
+    out.push(1);
+    out.push(101);
+    out.push(3);
+    out.push(4);
+    out.push(2);
+    out.push(hash_oid);
+    out.push(5);
+    out.push(0);
+    out.push(4);
+    out.push(hash_len);
+    return out;
+}
+
+// RSASSA-PKCS1-v1_5 verification (RFC 8017 §8.2.2):
+// m = sig^e mod n must be 0x00 || 0x01 || PS(0xFF) ||
+// 0x00 || DigestInfo(hash). `hash` is the digest of the
+// signed data, computed by the caller with `alg`.
+pub fn rsa_verify_pkcs1v15(n: &[u8], e: &[u8], sig: &[u8], alg: i32, hash: &[u8]) -> bool {
+    // Copy the slice params: each moves on use and n is
+    // needed for the length and for the modexp.
+    let mut nb: Vec<u8> = Vec::new();
+    let mut ci = 0;
+    while ci < n.len() {
+        nb.push(n[ci]);
+        ci = ci + 1;
+    }
+    let k = nb.len();
+    let n = &nb;
+    if sig.len() != k || k < 11 {
+        return false;
+    }
+    let hlen = rsa_hash_len(alg);
+    if hash.len() != hlen {
+        return false;
+    }
+    let m = match bn_modexp(sig, e, &nb) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if m.len() != k {
+        return false;
+    }
+    // Expected EM.
+    let prefix = rsa_digestinfo_prefix(alg);
+    let tlen = prefix.len() + hlen;
+    if k < tlen + 11 {
+        return false;
+    }
+    let mut expect: Vec<u8> = Vec::new();
+    expect.push(0);
+    expect.push(1);
+    let mut i = 0;
+    while i < k - tlen - 3 {
+        expect.push(255);
+        i = i + 1;
+    }
+    expect.push(0);
+    let mut i = 0;
+    while i < prefix.len() {
+        expect.push(prefix[i]);
+        i = i + 1;
+    }
+    let mut i = 0;
+    while i < hash.len() {
+        expect.push(hash[i]);
+        i = i + 1;
+    }
+    return ct_equal(&m, &expect);
+}
+
+// RSASSA-PSS verification (RFC 8017 §8.1.2), MGF1 with
+// the same hash. `salt_len` is the salt length the signer
+// used: for TLS 1.3 signatures it equals the hash length
+// (RFC 8446 §4.2.3), but X.509 RSASSA-PSS certificates
+// carry their own salt length in the algorithm parameters.
+pub fn rsa_verify_pss_salt(
+    n: &[u8],
+    e: &[u8],
+    sig: &[u8],
+    alg: i32,
+    msg: &[u8],
+    salt_len: i32,
+) -> bool {
+    // Copy n: it is used for the length, the modexp and the
+    // bit-length below, and a &[u8] moves on use.
+    let mut nb: Vec<u8> = Vec::new();
+    let mut ci = 0;
+    while ci < n.len() {
+        nb.push(n[ci]);
+        ci = ci + 1;
+    }
+    let k = nb.len();
+    let n = &nb;
+    if sig.len() != k {
+        return false;
+    }
+    let hlen = rsa_hash_len(alg);
+    let m = match bn_modexp(sig, e, &nb) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if m.len() != k {
+        return false;
+    }
+    // emBits = 8*k - 1 (modulus bit length is 8*k for RSA
+    // keys generated with a top bit set; the general case
+    // computes emLen from the modulus bit length instead).
+    let n_bn = bn_from_be(&nb);
+    let mod_bits = bn_bitlen(&n_bn);
+    let em_len = (mod_bits - 1 + 7) / 8;
+    if em_len < hlen + 2 || k < em_len {
+        return false;
+    }
+    // EM is the low em_len bytes of m (m is k bytes; for
+    // em_len == k this is all of m).
+    let mut em: Vec<u8> = Vec::new();
+    let mut i = k - em_len;
+    while i < k {
+        em.push(m[i]);
+        i = i + 1;
+    }
+    if em[em_len - 1] != 188 {
+        return false;
+    }
+    let mut masked_db: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < em_len - hlen - 1 {
+        masked_db.push(em[i]);
+        i = i + 1;
+    }
+    let mut h: Vec<u8> = Vec::new();
+    let mut i = em_len - hlen - 1;
+    while i < em_len - 1 {
+        h.push(em[i]);
+        i = i + 1;
+    }
+    // RFC 8017 §9.1.2 step 4: the leftmost
+    // 8*em_len - em_bits bits of the leftmost octet in
+    // maskedDB must be zero. This is checked on maskedDB
+    // (before unmasking), NOT on DB: the mask's top bits
+    // are pseudorandom, so checking DB would reject half
+    // of all valid signatures.
+    let top_bits = 8 * em_len - (mod_bits - 1);
+    if top_bits > 0 {
+        let m0 = masked_db[0] as i32;
+        let mut b = 0;
+        while b < top_bits {
+            if (m0 >> (7 - b)) & 1 != 0 {
+                return false;
+            }
+            b = b + 1;
+        }
+    }
+    let mask = rsa_mgf1(alg, &h, em_len - hlen - 1);
+    let mut db: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < masked_db.len() {
+        db.push(masked_db[i] ^ mask[i]);
+        i = i + 1;
+    }
+    // RFC 8017 §9.1.2 step 7: set the leftmost
+    // 8*em_len - em_bits bits of DB's first octet to zero
+    // before checking the padding (the mask may have set
+    // them).
+    if top_bits > 0 {
+        let keep = (255 >> top_bits) as u8;
+        db[0] = db[0] & keep;
+    }
+    // DB must be 0x00... || 0x01 || salt.
+    let mut i = 0;
+    while i < db.len() - salt_len {
+        if db[i] == 1 {
+            break;
+        }
+        if db[i] != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    if i >= db.len() - salt_len || db[i] != 1 {
+        return false;
+    }
+    let salt_start = i + 1;
+    if db.len() - salt_start != salt_len {
+        return false;
+    }
+    let mut salt: Vec<u8> = Vec::new();
+    let mut i = salt_start;
+    while i < db.len() {
+        salt.push(db[i]);
+        i = i + 1;
+    }
+    // H' = Hash(0x00*8 || Hash(msg) || salt).
+    let msg_hash = rsa_hash(alg, msg);
+    let mut mp: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 8 {
+        mp.push(0);
+        i = i + 1;
+    }
+    let mut i = 0;
+    while i < msg_hash.len() {
+        mp.push(msg_hash[i]);
+        i = i + 1;
+    }
+    let mut i = 0;
+    while i < salt.len() {
+        mp.push(salt[i]);
+        i = i + 1;
+    }
+    let hp = rsa_hash(alg, &mp);
+    return ct_equal(&h, &hp);
+}
+
+// TLS 1.3 profile: salt length = hash length
+// (RFC 8446 §4.2.3).
+pub fn rsa_verify_pss(n: &[u8], e: &[u8], sig: &[u8], alg: i32, msg: &[u8]) -> bool {
+    return rsa_verify_pss_salt(n, e, sig, alg, msg, rsa_hash_len(alg));
+}
+
+// RSASSA-PSS signing (RFC 8017 §8.1.1) with CRT
+// (m1 = em^dp mod p, m2 = em^dq mod q, h = qinv*(m1-m2)
+// mod p, s = m2 + h*q). Salt length = hash length, MGF1
+// with the same hash (the TLS 1.3 profile).
+pub fn rsa_sign_pss(key: &RsaPrivateKey, alg: i32, msg: &[u8]) -> Result<Vec<u8>, String> {
+    let k = key.n.len();
+    let hlen = rsa_hash_len(alg);
+    let n_bn = bn_from_be(&key.n);
+    let mod_bits = bn_bitlen(&n_bn);
+    let em_len = (mod_bits - 1 + 7) / 8;
+    if em_len < hlen + 2 {
+        return Err(String::from("rsa key too small"));
+    }
+    let salt = match random_bytes(hlen) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let msg_hash = rsa_hash(alg, msg);
+    let mut mp: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 8 {
+        mp.push(0);
+        i = i + 1;
+    }
+    let mut i = 0;
+    while i < msg_hash.len() {
+        mp.push(msg_hash[i]);
+        i = i + 1;
+    }
+    let mut i = 0;
+    while i < salt.len() {
+        mp.push(salt[i]);
+        i = i + 1;
+    }
+    let h = rsa_hash(alg, &mp);
+    // DB = PS || 0x01 || salt, length em_len - hlen - 1;
+    // PS is db_len - hlen - 1 zero bytes.
+    let db_len = em_len - hlen - 1;
+    let mut db: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < db_len - hlen - 1 {
+        db.push(0);
+        i = i + 1;
+    }
+    db.push(1);
+    let mut i = 0;
+    while i < salt.len() {
+        db.push(salt[i]);
+        i = i + 1;
+    }
+    let mask = rsa_mgf1(alg, &h, db_len);
+    let mut masked: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < db.len() {
+        masked.push(db[i] ^ mask[i]);
+        i = i + 1;
+    }
+    // Clear the leftmost 8*em_len - em_bits bits.
+    let top_bits = 8 * em_len - (mod_bits - 1);
+    if top_bits > 0 {
+        let keep = (255 >> top_bits) as u8;
+        masked[0] = masked[0] & keep;
+    }
+    let mut em: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < masked.len() {
+        em.push(masked[i]);
+        i = i + 1;
+    }
+    let mut i = 0;
+    while i < h.len() {
+        em.push(h[i]);
+        i = i + 1;
+    }
+    em.push(188);
+    // CRT: s = m2 + h*q, h = qinv*(m1-m2) mod p.
+    let m1 = match bn_modexp(&em, &key.dp, &key.p) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let m2 = match bn_modexp(&em, &key.dq, &key.q) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let p_bn = bn_from_be(&key.p);
+    let q_bn = bn_from_be(&key.q);
+    let m1_bn = bn_from_be(&m1);
+    let m2_bn = bn_from_be(&m2);
+    let diff = if bn_cmp(&m1_bn, &m2_bn) >= 0 {
+        bn_sub(&m1_bn, &m2_bn)
+    } else {
+        let t = bn_add(&m1_bn, &p_bn);
+        bn_sub(&t, &m2_bn)
+    };
+    // h = qinv * (m1 - m2) mod p: a plain modular
+    // multiplication, NOT an exponentiation (an earlier
+    // version wrongly called bn_modexp here and produced
+    // signatures that failed verification).
+    let qinv_bn = bn_from_be(&key.qinv);
+    let prod = bn_mul(&qinv_bn, &diff);
+    let h2 = bn_mod(&prod, &p_bn);
+    let hq = bn_mul(&h2, &q_bn);
+    let s_bn = bn_add(&m2_bn, &hq);
+    return Ok(bn_to_be(&s_bn, k));
+}
+
+// ---- Elliptic curves P-384 / P-521 (NIST, FIPS 186-4) ----
+// Generic short-Weierstrass arithmetic over the bignum
+// layer: field elements are Montgomery-form limbs, points
+// are Jacobian triples (X, Y, Z) in Montgomery form. Both
+// curves have a = p - 3, so one doubling formula serves
+// both. Inversion is Fermat (a^(p-2)) with Montgomery
+// multiplication. This reuses the tested Montgomery code
+// instead of hand-rolled per-curve field arithmetic.
+
+// (a + b) mod m, for a, b < m.
+fn bn_addmod(a: &Vec<u64>, b: &Vec<u64>, m: &Vec<u64>) -> Vec<u64> {
+    let s = bn_add(a, b);
+    if bn_cmp(&s, m) >= 0 {
+        return bn_sub(&s, m);
+    }
+    return s;
+}
+
+// (a - b) mod m, for a, b < m.
+fn bn_submod(a: &Vec<u64>, b: &Vec<u64>, m: &Vec<u64>) -> Vec<u64> {
+    if bn_cmp(a, b) >= 0 {
+        return bn_sub(a, b);
+    }
+    let t = bn_add(a, m);
+    return bn_sub(&t, b);
+}
+
+// (a * b) mod m (schoolbook mul + binary division; used
+// for the few scalar-arithmetic multiplications mod n,
+// not for field arithmetic, which uses Montgomery mul).
+fn bn_mulmod(a: &Vec<u64>, b: &Vec<u64>, m: &Vec<u64>) -> Vec<u64> {
+    let prod = bn_mul(a, b);
+    return bn_mod(&prod, m);
+}
+
+fn bn_clone(a: &Vec<u64>) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < a.len() {
+        out.push(a[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bn_is_zero(a: &Vec<u64>) -> i32 {
+    if bn_len(a) == 0 {
+        return 1;
+    }
+    return 0;
+}
+
+// Curve context: the prime and order as limbs, the
+// Montgomery constants for the prime, and the generator
+// in Montgomery affine form.
+struct EcCtx {
+    p: Vec<u64>,
+    p_bytes: i32,
+    mp: u64,
+    r2: Vec<u64>,
+    one_mont: Vec<u64>,
+    n: Vec<u64>,
+    n_bytes: i32,
+    gx_mont: Vec<u64>,
+    gy_mont: Vec<u64>,
+}
+
+fn ec_ctx_new(p_be: &[u8], n_be: &[u8], gx_be: &[u8], gy_be: &[u8]) -> EcCtx {
+    let mut p_b: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < p_be.len() {
+        p_b.push(p_be[i]);
+        i = i + 1;
+    }
+    let mut n_b: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < n_be.len() {
+        n_b.push(n_be[i]);
+        i = i + 1;
+    }
+    let mut gx_b: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < gx_be.len() {
+        gx_b.push(gx_be[i]);
+        i = i + 1;
+    }
+    let mut gy_b: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < gy_be.len() {
+        gy_b.push(gy_be[i]);
+        i = i + 1;
+    }
+    let p = bn_from_be(&p_b);
+    let mp = bn_mont_mp(p[0]);
+    let r2 = bn_mont_r2(&p);
+    let mut one: Vec<u64> = Vec::new();
+    one.push(1);
+    let one_mont = bn_mont_mul(&one, &r2, &p, mp);
+    let n = bn_from_be(&n_b);
+    let gx = bn_from_be(&gx_b);
+    let gy = bn_from_be(&gy_b);
+    let gx_mont = bn_mont_mul(&gx, &r2, &p, mp);
+    let gy_mont = bn_mont_mul(&gy, &r2, &p, mp);
+    return EcCtx {
+        p: p,
+        p_bytes: p_be.len(),
+        mp: mp,
+        r2: r2,
+        one_mont: one_mont,
+        n: n,
+        n_bytes: n_be.len(),
+        gx_mont: gx_mont,
+        gy_mont: gy_mont,
+    };
+}
+
+fn ec_hex(s: &str) -> Vec<u8> {
+    match from_hex(s) {
+        Ok(v) => return v,
+        Err(_) => {
+            let empty: Vec<u8> = Vec::new();
+            return empty;
+        },
+    }
+}
+
+fn p384_ctx() -> EcCtx {
+    let p = ec_hex(
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+    );
+    let n = ec_hex(
+        "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+    );
+    let gx = ec_hex(
+        "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+    );
+    let gy = ec_hex(
+        "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+    );
+    return ec_ctx_new(&p, &n, &gx, &gy);
+}
+
+fn p521_ctx() -> EcCtx {
+    let p = ec_hex(
+        "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    );
+    let n = ec_hex(
+        "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409",
+    );
+    let gx = ec_hex(
+        "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66",
+    );
+    let gy = ec_hex(
+        "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650",
+    );
+    return ec_ctx_new(&p, &n, &gx, &gy);
+}
+
+// Field operations (Montgomery form).
+fn ec_to_mont(x: &Vec<u64>, ctx: &EcCtx) -> Vec<u64> {
+    return bn_mont_mul(x, &ctx.r2, &ctx.p, ctx.mp);
+}
+
+fn ec_from_mont(x: &Vec<u64>, ctx: &EcCtx) -> Vec<u64> {
+    return bn_mont_redc(x, &ctx.p, ctx.mp);
+}
+
+fn ec_fmul(a: &Vec<u64>, b: &Vec<u64>, ctx: &EcCtx) -> Vec<u64> {
+    return bn_mont_mul(a, b, &ctx.p, ctx.mp);
+}
+
+fn ec_fadd(a: &Vec<u64>, b: &Vec<u64>, ctx: &EcCtx) -> Vec<u64> {
+    return bn_addmod(a, b, &ctx.p);
+}
+
+fn ec_fsub(a: &Vec<u64>, b: &Vec<u64>, ctx: &EcCtx) -> Vec<u64> {
+    return bn_submod(a, b, &ctx.p);
+}
+
+// Small constant in Montgomery form.
+fn ec_mont_small(v: u64, ctx: &EcCtx) -> Vec<u64> {
+    let mut x: Vec<u64> = Vec::new();
+    x.push(v);
+    return bn_mont_mul(&x, &ctx.r2, &ctx.p, ctx.mp);
+}
+
+// Field inverse by Fermat: a^(p-2), all in Montgomery form.
+fn ec_finv(a: &Vec<u64>, ctx: &EcCtx) -> Vec<u64> {
+    let mut two: Vec<u64> = Vec::new();
+    two.push(2);
+    let exp = bn_sub(&ctx.p, &two);
+    let mut result: Vec<u64> = Vec::new();
+    let mut ri = 0;
+    while ri < ctx.one_mont.len() {
+        result.push(ctx.one_mont[ri]);
+        ri = ri + 1;
+    }
+    let mut base: Vec<u64> = Vec::new();
+    let mut bi = 0;
+    while bi < a.len() {
+        base.push(a[bi]);
+        bi = bi + 1;
+    }
+    let bits = bn_bitlen(&exp);
+    let mut i = 0;
+    while i < bits {
+        if bn_bit(&exp, i) == 1 {
+            result = bn_mont_mul(&result, &base, &ctx.p, ctx.mp);
+        }
+        base = bn_mont_mul(&base, &base, &ctx.p, ctx.mp);
+        i = i + 1;
+    }
+    return result;
+}
+
+// Jacobian point: (X, Y, Z), Montgomery form; Z = 0 is
+// the point at infinity.
+fn ec_jac_inf() -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+    let x: Vec<u64> = Vec::new();
+    let y: Vec<u64> = Vec::new();
+    let z: Vec<u64> = Vec::new();
+    return (x, y, z);
+}
+
+fn ec_jac_is_inf(z: &Vec<u64>) -> i32 {
+    if bn_is_zero(z) == 1 {
+        return 1;
+    }
+    return 0;
+}
+
+// Doubling for a = -3 (both P-384 and P-521).
+fn ec_jac_double(p: (Vec<u64>, Vec<u64>, Vec<u64>), ctx: &EcCtx) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+    let (x1, y1, z1) = p;
+    if bn_is_zero(&z1) == 1 {
+        return ec_jac_inf();
+    }
+    let xx = ec_fmul(&x1, &x1, ctx);
+    let yy = ec_fmul(&y1, &y1, ctx);
+    let yyyy = ec_fmul(&yy, &yy, ctx);
+    let zz = ec_fmul(&z1, &z1, ctx);
+    let x1_plus_yy = ec_fadd(&x1, &yy, ctx);
+    let s_sq = ec_fmul(&x1_plus_yy, &x1_plus_yy, ctx);
+    let s_tmp = ec_fsub(&s_sq, &xx, ctx);
+    let s_tmp2 = ec_fsub(&s_tmp, &yyyy, ctx);
+    let two = ec_mont_small(2, ctx);
+    let s = ec_fmul(&two, &s_tmp2, ctx);
+    let zz2 = ec_fmul(&zz, &zz, ctx);
+    let m_tmp = ec_fsub(&xx, &zz2, ctx);
+    let three = ec_mont_small(3, ctx);
+    let m = ec_fmul(&three, &m_tmp, ctx);
+    let m2 = ec_fmul(&m, &m, ctx);
+    let two_s = ec_fmul(&two, &s, ctx);
+    let t = ec_fsub(&m2, &two_s, ctx);
+    let s_minus_t = ec_fsub(&s, &t, ctx);
+    let m_st = ec_fmul(&m, &s_minus_t, ctx);
+    let eight = ec_mont_small(8, ctx);
+    let eight_yyyy = ec_fmul(&eight, &yyyy, ctx);
+    let y3 = ec_fsub(&m_st, &eight_yyyy, ctx);
+    let y1z1 = ec_fmul(&y1, &z1, ctx);
+    let z3 = ec_fmul(&two, &y1z1, ctx);
+    return (t, y3, z3);
+}
+
+// Full Jacobian addition.
+fn ec_jac_add(
+    p1: (Vec<u64>, Vec<u64>, Vec<u64>),
+    p2: (Vec<u64>, Vec<u64>, Vec<u64>),
+    ctx: &EcCtx,
+) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+    let (x1, y1, z1) = p1;
+    let (x2, y2, z2) = p2;
+    // Check both first: returning a moved tuple in one
+    // branch makes the other branch's borrow a use of a
+    // moved value (flow-insensitive move analysis).
+    let z1_zero = bn_is_zero(&z1) == 1;
+    let z2_zero = bn_is_zero(&z2) == 1;
+    if z1_zero {
+        // Return clones: the originals are borrowed below,
+        // so they cannot be moved here.
+        return (bn_clone(&x2), bn_clone(&y2), bn_clone(&z2));
+    }
+    if z2_zero {
+        return (bn_clone(&x1), bn_clone(&y1), bn_clone(&z1));
+    }
+    let z1z1 = ec_fmul(&z1, &z1, ctx);
+    let z2z2 = ec_fmul(&z2, &z2, ctx);
+    let u1 = ec_fmul(&x1, &z2z2, ctx);
+    let u2 = ec_fmul(&x2, &z1z1, ctx);
+    let z2_cubed = ec_fmul(&z2, &z2z2, ctx);
+    let z1_cubed = ec_fmul(&z1, &z1z1, ctx);
+    let s1 = ec_fmul(&y1, &z2_cubed, ctx);
+    let s2 = ec_fmul(&y2, &z1_cubed, ctx);
+    let h = ec_fsub(&u2, &u1, ctx);
+    if bn_is_zero(&h) == 1 {
+        if bn_cmp(&s1, &s2) == 0 {
+            // Clone: x1/y1/z1 are borrowed again below, so
+            // they cannot be moved into the doubling call.
+            let dx = bn_clone(&x1);
+            let dy = bn_clone(&y1);
+            let dz = bn_clone(&z1);
+            return ec_jac_double((dx, dy, dz), ctx);
+        }
+        return ec_jac_inf();
+    }
+    let two = ec_mont_small(2, ctx);
+    let two_h = ec_fmul(&two, &h, ctx);
+    let i_val = ec_fmul(&two_h, &two_h, ctx);
+    let j_val = ec_fmul(&h, &i_val, ctx);
+    let s_diff = ec_fsub(&s2, &s1, ctx);
+    let r = ec_fmul(&two, &s_diff, ctx);
+    let v = ec_fmul(&u1, &i_val, ctx);
+    let r2 = ec_fmul(&r, &r, ctx);
+    let two_v = ec_fmul(&two, &v, ctx);
+    let x3_tmp = ec_fsub(&r2, &j_val, ctx);
+    let x3 = ec_fsub(&x3_tmp, &two_v, ctx);
+    let v_minus_x3 = ec_fsub(&v, &x3, ctx);
+    let r_vx = ec_fmul(&r, &v_minus_x3, ctx);
+    let two_s1 = ec_fmul(&two, &s1, ctx);
+    let two_s1_j = ec_fmul(&two_s1, &j_val, ctx);
+    let y3 = ec_fsub(&r_vx, &two_s1_j, ctx);
+    let z1_plus_z2 = ec_fadd(&z1, &z2, ctx);
+    let zsum2 = ec_fmul(&z1_plus_z2, &z1_plus_z2, ctx);
+    let z3_tmp = ec_fsub(&zsum2, &z1z1, ctx);
+    let z3_tmp2 = ec_fsub(&z3_tmp, &z2z2, ctx);
+    let z3 = ec_fmul(&z3_tmp2, &h, ctx);
+    return (x3, y3, z3);
+}
+
+// Mixed addition: Jacobian point + affine point (x2, y2
+// in Montgomery form).
+fn ec_jac_add_affine(
+    p1: (Vec<u64>, Vec<u64>, Vec<u64>),
+    x2: &Vec<u64>,
+    y2: &Vec<u64>,
+    ctx: &EcCtx,
+) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+    let (x1, y1, z1) = p1;
+    if bn_is_zero(&z1) == 1 {
+        let mut a: Vec<u64> = Vec::new();
+        let mut i = 0;
+        while i < x2.len() {
+            a.push(x2[i]);
+            i = i + 1;
+        }
+        let mut b: Vec<u64> = Vec::new();
+        let mut i = 0;
+        while i < y2.len() {
+            b.push(y2[i]);
+            i = i + 1;
+        }
+        let mut one: Vec<u64> = Vec::new();
+        one.push(1);
+        let z = ec_to_mont(&one, ctx);
+        return (a, b, z);
+    }
+    let z1z1 = ec_fmul(&z1, &z1, ctx);
+    let u2 = ec_fmul(&x2, &z1z1, ctx);
+    let z1_cubed = ec_fmul(&z1, &z1z1, ctx);
+    let s2 = ec_fmul(&y2, &z1_cubed, ctx);
+    let h = ec_fsub(&u2, &x1, ctx);
+    if bn_is_zero(&h) == 1 {
+        if bn_cmp(&s2, &y1) == 0 {
+            let dx = bn_clone(&x1);
+            let dy = bn_clone(&y1);
+            let dz = bn_clone(&z1);
+            return ec_jac_double((dx, dy, dz), ctx);
+        }
+        return ec_jac_inf();
+    }
+    let hh = ec_fmul(&h, &h, ctx);
+    let four = ec_mont_small(4, ctx);
+    let i_val = ec_fmul(&four, &hh, ctx);
+    let j_val = ec_fmul(&h, &i_val, ctx);
+    let two = ec_mont_small(2, ctx);
+    let s_diff = ec_fsub(&s2, &y1, ctx);
+    let r = ec_fmul(&two, &s_diff, ctx);
+    let v = ec_fmul(&x1, &i_val, ctx);
+    let r2 = ec_fmul(&r, &r, ctx);
+    let two_v = ec_fmul(&two, &v, ctx);
+    let x3_tmp = ec_fsub(&r2, &j_val, ctx);
+    let x3 = ec_fsub(&x3_tmp, &two_v, ctx);
+    let v_minus_x3 = ec_fsub(&v, &x3, ctx);
+    let r_vx = ec_fmul(&r, &v_minus_x3, ctx);
+    let two_y1 = ec_fmul(&two, &y1, ctx);
+    let two_y1_j = ec_fmul(&two_y1, &j_val, ctx);
+    let y3 = ec_fsub(&r_vx, &two_y1_j, ctx);
+    let z1_plus_h = ec_fadd(&z1, &h, ctx);
+    let zsum2 = ec_fmul(&z1_plus_h, &z1_plus_h, ctx);
+    let z3_tmp = ec_fsub(&zsum2, &z1z1, ctx);
+    let z3 = ec_fsub(&z3_tmp, &hh, ctx);
+    return (x3, y3, z3);
+}
+
+// Jacobian -> affine (normal form bytes).
+fn ec_jac_to_affine(p: (Vec<u64>, Vec<u64>, Vec<u64>), ctx: &EcCtx) -> (i32, Vec<u8>, Vec<u8>) {
+    let (x, y, z) = p;
+    if bn_is_zero(&z) == 1 {
+        return (0, Vec::new(), Vec::new());
+    }
+    let zinv = ec_finv(&z, ctx);
+    let zinv2 = ec_fmul(&zinv, &zinv, ctx);
+    let zinv3 = ec_fmul(&zinv2, &zinv, ctx);
+    let x_aff = ec_fmul(&x, &zinv2, ctx);
+    let y_aff = ec_fmul(&y, &zinv3, ctx);
+    let xn = ec_from_mont(&x_aff, ctx);
+    let yn = ec_from_mont(&y_aff, ctx);
+    return (1, bn_to_be(&xn, ctx.p_bytes), bn_to_be(&yn, ctx.p_bytes));
+}
+
+// Scalar multiplication (MSB-first double-and-add) of an
+// affine base point (Montgomery form). Returns (ok,
+// x_bytes, y_bytes) in normal form.
+fn ec_scalar_mult(
+    ctx: &EcCtx,
+    scalar: &[u8],
+    bx_mont: &Vec<u64>,
+    by_mont: &Vec<u64>,
+) -> (i32, Vec<u8>, Vec<u8>) {
+    let sc = bn_from_be(scalar);
+    if bn_is_zero(&sc) == 1 || bn_cmp(&sc, &ctx.n) >= 0 {
+        return (0, Vec::new(), Vec::new());
+    }
+    let mut acc = ec_jac_inf();
+    let bits = bn_bitlen(&sc);
+    let mut i = bits - 1;
+    while i >= 0 {
+        acc = ec_jac_double(acc, ctx);
+        if bn_bit(&sc, i) == 1 {
+            acc = ec_jac_add_affine(acc, bx_mont, by_mont, ctx);
+        }
+        i = i - 1;
+    }
+    return ec_jac_to_affine(acc, ctx);
+}
+
+// Parse an uncompressed point (0x04 || x || y) and check
+// it lies on the curve. Returns (ok, x_mont, y_mont).
+fn ec_parse_point(ctx: &EcCtx, point: &[u8]) -> (i32, Vec<u64>, Vec<u64>) {
+    if point.len() != 1 + 2 * ctx.p_bytes || point[0] != 4 {
+        let e1: Vec<u64> = Vec::new();
+        let e2: Vec<u64> = Vec::new();
+        return (0, e1, e2);
+    }
+    let mut xb: Vec<u8> = Vec::new();
+    let mut yb: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < ctx.p_bytes {
+        xb.push(point[1 + i]);
+        yb.push(point[1 + ctx.p_bytes + i]);
+        i = i + 1;
+    }
+    let x = bn_from_be(&xb);
+    let y = bn_from_be(&yb);
+    if bn_cmp(&x, &ctx.p) >= 0 || bn_cmp(&y, &ctx.p) >= 0 {
+        return (0, Vec::new(), Vec::new());
+    }
+    // On-curve check: y^2 == x^3 - 3x + b (mod p), in
+    // Montgomery form. b is the curve constant from the
+    // context: recomputed here from the stored bytes is
+    // not possible (EcCtx holds no b), so the caller
+    // passes it — see ec_parse_point_b.
+    return (2, x, y);
+}
+
+// Parse + on-curve check with the curve constant b
+// (big-endian bytes).
+fn ec_parse_point_b(ctx: &EcCtx, point: &[u8], b_be: &[u8]) -> (i32, Vec<u64>, Vec<u64>) {
+    let (ok, x, y) = ec_parse_point(ctx, point);
+    if ok != 2 {
+        let e1: Vec<u64> = Vec::new();
+        let e2: Vec<u64> = Vec::new();
+        return (0, e1, e2);
+    }
+    let xm = ec_to_mont(&x, ctx);
+    let ym = ec_to_mont(&y, ctx);
+    let lhs = ec_fmul(&ym, &ym, ctx);
+    let x2 = ec_fmul(&xm, &xm, ctx);
+    let x3 = ec_fmul(&x2, &xm, ctx);
+    // a = p - 3.
+    let mut three: Vec<u64> = Vec::new();
+    three.push(3);
+    let a_limbs = bn_sub(&ctx.p, &three);
+    let a_mont = ec_to_mont(&a_limbs, ctx);
+    let ax = ec_fmul(&a_mont, &xm, ctx);
+    let rhs_tmp = ec_fadd(&x3, &ax, ctx);
+    let b_limbs = bn_from_be(b_be);
+    let b_mont = ec_to_mont(&b_limbs, ctx);
+    let rhs = ec_fadd(&rhs_tmp, &b_mont, ctx);
+    if bn_cmp(&lhs, &rhs) != 0 {
+        let e1: Vec<u64> = Vec::new();
+        let e2: Vec<u64> = Vec::new();
+        return (0, e1, e2);
+    }
+    return (1, xm, ym);
+}
+
+// The ECDSA hash input: leftmost bits up to the order
+// length, reduced mod n. Returns the limbs.
+fn ec_hash_to_int(ctx: &EcCtx, hash: &[u8]) -> Vec<u64> {
+    let mut hb: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let take = if hash.len() > ctx.n_bytes {
+        ctx.n_bytes
+    } else {
+        hash.len()
+    };
+    while i < take {
+        hb.push(hash[i]);
+        i = i + 1;
+    }
+    let z = bn_from_be(&hb);
+    return bn_mod(&z, &ctx.n);
+}
+
+// n - 2 as big-endian bytes (for Fermat inversion mod n).
+fn ec_n_minus_2(ctx: &EcCtx) -> Vec<u8> {
+    let mut two: Vec<u64> = Vec::new();
+    two.push(2);
+    let nm2 = bn_sub(&ctx.n, &two);
+    return bn_to_be(&nm2, ctx.n_bytes);
+}
+
+// Generic ECDSA signing (FIPS 186-4 §6.4): random k in
+// [1, n-1] (retried if r or s is 0). Returns r||s,
+// n_bytes each.
+fn ec_sign(ctx: &EcCtx, priv_bytes: &[u8], hash: &[u8]) -> Result<Vec<u8>, String> {
+    if priv_bytes.len() != ctx.p_bytes {
+        return Err(String::from("invalid key"));
+    }
+    let d = bn_from_be(priv_bytes);
+    if bn_is_zero(&d) == 1 || bn_cmp(&d, &ctx.n) >= 0 {
+        return Err(String::from("invalid key"));
+    }
+    let z = ec_hash_to_int(ctx, hash);
+    let nm2 = ec_n_minus_2(ctx);
+    let mut attempt = 0;
+    while attempt < 4 {
+        let k_bytes = match random_bytes(ctx.p_bytes) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        let k = bn_from_be(&k_bytes);
+        let k_red = bn_mod(&k, &ctx.n);
+        if bn_is_zero(&k_red) == 1 {
+            attempt = attempt + 1;
+            continue;
+        }
+        let k_red_bytes = bn_to_be(&k_red, ctx.n_bytes);
+        let (ok_r, rx, _ry) = ec_scalar_mult(ctx, &k_red_bytes, &ctx.gx_mont, &ctx.gy_mont);
+        if ok_r == 0 {
+            attempt = attempt + 1;
+            continue;
+        }
+        let rx_limbs = bn_from_be(&rx);
+        let r = bn_mod(&rx_limbs, &ctx.n);
+        if bn_is_zero(&r) == 1 {
+            attempt = attempt + 1;
+            continue;
+        }
+        // s = k^-1 (z + r*d) mod n.
+        let n_be = bn_to_be(&ctx.n, ctx.n_bytes);
+        let kinv = match bn_modexp(&k_red_bytes, &nm2, &n_be) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        let kinv_limbs = bn_from_be(&kinv);
+        let rd = bn_mulmod(&r, &d, &ctx.n);
+        let zrd = bn_addmod(&z, &rd, &ctx.n);
+        let s = bn_mulmod(&kinv_limbs, &zrd, &ctx.n);
+        if bn_is_zero(&s) == 1 {
+            attempt = attempt + 1;
+            continue;
+        }
+        let mut out: Vec<u8> = Vec::new();
+        let rb = bn_to_be(&r, ctx.n_bytes);
+        let sb = bn_to_be(&s, ctx.n_bytes);
+        let mut i = 0;
+        while i < rb.len() {
+            out.push(rb[i]);
+            i = i + 1;
+        }
+        let mut i = 0;
+        while i < sb.len() {
+            out.push(sb[i]);
+            i = i + 1;
+        }
+        return Ok(out);
+    }
+    return Err(String::from("ecdsa sign failed"));
+}
+
+// Generic ECDSA verification (FIPS 186-4 §6.4).
+fn ec_verify(ctx: &EcCtx, point: &[u8], b_be: &[u8], hash: &[u8], sig: &[u8]) -> bool {
+    if sig.len() != 2 * ctx.n_bytes {
+        return false;
+    }
+    let (ok_q, qx, qy) = ec_parse_point_b(ctx, point, b_be);
+    if ok_q != 1 {
+        return false;
+    }
+    let mut rb: Vec<u8> = Vec::new();
+    let mut sb: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < ctx.n_bytes {
+        rb.push(sig[i]);
+        sb.push(sig[ctx.n_bytes + i]);
+        i = i + 1;
+    }
+    let r = bn_from_be(&rb);
+    let s = bn_from_be(&sb);
+    if bn_is_zero(&r) == 1 || bn_is_zero(&s) == 1 {
+        return false;
+    }
+    if bn_cmp(&r, &ctx.n) >= 0 || bn_cmp(&s, &ctx.n) >= 0 {
+        return false;
+    }
+    let z = ec_hash_to_int(ctx, hash);
+    let nm2 = ec_n_minus_2(ctx);
+    let n_bytes = bn_to_be(&ctx.n, ctx.n_bytes);
+    let s_bytes = bn_to_be(&s, ctx.n_bytes);
+    let w = match bn_modexp(&s_bytes, &nm2, &n_bytes) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let w_limbs = bn_from_be(&w);
+    let u1 = bn_mulmod(&z, &w_limbs, &ctx.n);
+    let u2 = bn_mulmod(&r, &w_limbs, &ctx.n);
+    let u1_bytes = bn_to_be(&u1, ctx.n_bytes);
+    let u2_bytes = bn_to_be(&u2, ctx.n_bytes);
+    let (ok1, g_x, g_y) = ec_scalar_mult(ctx, &u1_bytes, &ctx.gx_mont, &ctx.gy_mont);
+    if ok1 == 0 {
+        return false;
+    }
+    let (ok2, q_x, q_y) = ec_scalar_mult(ctx, &u2_bytes, &qx, &qy);
+    if ok2 == 0 {
+        return false;
+    }
+    // u1*G + u2*Q as Jacobian points, then to affine.
+    let g_jac = ec_jac_from_affine_bytes(&g_x, &g_y, ctx);
+    let q_jac = ec_jac_from_affine_bytes(&q_x, &q_y, ctx);
+    let sum = ec_jac_add(g_jac, q_jac, ctx);
+    let (sum_x, sum_y, sum_z) = sum;
+    if ec_jac_is_inf(&sum_z) == 1 {
+        return false;
+    }
+    let (ok_p, px, _py) = ec_jac_to_affine((sum_x, sum_y, sum_z), ctx);
+    if ok_p == 0 {
+        return false;
+    }
+    let px_limbs = bn_from_be(&px);
+    let v = bn_mod(&px_limbs, &ctx.n);
+    return bn_cmp(&v, &r) == 0;
+}
+
+// Affine point bytes -> Jacobian triple (Montgomery form).
+fn ec_jac_from_affine_bytes(xb: &[u8], yb: &[u8], ctx: &EcCtx) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+    let x = bn_from_be(xb);
+    let y = bn_from_be(yb);
+    let xm = ec_to_mont(&x, ctx);
+    let ym = ec_to_mont(&y, ctx);
+    let mut one: Vec<u64> = Vec::new();
+    one.push(1);
+    let zm = ec_to_mont(&one, ctx);
+    return (xm, ym, zm);
+}
+
+// ---- P-384 public API ----
+
+pub fn p384_base_mult(scalar: &[u8]) -> Result<Vec<u8>, String> {
+    let ctx = p384_ctx();
+    let (ok, x, y) = ec_scalar_mult(&ctx, scalar, &ctx.gx_mont, &ctx.gy_mont);
+    if ok == 0 {
+        return Err(String::from("invalid scalar"));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.push(4);
+    let mut i = 0;
+    while i < x.len() {
+        out.push(x[i]);
+        i = i + 1;
+    }
+    let mut i = 0;
+    while i < y.len() {
+        out.push(y[i]);
+        i = i + 1;
+    }
+    return Ok(out);
+}
+
+pub fn p384_point_mult(scalar: &[u8], point: &[u8]) -> Result<Vec<u8>, String> {
+    let ctx = p384_ctx();
+    let b = ec_hex(
+        "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+    );
+    let (ok, qx, qy) = ec_parse_point_b(&ctx, point, &b);
+    if ok != 1 {
+        return Err(String::from("invalid point"));
+    }
+    let (ok2, x, y) = ec_scalar_mult(&ctx, scalar, &qx, &qy);
+    if ok2 == 0 {
+        return Err(String::from("invalid scalar"));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.push(4);
+    let mut i = 0;
+    while i < x.len() {
+        out.push(x[i]);
+        i = i + 1;
+    }
+    let mut i = 0;
+    while i < y.len() {
+        out.push(y[i]);
+        i = i + 1;
+    }
+    return Ok(out);
+}
+
+pub fn p384_ecdh(scalar: &[u8], point: &[u8]) -> Result<Vec<u8>, String> {
+    let ctx = p384_ctx();
+    let b = ec_hex(
+        "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+    );
+    let (ok, qx, qy) = ec_parse_point_b(&ctx, point, &b);
+    if ok != 1 {
+        return Err(String::from("invalid point"));
+    }
+    let (ok2, x, _y) = ec_scalar_mult(&ctx, scalar, &qx, &qy);
+    if ok2 == 0 {
+        return Err(String::from("invalid scalar"));
+    }
+    return Ok(x);
+}
+
+pub fn ecdsa_p384_sign(key: &[u8], hash: &[u8]) -> Result<Vec<u8>, String> {
+    let ctx = p384_ctx();
+    return ec_sign(&ctx, key, hash);
+}
+
+pub fn ecdsa_p384_verify(point: &[u8], hash: &[u8], sig: &[u8]) -> bool {
+    let ctx = p384_ctx();
+    let b = ec_hex(
+        "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+    );
+    return ec_verify(&ctx, point, &b, hash, sig);
+}
+
+// ---- P-521 public API ----
+
+pub fn p521_base_mult(scalar: &[u8]) -> Result<Vec<u8>, String> {
+    let ctx = p521_ctx();
+    let (ok, x, y) = ec_scalar_mult(&ctx, scalar, &ctx.gx_mont, &ctx.gy_mont);
+    if ok == 0 {
+        return Err(String::from("invalid scalar"));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.push(4);
+    let mut i = 0;
+    while i < x.len() {
+        out.push(x[i]);
+        i = i + 1;
+    }
+    let mut i = 0;
+    while i < y.len() {
+        out.push(y[i]);
+        i = i + 1;
+    }
+    return Ok(out);
+}
+
+pub fn p521_point_mult(scalar: &[u8], point: &[u8]) -> Result<Vec<u8>, String> {
+    let ctx = p521_ctx();
+    let b = ec_hex(
+        "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+    );
+    let (ok, qx, qy) = ec_parse_point_b(&ctx, point, &b);
+    if ok != 1 {
+        return Err(String::from("invalid point"));
+    }
+    let (ok2, x, y) = ec_scalar_mult(&ctx, scalar, &qx, &qy);
+    if ok2 == 0 {
+        return Err(String::from("invalid scalar"));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.push(4);
+    let mut i = 0;
+    while i < x.len() {
+        out.push(x[i]);
+        i = i + 1;
+    }
+    let mut i = 0;
+    while i < y.len() {
+        out.push(y[i]);
+        i = i + 1;
+    }
+    return Ok(out);
+}
+
+pub fn p521_ecdh(scalar: &[u8], point: &[u8]) -> Result<Vec<u8>, String> {
+    let ctx = p521_ctx();
+    let b = ec_hex(
+        "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+    );
+    let (ok, qx, qy) = ec_parse_point_b(&ctx, point, &b);
+    if ok != 1 {
+        return Err(String::from("invalid point"));
+    }
+    let (ok2, x, _y) = ec_scalar_mult(&ctx, scalar, &qx, &qy);
+    if ok2 == 0 {
+        return Err(String::from("invalid scalar"));
+    }
+    return Ok(x);
+}
+
+pub fn ecdsa_p521_sign(key: &[u8], hash: &[u8]) -> Result<Vec<u8>, String> {
+    let ctx = p521_ctx();
+    return ec_sign(&ctx, key, hash);
+}
+
+pub fn ecdsa_p521_verify(point: &[u8], hash: &[u8], sig: &[u8]) -> bool {
+    let ctx = p521_ctx();
+    let b = ec_hex(
+        "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+    );
+    return ec_verify(&ctx, point, &b, hash, sig);
+}
+
+// ---- SHA3-256 / SHAKE128 / SHAKE256 (FIPS 202, v4.4) ----
+//
+// Keccak-f[1600] sponge, little-endian lanes. Domain suffixes:
+// SHA3 0x06, SHAKE 0x1F (the suffix bits plus pad10*1; the final
+// pad bit is XORed into the last rate byte). Rates: SHA3-256 and
+// SHAKE256 136 bytes, SHAKE128 168 bytes. The permutation is
+// fixed-round and branch-free over the state; loop counts depend
+// only on public lengths (docs/design/V4.4.md §2, §6).
+
+fn rotl64(x: u64, n: i32) -> u64 {
+    if n == 0 {
+        return x;
+    }
+    return (x << n) | (x >> (64 - n));
+}
+
+fn keccak_rc() -> Vec<u64> {
+    let mut rc: Vec<u64> = Vec::new();
+    rc.push(1u64);
+    rc.push(32898u64);
+    rc.push(9223372036854808714u64);
+    rc.push(9223372039002292224u64);
+    rc.push(32907u64);
+    rc.push(2147483649u64);
+    rc.push(9223372039002292353u64);
+    rc.push(9223372036854808585u64);
+    rc.push(138u64);
+    rc.push(136u64);
+    rc.push(2147516425u64);
+    rc.push(2147483658u64);
+    rc.push(2147516555u64);
+    rc.push(9223372036854775947u64);
+    rc.push(9223372036854808713u64);
+    rc.push(9223372036854808579u64);
+    rc.push(9223372036854808578u64);
+    rc.push(9223372036854775936u64);
+    rc.push(32778u64);
+    rc.push(9223372039002259466u64);
+    rc.push(9223372039002292353u64);
+    rc.push(9223372036854808704u64);
+    rc.push(2147483649u64);
+    rc.push(9223372039002292232u64);
+    return rc;
+}
+
+// Rotation offsets r[x][y], flattened as r[x + 5*y] rows below are
+// generated per (x, y); see keccak_f1600.
+fn keccak_f1600(a: &mut Vec<u64>) {
+    let rc = keccak_rc();
+    let mut round = 0;
+    while round < 24 {
+        // Theta
+        let mut c: Vec<u64> = Vec::new();
+        let mut x = 0;
+        while x < 5 {
+            c.push(a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20]);
+            x = x + 1;
+        }
+        let mut x2 = 0;
+        while x2 < 5 {
+            let d = c[(x2 + 4) % 5] ^ rotl64(c[(x2 + 1) % 5], 1);
+            let mut y = 0;
+            while y < 5 {
+                a[x2 + 5 * y] = a[x2 + 5 * y] ^ d;
+                y = y + 1;
+            }
+            x2 = x2 + 1;
+        }
+        // Rho and Pi: b[y + 5*((2x+3y) mod 5)] = rot(a[x + 5y], r[x][y])
+        let mut b: Vec<u64> = Vec::new();
+        let mut bi = 0;
+        while bi < 25 {
+            b.push(0u64);
+            bi = bi + 1;
+        }
+        b[0] = a[0];
+        b[16] = rotl64(a[5], 36);
+        b[7] = rotl64(a[10], 3);
+        b[23] = rotl64(a[15], 41);
+        b[14] = rotl64(a[20], 18);
+        b[10] = rotl64(a[1], 1);
+        b[1] = rotl64(a[6], 44);
+        b[17] = rotl64(a[11], 10);
+        b[8] = rotl64(a[16], 45);
+        b[24] = rotl64(a[21], 2);
+        b[20] = rotl64(a[2], 62);
+        b[11] = rotl64(a[7], 6);
+        b[2] = rotl64(a[12], 43);
+        b[18] = rotl64(a[17], 15);
+        b[9] = rotl64(a[22], 61);
+        b[5] = rotl64(a[3], 28);
+        b[21] = rotl64(a[8], 55);
+        b[12] = rotl64(a[13], 25);
+        b[3] = rotl64(a[18], 21);
+        b[19] = rotl64(a[23], 56);
+        b[15] = rotl64(a[4], 27);
+        b[6] = rotl64(a[9], 20);
+        b[22] = rotl64(a[14], 39);
+        b[13] = rotl64(a[19], 8);
+        b[4] = rotl64(a[24], 14);
+        // Chi
+        let mut y2 = 0;
+        while y2 < 5 {
+            let mut x3 = 0;
+            while x3 < 5 {
+                a[x3 + 5 * y2] = b[x3 + 5 * y2] ^ ((!b[((x3 + 1) % 5) + 5 * y2]) & b[((x3 + 2) % 5) + 5 * y2]);
+                x3 = x3 + 1;
+            }
+            y2 = y2 + 1;
+        }
+        // Iota
+        a[0] = a[0] ^ rc[round];
+        round = round + 1;
+    }
+}
+
+// Streaming sponge state for the XOF uses inside ML-KEM/ML-DSA
+// (rejection samplers squeeze chunk by chunk). `pos` is the byte
+// position within the current rate block while squeezing.
+struct Keccak {
+    state: Vec<u64>,
+    rate: i32,
+    pos: i32,
+}
+
+fn keccak_new(rate: i32) -> Keccak {
+    let mut s: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < 25 {
+        s.push(0u64);
+        i = i + 1;
+    }
+    return Keccak { state: s, rate: rate, pos: 0 };
+}
+
+fn keccak_xor_byte(k: &mut Keccak, pos: i32, byte: i32) {
+    let lane = pos / 8;
+    let shift = (pos % 8) * 8;
+    k.state[lane] = k.state[lane] ^ ((byte as u64) << shift);
+}
+
+fn keccak_byte_at(k: &mut Keccak, pos: i32) -> i32 {
+    let lane = pos / 8;
+    let shift = (pos % 8) * 8;
+    return ((k.state[lane] >> shift) & 255u64) as i32;
+}
+
+// Absorb all of `data`, apply the domain suffix + pad10*1, and
+// leave the sponge ready to squeeze (first block already permuted
+// only when squeezing crosses it — see keccak_squeeze).
+fn keccak_absorb(k: &mut Keccak, data: &[u8], suffix: i32) {
+    let mut off = 0;
+    while off < data.len() {
+        let mut take = k.rate;
+        if data.len() - off < take {
+            take = data.len() - off;
+        }
+        let mut i = 0;
+        while i < take {
+            keccak_xor_byte(&mut *k, i, data[off + i] as i32);
+            i = i + 1;
+        }
+        off = off + take;
+        if take == k.rate {
+            keccak_f1600(&mut k.state);
+        } else {
+            // Final partial block: suffix at `take`, pad bit at
+            // the last rate byte. If take == rate - 1 both land
+            // in the same byte, which XOR handles correctly.
+            keccak_xor_byte(&mut *k, take, suffix);
+            keccak_xor_byte(&mut *k, k.rate - 1, 128);
+            keccak_f1600(&mut k.state);
+        }
+    }
+    if data.len() % k.rate == 0 {
+        // Empty message, or message ending exactly on a rate
+        // boundary: padding occupies a fresh block.
+        keccak_xor_byte(&mut *k, 0, suffix);
+        keccak_xor_byte(&mut *k, k.rate - 1, 128);
+        keccak_f1600(&mut k.state);
+    }
+    k.pos = 0;
+}
+
+fn keccak_squeeze(k: &mut Keccak, out_len: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    while out.len() < out_len {
+        if k.pos == k.rate {
+            keccak_f1600(&mut k.state);
+            k.pos = 0;
+        }
+        let mut take = k.rate - k.pos;
+        if out_len - out.len() < take {
+            take = out_len - out.len();
+        }
+        let mut i = 0;
+        while i < take {
+            out.push(keccak_byte_at(&mut *k, k.pos + i) as u8);
+            i = i + 1;
+        }
+        k.pos = k.pos + take;
+    }
+    return out;
+}
+
+fn sponge(rate: i32, suffix: i32, data: &[u8], out_len: i32) -> Vec<u8> {
+    let mut k = keccak_new(rate);
+    keccak_absorb(&mut k, data, suffix);
+    return keccak_squeeze(&mut k, out_len);
+}
+
+// SHA3-256 (FIPS 202). Returns the 32-byte digest.
+pub fn sha3_256(data: &[u8]) -> Vec<u8> {
+    return sponge(136, 6, data, 32);
+}
+
+pub fn sha3_256_hex(data: &[u8]) -> String {
+    let d = sha3_256(data);
+    return to_hex(&d);
+}
+
+fn shake_impl(rate: i32, data: &[u8], out_len: i32) -> Result<Vec<u8>, String> {
+    if out_len < 0 || out_len > 16777216 {
+        return Err(String::from("invalid output length"));
+    }
+    return Ok(sponge(rate, 31, data, out_len));
+}
+
+// SHAKE128 (FIPS 202): extendable output, `out_len` bytes.
+pub fn shake128(data: &[u8], out_len: i32) -> Result<Vec<u8>, String> {
+    return shake_impl(168, data, out_len);
+}
+
+// SHAKE256 (FIPS 202): extendable output, `out_len` bytes.
+pub fn shake256(data: &[u8], out_len: i32) -> Result<Vec<u8>, String> {
+    return shake_impl(136, data, out_len);
+}
+
+// ---- SHA3-512 (FIPS 202) — ML-KEM's G function ----
+
+// SHA3-512. Returns the 64-byte digest.
+pub fn sha3_512(data: &[u8]) -> Vec<u8> {
+    return sponge(72, 6, data, 64);
+}
+
+// ---- ML-KEM-768 (FIPS 203, v4.4) ----
+//
+// k=3, q=3329, eta1=eta2=2, du=10, dv=4. Sizes: ek 1184,
+// dk 2400, c 1088, K 32. Polynomials are flat Vec<i32> buffers
+// (256 coefficients each, values always reduced into [0, q));
+// vectors of polynomials are one flat buffer with stride 256
+// (Vec<Vec<..>> is not supported by codegen). Modular add/sub
+// are branch-free sign-mask conditional corrections; multiply
+// reduces with % plus the same mask fix-up (docs/design/V4.4.md
+// §3, §6). The K-PKE layer is private; only the KEM API is pub.
+
+fn kem_mod(x: i32) -> i32 {
+    let r = x % 3329;
+    return r + (r >> 63) * 3329;
+}
+
+fn kem_add(a: i32, b: i32) -> i32 {
+    let t = a + b - 3329;
+    return t + (t >> 63) * 3329;
+}
+
+fn kem_sub(a: i32, b: i32) -> i32 {
+    let t = a - b;
+    return t + (t >> 63) * 3329;
+}
+
+fn kem_mul(a: i32, b: i32) -> i32 {
+    return kem_mod(a * b);
+}
+
+fn zeros_i32(n: i32) -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        v.push(0);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn slice_bytes(src: &[u8], off: i32, len: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < len {
+        out.push(src[off + i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn append_bytes(out: &mut Vec<u8>, src: &[u8]) {
+    let mut i = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i = i + 1;
+    }
+}
+
+fn concat2(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    append_bytes(&mut out, a);
+    append_bytes(&mut out, b);
+    return out;
+}
+
+fn kem_bitrev7(x: i32) -> i32 {
+    let mut r = 0;
+    let mut i = 0;
+    while i < 7 {
+        r = (r << 1) | ((x >> i) & 1);
+        i = i + 1;
+    }
+    return r;
+}
+
+// 17^e mod q (17 is a primitive 256th root of unity mod 3329).
+fn kem_zeta_pow(e: i32) -> i32 {
+    let mut r = 1;
+    let mut i = 0;
+    while i < e {
+        r = kem_mul(r, 17);
+        i = i + 1;
+    }
+    return r;
+}
+
+// FIPS 203 Algorithm 9 (NTT), in place at offset `off`.
+fn kem_ntt(v: &mut Vec<i32>, off: i32) {
+    let mut k = 1;
+    let mut len = 128;
+    while len >= 2 {
+        let mut start = 0;
+        while start < 256 {
+            let zeta = kem_zeta_pow(kem_bitrev7(k));
+            k = k + 1;
+            let mut j = start;
+            while j < start + len {
+                let t = kem_mul(zeta, v[off + j + len]);
+                v[off + j + len] = kem_sub(v[off + j], t);
+                v[off + j] = kem_add(v[off + j], t);
+                j = j + 1;
+            }
+            start = start + 2 * len;
+        }
+        len = len / 2;
+    }
+}
+
+// FIPS 203 Algorithm 10 (inverse NTT), in place; the final
+// scale is 128^-1 mod q = 3303.
+fn kem_intt(v: &mut Vec<i32>, off: i32) {
+    let mut k = 127;
+    let mut len = 2;
+    while len <= 128 {
+        let mut start = 0;
+        while start < 256 {
+            let zeta = kem_zeta_pow(kem_bitrev7(k));
+            k = k - 1;
+            let mut j = start;
+            while j < start + len {
+                let t = v[off + j];
+                v[off + j] = kem_add(t, v[off + j + len]);
+                v[off + j + len] = kem_mul(zeta, kem_sub(v[off + j + len], t));
+                j = j + 1;
+            }
+            start = start + 2 * len;
+        }
+        len = len * 2;
+    }
+    let mut i = 0;
+    while i < 256 {
+        v[off + i] = kem_mul(v[off + i], 3303);
+        i = i + 1;
+    }
+}
+
+// FIPS 203 Algorithm 11 (MultiplyNTTs): out = a (*) b, all in
+// NTT form. `out` must not alias `a` or `b`.
+fn kem_mul_ntts(out: &mut Vec<i32>, ooff: i32, a: &Vec<i32>, aoff: i32, b: &Vec<i32>, boff: i32) {
+    let mut i = 0;
+    while i < 128 {
+        let gamma = kem_zeta_pow(2 * kem_bitrev7(i) + 1);
+        let a0 = a[aoff + 2 * i];
+        let a1 = a[aoff + 2 * i + 1];
+        let b0 = b[boff + 2 * i];
+        let b1 = b[boff + 2 * i + 1];
+        out[ooff + 2 * i] = kem_add(kem_mul(a0, b0), kem_mul(gamma, kem_mul(a1, b1)));
+        out[ooff + 2 * i + 1] = kem_add(kem_mul(a0, b1), kem_mul(a1, b0));
+        i = i + 1;
+    }
+}
+
+fn kem_poly_add(out: &mut Vec<i32>, ooff: i32, a: &Vec<i32>, aoff: i32, b: &Vec<i32>, boff: i32) {
+    let mut i = 0;
+    while i < 256 {
+        out[ooff + i] = kem_add(a[aoff + i], b[boff + i]);
+        i = i + 1;
+    }
+}
+
+fn kem_poly_sub(out: &mut Vec<i32>, ooff: i32, a: &Vec<i32>, aoff: i32, b: &Vec<i32>, boff: i32) {
+    let mut i = 0;
+    while i < 256 {
+        out[ooff + i] = kem_sub(a[aoff + i], b[boff + i]);
+        i = i + 1;
+    }
+}
+
+// ByteEncode_d for `count` polynomials (FIPS 203 Algorithm 5):
+// coefficients packed LSB-first, d bits each. For d=12 the
+// coefficients are < q; for d<12 they are already reduced mod
+// 2^d by compression.
+fn kem_byte_encode(out: &mut Vec<u8>, polys: &Vec<i32>, count: i32, d: i32) {
+    let total_bits = count * 256 * d;
+    let mut acc = 0;
+    let mut acc_bits = 0;
+    let mut idx = 0;
+    while idx < count * 256 {
+        acc = acc | (polys[idx] << acc_bits);
+        acc_bits = acc_bits + d;
+        while acc_bits >= 8 {
+            out.push((acc & 255) as u8);
+            acc = acc >> 8;
+            acc_bits = acc_bits - 8;
+        }
+        idx = idx + 1;
+    }
+    if total_bits % 8 != 0 {
+        out.push((acc & 255) as u8);
+    }
+}
+
+// ByteDecode_d (FIPS 203 Algorithm 6). For d=12 coefficients
+// are reduced mod q on decode (the modulus check for ek is a
+// separate comparison, see ml_kem768_encapsulate_seeded).
+fn kem_byte_decode(data: &[u8], off: i32, count: i32, d: i32) -> Vec<i32> {
+    let mut out = zeros_i32(count * 256);
+    let mask = (1 << d) - 1;
+    let mut acc = 0;
+    let mut acc_bits = 0;
+    let mut byte_pos = 0;
+    let mut idx = 0;
+    while idx < count * 256 {
+        while acc_bits < d {
+            acc = acc | ((data[off + byte_pos] as i32) << acc_bits);
+            byte_pos = byte_pos + 1;
+            acc_bits = acc_bits + 8;
+        }
+        let mut coeff = acc & mask;
+        if d == 12 {
+            coeff = kem_mod(coeff);
+        }
+        out[idx] = coeff;
+        acc = acc >> d;
+        acc_bits = acc_bits - d;
+        idx = idx + 1;
+    }
+    return out;
+}
+
+fn kem_compress(x: i32, d: i32) -> i32 {
+    return ((x << d) + 1664) / 3329 & ((1 << d) - 1);
+}
+
+fn kem_decompress(y: i32, d: i32) -> i32 {
+    return (y * 3329 + (1 << (d - 1))) >> d;
+}
+
+// SampleNTT (FIPS 203 Algorithm 7): SHAKE128(rho || b0 || b1),
+// rejection-sample 256 coefficients < q from 3-byte groups.
+// The seed rho is public, so variable-time rejection here is
+// allowed by the constant-time contract.
+fn kem_sample_ntt(rho: &[u8], b0: i32, b1: i32) -> Vec<i32> {
+    let mut seed: Vec<u8> = Vec::new();
+    append_bytes(&mut seed, rho);
+    seed.push(b0 as u8);
+    seed.push(b1 as u8);
+    let mut k = keccak_new(168);
+    keccak_absorb(&mut k, &seed, 31);
+    let mut out = zeros_i32(256);
+    let mut j = 0;
+    while j < 256 {
+        let chunk = keccak_squeeze(&mut k, 3);
+        let d1 = (chunk[0] as i32) + 256 * ((chunk[1] as i32) % 16);
+        let d2 = (chunk[1] as i32) / 16 + 16 * (chunk[2] as i32);
+        if d1 < 3329 {
+            out[j] = d1;
+            j = j + 1;
+        }
+        if d2 < 3329 && j < 256 {
+            out[j] = d2;
+            j = j + 1;
+        }
+    }
+    return out;
+}
+
+// SamplePolyCBD with eta=2 (FIPS 203 Algorithm 8) from 128
+// PRF bytes. Fixed-count bit arithmetic, no rejection.
+fn kem_sample_cbd(bytes: &[u8]) -> Vec<i32> {
+    let mut out = zeros_i32(256);
+    let mut i = 0;
+    while i < 256 {
+        // Bits 4i..4i+3 of the stream, LSB-first per byte.
+        let bitpos = 4 * i;
+        let byte = bytes[bitpos / 8] as i32;
+        let nibble = (byte >> (bitpos % 8)) & 15;
+        let x = (nibble & 1) + ((nibble >> 1) & 1);
+        let y = ((nibble >> 2) & 1) + ((nibble >> 3) & 1);
+        out[i] = kem_mod(x - y);
+        i = i + 1;
+    }
+    return out;
+}
+
+// PRF_eta=2(seed, nonce) = SHAKE256(seed || nonce, 128).
+fn kem_prf(seed: &[u8], nonce: i32) -> Vec<u8> {
+    let mut input: Vec<u8> = Vec::new();
+    append_bytes(&mut input, seed);
+    input.push(nonce as u8);
+    return sponge(136, 31, &input, 128);
+}
+
+// K-PKE.KeyGen (FIPS 203 Algorithm 13). Returns (ek, dk_pke).
+fn kem_pke_keygen(d: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut g_input: Vec<u8> = Vec::new();
+    append_bytes(&mut g_input, d);
+    g_input.push(3);
+    let g = sha3_512(&g_input);
+    let rho = slice_bytes(&g, 0, 32);
+    let sigma = slice_bytes(&g, 32, 32);
+    // A_hat[i][j] = SampleNTT(rho, j, i), flat index (i*3+j).
+    let mut a_hat = zeros_i32(9 * 256);
+    let mut i = 0;
+    while i < 3 {
+        let mut j = 0;
+        while j < 3 {
+            let p = kem_sample_ntt(&rho, j, i);
+            let mut t = 0;
+            while t < 256 {
+                a_hat[(i * 3 + j) * 256 + t] = p[t];
+                t = t + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let mut s_hat = zeros_i32(3 * 256);
+    let mut e_hat = zeros_i32(3 * 256);
+    let mut n = 0;
+    let mut idx = 0;
+    while idx < 3 {
+        let p = kem_sample_cbd(&kem_prf(&sigma, n));
+        n = n + 1;
+        let mut t = 0;
+        while t < 256 {
+            s_hat[idx * 256 + t] = p[t];
+            t = t + 1;
+        }
+        kem_ntt(&mut s_hat, idx * 256);
+        idx = idx + 1;
+    }
+    idx = 0;
+    while idx < 3 {
+        let p = kem_sample_cbd(&kem_prf(&sigma, n));
+        n = n + 1;
+        let mut t = 0;
+        while t < 256 {
+            e_hat[idx * 256 + t] = p[t];
+            t = t + 1;
+        }
+        kem_ntt(&mut e_hat, idx * 256);
+        idx = idx + 1;
+    }
+    // t_hat = A_hat (*) s_hat + e_hat
+    let mut t_hat = zeros_i32(3 * 256);
+    let mut prod = zeros_i32(256);
+    i = 0;
+    while i < 3 {
+        let mut acc = zeros_i32(256);
+        let mut j = 0;
+        while j < 3 {
+            kem_mul_ntts(&mut prod, 0, &a_hat, (i * 3 + j) * 256, &s_hat, j * 256);
+            let acc_copy = acc;
+            acc = zeros_i32(256);
+            kem_poly_add(&mut acc, 0, &acc_copy, 0, &prod, 0);
+            j = j + 1;
+        }
+        kem_poly_add(&mut t_hat, i * 256, &acc, 0, &e_hat, i * 256);
+        i = i + 1;
+    }
+    let mut ek: Vec<u8> = Vec::new();
+    kem_byte_encode(&mut ek, &t_hat, 3, 12);
+    append_bytes(&mut ek, &rho);
+    let mut dk_pke: Vec<u8> = Vec::new();
+    kem_byte_encode(&mut dk_pke, &s_hat, 3, 12);
+    return (ek, dk_pke);
+}
+
+// K-PKE.Encrypt (FIPS 203 Algorithm 14).
+fn kem_pke_encrypt(ek: &[u8], m: &[u8], r: &[u8]) -> Vec<u8> {
+    let ek_owned = slice_bytes(ek, 0, 1184);
+    let r_owned = slice_bytes(r, 0, 32);
+    let t_hat = kem_byte_decode(&ek_owned, 0, 3, 12);
+    let rho = slice_bytes(&ek_owned, 1152, 32);
+    // A_T_hat[i][j] = SampleNTT(rho, i, j) (= A_hat[j][i]).
+    let mut at_hat = zeros_i32(9 * 256);
+    let mut i = 0;
+    while i < 3 {
+        let mut j = 0;
+        while j < 3 {
+            let p = kem_sample_ntt(&rho, i, j);
+            let mut t = 0;
+            while t < 256 {
+                at_hat[(i * 3 + j) * 256 + t] = p[t];
+                t = t + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let mut y_hat = zeros_i32(3 * 256);
+    let mut n = 0;
+    let mut idx = 0;
+    while idx < 3 {
+        let p = kem_sample_cbd(&kem_prf(&r_owned, n));
+        n = n + 1;
+        let mut t = 0;
+        while t < 256 {
+            y_hat[idx * 256 + t] = p[t];
+            t = t + 1;
+        }
+        kem_ntt(&mut y_hat, idx * 256);
+        idx = idx + 1;
+    }
+    let mut e1 = zeros_i32(3 * 256);
+    idx = 0;
+    while idx < 3 {
+        let p = kem_sample_cbd(&kem_prf(&r_owned, n));
+        n = n + 1;
+        let mut t = 0;
+        while t < 256 {
+            e1[idx * 256 + t] = p[t];
+            t = t + 1;
+        }
+        idx = idx + 1;
+    }
+    let e2 = kem_sample_cbd(&kem_prf(&r_owned, n));
+    // u = INTT(A_T_hat (*) y_hat) + e1
+    let mut u = zeros_i32(3 * 256);
+    let mut prod = zeros_i32(256);
+    i = 0;
+    while i < 3 {
+        let mut acc = zeros_i32(256);
+        let mut j = 0;
+        while j < 3 {
+            kem_mul_ntts(&mut prod, 0, &at_hat, (i * 3 + j) * 256, &y_hat, j * 256);
+            let acc_copy = acc;
+            acc = zeros_i32(256);
+            kem_poly_add(&mut acc, 0, &acc_copy, 0, &prod, 0);
+            j = j + 1;
+        }
+        kem_intt(&mut acc, 0);
+        kem_poly_add(&mut u, i * 256, &acc, 0, &e1, i * 256);
+        i = i + 1;
+    }
+    // v = INTT(t_hat (*) y_hat) + e2 + mu
+    let mut acc = zeros_i32(256);
+    let mut j = 0;
+    while j < 3 {
+        kem_mul_ntts(&mut prod, 0, &t_hat, j * 256, &y_hat, j * 256);
+        let acc_copy = acc;
+        acc = zeros_i32(256);
+        kem_poly_add(&mut acc, 0, &acc_copy, 0, &prod, 0);
+        j = j + 1;
+    }
+    kem_intt(&mut acc, 0);
+    let mu_bits = kem_byte_decode(m, 0, 1, 1);
+    let mut v = zeros_i32(256);
+    let mut t = 0;
+    while t < 256 {
+        let mu = kem_decompress(mu_bits[t], 1);
+        v[t] = kem_add(kem_add(acc[t], e2[t]), mu);
+        t = t + 1;
+    }
+    // c = ByteEncode10(Compress10(u)) || ByteEncode4(Compress4(v))
+    let mut u_c = zeros_i32(3 * 256);
+    t = 0;
+    while t < 3 * 256 {
+        u_c[t] = kem_compress(u[t], 10);
+        t = t + 1;
+    }
+    let mut v_c = zeros_i32(256);
+    t = 0;
+    while t < 256 {
+        v_c[t] = kem_compress(v[t], 4);
+        t = t + 1;
+    }
+    let mut c: Vec<u8> = Vec::new();
+    kem_byte_encode(&mut c, &u_c, 3, 10);
+    kem_byte_encode(&mut c, &v_c, 1, 4);
+    return c;
+}
+
+// K-PKE.Decrypt (FIPS 203 Algorithm 15).
+fn kem_pke_decrypt(dk_pke: &[u8], c: &[u8]) -> Vec<u8> {
+    let c_owned = slice_bytes(c, 0, 1088);
+    let u_d = kem_byte_decode(&c_owned, 0, 3, 10);
+    let v_d = kem_byte_decode(&c_owned, 960, 1, 4);
+    let mut u = zeros_i32(3 * 256);
+    let mut t = 0;
+    while t < 3 * 256 {
+        u[t] = kem_decompress(u_d[t], 10);
+        t = t + 1;
+    }
+    let s_hat = kem_byte_decode(dk_pke, 0, 3, 12);
+    let mut acc = zeros_i32(256);
+    let mut prod = zeros_i32(256);
+    let mut j = 0;
+    while j < 3 {
+        kem_ntt(&mut u, j * 256);
+        kem_mul_ntts(&mut prod, 0, &s_hat, j * 256, &u, j * 256);
+        let acc_copy = acc;
+        acc = zeros_i32(256);
+        kem_poly_add(&mut acc, 0, &acc_copy, 0, &prod, 0);
+        j = j + 1;
+    }
+    kem_intt(&mut acc, 0);
+    let mut w_c = zeros_i32(256);
+    t = 0;
+    while t < 256 {
+        let v = kem_decompress(v_d[t], 4);
+        w_c[t] = kem_compress(kem_sub(v, acc[t]), 1);
+        t = t + 1;
+    }
+    let mut m: Vec<u8> = Vec::new();
+    kem_byte_encode(&mut m, &w_c, 1, 1);
+    return m;
+}
+
+// ML-KEM.KeyGen_internal (FIPS 203 Algorithm 16): (ek, dk).
+pub fn ml_kem768_keygen_seeded(d: &[u8], z: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if d.len() != 32 || z.len() != 32 {
+        return Err(String::from("invalid seed length"));
+    }
+    let (ek, dk_pke) = kem_pke_keygen(d);
+    let h = sha3_256(&ek);
+    let ek_copy = slice_bytes(&ek, 0, 1184);
+    let mut dk: Vec<u8> = Vec::new();
+    append_bytes(&mut dk, &dk_pke);
+    append_bytes(&mut dk, &ek);
+    append_bytes(&mut dk, &h);
+    append_bytes(&mut dk, z);
+    return Ok((ek_copy, dk));
+}
+
+pub fn ml_kem768_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
+    let dz = random_bytes(64)?;
+    let d = slice_bytes(&dz, 0, 32);
+    let z = slice_bytes(&dz, 32, 32);
+    return ml_kem768_keygen_seeded(&d, &z);
+}
+
+// ML-KEM.Encaps_internal (FIPS 203 Algorithm 17): (K, c).
+// Includes the §7.2 modulus check on ek.
+pub fn ml_kem768_encapsulate_seeded(ek: &[u8], m: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if ek.len() != 1184 {
+        return Err(String::from("invalid encapsulation key length"));
+    }
+    if m.len() != 32 {
+        return Err(String::from("invalid seed length"));
+    }
+    // Modulus check: re-encoding the decoded t_hat must give
+    // back the same bytes (every coefficient < q).
+    let ek_owned = slice_bytes(ek, 0, 1184);
+    let t_hat = kem_byte_decode(&ek_owned, 0, 3, 12);
+    let mut reencoded: Vec<u8> = Vec::new();
+    kem_byte_encode(&mut reencoded, &t_hat, 3, 12);
+    let ek_head = slice_bytes(&ek_owned, 0, 1152);
+    if !ct_equal(&reencoded, &ek_head) {
+        return Err(String::from("invalid encapsulation key"));
+    }
+    let h = sha3_256(&ek_owned);
+    let m_owned = slice_bytes(m, 0, 32);
+    let g = sha3_512(&concat2(&m_owned, &h));
+    let k = slice_bytes(&g, 0, 32);
+    let r = slice_bytes(&g, 32, 32);
+    let c = kem_pke_encrypt(&ek_owned, &m_owned, &r);
+    return Ok((k, c));
+}
+
+pub fn ml_kem768_encapsulate(ek: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if ek.len() != 1184 {
+        return Err(String::from("invalid encapsulation key length"));
+    }
+    let m = random_bytes(32)?;
+    return ml_kem768_encapsulate_seeded(ek, &m);
+}
+
+// ML-KEM.Decaps_internal (FIPS 203 Algorithm 18). Implicit
+// rejection: a tampered ciphertext yields J(z || c), selected
+// with an arithmetic mask over all 32 bytes after an
+// accumulating comparison over all 1088 ciphertext bytes; no
+// branch depends on the comparison result.
+pub fn ml_kem768_decapsulate(dk: &[u8], c: &[u8]) -> Result<Vec<u8>, String> {
+    if dk.len() != 2400 {
+        return Err(String::from("invalid decapsulation key length"));
+    }
+    if c.len() != 1088 {
+        return Err(String::from("invalid ciphertext length"));
+    }
+    let dk_owned = slice_bytes(dk, 0, 2400);
+    let c_owned = slice_bytes(c, 0, 1088);
+    let dk_pke = slice_bytes(&dk_owned, 0, 1152);
+    let ek = slice_bytes(&dk_owned, 1152, 1184);
+    let h = slice_bytes(&dk_owned, 2336, 32);
+    let z = slice_bytes(&dk_owned, 2368, 32);
+    let h_check = sha3_256(&ek);
+    if !ct_equal(&h_check, &h) {
+        return Err(String::from("invalid decapsulation key"));
+    }
+    let m_prime = kem_pke_decrypt(&dk_pke, &c_owned);
+    let g = sha3_512(&concat2(&m_prime, &h));
+    let k_prime = slice_bytes(&g, 0, 32);
+    let r_prime = slice_bytes(&g, 32, 32);
+    let c_prime = kem_pke_encrypt(&ek, &m_prime, &r_prime);
+    let k_bar = sponge(136, 31, &concat2(&z, &c_owned), 32);
+    // diff = 0 iff c == c_prime; mask = 0 if equal, -1 (all
+    // ones) otherwise, computed without a branch:
+    //   eq = 1 - ((diff | -diff) >> 63)   (1 if diff == 0)
+    //   mask = eq - 1                      (0 if equal, -1 else)
+    let mut diff = 0;
+    let mut i = 0;
+    while i < 1088 {
+        diff = diff | ((c_owned[i] as i32) ^ (c_prime[i] as i32));
+        i = i + 1;
+    }
+    let eq = 1 - ((diff | (0 - diff)) >> 63);
+    let mask = eq - 1;
+    let mut out: Vec<u8> = Vec::new();
+    i = 0;
+    while i < 32 {
+        let a = k_prime[i] as i32;
+        let b = k_bar[i] as i32;
+        out.push(((a & !mask) | (b & mask)) as u8);
+        i = i + 1;
+    }
+    return Ok(out);
+}
+
+// ---- ML-DSA-65 (FIPS 204, v4.4) ----
+//
+// q=8380417, k=6, l=5, eta=4, tau=49, beta=196,
+// gamma1=2^19, gamma2=(q-1)/32=261888, omega=55, c_tilde 48
+// bytes, d=13. Sizes: pk 1952, sk 4032, sig 3309.
+// Coefficients are stored reduced into [0, q) in flat Vec<i32>
+// buffers (stride 256 per polynomial); centered values are
+// derived branch-free where the value is secret (norms,
+// packing). Products use i64 (q^2 overflows i32).
+
+fn dsa_mod(x: i32) -> i32 {
+    let r = x % 8380417;
+    return r + (r >> 63) * 8380417;
+}
+
+fn dsa_add(a: i32, b: i32) -> i32 {
+    let t = a + b - 8380417;
+    return t + (t >> 63) * 8380417;
+}
+
+fn dsa_sub(a: i32, b: i32) -> i32 {
+    let t = a - b;
+    return t + (t >> 63) * 8380417;
+}
+
+fn dsa_mul(a: i32, b: i32) -> i32 {
+    let p = (a as i64) * (b as i64);
+    return (p % 8380417) as i32;
+}
+
+// Centered representative in (-q/2, q/2], branch-free.
+fn dsa_centered(x: i32) -> i32 {
+    let mask = (4190208 - x) >> 63;
+    return x - mask * 8380417;
+}
+
+fn dsa_abs(x: i32) -> i32 {
+    let s = 0 - (x >> 63);
+    return (x ^ s) - s;
+}
+
+fn dsa_bitrev8(x: i32) -> i32 {
+    let mut r = 0;
+    let mut i = 0;
+    while i < 8 {
+        r = (r << 1) | ((x >> i) & 1);
+        i = i + 1;
+    }
+    return r;
+}
+
+// 1753^e mod q (1753 is a primitive 512th root of unity).
+fn dsa_zeta_pow(e: i32) -> i32 {
+    let mut r = 1;
+    let mut i = 0;
+    while i < e {
+        r = dsa_mul(r, 1753);
+        i = i + 1;
+    }
+    return r;
+}
+
+// FIPS 204 Algorithm 41 (NTT), in place at offset `off`.
+fn dsa_ntt(v: &mut Vec<i32>, off: i32) {
+    let mut m = 0;
+    let mut len = 128;
+    while len >= 1 {
+        let mut start = 0;
+        while start < 256 {
+            m = m + 1;
+            let zeta = dsa_zeta_pow(dsa_bitrev8(m));
+            let mut j = start;
+            while j < start + len {
+                let t = dsa_mul(zeta, v[off + j + len]);
+                v[off + j + len] = dsa_sub(v[off + j], t);
+                v[off + j] = dsa_add(v[off + j], t);
+                j = j + 1;
+            }
+            start = start + 2 * len;
+        }
+        len = len / 2;
+    }
+}
+
+// FIPS 204 Algorithm 42 (inverse NTT); final scale is
+// 256^-1 mod q = 8347681.
+fn dsa_intt(v: &mut Vec<i32>, off: i32) {
+    let mut m = 256;
+    let mut len = 1;
+    while len < 256 {
+        let mut start = 0;
+        while start < 256 {
+            m = m - 1;
+            let zeta = dsa_sub(0, dsa_zeta_pow(dsa_bitrev8(m)));
+            let mut j = start;
+            while j < start + len {
+                let t = v[off + j];
+                v[off + j] = dsa_add(t, v[off + j + len]);
+                v[off + j + len] = dsa_mul(zeta, dsa_sub(t, v[off + j + len]));
+                j = j + 1;
+            }
+            start = start + 2 * len;
+        }
+        len = len * 2;
+    }
+    let mut i = 0;
+    while i < 256 {
+        v[off + i] = dsa_mul(v[off + i], 8347681);
+        i = i + 1;
+    }
+}
+
+fn dsa_poly_add(out: &mut Vec<i32>, ooff: i32, a: &Vec<i32>, aoff: i32, b: &Vec<i32>, boff: i32) {
+    let mut i = 0;
+    while i < 256 {
+        out[ooff + i] = dsa_add(a[aoff + i], b[boff + i]);
+        i = i + 1;
+    }
+}
+
+fn dsa_poly_sub(out: &mut Vec<i32>, ooff: i32, a: &Vec<i32>, aoff: i32, b: &Vec<i32>, boff: i32) {
+    let mut i = 0;
+    while i < 256 {
+        out[ooff + i] = dsa_sub(a[aoff + i], b[boff + i]);
+        i = i + 1;
+    }
+}
+
+// Pointwise product in NTT form. `out` must not alias inputs.
+fn dsa_mul_ntt(out: &mut Vec<i32>, ooff: i32, a: &Vec<i32>, aoff: i32, b: &Vec<i32>, boff: i32) {
+    let mut i = 0;
+    while i < 256 {
+        out[ooff + i] = dsa_mul(a[aoff + i], b[boff + i]);
+        i = i + 1;
+    }
+}
+
+// Matrix-vector product in NTT form: out (rows polys) =
+// A (rows x cols, flat) (*) v (cols polys), all NTT form.
+fn dsa_matvec(
+    out: &mut Vec<i32>,
+    a: &Vec<i32>,
+    v: &Vec<i32>,
+    rows: i32,
+    cols: i32,
+) {
+    let mut prod = zeros_i32(256);
+    let mut i = 0;
+    while i < rows {
+        let mut acc = zeros_i32(256);
+        let mut j = 0;
+        while j < cols {
+            dsa_mul_ntt(&mut prod, 0, a, (i * cols + j) * 256, v, j * 256);
+            let acc_copy = acc;
+            acc = zeros_i32(256);
+            dsa_poly_add(&mut acc, 0, &acc_copy, 0, &prod, 0);
+            j = j + 1;
+        }
+        let mut t = 0;
+        while t < 256 {
+            out[i * 256 + t] = acc[t];
+            t = t + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn dsa_ntt_vec(v: &mut Vec<i32>, count: i32) {
+    let mut i = 0;
+    while i < count {
+        dsa_ntt(v, i * 256);
+        i = i + 1;
+    }
+}
+
+fn dsa_intt_vec(v: &mut Vec<i32>, count: i32) {
+    let mut i = 0;
+    while i < count {
+        dsa_intt(v, i * 256);
+        i = i + 1;
+    }
+}
+
+// Generic LSB-first bit packing of pre-transformed stored
+// values (`bits` per coefficient, count polynomials).
+fn dsa_bit_pack(out: &mut Vec<u8>, vals: &Vec<i32>, count: i32, bits: i32) {
+    let mut acc: i64 = 0;
+    let mut acc_bits = 0;
+    let mut idx = 0;
+    while idx < count * 256 {
+        acc = acc | ((vals[idx] as i64) << acc_bits);
+        acc_bits = acc_bits + bits;
+        while acc_bits >= 8 {
+            out.push(((acc & 255) as i32) as u8);
+            acc = acc >> 8;
+            acc_bits = acc_bits - 8;
+        }
+        idx = idx + 1;
+    }
+    if (count * 256 * bits) % 8 != 0 {
+        out.push(((acc & 255) as i32) as u8);
+    }
+}
+
+fn dsa_bit_unpack(data: &[u8], off: i32, count: i32, bits: i32) -> Vec<i32> {
+    let mut out = zeros_i32(count * 256);
+    let mask: i64 = ((1 << bits) - 1) as i64;
+    let mut acc: i64 = 0;
+    let mut acc_bits = 0;
+    let mut byte_pos = 0;
+    let mut idx = 0;
+    while idx < count * 256 {
+        while acc_bits < bits {
+            acc = acc | ((data[off + byte_pos] as i64) << acc_bits);
+            byte_pos = byte_pos + 1;
+            acc_bits = acc_bits + 8;
+        }
+        out[idx] = (acc & mask) as i32;
+        acc = acc >> bits;
+        acc_bits = acc_bits - bits;
+        idx = idx + 1;
+    }
+    return out;
+}
+
+// ExpandA (FIPS 204 Algorithm 32): A[i][j] in NTT form from
+// RejNTTPoly(rho || j || i). rho is public; rejection is
+// variable-time on public data.
+fn dsa_expand_a(rho: &[u8]) -> Vec<i32> {
+    let rho_owned = slice_bytes(rho, 0, 32);
+    let mut a = zeros_i32(30 * 256);
+    let mut i = 0;
+    while i < 6 {
+        let mut j = 0;
+        while j < 5 {
+            let mut seed: Vec<u8> = Vec::new();
+            append_bytes(&mut seed, &rho_owned);
+            seed.push(j as u8);
+            seed.push(i as u8);
+            let mut k = keccak_new(168);
+            keccak_absorb(&mut k, &seed, 31);
+            let mut coeff = 0;
+            while coeff < 256 {
+                let chunk = keccak_squeeze(&mut k, 3);
+                let t = (chunk[0] as i32) + 256 * (chunk[1] as i32) + 65536 * ((chunk[2] as i32) & 127);
+                if t < 8380417 {
+                    a[(i * 5 + j) * 256 + coeff] = t;
+                    coeff = coeff + 1;
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return a;
+}
+
+// RejBoundedPoly for eta=4 (FIPS 204 Algorithm 31):
+// SHAKE256(seed || nonce_le16); nibbles (low first) below 9
+// give coefficient 4 - nibble.
+fn dsa_rej_bounded(seed: &[u8], nonce: i32) -> Vec<i32> {
+    let mut input: Vec<u8> = Vec::new();
+    append_bytes(&mut input, seed);
+    input.push((nonce & 255) as u8);
+    input.push(((nonce >> 8) & 255) as u8);
+    let mut k = keccak_new(136);
+    keccak_absorb(&mut k, &input, 31);
+    let mut out = zeros_i32(256);
+    let mut coeff = 0;
+    while coeff < 256 {
+        let chunk = keccak_squeeze(&mut k, 1);
+        let b = chunk[0] as i32;
+        let z0 = b & 15;
+        let z1 = b >> 4;
+        if z0 < 9 {
+            out[coeff] = dsa_mod(4 - z0);
+            coeff = coeff + 1;
+        }
+        if z1 < 9 && coeff < 256 {
+            out[coeff] = dsa_mod(4 - z1);
+            coeff = coeff + 1;
+        }
+    }
+    return out;
+}
+
+// ExpandS (Algorithm 33): s1 (5 polys, nonces 0..4) then
+// s2 (6 polys, nonces 5..10), returned as one flat buffer
+// of 11 polys. Coefficients in [0, q) form.
+fn dsa_expand_s(rho_prime: &[u8]) -> Vec<i32> {
+    let seed = slice_bytes(rho_prime, 0, 64);
+    let mut out = zeros_i32(11 * 256);
+    let mut idx = 0;
+    while idx < 11 {
+        let p = dsa_rej_bounded(&seed, idx);
+        let mut t = 0;
+        while t < 256 {
+            out[idx * 256 + t] = p[t];
+            t = t + 1;
+        }
+        idx = idx + 1;
+    }
+    return out;
+}
+
+// ExpandMask (Algorithm 34): y (5 polys) for nonce base
+// kappa; each poly SHAKE256(rho_pp || (kappa+i)_le16, 640),
+// 20-bit stored values, coefficient gamma1 - stored.
+fn dsa_expand_mask(rho_pp: &[u8], kappa: i32) -> Vec<i32> {
+    let seed = slice_bytes(rho_pp, 0, 64);
+    let mut out = zeros_i32(5 * 256);
+    let mut i = 0;
+    while i < 5 {
+        let mut input: Vec<u8> = Vec::new();
+        append_bytes(&mut input, &seed);
+        let nonce = kappa + i;
+        input.push((nonce & 255) as u8);
+        input.push(((nonce >> 8) & 255) as u8);
+        let bytes = sponge(136, 31, &input, 640);
+        let stored = dsa_bit_unpack(&bytes, 0, 1, 20);
+        let mut t = 0;
+        while t < 256 {
+            out[i * 256 + t] = dsa_mod(524288 - stored[t]);
+            t = t + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// SampleInBall (Algorithm 29): tau=49 coefficients +-1.
+fn dsa_sample_in_ball(c_tilde: &[u8]) -> Vec<i32> {
+    let seed = slice_bytes(c_tilde, 0, 48);
+    let mut k = keccak_new(136);
+    keccak_absorb(&mut k, &seed, 31);
+    let signs = keccak_squeeze(&mut k, 8);
+    let mut c = zeros_i32(256);
+    let mut i = 256 - 49;
+    while i < 256 {
+        let mut j = 256;
+        while j > i {
+            let chunk = keccak_squeeze(&mut k, 1);
+            j = chunk[0] as i32;
+        }
+        c[i] = c[j];
+        let sign_idx = i - (256 - 49);
+        let bit = ((signs[sign_idx / 8] as i32) >> (sign_idx % 8)) & 1;
+        c[j] = dsa_mod(1 - 2 * bit);
+        i = i + 1;
+    }
+    return c;
+}
+
+// Power2Round (Algorithm 35) for one coefficient in [0, q):
+// returns (r1, r0 centered) packed as r1 * 16384 + (r0 + 8192)
+// is avoided; two helpers instead.
+fn dsa_power2_r0(r: i32) -> i32 {
+    let t = r % 8192;
+    let mask = (4096 - t) >> 63;
+    return t - mask * 8192;
+}
+
+fn dsa_power2_r1(r: i32) -> i32 {
+    return (r - dsa_power2_r0(r)) / 8192;
+}
+
+// Decompose (Algorithm 36), alpha = 2*gamma2 = 523776.
+// r0_raw is r mod alpha centered into (-alpha/2, alpha/2];
+// when r - r0_raw == q - 1 (the top half of the last block),
+// r1 wraps to 0 and r0 is decremented by 1.
+fn dsa_decompose_r0_raw(r: i32) -> i32 {
+    let t = r % 523776;
+    let mask = (261888 - t) >> 63;
+    return t - mask * 523776;
+}
+
+fn dsa_decompose_eq(r: i32) -> i32 {
+    let diff = r - dsa_decompose_r0_raw(r) - 8380416;
+    return 1 - ((diff | (0 - diff)) >> 63);
+}
+
+fn dsa_decompose_r0(r: i32) -> i32 {
+    return dsa_decompose_r0_raw(r) - dsa_decompose_eq(r);
+}
+
+fn dsa_decompose_r1(r: i32) -> i32 {
+    let r0 = dsa_decompose_r0_raw(r);
+    let eq = dsa_decompose_eq(r);
+    // (r - r0) / alpha, zeroed when the q-1 case fired.
+    return ((r - r0) / 523776) * (1 - eq);
+}
+
+fn dsa_high_bits(r: i32) -> i32 {
+    return dsa_decompose_r1(r);
+}
+
+fn dsa_low_bits(r: i32) -> i32 {
+    return dsa_decompose_r0(r);
+}
+
+// MakeHint (Algorithm 39): 1 iff HighBits(r) != HighBits(r+z).
+fn dsa_make_hint(z: i32, r: i32) -> i32 {
+    let r1 = dsa_high_bits(r);
+    let v1 = dsa_high_bits(dsa_add(r, z));
+    let diff = r1 - v1;
+    return (diff | (0 - diff)) >> 63;
+}
+
+// UseHint (Algorithm 40).
+fn dsa_use_hint(h: i32, r: i32) -> i32 {
+    let r1 = dsa_decompose_r1(r);
+    let r0 = dsa_decompose_r0(r);
+    if h == 0 {
+        return r1;
+    }
+    if r0 > 0 {
+        return (r1 + 1) % 16;
+    }
+    return (r1 + 15) % 16;
+}
+
+// Infinity norm of centered coefficients; returns 1 if any
+// |coeff| >= bound. Accumulates over all coefficients (the
+// caller branches on the result — signing rejection — but the
+// scan itself has no early exit).
+fn dsa_norm_ge(v: &Vec<i32>, count: i32, bound: i32) -> i32 {
+    let mut bad = 0;
+    let mut i = 0;
+    while i < count * 256 {
+        let a = dsa_abs(dsa_centered(v[i]));
+        bad = bad | ((bound - 1 - a) >> 63);
+        i = i + 1;
+    }
+    return bad;
+}
+
+// Pack w1 (6 polys, 4 bits each) for the challenge hash.
+fn dsa_pack_w1(w1: &Vec<i32>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    dsa_bit_pack(&mut out, w1, 6, 4);
+    return out;
+}
+
+fn dsa_high_bits_vec(w: &Vec<i32>, count: i32) -> Vec<i32> {
+    let mut out = zeros_i32(count * 256);
+    let mut i = 0;
+    while i < count * 256 {
+        out[i] = dsa_high_bits(w[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ML-DSA.KeyGen_internal (FIPS 204 Algorithm 6): (pk, sk).
+pub fn ml_dsa65_keygen_seeded(zeta: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if zeta.len() != 32 {
+        return Err(String::from("invalid seed length"));
+    }
+    let mut input: Vec<u8> = Vec::new();
+    append_bytes(&mut input, zeta);
+    input.push(6);
+    input.push(5);
+    let seed_bytes = sponge(136, 31, &input, 128);
+    let rho = slice_bytes(&seed_bytes, 0, 32);
+    let rho_prime = slice_bytes(&seed_bytes, 32, 64);
+    let kk = slice_bytes(&seed_bytes, 96, 32);
+    let a_hat = dsa_expand_a(&rho);
+    let s = dsa_expand_s(&rho_prime);
+    // s1 = s[0..5], s2 = s[5..11]
+    let mut s1_hat = zeros_i32(5 * 256);
+    let mut t = 0;
+    while t < 5 * 256 {
+        s1_hat[t] = s[t];
+        t = t + 1;
+    }
+    dsa_ntt_vec(&mut s1_hat, 5);
+    let mut t_vec = zeros_i32(6 * 256);
+    dsa_matvec(&mut t_vec, &a_hat, &s1_hat, 6, 5);
+    dsa_intt_vec(&mut t_vec, 6);
+    t = 0;
+    while t < 6 * 256 {
+        t_vec[t] = dsa_add(t_vec[t], s[5 * 256 + t]);
+        t = t + 1;
+    }
+    let mut t1 = zeros_i32(6 * 256);
+    let mut t0_stored = zeros_i32(6 * 256);
+    t = 0;
+    while t < 6 * 256 {
+        t1[t] = dsa_power2_r1(t_vec[t]);
+        t0_stored[t] = 4096 - dsa_power2_r0(t_vec[t]);
+        t = t + 1;
+    }
+    let mut pk: Vec<u8> = Vec::new();
+    append_bytes(&mut pk, &rho);
+    dsa_bit_pack(&mut pk, &t1, 6, 10);
+    let tr = sponge(136, 31, &pk, 64);
+    // sk = rho || K || tr || pack(s1) || pack(s2) || pack(t0)
+    let mut s_stored = zeros_i32(11 * 256);
+    t = 0;
+    while t < 11 * 256 {
+        s_stored[t] = 4 - dsa_centered(s[t]);
+        t = t + 1;
+    }
+    let mut sk: Vec<u8> = Vec::new();
+    append_bytes(&mut sk, &rho);
+    append_bytes(&mut sk, &kk);
+    append_bytes(&mut sk, &tr);
+    let s1_stored = slice_i32(&s_stored, 0, 5 * 256);
+    dsa_bit_pack(&mut sk, &s1_stored, 5, 4);
+    let s2_stored = slice_i32(&s_stored, 5 * 256, 6 * 256);
+    dsa_bit_pack(&mut sk, &s2_stored, 6, 4);
+    dsa_bit_pack(&mut sk, &t0_stored, 6, 13);
+    return Ok((pk, sk));
+}
+
+fn slice_i32(src: &Vec<i32>, off: i32, len: i32) -> Vec<i32> {
+    let mut out = zeros_i32(len);
+    let mut i = 0;
+    while i < len {
+        out[i] = src[off + i];
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn ml_dsa65_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
+    let zeta = random_bytes(32)?;
+    return ml_dsa65_keygen_seeded(&zeta);
+}
+
+// Unpack sk into (rho, K, tr, s1, s2, t0) with s1/s2/t0 as
+// flat [0, q) coefficient buffers. Caller checked length.
+fn dsa_unpack_sk(sk: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<i32>, Vec<i32>, Vec<i32>) {
+    let sk_owned = slice_bytes(sk, 0, 4032);
+    let rho = slice_bytes(&sk_owned, 0, 32);
+    let kk = slice_bytes(&sk_owned, 32, 32);
+    let tr = slice_bytes(&sk_owned, 64, 64);
+    let s1_stored = dsa_bit_unpack(&sk_owned, 128, 5, 4);
+    let s2_stored = dsa_bit_unpack(&sk_owned, 768, 6, 4);
+    let t0_stored = dsa_bit_unpack(&sk_owned, 1536, 6, 13);
+    let mut s1 = zeros_i32(5 * 256);
+    let mut t = 0;
+    while t < 5 * 256 {
+        s1[t] = dsa_mod(4 - s1_stored[t]);
+        t = t + 1;
+    }
+    let mut s2 = zeros_i32(6 * 256);
+    t = 0;
+    while t < 6 * 256 {
+        s2[t] = dsa_mod(4 - s2_stored[t]);
+        t = t + 1;
+    }
+    let mut t0 = zeros_i32(6 * 256);
+    t = 0;
+    while t < 6 * 256 {
+        t0[t] = dsa_mod(4096 - t0_stored[t]);
+        t = t + 1;
+    }
+    return (rho, kk, tr, s1, s2, t0);
+}
+
+// ML-DSA.Sign_internal (FIPS 204 Algorithm 7) on a formatted
+// message M'. The rejection loop iteration count is variable
+// (see the constant-time contract, docs/design/V4.4.md §6).
+pub fn ml_dsa65_sign_internal(sk: &[u8], m_prime: &[u8], rnd: &[u8]) -> Result<Vec<u8>, String> {
+    if sk.len() != 4032 {
+        return Err(String::from("invalid signing key length"));
+    }
+    if rnd.len() != 32 {
+        return Err(String::from("invalid randomness length"));
+    }
+    let m_len = m_prime.len();
+    let m_owned = slice_bytes(m_prime, 0, m_len);
+    let rnd_owned = slice_bytes(rnd, 0, 32);
+    let (rho, kk, tr, s1, s2, t0) = dsa_unpack_sk(sk);
+    let mut s1_hat = s1;
+    dsa_ntt_vec(&mut s1_hat, 5);
+    let mut s2_hat = s2;
+    dsa_ntt_vec(&mut s2_hat, 6);
+    let mut t0_hat = t0;
+    dsa_ntt_vec(&mut t0_hat, 6);
+    let a_hat = dsa_expand_a(&rho);
+    let mu = sponge(136, 31, &concat2(&tr, &m_owned), 64);
+    let mut rho_pp_input: Vec<u8> = Vec::new();
+    append_bytes(&mut rho_pp_input, &kk);
+    append_bytes(&mut rho_pp_input, &rnd_owned);
+    append_bytes(&mut rho_pp_input, &mu);
+    let rho_pp = sponge(136, 31, &rho_pp_input, 64);
+    let mut kappa = 0;
+    let mut sig: Vec<u8> = Vec::new();
+    let mut done = 0;
+    while done == 0 {
+        let y = dsa_expand_mask(&rho_pp, kappa);
+        kappa = kappa + 5;
+        let mut y_hat = zeros_i32(5 * 256);
+        let mut t = 0;
+        while t < 5 * 256 {
+            y_hat[t] = y[t];
+            t = t + 1;
+        }
+        dsa_ntt_vec(&mut y_hat, 5);
+        let mut w = zeros_i32(6 * 256);
+        dsa_matvec(&mut w, &a_hat, &y_hat, 6, 5);
+        dsa_intt_vec(&mut w, 6);
+        let w1 = dsa_high_bits_vec(&w, 6);
+        let c_tilde = sponge(136, 31, &concat2(&mu, &dsa_pack_w1(&w1)), 48);
+        let c = dsa_sample_in_ball(&c_tilde);
+        let mut c_hat = c;
+        dsa_ntt(&mut c_hat, 0);
+        // cs1 = INTT(c_hat (*) s1_hat), cs2, ct0 likewise
+        let mut cs1 = zeros_i32(5 * 256);
+        let mut i = 0;
+        while i < 5 {
+            dsa_mul_ntt(&mut cs1, i * 256, &c_hat, 0, &s1_hat, i * 256);
+            i = i + 1;
+        }
+        dsa_intt_vec(&mut cs1, 5);
+        let mut cs2 = zeros_i32(6 * 256);
+        i = 0;
+        while i < 6 {
+            dsa_mul_ntt(&mut cs2, i * 256, &c_hat, 0, &s2_hat, i * 256);
+            i = i + 1;
+        }
+        dsa_intt_vec(&mut cs2, 6);
+        let mut ct0 = zeros_i32(6 * 256);
+        i = 0;
+        while i < 6 {
+            dsa_mul_ntt(&mut ct0, i * 256, &c_hat, 0, &t0_hat, i * 256);
+            i = i + 1;
+        }
+        dsa_intt_vec(&mut ct0, 6);
+        // z = y + cs1; r = w - cs2; r0 = LowBits(r)
+        let mut z = zeros_i32(5 * 256);
+        t = 0;
+        while t < 5 * 256 {
+            z[t] = dsa_add(y[t], cs1[t]);
+            t = t + 1;
+        }
+        let mut r_vec = zeros_i32(6 * 256);
+        t = 0;
+        while t < 6 * 256 {
+            r_vec[t] = dsa_sub(w[t], cs2[t]);
+            t = t + 1;
+        }
+        let mut r0 = zeros_i32(6 * 256);
+        t = 0;
+        while t < 6 * 256 {
+            // LowBits as centered value, stored mod q for the
+            // norm scan (centered() recovers it).
+            r0[t] = dsa_mod(dsa_low_bits(r_vec[t]));
+            t = t + 1;
+        }
+        if dsa_norm_ge(&z, 5, 524288 - 196) == 0 && dsa_norm_ge(&r0, 6, 261888 - 196) == 0 {
+            // h = MakeHint(-ct0, r + ct0); reject if
+            // ||ct0|| >= gamma2 or hint weight > omega.
+            let mut hint = zeros_i32(6 * 256);
+            let mut hint_ones = 0;
+            t = 0;
+            while t < 6 * 256 {
+                let neg_ct0 = dsa_sub(0, ct0[t]);
+                let r_plus = dsa_add(r_vec[t], ct0[t]);
+                hint[t] = dsa_make_hint(neg_ct0, r_plus);
+                hint_ones = hint_ones + hint[t];
+                t = t + 1;
+            }
+            if dsa_norm_ge(&ct0, 6, 261888) == 0 && hint_ones <= 55 {
+                // sig = c_tilde || pack(z) || pack(hint)
+                let mut z_stored = zeros_i32(5 * 256);
+                t = 0;
+                while t < 5 * 256 {
+                    z_stored[t] = 524288 - dsa_centered(z[t]);
+                    t = t + 1;
+                }
+                append_bytes(&mut sig, &c_tilde);
+                dsa_bit_pack(&mut sig, &z_stored, 5, 20);
+                // Hint packing: 55 index bytes + 6 cumulative
+                // counts.
+                let mut hint_bytes = zeros_i32(61);
+                let mut pos = 0;
+                i = 0;
+                while i < 6 {
+                    let mut j = 0;
+                    while j < 256 {
+                        if hint[i * 256 + j] == 1 {
+                            hint_bytes[pos] = j;
+                            pos = pos + 1;
+                        }
+                        j = j + 1;
+                    }
+                    hint_bytes[55 + i] = pos;
+                    i = i + 1;
+                }
+                t = 0;
+                while t < 61 {
+                    sig.push(hint_bytes[t] as u8);
+                    t = t + 1;
+                }
+                done = 1;
+            }
+        }
+    }
+    return Ok(sig);
+}
+
+fn dsa_format_message(msg: &[u8], ctx: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(0);
+    out.push(ctx.len() as u8);
+    append_bytes(&mut out, ctx);
+    append_bytes(&mut out, msg);
+    return out;
+}
+
+// ML-DSA.Sign (FIPS 204 Algorithm 2), hedged.
+pub fn ml_dsa65_sign(sk: &[u8], msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>, String> {
+    if ctx.len() > 255 {
+        return Err(String::from("invalid context length"));
+    }
+    let m_prime = dsa_format_message(msg, ctx);
+    let rnd = random_bytes(32)?;
+    return ml_dsa65_sign_internal(sk, &m_prime, &rnd);
+}
+
+// ML-DSA.Sign deterministic variant (rnd = 0^32).
+pub fn ml_dsa65_sign_deterministic(sk: &[u8], msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>, String> {
+    if ctx.len() > 255 {
+        return Err(String::from("invalid context length"));
+    }
+    let m_prime = dsa_format_message(msg, ctx);
+    let mut rnd: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 32 {
+        rnd.push(0);
+        i = i + 1;
+    }
+    return ml_dsa65_sign_internal(sk, &m_prime, &rnd);
+}
+
+// ML-DSA.Verify_internal (FIPS 204 Algorithm 8). Returns
+// false for any malformed input.
+pub fn ml_dsa65_verify_internal(pk: &[u8], m_prime: &[u8], sig: &[u8]) -> bool {
+    if pk.len() != 1952 || sig.len() != 3309 {
+        return false;
+    }
+    let pk_owned = slice_bytes(pk, 0, 1952);
+    let sig_owned = slice_bytes(sig, 0, 3309);
+    let m_len = m_prime.len();
+    let m_owned = slice_bytes(m_prime, 0, m_len);
+    let rho = slice_bytes(&pk_owned, 0, 32);
+    let t1 = dsa_bit_unpack(&pk_owned, 32, 6, 10);
+    let c_tilde = slice_bytes(&sig_owned, 0, 48);
+    let z_stored = dsa_bit_unpack(&sig_owned, 48, 5, 20);
+    let mut z = zeros_i32(5 * 256);
+    let mut t = 0;
+    while t < 5 * 256 {
+        z[t] = dsa_mod(524288 - z_stored[t]);
+        t = t + 1;
+    }
+    // Hint unpack with structure validation.
+    let mut hint = zeros_i32(6 * 256);
+    let mut start = 0;
+    let mut i = 0;
+    let mut hint_ok = 1;
+    while i < 6 {
+        let end = sig_owned[3248 + 55 + i] as i32;
+        if end < start || end > 55 {
+            hint_ok = 0;
+        } else {
+            let mut prev = 0 - 1;
+            let mut p = start;
+            while p < end {
+                let idx = sig_owned[3248 + p] as i32;
+                if idx <= prev {
+                    hint_ok = 0;
+                }
+                prev = idx;
+                hint[i * 256 + idx] = 1;
+                p = p + 1;
+            }
+            start = end;
+        }
+        i = i + 1;
+    }
+    let mut p = start;
+    while p < 55 {
+        if sig_owned[3248 + p] != 0 {
+            hint_ok = 0;
+        }
+        p = p + 1;
+    }
+    if hint_ok == 0 {
+        return false;
+    }
+    if dsa_norm_ge(&z, 5, 524288 - 196) != 0 {
+        return false;
+    }
+    let a_hat = dsa_expand_a(&rho);
+    let tr = sponge(136, 31, &pk_owned, 64);
+    let mu = sponge(136, 31, &concat2(&tr, &m_owned), 64);
+    let c = dsa_sample_in_ball(&c_tilde);
+    let mut c_hat = c;
+    dsa_ntt(&mut c_hat, 0);
+    let mut z_hat = z;
+    dsa_ntt_vec(&mut z_hat, 5);
+    let mut az = zeros_i32(6 * 256);
+    dsa_matvec(&mut az, &a_hat, &z_hat, 6, 5);
+    // ct1 = c_hat (*) NTT(t1 << d)
+    let mut t1_scaled = zeros_i32(6 * 256);
+    t = 0;
+    while t < 6 * 256 {
+        t1_scaled[t] = t1[t] << 13;
+        t = t + 1;
+    }
+    dsa_ntt_vec(&mut t1_scaled, 6);
+    let mut w_prime = zeros_i32(6 * 256);
+    i = 0;
+    while i < 6 {
+        let mut prod = zeros_i32(256);
+        dsa_mul_ntt(&mut prod, 0, &c_hat, 0, &t1_scaled, i * 256);
+        dsa_poly_sub(&mut w_prime, i * 256, &az, i * 256, &prod, 0);
+        i = i + 1;
+    }
+    dsa_intt_vec(&mut w_prime, 6);
+    let mut w1_prime = zeros_i32(6 * 256);
+    t = 0;
+    while t < 6 * 256 {
+        w1_prime[t] = dsa_use_hint(hint[t], w_prime[t]);
+        t = t + 1;
+    }
+    let c_tilde_prime = sponge(136, 31, &concat2(&mu, &dsa_pack_w1(&w1_prime)), 48);
+    return ct_equal(&c_tilde, &c_tilde_prime);
+}
+
+// ML-DSA.Verify (FIPS 204 Algorithm 3).
+pub fn ml_dsa65_verify(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
+    if ctx.len() > 255 {
+        return false;
+    }
+    let m_prime = dsa_format_message(msg, ctx);
+    return ml_dsa65_verify_internal(pk, &m_prime, sig);
+}
+
+// ---- Hybrid X25519 + ML-KEM-768 (v4.4, design §7) ----
+//
+// Layout follows the IETF TLS hybrid design for
+// X25519MLKEM768: ML-KEM share first, then X25519; combined
+// secret = K_mlkem || K_x25519 (64 bytes of input keying
+// material for a TLS 1.3 key schedule). This is the combiner
+// API only; packages/tls does not negotiate it yet.
+
+pub fn hybrid_x25519_mlkem768_client_keygen_seeded(
+    d: &[u8],
+    z: &[u8],
+    x_scalar: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let x_len = x_scalar.len();
+    let x_owned = slice_bytes(x_scalar, 0, x_len);
+    let pair = ml_kem768_keygen_seeded(d, z)?;
+    let (ek, dk) = pair;
+    let x_pub = x25519_base(&x_owned)?;
+    let mut client_share: Vec<u8> = Vec::new();
+    append_bytes(&mut client_share, &ek);
+    append_bytes(&mut client_share, &x_pub);
+    let mut client_state: Vec<u8> = Vec::new();
+    append_bytes(&mut client_state, &dk);
+    append_bytes(&mut client_state, &x_owned);
+    return Ok((client_share, client_state));
+}
+
+pub fn hybrid_x25519_mlkem768_client_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
+    let seed = random_bytes(96)?;
+    let d = slice_bytes(&seed, 0, 32);
+    let z = slice_bytes(&seed, 32, 32);
+    let x_scalar = slice_bytes(&seed, 64, 32);
+    return hybrid_x25519_mlkem768_client_keygen_seeded(&d, &z, &x_scalar);
+}
+
+pub fn hybrid_x25519_mlkem768_server_encapsulate_seeded(
+    client_share: &[u8],
+    m: &[u8],
+    x_scalar: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if client_share.len() != 1216 {
+        return Err(String::from("invalid client share length"));
+    }
+    let share_owned = slice_bytes(client_share, 0, 1216);
+    let x_len = x_scalar.len();
+    let x_owned = slice_bytes(x_scalar, 0, x_len);
+    let ek = slice_bytes(&share_owned, 0, 1184);
+    let client_x_pub = slice_bytes(&share_owned, 1184, 32);
+    let pair = ml_kem768_encapsulate_seeded(&ek, m)?;
+    let (k_mlkem, c) = pair;
+    let x_pub = x25519_base(&x_owned)?;
+    let k_x = x25519(&x_owned, &client_x_pub)?;
+    let mut server_share: Vec<u8> = Vec::new();
+    append_bytes(&mut server_share, &c);
+    append_bytes(&mut server_share, &x_pub);
+    let mut combined: Vec<u8> = Vec::new();
+    append_bytes(&mut combined, &k_mlkem);
+    append_bytes(&mut combined, &k_x);
+    return Ok((server_share, combined));
+}
+
+pub fn hybrid_x25519_mlkem768_server_encapsulate(
+    client_share: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if client_share.len() != 1216 {
+        return Err(String::from("invalid client share length"));
+    }
+    let seed = random_bytes(64)?;
+    let m = slice_bytes(&seed, 0, 32);
+    let x_scalar = slice_bytes(&seed, 32, 32);
+    return hybrid_x25519_mlkem768_server_encapsulate_seeded(client_share, &m, &x_scalar);
+}
+
+pub fn hybrid_x25519_mlkem768_client_decapsulate(
+    client_state: &[u8],
+    server_share: &[u8],
+) -> Result<Vec<u8>, String> {
+    if client_state.len() != 2432 {
+        return Err(String::from("invalid client state length"));
+    }
+    if server_share.len() != 1120 {
+        return Err(String::from("invalid server share length"));
+    }
+    let state_owned = slice_bytes(client_state, 0, 2432);
+    let share_owned = slice_bytes(server_share, 0, 1120);
+    let dk = slice_bytes(&state_owned, 0, 2400);
+    let x_scalar = slice_bytes(&state_owned, 2400, 32);
+    let c = slice_bytes(&share_owned, 0, 1088);
+    let server_x_pub = slice_bytes(&share_owned, 1088, 32);
+    let k_mlkem = ml_kem768_decapsulate(&dk, &c)?;
+    let k_x = x25519(&x_scalar, &server_x_pub)?;
+    let mut combined: Vec<u8> = Vec::new();
+    append_bytes(&mut combined, &k_mlkem);
+    append_bytes(&mut combined, &k_x);
+    return Ok(combined);
 }

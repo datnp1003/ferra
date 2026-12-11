@@ -159,8 +159,9 @@ fn main() -> i32 {
         expected.push_str("# Format version 1. It records the exact resolved dependency graph\n");
         expected.push_str("# (name, version, and source path) for reproducible builds.\n");
         expected.push_str("\nversion = 1\n");
-        expected.push_str("\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\nsource = \"path+.\"\n");
-        expected.push_str("\n[[package]]\nname = \"text-utils\"\nversion = \"0.1.0\"\nsource = \"path+../text-utils\"\n");
+        // v4.3.1: enabled features are recorded (default here).
+        expected.push_str("\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\nsource = \"path+.\"\nfeatures = \"default\"\n");
+        expected.push_str("\n[[package]]\nname = \"text-utils\"\nversion = \"0.1.0\"\nsource = \"path+../text-utils\"\nfeatures = \"default\"\n");
         ok6 = text == expected;
         if !ok6 {
             println!("got lockfile:\n{}", text);
@@ -623,6 +624,31 @@ fn main() -> i32 {
         ok32 = ok32 && !v32b.0 && v32b.1.contains("checksum in the lockfile is '0000000000000000'");
     }
     if report(ok32, "lockfile-checksum") { passed += 1; } else { failed += 1; }
+
+
+    // 33. features-resolution (v4.3.1): optional dep absent by
+    // default (its path need not exist), present via the root
+    // feature; unknown root feature errors; --all-features and
+    // --no-default-features selections.
+    let t33 = format!("{}/t33", base);
+    t_pkg(&format!("{}/lib", t33), "lib", "0.1.0", true, "[dependencies]\ntls = { path = \"../tls\", optional = true }\n[features]\ndefault = [\"base\"]\nbase = []\ntls = [\"dep:tls\"]\n");
+    t_pkg(&format!("{}/tls", t33), "tls", "0.1.0", true, "");
+    t_pkg(&format!("{}/app", t33), "app", "0.1.0", false, "[dependencies]\nlib = { path = \"../lib\" }\n[features]\nsecure = [\"lib/tls\"]\n");
+    let g33a = t_resolve(&format!("{}/app/ferra.toml", t33), &format!("{}/app", t33));
+    let mut ok33 = resolve_graph_ok(&g33a) && resolve_graph_count(&g33a) == 2;
+    ok33 = ok33 && resolve_graph_pkg_norm(&g33a, 0) == "lib" && resolve_graph_pkg_features(&g33a, 0) == "base,default";
+    ok33 = ok33 && resolve_graph_pkg_disabled(&g33a, 0) == "tls";
+    let g33b = resolve_resolve_features(&format!("{}/app/ferra.toml", t33), &format!("{}/app", t33), "", "2.0.0", "", 0, "", 0, "secure", 0, 0);
+    ok33 = ok33 && resolve_graph_ok(&g33b) && resolve_graph_count(&g33b) == 3;
+    ok33 = ok33 && resolve_graph_pkg_norm(&g33b, 0) == "tls" && resolve_graph_pkg_features(&g33b, 1) == "base,default,tls";
+    ok33 = ok33 && resolve_graph_pkg_features(&g33b, 2) == "default,secure";
+    let g33c = resolve_resolve_features(&format!("{}/app/ferra.toml", t33), &format!("{}/app", t33), "", "2.0.0", "", 0, "", 0, "nope", 0, 0);
+    ok33 = ok33 && !resolve_graph_ok(&g33c) && resolve_graph_err(&g33c).contains("does not declare feature 'nope'");
+    let g33d = resolve_resolve_features(&format!("{}/app/ferra.toml", t33), &format!("{}/app", t33), "", "2.0.0", "", 0, "", 0, "", 1, 0);
+    ok33 = ok33 && resolve_graph_ok(&g33d) && resolve_graph_pkg_features(&g33d, 1) == "";
+    let g33e = resolve_resolve_features(&format!("{}/app/ferra.toml", t33), &format!("{}/app", t33), "", "2.0.0", "", 0, "", 0, "", 0, 1);
+    ok33 = ok33 && resolve_graph_ok(&g33e) && resolve_graph_count(&g33e) == 3 && resolve_graph_pkg_features(&g33e, 2) == "default,secure";
+    if report(ok33, "features-resolution") { passed += 1; } else { failed += 1; }
 
     println!("{} passed, {} failed", passed, failed);
     if failed > 0 {

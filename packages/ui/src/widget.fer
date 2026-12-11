@@ -1,0 +1,982 @@
+// widget — the Ui arena: widgets, layout, drawing, events
+// (docs/design/V4.3.md §5, §7).
+//
+// Vec<struct> does not exist in Ferra, so the widget tree is a
+// flat arena of parallel primitive Vecs with i32 node ids — the
+// packages/json precedent. Coordinates are parent-relative (a
+// window's children are relative to its body origin, below the
+// title bar). Drawing is depth-first, later siblings over
+// earlier ones (window z-order); hit-testing is the exact
+// reverse. Invisible subtrees are neither drawn nor hit.
+//
+// Kinds: 0 container, 1 label, 2 button, 3 text input, 4 window,
+// 5 menu, 6 menu item, 7 list, 8 list item, 9 scroll view,
+// 10 panel (a container that paints theme.taskbar_bg — the
+// desktop shell's taskbar/dock).
+// Per-kind `states`: button bit 0 = pressed; window bit 0 =
+// close requested, bit 1 = focused; menu = highlighted item
+// index (-1 none); list = selected item index (-1 none); scroll
+// view = scroll y in pixels; container = layout mode (0 none,
+// 1 row, 2 column) with aux1 = gap, aux2 = pad | (align << 16).
+// Label/button aux1 = text scale (default 1). Menu/list item
+// aux2 = item index.
+
+pub const TITLE_H: i32 = 28;
+
+pub const TASKBAR_H: i32 = 40;
+
+pub const MENU_ROW_H: i32 = 20;
+
+pub const LIST_ROW_H: i32 = 18;
+
+pub const INPUT_H: i32 = 24;
+
+pub struct Ui {
+    kinds: Vec<i32>,
+    xs: Vec<i32>,
+    ys: Vec<i32>,
+    ws: Vec<i32>,
+    hs: Vec<i32>,
+    texts: Vec<String>,
+    states: Vec<i32>,
+    aux1: Vec<i32>,
+    aux2: Vec<i32>,
+    visible: Vec<i32>,
+    parents: Vec<i32>,
+    first: Vec<i32>,
+    next: Vec<i32>,
+    focus: i32,
+    focus_win: i32,
+    pressed: i32,
+    drag: i32,
+    drag_dx: i32,
+    drag_dy: i32,
+}
+
+pub fn ui_new() -> Ui {
+    // Annotated locals: Vec::new() in a struct literal defaults
+    // to Vec<i32> and fails codegen for Vec<String> fields.
+    let kinds: Vec<i32> = Vec::new();
+    let xs: Vec<i32> = Vec::new();
+    let ys: Vec<i32> = Vec::new();
+    let ws: Vec<i32> = Vec::new();
+    let hs: Vec<i32> = Vec::new();
+    let texts: Vec<String> = Vec::new();
+    let states: Vec<i32> = Vec::new();
+    let aux1: Vec<i32> = Vec::new();
+    let aux2: Vec<i32> = Vec::new();
+    let visible: Vec<i32> = Vec::new();
+    let parents: Vec<i32> = Vec::new();
+    let first: Vec<i32> = Vec::new();
+    let next: Vec<i32> = Vec::new();
+    return Ui {
+        kinds: kinds,
+        xs: xs,
+        ys: ys,
+        ws: ws,
+        hs: hs,
+        texts: texts,
+        states: states,
+        aux1: aux1,
+        aux2: aux2,
+        visible: visible,
+        parents: parents,
+        first: first,
+        next: next,
+        focus: 0 - 1,
+        focus_win: 0 - 1,
+        pressed: 0 - 1,
+        drag: 0 - 1,
+        drag_dx: 0,
+        drag_dy: 0,
+    };
+}
+
+// Push helpers: pushing directly to a Vec field of a struct
+// (`ui.kinds.push(x)`) does not persist in Ferra v4.2 — the Vec
+// header update is lost, and a later push segfaults (probed
+// 2026-12-11; this is why packages/json passes arena columns as
+// &mut Vec parameters). Routing the push through a &mut Vec
+// parameter works, so every arena push goes through these.
+fn ui_push_i32(v: &mut Vec<i32>, x: i32) {
+    v.push(x);
+}
+
+fn ui_push_string(v: &mut Vec<String>, x: String) {
+    v.push(x);
+}
+
+// Append a node as the last child of parent (-1 = top level).
+fn ui_add_node(
+    ui: &mut Ui,
+    parent: i32,
+    kind: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text: &str,
+) -> i32 {
+    let id = ui.kinds.len();
+    ui_push_i32(&mut ui.kinds, kind);
+    ui_push_i32(&mut ui.xs, x);
+    ui_push_i32(&mut ui.ys, y);
+    ui_push_i32(&mut ui.ws, w);
+    ui_push_i32(&mut ui.hs, h);
+    ui_push_string(&mut ui.texts, String::from(text));
+    ui_push_i32(&mut ui.states, 0);
+    ui_push_i32(&mut ui.aux1, 0);
+    ui_push_i32(&mut ui.aux2, 0);
+    ui_push_i32(&mut ui.visible, 1);
+    ui_push_i32(&mut ui.parents, parent);
+    ui_push_i32(&mut ui.first, 0 - 1);
+    ui_push_i32(&mut ui.next, 0 - 1);
+    if parent >= 0 {
+        if ui.first[parent] < 0 {
+            ui.first[parent] = id;
+        } else {
+            let mut last = ui.first[parent];
+            while ui.next[last] >= 0 {
+                last = ui.next[last];
+            }
+            ui.next[last] = id;
+        }
+    }
+    return id;
+}
+
+pub fn ui_add_container(ui: &mut Ui, parent: i32, x: i32, y: i32, w: i32, h: i32) -> i32 {
+    return ui_add_node(&mut *ui, parent, 0, x, y, w, h, "");
+}
+
+pub fn ui_add_label(ui: &mut Ui, parent: i32, x: i32, y: i32, text: &str) -> i32 {
+    let id = ui_add_node(&mut *ui, parent, 1, x, y, text_width(text, 1), text_height(1), text);
+    ui.aux1[id] = 1;
+    return id;
+}
+
+pub fn ui_add_button(
+    ui: &mut Ui,
+    parent: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text: &str,
+) -> i32 {
+    let id = ui_add_node(&mut *ui, parent, 2, x, y, w, h, text);
+    ui.aux1[id] = 1;
+    return id;
+}
+
+pub fn ui_add_text_input(ui: &mut Ui, parent: i32, x: i32, y: i32, w: i32, text: &str) -> i32 {
+    return ui_add_node(&mut *ui, parent, 3, x, y, w, INPUT_H, text);
+}
+
+// A window; children are positioned relative to the body origin
+// (below the title bar). Parent -1 = top level; the desktop
+// shell parents windows to its root container.
+pub fn ui_add_window(
+    ui: &mut Ui,
+    parent: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    title: &str,
+) -> i32 {
+    return ui_add_node(&mut *ui, parent, 4, x, y, w, h, title);
+}
+
+pub fn ui_add_menu(ui: &mut Ui, parent: i32, x: i32, y: i32, w: i32) -> i32 {
+    let id = ui_add_node(&mut *ui, parent, 5, x, y, w, 0, "");
+    ui.states[id] = 0 - 1;
+    return id;
+}
+
+pub fn ui_add_menu_item(ui: &mut Ui, menu: i32, text: &str) -> i32 {
+    let idx = ui_child_count(&mut *ui, menu);
+    let w = ui.ws[menu];
+    let id = ui_add_node(&mut *ui, menu, 6, 0, idx * MENU_ROW_H, w, MENU_ROW_H, text);
+    ui.aux2[id] = idx;
+    ui.hs[menu] = (idx + 1) * MENU_ROW_H;
+    return id;
+}
+
+pub fn ui_add_list(ui: &mut Ui, parent: i32, x: i32, y: i32, w: i32, h: i32) -> i32 {
+    let id = ui_add_node(&mut *ui, parent, 7, x, y, w, h, "");
+    ui.states[id] = 0 - 1;
+    return id;
+}
+
+pub fn ui_add_list_item(ui: &mut Ui, list: i32, text: &str) -> i32 {
+    let idx = ui_child_count(&mut *ui, list);
+    let w = ui.ws[list];
+    let id = ui_add_node(&mut *ui, list, 8, 0, idx * LIST_ROW_H, w, LIST_ROW_H, text);
+    ui.aux2[id] = idx;
+    return id;
+}
+
+pub fn ui_add_scroll_view(ui: &mut Ui, parent: i32, x: i32, y: i32, w: i32, h: i32) -> i32 {
+    return ui_add_node(&mut *ui, parent, 9, x, y, w, h, "");
+}
+
+// A panel: like a container, but paints theme.taskbar_bg and a
+// border (the desktop shell's taskbar/dock, so the chrome paints
+// in z-order instead of under windows).
+pub fn ui_add_panel(ui: &mut Ui, parent: i32, x: i32, y: i32, w: i32, h: i32) -> i32 {
+    return ui_add_node(&mut *ui, parent, 10, x, y, w, h, "");
+}
+
+// NOTE on &Ui vs &mut Ui: Ferra has no reborrow — a &mut Ui
+// cannot be passed where &Ui is expected (free function, method,
+// or &*ui all miscompile; probed 2026-12-11). Readers take &Ui,
+// writers take &mut Ui, and writers never call readers: the
+// _mut helpers below duplicate the reader versions for writer
+// contexts (the packages/json precedent).
+
+fn ui_child_count(ui: &mut Ui, node: i32) -> i32 {
+    let mut n = 0;
+    let mut c = ui.first[node];
+    while c >= 0 {
+        n += 1;
+        c = ui.next[c];
+    }
+    return n;
+}
+
+// Children of a node, in sibling (paint) order.
+fn ui_children(ui: &Ui, node: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut c = ui.first[node];
+    while c >= 0 {
+        out.push(c);
+        c = ui.next[c];
+    }
+    return out;
+}
+
+fn ui_children_mut(ui: &mut Ui, node: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut c = ui.first[node];
+    while c >= 0 {
+        out.push(c);
+        c = ui.next[c];
+    }
+    return out;
+}
+
+pub fn ui_set_text(ui: &mut Ui, node: i32, text: &str) {
+    ui.texts[node] = String::from(text);
+    if ui.kinds[node] == 1 {
+        let scale = ui.aux1[node];
+        ui.ws[node] = text_width(text, scale);
+        ui.hs[node] = text_height(scale);
+    }
+}
+
+pub fn ui_text(ui: &Ui, node: i32) -> String {
+    return ui.texts[node].clone();
+}
+
+// Text scale for labels and buttons (other kinds ignore it;
+// window titles and taskbar text are fixed at scale 2).
+pub fn ui_set_text_scale(ui: &mut Ui, node: i32, scale: i32) {
+    if scale < 1 {
+        return;
+    }
+    if ui.kinds[node] == 1 || ui.kinds[node] == 2 {
+        ui.aux1[node] = scale;
+        if ui.kinds[node] == 1 {
+            let t = ui.texts[node].clone();
+            ui.ws[node] = text_width(&t, scale);
+            ui.hs[node] = text_height(scale);
+        }
+    }
+}
+
+pub fn ui_set_visible(ui: &mut Ui, node: i32, visible: bool) {
+    if visible {
+        ui.visible[node] = 1;
+    } else {
+        ui.visible[node] = 0;
+    }
+}
+
+pub fn ui_visible(ui: &Ui, node: i32) -> bool {
+    return ui.visible[node] == 1;
+}
+
+pub fn ui_move(ui: &mut Ui, node: i32, x: i32, y: i32) {
+    ui.xs[node] = x;
+    ui.ys[node] = y;
+}
+
+// Move a node to the end of its sibling list (painted last,
+// hit-tested first). Top-level nodes have no sibling list; their
+// order is creation order and cannot be raised.
+pub fn ui_raise(ui: &mut Ui, node: i32) {
+    let parent = ui.parents[node];
+    if parent < 0 {
+        return;
+    }
+    if ui.first[parent] == node && ui.next[node] < 0 {
+        return;
+    }
+    // Unlink.
+    if ui.first[parent] == node {
+        ui.first[parent] = ui.next[node];
+    } else {
+        let mut prev = ui.first[parent];
+        while prev >= 0 && ui.next[prev] != node {
+            prev = ui.next[prev];
+        }
+        if prev < 0 {
+            return;
+        }
+        ui.next[prev] = ui.next[node];
+    }
+    ui.next[node] = 0 - 1;
+    // Append.
+    if ui.first[parent] < 0 {
+        ui.first[parent] = node;
+    } else {
+        let mut last = ui.first[parent];
+        while ui.next[last] >= 0 {
+            last = ui.next[last];
+        }
+        ui.next[last] = node;
+    }
+}
+
+// Absolute (screen) position of a node's top-left, as drawn:
+// parent-relative coords summed up the chain, with window title
+// bars and scroll offsets applied.
+pub fn ui_abs_x(ui: &Ui, node: i32) -> i32 {
+    let mut x = ui.xs[node];
+    let mut p = ui.parents[node];
+    while p >= 0 {
+        x += ui.xs[p];
+        p = ui.parents[p];
+    }
+    return x;
+}
+
+pub fn ui_abs_y(ui: &Ui, node: i32) -> i32 {
+    let mut y = ui.ys[node];
+    let mut p = ui.parents[node];
+    while p >= 0 {
+        y += ui.ys[p];
+        if ui.kinds[p] == 4 {
+            y += TITLE_H;
+        }
+        if ui.kinds[p] == 9 {
+            y -= ui.states[p];
+        }
+        p = ui.parents[p];
+    }
+    return y;
+}
+
+fn ui_abs_x_mut(ui: &mut Ui, node: i32) -> i32 {
+    let mut x = ui.xs[node];
+    let mut p = ui.parents[node];
+    while p >= 0 {
+        x += ui.xs[p];
+        p = ui.parents[p];
+    }
+    return x;
+}
+
+fn ui_abs_y_mut(ui: &mut Ui, node: i32) -> i32 {
+    let mut y = ui.ys[node];
+    let mut p = ui.parents[node];
+    while p >= 0 {
+        y += ui.ys[p];
+        if ui.kinds[p] == 4 {
+            y += TITLE_H;
+        }
+        if ui.kinds[p] == 9 {
+            y -= ui.states[p];
+        }
+        p = ui.parents[p];
+    }
+    return y;
+}
+
+// ---- layout (§5) ----
+
+pub fn ui_set_layout(ui: &mut Ui, node: i32, mode: i32, gap: i32, pad: i32) {
+    ui.states[node] = mode;
+    ui.aux1[node] = gap;
+    let align = ui.aux2[node] >> 16;
+    ui.aux2[node] = (pad & 65535) | (align << 16);
+}
+
+pub fn ui_set_align(ui: &mut Ui, node: i32, align: i32) {
+    let pad = ui.aux2[node] & 65535;
+    ui.aux2[node] = pad | (align << 16);
+}
+
+// Position the visible children of a container by its layout
+// mode: 1 row (left to right), 2 column (top to bottom), with
+// gap, padding, and cross-axis alignment (0 start, 1 center,
+// 2 end). Children keep their own sizes; no flex in v4.3.
+pub fn ui_layout(ui: &mut Ui, node: i32) {
+    let mode = ui.states[node];
+    if mode != 1 && mode != 2 {
+        return;
+    }
+    let gap = ui.aux1[node];
+    let pad = ui.aux2[node] & 65535;
+    let align = ui.aux2[node] >> 16;
+    let cw = ui.ws[node];
+    let ch = ui.hs[node];
+    let kids = ui_children_mut(&mut *ui, node);
+    let mut cursor = pad;
+    let mut i = 0;
+    while i < kids.len() {
+        let kid = kids[i];
+        i += 1;
+        if ui.visible[kid] == 0 {
+            continue;
+        }
+        if mode == 1 {
+            let inner = ch - 2 * pad - ui.hs[kid];
+            let mut off = 0;
+            if align == 1 {
+                off = inner / 2;
+            } else if align == 2 {
+                off = inner;
+            }
+            ui.xs[kid] = cursor;
+            ui.ys[kid] = pad + off;
+            cursor += ui.ws[kid] + gap;
+        } else {
+            let inner = cw - 2 * pad - ui.ws[kid];
+            let mut off = 0;
+            if align == 1 {
+                off = inner / 2;
+            } else if align == 2 {
+                off = inner;
+            }
+            ui.xs[kid] = pad + off;
+            ui.ys[kid] = cursor;
+            cursor += ui.hs[kid] + gap;
+        }
+    }
+}
+
+// Scroll a scroll view by dy pixels (clamped to the content).
+pub fn ui_scroll(ui: &mut Ui, node: i32, dy: i32) {
+    let content = ui_content_height_mut(&mut *ui, node);
+    let max_scroll = content - ui.hs[node];
+    let mut s = ui.states[node] + dy;
+    if s < 0 {
+        s = 0;
+    }
+    if max_scroll < 0 {
+        s = 0;
+    } else if s > max_scroll {
+        s = max_scroll;
+    }
+    ui.states[node] = s;
+}
+
+fn ui_content_height(ui: &Ui, node: i32) -> i32 {
+    let kids = ui_children(ui, node);
+    let mut bottom = 0;
+    let mut i = 0;
+    while i < kids.len() {
+        let kid = kids[i];
+        let b = ui.ys[kid] + ui.hs[kid];
+        if b > bottom {
+            bottom = b;
+        }
+        i += 1;
+    }
+    return bottom;
+}
+
+fn ui_content_height_mut(ui: &mut Ui, node: i32) -> i32 {
+    let kids = ui_children_mut(&mut *ui, node);
+    let mut bottom = 0;
+    let mut i = 0;
+    while i < kids.len() {
+        let kid = kids[i];
+        let b = ui.ys[kid] + ui.hs[kid];
+        if b > bottom {
+            bottom = b;
+        }
+        i += 1;
+    }
+    return bottom;
+}
+
+// ---- drawing ----
+
+pub fn ui_draw(ui: &Ui, fb: &mut Fb, font: &Font, theme: &Theme) {
+    let mut i = 0;
+    while i < ui.kinds.len() {
+        if ui.parents[i] < 0 {
+            ui_draw_node(ui, i, &mut *fb, font, theme, 0, 0);
+        }
+        i += 1;
+    }
+}
+
+// Intersect the framebuffer clip with a rect; returns the saved
+// clip as (cx, cy, cw, ch) packed for ui_restore_clip.
+fn ui_clip_to(fb: &mut Fb, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let saved = (fb.cx, fb.cy, fb.cw, fb.ch);
+    let mut x0 = x;
+    let mut y0 = y;
+    let mut x1 = x + w;
+    let mut y1 = y + h;
+    if x0 < fb.cx {
+        x0 = fb.cx;
+    }
+    if y0 < fb.cy {
+        y0 = fb.cy;
+    }
+    if x1 > fb.cx + fb.cw {
+        x1 = fb.cx + fb.cw;
+    }
+    if y1 > fb.cy + fb.ch {
+        y1 = fb.cy + fb.ch;
+    }
+    if x1 < x0 {
+        x1 = x0;
+    }
+    if y1 < y0 {
+        y1 = y0;
+    }
+    fb_set_clip(fb, x0, y0, x1 - x0, y1 - y0);
+    return saved;
+}
+
+fn ui_restore_clip(fb: &mut Fb, saved: (i32, i32, i32, i32)) {
+    let (cx, cy, cw, ch) = saved;
+    fb.cx = cx;
+    fb.cy = cy;
+    fb.cw = cw;
+    fb.ch = ch;
+}
+
+fn ui_draw_children(
+    ui: &Ui,
+    node: i32,
+    fb: &mut Fb,
+    font: &Font,
+    theme: &Theme,
+    ox: i32,
+    oy: i32,
+) {
+    let kids = ui_children(ui, node);
+    let mut i = 0;
+    while i < kids.len() {
+        ui_draw_node(ui, kids[i], &mut *fb, font, theme, ox, oy);
+        i += 1;
+    }
+}
+
+fn ui_draw_node(
+    ui: &Ui,
+    node: i32,
+    fb: &mut Fb,
+    font: &Font,
+    theme: &Theme,
+    ox: i32,
+    oy: i32,
+) {
+    if ui.visible[node] == 0 {
+        return;
+    }
+    let kind = ui.kinds[node];
+    let x = ox + ui.xs[node];
+    let y = oy + ui.ys[node];
+    let w = ui.ws[node];
+    let h = ui.hs[node];
+    let text = ui.texts[node].clone();
+    if kind == 0 {
+        // Container: transparent.
+        ui_draw_children(ui, node, &mut *fb, font, theme, x, y);
+    } else if kind == 10 {
+        // Panel: taskbar background + border, then children.
+        fb_fill_rect(&mut *fb, x, y, w, h, theme.taskbar_bg);
+        fb_rect(&mut *fb, x, y, w, h, theme.button_border);
+        ui_draw_children(ui, node, &mut *fb, font, theme, x, y);
+    } else if kind == 1 {
+        let scale = ui.aux1[node];
+        fb_text(&mut *fb, font, x, y, &text, theme.text_fg, scale);
+    } else if kind == 2 {
+        let scale = ui.aux1[node];
+        let mut bg = theme.button_bg;
+        if (ui.states[node] & 1) == 1 {
+            bg = theme.button_bg_pressed;
+        }
+        fb_fill_rect(&mut *fb, x, y, w, h, bg);
+        fb_rect(&mut *fb, x, y, w, h, theme.button_border);
+        let tw = text_width(&text, scale);
+        let th = text_height(scale);
+        let saved = ui_clip_to(&mut *fb, x + 1, y + 1, w - 2, h - 2);
+        fb_text(
+            &mut *fb,
+            font,
+            x + (w - tw) / 2,
+            y + (h - th) / 2,
+            &text,
+            theme.button_fg,
+            scale,
+        );
+        ui_restore_clip(&mut *fb, saved);
+    } else if kind == 3 {
+        fb_fill_rect(&mut *fb, x, y, w, h, theme.input_bg);
+        fb_rect(&mut *fb, x, y, w, h, theme.input_border);
+        let saved = ui_clip_to(&mut *fb, x + 1, y + 1, w - 2, h - 2);
+        fb_text(&mut *fb, font, x + 4, y + (h - 8) / 2, &text, theme.text_fg, 1);
+        if ui.focus == node {
+            let cx = x + 4 + text_width(&text, 1) + 1;
+            fb_fill_rect(&mut *fb, cx, y + 4, 1, h - 8, theme.accent);
+        }
+        ui_restore_clip(&mut *fb, saved);
+    } else if kind == 4 {
+        let focused = (ui.states[node] & 2) == 2;
+        let mut title_bg = theme.title_bg_unfocused;
+        let mut title_fg = theme.title_fg_unfocused;
+        if focused {
+            title_bg = theme.title_bg;
+            title_fg = theme.title_fg;
+        }
+        fb_fill_rect(&mut *fb, x, y, w, h, theme.window_bg);
+        fb_fill_rect(&mut *fb, x, y, w, TITLE_H, title_bg);
+        let saved = ui_clip_to(&mut *fb, x + 1, y + 1, w - 30, TITLE_H - 2);
+        fb_text(&mut *fb, font, x + 8, y + (TITLE_H - 16) / 2, &text, title_fg, 2);
+        ui_restore_clip(&mut *fb, saved);
+        // Close box: 18x18 at the title bar's right end.
+        let cbx = x + w - 24;
+        let cby = y + (TITLE_H - 18) / 2;
+        fb_rect(&mut *fb, cbx, cby, 18, 18, title_fg);
+        fb_text(&mut *fb, font, cbx + 1, cby + 1, "x", title_fg, 2);
+        fb_rect(&mut *fb, x, y, w, h, theme.button_border);
+        let saved2 = ui_clip_to(&mut *fb, x + 1, y + TITLE_H, w - 2, h - TITLE_H - 1);
+        ui_draw_children(ui, node, &mut *fb, font, theme, x, y + TITLE_H);
+        ui_restore_clip(&mut *fb, saved2);
+    } else if kind == 5 {
+        fb_fill_rect(&mut *fb, x, y, w, h, theme.menu_bg);
+        fb_rect(&mut *fb, x, y, w, h, theme.button_border);
+        ui_draw_children(ui, node, &mut *fb, font, theme, x, y);
+    } else if kind == 6 {
+        let parent = ui.parents[node];
+        let highlighted = parent >= 0 && ui.states[parent] == ui.aux2[node];
+        let mut fg = theme.menu_fg;
+        if highlighted {
+            fb_fill_rect(&mut *fb, x, y, w, h, theme.menu_highlight);
+            fg = theme.button_fg;
+        }
+        let saved = ui_clip_to(&mut *fb, x + 1, y + 1, w - 2, h - 2);
+        fb_text(&mut *fb, font, x + 8, y + (h - 8) / 2, &text, fg, 1);
+        ui_restore_clip(&mut *fb, saved);
+    } else if kind == 7 {
+        fb_fill_rect(&mut *fb, x, y, w, h, theme.list_bg);
+        fb_rect(&mut *fb, x, y, w, h, theme.input_border);
+        let saved = ui_clip_to(&mut *fb, x + 1, y + 1, w - 2, h - 2);
+        ui_draw_children(ui, node, &mut *fb, font, theme, x, y);
+        ui_restore_clip(&mut *fb, saved);
+    } else if kind == 8 {
+        let parent = ui.parents[node];
+        let selected = parent >= 0 && ui.states[parent] == ui.aux2[node];
+        let mut fg = theme.list_fg;
+        if selected {
+            fb_fill_rect(&mut *fb, x, y, w, h, theme.list_highlight);
+            fg = theme.button_fg;
+        }
+        let saved = ui_clip_to(&mut *fb, x + 1, y + 1, w - 2, h - 2);
+        fb_text(&mut *fb, font, x + 6, y + (h - 8) / 2, &text, fg, 1);
+        ui_restore_clip(&mut *fb, saved);
+    } else if kind == 9 {
+        fb_fill_rect(&mut *fb, x, y, w, h, theme.list_bg);
+        let saved = ui_clip_to(&mut *fb, x + 1, y + 1, w - 2, h - 2);
+        ui_draw_children(ui, node, &mut *fb, font, theme, x, y - ui.states[node]);
+        ui_restore_clip(&mut *fb, saved);
+        fb_rect(&mut *fb, x, y, w, h, theme.input_border);
+        // Scrollbar thumb when the content is taller than the view.
+        let content = ui_content_height(ui, node);
+        if content > h && h > 0 {
+            let track_x = x + w - 7;
+            fb_fill_rect(&mut *fb, track_x, y + 1, 6, h - 2, theme.window_bg);
+            let mut thumb_h = h * h / content;
+            if thumb_h < 12 {
+                thumb_h = 12;
+            }
+            if thumb_h > h - 2 {
+                thumb_h = h - 2;
+            }
+            let max_scroll = content - h;
+            let mut thumb_y = y + 1;
+            if max_scroll > 0 {
+                thumb_y = y + 1 + (h - 2 - thumb_h) * ui.states[node] / max_scroll;
+            }
+            fb_fill_rect(&mut *fb, track_x, thumb_y, 6, thumb_h, theme.accent);
+        }
+    }
+}
+
+// ---- events (§7.3) ----
+
+fn ui_in_rect(x: i32, y: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
+    return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+}
+
+// Deepest visible node containing (x, y), topmost first, or -1.
+// (ox, oy) is the parent content origin; the clip rect is what
+// ancestors (window body, scroll view, list) clip children to.
+fn ui_hit_node(
+    ui: &mut Ui,
+    node: i32,
+    x: i32,
+    y: i32,
+    ox: i32,
+    oy: i32,
+    clip_x: i32,
+    clip_y: i32,
+    clip_w: i32,
+    clip_h: i32,
+) -> i32 {
+    if ui.visible[node] == 0 {
+        return 0 - 1;
+    }
+    let kind = ui.kinds[node];
+    let nx = ox + ui.xs[node];
+    let ny = oy + ui.ys[node];
+    let nw = ui.ws[node];
+    let nh = ui.hs[node];
+    if !ui_in_rect(x, y, nx, ny, nw, nh) {
+        return 0 - 1;
+    }
+    if !ui_in_rect(x, y, clip_x, clip_y, clip_w, clip_h) {
+        return 0 - 1;
+    }
+    // Child origin + clip per kind.
+    let mut cox = nx;
+    let mut coy = ny;
+    let mut ccx = clip_x;
+    let mut ccy = clip_y;
+    let mut ccw = clip_w;
+    let mut cch = clip_h;
+    if kind == 4 {
+        coy = ny + TITLE_H;
+        ccx = nx + 1;
+        ccy = ny + TITLE_H;
+        ccw = nw - 2;
+        cch = nh - TITLE_H - 1;
+    } else if kind == 9 {
+        coy = ny - ui.states[node];
+        ccx = nx + 1;
+        ccy = ny + 1;
+        ccw = nw - 2;
+        cch = nh - 2;
+    } else if kind == 7 {
+        ccx = nx + 1;
+        ccy = ny + 1;
+        ccw = nw - 2;
+        cch = nh - 2;
+    }
+    // Intersect child clip with the incoming clip.
+    if ccx < clip_x {
+        ccw -= clip_x - ccx;
+        ccx = clip_x;
+    }
+    if ccy < clip_y {
+        cch -= clip_y - ccy;
+        ccy = clip_y;
+    }
+    if ccx + ccw > clip_x + clip_w {
+        ccw = clip_x + clip_w - ccx;
+    }
+    if ccy + cch > clip_y + clip_h {
+        cch = clip_y + clip_h - ccy;
+    }
+    let kids = ui_children_mut(&mut *ui, node);
+    let mut i = kids.len() - 1;
+    while i >= 0 {
+        let hit = ui_hit_node(&mut *ui, kids[i], x, y, cox, coy, ccx, ccy, ccw, cch);
+        if hit >= 0 {
+            return hit;
+        }
+        i -= 1;
+    }
+    return node;
+}
+
+fn ui_enclosing_window(ui: &mut Ui, node: i32) -> i32 {
+    let mut n = node;
+    while n >= 0 {
+        if ui.kinds[n] == 4 {
+            return n;
+        }
+        n = ui.parents[n];
+    }
+    return 0 - 1;
+}
+
+// Focus a window (focused title colours + raise), or clear the
+// focused window with win = -1.
+pub fn ui_focus_window(ui: &mut Ui, win: i32) {
+    if ui.focus_win >= 0 && ui.focus_win != win {
+        let old = ui.focus_win;
+        ui.states[old] = ui.states[old] & (0 - 3); // clear focused bit
+    }
+    ui.focus_win = win;
+    if win >= 0 {
+        ui.states[win] = ui.states[win] | 2;
+        ui_raise(&mut *ui, win);
+    }
+}
+
+// A click at absolute (x, y). Returns the node that consumed it
+// or -1 (empty space; focus cleared). See docs/design/V4.3.md
+// §7.3 for the per-kind effects.
+pub fn ui_click(ui: &mut Ui, x: i32, y: i32) -> i32 {
+    // Top-level nodes in reverse creation order.
+    let mut hit = 0 - 1;
+    let mut i = ui.kinds.len() - 1;
+    while i >= 0 && hit < 0 {
+        if ui.parents[i] < 0 {
+            hit = ui_hit_node(&mut *ui, i, x, y, 0, 0, 0 - 100000, 0 - 100000, 200000, 200000);
+        }
+        i -= 1;
+    }
+    // Unpress the previously pressed button.
+    if ui.pressed >= 0 && ui.pressed != hit {
+        let p = ui.pressed;
+        ui.states[p] = ui.states[p] & (0 - 2);
+        ui.pressed = 0 - 1;
+    }
+    if hit < 0 {
+        ui.focus = 0 - 1;
+        return 0 - 1;
+    }
+    let win = ui_enclosing_window(&mut *ui, hit);
+    if win >= 0 {
+        ui_focus_window(&mut *ui, win);
+    }
+    let kind = ui.kinds[hit];
+    if kind == 2 {
+        ui.states[hit] = ui.states[hit] | 1;
+        ui.pressed = hit;
+        ui.focus = hit;
+        return hit;
+    }
+    if kind == 3 {
+        ui.focus = hit;
+        return hit;
+    }
+    if kind == 8 {
+        let parent = ui.parents[hit];
+        if parent >= 0 {
+            ui.states[parent] = ui.aux2[hit];
+            ui.focus = parent;
+        }
+        return hit;
+    }
+    if kind == 6 {
+        let parent = ui.parents[hit];
+        if parent >= 0 {
+            ui.states[parent] = ui.aux2[hit];
+        }
+        return hit;
+    }
+    if kind == 4 {
+        let wx = ui_abs_x_mut(&mut *ui, hit);
+        let wy = ui_abs_y_mut(&mut *ui, hit);
+        let ww = ui.ws[hit];
+        let cbx = wx + ww - 24;
+        let cby = wy + (TITLE_H - 18) / 2;
+        if ui_in_rect(x, y, cbx, cby, 18, 18) {
+            ui.states[hit] = ui.states[hit] | 1; // close requested
+            return hit;
+        }
+        if y < wy + TITLE_H {
+            ui.drag = hit;
+            ui.drag_dx = x - wx;
+            ui.drag_dy = y - wy;
+        }
+        ui.focus = hit;
+        return hit;
+    }
+    return hit;
+}
+
+// Mouse move during a title-bar drag (started by ui_click).
+pub fn ui_drag(ui: &mut Ui, x: i32, y: i32) {
+    if ui.drag < 0 {
+        return;
+    }
+    let win = ui.drag;
+    let mut nx = x - ui.drag_dx;
+    let mut ny = y - ui.drag_dy;
+    // Keep the title bar reachable: at least 60 px on screen
+    // horizontally, never above the top. Parent-relative: the
+    // parent is assumed to be at the screen origin (the desktop
+    // root container is).
+    let min_x = 0 - ui.ws[win] + 60;
+    if nx < min_x {
+        nx = min_x;
+    }
+    if ny < 0 {
+        ny = 0;
+    }
+    ui.xs[win] = nx;
+    ui.ys[win] = ny;
+}
+
+// Mouse release: ends a drag, unpresses the pressed button.
+pub fn ui_release(ui: &mut Ui) {
+    ui.drag = 0 - 1;
+    if ui.pressed >= 0 {
+        let p = ui.pressed;
+        ui.states[p] = ui.states[p] & (0 - 2);
+        ui.pressed = 0 - 1;
+    }
+}
+
+fn ui_sub(s: &str, a: i32, b: i32) -> String {
+    let mut out = String::from("");
+    let mut i = a;
+    while i < b && i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// A character key to the focused node. Printable characters
+// append to a focused text input, Backspace (8) deletes the
+// last byte, Enter ('\n') returns the input's id with no text
+// change. Everything else returns -1.
+pub fn ui_key(ui: &mut Ui, c: char) -> i32 {
+    let focus = ui.focus;
+    if focus < 0 || ui.kinds[focus] != 3 {
+        return 0 - 1;
+    }
+    let code = c as i32;
+    if code == 10 {
+        return focus;
+    }
+    if code == 8 {
+        let t = ui.texts[focus].clone();
+        if t.len() > 0 {
+            ui.texts[focus] = ui_sub(&t, 0, t.len() - 1);
+        }
+        return 0 - 1;
+    }
+    if code >= 32 && code <= 126 {
+        // Clone/push/assign: pushing to a String inside a struct
+        // Vec field hits the same lost-header bug as Vec push.
+        let mut t = ui.texts[focus].clone();
+        t.push(c);
+        ui.texts[focus] = t;
+    }
+    return 0 - 1;
+}

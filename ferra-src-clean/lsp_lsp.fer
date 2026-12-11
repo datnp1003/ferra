@@ -575,7 +575,7 @@ fn lsp_check_document(trigger: &str, ov_paths: &Vec<String>, ov_texts: &Vec<Stri
     if manifest_path != "" {
         return lsp_check_project(trigger, &manifest_path, ov_paths, ov_texts);
     }
-    let prog = loader_load_program_with_overrides(format!("{}", trigger), ov_paths, ov_texts);
+    let prog = loader_load_program_with_overrides_tests(format!("{}", trigger), ov_paths, ov_texts);
     if !prog.ok {
         let m = format!("{}", prog.err_message);
         let f = format!("{}", prog.err_file);
@@ -678,12 +678,12 @@ fn lsp_check_project(trigger: &str, manifest_path: &str, ov_paths: &Vec<String>,
     }
     let spec_name = format!("{}", names[spec]);
     let spec_root = format!("{}", roots[spec]);
-    let r = driver_project_roots(&graph, &selected_norm, &spec_name, &spec_root, is_lib[spec]);
+    let r = driver_project_roots_tests(&graph, &selected_norm, &spec_name, &spec_root, is_lib[spec], 1, 1);
     if !r.ok {
         let e = format!("{}", r.err);
         return lsp_check_failed(&e, trigger, 1, 1);
     }
-    let prog = loader_load_project_with_overrides(&graph, &r.roots, &r.pkgs, &r.is_lib, &r.is_main, ov_paths, ov_texts);
+    let prog = loader_load_project_with_overrides_tests(&graph, &r.roots, &r.pkgs, &r.is_lib, &r.is_main, &r.keep_tests, ov_paths, ov_texts);
     if !prog.ok {
         let m = format!("{}", prog.err_message);
         let f = format!("{}", prog.err_file);
@@ -2156,7 +2156,8 @@ fn lsp_handle_resolve_completion_item(doc: &JsonDoc, params: i32) -> LspOutcome 
 }
 
 // The `initialize` result: capabilities exactly per docs/design/LSP-FMT.md §2.4,
-// `serverInfo` version 4.1.0.
+// `serverInfo` version from `driver_compiler_version()` (so it tracks
+// the version bump instead of rotting at a literal).
 fn lsp_initialize_result() -> String {
     let mut out = String::from("{\"capabilities\":{\"textDocumentSync\":2,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[");
     let mut tys: Vec<String> = Vec::new();
@@ -2182,7 +2183,9 @@ fn lsp_initialize_result() -> String {
         out.push_str(&json_escape(&m));
         j += 1;
     }
-    out.push_str("]},\"full\":true},\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"],\"resolveProvider\":true}},\"serverInfo\":{\"name\":\"ferra-lsp\",\"version\":\"4.1.0\"}}");
+    out.push_str("]},\"full\":true},\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"],\"resolveProvider\":true}},\"serverInfo\":{\"name\":\"ferra-lsp\",\"version\":\"");
+    out.push_str(&driver_compiler_version());
+    out.push_str("\"}}");
     return out;
 }
 

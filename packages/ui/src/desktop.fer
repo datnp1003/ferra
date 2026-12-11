@@ -1,0 +1,204 @@
+// desktop — the FerOS Desktop shell on the Ui arena
+// (docs/design/V4.3.md §10).
+//
+// The default desktop: taskbar (or centred dock), launcher menu,
+// window management. Users can write their own desktop: the
+// shell is one client program over the display-server protocol
+// (docs/design/V4.3.md §1), and everything it uses is public
+// toolkit API. The app owns Ui, Theme, Font, and Desktop side by
+// side; the shell state here is node ids into the app's Ui.
+//
+// Z-order: windows are children of the root container; the
+// taskbar panel and launcher menu are re-raised above windows
+// after every open/click, so the chrome stays topmost.
+
+pub struct Desktop {
+    w: i32,
+    h: i32,
+    dock: bool,
+    root: i32,
+    taskbar: i32,
+    launcher_btn: i32,
+    launcher: i32,
+    apps: Vec<String>,
+    win_nodes: Vec<i32>,
+    win_btns: Vec<i32>,
+}
+
+// Push helpers (see widget.fer: direct Vec-field push does not
+// persist in Ferra v4.2; routing through &mut Vec works).
+fn desktop_push_i32(v: &mut Vec<i32>, x: i32) {
+    v.push(x);
+}
+
+fn desktop_push_string(v: &mut Vec<String>, x: String) {
+    v.push(x);
+}
+
+// Build the shell in the app's Ui: root container, taskbar/dock
+// panel with a launcher button, and a hidden launcher menu.
+pub fn desktop_new(ui: &mut Ui, w: i32, h: i32, dock: bool) -> Desktop {
+    let root = ui_add_container(&mut *ui, 0 - 1, 0, 0, w, h);
+    let mut bar_x = 0;
+    let mut bar_w = w;
+    let mut bar_y = h - TASKBAR_H;
+    if dock {
+        bar_w = 640;
+        if bar_w > w {
+            bar_w = w;
+        }
+        bar_x = (w - bar_w) / 2;
+        bar_y = h - TASKBAR_H - 8;
+    }
+    let taskbar = ui_add_panel(&mut *ui, root, bar_x, bar_y, bar_w, TASKBAR_H);
+    let launcher_btn = ui_add_button(&mut *ui, taskbar, 8, 6, 120, TASKBAR_H - 12, "Ferra");
+    ui_set_text_scale(&mut *ui, launcher_btn, 2);
+    let launcher = ui_add_menu(&mut *ui, root, bar_x + 8, bar_y - 4, 220);
+    ui_set_visible(&mut *ui, launcher, false);
+    let apps: Vec<String> = Vec::new();
+    let win_nodes: Vec<i32> = Vec::new();
+    let win_btns: Vec<i32> = Vec::new();
+    return Desktop {
+        w: w,
+        h: h,
+        dock: dock,
+        root: root,
+        taskbar: taskbar,
+        launcher_btn: launcher_btn,
+        launcher: launcher,
+        apps: apps,
+        win_nodes: win_nodes,
+        win_btns: win_btns,
+    };
+}
+
+// Add a launcher entry; returns the app index.
+pub fn desktop_add_app(d: &mut Desktop, ui: &mut Ui, name: &str) -> i32 {
+    let idx = d.apps.len();
+    desktop_push_string(&mut d.apps, String::from(name));
+    ui_add_menu_item(&mut *ui, d.launcher, name);
+    // Keep the menu's bottom edge just above the taskbar.
+    let bar_y = ui.ys[d.taskbar];
+    let menu_h = ui.hs[d.launcher];
+    let menu_x = ui.xs[d.launcher];
+    ui_move(&mut *ui, d.launcher, menu_x, bar_y - menu_h - 4);
+    return idx;
+}
+
+// The app index for a launcher menu-item node id, or -1.
+pub fn desktop_app_of(d: &Desktop, ui: &Ui, node: i32) -> i32 {
+    if node < 0 || ui.parents[node] != d.launcher {
+        return 0 - 1;
+    }
+    return ui.aux2[node];
+}
+
+// Open a window (focused, raised, with a taskbar button).
+// Returns the window node id; add widgets as its children.
+pub fn desktop_open_window(
+    d: &mut Desktop,
+    ui: &mut Ui,
+    title: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> i32 {
+    let win = ui_add_window(&mut *ui, d.root, x, y, w, h, title);
+    let bx = 136 + d.win_nodes.len() * 188;
+    let btn = ui_add_button(&mut *ui, d.taskbar, bx, 6, 180, TASKBAR_H - 12, title);
+    ui_set_text_scale(&mut *ui, btn, 2);
+    desktop_push_i32(&mut d.win_nodes, win);
+    desktop_push_i32(&mut d.win_btns, btn);
+    ui_focus_window(&mut *ui, win);
+    desktop_raise_chrome(&mut *d, &mut *ui);
+    return win;
+}
+
+fn desktop_raise_chrome(d: &mut Desktop, ui: &mut Ui) {
+    ui_raise(&mut *ui, d.taskbar);
+    ui_raise(&mut *ui, d.launcher);
+}
+
+pub fn desktop_draw(d: &Desktop, ui: &Ui, fb: &mut Fb, font: &Font, theme: &Theme) {
+    fb_clear(&mut *fb, theme.desktop_bg);
+    ui_draw(ui, &mut *fb, font, theme);
+}
+
+// A click at absolute (x, y). Shell clicks (launcher toggle,
+// taskbar buttons, close boxes, desktop background) are consumed
+// and return -1; a launcher entry returns its menu-item node id
+// (map it with desktop_app_of); any other widget hit returns its
+// node id for the app to act on.
+pub fn desktop_click(d: &mut Desktop, ui: &mut Ui, x: i32, y: i32) -> i32 {
+    let hit = ui_click(&mut *ui, x, y);
+    let mut result = hit;
+    if hit == d.launcher_btn {
+        let now = ui.visible[d.launcher] == 1;
+        ui_set_visible(&mut *ui, d.launcher, !now);
+        result = 0 - 1;
+    } else if hit >= 0 && ui.parents[hit] == d.launcher {
+        ui_set_visible(&mut *ui, d.launcher, false);
+        result = hit; // launcher entry: app maps via desktop_app_of
+    } else {
+        // Any other click dismisses the launcher menu.
+        ui_set_visible(&mut *ui, d.launcher, false);
+        let mut consumed = false;
+        // Taskbar window button?
+        let mut i = 0;
+        while i < d.win_btns.len() {
+            if hit == d.win_btns[i] {
+                let win = d.win_nodes[i];
+                ui_set_visible(&mut *ui, win, true);
+                ui_focus_window(&mut *ui, win);
+                consumed = true;
+            }
+            i += 1;
+        }
+        // Window close box?
+        if hit >= 0 && ui.kinds[hit] == 4 && (ui.states[hit] & 1) == 1 {
+            ui.states[hit] = ui.states[hit] & (0 - 2);
+            ui_set_visible(&mut *ui, hit, false);
+            let mut j = 0;
+            while j < d.win_nodes.len() {
+                if d.win_nodes[j] == hit {
+                    let btn = d.win_btns[j];
+                    ui_set_visible(&mut *ui, btn, false);
+                }
+                j += 1;
+            }
+            // Focus the topmost remaining visible window.
+            let mut next_focus = 0 - 1;
+            let mut k = d.win_nodes.len() - 1;
+            while k >= 0 && next_focus < 0 {
+                if ui.visible[d.win_nodes[k]] == 1 {
+                    next_focus = d.win_nodes[k];
+                }
+                k -= 1;
+            }
+            ui_focus_window(&mut *ui, next_focus);
+            consumed = true;
+        }
+        if hit < 0 || hit == d.root {
+            ui.focus = 0 - 1;
+            consumed = true;
+        }
+        if consumed {
+            result = 0 - 1;
+        }
+    }
+    desktop_raise_chrome(&mut *d, &mut *ui);
+    return result;
+}
+
+pub fn desktop_key(d: &mut Desktop, ui: &mut Ui, c: char) -> i32 {
+    return ui_key(&mut *ui, c);
+}
+
+pub fn desktop_drag(d: &mut Desktop, ui: &mut Ui, x: i32, y: i32) {
+    ui_drag(&mut *ui, x, y);
+}
+
+pub fn desktop_release(d: &mut Desktop, ui: &mut Ui) {
+    ui_release(ui);
+}

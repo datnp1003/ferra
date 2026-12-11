@@ -1,0 +1,71 @@
+// ui-demo — the FerOS Desktop demo (docs/design/V4.3.md §10).
+//
+// Renders a 1024x640 desktop (taskbar, launcher with three apps,
+// one open window with a label, button, text input, list, and
+// scroll view) into a software framebuffer, dumps desktop.ppm,
+// simulates a click on the button, re-renders, dumps
+// desktop-clicked.ppm, and prints both framebuffer hashes.
+//
+// On Linux this is the verification backend (PPM dump). On FerOS
+// the same program is the ROADMAP §7 gate program once the
+// display server exists (docs/design/V4.3.md §0.1, §1.4) — the
+// only change is the backend presenting the framebuffer.
+//
+// Usage: ui-demo [theme-file]   (default: built-in Ferra theme;
+// try ../ui/themes/windows.theme or ../ui/themes/macos.theme —
+// the dock layout follows the theme name "macos").
+
+fn main() {
+    let args = std::env::args();
+    let mut theme = ui::theme::theme_default();
+    if args.len() > 1 {
+        let theme_path = args[1].clone();
+        match ui::theme::theme_load(&theme_path, &mut theme) {
+            Ok(()) => {} Err(e) => {
+                println!("theme load err {}", e);
+                return;
+            },
+        }
+    }
+    let dock = theme.name == "macos";
+    let font = ui::font::font_default();
+    let mut ui = ui::widget::ui_new();
+    let mut d = ui::desktop::desktop_new(&mut ui, 1024, 640, dock);
+    ui::desktop::desktop_add_app(&mut d, &mut ui, "Files");
+    ui::desktop::desktop_add_app(&mut d, &mut ui, "Terminal");
+    ui::desktop::desktop_add_app(&mut d, &mut ui, "Settings");
+    let win = ui::desktop::desktop_open_window(&mut d, &mut ui, "Ferra UI", 120, 70, 460, 340);
+    let heading = ui::widget::ui_add_label(&mut ui, win, 16, 14, "Hello, Ferra desktop");
+    ui::widget::ui_set_text_scale(&mut ui, heading, 2);
+    let label = ui::widget::ui_add_label(&mut ui, win, 16, 48, "Clicks: 0");
+    let btn = ui::widget::ui_add_button(&mut ui, win, 16, 72, 160, 36, "Click me");
+    ui::widget::ui_set_text_scale(&mut ui, btn, 2);
+    ui::widget::ui_add_text_input(&mut ui, win, 16, 122, 260, "type here");
+    let list = ui::widget::ui_add_list(&mut ui, win, 16, 160, 200, 108);
+    ui::widget::ui_add_list_item(&mut ui, list, "Documents");
+    ui::widget::ui_add_list_item(&mut ui, list, "Pictures");
+    ui::widget::ui_add_list_item(&mut ui, list, "Music");
+    ui::widget::ui_add_list_item(&mut ui, list, "Downloads");
+    let scroll = ui::widget::ui_add_scroll_view(&mut ui, win, 232, 160, 200, 108);
+    let mut i = 0;
+    while i < 10 {
+        ui::widget::ui_add_label(&mut ui, scroll, 6, i * 18 + 4, "scroll row");
+        i += 1;
+    }
+    ui::widget::ui_scroll(&mut ui, scroll, 36);
+
+    let mut fb = ui::fb::fb_new(1024, 640);
+    ui::desktop::desktop_draw(&d, &ui, &mut fb, &font, &theme);
+    println!("theme {} hash {}", theme.name, ui::fb::fb_hash(&fb));
+    ui::fb::fb_write_ppm(&fb, "desktop.ppm");
+
+    // Simulate a click on the button centre.
+    let hit = ui::desktop::desktop_click(&mut d, &mut ui, 216, 188);
+    if hit == btn {
+        ui::widget::ui_set_text(&mut ui, label, "Clicks: 1");
+    }
+    ui::desktop::desktop_release(&mut d, &mut ui);
+    ui::desktop::desktop_draw(&d, &ui, &mut fb, &font, &theme);
+    println!("clicked hash {}", ui::fb::fb_hash(&fb));
+    ui::fb::fb_write_ppm(&fb, "desktop-clicked.ppm");
+}

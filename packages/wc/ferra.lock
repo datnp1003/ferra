@@ -8,8 +8,10 @@ version = 1
 name = "text-utils"
 version = "0.1.0"
 source = "path+../text-utils"
+features = "default"
 
 [[package]]
 name = "wc"
 version = "0.1.0"
 source = "path+."
+features = "default"

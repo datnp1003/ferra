@@ -1,0 +1,30 @@
+// ui — the Ferra GUI toolkit (docs/design/V4.3.md).
+//
+// Drawing primitives, widgets, layout, PNG decoding, themes, and
+// the FerOS Desktop shell, as a pure Ferra package with no
+// dependencies. The rendering core is backend-independent:
+// everything draws into a software framebuffer (`fb::Fb`); a
+// backend presents it (on Linux, `fb::fb_write_ppm` dumps a PPM
+// for pixel-exact verification; on FerOS, the display-server
+// protocol in docs/design/V4.3.md §1, once the FerOS display
+// server exists — see §0.1 there for what is still missing).
+//
+// Modules (dependents address items as `ui::<module>::<item>`;
+// there is no `pub use` in Ferra v4.2):
+//   fb      — Fb, colour helpers, primitives, blitting, PPM dump
+//   font    — built-in 8x8 bitmap font, text drawing/measuring
+//   png     — PNG decoder (zlib inflate + unfilter)
+//   theme   — Theme struct, theme file parser, built-in themes
+//   widget  — Ui arena: widgets, layout, draw, events
+//   desktop — FerOS Desktop shell on the Ui arena
+//
+// Function names are prefixed by module (fb_, font_, png_,
+// theme_, ui_, desktop_) because bare names must be unique
+// across the package (docs/design/V4.3.md §2).
+
+mod desktop;
+mod fb;
+mod font;
+mod png;
+mod theme;
+mod widget;

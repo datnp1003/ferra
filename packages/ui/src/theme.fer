@@ -1,0 +1,227 @@
+// theme — theme support (docs/design/V4.3.md §9).
+//
+// Dat's decision (ROADMAP §13 item 5): custom Ferra style by
+// default, themeable — Windows-style and macOS-style themes must
+// both be possible, and users can write their own desktop. A
+// theme change needs no code change: colours and icon paths come
+// from a file.
+//
+// Theme file format: one `key = value` per line; a line whose
+// first non-space character is `#` is a comment (colour values
+// themselves start with `#`, so there are no trailing comments);
+// blank lines and unknown keys are ignored. Colours are
+// `#RRGGBB`. The app starts from theme_default() and theme_load
+// applies the file's keys over it, so a theme file only names
+// what it changes.
+
+pub struct Theme {
+    name: String,
+    desktop_bg: u32,
+    window_bg: u32,
+    title_bg: u32,
+    title_fg: u32,
+    title_bg_unfocused: u32,
+    title_fg_unfocused: u32,
+    button_bg: u32,
+    button_fg: u32,
+    button_border: u32,
+    button_bg_pressed: u32,
+    text_fg: u32,
+    input_bg: u32,
+    input_border: u32,
+    menu_bg: u32,
+    menu_fg: u32,
+    menu_highlight: u32,
+    list_bg: u32,
+    list_fg: u32,
+    list_highlight: u32,
+    taskbar_bg: u32,
+    taskbar_fg: u32,
+    accent: u32,
+    icon_dir: String,
+}
+
+// The built-in default: the custom Ferra style — dark navy
+// desktop, steel blue-grey windows, rust-orange accent (the
+// Ferra logo's palette; themes/ferra.theme carries the same
+// values as a file).
+pub fn theme_default() -> Theme {
+    return Theme {
+        name: String::from("ferra"),
+        desktop_bg: rgb(14, 26, 43),
+        window_bg: rgb(34, 52, 74),
+        title_bg: rgb(46, 74, 104),
+        title_fg: rgb(242, 245, 249),
+        title_bg_unfocused: rgb(26, 40, 57),
+        title_fg_unfocused: rgb(143, 163, 184),
+        button_bg: rgb(46, 74, 104),
+        button_fg: rgb(242, 245, 249),
+        button_border: rgb(16, 30, 48),
+        button_bg_pressed: rgb(200, 90, 46),
+        text_fg: rgb(232, 238, 244),
+        input_bg: rgb(14, 26, 43),
+        input_border: rgb(61, 90, 122),
+        menu_bg: rgb(34, 52, 74),
+        menu_fg: rgb(232, 238, 244),
+        menu_highlight: rgb(200, 90, 46),
+        list_bg: rgb(22, 38, 58),
+        list_fg: rgb(232, 238, 244),
+        list_highlight: rgb(46, 74, 104),
+        taskbar_bg: rgb(10, 20, 32),
+        taskbar_fg: rgb(232, 238, 244),
+        accent: rgb(200, 90, 46),
+        icon_dir: String::from("themes/icons"),
+    };
+}
+
+fn theme_hex_val(c: char) -> i32 {
+    if c >= '0' && c <= '9' {
+        return (c - '0') as i32;
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c - 'a') as i32 + 10;
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c - 'A') as i32 + 10;
+    }
+    return 0 - 1;
+}
+
+// Parse "#RRGGBB" into a colour; -1 (as i64) on malformed input.
+fn theme_parse_colour(value: &str) -> i64 {
+    if value.len() != 7 || value[0] != '#' {
+        return (0 - 1) as i64;
+    }
+    let mut v: i64 = 0;
+    let mut i = 1;
+    while i < 7 {
+        let d = theme_hex_val(value[i]);
+        if d < 0 {
+            return (0 - 1) as i64;
+        }
+        v = v * 16 + (d as i64);
+        i += 1;
+    }
+    return v;
+}
+
+fn theme_sub(s: &str, a: i32, b: i32) -> String {
+    let mut out = String::from("");
+    let mut i = a;
+    while i < b && i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// Apply theme file text over `theme`. A malformed colour value
+// is Err("invalid theme"); unknown keys are ignored.
+pub fn theme_parse(text: &str, theme: &mut Theme) -> Result<(), String> {
+    let lines = text.lines();
+    let mut li = 0;
+    while li < lines.len() {
+        let line = lines[li].trim();
+        li += 1;
+        if line.len() == 0 || line[0] == '#' {
+            continue;
+        }
+        let eq = line.find("=");
+        if eq < 0 {
+            return Err(String::from("invalid theme"));
+        }
+        let key = theme_sub(&line, 0, eq).trim();
+        let value = theme_sub(&line, eq + 1, line.len()).trim();
+        if key == "name" {
+            theme.name = value;
+        } else if key == "icon_dir" {
+            theme.icon_dir = value;
+        } else if key == "font" {
+            // Reserved (docs/design/V4.3.md §4): parsed, ignored.
+            continue;
+        } else {
+            let c = theme_parse_colour(&value);
+            if c < 0 {
+                // Unknown keys are ignored even with non-colour
+                // values (forward compatibility); a known colour
+                // key with a malformed value is an error.
+                if theme_is_colour_key(&key) {
+                    return Err(String::from("invalid theme"));
+                }
+                continue;
+            }
+            let colour = c as u32;
+            if key == "desktop_bg" {
+                theme.desktop_bg = colour;
+            } else if key == "window_bg" {
+                theme.window_bg = colour;
+            } else if key == "title_bg" {
+                theme.title_bg = colour;
+            } else if key == "title_fg" {
+                theme.title_fg = colour;
+            } else if key == "title_bg_unfocused" {
+                theme.title_bg_unfocused = colour;
+            } else if key == "title_fg_unfocused" {
+                theme.title_fg_unfocused = colour;
+            } else if key == "button_bg" {
+                theme.button_bg = colour;
+            } else if key == "button_fg" {
+                theme.button_fg = colour;
+            } else if key == "button_border" {
+                theme.button_border = colour;
+            } else if key == "button_bg_pressed" {
+                theme.button_bg_pressed = colour;
+            } else if key == "text_fg" {
+                theme.text_fg = colour;
+            } else if key == "input_bg" {
+                theme.input_bg = colour;
+            } else if key == "input_border" {
+                theme.input_border = colour;
+            } else if key == "menu_bg" {
+                theme.menu_bg = colour;
+            } else if key == "menu_fg" {
+                theme.menu_fg = colour;
+            } else if key == "menu_highlight" {
+                theme.menu_highlight = colour;
+            } else if key == "list_bg" {
+                theme.list_bg = colour;
+            } else if key == "list_fg" {
+                theme.list_fg = colour;
+            } else if key == "list_highlight" {
+                theme.list_highlight = colour;
+            } else if key == "taskbar_bg" {
+                theme.taskbar_bg = colour;
+            } else if key == "taskbar_fg" {
+                theme.taskbar_fg = colour;
+            } else if key == "accent" {
+                theme.accent = colour;
+            }
+            // Unknown colour-shaped keys are ignored.
+        }
+    }
+    return Ok(());
+}
+
+fn theme_is_colour_key(key: &str) -> bool {
+    return key == "desktop_bg" || key == "window_bg" || key == "title_bg" || key == "title_fg" || key == "title_bg_unfocused" || key == "title_fg_unfocused" || key == "button_bg" || key == "button_fg" || key == "button_border" || key == "button_bg_pressed" || key == "text_fg" || key == "input_bg" || key == "input_border" || key == "menu_bg" || key == "menu_fg" || key == "menu_highlight" || key == "list_bg" || key == "list_fg" || key == "list_highlight" || key == "taskbar_bg" || key == "taskbar_fg" || key == "accent";
+}
+
+// Load a theme file over `theme` (start from theme_default()).
+// A missing file is the read_to_string error unchanged.
+pub fn theme_load(path: &str, theme: &mut Theme) -> Result<(), String> {
+    let text = std::fs::read_to_string(path)?;
+    return theme_parse(&text, &mut *theme);
+}
+
+// Load an icon PNG by name from the theme's icon_dir:
+// "<icon_dir>/<name>.png" (explicit path — Ferra has no
+// directory-listing builtin, docs/design/V4.3.md §0.2).
+pub fn theme_icon(theme: &Theme, name: &str, img: &mut PngImage) -> Result<(), String> {
+    // format! reads the field; &theme.icon_dir would take & of a
+    // struct field (silent miscompile — PORT-V4.2 pitfalls).
+    let mut path = format!("{}.png", name);
+    if theme.icon_dir.len() > 0 {
+        path = format!("{}/{}.png", theme.icon_dir, name);
+    }
+    return png_load(&path, &mut *img);
+}

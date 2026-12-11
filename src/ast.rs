@@ -3,6 +3,33 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// v4.5: internal name prefix for `#[test]` functions
+/// (docs/design/V4.5.md §9.1). The parser renames a test `f` to
+/// `__ferra_test__f`; the loader drops such items in normal
+/// loads, and `ferra test` discovers them by this prefix. The
+/// prefix is reserved: user functions may not use it.
+pub const TEST_FN_PREFIX: &str = "__ferra_test__";
+
+/// True when `name` is the internal name of a `#[test]` fn
+/// (possibly package-mangled: `__ferra__pkg____ferra_test__f`).
+pub fn is_test_fn_name(name: &str) -> bool {
+    name.starts_with(TEST_FN_PREFIX)
+        || name.contains(&format!("__{TEST_FN_PREFIX}"))
+        || name.contains(&format!("::{TEST_FN_PREFIX}"))
+}
+
+/// The source name of a test fn internal/display name: strips
+/// the `__ferra_test__` marker wherever it sits (bare,
+/// package-mangled `__ferra__pkg____ferra_test__f`, or display
+/// `pkg::__ferra_test__f`).
+pub fn strip_test_prefix(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix(TEST_FN_PREFIX) {
+        return rest.to_string();
+    }
+    name.replace(&format!("::{TEST_FN_PREFIX}"), "::")
+        .replace(&format!("__{TEST_FN_PREFIX}"), "")
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub items: Vec<Item>,
@@ -46,6 +73,11 @@ pub struct Program {
     /// v2.0: normalized package name -> normalized names of its
     /// direct dependencies. Empty in single-file mode.
     pub pkg_deps: HashMap<String, Vec<String>>,
+    /// v4.3.1: normalized package name -> normalized names of its
+    /// optional dependencies that are NOT enabled in this build
+    /// (docs/design/V4.3.1.md §3.3), so referencing one gets a
+    /// specific diagnostic. Empty in single-file mode.
+    pub pkg_disabled_deps: HashMap<String, Vec<String>>,
     /// LSP (§6.3 of docs/design/LSP-FMT.md): internal (mangled) name ->
     /// defining file. In single-file mode the key is the bare
     /// item name; in project mode it is the mangled internal
@@ -53,6 +85,17 @@ pub struct Program {
     /// name `__method_...` / `__trait_...`). Filled by the
     /// module loader; empty for a freshly parsed program.
     pub item_files: HashMap<String, PathBuf>,
+    /// v4.3.1: `#[cfg(...)]` predicates, parallel to `items`
+    /// (docs/design/V4.3.1.md §5). Each entry is `""` for an
+    /// ungated item, or `<pub-flag><encoded-predicate>` where
+    /// pub-flag is `'1'`/`'0'` and the predicate is the canonical
+    /// encoding (`feature=NAME`, `not(...)`, `all(...)`,
+    /// `any(...)`) the parser produced. The module loader filters
+    /// items by this table before merging, so every later pass
+    /// sees a cfg-free program; a freshly parsed program carries
+    /// the table, a loaded/expanded one carries it empty or
+    /// all-`""`.
+    pub item_cfgs: Vec<String>,
 }
 
 /// Where a top-level item came from, for `mod`/`pub` visibility.

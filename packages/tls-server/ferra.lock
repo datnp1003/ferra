@@ -6,20 +6,24 @@ version = 1
 
 [[package]]
 name = "crypto"
-version = "0.1.0"
+version = "0.2.0"
 source = "path+../crypto"
+features = "default"
 
 [[package]]
 name = "dns"
 version = "0.1.0"
 source = "path+../dns"
+features = "default"
 
 [[package]]
 name = "tls"
 version = "0.1.0"
 source = "path+../tls"
+features = "default"
 
 [[package]]
 name = "tls-server"
 version = "0.1.0"
 source = "path+."
+features = "default"

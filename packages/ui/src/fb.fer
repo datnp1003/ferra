@@ -1,0 +1,311 @@
+// fb — the software framebuffer and drawing primitives
+// (docs/design/V4.3.md §2.2, §3).
+//
+// A colour is a plain `u32` 0x00RRGGBB (XRGB8888). Ferra has no
+// hex literals, so colours in code are built with `rgb(r, g, b)`
+// or written as decimal `u32` literals. Integer arithmetic does
+// not wrap at the type width in Ferra (values live in 64-bit
+// slots), so every place that needs 32-bit wraparound masks with
+// `& MASK32` — the packages/crypto precedent.
+//
+// Everything clips: a primitive partly or wholly outside the
+// framebuffer draws the inside part and never panics.
+
+pub struct Fb {
+    w: i32,
+    h: i32,
+    px: Vec<u32>, // row-major, len == w * h, XRGB8888
+    cx: i32, // clip rect (all primitives respect it)
+    cy: i32,
+    cw: i32,
+    ch: i32,
+}
+
+const MASK32: u32 = 4294967295u32;
+
+// Build an XRGB8888 colour from 0..=255 components (masked).
+pub fn rgb(r: i32, g: i32, b: i32) -> u32 {
+    let rr = (r & 255) as u32;
+    let gg = (g & 255) as u32;
+    let bb = (b & 255) as u32;
+    return (rr << 16) | (gg << 8) | bb;
+}
+
+// A w x h framebuffer, zero-filled (black). Non-positive sizes
+// give an empty framebuffer that draws nothing.
+pub fn fb_new(w: i32, h: i32) -> Fb {
+    let mut px: Vec<u32> = Vec::new();
+    let mut fw = 0;
+    let mut fh = 0;
+    if w > 0 && h > 0 {
+        fw = w;
+        fh = h;
+        let mut i = 0;
+        while i < w * h {
+            px.push(0u32);
+            i += 1;
+        }
+    }
+    return Fb {
+        w: fw,
+        h: fh,
+        px: px,
+        cx: 0,
+        cy: 0,
+        cw: fw,
+        ch: fh,
+    };
+}
+
+// Restrict drawing to a rectangle (intersected with the
+// framebuffer). Widgets use this for scroll-view and window-body
+// clipping; fb_reset_clip restores the full framebuffer.
+pub fn fb_set_clip(fb: &mut Fb, x: i32, y: i32, w: i32, h: i32) {
+    let mut x0 = x;
+    let mut y0 = y;
+    let mut x1 = x + w;
+    let mut y1 = y + h;
+    if x0 < 0 {
+        x0 = 0;
+    }
+    if y0 < 0 {
+        y0 = 0;
+    }
+    if x1 > fb.w {
+        x1 = fb.w;
+    }
+    if y1 > fb.h {
+        y1 = fb.h;
+    }
+    if x1 < x0 {
+        x1 = x0;
+    }
+    if y1 < y0 {
+        y1 = y0;
+    }
+    fb.cx = x0;
+    fb.cy = y0;
+    fb.cw = x1 - x0;
+    fb.ch = y1 - y0;
+}
+
+pub fn fb_reset_clip(fb: &mut Fb) {
+    fb.cx = 0;
+    fb.cy = 0;
+    fb.cw = fb.w;
+    fb.ch = fb.h;
+}
+
+pub fn fb_clear(fb: &mut Fb, colour: u32) {
+    let mut i = 0;
+    while i < fb.px.len() {
+        fb.px[i] = colour & MASK32;
+        i += 1;
+    }
+}
+
+// Set one pixel (clipped to the framebuffer and the clip rect).
+pub fn fb_set(fb: &mut Fb, x: i32, y: i32, colour: u32) {
+    if x >= fb.cx && x < fb.cx + fb.cw && y >= fb.cy && y < fb.cy + fb.ch {
+        fb.px[y * fb.w + x] = colour & MASK32;
+    }
+}
+
+// Read one pixel; 0 outside the framebuffer.
+pub fn fb_get(fb: &Fb, x: i32, y: i32) -> u32 {
+    if x >= 0 && x < fb.w && y >= 0 && y < fb.h {
+        return fb.px[y * fb.w + x];
+    }
+    return 0u32;
+}
+
+// Filled rectangle (clipped; negative w/h draws nothing).
+pub fn fb_fill_rect(fb: &mut Fb, x: i32, y: i32, w: i32, h: i32, colour: u32) {
+    let mut x0 = x;
+    let mut y0 = y;
+    let mut x1 = x + w;
+    let mut y1 = y + h;
+    if x0 < 0 {
+        x0 = 0;
+    }
+    if y0 < 0 {
+        y0 = 0;
+    }
+    if x1 > fb.w {
+        x1 = fb.w;
+    }
+    if y1 > fb.h {
+        y1 = fb.h;
+    }
+    if x0 < fb.cx {
+        x0 = fb.cx;
+    }
+    if y0 < fb.cy {
+        y0 = fb.cy;
+    }
+    if x1 > fb.cx + fb.cw {
+        x1 = fb.cx + fb.cw;
+    }
+    if y1 > fb.cy + fb.ch {
+        y1 = fb.cy + fb.ch;
+    }
+    let c = colour & MASK32;
+    let mut yy = y0;
+    while yy < y1 {
+        let mut xx = x0;
+        while xx < x1 {
+            fb.px[yy * fb.w + xx] = c;
+            xx += 1;
+        }
+        yy += 1;
+    }
+}
+
+// 1 px rectangle outline (clipped).
+pub fn fb_rect(fb: &mut Fb, x: i32, y: i32, w: i32, h: i32, colour: u32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    fb_fill_rect(&mut *fb, x, y, w, 1, colour);
+    fb_fill_rect(&mut *fb, x, y + h - 1, w, 1, colour);
+    fb_fill_rect(&mut *fb, x, y, 1, h, colour);
+    fb_fill_rect(&mut *fb, x + w - 1, y, 1, h, colour);
+}
+
+fn fb_iabs(v: i32) -> i32 {
+    if v < 0 {
+        return 0 - v;
+    }
+    return v;
+}
+
+// Bresenham line, both endpoints included, all octants (clipped
+// per pixel).
+pub fn fb_line(fb: &mut Fb, x0: i32, y0: i32, x1: i32, y1: i32, colour: u32) {
+    let dx = fb_iabs(x1 - x0);
+    let mut sx = 1;
+    if x0 > x1 {
+        sx = 0 - 1;
+    }
+    let dy = 0 - fb_iabs(y1 - y0);
+    let mut sy = 1;
+    if y0 > y1 {
+        sy = 0 - 1;
+    }
+    let mut err = dx + dy;
+    let mut x = x0;
+    let mut y = y0;
+    let mut done = false;
+    while !done {
+        fb_set(&mut *fb, x, y, colour);
+        if x == x1 && y == y1 {
+            done = true;
+        } else {
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+}
+
+// Opaque copy of a decoded PNG image with its top-left at
+// (dx, dy); the image's alpha byte is ignored (clipped).
+pub fn fb_blit(fb: &mut Fb, img: &PngImage, dx: i32, dy: i32) {
+    let mut yy = 0;
+    while yy < img.h {
+        let mut xx = 0;
+        while xx < img.w {
+            let p = img.px[yy * img.w + xx];
+            fb_set(&mut *fb, dx + xx, dy + yy, p & 16777215u32);
+            xx += 1;
+        }
+        yy += 1;
+    }
+}
+
+// Alpha-blended copy: out = (src*a + dst*(255-a)) / 255 per
+// channel, a = the image's alpha byte (clipped).
+pub fn fb_blit_alpha(fb: &mut Fb, img: &PngImage, dx: i32, dy: i32) {
+    let mut yy = 0;
+    while yy < img.h {
+        let mut xx = 0;
+        while xx < img.w {
+            let p = img.px[yy * img.w + xx];
+            let a = ((p >> 24) & 255u32) as i32;
+            if a == 255 {
+                fb_set(&mut *fb, dx + xx, dy + yy, p & 16777215u32);
+            } else if a > 0 {
+                // Inline fb_get: a &mut Fb cannot be passed where
+                // &Fb is expected in Ferra (no reborrow).
+                let mut dst = 0u32;
+                let tx = dx + xx;
+                let ty = dy + yy;
+                if tx >= 0 && tx < fb.w && ty >= 0 && ty < fb.h {
+                    dst = fb.px[ty * fb.w + tx];
+                }
+                let sr = ((p >> 16) & 255u32) as i32;
+                let sg = ((p >> 8) & 255u32) as i32;
+                let sb = (p & 255u32) as i32;
+                let dr = ((dst >> 16) & 255u32) as i32;
+                let dg = ((dst >> 8) & 255u32) as i32;
+                let db = (dst & 255u32) as i32;
+                let ia = 255 - a;
+                let r = (sr * a + dr * ia) / 255;
+                let g = (sg * a + dg * ia) / 255;
+                let b = (sb * a + db * ia) / 255;
+                fb_set(&mut *fb, dx + xx, dy + yy, rgb(r, g, b));
+            }
+            xx += 1;
+        }
+        yy += 1;
+    }
+}
+
+// FNV-1a 32-bit over the pixel buffer in row-major order (each
+// pixel mixed as four bytes, little-endian). A test probe for
+// pixel-exact scene checks (docs/design/V4.3.md §3), not a
+// security function.
+pub fn fb_hash(fb: &Fb) -> u32 {
+    let mut h: u32 = 2166136261u32; // FNV offset basis 0x811C9DC5
+    let prime: u32 = 16777619u32; // FNV prime 0x01000193
+    let mut i = 0;
+    while i < fb.px.len() {
+        let p = fb.px[i];
+        let mut k = 0;
+        while k < 4 {
+            let byte = (p >> (k * 8)) & 255u32;
+            h = ((h ^ byte) * prime) & MASK32;
+            k += 1;
+        }
+        i += 1;
+    }
+    return h;
+}
+
+// Dump the framebuffer as a binary PPM (P6) — the Linux backend's
+// presentation (docs/design/V4.3.md §2.1). Failure is the
+// write_bytes error unchanged.
+pub fn fb_write_ppm(fb: &Fb, path: &str) -> Result<(), String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let header = format!("P6\n{} {}\n255\n", fb.w, fb.h);
+    let mut i = 0;
+    while i < header.len() {
+        bytes.push(header[i] as u8);
+        i += 1;
+    }
+    let mut j = 0;
+    while j < fb.px.len() {
+        let p = fb.px[j];
+        bytes.push(((p >> 16) & 255u32) as u8);
+        bytes.push(((p >> 8) & 255u32) as u8);
+        bytes.push((p & 255u32) as u8);
+        j += 1;
+    }
+    return std::fs::write_bytes(path, &bytes);
+}

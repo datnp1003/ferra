@@ -388,6 +388,9 @@ fn main() -> i32 {
     if golden_generic_break() { passed += 1; } else { failed += 1; }
     if golden_comment_struct_literal() { passed += 1; } else { failed += 1; }
     if golden_v4_syntax() { passed += 1; } else { failed += 1; }
+    // v4.3.1 cfg attributes: own line above the item, no blank
+    // line between attribute and item, idempotent.
+    if check_golden("golden-cfg-features", "#[cfg(feature=\"tls\")]\npub fn f() -> i32 { 1 }\n#[cfg(all(feature = \"a\",not(feature = \"b\")))]\nfn g() -> i32 { 2 }\nfn h() -> i32 { 3 }\n", "#[cfg(feature = \"tls\")]\npub fn f() -> i32 {\n    1\n}\n\n#[cfg(all(feature = \"a\", not(feature = \"b\")))]\nfn g() -> i32 {\n    2\n}\n\nfn h() -> i32 {\n    3\n}\n") { passed += 1; } else { failed += 1; }
     }
     if only == "" || only == "hand" {
         println!("== hand ==");

@@ -1,0 +1,27 @@
+# macOS-style theme — light windows, pale title bars, dock-style
+# taskbar (the app sets the shell's dock flag; the theme carries
+# the colours), traffic-light accent (docs/design/V4.3.md §9.2).
+name = macos
+desktop_bg = #3A6EA5
+window_bg = #F6F6F6
+title_bg = #E8E8E8
+title_fg = #1A1A1A
+title_bg_unfocused = #F0F0F0
+title_fg_unfocused = #9A9A9A
+button_bg = #FFFFFF
+button_fg = #1A1A1A
+button_border = #C8C8C8
+button_bg_pressed = #DCE9F7
+text_fg = #1A1A1A
+input_bg = #FFFFFF
+input_border = #B8B8B8
+menu_bg = #FFFFFF
+menu_fg = #1A1A1A
+menu_highlight = #0A64D8
+list_bg = #FFFFFF
+list_fg = #1A1A1A
+list_highlight = #0A64D8
+taskbar_bg = #D8D8D8
+taskbar_fg = #1A1A1A
+accent = #FF5F57
+icon_dir = themes/icons

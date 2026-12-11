@@ -1,0 +1,28 @@
+# Windows-style theme — light grey windows, blue title bar,
+# taskbar at the bottom with a Start-style launcher button
+# (docs/design/V4.3.md §9.2). Colours only; the shell layout
+# (taskbar vs dock) is set by the app, not the theme file.
+name = windows
+desktop_bg = #008080
+window_bg = #ECE9D8
+title_bg = #0058E6
+title_fg = #FFFFFF
+title_bg_unfocused = #7A96DF
+title_fg_unfocused = #D8E4F8
+button_bg = #ECE9D8
+button_fg = #000000
+button_border = #716F64
+button_bg_pressed = #D8D2C0
+text_fg = #000000
+input_bg = #FFFFFF
+input_border = #7F9DB9
+menu_bg = #FFFFFF
+menu_fg = #000000
+menu_highlight = #316AC5
+list_bg = #FFFFFF
+list_fg = #000000
+list_highlight = #316AC5
+taskbar_bg = #245EDB
+taskbar_fg = #FFFFFF
+accent = #3C9A3C
+icon_dir = themes/icons

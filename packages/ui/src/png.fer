@@ -1,0 +1,929 @@
+// png — PNG decoding (docs/design/V4.3.md §6).
+//
+// Signature + chunk walk with CRC-32 verification, zlib/DEFLATE
+// inflate (stored, fixed-Huffman, and dynamic-Huffman blocks,
+// RFC 1951) with Adler-32 verification, all five row filters,
+// colour types 0/2/3/4/6 at bit depth 8, output ARGB8888.
+// Malformed input never panics and never loops forever: every
+// inflate step consumes input or errors, and the output size is
+// bounded by the IHDR dimensions before inflation starts.
+//
+// Error strings (fixed, §6.2): "invalid png" (structure, CRC,
+// zlib, inflate, filter, palette), "unsupported png" (bit depth,
+// interlace, colour type, unknown critical chunk), "png too
+// large" (zero or over-16M-pixel dimensions).
+
+pub struct PngImage {
+    w: i32,
+    h: i32,
+    px: Vec<u32>, // row-major ARGB8888 (alpha in the top byte)
+}
+
+pub fn png_empty() -> PngImage {
+    let px: Vec<u32> = Vec::new();
+    return PngImage { w: 0, h: 0, px: px };
+}
+
+const PNG_MASK32: u32 = 4294967295u32;
+
+const PNG_MAX_PIXELS: i64 = 16777216;
+
+// ---- CRC-32 (PNG polynomial, bitwise; icons are small) ----
+
+fn png_crc32(data: &[u8], start: i32, len: i32) -> u32 {
+    let mut crc: u32 = PNG_MASK32;
+    let mut i = 0;
+    while i < len {
+        crc = crc ^ (data[start + i] as u32);
+        let mut k = 0;
+        while k < 8 {
+            if (crc & 1u32) == 1u32 {
+                crc = (crc >> 1) ^ 3988292384u32; // 0xEDB88320
+            } else {
+                crc = crc >> 1;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    return crc ^ PNG_MASK32;
+}
+
+// ---- Adler-32 (zlib trailer) ----
+
+fn png_adler32(data: &[u8]) -> u32 {
+    let mut a: i32 = 1;
+    let mut b: i32 = 0;
+    let mut i = 0;
+    while i < data.len() {
+        a = (a + (data[i] as i32)) % 65521;
+        b = (b + a) % 65521;
+        i += 1;
+    }
+    return ((b as u32) << 16) | (a as u32);
+}
+
+// ---- DEFLATE inflate (RFC 1951) ----
+
+struct Inflater {
+    data: Vec<u8>,
+    pos: i32, // bytes pulled into bitbuf
+    bitbuf: u32, // bit accumulator, LSB first; bitbuf < 2^bitcnt
+    bitcnt: i32, // valid bits in bitbuf (<= 7 between calls)
+    out: Vec<u8>,
+    limit: i32, // max output bytes (the IHDR-implied raw size)
+    err: bool,
+}
+
+// Push helper (see widget.fer: direct Vec-field push does not
+// persist in Ferra v4.2; routing through &mut Vec works).
+fn png_push_byte(v: &mut Vec<u8>, x: u8) {
+    v.push(x);
+}
+
+// Read n bits, LSB first. Sets err (and returns 0) when the input
+// is exhausted. After the call bitcnt <= 7, which is what makes
+// byte alignment (stored blocks, the Adler trailer) exact:
+// the next unread byte is always data[pos].
+fn inf_bits(inf: &mut Inflater, n: i32) -> i32 {
+    if inf.err {
+        return 0;
+    }
+    if n == 0 {
+        return 0;
+    }
+    while inf.bitcnt < n {
+        if inf.pos >= inf.data.len() {
+            inf.err = true;
+            return 0;
+        }
+        let byte = inf.data[inf.pos] as u32;
+        inf.bitbuf = (inf.bitbuf | (byte << inf.bitcnt)) & PNG_MASK32;
+        inf.pos += 1;
+        inf.bitcnt += 8;
+    }
+    let mask = ((1u32 << n) - 1u32) & PNG_MASK32;
+    let v = (inf.bitbuf & mask) as i32;
+    inf.bitbuf = inf.bitbuf >> n;
+    inf.bitcnt -= n;
+    return v;
+}
+
+// Build a canonical Huffman table from code lengths.
+// counts[len] = number of codes of that length (len 0..15);
+// symbols = symbol ids sorted by (length, id). Returns false on
+// an over-subscribed or illegally incomplete code. A single
+// symbol total (one 1-bit code) and an empty table are allowed:
+// zlib emits the former for a lone distance code, and an empty
+// distance table is only an error if a match actually uses it
+// (inf_decode then fails). This mirrors zlib's rules.
+fn inf_build(lengths: &Vec<i32>, counts: &mut Vec<i32>, symbols: &mut Vec<i32>) -> bool {
+    let mut len = 0;
+    while len < 16 {
+        counts.push(0);
+        len += 1;
+    }
+    let mut total = 0;
+    let mut i = 0;
+    while i < lengths.len() {
+        let l = lengths[i];
+        if l < 0 || l > 15 {
+            return false;
+        }
+        counts[l] += 1;
+        if l > 0 {
+            total += 1;
+        }
+        i += 1;
+    }
+    if total == 0 {
+        return true; // empty table; decode fails if used
+    }
+    // Over-subscribed / incomplete check (Kraft sum walk).
+    let mut left = 1;
+    len = 1;
+    while len < 16 {
+        left = left << 1;
+        left -= counts[len];
+        if left < 0 {
+            return false; // over-subscribed
+        }
+        len += 1;
+    }
+    if left > 0 && total != 1 {
+        return false; // incomplete (single-code case excepted)
+    }
+    // Offsets into symbols[] per length.
+    let mut offs: Vec<i32> = Vec::new();
+    len = 0;
+    while len < 16 {
+        offs.push(0);
+        len += 1;
+    }
+    len = 1;
+    while len < 15 {
+        offs[len + 1] = offs[len] + counts[len];
+        len += 1;
+    }
+    let mut j = 0;
+    while j < total {
+        symbols.push(0);
+        j += 1;
+    }
+    i = 0;
+    while i < lengths.len() {
+        let l = lengths[i];
+        if l != 0 {
+            symbols[offs[l]] = i;
+            offs[l] += 1;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Decode one Huffman symbol, bit by bit (puff-style canonical
+// walk). Returns -1 on error.
+fn inf_decode(inf: &mut Inflater, counts: &Vec<i32>, symbols: &Vec<i32>) -> i32 {
+    let mut code = 0;
+    let mut first = 0;
+    let mut index = 0;
+    let mut len = 1;
+    while len < 16 {
+        code = code | inf_bits(&mut *inf, 1);
+        if inf.err {
+            return 0 - 1;
+        }
+        let count = counts[len];
+        if code - count < first {
+            return symbols[index + (code - first)];
+        }
+        index += count;
+        first = (first + count) << 1;
+        code = code << 1;
+        len += 1;
+    }
+    inf.err = true;
+    return 0 - 1;
+}
+
+fn inf_length_bases() -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(3);
+    v.push(4);
+    v.push(5);
+    v.push(6);
+    v.push(7);
+    v.push(8);
+    v.push(9);
+    v.push(10);
+    v.push(11);
+    v.push(13);
+    v.push(15);
+    v.push(17);
+    v.push(19);
+    v.push(23);
+    v.push(27);
+    v.push(31);
+    v.push(35);
+    v.push(43);
+    v.push(51);
+    v.push(59);
+    v.push(67);
+    v.push(83);
+    v.push(99);
+    v.push(115);
+    v.push(131);
+    v.push(163);
+    v.push(195);
+    v.push(227);
+    v.push(258);
+    return v;
+}
+
+fn inf_length_extra() -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(1);
+    v.push(1);
+    v.push(1);
+    v.push(1);
+    v.push(2);
+    v.push(2);
+    v.push(2);
+    v.push(2);
+    v.push(3);
+    v.push(3);
+    v.push(3);
+    v.push(3);
+    v.push(4);
+    v.push(4);
+    v.push(4);
+    v.push(4);
+    v.push(5);
+    v.push(5);
+    v.push(5);
+    v.push(5);
+    v.push(0);
+    return v;
+}
+
+fn inf_dist_bases() -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    v.push(4);
+    v.push(5);
+    v.push(7);
+    v.push(9);
+    v.push(13);
+    v.push(17);
+    v.push(25);
+    v.push(33);
+    v.push(49);
+    v.push(65);
+    v.push(97);
+    v.push(129);
+    v.push(193);
+    v.push(257);
+    v.push(385);
+    v.push(513);
+    v.push(769);
+    v.push(1025);
+    v.push(1537);
+    v.push(2049);
+    v.push(3073);
+    v.push(4097);
+    v.push(6145);
+    v.push(8193);
+    v.push(12289);
+    v.push(16385);
+    v.push(24577);
+    return v;
+}
+
+fn inf_dist_extra() -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(1);
+    v.push(1);
+    v.push(2);
+    v.push(2);
+    v.push(3);
+    v.push(3);
+    v.push(4);
+    v.push(4);
+    v.push(5);
+    v.push(5);
+    v.push(6);
+    v.push(6);
+    v.push(7);
+    v.push(7);
+    v.push(8);
+    v.push(8);
+    v.push(9);
+    v.push(9);
+    v.push(10);
+    v.push(10);
+    v.push(11);
+    v.push(11);
+    v.push(12);
+    v.push(12);
+    v.push(13);
+    v.push(13);
+    return v;
+}
+
+// One compressed block (fixed or dynamic tables already built).
+fn inf_block(
+    inf: &mut Inflater,
+    lit_counts: &Vec<i32>,
+    lit_symbols: &Vec<i32>,
+    dist_counts: &Vec<i32>,
+    dist_symbols: &Vec<i32>,
+) {
+    let len_bases = inf_length_bases();
+    let len_extra = inf_length_extra();
+    let dist_bases = inf_dist_bases();
+    let dist_extra = inf_dist_extra();
+    let mut done = false;
+    while !done && !inf.err {
+        let sym = inf_decode(&mut *inf, lit_counts, lit_symbols);
+        if inf.err || sym < 0 {
+            inf.err = true;
+            return;
+        }
+        if sym < 256 {
+            if inf.out.len() >= inf.limit {
+                inf.err = true;
+                return;
+            }
+            png_push_byte(&mut inf.out, sym as u8);
+        } else if sym == 256 {
+            done = true;
+        } else if sym <= 285 {
+            let li = sym - 257;
+            let length = len_bases[li] + inf_bits(&mut *inf, len_extra[li]);
+            let dsym = inf_decode(&mut *inf, dist_counts, dist_symbols);
+            if inf.err || dsym < 0 || dsym > 29 {
+                inf.err = true;
+                return;
+            }
+            let dist = dist_bases[dsym] + inf_bits(&mut *inf, dist_extra[dsym]);
+            if inf.err || dist < 1 || dist > 32768 || dist > inf.out.len() {
+                inf.err = true;
+                return;
+            }
+            if inf.out.len() + length > inf.limit {
+                inf.err = true;
+                return;
+            }
+            let mut k = 0;
+            while k < length {
+                let b = inf.out[inf.out.len() - dist];
+                png_push_byte(&mut inf.out, b);
+                k += 1;
+            }
+        } else {
+            inf.err = true;
+            return;
+        }
+    }
+}
+
+// Inflate a raw DEFLATE stream starting at byte offset `start`
+// in inf.data. On success inf.pos is the first byte after the
+// stream's last (padded) byte — where the Adler trailer lives.
+fn inf_run(inf: &mut Inflater) {
+    let mut final_block = false;
+    while !final_block && !inf.err {
+        final_block = inf_bits(&mut *inf, 1) == 1;
+        let btype = inf_bits(&mut *inf, 2);
+        if inf.err {
+            return;
+        }
+        if btype == 0 {
+            // Stored: align to byte boundary, LEN/NLEN, copy.
+            inf.bitbuf = 0u32;
+            inf.bitcnt = 0;
+            if inf.pos + 4 > inf.data.len() {
+                inf.err = true;
+                return;
+            }
+            let len = (inf.data[inf.pos] as i32) | ((inf.data[inf.pos + 1] as i32) << 8);
+            let nlen = (inf.data[inf.pos + 2] as i32) | ((inf.data[inf.pos + 3] as i32) << 8);
+            inf.pos += 4;
+            if len != ((nlen ^ 65535) & 65535) {
+                inf.err = true;
+                return;
+            }
+            if inf.pos + len > inf.data.len() || inf.out.len() + len > inf.limit {
+                inf.err = true;
+                return;
+            }
+            let mut k = 0;
+            while k < len {
+                let byte = inf.data[inf.pos + k];
+                png_push_byte(&mut inf.out, byte);
+                k += 1;
+            }
+            inf.pos += len;
+        } else if btype == 1 || btype == 2 {
+            let mut lit_lengths: Vec<i32> = Vec::new();
+            let mut dist_lengths: Vec<i32> = Vec::new();
+            if btype == 1 {
+                // Fixed tables (RFC 1951 §3.2.6).
+                let mut i = 0;
+                while i < 288 {
+                    if i < 144 {
+                        lit_lengths.push(8);
+                    } else if i < 256 {
+                        lit_lengths.push(9);
+                    } else if i < 280 {
+                        lit_lengths.push(7);
+                    } else {
+                        lit_lengths.push(8);
+                    }
+                    i += 1;
+                }
+                i = 0;
+                while i < 32 {
+                    dist_lengths.push(5);
+                    i += 1;
+                }
+            } else {
+                // Dynamic tables (RFC 1951 §3.2.7).
+                let hlit = inf_bits(&mut *inf, 5) + 257;
+                let hdist = inf_bits(&mut *inf, 5) + 1;
+                let hclen = inf_bits(&mut *inf, 4) + 4;
+                if inf.err || hlit > 286 || hdist > 32 {
+                    inf.err = true;
+                    return;
+                }
+                // Code-length code order: 16 17 18 0 8 7 9 6 10 5
+                // 11 4 12 3 13 2 14 1 15.
+                let mut order: Vec<i32> = Vec::new();
+                order.push(16);
+                order.push(17);
+                order.push(18);
+                order.push(0);
+                order.push(8);
+                order.push(7);
+                order.push(9);
+                order.push(6);
+                order.push(10);
+                order.push(5);
+                order.push(11);
+                order.push(4);
+                order.push(12);
+                order.push(3);
+                order.push(13);
+                order.push(2);
+                order.push(14);
+                order.push(1);
+                order.push(15);
+                let mut cl_lengths: Vec<i32> = Vec::new();
+                let mut i = 0;
+                while i < 19 {
+                    cl_lengths.push(0);
+                    i += 1;
+                }
+                i = 0;
+                while i < hclen {
+                    cl_lengths[order[i]] = inf_bits(&mut *inf, 3);
+                    i += 1;
+                }
+                if inf.err {
+                    return;
+                }
+                let mut cl_counts: Vec<i32> = Vec::new();
+                let mut cl_symbols: Vec<i32> = Vec::new();
+                if !inf_build(&cl_lengths, &mut cl_counts, &mut cl_symbols) {
+                    inf.err = true;
+                    return;
+                }
+                // Read lit + dist lengths with repeat codes.
+                let total = hlit + hdist;
+                let mut lengths: Vec<i32> = Vec::new();
+                while lengths.len() < total && !inf.err {
+                    let sym = inf_decode(&mut *inf, &cl_counts, &cl_symbols);
+                    if inf.err || sym < 0 {
+                        inf.err = true;
+                        return;
+                    }
+                    if sym < 16 {
+                        lengths.push(sym);
+                    } else if sym == 16 {
+                        if lengths.len() == 0 {
+                            inf.err = true;
+                            return;
+                        }
+                        let prev = lengths[lengths.len() - 1];
+                        let rep = 3 + inf_bits(&mut *inf, 2);
+                        let mut k = 0;
+                        while k < rep {
+                            lengths.push(prev);
+                            k += 1;
+                        }
+                    } else if sym == 17 {
+                        let rep = 3 + inf_bits(&mut *inf, 3);
+                        let mut k = 0;
+                        while k < rep {
+                            lengths.push(0);
+                            k += 1;
+                        }
+                    } else if sym == 18 {
+                        let rep = 11 + inf_bits(&mut *inf, 7);
+                        let mut k = 0;
+                        while k < rep {
+                            lengths.push(0);
+                            k += 1;
+                        }
+                    } else {
+                        inf.err = true;
+                        return;
+                    }
+                }
+                if inf.err || lengths.len() != total {
+                    inf.err = true;
+                    return;
+                }
+                // The end-of-block code (256) must be present.
+                if lengths[256] == 0 {
+                    inf.err = true;
+                    return;
+                }
+                let mut i2 = 0;
+                while i2 < hlit {
+                    lit_lengths.push(lengths[i2]);
+                    i2 += 1;
+                }
+                while i2 < total {
+                    dist_lengths.push(lengths[i2]);
+                    i2 += 1;
+                }
+            }
+            let mut lit_counts: Vec<i32> = Vec::new();
+            let mut lit_symbols: Vec<i32> = Vec::new();
+            let mut dist_counts: Vec<i32> = Vec::new();
+            let mut dist_symbols: Vec<i32> = Vec::new();
+            if !inf_build(&lit_lengths, &mut lit_counts, &mut lit_symbols) {
+                inf.err = true;
+                return;
+            }
+            if !inf_build(&dist_lengths, &mut dist_counts, &mut dist_symbols) {
+                inf.err = true;
+                return;
+            }
+            inf_block(&mut *inf, &lit_counts, &lit_symbols, &dist_counts, &dist_symbols);
+        } else {
+            inf.err = true;
+            return;
+        }
+    }
+}
+
+// ---- PNG structure ----
+
+fn png_be32(b: &[u8], pos: i32) -> i64 {
+    return ((b[pos] as i64) << 24) | ((b[pos + 1] as i64) << 16) | ((b[pos + 2] as i64) << 8) | (b[pos + 3] as i64);
+}
+
+fn png_channels(colour_type: i32) -> i32 {
+    if colour_type == 0 {
+        return 1;
+    }
+    if colour_type == 2 {
+        return 3;
+    }
+    if colour_type == 3 {
+        return 1;
+    }
+    if colour_type == 4 {
+        return 2;
+    }
+    return 4; // 6
+}
+
+fn png_paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c;
+    let pa = png_iabs(p - a);
+    let pb = png_iabs(p - b);
+    let pc = png_iabs(p - c);
+    if pa <= pb && pa <= pc {
+        return a;
+    }
+    if pb <= pc {
+        return b;
+    }
+    return c;
+}
+
+fn png_iabs(v: i32) -> i32 {
+    if v < 0 {
+        return 0 - v;
+    }
+    return v;
+}
+
+// Decode PNG bytes into img (out-parameter: a struct cannot be a
+// Result payload). On error img is left untouched.
+pub fn png_decode(input: &[u8], img: &mut PngImage) -> Result<(), String> {
+    // Copy into an owned Vec: a &[u8] parameter can be forwarded
+    // to a helper at most once in Ferra (slices move), and the
+    // chunk walk forwards it repeatedly. Indexing the Vec and
+    // taking fresh &bytes borrows for helpers is unrestricted.
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut ci = 0;
+    while ci < input.len() {
+        bytes.push(input[ci]);
+        ci += 1;
+    }
+    // Signature: 137 80 78 71 13 10 26 10.
+    if bytes.len() < 8 {
+        return Err(String::from("invalid png"));
+    }
+    let mut sig: Vec<u8> = Vec::new();
+    sig.push(137u8);
+    sig.push(80u8);
+    sig.push(78u8);
+    sig.push(71u8);
+    sig.push(13u8);
+    sig.push(10u8);
+    sig.push(26u8);
+    sig.push(10u8);
+    let mut i = 0;
+    while i < 8 {
+        if bytes[i] != sig[i] {
+            return Err(String::from("invalid png"));
+        }
+        i += 1;
+    }
+
+    let mut w: i64 = 0;
+    let mut h: i64 = 0;
+    let mut bit_depth = 0;
+    let mut colour_type = 0 - 1;
+    let mut palette: Vec<u8> = Vec::new();
+    let mut trns: Vec<u8> = Vec::new();
+    let mut zdata: Vec<u8> = Vec::new();
+    let mut seen_ihdr = false;
+    let mut seen_iend = false;
+    let mut pos = 8;
+    while pos + 8 <= bytes.len() && !seen_iend {
+        let clen = png_be32(&bytes, pos);
+        if clen < 0 || clen > 2147483647 {
+            return Err(String::from("invalid png"));
+        }
+        let len = clen as i32;
+        if pos + 12 + len > bytes.len() {
+            return Err(String::from("invalid png"));
+        }
+        let t0 = bytes[pos + 4] as i32;
+        let t1 = bytes[pos + 5] as i32;
+        let t2 = bytes[pos + 6] as i32;
+        let t3 = bytes[pos + 7] as i32;
+        let data_start = pos + 8;
+        // CRC over type + data.
+        let want_crc = png_be32(&bytes, data_start + len) as u32;
+        let got_crc = png_crc32(&bytes, pos + 4, 4 + len);
+        if want_crc != got_crc {
+            return Err(String::from("invalid png"));
+        }
+        let is_ihdr = t0 == 73 && t1 == 72 && t2 == 68 && t3 == 82;
+        let is_plte = t0 == 80 && t1 == 76 && t2 == 84 && t3 == 69;
+        let is_trns = t0 == 116 && t1 == 82 && t2 == 78 && t3 == 83;
+        let is_idat = t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84;
+        let is_iend = t0 == 73 && t1 == 69 && t2 == 78 && t3 == 68;
+        if !seen_ihdr && !is_ihdr {
+            return Err(String::from("invalid png"));
+        }
+        if is_ihdr {
+            if seen_ihdr || len != 13 {
+                return Err(String::from("invalid png"));
+            }
+            seen_ihdr = true;
+            w = png_be32(&bytes, data_start);
+            h = png_be32(&bytes, data_start + 4);
+            bit_depth = bytes[data_start + 8] as i32;
+            colour_type = bytes[data_start + 9] as i32;
+            let compression = bytes[data_start + 10] as i32;
+            let filter_method = bytes[data_start + 11] as i32;
+            let interlace = bytes[data_start + 12] as i32;
+            if w == 0 || h == 0 || w * h > PNG_MAX_PIXELS {
+                return Err(String::from("png too large"));
+            }
+            if bit_depth != 8 {
+                return Err(String::from("unsupported png"));
+            }
+            if colour_type != 0 && colour_type != 2 && colour_type != 3 && colour_type != 4 && colour_type != 6 {
+                return Err(String::from("unsupported png"));
+            }
+            if interlace != 0 {
+                return Err(String::from("unsupported png"));
+            }
+            if compression != 0 || filter_method != 0 {
+                return Err(String::from("invalid png"));
+            }
+        } else if is_plte {
+            if len % 3 != 0 {
+                return Err(String::from("invalid png"));
+            }
+            let mut k = 0;
+            while k < len {
+                palette.push(bytes[data_start + k]);
+                k += 1;
+            }
+        } else if is_trns {
+            let mut k = 0;
+            while k < len {
+                trns.push(bytes[data_start + k]);
+                k += 1;
+            }
+        } else if is_idat {
+            let mut k = 0;
+            while k < len {
+                zdata.push(bytes[data_start + k]);
+                k += 1;
+            }
+        } else if is_iend {
+            seen_iend = true;
+        } else if t0 >= 65 && t0 <= 90 {
+            // Unknown critical chunk (uppercase first letter).
+            return Err(String::from("unsupported png"));
+        }
+        // Unknown ancillary chunks are skipped.
+        pos = data_start + len + 4;
+    }
+    if !seen_ihdr || !seen_iend {
+        return Err(String::from("invalid png"));
+    }
+    if colour_type == 3 && palette.len() == 0 {
+        return Err(String::from("invalid png"));
+    }
+    if zdata.len() < 6 {
+        return Err(String::from("invalid png"));
+    }
+    // zlib header: CMF low nibble 8 (deflate), check bits, no dict.
+    let cmf = zdata[0] as i32;
+    let flg = zdata[1] as i32;
+    if (cmf & 15) != 8 || (cmf * 256 + flg) % 31 != 0 || (flg & 32) != 0 {
+        return Err(String::from("invalid png"));
+    }
+
+    let width = w as i32;
+    let height = h as i32;
+    let channels = png_channels(colour_type);
+    let row_bytes = width * channels;
+    let raw_len = height * (1 + row_bytes);
+
+    let mut inf = Inflater {
+        data: zdata,
+        pos: 2,
+        bitbuf: 0u32,
+        bitcnt: 0,
+        out: Vec::new(),
+        limit: raw_len,
+        err: false,
+    };
+    inf_run(&mut inf);
+    if inf.err {
+        return Err(String::from("invalid png"));
+    }
+    if inf.out.len() != raw_len {
+        return Err(String::from("invalid png"));
+    }
+    // Adler-32 trailer, big-endian, at the byte after the stream.
+    if inf.pos + 4 > inf.data.len() {
+        return Err(String::from("invalid png"));
+    }
+    let want_adler = png_be32(&inf.data, inf.pos) as u32;
+    if want_adler != png_adler32(&inf.out) {
+        return Err(String::from("invalid png"));
+    }
+
+    // Unfilter + convert to ARGB, row by row.
+    let raw = inf.out;
+    let mut px: Vec<u32> = Vec::new();
+    let mut prev: Vec<u8> = Vec::new();
+    let mut k = 0;
+    while k < row_bytes {
+        prev.push(0u8);
+        k += 1;
+    }
+    let mut y = 0;
+    while y < height {
+        let row_start = y * (1 + row_bytes);
+        let filter = raw[row_start] as i32;
+        if filter > 4 {
+            return Err(String::from("invalid png"));
+        }
+        let mut cur: Vec<u8> = Vec::new();
+        let mut x = 0;
+        while x < row_bytes {
+            let byte = raw[row_start + 1 + x] as i32;
+            let mut left = 0;
+            if x >= channels {
+                left = cur[x - channels] as i32;
+            }
+            let up = prev[x] as i32;
+            let mut upleft = 0;
+            if x >= channels {
+                upleft = prev[x - channels] as i32;
+            }
+            let mut pred = 0;
+            if filter == 1 {
+                pred = left;
+            } else if filter == 2 {
+                pred = up;
+            } else if filter == 3 {
+                pred = (left + up) / 2;
+            } else if filter == 4 {
+                pred = png_paeth(left, up, upleft);
+            }
+            cur.push(((byte + pred) & 255) as u8);
+            x += 1;
+        }
+        // Convert this row's pixels.
+        let mut px_i = 0;
+        while px_i < width {
+            let base = px_i * channels;
+            let mut r = 0;
+            let mut g = 0;
+            let mut b = 0;
+            let mut a = 255;
+            if colour_type == 0 {
+                g = cur[base] as i32;
+                r = g;
+                b = g;
+                if trns.len() >= 2 {
+                    let tv = ((trns[0] as i32) << 8) | (trns[1] as i32);
+                    if g == tv {
+                        a = 0;
+                    }
+                }
+            } else if colour_type == 2 {
+                r = cur[base] as i32;
+                g = cur[base + 1] as i32;
+                b = cur[base + 2] as i32;
+                if trns.len() >= 6 {
+                    let tr = ((trns[0] as i32) << 8) | (trns[1] as i32);
+                    let tg = ((trns[2] as i32) << 8) | (trns[3] as i32);
+                    let tb = ((trns[4] as i32) << 8) | (trns[5] as i32);
+                    if r == tr && g == tg && b == tb {
+                        a = 0;
+                    }
+                }
+            } else if colour_type == 3 {
+                let idx = cur[base] as i32;
+                if idx * 3 + 2 >= palette.len() {
+                    return Err(String::from("invalid png"));
+                }
+                r = palette[idx * 3] as i32;
+                g = palette[idx * 3 + 1] as i32;
+                b = palette[idx * 3 + 2] as i32;
+                if idx < trns.len() {
+                    a = trns[idx] as i32;
+                }
+            } else if colour_type == 4 {
+                g = cur[base] as i32;
+                r = g;
+                b = g;
+                a = cur[base + 1] as i32;
+            } else {
+                r = cur[base] as i32;
+                g = cur[base + 1] as i32;
+                b = cur[base + 2] as i32;
+                a = cur[base + 3] as i32;
+            }
+            let argb = ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+            px.push(argb & PNG_MASK32);
+            px_i += 1;
+        }
+        prev = cur;
+        y += 1;
+    }
+
+    img.w = width;
+    img.h = height;
+    img.px = px;
+    return Ok(());
+}
+
+// Load and decode a PNG file. A read failure returns the
+// read_bytes error unchanged.
+pub fn png_load(path: &str, img: &mut PngImage) -> Result<(), String> {
+    let bytes = std::fs::read_bytes(path)?;
+    return png_decode(&bytes, &mut *img);
+}

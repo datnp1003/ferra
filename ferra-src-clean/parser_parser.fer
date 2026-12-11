@@ -126,7 +126,8 @@ pub fn parse_source(src: String, file: String) -> ParseResult {
     let nodes: Vec<i32> = Vec::new();
     let children: Vec<i32> = Vec::new();
     let strs: Vec<String> = Vec::new();
-    return ast_parse_result_new(f, false, msg, line, col, roots, nodes, children, strs);
+    let cfgs: Vec<String> = Vec::new();
+    return ast_parse_result_new(f, false, msg, line, col, roots, nodes, children, strs, cfgs);
 }
 
 // Parse an already-lexed token stream (shared borrow).
@@ -144,7 +145,8 @@ pub fn parse_tokens(r: &LexResult) -> ParseResult {
     let mut ch: Vec<i32> = Vec::new();
     let mut ss: Vec<String> = Vec::new();
     ss.push(String::from(""));
-    let roots = parse_program(r, &mut st, &mut nd, &mut ch, &mut ss);
+    let mut cfgs: Vec<String> = Vec::new();
+    let roots = parse_program(r, &mut st, &mut nd, &mut ch, &mut ss, &mut cfgs);
     let file = format!("{}", r.file);
     // Single exit point: the moved values (`file`, `roots`,
     // `nd`, `ch`, `ss`) leave here exactly once.
@@ -158,7 +160,7 @@ pub fn parse_tokens(r: &LexResult) -> ParseResult {
         eline = st[2];
         ecol = st[3];
     }
-    return ast_parse_result_new(file, ok, msg, eline, ecol, roots, nd, ch, ss);
+    return ast_parse_result_new(file, ok, msg, eline, ecol, roots, nd, ch, ss, cfgs);
 }
 
 // ---------- node-field reads (parser-local; direct indexing) ----------
@@ -411,6 +413,7 @@ pub fn parse_describe(code: i32, text: String, ch: i32) -> String {
         77 => { return "'['".to_string(); },
         78 => { return "']'".to_string(); },
         79 => { return "'?'".to_string(); },
+        82 => { return "'#'".to_string(); },
         _ => { return format!("token({})", code); },
     }
 }
@@ -491,22 +494,395 @@ pub fn parse_expect_gt(t: &LexResult, st: &mut Vec<i32>, ss: &mut Vec<String>) -
 
 // ---------- program / items ----------
 
+// ---------- v4.3.1: #[cfg(feature = "...")] attributes ----------
+// Mirrors `src/parser.rs::parse_cfg_attrs`/`parse_cfg_pred`
+// (docs/design/V4.3.1.md §5.1). The encoded predicate
+// (`feature=NAME`, `not(...)`, `all(...)`, `any(...)`) travels
+// in the cfg side table parallel to the root items; the AST
+// itself is unchanged. Any other attribute is a parse error —
+// attributes are never silently ignored.
+
+fn cfg_name_ok(name: &str) -> bool {
+    // [a-z][a-z0-9_-]*, at most 64 chars (manifest rule).
+    let n = name.len();
+    if n == 0 || n > 64 {
+        return false;
+    }
+    let c0 = name[0];
+    if c0 < 'a' || c0 > 'z' {
+        return false;
+    }
+    let mut i = 1;
+    while i < n {
+        let c = name[i];
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// One cfg predicate, encoded canonically. "" on error (the
+// error channel in `st`/`ss` is set); a valid predicate is
+// never empty.
+fn parse_cfg_pred(t: &LexResult, st: &mut Vec<i32>, ss: &mut Vec<String>) -> String {
+    if st[AST_ST_OK] == 0 {
+        return String::from("");
+    }
+    if parse_peek_code(t, &mut *st) != 1 {
+        let found = parse_describe_current(t, &mut *st);
+        let mut msg = String::from("expected identifier, found ");
+        msg.push_str(&found);
+        parse_err(t, &mut *st, &mut *ss, msg);
+        return String::from("");
+    }
+    let name = parse_peek_text(t, &mut *st);
+    parse_advance(t, &mut *st);
+    if name == "feature" {
+        if !parse_expect(t, &mut *st, &mut *ss, 45, "'=' after 'feature' in cfg") {
+            return String::from("");
+        }
+        if parse_peek_code(t, &mut *st) != 4 {
+            parse_err(t, &mut *st, &mut *ss, "expected a string feature name in cfg, e.g. #[cfg(feature = \"tls\")]".to_string());
+            return String::from("");
+        }
+        let fname = parse_peek_text(t, &mut *st);
+        parse_advance(t, &mut *st);
+        if !cfg_name_ok(&fname) {
+            let mut msg = String::from("invalid feature name '");
+            msg.push_str(&fname);
+            msg.push_str("' in cfg: feature names must start with a lowercase letter and contain only lowercase letters, digits, '-' and '_'");
+            parse_err(t, &mut *st, &mut *ss, msg);
+            return String::from("");
+        }
+        let mut out = String::from("feature=");
+        out.push_str(&fname);
+        return out;
+    }
+    if name == "not" || name == "all" || name == "any" {
+        let mut what = String::from("'(' after '");
+        what.push_str(&name);
+        what.push_str("' in cfg");
+        if !parse_expect(t, &mut *st, &mut *ss, 73, &what) {
+            return String::from("");
+        }
+        let mut args: Vec<String> = Vec::new();
+        if parse_peek_code(t, &mut *st) != 74 {
+            let mut more = true;
+            while more {
+                let a = parse_cfg_pred(t, &mut *st, &mut *ss);
+                if st[AST_ST_OK] == 0 {
+                    return String::from("");
+                }
+                args.push(a);
+                if parse_peek_code(t, &mut *st) == 69 {
+                    parse_advance(t, &mut *st);
+                    if parse_peek_code(t, &mut *st) == 74 {
+                        more = false;
+                    }
+                } else {
+                    more = false;
+                }
+            }
+        }
+        if !parse_expect(t, &mut *st, &mut *ss, 74, "')' in cfg") {
+            return String::from("");
+        }
+        if name == "not" && args.len() != 1 {
+            parse_err(t, &mut *st, &mut *ss, "cfg 'not(...)' takes exactly one predicate".to_string());
+            return String::from("");
+        }
+        let mut out = format!("{}", name);
+        out.push('(');
+        let mut i = 0;
+        while i < args.len() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&args[i]);
+            i += 1;
+        }
+        out.push(')');
+        return out;
+    }
+    let mut msg = String::from("unsupported cfg predicate '");
+    msg.push_str(&name);
+    msg.push_str("': only feature = \"...\", not(...), all(...), and any(...) are supported");
+    parse_err(t, &mut *st, &mut *ss, msg);
+    return String::from("");
+}
+
+// Zero or more attributes before an item: `#[cfg(...)]`
+// (v4.3.1) and at most one `#[test]` (v4.5, docs/design/
+// V4.5.md §2), in any order. Returns the encoded cfg
+// predicate ("" when ungated or on error), records the first
+// attribute's line in `line_out[0]` and the #[test] flag in
+// `test_out[0]`.
+fn parse_cfg_attrs(t: &LexResult, st: &mut Vec<i32>, ss: &mut Vec<String>, line_out: &mut Vec<i32>, test_out: &mut Vec<i32>) -> String {
+    test_out[0] = 0;
+    let mut preds: Vec<String> = Vec::new();
+    line_out[0] = 0;
+    while st[AST_ST_OK] == 1 && parse_peek_code(t, &mut *st) == 82 {
+        if line_out[0] == 0 {
+            line_out[0] = parse_peek_line(t, &mut *st);
+        }
+        parse_advance(t, &mut *st);
+        if !parse_expect(t, &mut *st, &mut *ss, 77, "'[' after '#'") {
+            return String::from("");
+        }
+        if parse_peek_code(t, &mut *st) != 1 {
+            let found = parse_describe_current(t, &mut *st);
+            let mut msg = String::from("expected identifier, found ");
+            msg.push_str(&found);
+            parse_err(t, &mut *st, &mut *ss, msg);
+            return String::from("");
+        }
+        let attr = parse_peek_text(t, &mut *st);
+        parse_advance(t, &mut *st);
+        if attr == "test" {
+            if test_out[0] == 1 {
+                parse_err(t, &mut *st, &mut *ss, "duplicate #[test] attribute on one item".to_string());
+                return String::from("");
+            }
+            if parse_peek_code(t, &mut *st) == 73 {
+                parse_err(t, &mut *st, &mut *ss, "#[test] takes no arguments; write plain #[test]".to_string());
+                return String::from("");
+            }
+            if !parse_expect(t, &mut *st, &mut *ss, 78, "']' to close the #[test] attribute") {
+                return String::from("");
+            }
+            test_out[0] = 1;
+            continue;
+        }
+        if attr != "cfg" {
+            let mut msg = String::from("unsupported attribute '#[");
+            msg.push_str(&attr);
+            msg.push_str("]': only #[cfg(feature = \"...\")] and #[test] are supported");
+            parse_err(t, &mut *st, &mut *ss, msg);
+            return String::from("");
+        }
+        if !parse_expect(t, &mut *st, &mut *ss, 73, "'(' after 'cfg'") {
+            return String::from("");
+        }
+        let pred = parse_cfg_pred(t, &mut *st, &mut *ss);
+        if st[AST_ST_OK] == 0 {
+            return String::from("");
+        }
+        if !parse_expect(t, &mut *st, &mut *ss, 74, "')' to close 'cfg('") {
+            return String::from("");
+        }
+        if !parse_expect(t, &mut *st, &mut *ss, 78, "']' to close the cfg attribute") {
+            return String::from("");
+        }
+        preds.push(pred);
+    }
+    if preds.len() == 0 {
+        return String::from("");
+    }
+    if preds.len() == 1 {
+        return format!("{}", preds[0]);
+    }
+    let mut out = String::from("all(");
+    let mut i = 0;
+    while i < preds.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&preds[i]);
+        i += 1;
+    }
+    out.push(')');
+    return out;
+}
+
+
+// v4.5: render a type node for the #[test] return-type
+// diagnostic (mirrors `ast::type_to_string` for the shapes a
+// return type can take).
+fn test_type_string(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: i32) -> String {
+    if ty < 0 {
+        return String::from("()");
+    }
+    let kind = ast_kind(nd, ty);
+    if kind == AST_TYPE_UNIT {
+        return String::from("()");
+    }
+    if kind == AST_TYPE_NAMED {
+        let mut out = format!("{}", ss[ast_text(nd, ty)]);
+        let llen = ast_llen(nd, ty);
+        if llen > 0 {
+            out.push('<');
+            let mut i = 0;
+            while i < llen {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let arg = ch[ast_lst(nd, ty) + i];
+                out.push_str(&test_type_string(nd, ch, ss, arg));
+                i += 1;
+            }
+            out.push('>');
+        }
+        return out;
+    }
+    if kind == AST_TYPE_REF {
+        let mut out = String::from("&");
+        if ast_ch(nd, ty) == 1 {
+            out.push_str("mut ");
+        }
+        out.push_str(&test_type_string(nd, ch, ss, ast_a(nd, ty)));
+        return out;
+    }
+    if kind == AST_TYPE_ARRAY {
+        let mut out = String::from("[");
+        out.push_str(&test_type_string(nd, ch, ss, ast_a(nd, ty)));
+        out.push_str("; ");
+        out.push_str(&format!("{}", ast_i0(nd, ty)));
+        out.push(']');
+        return out;
+    }
+    if kind == AST_TYPE_SLICE {
+        let mut out = String::from("[");
+        out.push_str(&test_type_string(nd, ch, ss, ast_a(nd, ty)));
+        out.push(']');
+        return out;
+    }
+    if kind == AST_TYPE_TUPLE {
+        let mut out = String::from("(");
+        let llen = ast_llen(nd, ty);
+        let mut i = 0;
+        while i < llen {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let arg = ch[ast_lst(nd, ty) + i];
+            out.push_str(&test_type_string(nd, ch, ss, arg));
+            i += 1;
+        }
+        out.push(')');
+        return out;
+    }
+    if kind == AST_TYPE_RAWPTR {
+        let mut out = String::from("*const ");
+        if ast_ch(nd, ty) == 1 {
+            out = String::from("*mut ");
+        }
+        out.push_str(&test_type_string(nd, ch, ss, ast_a(nd, ty)));
+        return out;
+    }
+    if kind == AST_TYPE_DYN {
+        let mut out = String::from("dyn ");
+        out.push_str(&format!("{}", ss[ast_text(nd, ty)]));
+        return out;
+    }
+    if kind == AST_TYPE_IMPL_TRAIT {
+        let mut out = String::from("impl ");
+        out.push_str(&format!("{}", ss[ast_text(nd, ty)]));
+        return out;
+    }
+    return String::from("?");
+}
+
+// v4.5 (§2.2-2.3): register a top-level fn name in this file
+// and, for a #[test] fn, validate its signature and rename it
+// to the reserved internal name `__ferra_test__<name>` (a new
+// string-table entry; the shared name string is untouched).
+// Returns false after recording a parse error.
+fn apply_test_attr(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &Vec<i32>, ss: &mut Vec<String>, f: i32, is_test: i32, seen_names: &mut Vec<String>, seen_test: &mut Vec<i32>) -> bool {
+    let name = format!("{}", ss[nd[f * AST_STRIDE + 1]]);
+    if name.starts_with("__ferra_test__") {
+        let mut msg = String::from("function name `");
+        msg.push_str(&name);
+        msg.push_str("` uses the reserved prefix `__ferra_test__`; rename it");
+        parse_err(t, &mut *st, &mut *ss, msg);
+        return false;
+    }
+    let mut i = 0;
+    while i < seen_names.len() {
+        // `#[test] fn main` may sit beside a normal `main`.
+        let main_pair = name == "main" && is_test != seen_test[i];
+        if seen_names[i] == name && (is_test == 1 || seen_test[i] == 1) && !main_pair {
+            let mut msg = String::from("duplicate definition of `");
+            msg.push_str(&name);
+            msg.push_str("`: a #[test] function cannot share its name with another function in the same file");
+            parse_err(t, &mut *st, &mut *ss, msg);
+            return false;
+        }
+        i += 1;
+    }
+    seen_names.push(format!("{}", name));
+    seen_test.push(is_test);
+    if is_test == 0 {
+        return true;
+    }
+    if nd[f * AST_STRIDE + 3] > 0 {
+        let mut msg = String::from("#[test] function `");
+        msg.push_str(&name);
+        msg.push_str("` must not be generic");
+        parse_err(t, &mut *st, &mut *ss, msg);
+        return false;
+    }
+    if nd[f * AST_STRIDE + 9] > 0 {
+        let mut msg = String::from("#[test] function `");
+        msg.push_str(&name);
+        msg.push_str("` must take no parameters");
+        parse_err(t, &mut *st, &mut *ss, msg);
+        return false;
+    }
+    let ret = nd[f * AST_STRIDE + 4];
+    if ret >= 0 && nd[ret * AST_STRIDE + 0] != AST_TYPE_UNIT {
+        let mut msg = String::from("#[test] function `");
+        msg.push_str(&name);
+        msg.push_str("` must return `()`, not `");
+        msg.push_str(&test_type_string(&*nd, ch, &*ss, ret));
+        msg.push('`');
+        parse_err(t, &mut *st, &mut *ss, msg);
+        return false;
+    }
+    let mut internal = String::from("__ferra_test__");
+    internal.push_str(&name);
+    let idx = ast_ss_push(&mut *ss, internal);
+    nd[f * AST_STRIDE + 1] = idx;
+    return true;
+}
+
 // Parse the whole token stream into root item nodes.
 // Mirrors `src/parser.rs::parse_program` (visibility is the
 // `pub` flag in each item node's `ch` slot; the module name
 // is "" for a single file — the loader fills it in, B4).
-pub fn parse_program(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>) -> Vec<i32> {
+pub fn parse_program(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, cfgs: &mut Vec<String>) -> Vec<i32> {
     let mut roots: Vec<i32> = Vec::new();
+    // v4.5: top-level fn names seen in this file (duplicate /
+    // reserved-prefix checks, §2.3).
+    let mut seen_names: Vec<String> = Vec::new();
+    let mut seen_test: Vec<i32> = Vec::new();
     while st[AST_ST_OK] == 1 {
         let code = parse_peek_code(t, &mut *st);
         if code == 0 {
             break;
         }
+        // v4.3.1: cfg attributes come before `pub`.
+        let mut cfg_line: Vec<i32> = Vec::new();
+        cfg_line.push(0);
+        let mut test_flag: Vec<i32> = Vec::new();
+        test_flag.push(0);
+        let cfg_pred = parse_cfg_attrs(t, &mut *st, &mut *ss, &mut cfg_line, &mut test_flag);
+        let is_test = test_flag[0];
+        if st[AST_ST_OK] == 0 {
+            break;
+        }
         // `pub` is allowed before any item.
         let mut pub_flag = 0;
-        if code == 30 {
+        if parse_peek_code(t, &mut *st) == 30 {
             parse_advance(t, &mut *st);
             pub_flag = 1;
+        }
+        // The cfg side-table entry for this item ("" ungated).
+        let mut cfg_entry = String::from("");
+        if cfg_pred.len() > 0 {
+            cfg_entry = format!("{}{}:{}", pub_flag, cfg_line[0], cfg_pred);
         }
         let code2 = parse_peek_code(t, &mut *st);
         // v3.1.0: `unsafe fn` at top level (an `unsafe` not
@@ -515,11 +891,19 @@ pub fn parse_program(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
         if code2 == 29 {
             let n1 = parse_peek_at_code(t, &mut *st, 1);
             if n1 == 10 {
+                if is_test == 1 {
+                    parse_err(t, &mut *st, &mut *ss, "#[test] cannot be applied to an `unsafe fn`; write a plain `fn` and use an `unsafe` block inside the body".to_string());
+                    break;
+                }
                 let f = parse_fn(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag, 0);
                 if f < 0 {
                     break;
                 }
+                if !apply_test_attr(t, &mut *st, &mut *nd, &*ch, &mut *ss, f, 0, &mut seen_names, &mut seen_test) {
+                    break;
+                }
                 roots.push(f);
+                cfgs.push(format!("{}", cfg_entry));
                 continue;
             }
         }
@@ -528,7 +912,11 @@ pub fn parse_program(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
             if f < 0 {
                 break;
             }
+            if !apply_test_attr(t, &mut *st, &mut *nd, &*ch, &mut *ss, f, is_test, &mut seen_names, &mut seen_test) {
+                break;
+            }
             roots.push(f);
+                cfgs.push(format!("{}", cfg_entry));
         } else if code2 == 1 {
             // v4.0: `async fn` at top level (`async` is a
             // contextual keyword — an identifier everywhere
@@ -536,12 +924,20 @@ pub fn parse_program(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
             let t2 = parse_peek_text(t, &mut *st);
             let n1 = parse_peek_at_code(t, &mut *st, 1);
             if t2 == "async" && n1 == 10 {
+                if is_test == 1 {
+                    parse_err(t, &mut *st, &mut *ss, "#[test] cannot be applied to an `async fn`; write a plain `fn` and use `std::future::block_on` inside the body".to_string());
+                    break;
+                }
                 parse_advance(t, &mut *st);
                 let f = parse_fn(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag, 1);
                 if f < 0 {
                     break;
                 }
+                if !apply_test_attr(t, &mut *st, &mut *nd, &*ch, &mut *ss, f, 0, &mut seen_names, &mut seen_test) {
+                    break;
+                }
                 roots.push(f);
+                cfgs.push(format!("{}", cfg_entry));
                 continue;
             }
             let found = parse_describe_current(t, &mut *st);
@@ -550,36 +946,65 @@ pub fn parse_program(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
             parse_err(t, &mut *st, &mut *ss, msg);
             break;
         } else if code2 == 14 {
+            if is_test == 1 {
+                parse_err(t, &mut *st, &mut *ss, "#[test] can only be applied to a free function, not a `struct`".to_string());
+                break;
+            }
             let s = parse_struct(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag);
             if s < 0 {
                 break;
             }
             roots.push(s);
+                cfgs.push(format!("{}", cfg_entry));
         } else if code2 == 15 {
+            if is_test == 1 {
+                parse_err(t, &mut *st, &mut *ss, "#[test] can only be applied to a free function, not an `enum`".to_string());
+                break;
+            }
             let e = parse_enum(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag);
             if e < 0 {
                 break;
             }
             roots.push(e);
+                cfgs.push(format!("{}", cfg_entry));
         } else if code2 == 13 {
+            if is_test == 1 {
+                parse_err(t, &mut *st, &mut *ss, "#[test] can only be applied to a free function, not a `const`".to_string());
+                break;
+            }
             let c = parse_const(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag);
             if c < 0 {
                 break;
             }
             roots.push(c);
+                cfgs.push(format!("{}", cfg_entry));
         } else if code2 == 32 {
+            if is_test == 1 {
+                parse_err(t, &mut *st, &mut *ss, "#[test] can only be applied to a free function, not an `impl` block".to_string());
+                break;
+            }
             let im = parse_impl(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag);
             if im < 0 {
                 break;
             }
             roots.push(im);
+                cfgs.push(format!("{}", cfg_entry));
         } else if code2 == 33 {
+            if is_test == 1 {
+                parse_err(t, &mut *st, &mut *ss, "#[test] can only be applied to a free function, not a `trait`".to_string());
+                break;
+            }
             let tr = parse_trait(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag);
             if tr < 0 {
                 break;
             }
             roots.push(tr);
+                cfgs.push(format!("{}", cfg_entry));
         } else if code2 == 31 {
+            if is_test == 1 {
+                parse_err(t, &mut *st, &mut *ss, "#[test] can only be applied to a free function, not a `mod` declaration".to_string());
+                break;
+            }
             // `mod foo;` — resolved by the module loader (B4),
             // not here. An inline module body is not supported.
             // The span is the module NAME's position (Rust).
@@ -599,6 +1024,7 @@ pub fn parse_program(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
             }
             let m = ast_node_new(&mut *nd, AST_ITEM_MOD, name, pub_flag, -1, -1, -1, -1, -1, 0, 0, line, col);
             roots.push(m);
+                cfgs.push(format!("{}", cfg_entry));
         } else {
             let found = parse_describe_current(t, &mut *st);
             let mut msg = String::from("expected item, found ");
