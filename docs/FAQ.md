@@ -1,6 +1,6 @@
 # Ferra — Frequently Asked Questions
 
-> Status: 2026-12-11, Ferra **4.3.1**, `cargo test` **607**.
+> Status: 2026-12-11, Ferra **4.5.0**, `cargo test` **617**.
 > This page answers questions from the verified state of the project
 > only. Every section has a **Shipped / Not yet** table: "shipped"
 > means it is implemented and measured in this repository; "not yet"
@@ -10,7 +10,7 @@
 > page says so instead of guessing.
 >
 > See also: `README.md` (quick start), `docs/SPEC.md` (the language
-> specification, current: v4.3), `.agents/plan.md` (living project
+> specification, current: v4.5), `.agents/plan.md` (living project
 > status), `docs/INDEX.md` (full doc map).
 
 ---
@@ -21,8 +21,9 @@ Ferra is a memory-safe programming language that compiles **straight
 to x86-64 machine code** — a static Linux ELF executable — with no
 LLVM, no external assembler or linker, and no garbage collector.
 It has Rust-like syntax and ownership (moves, borrows, no null),
-and is deliberately simpler than Rust: no lifetime annotations, no
-`unsafe` escape hatch that actually works yet.
+and is deliberately simpler than Rust: no lifetime annotations.
+`unsafe` (raw pointers, inline asm, `volatile`) exists since v3.1.0
+for freestanding/kernel code.
 
 - Source files use the `.fer` extension; the entry point is
   `fn main()`.
@@ -68,16 +69,26 @@ other toolchain: it is a static ELF, so download it and run it.
 
 ### Prebuilt binary (recommended)
 
+The quickest way is the installer, which downloads the latest
+release into `~/.local/bin` and verifies its SHA-256:
+
+```sh
+curl -fsSL -o install.sh \
+  https://raw.githubusercontent.com/datnp1003/ferra/main/tooling/install.sh
+sh install.sh
+```
+
+Or by hand:
+
 1. Download the release binary from the GitHub releases page:
-   `https://github.com/datnp1003/ferra/releases`
-   (v1.3.0 is published; v2.0.0 is prepared, not yet published —
+   `https://github.com/datnp1003/ferra/releases` (latest: v4.5.0,
    see §9).
 2. Put it on your `PATH`, for example `~/.local/bin/ferra` or
    `/usr/local/bin/ferra`, and make it executable (`chmod +x`).
 3. Check it works:
 
 ```sh
-ferra --version   # ferra 4.3.1
+ferra --version   # ferra 4.5.0
 ferra --help
 ```
 
@@ -102,9 +113,9 @@ yet; building from this repo is the install.
 
 | Area | Status |
 |---|---|
-| Prebuilt Linux x86-64 binary (static ELF, no Rust needed to run it) | shipped (v1.3.0 release) |
+| Prebuilt Linux x86-64 binary (static ELF, no Rust needed to run it) | shipped (latest: v4.5.0 release) |
 | Build from source with `cargo build --release` | shipped |
-| Installer script (`curl … \| sh`) | not yet |
+| Installer scripts (`tooling/install.sh`, `tooling/install.ps1`) | shipped |
 | `cargo install` package | not yet |
 | Windows binary in the release | not yet (cross-compile with `--target windows-x86_64`, see §5) |
 
@@ -168,12 +179,14 @@ fn main() {
 | Multithreading: `std::thread::spawn`/`join`, `Mutex<T>`, `Send`/`Sync` | shipped (v1.2) |
 | Bounded mpsc channels: `channel(cap)`, blocking `send`, `recv() -> Option<T>` | shipped (v1.3) |
 | Tuple destructuring `let (a, b) = expr;` | shipped (v1.3) |
-| `dyn Trait` trait objects, `impl Trait` types | not yet |
-| Associated types / associated constants, default trait bodies, generic trait methods | not yet |
-| Raw pointers (`*const T` / `*mut T`), even in `unsafe` blocks | not yet |
-| `async`/`await`, atomics, scoped threads | not yet |
-| Unbounded channels, `try_send`/`try_recv`, `select` | not yet |
-| Regex | not yet (deliberate v1 scope) |
+| Freestanding mode, raw pointers (`*const T` / `*mut T`), inline `asm!`, `volatile` | shipped (v3.1) |
+| Atomics, `sleep`/`yield_now`, scoped threads, futex `Mutex`, `try_lock` | shipped (v3.2) |
+| Unbounded channels, `try_send`/`try_recv`, `select` (2 receivers) | shipped (v3.2) |
+| `async`/`await`, `dyn Trait`, `impl Trait` returns, associated types/constants, default trait bodies, generic trait methods, `Condvar` | shipped (v4.0) |
+| DNS, IPv6, socket timeouts/non-blocking; `regex`, `json`, `crypto`, `tls` packages | shipped (v4.2) |
+| Unit tests: `#[test]`, `assert!`/`assert_eq!`, `ferra test` | shipped (v4.5) |
+| Closures, function pointers | not yet |
+| `Box<dyn Trait>` / `&dyn Trait`, supertraits, const generics | not yet |
 
 Notes on the shipped multithreading model (`docs/design/V1.2.md`, `docs/design/V1.3.md`):
 threads are spawned from a **bare function name** plus one owned
@@ -239,7 +252,8 @@ methods on builtin targets are not callable — use a free function.
 | LSP completion with 12 snippet templates (`fn`, `struct`, `enum`, `impl`, `trait`, `match`, `println!`, `eprintln!`, `let`, `for`, `while`, `if`) | shipped |
 | Symbol + method completion (after `.` when the receiver type is known) | shipped |
 | VS Code extension (`editors/vscode/`): `.fer` language, TextMate grammar, the same 12 snippets, LSP client, Format/Run/Check commands | shipped (packaged as `ferra-2.0.0.vsix`, **not** published to the marketplace) |
-| LSP: references, rename, signature help, code actions, document/workspace symbols, semantic tokens, incremental sync, `completionItem/resolve` | not yet |
+| LSP: references, rename, signature help, document/workspace symbols, semantic tokens, incremental sync, `completionItem/resolve` | shipped (v4.1) |
+| LSP: refactoring code actions beyond rename, debugger (DAP) | not yet |
 | LSP: hover/definition/completion need a successful check (a file that never checked clean has no analysis; snippets still work) | known limit |
 | VS Code extension run inside real VS Code | not verified — install the `.vsix` on a machine with VS Code + the Ferra binary and confirm (see `docs/VERIFICATION.md` §7 for what was checked without real VS Code: typecheck, compile, activation under a stub, grammar/snippets validity). The `.vsix` on disk is version 4.1.0, repackaged from the 4.1.0 source — real-VS-Code run still open |
 
@@ -262,8 +276,8 @@ buffer-only workflows show a "cannot read" diagnostic until saved).
 | Unit tests | shipped (v4.5.0): `#[test]` + `ferra test` (package/single-file, filter, feature flags, per-test process isolation), `assert!`/`assert_eq!`; no `#[should_panic]`/`#[ignore]`/`#[cfg(test)]`, no `tests/` directory, no parallel runner/timeouts yet |
 | Game library | not yet |
 | macOS target | implemented (Intel + ARM64), not yet executed on a real Mac |
-| Package registry / publishing | not yet |
-| Writing an OS (freestanding mode, raw pointers, inline asm, drivers) | not yet — long-term goal, see §10 |
+| Hosted public package registry | not yet (registry is local and file-based, v3.4) |
+| Writing an OS | freestanding mode, raw pointers, inline asm and Multiboot2 images shipped (v3.1); FerOS drivers, display server and a full kernel not yet — see §10 |
 | Windows/macOS `.exe`/`.app` distribution, signed binaries | not yet |
 
 ---
@@ -307,9 +321,9 @@ was not needed and was not done.
   (2,081,489 bytes). The port lineage (v1.2 threads + v1.3
   channels) is also byte-identical (2,236,272 bytes), with test
   drivers at 308 passed + 2 documented differences, 0 failed.
-- The two compilers are now at the same version: both report
-  `ferra 2.1.0` (the v2.0 package manager was ported to the
-  Ferra-written compiler, P0–P8, and re-bootstrapped byte-identical).
+- The two compilers are at the same version: both report
+  `ferra 4.5.0` (every language release since v2.0 was ported to the
+  Ferra-written compiler and re-bootstrapped byte-identical).
   New features are still implemented in the Rust compiler first,
   then ported to the Ferra compiler.
 - **Rust is still needed in two places:** (1) as the seed to build
@@ -328,7 +342,7 @@ was not needed and was not done.
 |---|---|
 | Self-hosting bootstrap (stage-1 → 2 → 3, byte-identical) | shipped |
 | Ferra-written compiler supports v1.2 threads + v1.3 channels | shipped |
-| Ferra-written compiler supports v2.0 projects | not yet (port deferred) |
+| Ferra-written compiler supports v2.0+ projects (ported through v4.5; stage-2 == stage-3, 5,557,145 bytes) | shipped |
 | Build the compiler without Rust (Ferra seed binary) | not yet |
 | Rust crates used by the compiler | none — `Cargo.toml` has no dependencies |
 
@@ -336,38 +350,41 @@ was not needed and was not done.
 
 ## 9. Releases
 
-| Release | Status |
-|---|---|
-| v1.3.0 | **published** by Dat on 2026-12-09 — https://github.com/datnp1003/ferra/releases/tag/v1.3.0 |
-| v1.2.0 | prepared, **not published** (superseded by v1.3.0) |
-| v2.0.0 | re-prepared from HEAD `cd7ac61` **including LSP + formatter** (326 tests, binary 3,493,152 bytes, SHA-256 `868692f82dec848566fb05e02fdd4c5adbc8476c813b286633bd64c7472d528f`), **not published** — Dat must tag v2.0.0 at the new head and create the release manually |
+Published on https://github.com/datnp1003/ferra/releases:
 
-Notes: the GitHub connector has no `create_release` / `create_tag`
-/ upload tool, so releases are created manually. The earlier
-v2.0.0 prep (commit `658118f`, 274 tests, binary SHA-256 starting
-`b6663f7f…`) did **not** include LSP and is superseded — do not
-use that binary or tag `658118f`. The release binary lives in
-`release/` (git-ignored), so it is not in a `git clone` — download
-it from the release page or from Luna's link.
+| Release | Published |
+|---|---|
+| v4.5.0 (latest) | 2026-12-11 |
+| v3.1.0 | 2026-12-10 |
+| v3.0.0 | 2026-12-10 |
+| v2.0.0 | 2026-12-09 |
+| v1.3.0 | 2026-12-09 |
+
+v2.1, v3.2–v3.4 and v4.0–v4.4 were prepared (notes in
+`docs/releases/`) but not published separately; their changes are
+included in v4.5.0. The release binary lives in `release/`
+(git-ignored), so it is not in a `git clone` — download it from the
+release page.
 
 ---
 
 ## 10. What is next? (roadmap)
 
-1. **v2.0 port** — package manager in the Ferra-written compiler
-   (in progress).
-2. **macOS** — Mach-O target, after Windows.
-3. **Libraries** — GUI, web server, network, game as separate
-   libraries, grouped in a monorepo; package registry later.
-4. **FerOS (long term, ~v3.0)** — freestanding mode, raw pointers,
-   inline asm, and drivers, so an OS can be written in Ferra.
-   Planned as a server OS first: small kernel + virtio drivers
-   (network, block, serial) + TCP/IP stack, no GUI. Writing an OS
-   needs a bootloader, page tables, a scheduler, interrupts, and
-   syscalls — none of which exists yet.
-5. **Formal benchmark pack** — CLI startup / tiny build / runtime
-   p50 numbers, published with the benchmark commit.
-6. **Grants / funding** — deferred until the language is standard
+Done so far: the v2.0 port, the macOS target (structural), HTTP /
+network / crypto / TLS / GUI libraries, freestanding mode (v3.1) and
+the benchmark pack. Next, from `docs/ROADMAP.md` and
+`.agents/plan.md`:
+
+1. **FerOS** — drivers (virtio network, block, serial, framebuffer),
+   a display server for the `packages/ui` desktop, scheduler and
+   syscalls, booted under QEMU.
+2. **Real-hardware verification** — run the Windows and macOS
+   binaries on real machines, the VS Code extension in real VS Code.
+3. **Hybrid post-quantum TLS negotiation** — wire the v4.4
+   X25519+ML-KEM combiner into `packages/tls`.
+4. **Language gaps** — closures/function pointers, `Box<dyn Trait>`,
+   supertraits, `#[should_panic]`/`#[ignore]` for tests.
+5. **Grants / funding** — deferred until the language is standard
    (stable toolchain, published releases, presentable repo).
 
 ---

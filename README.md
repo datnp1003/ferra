@@ -41,9 +41,13 @@ fn main() {
   itself and depends only on the Rust standard library.
 - **Self-hosted.** A Ferra-written compiler bootstraps itself; stage-2 and
   stage-3 outputs are byte-identical.
-- **Ready for real tools.** Threads, mutexes, channels, TCP/UDP sockets,
-  an HTTP library, a package manager, a formatter, a language server and
-  a unit-test runner (`#[test]` + `ferra test`, v4.5).
+- **Ready for real tools.** Threads, atomics, channels, async/await,
+  TCP/UDP with DNS and IPv6, TLS 1.3 and crypto written in Ferra, a
+  package manager with registry/git dependencies, a formatter, a language
+  server and a unit-test runner (`#[test]` + `ferra test`, v4.5).
+- **Down to bare metal.** Freestanding mode, raw pointers, inline asm and
+  `volatile` for kernel code; `--boot multiboot2` images load under
+  QEMU/GRUB.
 
 ## Platform support
 
@@ -53,6 +57,7 @@ fn main() {
 | `windows-x86_64` | PE32+ | Verified under Wine |
 | `macos-x86_64` | Mach-O | Structural verification only |
 | `macos-aarch64` | Mach-O | Structural verification only |
+| `freestanding-x86_64` | ELF64, Multiboot2 | No OS underneath; boot under QEMU |
 
 Project status and roadmap: [`.agents/plan.md`](.agents/plan.md).
 
@@ -107,9 +112,13 @@ cd hello
 ferra add text-utils --path ../text-utils --version ^0.1.0
 ferra build                       # writes target/hello, creates ferra.lock
 ferra build --locked              # fail if ferra.lock is missing or stale
+ferra test                        # run #[test] functions
+ferra clean                       # remove target/
 ```
 
-Dependencies are path-only. Items are called with qualified paths
+Dependencies can be local paths, a versioned registry (`ferra publish`
+uploads to it) or a git URL, with optional dependencies gated by
+`[features]`. Items are called with qualified paths
 (`text_utils::double(21)`), and only `pub` items are visible across
 packages. Workspaces group packages under a root manifest
 (`[workspace] members = ["crates/*"]`): build one member with
@@ -163,24 +172,28 @@ display-server protocol: [`docs/design/V4.3.md`](docs/design/V4.3.md).
 | Standard types | `Vec<T>`, `Box<T>`, `Option<T>`, `Result<T, E>`, `HashMap` |
 | Memory safety | ownership and moves, `Copy` for scalars and `&T`, borrow checker with located errors (use-after-move, dangling references, aliasing `&mut`) |
 | Control flow | `if`/`else` expressions, `loop`/`while`/`for`, exhaustive `match`, `?` operator |
-| Abstraction | generic functions, structs and methods (monomorphized); traits with bounds (static dispatch); `impl` on structs and enums |
-| Concurrency | `std::thread::spawn`/`join`, `Mutex<T>`, `Send`/`Sync`, bounded mpsc channels |
-| Networking | `std::net`: `TcpListener`, `TcpStream`, `UdpSocket` (blocking, errors as `Result<T, String>`); HTTP library package `packages/http/` |
-| Crypto | `packages/crypto/`: SHA-2/SHA-3/SHAKE, HMAC/HKDF, AES-GCM, ChaCha20-Poly1305, X25519, P-256/P-384/P-521, RSA, ML-KEM-768, ML-DSA-65, hybrid X25519+ML-KEM combiner (v4.4.0); TLS 1.3 in `packages/tls/` (hybrid negotiation not yet) |
+| Abstraction | generic functions, structs and methods (monomorphized); traits with bounds, default bodies, associated types/constants and generic methods; `dyn Trait` objects and `impl Trait` returns; `impl` on structs and enums |
+| Concurrency | `std::thread::spawn`/`join`/`sleep`/`scope`, `Mutex<T>` (futex, `try_lock`), `Condvar`, atomics, `Send`/`Sync`; bounded and unbounded mpsc channels with `try_send`/`try_recv`/`select`; `async fn`/`.await` |
+| Networking | `std::net`: `TcpListener`, `TcpStream`, `UdpSocket`, IPv6, DNS, timeouts, non-blocking mode, `shutdown`/`try_clone`; packages `http` (keep-alive, chunked, router, static files), `dns`, `json`, `regex` |
+| Low level | `unsafe`, raw pointers (`*const T`/`*mut T`), `asm!`, `volatile`, freestanding mode (v3.1.0) |
+| Crypto | `packages/crypto/`: SHA-2/SHA-3/SHAKE, HMAC/HKDF, AES-GCM, ChaCha20-Poly1305, X25519, P-256/P-384/P-521, RSA, ML-KEM-768, ML-DSA-65, hybrid X25519+ML-KEM combiner (v4.4.0); TLS 1.3 client and server in `packages/tls/`, interop-tested against `curl` and OpenSSL (hybrid negotiation not yet) |
 | GUI | `packages/ui/`: software framebuffer, PNG decoding, themes, widgets, layout, desktop shell; FerOS/QEMU presentation not yet available |
 | Modules and std | `mod`/`pub`, `std::env::args`, `std::fs` (read, write, directories) |
 | Packages | `ferra.toml` manifests, path/registry/git dependencies, workspaces, `ferra.lock`, incremental builds, `[features]` with optional dependencies (`dep:<name>`) and `#[cfg(feature = "...")]` gating (v4.3.1) |
+| Testing | `#[test]` functions, `assert!`/`assert_eq!`, `ferra test` with filters and per-test process isolation (v4.5.0) |
 
-**Not yet supported:** `dyn Trait`, associated types, raw pointers,
-`async`/`await`, atomics, non-blocking sockets/TLS, registry/git dependencies. The full list of
-shipped and missing features is in [`docs/FAQ.md`](docs/FAQ.md).
+**Not yet supported:** closures and function pointers, `Box<dyn Trait>` /
+`&dyn Trait`, supertraits, const generics, `#[should_panic]`/`#[ignore]`,
+hybrid post-quantum TLS negotiation, and a FerOS display server. The full
+list of shipped and missing features is in [`docs/FAQ.md`](docs/FAQ.md).
 
 ## Tooling
 
 | Command | Purpose |
 |---|---|
 | `ferra fmt [path]` | Token-stream formatter: 4-space indent, K&R braces, comment-preserving, idempotent. `--check` and `--diff` for CI. |
-| `ferra lsp` | Language server over stdio: diagnostics, hover, go-to-definition, completion with snippets. |
+| `ferra test` | Builds and runs `#[test]` functions, one process per test; filter by name, `--features`, workspace members. |
+| `ferra lsp` | Language server over stdio: diagnostics, hover, go-to-definition, completion, references, rename, signature help, document/workspace symbols, semantic tokens, incremental sync. |
 | [`editors/vscode/`](editors/vscode/) | VS Code extension: syntax highlighting, snippets, LSP client, Format/Run/Check commands. |
 
 Design and limits: [`docs/design/LSP-FMT.md`](docs/design/LSP-FMT.md).
@@ -204,7 +217,7 @@ ferra-src-clean/   Ferra-written compiler (current self-hosting lineage)
 ferra-src/         Ferra-written compiler, first lineage, kept for bootstrap fixtures
 tests/             End-to-end .fer programs, formatter goldens, borrow-error cases, LSP sessions, package fixtures
 examples/          CLI tools written in Ferra: wc, grep, wordfreq, srep, sortuniq
-packages/          Example packages: http library + hello-server, text-utils, wc, diamond fixture
+packages/          Libraries (http, json, regex, dns, crypto, tls, ui) and demos (hello-server, tls-server, ui-demo, wc, …)
 editors/vscode/    VS Code extension
 tooling/           Installers (install.sh, install.ps1)
 bench/             Benchmark runner and recorded results
