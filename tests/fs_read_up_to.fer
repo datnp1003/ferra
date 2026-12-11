@@ -1,0 +1,76 @@
+// docs/design/V4.2.md §4.7: `std::fs::read_up_to` — read at most `n`
+// bytes of a file (stops at EOF), so it can read a prefix of an
+// unbounded file such as `/dev/urandom` (which `read_bytes` cannot,
+// since it reads to EOF). Expected stdout:
+// `5\n104 101 108 108 111 \n48\n0\ncannot open file\n16\n32`.
+fn main() {
+    let data: Vec<u8> = vec![
+        104u8,
+        101u8,
+        108u8,
+        108u8,
+        111u8,
+        32u8,
+        119u8,
+        111u8,
+        114u8,
+        108u8,
+        100u8,
+    ];
+    match std::fs::write_bytes("/tmp/ferra_read_up_to_tmp.bin", &data) {
+        Ok(()) => {},
+        Err(e) => {
+            println!("write err {}", e);
+            return;
+        },
+    }
+    // First 5 bytes ("hello").
+    let first = match std::fs::read_up_to("/tmp/ferra_read_up_to_tmp.bin", 5) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("read err {}", e);
+            return;
+        },
+    };
+    println!("{}", first.len());
+    let mut i = 0;
+    while i < first.len() {
+        print!("{} ", first[i]);
+        i = i + 1;
+    }
+    println!("");
+    // More than the file holds: stops at EOF with the whole file.
+    let whole = match std::fs::read_up_to("/tmp/ferra_read_up_to_tmp.bin", 100) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("read err {}", e);
+            return;
+        },
+    };
+    println!("{}", whole.len());
+    // n = 0 returns an empty Vec.
+    let empty = match std::fs::read_up_to("/tmp/ferra_read_up_to_tmp.bin", 0) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("read err {}", e);
+            return;
+        },
+    };
+    println!("{}", empty.len());
+    let _ = std::fs::remove_file("/tmp/ferra_read_up_to_tmp.bin");
+    // Missing file.
+    match std::fs::read_up_to("/tmp/ferra_no_such_file.bin", 5) {
+        Ok(_) => println!("unexpected ok"),
+        Err(e) => println!("{}", e),
+    }
+    // /dev/urandom: a bounded read must return exactly n bytes
+    // (and must not hang, unlike `read_bytes` on this path).
+    match std::fs::read_up_to("/dev/urandom", 16) {
+        Ok(b) => println!("{}", b.len()),
+        Err(e) => println!("urandom err {}", e),
+    }
+    match std::fs::read_up_to("/dev/urandom", 32) {
+        Ok(b) => println!("{}", b.len()),
+        Err(e) => println!("urandom err {}", e),
+    }
+}

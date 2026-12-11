@@ -1,0 +1,7 @@
+HTTP/1.1 200 OK
+Content-Type: application/json
+access-control-allow-origin: *
+Content-Length: 11
+Connection: keep-alive
+
+{"id":"42"}

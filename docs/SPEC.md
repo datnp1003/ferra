@@ -1,9 +1,14 @@
-# Ferra Language Specification — v3.1
+# Ferra Language Specification — v4.1
 > Name confirmed on 2026-12-08: **Ferra** (from *ferrum* = iron, evoking Rust without colliding). Rejected alternative: ByteLang (BL).
 > Goal: a compiler that compiles **straight to x86-64 machine code, as a Linux ELF executable**, and is **memory-safe like Rust** — no GC, no null, no use-after-free, no data race in safe code.
 > v2.1 (2026-12-10): version bump only — no language changes; the tree moved to 2.1.0 development after the v2.0.0 release prep (to be tagged at 37189d2).
 > v3.0.0 (2026-12-10): `std::net` (TcpListener/TcpStream/UdpSocket, blocking, `Result<T, String>` errors) and an HTTP library package (`packages/http/`, example server `packages/hello-server/`) — see docs/design/NET.md; macOS ARM64 target (`--target macos-aarch64`, structural verification only); `ferra fmt` + `ferra lsp` ported to the Ferra-written compiler; allocator lock fix for multithreaded allocation. Released 2026-12-10 (docs/releases/RELEASE-v3.0.0.md). No breaking language changes.
-> v3.1.0 (2026-12-10, not yet released): freestanding mode, raw pointers, inline asm, `volatile` — see docs/design/V3.1.md.
+> v3.1.0 (2026-12-10): freestanding mode, raw pointers, inline asm, `volatile` — see docs/design/V3.1.md. Released 2026-12-10 (docs/releases/RELEASE-v3.1.0.md).
+> v3.2.0 (2026-12-10): concurrency complete — atomics (`std::sync::atomic`), `std::thread::sleep` / `yield_now`, scoped threads (`std::thread::scope`), channel `try_send` / `try_recv` / `select` / unbounded channels, `Mutex::try_lock` + poisoning rule (poisoned state currently unreachable — see §8.5), futex-based blocking Mutex (no more spinning under contention); `std::net` ported to the Ferra-written compiler (TCP only; UDP remains). See docs/design/V3.2.md and docs/self-hosting/PORT-V3.2.md. Send-on-closed (Q7/B8) still open pending Dat's decision.
+> v3.3.0 (2026-12-10): verification & distribution — no language changes. Intel macOS `ferra_argc` bug fixed (B1: the Mach-O writer used a 48-byte writable-quad tail for seven quads, so `ferra_argc` pointed into read-only `__const`; now 56 bytes, `__data` 64 bytes, with a regression test); verification report (`docs/VERIFICATION.md` — per-target execution record and Dat's manual steps for real-Intel-Mac, real-Apple-Silicon, real-Windows, `install.ps1`, real VS Code); benchmark pack re-run (`docs/BENCHMARK.md`); LSP harness + bench pack stale-version fixes. B3/B5/B6 still open (real-hardware execution, UDP `send_to`, Windows/VS Code).
+> v3.4.0 (2026-12-10, not yet released): packages that scale — registry dependencies (versioned deps resolved from a local file-based registry, checksum verified, exact version in `ferra.lock`) and git dependencies (git URL + `rev`/`tag`/`branch`), `ferra publish` (version rules, `ferra.toml` validation, `--dry-run`), `ferra clean` (removes `target/` and cached builds), incremental builds (fingerprint = source hash + compiler version; unchanged packages are a no-op — second build prints `fresh <path>`), caching under `~/.ferra/` (offline use from a populated cache via `--offline`), `std::fs::remove_file` / `remove_dir`. `[features]` deferred to v4.x (no `#[cfg(feature)]` mechanism yet). See docs/design/V3.4.md and docs/self-hosting/PORT-V3.4.md. B3/B5/B6 still open.
+> v4.1.0 (2026-12-11, not yet released): tooling that understands code — LSP `textDocument/references`, `rename` (with `prepareRename`), `signatureHelp`, document symbols, workspace symbols, semantic tokens, `completionItem/resolve`, incremental sync (replacing full sync); formatter edge cases F1–F6 (unary spacing, generic break, comment struct literal, `--diff` trailing newline, v3.1/v4.0 syntax golden, `unsafe fn` blank line); VS Code extension repackaged at 4.1.0. No language changes. See docs/design/V4.1.md. B3/B5/B6/B8 still open; v3.2.0/v3.3.0/v3.4.0/v4.0.0 still unpublished — Dat decides the publish order.
+> v4.0.0 (2026-12-11, not yet released): a more expressive language — `async fn` / `.await` with `std::future::block_on` (eager thread-backed futures built on the v3.2 thread primitives, one OS thread per live future; no state-machine executor yet), `dyn Trait` trait objects (vtable dispatch, bare `dyn Trait` only, object-safety rules in the type checker), `impl Trait` return types (opaque, one concrete type), associated types and associated constants in traits (`type Item;` / `const N: i32;`, no defaults), default trait method bodies (checked per inheriting impl), generic trait methods, and `std::sync::Condvar` (`new` / `wait` / `notify_one` / `notify_all`, Mesa semantics). See docs/design/V4.0.md and docs/self-hosting/PORT-V4.0.md. B3/B5/B6/B8 still open; v3.2.0/v3.3.0/v3.4.0 still unpublished — Dat decides the publish order.
 > v2.0 (2026-12-09): package manager — `ferra.toml` manifests, path dependencies, `ferra.lock` lockfile, workspaces, per-package name mangling (`__ferra__{pkg}__{module}__{item}`), qualified paths `pkg::item`, `ferra new` / `init` / `add`, project-mode `build` / `run` / `check` (§8.1 and docs/design/V2.0.md). Single-file mode is unchanged and unmangled. Formatter (`ferra fmt`, idempotent, 4-space indent, K&R braces) and language server (`ferra lsp`: diagnostics, hover, go-to-definition, completion with snippets — see docs/design/LSP-FMT.md).
 > v1.3 (2026-12-09): bounded multi-producer / single-consumer channels — `std::sync::mpsc::channel(cap) -> (Sender<T>, Receiver<T>)`, blocking `send` / `recv() -> Option<T>`, `Sender::clone`, close-on-drop (drain then `None`; `send` on a closed channel panics); tuple destructuring `let (a, b) = expr;` (§8 and docs/design/V1.3.md). Futex-based blocking, no libc, no pthread, in both emitters.
 > v1.1 (2026-12-09): floats (`f32`/`f64`), `String` ordering, char arithmetic and case conversion, `HashMap::keys()`, `.lines()`, `.clone()`, `eprintln!`/`eprint!`, flow-sensitive moves across branches, `return` as a match-arm body, generic methods, `impl` on structs/enums/`f64`/`Vec<f64>`, float compound assignment, real traits (`trait` definitions, `impl Trait for Type`, trait bounds on generic functions, static dispatch — §6).
@@ -283,6 +288,35 @@ Flow-sensitivity (v1.1): a move in one `if`/`else` branch or `match` arm does no
   default method bodies, generic trait methods, trait methods
   without a `self` parameter, and a generic `impl Trait for
   Pair<T>` (see docs/design/V1.1.md). Example: `tests/traits.fer`.
+  (Most of these landed in v4.0, next bullet.)
+- Traits in v4.0 (see docs/design/V4.0.md for the full design): `dyn Trait`
+  trait objects — a bare `dyn Trait` value is a heap box `[vtable, data]`
+  and method calls dispatch through the vtable (one vtable per
+  (trait, concrete type) pair actually used, methods in trait-declaration
+  order); only object-safe traits may be used as `dyn` (all methods
+  `&self` / `&mut self`, not generic, no `Self` except the receiver, no
+  associated type in a signature); coercion from a concrete single-slot
+  value to `dyn Trait` happens wherever the expected type is `dyn Trait`
+  (let annotation, parameter, return, struct field, tuple element).
+  `dyn` is never `Send` in v4.0 (no `dyn Trait + Send`, no `&dyn Trait`,
+  no `Vec<dyn Trait>`, no downcasting). `impl Trait` return types — a
+  function may return `impl Trait` when every return yields one concrete
+  single-slot type that implements the trait; the caller sees only the
+  trait's methods. Associated types and constants — a trait declares
+  `type Item;` / `const N: i32;` (no defaults) and an impl must define
+  every one (`type Item = i32;` concrete only, `const N: i32 = 42;`
+  integer literal only); `Self::Item` / `Self::N` inside a trait or
+  impl, `T::Item` in a generic function bounded by the trait,
+  `Concrete::Item` / `Concrete::N` directly. Default trait method bodies
+  — a trait may give a method a body and an impl may omit it (the body
+  is checked per inheriting impl, with `Self` and associated types
+  substituted); an impl may override it. Generic trait methods —
+  `fn m<T: Bound>(&self, x: T)` in a trait and in its impls (same type
+  parameters, names + bounds + order), monomorphized per call, `T`
+  inferred from the arguments (no turbofish), never object-safe.
+  Example: `tests/traits_assoc.fer`, `tests/traits_default.fer`,
+  `tests/traits_generic_method.fer`, `tests/dyn_basic.fer`,
+  `tests/impl_trait_basic.fer`.
 - `unsafe` blocks (v1.0): `unsafe { ... }` parses, typechecks and
   runs as an ordinary block; since v3.1.0 it is the boundary for
   raw-pointer operations, `volatile` access and `asm!` (see
@@ -362,15 +396,15 @@ fn main() {
 
 Full design: `docs/design/V2.0.md`. A **package** is a directory with a `ferra.toml` manifest and `src/` sources: a binary package has `src/main.fer` (or `src/bin/<name>.fer` for `[[bin]]` targets), a library package has a `[lib]` section and `src/lib.fer`. A **workspace** is a root manifest with `[workspace] members = [...]` (globs with single-segment `*`), optionally also a root package.
 
-**Manifest (`ferra.toml`).** Hand-written TOML subset; sections `[package]` (`name`, `version` semver `MAJOR.MINOR.PATCH`, `edition`), `[dependencies]` (path dependencies: `name = { path = "../text-utils", version = "^0.1.0" }`), `[lib]`, `[[bin]]`, `[workspace]`. Package names are lowercase `a-z0-9` with `-`/`_` separators (`text-utils` and `text_utils` normalize to the same package); `std` is reserved. A version requirement is `^x.y.z` (caret), `=x.y.z` (exact), or absent (any version). Only path dependencies exist in v2.0 — no registry, no git dependencies. `ferra` (compiler version) and `edition` compatibility are checked at resolution time.
+**Manifest (`ferra.toml`).** Hand-written TOML subset; sections `[package]` (`name`, `version` semver `MAJOR.MINOR.PATCH`, `edition`), `[dependencies]` (path dependencies: `name = { path = "../text-utils", version = "^0.1.0" }`; registry dependencies: `name = { version = "^0.2.0" }` or `name = { version = "^0.2.0", registry = "<path-or-file://-URL>" }`; git dependencies: `name = { git = "<url>", tag = "v0.2.0" }` — `rev` for a pinned commit, `tag` or `branch` for a moving ref; exactly one source kind per entry), `[lib]`, `[[bin]]`, `[workspace]`. Package names are lowercase `a-z0-9` with `-`/`_` separators (`text-utils` and `text_utils` normalize to the same package); `std` is reserved. A version requirement is `^x.y.z` (caret), `=x.y.z` (exact), or absent (any version). A bare `version` is a registry dependency; `version` may also accompany `path` or `git` as a requirement on the resolved version. The default registry is `<ferra-home>/registry` (a local file-based registry: `<registry>/index/<name>` with lines `<version> <checksum> <dirname>`, package trees `<name>-<version>/`); `http(s)://` registry URLs are an error (remote registries are not supported yet). Git dependencies are cloned with the `git` CLI into `<ferra-home>/git/<fnv16(url@ref)>/` (`rev` is never re-fetched; `tag`/`branch` are re-fetched on non-offline builds). `[features]` is not a section (deferred to v4.x — unknown-section error). `ferra` (compiler version) and `edition` compatibility are checked at resolution time.
 
-**Resolution and lockfile.** Dependencies resolve to exactly one version per package (single-version rule); conflicting requirements, cycles, same-name-different-paths, duplicate normalized names, and self-dependencies are errors. The resolved graph is recorded in `ferra.lock` (format version 1, sorted, one entry per package with `source = "path+..."` relative to the lockfile directory). `ferra build --locked` fails instead of updating a missing or out-of-date lockfile.
+**Resolution and lockfile.** Dependencies resolve to exactly one version per package (single-version rule); conflicting requirements, cycles, same-name-different-paths, duplicate normalized names, and self-dependencies are errors. Registry dependencies resolve from the registry index (highest version satisfying the requirement); git dependencies resolve from the cached checkout (the checkout's manifest must name the declared package). The resolved graph is recorded in `ferra.lock` (format version 1, sorted, one entry per package with `source = "path+..."` relative to the lockfile directory, `source = "registry+<name>@<version>"` for registry deps, `source = "git+<url>@<ref>"` for git deps, and an optional `checksum = "<hex>"` line for registry/git entries — the FNV-1a 64-bit tree checksum, integrity only, not cryptographic). `ferra build --locked` fails instead of updating a missing or out-of-date lockfile, and compares the checksum when both sides have one.
 
 **Visibility and name resolution (the §5 rules).** Items are addressed as `pkg::item` (package name normalized: `text-utils::double` is written `text_utils::double` in source). Bare names resolve only within the current package; a bare call to a name defined only in a dependency is an error naming the qualified path. A qualified path naming a package that is not a direct dependency is an error ("not a dependency"). Only `pub` items are visible across packages; cross-package use of a non-`pub` item is an error naming the defining package. Two modules of one package defining the same bare name make a bare call ambiguous (error listing both candidates). Generic functions, traits, structs, and enums work across packages; a trait bound may be a qualified path (`fn f<T: text_utils::Printable>(x: T)`), and `impl pkg::Trait for Type` is allowed. Inherent methods on builtin targets (`impl i32`) are renamed per package and are not callable across packages in v2.0 — use a free function instead. Error messages always show qualified names (`text_utils::double`), never mangled internal names.
 
-**CLI.** `ferra new <name> [--lib]` / `ferra init [--lib]` scaffold a package (`ferra.toml`, `src/main.fer` or `src/lib.fer`, `.gitignore` with `/target`); `ferra add <name> --path <dir> [--version <req>]` adds a path dependency (textual insertion, rest of the file byte-preserved). Project mode: `ferra build` / `run` / `check` with no `.fer` argument walk up from the current directory looking for `ferra.toml`; `--manifest-path` points at a manifest file, `-p <package>` selects a workspace member, `--workspace` builds/checks every member, `--locked` verifies the lockfile, `--bin <name>` selects one binary, `--target windows-x86_64` cross-compiles. Binaries go to `target/<name>` (`.exe` on Windows) next to the discovered manifest. Every build recompiles from source — no caching in v2.0. `ferra build foo.fer` remains single-file mode: unchanged v1.3 behaviour, no manifest lookup, no mangling.
+**CLI.** `ferra new <name> [--lib]` / `ferra init [--lib]` scaffold a package (`ferra.toml`, `src/main.fer` or `src/lib.fer`, `.gitignore` with `/target`); `ferra add <name> --path <dir> [--version <req>]` adds a path dependency (textual insertion, rest of the file byte-preserved); `ferra add <name> --version <req> [--registry <spec>]` adds a registry dependency (verifies it resolves, prints a note with the resolved version); `ferra add <name> --git <url> [--rev <rev> | --tag <tag> | --branch <branch>]` adds a git dependency (verifies with `git ls-remote` unless `--offline`). `ferra publish [--manifest-path <path>] [--registry <spec>] [--token <token>] [--dry-run]` publishes a package to a registry (no path dependencies; no branch git dependencies — pin `rev`/`tag`; the version must not already exist and must exceed the latest published version; `--dry-run` prints `would publish … (checksum <hex>)` and writes nothing). `ferra clean [--cache] [--ferra-home <dir>]` removes `target/` (prints `removed <path>`), `--cache` also removes `<ferra-home>/cache`; prints `nothing to clean` when there is nothing. Project mode: `ferra build` / `run` / `check` with no `.fer` argument walk up from the current directory looking for `ferra.toml`; `--manifest-path` points at a manifest file, `-p <package>` selects a workspace member, `--workspace` builds/checks every member, `--locked` verifies the lockfile, `--bin <name>` selects one binary, `--offline` resolves registry/git dependencies from the populated cache only, `--registry <url>` overrides the default registry, `--ferra-home <dir>` sets the per-user Ferra directory (default `$FERRA_HOME` else `$HOME/.ferra`; the Ferra-written compiler defaults to `./.ferra` under the cwd), `--target windows-x86_64` cross-compiles. Binaries go to `target/<name>` (`.exe` on Windows) next to the discovered manifest. Incremental builds (v3.4): a fingerprint file `<target>/.fingerprints/<normalized-name>.fp` (one line `<hex> <compiler-version> <target-triple>`, FNV-1a over the source set `ferra.toml` + `*.fer` mixed with the compiler version and target) decides staleness per package; a build whose every package is current and whose binaries all exist prints `fresh <path>` per binary and skips compilation entirely, otherwise it prints `stale: <names>` and builds, then writes fingerprints. `ferra build foo.fer` remains single-file mode: unchanged v1.3 behaviour, no manifest lookup, no mangling.
 
-**Not in v2.0:** registry or git dependencies, version ranges beyond caret/exact, `[dev-dependencies]` / `[build-dependencies]`, features, `ferra publish`, `ferra clean`, incremental compilation, or loading projects in the Ferra-written compiler — that port is done (P0–P8, verified 2026-12-09: the Ferra-written compiler loads v2.0 projects, port-stage2 vs port-stage3 byte-identical; see docs/self-hosting/PORT-V2.0.md).
+**Not in v2.0:** version ranges beyond caret/exact, `[dev-dependencies]` / `[build-dependencies]`, features, build scripts (a package cannot run code at build time — deliberate, for security), or loading projects in the Ferra-written compiler — that port is done (P0–P8, verified 2026-12-09: the Ferra-written compiler loads v2.0 projects, port-stage2 vs port-stage3 byte-identical; see docs/self-hosting/PORT-V2.0.md). Registry/git dependencies, `ferra publish`, `ferra clean`, and incremental builds landed in v3.4 (see above and docs/design/V3.4.md); `[features]` is deferred to v4.x.
 - v1 stdlib (implemented as compiler builtins / runtime helpers, not Ferra source):
   - `println!`, `print!`, `eprintln!`, `eprint!` (v1.1: the `e` variants print to stderr), `panic!`
   - `format!` (B0b, see below)
@@ -385,7 +419,19 @@ Full design: `docs/design/V2.0.md`. A **package** is a directory with a `ferra.t
     - `std::thread::spawn(f, arg) -> JoinHandle<T>` — spawns a thread running the named free function `f` (one owned argument, no closures, no generic thread functions); `h.join() -> T` consumes the handle and returns the thread's value. Dropping a handle without joining detaches the thread. A panic in any thread, or `main` returning, ends the whole process (exit 101 on panic).
     - `Mutex<T>` (`Mutex::new(v)`, `Copy` handle to a heap box) and `MutexGuard<T>` (`m.lock() -> MutexGuard<T>`; `*g` is the protected value, unlocked when the guard drops). `Mutex` can only protect an integer, `bool`, `char`, `f32`/`f64` or `String` in v1.2. Only one guard per mutex may be live per function (borrow checker).
     - `Send`/`Sync` are compiler-known predicates, not traits: only owned, single-slot values cross a thread boundary — no `&T`, `&mut T` or `&[T]` at any depth, no `MutexGuard`, no struct/tuple/array/user-enum argument or return value. Violations are compile errors (exact messages in docs/design/V1.2.md §2.4).
-    - Not in v1.2: channels, `async`/`await`, user-facing atomics, thread-local storage, scoped threads, `try_lock`, poisoning, `sleep`/`yield`.
+    - Not in v1.2: channels, `async`/`await`, user-facing atomics, thread-local storage, scoped threads, `try_lock`, poisoning, `sleep`/`yield`. (All but `async`/`await` and thread-local storage landed in v3.2, below.)
+  - Concurrency, complete (v3.2, see docs/design/V3.2.md for the full design):
+    - Atomics — `std::sync::atomic::AtomicBool` / `AtomicI32` / `AtomicUsize` (`AtomicUsize` holds an `i64`; there is no `usize` type). `AtomicBool::new(b)` / `AtomicI32::new(n)` / `AtomicUsize::new(n)`, `load()`, `store(v)`, `compare_exchange(expected, desired) -> bool`. Sequential consistency only; no `fetch_add`, no weaker orderings, no generic `Atomic<T>`. Atomics are `Copy`, `Send` and `Sync`.
+    - `std::thread::sleep(ms: i32)` (at-least-ms, `ms <= 0` returns at once) and `std::thread::yield_now()`. On Linux/macOS x86-64 backed by `nanosleep` / `sched_yield`; on Windows by `Sleep`. Not supported on macOS ARM64 yet (compile error).
+    - Scoped threads — `std::thread::scope(f, &x)` / `(&mut x)`: spawns the thread and joins it inside the call, so the thread function may borrow from the parent scope. The thread function takes exactly one borrowed argument (`&A` / `&mut A`, single-slot `A`) and must not return a borrowed value. An owned argument, an owned-param function, a borrowed return, or a borrow that dies before the join are compile errors (exact messages in docs/design/V3.2.md §3.4).
+    - Channel upgrades — `tx.try_send(v) -> bool` (false = full; the value is not consumed at runtime, but the checker conservatively treats it as moved), `rx.try_recv() -> Option<T>` (`None` = empty OR closed-and-drained), `std::sync::mpsc::select(rx1, rx2) -> (i32, Option<T>)` (exactly 2 receivers, same `T`, borrowed; first wins on a tie or on close), `std::sync::mpsc::unbounded_channel() -> (Sender<T>, Receiver<T>)` (linked-list queue; the bounded channel stays the default with exact semantics).
+    - `Mutex` upgrades — `m.try_lock() -> Option<MutexGuard<T>>` (`None` if contended or poisoned) and `m.is_poisoned() -> bool`. Poisoning rule: `lock()` on a poisoned mutex panics (`mutex is poisoned`, exit 101). **Honest limitation: in v3.2 no path can poison a mutex**, because any panic exits the whole process (no unwinding) — the word, the checks, and the API exist, but the state is currently unreachable. The Linux `Mutex` now blocks on a futex instead of spinning (a thread blocked on a contended mutex consumes ~0 CPU, measured); Windows (SRWLOCK) and macOS (pthread_mutex) behaviour is unchanged.
+    - Send-on-closed is unchanged: `send` / `try_send` on a closed channel still panic (`send on closed channel`, exit 101). Whether to keep the panic or return `Result<(), T>` is open decision Q7/B8, pending Dat (§12).
+    - Not in v3.2: `async`/`await`, `Condvar`, thread pools, `fetch_add`, weaker atomic orderings, multi-thread scopes, `select` over 3+ receivers or with timeouts. (`async`/`await` and `Condvar` landed in v4.0, next bullet.)
+  - Async/await + Condvar (v4.0, see docs/design/V4.0.md for the full design):
+    - `async fn name(params) -> T { ... }` — calling it returns a `Future<T>` at once (eager: the body starts running on a new OS thread immediately, via the v3.2 `spawn` machinery); `expr.await` inside an `async fn` consumes the future and joins it (an `await` outside an `async fn` is a compile error); `std::future::block_on(fut) -> T` is the synchronous entry point from `fn main`; `std::future::sleep(ms: i32) -> Future<()>` awaits a sleep. Async parameters and returns must be single-slot, `Send`, reference-free values; no generic async fns, no `async main`, no async methods or trait methods, no `unsafe async fn`. A dropped future detaches its thread (like dropping a `JoinHandle`). Async is not available in freestanding mode. **Honest limitation: v4.0 futures are thread-backed, not a state-machine/cooperative executor** — each live future costs one OS thread; the state-machine transform is deferred future work.
+    - `std::sync::Condvar` — `Condvar::new()`, `cv.wait(guard: MutexGuard<T>) -> MutexGuard<T>` (atomically unlocks and waits, re-locks before returning; Mesa semantics — always re-check the condition in a loop, spurious wakeups are possible), `cv.notify_one()`, `cv.notify_all()`. `Condvar` is a `Copy` handle like `Mutex`. Implemented on Linux (futex), Windows (`SleepConditionVariableSRW`) and macOS x86-64 (`pthread_cond_*`); a compile error on macOS ARM64 and in freestanding mode.
+    - Not in v4.0: generators/coroutines, multiple executors, `select!` / `join!`, `Future` combinators, `Condvar::wait_timeout`, thread pools, `fetch_add`.
   - Channels (v1.3, see docs/design/V1.3.md for the full design):
     - `std::sync::mpsc::channel(cap: i32) -> (Sender<T>, Receiver<T>)` — a bounded multi-producer, single-consumer channel (one heap box, futex-based blocking, no libc, no pthread). `T` must be an owned, single-slot, `Send` value (no `&T`, no `MutexGuard`, no struct/tuple/array/user-enum); `T` is inferred from the context or from the first `send`, and defaults to `i32` when unknowable. `cap` must be positive — `channel(0)` or a negative capacity panics (`channel capacity must be positive`, exit 101).
     - `tx.send(v)` blocks when the channel is full and moves `v` into the channel; `rx.recv() -> Option<T>` blocks when the channel is empty and returns `Some(v)`, or `None` once all senders have dropped and the channel is drained. `tx.clone()` returns another `Sender<T>`; `Receiver` cannot be cloned. `Sender` and `Receiver` are `Move` (not `Copy`); `Sender` is `Send` when `T` is `Send`, neither is `Sync`.
@@ -697,7 +743,7 @@ Q16). What is still missing is listed in docs/design/NET.md
 timeouts, static files, full JSON, router/middleware,
 Windows/macOS, Ferra-compiler port).
 
-**v3.1.0 (2026-12-10, not yet released):**
+**v3.1.0 (2026-12-10):**
 Freestanding mode (`--target freestanding-x86_64`,
 `freestanding = true`, `--boot multiboot2`, `--linker-script`
 subset), raw pointers (`*const T` / `*mut T`, `&raw`,
@@ -710,7 +756,51 @@ allocator, panic-to-halt, no-syscall audit). Full design in
 docs/design/V3.1.md (as-built deviations in docs/design/V3.1.md
 §14); Ferra-written compiler port done and verified 2026-12-10
 (docs/self-hosting/PORT-V3.1.md). QEMU boot unverified
-(no QEMU on the host).
+(no QEMU on the host); closed by FerOS F0 (boots on QEMU 8.2.2).
+Released 2026-12-10 (docs/releases/RELEASE-v3.1.0.md).
+
+**v3.2.0 (2026-12-10, not yet released):**
+Concurrency, complete (docs/design/V3.2.md): atomics
+(`std::sync::atomic`), `std::thread::sleep` / `yield_now`,
+scoped threads (`std::thread::scope`), channel `try_send` /
+`try_recv` / `select` / unbounded channels, `Mutex::try_lock` +
+poisoning rule (poisoned state currently unreachable — no
+unwinding), futex-based blocking Mutex on Linux (contended
+mutex: 0% CPU measured). `std::net` ported to the Ferra-written
+compiler (TCP only; UDP remains). Ferra-written compiler port
+done and verified 2026-12-10 (docs/self-hosting/PORT-V3.2.md):
+re-bootstrap stage-2 vs stage-3 byte-identical (4,231,583
+bytes), all gates green under port-stage3, `cargo test` 474/474.
+Send-on-closed (Q7/B8) still open pending Dat.
+
+**v3.3.0 (2026-12-10, not yet released):**
+Verification & distribution (docs/VERIFICATION.md): no language
+changes. Intel macOS `ferra_argc` bug fixed (B1 — 48-byte quad
+tail for seven quads; now `MAC_DATA_QUADS_BYTES = 56`,
+`__data` 64 bytes, `mac_data_quads_layout` regression test).
+Re-bootstrap stage-2 vs stage-3 byte-identical (see
+docs/releases/RELEASE-v3.3.0.md for the measured sizes),
+all gates green, `cargo test` 475/475. B3/B5/B6 still open
+(real-hardware execution, UDP `send_to`, Windows/VS Code).
+
+**v3.4.0 (2026-12-10, not yet released):**
+Packages that scale (docs/design/V3.4.md): registry dependencies
+(versioned deps from a local file-based registry, FNV-1a checksum
+verified, exact version in `ferra.lock`) and git dependencies
+(git URL + `rev`/`tag`/`branch`); `ferra publish` (version rules,
+`ferra.toml` validation, `--dry-run`), `ferra clean` (removes
+`target/` and cached builds), incremental builds (fingerprint =
+source hash + compiler version; unchanged packages are a no-op),
+caching under `~/.ferra/` with `--offline` use from a populated
+cache; `std::fs::remove_file` / `remove_dir` (new language
+addition, so the Ferra-written compiler can implement `ferra
+clean`). `[features]` deferred to v4.x. Ported to the
+Ferra-written compiler and verified 2026-12-10
+(docs/self-hosting/PORT-V3.4.md): re-bootstrap stage-2 vs
+stage-3 byte-identical (see docs/releases/RELEASE-v3.4.0.md
+for the measured sizes), all gates green under port-stage3,
+`cargo test` 497/497. B3/B5/B6 still open (real-hardware
+execution, UDP `send_to`, Windows/VS Code).
 
 ## 11. Branding
 

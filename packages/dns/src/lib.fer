@@ -1,0 +1,743 @@
+// dns — a minimal DNS resolver in Ferra (V4.2.md §1.3).
+//
+// Ordinary Ferra code on top of `std::net` + `std::fs` — no
+// compiler change is needed. `lookup_host` resolves a hostname
+// to literal IP addresses (v4 as "a.b.c.d", v6 as "::1" without
+// brackets — pass the result through `join_host_port` before
+// `connect`). Order: (1) literal IP addresses need no lookup;
+// (2) /etc/hosts (exact name match, first match wins per
+// family, v4 addresses before v6); (3) a DNS query to the
+// first nameserver in /etc/resolv.conf. The query tries UDP
+// first; if the UDP send fails (the dev sandbox blocks UDP
+// sendto with EPERM — ROADMAP B5), it falls back to
+// DNS-over-TCP (2-byte length prefix, RFC 7766) on the same
+// nameserver. Both transports speak the same message format.
+// A/AAAA answers, CNAME chains (max 8 hops), name compression
+// pointers, and truncated (TC-bit) UDP replies (retry over
+// TCP) are handled. Errors: "invalid hostname" (empty name,
+// bad characters, over 253 bytes), "unknown host" (no records
+// / NXDOMAIN), "dns lookup failed" (no nameserver readable,
+// IO error, malformed reply, timeout after both transports).
+// No caching; /etc/hosts is re-read on every call.
+
+// ---------- small helpers ----------
+
+// Byte-exact substring (same shape as `http::substr` —
+// String range slicing does not compile, so this loop over
+// `s[i]` + `push` stands in for it).
+fn substr(s: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// Split on ASCII spaces/tabs, skipping empty fields.
+fn split_fields(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == ' ' || c == '\t' {
+            if !cur.is_empty() {
+                out.push(cur.clone());
+                cur = String::from("");
+            }
+        } else {
+            cur.push(c);
+        }
+        i += 1;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    return out;
+}
+
+// Does `s` contain the character `c`?
+fn contains_char(s: &str, c: char) -> bool {
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == c {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn vec_contains(v: &Vec<String>, s: &str) -> bool {
+    let mut i = 0;
+    while i < v.len() {
+        if v[i].clone() == s {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// ---------- hostname validation ----------
+
+fn valid_hostname(name: &str) -> bool {
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    let mut label_len = 0;
+    let mut i = 0;
+    while i < name.len() {
+        let c = name[i];
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '.'
+            || c == '_';
+        if !ok {
+            return false;
+        }
+        if c == '.' {
+            if label_len == 0 || label_len > 63 {
+                return false;
+            }
+            label_len = 0;
+        } else {
+            if label_len == 0 && c == '-' {
+                return false;
+            }
+            label_len = label_len + 1;
+            if label_len > 63 {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    if label_len == 0 {
+        return false;
+    }
+    if name[name.len() - 1] == '-' {
+        return false;
+    }
+    return true;
+}
+
+// The dotted-quad itself when `name` is an IPv4 literal,
+// else "".
+fn parse_ipv4_literal(name: &str) -> String {
+    let mut parts = 0;
+    let mut cur: i32 = 0;
+    let mut digits = 0;
+    let mut i = 0;
+    while i < name.len() {
+        let c = name[i];
+        if c == '.' {
+            if digits == 0 || cur > 255 {
+                return String::from("");
+            }
+            parts = parts + 1;
+            cur = 0;
+            digits = 0;
+        } else if c >= '0' && c <= '9' {
+            cur = cur * 10 + ((c as i32) - 48);
+            digits = digits + 1;
+            if digits > 3 || cur > 255 {
+                return String::from("");
+            }
+        } else {
+            return String::from("");
+        }
+        i += 1;
+    }
+    if digits == 0 || cur > 255 || parts != 3 {
+        return String::from("");
+    }
+    return String::from(name);
+}
+
+// A loose IPv6-literal check (hex digits, ':', '.'): a
+// malformed one is still rejected later by `connect` with
+// "invalid address".
+fn is_ipv6_literal(name: &str) -> bool {
+    if !contains_char(name, ':') {
+        return false;
+    }
+    let mut i = 0;
+    while i < name.len() {
+        let c = name[i];
+        let ok = (c >= '0' && c <= '9')
+            || (c >= 'a' && c <= 'f')
+            || (c >= 'A' && c <= 'F')
+            || c == ':'
+            || c == '.';
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// ---------- /etc/hosts and /etc/resolv.conf ----------
+
+// All /etc/hosts addresses for `name` (v4 first, then v6);
+// empty when the file is unreadable or has no match.
+fn lookup_hosts(name: &str) -> Vec<String> {
+    let mut v4s: Vec<String> = Vec::new();
+    let mut v6s: Vec<String> = Vec::new();
+    let text = match std::fs::read_to_string("/etc/hosts") {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let lower = String::from(name).to_lowercase();
+    let lines = text.lines();
+    let mut li = 0;
+    while li < lines.len() {
+        let line = lines[li].clone();
+        let hash = line.find("#");
+        let clean = if hash < 0 {
+            line.clone()
+        } else {
+            substr(&line, 0, hash)
+        };
+        let fields = split_fields(&clean);
+        if fields.len() >= 2 {
+            let ip = fields[0].clone();
+            let mut fi = 1;
+            while fi < fields.len() {
+                if fields[fi].clone().to_lowercase() == lower {
+                    if contains_char(&ip, ':') {
+                        if !vec_contains(&v6s, &ip) {
+                            v6s.push(ip.clone());
+                        }
+                    } else if !vec_contains(&v4s, &ip) {
+                        v4s.push(ip.clone());
+                    }
+                    break;
+                }
+                fi = fi + 1;
+            }
+        }
+        li = li + 1;
+    }
+    let mut out = v4s;
+    let mut vi = 0;
+    while vi < v6s.len() {
+        out.push(v6s[vi].clone());
+        vi = vi + 1;
+    }
+    return out;
+}
+
+// The first nameserver in /etc/resolv.conf, or "".
+fn first_nameserver() -> String {
+    let text = match std::fs::read_to_string("/etc/resolv.conf") {
+        Ok(t) => t,
+        Err(_) => return String::from(""),
+    };
+    let lines = text.lines();
+    let mut li = 0;
+    while li < lines.len() {
+        let fields = split_fields(&lines[li].clone());
+        if fields.len() >= 2 && fields[0].clone() == "nameserver" {
+            return fields[1].clone();
+        }
+        li = li + 1;
+    }
+    return String::from("");
+}
+
+// ---------- wire format ----------
+
+// A cursor over a DNS message. The helpers take `&mut
+// Reader` and touch `r.data` / `r.pos` directly — taking
+// `&` of a struct field does not compile, and neither does
+// assigning through a dereferenced `&mut i32`, so the
+// cursor is a struct, not a pair of locals.
+
+struct Reader {
+    data: Vec<u8>,
+    pos: i32,
+}
+
+fn reader_u8(r: &mut Reader) -> Result<i32, String> {
+    if r.pos < 0 || r.pos >= r.data.len() {
+        return Err(String::from("dns lookup failed"));
+    }
+    let v = r.data[r.pos] as i32;
+    r.pos = r.pos + 1;
+    return Ok(v);
+}
+
+fn reader_u16(r: &mut Reader) -> Result<i32, String> {
+    // Inlined, not `reader_u8` twice: passing the `&mut`
+    // parameter on would move it (no reborrowing).
+    if r.pos < 0 || r.pos + 1 >= r.data.len() {
+        return Err(String::from("dns lookup failed"));
+    }
+    let hi = r.data[r.pos] as i32;
+    let lo = r.data[r.pos + 1] as i32;
+    r.pos = r.pos + 2;
+    return Ok(hi * 256 + lo);
+}
+
+fn reader_skip(r: &mut Reader, n: i32) -> Result<(), String> {
+    if r.pos < 0 || r.pos + n > r.data.len() {
+        return Err(String::from("dns lookup failed"));
+    }
+    r.pos = r.pos + n;
+    return Ok(());
+}
+
+// Read a domain name at `start` in the message (compression
+// pointers followed, at most 8 jumps, at most 128 labels).
+// Returns the name and the position just past it — or just
+// past the pointer when the name was reached through one.
+fn read_name(r: &mut Reader, start: i32) -> Result<(String, i32), String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos = start;
+    let mut jumped = false;
+    let mut after: i32 = -1;
+    let mut jumps = 0;
+    let mut labels = 0;
+    let mut end: i32 = -1;
+    loop {
+        if pos < 0 || pos >= r.data.len() {
+            return Err(String::from("dns lookup failed"));
+        }
+        let b = r.data[pos] as i32;
+        if b == 0 {
+            // The name ends here; the `from_utf8` move of
+            // `out` happens after the loop, not inside it
+            // (the borrow checker rejects a move on a path
+            // the loop could revisit).
+            end = if !jumped { pos + 1 } else { after };
+            break;
+        }
+        if (b & 192) == 192 {
+            if pos + 1 >= r.data.len() {
+                return Err(String::from("dns lookup failed"));
+            }
+            let off = (b & 63) * 256 + (r.data[pos + 1] as i32);
+            if !jumped {
+                after = pos + 2;
+                jumped = true;
+            }
+            jumps = jumps + 1;
+            if jumps > 8 {
+                return Err(String::from("dns lookup failed"));
+            }
+            pos = off;
+            continue;
+        }
+        if b > 63 {
+            return Err(String::from("dns lookup failed"));
+        }
+        if pos + 1 + b > r.data.len() {
+            return Err(String::from("dns lookup failed"));
+        }
+        labels = labels + 1;
+        if labels > 128 {
+            return Err(String::from("dns lookup failed"));
+        }
+        if out.len() != 0 {
+            out.push(46u8);
+        }
+        let mut i = 0;
+        while i < b {
+            out.push(r.data[pos + 1 + i]);
+            i = i + 1;
+        }
+        pos = pos + 1 + b;
+    }
+    match String::from_utf8(out) {
+        Ok(s) => return Ok((s, end)),
+        Err(_) => return Err(String::from("dns lookup failed")),
+    }
+}
+
+fn push_u16(q: &mut Vec<u8>, v: i32) {
+    q.push((v / 256) as u8);
+    q.push((v % 256) as u8);
+}
+
+fn push_name(q: &mut Vec<u8>, name: &str) {
+    let mut start = 0;
+    let mut i = 0;
+    while i <= name.len() {
+        if i == name.len() || name[i] == '.' {
+            let len = i - start;
+            q.push(len as u8);
+            let mut j = start;
+            while j < i {
+                q.push(((name[j] as i32) as u8));
+                j = j + 1;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    q.push(0u8);
+}
+
+// A query for `name`/`qtype` (1 = A, 28 = AAAA), RD set.
+fn build_query(name: &str, qtype: i32, id: i32) -> Vec<u8> {
+    let mut q: Vec<u8> = Vec::new();
+    push_u16(&mut q, id);
+    push_u16(&mut q, 256);
+    push_u16(&mut q, 1);
+    push_u16(&mut q, 0);
+    push_u16(&mut q, 0);
+    push_u16(&mut q, 0);
+    push_name(&mut q, name);
+    push_u16(&mut q, qtype);
+    push_u16(&mut q, 1);
+    return q;
+}
+
+// ---------- transports ----------
+
+fn query_udp(ns: &str, query: &Vec<u8>) -> Result<Vec<u8>, String> {
+    let sock = match std::net::UdpSocket::bind("127.0.0.1:0") {
+        Ok(s) => s,
+        Err(_) => return Err(String::from("dns lookup failed")),
+    };
+    match sock.set_read_timeout(2000) {
+        Ok(()) => {},
+        Err(_) => return Err(String::from("dns lookup failed")),
+    }
+    let addr = join_host_port(ns, 53);
+    match sock.send_to(query, &addr) {
+        Ok(_) => {},
+        Err(_) => return Err(String::from("dns lookup failed")),
+    }
+    match sock.recv_from(4096) {
+        Ok(pair) => Ok(pair.0),
+        Err(_) => Err(String::from("dns lookup failed")),
+    }
+}
+
+// Read exactly `n` bytes (short reads looped), or fail.
+fn read_exact(stream: &mut TcpStream, n: i32) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    while out.len() < n {
+        let chunk = match (*stream).read_up_to(n - out.len()) {
+            Ok(c) => c,
+            Err(_) => return Err(String::from("dns lookup failed")),
+        };
+        if chunk.len() == 0 {
+            return Err(String::from("dns lookup failed"));
+        }
+        let mut i = 0;
+        while i < chunk.len() {
+            out.push(chunk[i]);
+            i = i + 1;
+        }
+    }
+    return Ok(out);
+}
+
+fn query_tcp(ns: &str, query: &Vec<u8>) -> Result<Vec<u8>, String> {
+    let addr = join_host_port(ns, 53);
+    let mut stream = match std::net::TcpStream::connect(&addr) {
+        Ok(s) => s,
+        Err(_) => return Err(String::from("dns lookup failed")),
+    };
+    match stream.set_read_timeout(2000) {
+        Ok(()) => {},
+        Err(_) => return Err(String::from("dns lookup failed")),
+    }
+    let mut req: Vec<u8> = Vec::new();
+    push_u16(&mut req, query.len());
+    let mut i = 0;
+    while i < query.len() {
+        req.push(query[i]);
+        i = i + 1;
+    }
+    match stream.write_all(&req) {
+        Ok(()) => {},
+        Err(_) => return Err(String::from("dns lookup failed")),
+    }
+    let len_bytes = read_exact(&mut stream, 2)?;
+    let total = (len_bytes[0] as i32) * 256 + (len_bytes[1] as i32);
+    if total < 12 || total > 65535 {
+        return Err(String::from("dns lookup failed"));
+    }
+    let resp = read_exact(&mut stream, total)?;
+    return Ok(resp);
+}
+
+// One query: UDP first, TCP on send failure — or when the
+// UDP reply has the TC bit set (truncated, retry over TCP).
+fn query(ns: &str, name: &str, qtype: i32, id: i32) -> Result<Vec<u8>, String> {
+    let q = build_query(name, qtype, id);
+    match query_udp(ns, &q) {
+        Ok(resp) => {
+            if resp.len() >= 4 && ((resp[2] as i32) & 2) == 2 {
+                return query_tcp(ns, &q);
+            }
+            return Ok(resp);
+        },
+        Err(_) => query_tcp(ns, &q),
+    }
+}
+
+// ---------- response parsing ----------
+
+struct Answers {
+    v4s: Vec<String>,
+    v6s: Vec<String>,
+    cname: String,
+}
+
+// Format 16 address bytes as the shortest RFC 5952 form
+// (no brackets): the longest run of zero groups becomes
+// "::" (leftmost on a tie, a single zero group is not
+// compressed).
+fn group_at(bytes: &Vec<u8>, g: i32) -> i32 {
+    return (bytes[2 * g] as i32) * 256 + (bytes[2 * g + 1] as i32);
+}
+
+fn format_ipv6(bytes: &Vec<u8>) -> String {
+    let mut best_start: i32 = -1;
+    let mut best_len: i32 = 0;
+    let mut cur_start: i32 = 0;
+    let mut cur_len: i32 = 0;
+    let mut g = 0;
+    while g < 8 {
+        if group_at(bytes, g) == 0 {
+            if cur_len == 0 {
+                cur_start = g;
+            }
+            cur_len = cur_len + 1;
+        } else {
+            if cur_len > best_len {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+            cur_len = 0;
+        }
+        g = g + 1;
+    }
+    if cur_len > best_len {
+        best_start = cur_start;
+        best_len = cur_len;
+    }
+    if best_len < 2 {
+        best_start = -1;
+        best_len = 0;
+    }
+    let mut out = String::from("");
+    let mut emitted = false;
+    g = 0;
+    while g < 8 {
+        if best_start >= 0 && g >= best_start && g < best_start + best_len {
+            if g == best_start {
+                out.push(':');
+                out.push(':');
+                emitted = true;
+            }
+        } else {
+            if emitted && g != best_start + best_len {
+                out.push(':');
+            }
+            let v = group_at(bytes, g);
+            let mut shift = 12;
+            let mut printed = false;
+            while shift >= 0 {
+                let nib = (v >> shift) & 15;
+                if nib != 0 || printed || shift == 0 {
+                    if nib < 10 {
+                        out.push((48 + nib) as char);
+                    } else {
+                        out.push((97 + (nib - 10)) as char);
+                    }
+                    printed = true;
+                }
+                shift = shift - 4;
+            }
+            emitted = true;
+        }
+        g = g + 1;
+    }
+    return out;
+}
+
+fn parse_response(resp: Vec<u8>, id: i32, out: &mut Answers) -> Result<(), String> {
+    // NOTE: a method call that mutates a field through
+    // `&mut` (e.g. `out.v4s.push(..)`) silently operates on
+    // a copy — the push is lost (verified 2026-12-11). So
+    // the answers accumulate in locals and are assigned to
+    // the out-parameter's fields at the end (field
+    // assignment through `&mut` does persist).
+    let mut v4s: Vec<String> = Vec::new();
+    let mut v6s: Vec<String> = Vec::new();
+    let mut cname = String::from("");
+    let mut r = Reader {
+        data: resp,
+        pos: 0,
+    };
+    let rid = reader_u16(&mut r)?;
+    if rid != id {
+        return Err(String::from("dns lookup failed"));
+    }
+    let flags = reader_u16(&mut r)?;
+    let qd = reader_u16(&mut r)?;
+    let an = reader_u16(&mut r)?;
+    let _ns = reader_u16(&mut r)?;
+    let _ar = reader_u16(&mut r)?;
+    let rcode = flags & 15;
+    if rcode == 3 {
+        return Err(String::from("unknown host"));
+    }
+    if rcode != 0 {
+        return Err(String::from("dns lookup failed"));
+    }
+    let mut qi = 0;
+    while qi < qd {
+        let start = r.pos;
+        let (_qname, qend) = read_name(&mut r, start)?;
+        r.pos = qend;
+        let _qt = reader_u16(&mut r)?;
+        let _qc = reader_u16(&mut r)?;
+        qi = qi + 1;
+    }
+    let mut ai = 0;
+    while ai < an {
+        let start = r.pos;
+        let (_name, aend) = read_name(&mut r, start)?;
+        r.pos = aend;
+        let rtype = reader_u16(&mut r)?;
+        let _class = reader_u16(&mut r)?;
+        let _ttl = reader_skip(&mut r, 4)?;
+        let rdlen = reader_u16(&mut r)?;
+        if rdlen < 0 || r.pos + rdlen > r.data.len() {
+            return Err(String::from("dns lookup failed"));
+        }
+        let rdata_start = r.pos;
+        if rtype == 1 && rdlen == 4 {
+            let a = format!(
+                "{}.{}.{}.{}",
+                r.data[rdata_start] as i32,
+                r.data[rdata_start + 1] as i32,
+                r.data[rdata_start + 2] as i32,
+                r.data[rdata_start + 3] as i32
+            );
+            v4s.push(a);
+        } else if rtype == 28 && rdlen == 16 {
+            let mut b: Vec<u8> = Vec::new();
+            let mut i = 0;
+            while i < 16 {
+                b.push(r.data[rdata_start + i]);
+                i = i + 1;
+            }
+            v6s.push(format_ipv6(&b));
+        } else if rtype == 5 {
+            let (target, _cend) = read_name(&mut r, rdata_start)?;
+            if cname.is_empty() {
+                cname = target;
+            }
+        }
+        r.pos = rdata_start + rdlen;
+        ai = ai + 1;
+    }
+    out.v4s = v4s;
+    out.v6s = v6s;
+    out.cname = cname;
+    return Ok(());
+}
+
+// ---------- public API ----------
+
+// "127.0.0.1" + 80 -> "127.0.0.1:80";
+// "::1" + 80 -> "[::1]:80".
+pub fn join_host_port(ip: &str, port: i32) -> String {
+    if contains_char(ip, ':') {
+        return format!("[{}]:{}", ip, port);
+    }
+    return format!("{}:{}", ip, port);
+}
+
+pub fn lookup_host(name: &str) -> Result<Vec<String>, String> {
+    if !valid_hostname(name) {
+        return Err(String::from("invalid hostname"));
+    }
+    let v4lit = parse_ipv4_literal(name);
+    if !v4lit.is_empty() {
+        let mut out: Vec<String> = Vec::new();
+        out.push(v4lit);
+        return Ok(out);
+    }
+    if is_ipv6_literal(name) {
+        let mut out: Vec<String> = Vec::new();
+        out.push(String::from(name));
+        return Ok(out);
+    }
+    let hosts = lookup_hosts(name);
+    if hosts.len() != 0 {
+        return Ok(hosts);
+    }
+    let ns = first_nameserver();
+    if ns.is_empty() {
+        return Err(String::from("dns lookup failed"));
+    }
+    let id = (std::time::unix_now() % 65536i64) as i32;
+    let mut cur = String::from(name);
+    let mut hop = 0;
+    while hop < 8 {
+        let mut v4s: Vec<String> = Vec::new();
+        let mut v6s: Vec<String> = Vec::new();
+        let mut cname = String::from("");
+        let resp_a = query(&ns, &cur, 1, id)?;
+        let empty_v4: Vec<String> = Vec::new();
+        let empty_v6: Vec<String> = Vec::new();
+        let mut ans_a = Answers {
+            v4s: empty_v4,
+            v6s: empty_v6,
+            cname: String::from(""),
+        };
+        parse_response(resp_a, id, &mut ans_a)?;
+        // Read `cname` before moving `v4s` out: moving a
+        // field moves the struct, so `ans_a` is dead after.
+        if !ans_a.cname.is_empty() {
+            cname = ans_a.cname.clone();
+        }
+        v4s = ans_a.v4s;
+        let resp_aaaa = query(&ns, &cur, 28, id)?;
+        let empty_v4b: Vec<String> = Vec::new();
+        let empty_v6b: Vec<String> = Vec::new();
+        let mut ans_aaaa = Answers {
+            v4s: empty_v4b,
+            v6s: empty_v6b,
+            cname: String::from(""),
+        };
+        parse_response(resp_aaaa, id, &mut ans_aaaa)?;
+        let mut i = 0;
+        while i < ans_aaaa.v6s.len() {
+            v6s.push(ans_aaaa.v6s[i].clone());
+            i = i + 1;
+        }
+        if !ans_aaaa.cname.is_empty() {
+            cname = ans_aaaa.cname.clone();
+        }
+        if v4s.len() != 0 || v6s.len() != 0 {
+            let mut out = v4s;
+            let mut j = 0;
+            while j < v6s.len() {
+                out.push(v6s[j].clone());
+                j = j + 1;
+            }
+            return Ok(out);
+        }
+        if !cname.is_empty() {
+            cur = cname;
+            hop = hop + 1;
+            continue;
+        }
+        return Err(String::from("unknown host"));
+    }
+    return Err(String::from("unknown host"));
+}

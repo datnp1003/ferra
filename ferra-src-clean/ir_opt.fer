@@ -160,6 +160,14 @@ pub fn ir_optimise(prog: &IrProgram) -> IrProgram {
     let mut iss: Vec<String> = ir_opt_copy_str(&prog.iss);
     let mut strs: Vec<String> = ir_opt_copy_str(&prog.strs);
     let mut asm_strs: Vec<String> = ir_opt_copy_str(&prog.asm_strs);
+    // v4.0: the `dyn Trait` vtables are carried through
+    // unchanged (the optimiser only folds constants; the
+    // vtable functions are ordinary functions in `fn_names`).
+    let mut dyn_vt_traits: Vec<String> = ir_opt_copy_str(&prog.dyn_vt_traits);
+    let mut dyn_vt_mangles: Vec<String> = ir_opt_copy_str(&prog.dyn_vt_mangles);
+    let mut dyn_vt_kinds: Vec<i32> = ir_opt_copy_i32(&prog.dyn_vt_kinds);
+    let mut dyn_vt_fns: Vec<String> = ir_opt_copy_str(&prog.dyn_vt_fns);
+    let mut dyn_vt_fns_meta: Vec<i32> = ir_opt_copy_i32(&prog.dyn_vt_fns_meta);
 
     let mut f = 0;
     while f < fn_names.len() {
@@ -314,5 +322,5 @@ pub fn ir_optimise(prog: &IrProgram) -> IrProgram {
         }
         f += 1;
     }
-    return ir_program_new(fn_names, fn_meta, fnch, fn_strs, ins, ich, call_names, irt, irch, iss, strs, asm_strs);
+    return ir_program_new(fn_names, fn_meta, fnch, fn_strs, ins, ich, call_names, irt, irch, iss, strs, asm_strs, dyn_vt_traits, dyn_vt_mangles, dyn_vt_kinds, dyn_vt_fns, dyn_vt_fns_meta);
 }

@@ -435,6 +435,18 @@ pub struct Manifest {
     dep_req_minor: Vec<i32>,
     dep_req_patch: Vec<i32>,
     dep_req_text: Vec<String>,
+    // v3.4: registry / git dependency sources (§3.1): exactly
+    // one source kind per entry — `path` (dep_paths), a bare
+    // `version` (registry, dep_registry holds the registry
+    // spec or "" for the default), or `git` (dep_git holds
+    // the URL, with at most one of rev/tag/branch). "" means
+    // "absent" for the string fields.
+    dep_registry: Vec<String>,
+    dep_has_registry: Vec<bool>,
+    dep_git: Vec<String>,
+    dep_git_rev: Vec<String>,
+    dep_git_tag: Vec<String>,
+    dep_git_branch: Vec<String>,
     dep_lines: Vec<i32>,
     has_lib: bool,
     lib_name: String,
@@ -489,6 +501,12 @@ pub fn manifest_empty(path: &str) -> Manifest {
     let dep_req_minor: Vec<i32> = Vec::new();
     let dep_req_patch: Vec<i32> = Vec::new();
     let dep_req_text: Vec<String> = Vec::new();
+    let dep_registry: Vec<String> = Vec::new();
+    let dep_has_registry: Vec<bool> = Vec::new();
+    let dep_git: Vec<String> = Vec::new();
+    let dep_git_rev: Vec<String> = Vec::new();
+    let dep_git_tag: Vec<String> = Vec::new();
+    let dep_git_branch: Vec<String> = Vec::new();
     let dep_lines: Vec<i32> = Vec::new();
     let bin_names: Vec<String> = Vec::new();
     let bin_paths: Vec<String> = Vec::new();
@@ -516,6 +534,12 @@ pub fn manifest_empty(path: &str) -> Manifest {
         dep_req_minor: dep_req_minor,
         dep_req_patch: dep_req_patch,
         dep_req_text: dep_req_text,
+        dep_registry: dep_registry,
+        dep_has_registry: dep_has_registry,
+        dep_git: dep_git,
+        dep_git_rev: dep_git_rev,
+        dep_git_tag: dep_git_tag,
+        dep_git_branch: dep_git_branch,
         dep_lines: dep_lines,
         has_lib: false,
         lib_name: String::from(""),
@@ -647,6 +671,65 @@ pub fn manifest_dep_req(m: &Manifest, i: i32) -> ManifestReq {
         patch: m.dep_req_patch[i],
         text: format!("{}", m.dep_req_text[i]),
     };
+}
+
+// v3.4 (§3.1): registry / git dependency sources. "" means
+// "absent" for the string fields.
+pub fn manifest_dep_is_path(m: &Manifest, i: i32) -> bool {
+    return m.dep_paths[i] != "";
+}
+
+pub fn manifest_dep_registry(m: &Manifest, i: i32) -> String {
+    return format!("{}", m.dep_registry[i]);
+}
+
+pub fn manifest_dep_has_registry(m: &Manifest, i: i32) -> bool {
+    return m.dep_has_registry[i];
+}
+
+pub fn manifest_dep_git(m: &Manifest, i: i32) -> String {
+    return format!("{}", m.dep_git[i]);
+}
+
+pub fn manifest_dep_is_git(m: &Manifest, i: i32) -> bool {
+    return m.dep_git[i] != "";
+}
+
+pub fn manifest_dep_is_registry(m: &Manifest, i: i32) -> bool {
+    return m.dep_paths[i] == "" && m.dep_git[i] == "" && m.dep_has_version[i];
+}
+
+pub fn manifest_dep_git_rev(m: &Manifest, i: i32) -> String {
+    return format!("{}", m.dep_git_rev[i]);
+}
+
+pub fn manifest_dep_git_tag(m: &Manifest, i: i32) -> String {
+    return format!("{}", m.dep_git_tag[i]);
+}
+
+pub fn manifest_dep_git_branch(m: &Manifest, i: i32) -> String {
+    return format!("{}", m.dep_git_branch[i]);
+}
+
+pub fn manifest_dep_has_git_branch(m: &Manifest, i: i32) -> bool {
+    return m.dep_git_branch[i] != "";
+}
+
+// The git ref as written (`rev`, `tag`, or `branch` value),
+// or `"HEAD"` when none was given. The second element is 1
+// when the ref is a pinned `rev` (immutable, never
+// re-fetched — docs/design/V3.4.md §8).
+pub fn manifest_dep_git_ref(m: &Manifest, i: i32) -> (String, i32) {
+    if m.dep_git_rev[i] != "" {
+        return (format!("{}", m.dep_git_rev[i]), 1);
+    }
+    if m.dep_git_tag[i] != "" {
+        return (format!("{}", m.dep_git_tag[i]), 0);
+    }
+    if m.dep_git_branch[i] != "" {
+        return (format!("{}", m.dep_git_branch[i]), 0);
+    }
+    return (String::from("HEAD"), 0);
 }
 
 // ---------- field accessors ----------
@@ -1215,6 +1298,12 @@ pub fn manifest_parse_text(text: &str, path: &str) -> Manifest {
     let mut dep_req_minor: Vec<i32> = Vec::new();
     let mut dep_req_patch: Vec<i32> = Vec::new();
     let mut dep_req_text: Vec<String> = Vec::new();
+    let mut dep_registry: Vec<String> = Vec::new();
+    let mut dep_has_registry: Vec<bool> = Vec::new();
+    let mut dep_git: Vec<String> = Vec::new();
+    let mut dep_git_rev: Vec<String> = Vec::new();
+    let mut dep_git_tag: Vec<String> = Vec::new();
+    let mut dep_git_branch: Vec<String> = Vec::new();
     let mut dep_lines: Vec<i32> = Vec::new();
     let mut bin_names: Vec<String> = Vec::new();
     let mut bin_paths: Vec<String> = Vec::new();
@@ -1334,6 +1423,13 @@ pub fn manifest_parse_text(text: &str, path: &str) -> Manifest {
             let mut has_dep_path = false;
             let mut dep_req = manifest_req_zero();
             let mut has_dep_req = false;
+            // v3.4 (§3.1): registry + git sources.
+            let mut dep_registry_s = String::from("");
+            let mut has_dep_registry = false;
+            let mut dep_git_s = String::from("");
+            let mut dep_rev_s = String::from("");
+            let mut dep_tag_s = String::from("");
+            let mut dep_branch_s = String::from("");
             let mut k = 0;
             while k < tlen {
                 let tk = format!("{}", tab_keys[tstart + k]);
@@ -1349,13 +1445,54 @@ pub fn manifest_parse_text(text: &str, path: &str) -> Manifest {
                     }
                     dep_req = pr.1;
                     has_dep_req = true;
+                } else if tk == "registry" {
+                    dep_registry_s = tv;
+                    has_dep_registry = true;
+                } else if tk == "git" {
+                    dep_git_s = tv;
+                } else if tk == "rev" {
+                    dep_rev_s = tv;
+                } else if tk == "tag" {
+                    dep_tag_s = tv;
+                } else if tk == "branch" {
+                    dep_branch_s = tv;
                 } else {
-                    return manifest_failed(path, format!("error: unsupported dependency key '{}' for '{}' in ferra.toml at {}:{}: only 'path' and 'version' are supported in v2.0", tk, dep_name, path, tline));
+                    return manifest_failed(path, format!("error: unsupported dependency key '{}' for '{}' in ferra.toml at {}:{}: only 'path', 'version', 'registry', 'git', 'rev', 'tag', and 'branch' are supported in v3.4", tk, dep_name, path, tline));
                 }
                 k += 1;
             }
-            if !has_dep_path {
-                return manifest_failed(path, manifest_err(path, dep_line, &format!("dependency '{}' requires a 'path'", dep_name)));
+            // Exactly one source kind (§3.1), in the Rust
+            // compiler's check order.
+            let mut refs = 0;
+            if dep_rev_s != "" {
+                refs += 1;
+            }
+            if dep_tag_s != "" {
+                refs += 1;
+            }
+            if dep_branch_s != "" {
+                refs += 1;
+            }
+            if refs > 1 {
+                return manifest_failed(path, manifest_err(path, dep_line, &format!("dependency '{}' specifies more than one of 'rev', 'tag', 'branch'; pass exactly one (or none for the default branch)", dep_name)));
+            }
+            if has_dep_path && dep_git_s != "" {
+                return manifest_failed(path, manifest_err(path, dep_line, &format!("dependency '{}' specifies both 'git' and 'path'; a dependency has exactly one source", dep_name)));
+            }
+            if has_dep_path && has_dep_registry {
+                return manifest_failed(path, manifest_err(path, dep_line, &format!("dependency '{}' specifies both 'registry' and 'path'; a dependency has exactly one source", dep_name)));
+            }
+            if dep_git_s != "" && has_dep_registry {
+                return manifest_failed(path, manifest_err(path, dep_line, &format!("dependency '{}' specifies both 'registry' and 'git'; a dependency has exactly one source", dep_name)));
+            }
+            if has_dep_registry && !has_dep_req {
+                return manifest_failed(path, manifest_err(path, dep_line, &format!("dependency '{}' has a 'registry' but no 'version'; a registry dependency needs a version requirement", dep_name)));
+            }
+            if dep_git_s == "" && refs > 0 {
+                return manifest_failed(path, manifest_err(path, dep_line, &format!("dependency '{}' has a git ref but no 'git'; 'rev', 'tag', and 'branch' need a 'git' URL", dep_name)));
+            }
+            if !has_dep_path && !has_dep_req && dep_git_s == "" {
+                return manifest_failed(path, manifest_err(path, dep_line, &format!("dependency '{}' requires one of 'path', 'version' (registry), or 'git'", dep_name)));
             }
             dep_names.push(dep_name);
             dep_paths.push(dep_path);
@@ -1373,6 +1510,12 @@ pub fn manifest_parse_text(text: &str, path: &str) -> Manifest {
                 dep_req_patch.push(0);
                 dep_req_text.push(String::from(""));
             }
+            dep_registry.push(dep_registry_s);
+            dep_has_registry.push(has_dep_registry);
+            dep_git.push(dep_git_s);
+            dep_git_rev.push(dep_rev_s);
+            dep_git_tag.push(dep_tag_s);
+            dep_git_branch.push(dep_branch_s);
             dep_lines.push(dep_line);
             j += 1;
         }
@@ -1473,6 +1616,12 @@ pub fn manifest_parse_text(text: &str, path: &str) -> Manifest {
     m.dep_req_minor = dep_req_minor;
     m.dep_req_patch = dep_req_patch;
     m.dep_req_text = dep_req_text;
+    m.dep_registry = dep_registry;
+    m.dep_has_registry = dep_has_registry;
+    m.dep_git = dep_git;
+    m.dep_git_rev = dep_git_rev;
+    m.dep_git_tag = dep_git_tag;
+    m.dep_git_branch = dep_git_branch;
     m.dep_lines = dep_lines;
     m.bin_names = bin_names;
     m.bin_paths = bin_paths;

@@ -7,6 +7,11 @@
 // source lines. `source` is `path+<relative path>` from the
 // lockfile directory.
 //
+// v3.4 (docs/design/V3.4.md §3.1): registry/git packages record
+// a `checksum = "<hex>"` line after `source` (the §4 tree
+// checksum); path packages have none. `--locked` verification
+// compares checksums when both sides have one.
+//
 // The same Ferra pitfalls as `resolve_resolve.fer` apply (see its
 // header): no tuple destructuring in module code, no `&` of
 // struct fields / match-bound variables / `&str` bindings,
@@ -107,6 +112,9 @@ pub struct LockEntries {
     minor: Vec<i32>,
     patch: Vec<i32>,
     sources: Vec<String>,
+    // v3.4: per-entry checksum ("" = none — only registry/git
+    // entries have one).
+    checksums: Vec<String>,
 }
 
 fn lockfile_entries_failed(err: String) -> LockEntries {
@@ -115,7 +123,8 @@ fn lockfile_entries_failed(err: String) -> LockEntries {
     let e_min: Vec<i32> = Vec::new();
     let e_pat: Vec<i32> = Vec::new();
     let e_src: Vec<String> = Vec::new();
-    return LockEntries { ok: false, err: err, names: e_n, major: e_maj, minor: e_min, patch: e_pat, sources: e_src };
+    let e_sum: Vec<String> = Vec::new();
+    return LockEntries { ok: false, err: err, names: e_n, major: e_maj, minor: e_min, patch: e_pat, sources: e_src, checksums: e_sum };
 }
 
 pub fn lockfile_entries_ok(e: &LockEntries) -> bool {
@@ -141,6 +150,10 @@ pub fn lockfile_entries_version(e: &LockEntries, i: i32) -> String {
 
 pub fn lockfile_entries_source(e: &LockEntries, i: i32) -> String {
     return format!("{}", e.sources[i]);
+}
+
+pub fn lockfile_entries_checksum(e: &LockEntries, i: i32) -> String {
+    return format!("{}", e.checksums[i]);
 }
 
 // ---------- render ----------
@@ -195,6 +208,12 @@ pub fn lockfile_text(g: &ResolveGraph) -> String {
         out.push_str("source = \"");
         out.push_str(&src);
         out.push_str("\"\n");
+        let sum = resolve_graph_pkg_checksum(g, p);
+        if sum != "" {
+            out.push_str("checksum = \"");
+            out.push_str(&sum);
+            out.push_str("\"\n");
+        }
         k += 1;
     }
     return out;
@@ -257,11 +276,13 @@ pub fn lockfile_read(path: &str) -> LockEntries {
     let mut minor: Vec<i32> = Vec::new();
     let mut patch: Vec<i32> = Vec::new();
     let mut sources: Vec<String> = Vec::new();
+    let mut checksums: Vec<String> = Vec::new();
     let mut cur_name = String::from("");
     let mut cur_major = 0;
     let mut cur_minor = 0;
     let mut cur_patch = 0;
     let mut cur_source = String::from("");
+    let mut cur_checksum = String::from("");
     let mut in_block = false;
     let lines = text.lines();
     let mut li = 0;
@@ -281,12 +302,14 @@ pub fn lockfile_read(path: &str) -> LockEntries {
                 minor.push(cur_minor);
                 patch.push(cur_patch);
                 sources.push(format!("{}", cur_source));
+                checksums.push(format!("{}", cur_checksum));
             }
             cur_name = String::from("");
             cur_major = 0;
             cur_minor = 0;
             cur_patch = 0;
             cur_source = String::from("");
+            cur_checksum = String::from("");
             in_block = true;
             li += 1;
             continue;
@@ -331,6 +354,8 @@ pub fn lockfile_read(path: &str) -> LockEntries {
             cur_patch = v.patch;
         } else if key == "source" {
             cur_source = format!("{}", inner);
+        } else if key == "checksum" {
+            cur_checksum = format!("{}", inner);
         } else {
             return lockfile_entries_failed(format!("error: invalid ferra.lock at {}:{}: unknown key '{}'", path, line_no, key));
         }
@@ -342,6 +367,7 @@ pub fn lockfile_read(path: &str) -> LockEntries {
         minor.push(cur_minor);
         patch.push(cur_patch);
         sources.push(format!("{}", cur_source));
+        checksums.push(format!("{}", cur_checksum));
     }
     if version < 0 {
         return lockfile_entries_failed(format!("error: invalid ferra.lock at {}: missing 'version'", path));
@@ -349,7 +375,7 @@ pub fn lockfile_read(path: &str) -> LockEntries {
     if version != 1 {
         return lockfile_entries_failed(format!("error: unsupported ferra.lock format version {} (this compiler supports version 1); delete ferra.lock and rebuild", version));
     }
-    return LockEntries { ok: true, err: String::from(""), names: names, major: major, minor: minor, patch: patch, sources: sources };
+    return LockEntries { ok: true, err: String::from(""), names: names, major: major, minor: minor, patch: patch, sources: sources, checksums: checksums };
 }
 
 // ---------- --locked verification ----------
@@ -389,6 +415,12 @@ pub fn lockfile_verify(g: &ResolveGraph, path: &str) -> (bool, String) {
         let esrc = lockfile_entries_source(&entries, found);
         if esrc != src {
             return (false, format!("error: ferra.lock is out of date: '{}' source in the lockfile is '{}' but resolves to '{}'; run `ferra build` to update it", name, esrc, src));
+        }
+        // v3.4: a checksum recorded in both places must match.
+        let gsum = resolve_graph_pkg_checksum(g, i);
+        let esum = lockfile_entries_checksum(&entries, found);
+        if gsum != "" && esum != "" && esum != gsum {
+            return (false, format!("error: ferra.lock is out of date: '{}' checksum in the lockfile is '{}' but resolves to '{}'; run `ferra build` to update it", name, esum, gsum));
         }
         i += 1;
     }

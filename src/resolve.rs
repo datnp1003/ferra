@@ -9,8 +9,30 @@
 // disagree.
 
 use crate::manifest::{check_compiler_compat, parse_manifest_file, Manifest, Version, VersionReq};
+use crate::registry;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// Options for resolution (v3.4 — docs/design/V3.4.md §8):
+/// where the per-user cache/registry live, whether the network
+/// (registry reads outside the cache, `git` runs) is forbidden,
+/// and a `--registry` override for registry dependencies.
+#[derive(Debug, Clone)]
+pub struct ResolveOpts {
+    pub ferra_home: PathBuf,
+    pub offline: bool,
+    pub registry_override: Option<String>,
+}
+
+impl Default for ResolveOpts {
+    fn default() -> Self {
+        ResolveOpts {
+            ferra_home: registry::ferra_home(),
+            offline: false,
+            registry_override: None,
+        }
+    }
+}
 
 /// One package in the resolved graph.
 #[derive(Debug, Clone)]
@@ -23,9 +45,12 @@ pub struct ResolvedPackage {
     /// Canonical directory of the package.
     pub dir: PathBuf,
     pub manifest: Manifest,
-    /// Lockfile `source` value, e.g. `path+../text-utils`
-    /// (relative to the lockfile's directory).
+    /// Lockfile `source` value, e.g. `path+../text-utils`,
+    /// `registry+shout@0.2.0`, `git+https://…@v0.3.0`.
     pub source: String,
+    /// v3.4: the §4 checksum of the resolved tree, for registry
+    /// and git dependencies (`None` for path dependencies).
+    pub checksum: Option<String>,
     /// Direct dependencies, in manifest order:
     /// (normalized dep name, requirement as written).
     pub deps: Vec<(String, Option<VersionReq>)>,
@@ -107,6 +132,14 @@ struct Walker {
     requirers: HashMap<PathBuf, Vec<(String, Option<VersionReq>)>>,
     packages: Vec<ResolvedPackage>,
     lockfile_dir: PathBuf,
+    /// v3.4 resolution options (cache home, offline, registry).
+    opts: ResolveOpts,
+    /// v3.4: the (source, checksum) for the package about to be
+    /// visited, set by the caller just before the recursive
+    /// `visit` for a registry/git dependency and consumed
+    /// (`take()`) at the top of that `visit`. The root package
+    /// has none (its source is `path+.`).
+    next_source: Option<(String, Option<String>)>,
 }
 
 impl Walker {
@@ -123,6 +156,11 @@ impl Walker {
                 display_path(manifest_path)
             ));
         }
+        // v3.4: consume the (source, checksum) set by the caller
+        // for a registry/git dependency (take it first, so an
+        // already-visited package cannot leave a stale slot for
+        // its sibling).
+        let next_source = self.next_source.take();
         let dir = std::fs::canonicalize(&manifest.dir).unwrap_or_else(|_| manifest.dir.clone());
         // Record the requirer edge (also for the root: no requirer).
         if let Some((req_name, req, as_written)) = &requirer {
@@ -190,37 +228,57 @@ impl Walker {
         for dep in &manifest.dependencies {
             let dep_normalized = crate::manifest::normalize_name(&dep.name);
             deps.push((dep_normalized, dep.version.clone()));
-            let dep_dir_raw = manifest.dir.join(&dep.path);
-            if !dep_dir_raw.exists() {
+            // v3.4 (docs/design/V3.4.md §3.1, §8): resolve the
+            // dependency's directory by source kind, then visit
+            // its manifest. Registry/git deps resolve through the
+            // cache; the lockfile source + checksum travel in
+            // `next_source` for the recursive visit.
+            let (dep_manifest_path, as_written) = if dep.is_path() {
+                let dep_path = dep.path.clone().unwrap_or_default();
+                let dep_dir_raw = manifest.dir.join(&dep_path);
+                if !dep_dir_raw.exists() {
+                    return Err(format!(
+                        "error: cannot find dependency '{}' (looked for {}) declared in ferra.toml at {}:{}",
+                        dep.name,
+                        dep_path,
+                        display_path(&manifest.path),
+                        dep.line
+                    ));
+                }
+                let dep_manifest_path = dep_dir_raw.join("ferra.toml");
+                if !dep_manifest_path.exists() {
+                    return Err(format!(
+                        "error: dependency '{}' at {} has no ferra.toml; a dependency must be a package (see docs/design/V2.0.md §2.1)",
+                        dep.name, dep_path
+                    ));
+                }
+                let dep_dir_canon = std::fs::canonicalize(&dep_dir_raw)
+                    .unwrap_or_else(|_| dep_dir_raw.clone());
+                if dep_dir_canon == dir {
+                    return Err(format!(
+                        "error: package '{}' depends on itself",
+                        manifest.name
+                    ));
+                }
+                (dep_manifest_path, dep_path)
+            } else if dep.is_registry() {
+                let (path, written) = self.resolve_registry_dep(dep, &manifest)?;
+                (path, written)
+            } else if dep.is_git() {
+                let (path, written) = self.resolve_git_dep(dep, &manifest)?;
+                (path, written)
+            } else {
                 return Err(format!(
-                    "error: cannot find dependency '{}' (looked for {}) declared in ferra.toml at {}:{}",
-                    dep.name,
-                    dep.path,
-                    display_path(&manifest.path),
-                    dep.line
+                    "error: dependency '{}' has no source; give it a 'path', a 'version' (registry), or a 'git' URL",
+                    dep.name
                 ));
-            }
-            let dep_manifest_path = dep_dir_raw.join("ferra.toml");
-            if !dep_manifest_path.exists() {
-                return Err(format!(
-                    "error: dependency '{}' at {} has no ferra.toml; a dependency must be a package (see docs/design/V2.0.md §2.1)",
-                    dep.name, dep.path
-                ));
-            }
-            let dep_dir_canon = std::fs::canonicalize(&dep_dir_raw)
-                .unwrap_or_else(|_| dep_dir_raw.clone());
-            if dep_dir_canon == dir {
-                return Err(format!(
-                    "error: package '{}' depends on itself",
-                    manifest.name
-                ));
-            }
+            };
             self.visit(
                 &dep_manifest_path,
                 Some((
                     manifest.name.clone(),
                     dep.version.clone(),
-                    dep.path.clone(),
+                    as_written,
                 )),
             )?;
         }
@@ -228,10 +286,16 @@ impl Walker {
         let idx = self.packages.len();
         self.visited.insert(dir.clone(), idx);
         let requirers = self.requirers.get(&dir).cloned().unwrap_or_default();
-        let source = format!(
-            "path+{}",
-            relative_path(&self.lockfile_dir, &dir)
-        );
+        // v3.4: a registry/git dependency keeps the source +
+        // checksum its resolver recorded; path deps (and the
+        // root) use the `path+…` source as before.
+        let (source, checksum) = match next_source {
+            Some((s, c)) => (s, c),
+            None => (
+                format!("path+{}", relative_path(&self.lockfile_dir, &dir)),
+                None,
+            ),
+        };
         self.packages.push(ResolvedPackage {
             name: manifest.name.clone(),
             normalized,
@@ -239,20 +303,114 @@ impl Walker {
             dir,
             manifest,
             source,
+            checksum,
             deps,
             requirers,
         });
         Ok(())
+    }
+
+    /// Resolve a registry dependency (§2, §8): pick the highest
+    /// version in the registry index satisfying the requirement,
+    /// fetch it into the cache, and return its manifest path plus
+    /// the lockfile source (`registry+<name>@<version>`). The
+    /// checksum travels in `next_source` for the recursive visit.
+    fn resolve_registry_dep(
+        &mut self,
+        dep: &crate::manifest::Dependency,
+        requirer: &Manifest,
+    ) -> Result<(PathBuf, String), String> {
+        let registry = match &dep.registry {
+            Some(spec) => registry::registry_dir(spec)?,
+            None => match &self.opts.registry_override {
+                Some(spec) => registry::registry_dir(spec)?,
+                None => registry::default_registry(&self.opts.ferra_home),
+            },
+        };
+        let entries = registry::read_index(&registry, &dep.name)?;
+        let Some(entry) = registry::pick_version(&entries, dep.version.as_ref()) else {
+            let req = dep
+                .version
+                .as_ref()
+                .map(|r| r.text.clone())
+                .unwrap_or_else(|| "any".to_string());
+            return Err(format!(
+                "error: package '{}' {} not found in registry '{}' (declared in ferra.toml at {}:{})",
+                dep.name,
+                req,
+                registry.display(),
+                display_path(&requirer.path),
+                dep.line
+            ));
+        };
+        let cached = registry::fetch_registry_package(
+            &registry,
+            entry,
+            &dep.name,
+            &self.opts.ferra_home,
+            self.opts.offline,
+        )?;
+        let source = format!("registry+{}@{}", dep.name, entry.version);
+        self.next_source = Some((source.clone(), Some(entry.checksum.clone())));
+        Ok((cached.join("ferra.toml"), source))
+    }
+
+    /// Resolve a git dependency (§8.3): ensure the checkout
+    /// exists in the cache (clone it when needed, unless
+    /// `--offline`), and return its manifest path plus the
+    /// lockfile source (`git+<url>@<ref>`). The checkout's
+    /// checksum travels in `next_source` for the recursive visit.
+    /// A git package's own `ferra.toml` must name the package
+    /// the dependency declares.
+    fn resolve_git_dep(
+        &mut self,
+        dep: &crate::manifest::Dependency,
+        requirer: &Manifest,
+    ) -> Result<(PathBuf, String), String> {
+        let url = dep.git.clone().unwrap_or_default();
+        let (git_ref, is_pinned) = dep.git_ref();
+        let cached = registry::ensure_git_checkout(
+            &url,
+            &git_ref,
+            is_pinned,
+            &self.opts.ferra_home,
+            self.opts.offline,
+        )?;
+        let manifest_path = cached.join("ferra.toml");
+        let checked = parse_manifest_file(&manifest_path).map_err(|e| {
+            format!("error: git dependency '{url}@{git_ref}': {e}")
+        })?;
+        if checked.name != dep.name {
+            return Err(format!(
+                "error: git dependency '{}' at '{url}@{git_ref}' is a package named '{}', not '{}'",
+                dep.name, checked.name, dep.name
+            ));
+        }
+        let _ = requirer;
+        let source = format!("git+{url}@{git_ref}");
+        let checksum = registry::package_checksum(&cached).ok();
+        self.next_source = Some((source.clone(), checksum));
+        Ok((manifest_path, source))
     }
 }
 
 /// Resolve the dependency graph rooted at `root_manifest_path`
 /// (§4.2). `lockfile_dir` is the directory the lockfile lives in
 /// (the root package's directory, or the workspace root); sources
-/// are recorded relative to it.
+/// are recorded relative to it. Uses the default options (the
+/// user's ferra home, online, no registry override).
 pub fn resolve(
     root_manifest_path: &Path,
     lockfile_dir: &Path,
+) -> Result<ResolvedGraph, String> {
+    resolve_with_opts(root_manifest_path, lockfile_dir, ResolveOpts::default())
+}
+
+/// Like `resolve`, with explicit v3.4 options (§8).
+pub fn resolve_with_opts(
+    root_manifest_path: &Path,
+    lockfile_dir: &Path,
+    opts: ResolveOpts,
 ) -> Result<ResolvedGraph, String> {
     let lockfile_dir_canon =
         std::fs::canonicalize(lockfile_dir).unwrap_or_else(|_| lockfile_dir.to_path_buf());
@@ -265,6 +423,8 @@ pub fn resolve(
         requirers: HashMap::new(),
         packages: Vec::new(),
         lockfile_dir: lockfile_dir_canon,
+        opts,
+        next_source: None,
     };
     walker.visit(root_manifest_path, None)?;
     // Fix up requirers (they were recorded by canonical dir, but
@@ -334,15 +494,26 @@ fn check_requirements(graph: &ResolvedGraph) -> Result<(), String> {
                 if !req.satisfies(&pkg.version) {
                     // The path as written by the requirer: look it up
                     // from the requirer's manifest.
-                    let path_written = graph
+                    let requirer_dep = graph
                         .get(&crate::manifest::normalize_name(requirer))
                         .and_then(|rp| {
                             rp.manifest
                                 .dependencies
                                 .iter()
                                 .find(|d| d.name == pkg.name)
-                                .map(|d| d.path.clone())
-                        })
+                        });
+                    // v3.4: a git dep names the checkout, not a path.
+                    if let Some(d) = requirer_dep {
+                        if d.is_git() {
+                            let (git_ref, _) = d.git_ref();
+                            return Err(format!(
+                                "error: package '{requirer}' requires '{}' {}, but the git checkout at {} is version {}",
+                                pkg.name, req.text, git_ref, pkg.version
+                            ));
+                        }
+                    }
+                    let path_written = requirer_dep
+                        .and_then(|d| d.path.clone())
                         .unwrap_or_else(|| pkg.dir.display().to_string());
                     return Err(format!(
                         "error: package '{requirer}' requires '{}' {}, but {} is version {}",
@@ -714,6 +885,151 @@ mod tests {
         )
         .unwrap();
         assert_eq!(members.len(), 3);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// v3.4: resolve a registry dependency from a local registry.
+    /// The registry is published into with the registry module,
+    /// then the app resolves `^0.1.0` to the highest matching
+    /// version and records the `registry+…` source + checksum.
+    #[test]
+    fn resolves_registry_dep() {
+        use crate::registry as reg;
+        let base = tmp("regdep");
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let registry_dir = base.join("registry");
+        // Publish shout 0.1.0 and 0.1.5.
+        for (ver, body) in [("0.1.0", "pub fn shout() -> i32 { 1 }\n"), ("0.1.5", "pub fn shout() -> i32 { 2 }\n")] {
+            write_pkg(&base.join("shout"), "shout", ver, true, &[]);
+            fs::write(base.join("shout/src/lib.fer"), body).unwrap();
+            let m = parse_manifest_file(&base.join("shout/ferra.toml")).unwrap();
+            reg::publish_package(&m, &base.join("shout"), &registry_dir, false).unwrap();
+        }
+        // App depends on shout ^0.1.0 from the registry.
+        let _ = fs::create_dir_all(base.join("app/src"));
+        fs::write(
+            base.join("app/ferra.toml"),
+            format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nshout = {{ version = \"^0.1.0\", registry = \"{}\" }}\n",
+                registry_dir.display()
+            ),
+        )
+        .unwrap();
+        fs::write(base.join("app/src/main.fer"), "fn main() {}\n").unwrap();
+        let opts = ResolveOpts {
+            ferra_home: home.clone(),
+            offline: false,
+            registry_override: None,
+        };
+        let g = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts).unwrap();
+        assert_eq!(g.packages.len(), 2);
+        let shout = g.get("shout").unwrap();
+        assert_eq!(shout.version, Version::new(0, 1, 5));
+        assert_eq!(shout.source, "registry+shout@0.1.5");
+        assert!(shout.checksum.is_some());
+        // The cache now holds the package; offline resolves too.
+        let opts_off = ResolveOpts {
+            ferra_home: home.clone(),
+            offline: true,
+            registry_override: None,
+        };
+        let g2 = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts_off).unwrap();
+        assert_eq!(g2.get("shout").unwrap().version, Version::new(0, 1, 5));
+        // An unsatisfiable requirement is a clear error.
+        fs::write(
+            base.join("app/ferra.toml"),
+            format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nshout = {{ version = \"^0.3.0\", registry = \"{}\" }}\n",
+                registry_dir.display()
+            ),
+        )
+        .unwrap();
+        let opts = ResolveOpts {
+            ferra_home: home,
+            offline: false,
+            registry_override: None,
+        };
+        let err = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts).unwrap_err();
+        assert!(err.contains("not found in registry"), "{err}");
+        assert!(err.contains("^0.3.0"), "{err}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// v3.4: resolve a git dependency from a local git repo, by
+    /// tag and by rev; the lockfile source is `git+<url>@<ref>`.
+    #[test]
+    fn resolves_git_dep() {
+        use std::process::Command;
+        if !crate::registry::git_available() {
+            return; // `git` not installed on this host.
+        }
+        let base = tmp("gitdep");
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        // A local git repo with a tagged version.
+        let repo = base.join("repo");
+        write_pkg(&repo, "net-extra", "0.3.0", true, &[]);
+        fs::write(repo.join("src/lib.fer"), "pub fn extra() -> i32 { 3 }\n").unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        run(&["add", "."]);
+        run(&["commit", "-qm", "v0.3.0"]);
+        run(&["tag", "v0.3.0"]);
+        let rev = {
+            let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&repo).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        // App depends on the repo by tag.
+        let _ = fs::create_dir_all(base.join("app/src"));
+        fs::write(
+            base.join("app/ferra.toml"),
+            format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nnet-extra = {{ git = \"{}\", tag = \"v0.3.0\" }}\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        fs::write(base.join("app/src/main.fer"), "fn main() {}\n").unwrap();
+        let opts = ResolveOpts {
+            ferra_home: home.clone(),
+            offline: false,
+            registry_override: None,
+        };
+        let g = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts).unwrap();
+        let pkg = g.get("net_extra").unwrap();
+        assert_eq!(pkg.version, Version::new(0, 3, 0));
+        assert_eq!(pkg.source, format!("git+{}@v0.3.0", repo.display()));
+        assert!(pkg.checksum.is_some());
+        // Offline resolves from the populated cache.
+        let opts_off = ResolveOpts {
+            ferra_home: home.clone(),
+            offline: true,
+            registry_override: None,
+        };
+        let g2 = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts_off).unwrap();
+        assert_eq!(g2.get("net_extra").unwrap().version, Version::new(0, 3, 0));
+        // The same checkout by rev (a different cache key).
+        fs::write(
+            base.join("app/ferra.toml"),
+            format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nnet-extra = {{ git = \"{}\", rev = \"{rev}\" }}\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        let opts = ResolveOpts {
+            ferra_home: home,
+            offline: false,
+            registry_override: None,
+        };
+        let g3 = resolve_with_opts(&base.join("app/ferra.toml"), &base.join("app"), opts).unwrap();
+        assert_eq!(g3.get("net_extra").unwrap().version, Version::new(0, 3, 0));
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -80,6 +80,11 @@ pub struct ParseFnHeader {
     // implicitly an `unsafe` block; calling it requires
     // `unsafe`). Stored in the Fn node's `ch` bit 1.
     is_unsafe: i32,
+    // v4.0: 1 when the header was `async fn` (the call
+    // returns a `Future<T>`; the body is renamed to
+    // `__async_body_{name}` by expand). Stored in the Fn
+    // node's `ch` bit 2.
+    is_async: i32,
 }
 
 // One parameter: `name` is a `strs` index, `ty` a type node.
@@ -510,7 +515,7 @@ pub fn parse_program(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
         if code2 == 29 {
             let n1 = parse_peek_at_code(t, &mut *st, 1);
             if n1 == 10 {
-                let f = parse_fn(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag);
+                let f = parse_fn(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag, 0);
                 if f < 0 {
                     break;
                 }
@@ -519,11 +524,31 @@ pub fn parse_program(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
             }
         }
         if code2 == 10 {
-            let f = parse_fn(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag);
+            let f = parse_fn(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag, 0);
             if f < 0 {
                 break;
             }
             roots.push(f);
+        } else if code2 == 1 {
+            // v4.0: `async fn` at top level (`async` is a
+            // contextual keyword — an identifier everywhere
+            // else). Only when followed by `fn`.
+            let t2 = parse_peek_text(t, &mut *st);
+            let n1 = parse_peek_at_code(t, &mut *st, 1);
+            if t2 == "async" && n1 == 10 {
+                parse_advance(t, &mut *st);
+                let f = parse_fn(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag, 1);
+                if f < 0 {
+                    break;
+                }
+                roots.push(f);
+                continue;
+            }
+            let found = parse_describe_current(t, &mut *st);
+            let mut msg = String::from("expected item, found ");
+            msg.push_str(&found);
+            parse_err(t, &mut *st, &mut *ss, msg);
+            break;
         } else if code2 == 14 {
             let s = parse_struct(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, pub_flag);
             if s < 0 {
@@ -586,14 +611,14 @@ pub fn parse_program(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
 }
 
 fn parse_fn_header_bad(line: i32, col: i32) -> ParseFnHeader {
-    return ParseFnHeader { name: -1, tp_start: 0, tp_len: 0, params_start: 0, params_len: 0, ret: -1, line: line, col: col, is_unsafe: 0 };
+    return ParseFnHeader { name: -1, tp_start: 0, tp_len: 0, params_start: 0, params_len: 0, ret: -1, line: line, col: col, is_unsafe: 0, is_async: 0 };
 }
 
-fn parse_fn(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, pub_flag: i32) -> i32 {
+fn parse_fn(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, pub_flag: i32, is_async: i32) -> i32 {
     if st[AST_ST_OK] == 0 {
         return -1;
     }
-    let h = parse_fn_header(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, -1, 0);
+    let h = parse_fn_header(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, -1, 0, is_async);
     if st[AST_ST_OK] == 0 {
         return -1;
     }
@@ -602,8 +627,8 @@ fn parse_fn(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i3
         return -1;
     }
     // v3.1.0: the Fn node's `ch` is a bitmask — bit 0 public,
-    // bit 1 `unsafe fn`.
-    let chf = pub_flag + h.is_unsafe * 2;
+    // bit 1 `unsafe fn`. v4.0: bit 2 `async fn`.
+    let chf = pub_flag + h.is_unsafe * 2 + h.is_async * 4;
     return ast_node_new(&mut *nd, AST_ITEM_FN, h.name, chf, h.tp_len, h.ret, body.start, body.len, h.tp_start, h.params_start, h.params_len, h.line, h.col);
 }
 
@@ -612,15 +637,20 @@ fn parse_fn(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i3
 // get the right receiver type; `in_trait` is 1 for a `trait`
 // method signature (no body, `self` gets a placeholder type).
 // Mirrors `src/parser.rs::parse_fn_header`.
-fn parse_fn_header(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, self_ty: i32, in_trait: i32) -> ParseFnHeader {
+fn parse_fn_header(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, self_ty: i32, in_trait: i32, is_async: i32) -> ParseFnHeader {
     let line = parse_peek_line(t, &mut *st);
     let col = parse_peek_col(t, &mut *st);
     if st[AST_ST_OK] == 0 {
         return parse_fn_header_bad(line, col);
     }
     // v3.1.0: `unsafe fn` — the qualifier precedes `fn`.
+    // v4.0: an `async fn` cannot be `unsafe fn`.
     let mut is_unsafe = 0;
     if parse_peek_code(t, &mut *st) == 29 {
+        if is_async == 1 {
+            parse_err(t, &mut *st, &mut *ss, "an `async fn` cannot be `unsafe fn`; use an `unsafe` block inside the body instead".to_string());
+            return parse_fn_header_bad(line, col);
+        }
         parse_advance(t, &mut *st);
         is_unsafe = 1;
     }
@@ -633,6 +663,8 @@ fn parse_fn_header(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut
     }
     // Generic parameters `fn id<T>(x: T) -> T`, with optional
     // trait bounds `fn f<T: Show + Doubled, U>(...)` (v1.1).
+    // v4.0: generic trait methods are allowed — the v1.1
+    // rejection is removed (see docs/design/V4.0.md §5).
     // Layout in `ch`: per parameter `[name, n_bounds, b1, ...]`
     // (bounds are `strs` indices of trait names); `tp_len`
     // still counts parameters. Struct type params use the same
@@ -641,10 +673,6 @@ fn parse_fn_header(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut
     let tp_start = ch.len();
     let mut tp_len = 0;
     if parse_peek_code(t, &mut *st) == 53 {
-        if in_trait == 1 {
-            parse_err(t, &mut *st, &mut *ss, "generic trait methods are not supported in v1.1".to_string());
-            return parse_fn_header_bad(line, col);
-        }
         parse_advance(t, &mut *st);
         loop {
             let tp = parse_expect_ident(t, &mut *st, &mut *ss);
@@ -729,7 +757,7 @@ fn parse_fn_header(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut
             return parse_fn_header_bad(line, col);
         }
     }
-    return ParseFnHeader { name: name, tp_start: tp_start, tp_len: tp_len, params_start: params_start, params_len: params_len, ret: ret, line: line, col: col, is_unsafe: is_unsafe };
+    return ParseFnHeader { name: name, tp_start: tp_start, tp_len: tp_len, params_start: params_start, params_len: params_len, ret: ret, line: line, col: col, is_unsafe: is_unsafe, is_async: is_async };
 }
 
 // One parameter. Handles the `self` forms (`self`, `&self`,
@@ -859,7 +887,13 @@ fn parse_impl(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<
     }
     // Methods are collected locally first: `parse_fn_header`
     // and `parse_block` append their own lists to `ch`.
+    // v4.0: associated-type definitions (`type Name = T;`)
+    // and associated-constant definitions (`const NAME: T =
+    // expr;`) are collected the same way; the Impl node's
+    // spare slots carry their (start, len) ranges.
     let mut methods_acc: Vec<i32> = Vec::new();
+    let mut assoc_types_acc: Vec<i32> = Vec::new();
+    let mut assoc_consts_acc: Vec<i32> = Vec::new();
     while parse_peek_code(t, &mut *st) != 76 {
         if parse_peek_code(t, &mut *st) == 0 {
             parse_err(t, &mut *st, &mut *ss, "expected '}', found end of file".to_string());
@@ -868,7 +902,73 @@ fn parse_impl(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<
         if parse_peek_code(t, &mut *st) == 30 {
             parse_advance(t, &mut *st);
         }
-        let h = parse_fn_header(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, target, 0);
+        // v4.0: `type Name = T;` — an associated-type definition.
+        // (Peeks are bound to locals first: two `&mut *st`
+        // reborrows in one `&&` condition are rejected.)
+        let pc0 = parse_peek_code(t, &mut *st);
+        let pc1 = parse_peek_at_code(t, &mut *st, 1);
+        if pc0 == 1 && pc1 == 1 {
+            let w = parse_peek_text(t, &mut *st);
+            if w == "type" {
+                parse_advance(t, &mut *st);
+                let aname = parse_expect_ident(t, &mut *st, &mut *ss);
+                if aname < 0 {
+                    return -1;
+                }
+                if !parse_expect(t, &mut *st, &mut *ss, 45, "'='") {
+                    return -1;
+                }
+                let aty = parse_type(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+                if aty < 0 {
+                    return -1;
+                }
+                if !parse_expect(t, &mut *st, &mut *ss, 72, "';'") {
+                    return -1;
+                }
+                assoc_types_acc.push(aname);
+                assoc_types_acc.push(aty);
+                continue;
+            }
+        }
+        // v4.0: `const NAME: T = expr;` — an associated-constant
+        // definition.
+        if parse_peek_code(t, &mut *st) == 13 {
+            parse_advance(t, &mut *st);
+            let cname = parse_expect_ident(t, &mut *st, &mut *ss);
+            if cname < 0 {
+                return -1;
+            }
+            if !parse_expect(t, &mut *st, &mut *ss, 70, "':'") {
+                return -1;
+            }
+            let cty = parse_type(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+            if cty < 0 {
+                return -1;
+            }
+            if !parse_expect(t, &mut *st, &mut *ss, 45, "'='") {
+                return -1;
+            }
+            let cval = parse_expr(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+            if cval < 0 {
+                return -1;
+            }
+            if !parse_expect(t, &mut *st, &mut *ss, 72, "';'") {
+                return -1;
+            }
+            assoc_consts_acc.push(cname);
+            assoc_consts_acc.push(cty);
+            assoc_consts_acc.push(cval);
+            continue;
+        }
+        // v4.0: async methods do not exist; only free `async fn`.
+        if parse_peek_code(t, &mut *st) == 1 {
+            let w2 = parse_peek_text(t, &mut *st);
+            if w2 == "async" {
+                parse_err(t, &mut *st, &mut *ss, "async methods are not supported in v4.0; only free `async fn` functions exist".to_string());
+                return -1;
+            }
+        }
+        let h = parse_fn_header(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, target, 0, 0);
         if st[AST_ST_OK] == 0 {
             return -1;
         }
@@ -886,7 +986,11 @@ fn parse_impl(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<
     }
     let methods_start = ast_ch_append(&mut *ch, &methods_acc);
     let methods_len = methods_acc.len();
-    return ast_node_new(&mut *nd, AST_ITEM_IMPL, trait_name, pub_flag, -1, target, -1, -1, -1, methods_start, methods_len, line, col);
+    let assoc_types_start = ast_ch_append(&mut *ch, &assoc_types_acc);
+    let assoc_types_len = assoc_types_acc.len();
+    let assoc_consts_start = ast_ch_append(&mut *ch, &assoc_consts_acc);
+    let assoc_consts_len = assoc_consts_acc.len();
+    return ast_node_new(&mut *nd, AST_ITEM_IMPL, trait_name, pub_flag, assoc_types_start, target, assoc_types_len, assoc_consts_start, assoc_consts_len, methods_start, methods_len, line, col);
 }
 
 // Parse `trait Name { fn sig; ... }`.
@@ -909,25 +1013,104 @@ fn parse_trait(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec
     }
     // Methods are collected locally first: `parse_fn_header`
     // appends its param/type-param lists to `ch`.
+    // v4.0: associated-type declarations (`type Name;`) and
+    // associated-constant declarations (`const NAME: Type;`)
+    // are collected the same way; the Trait node's spare
+    // slots carry their (start, len) ranges. A method may
+    // have a default body (`fn m(...) { ... }`) — its start
+    // and length go in the TraitMethod node's `b`/`c` slots
+    // (0/0 = signature-only).
     let mut methods_acc: Vec<i32> = Vec::new();
+    let mut assoc_types_acc: Vec<i32> = Vec::new();
+    let mut assoc_consts_acc: Vec<i32> = Vec::new();
     while parse_peek_code(t, &mut *st) != 76 {
         if parse_peek_code(t, &mut *st) == 0 {
             parse_err(t, &mut *st, &mut *ss, "expected '}', found end of file".to_string());
             return -1;
         }
-        let h = parse_fn_header(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, -1, 1);
+        // v4.0: `type Name;` — an associated-type declaration.
+        // (Peeks are bound to locals first: two `&mut *st`
+        // reborrows in one `&&` condition are rejected.)
+        let tc0 = parse_peek_code(t, &mut *st);
+        let tc1 = parse_peek_at_code(t, &mut *st, 1);
+        if tc0 == 1 && tc1 == 1 {
+            let w = parse_peek_text(t, &mut *st);
+            if w == "type" {
+                parse_advance(t, &mut *st);
+                let aname = parse_expect_ident(t, &mut *st, &mut *ss);
+                if aname < 0 {
+                    return -1;
+                }
+                if parse_peek_code(t, &mut *st) == 45 {
+                    parse_err(t, &mut *st, &mut *ss, "associated-type defaults (`type Name = T;`) are not supported in v4.0; declare `type Name;` and define it in each `impl`".to_string());
+                    return -1;
+                }
+                if !parse_expect(t, &mut *st, &mut *ss, 72, "';'") {
+                    return -1;
+                }
+                assoc_types_acc.push(aname);
+                continue;
+            }
+        }
+        // v4.0: `const NAME: Type;` — an associated-constant
+        // declaration (no value in the trait).
+        if parse_peek_code(t, &mut *st) == 13 {
+            parse_advance(t, &mut *st);
+            let cname = parse_expect_ident(t, &mut *st, &mut *ss);
+            if cname < 0 {
+                return -1;
+            }
+            if !parse_expect(t, &mut *st, &mut *ss, 70, "':'") {
+                return -1;
+            }
+            let cty = parse_type(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+            if cty < 0 {
+                return -1;
+            }
+            if parse_peek_code(t, &mut *st) == 45 {
+                parse_err(t, &mut *st, &mut *ss, "an associated constant has no value in the trait; define it in each `impl`".to_string());
+                return -1;
+            }
+            if !parse_expect(t, &mut *st, &mut *ss, 72, "';'") {
+                return -1;
+            }
+            assoc_consts_acc.push(cname);
+            assoc_consts_acc.push(cty);
+            continue;
+        }
+        // v4.0: async trait methods do not exist.
+        if parse_peek_code(t, &mut *st) == 1 {
+            let w2 = parse_peek_text(t, &mut *st);
+            if w2 == "async" {
+                parse_err(t, &mut *st, &mut *ss, "async trait methods are not supported in v4.0; only free `async fn` functions exist".to_string());
+                return -1;
+            }
+        }
+        let h = parse_fn_header(t, &mut *st, &mut *nd, &mut *ch, &mut *ss, -1, 1, 0);
         if st[AST_ST_OK] == 0 {
             return -1;
         }
+        // v4.0: a `{ ... }` body is a default method body;
+        // otherwise the method is signature-only (`;`). The
+        // body start is -1 for signature-only so expand can
+        // tell the two apart (a `{}` body has start >= 0,
+        // length 0).
+        let mut body_start = -1;
+        let mut body_len = 0;
         if parse_peek_code(t, &mut *st) == 75 {
-            parse_err(t, &mut *st, &mut *ss, "trait methods with a default body are not supported in v1.0; write the signature followed by `;`".to_string());
-            return -1;
-        }
-        if !parse_expect(t, &mut *st, &mut *ss, 72, "';'") {
-            return -1;
+            let body = parse_block(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+            if st[AST_ST_OK] == 0 {
+                return -1;
+            }
+            body_start = body.start;
+            body_len = body.len;
+        } else {
+            if !parse_expect(t, &mut *st, &mut *ss, 72, "';'") {
+                return -1;
+            }
         }
         // v3.1.0: trait method `ch` carries the `unsafe fn` bit.
-        let m = ast_node_new(&mut *nd, AST_ITEM_TRAIT_METHOD, h.name, h.is_unsafe * 2, h.tp_len, h.ret, 0, 0, h.tp_start, h.params_start, h.params_len, h.line, h.col);
+        let m = ast_node_new(&mut *nd, AST_ITEM_TRAIT_METHOD, h.name, h.is_unsafe * 2, h.tp_len, h.ret, body_start, body_len, h.tp_start, h.params_start, h.params_len, h.line, h.col);
         methods_acc.push(m);
     }
     if !parse_expect(t, &mut *st, &mut *ss, 76, "'}'") {
@@ -935,7 +1118,11 @@ fn parse_trait(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec
     }
     let methods_start = ast_ch_append(&mut *ch, &methods_acc);
     let methods_len = methods_acc.len();
-    return ast_node_new(&mut *nd, AST_ITEM_TRAIT, name, pub_flag, -1, -1, -1, -1, -1, methods_start, methods_len, line, col);
+    let assoc_types_start = ast_ch_append(&mut *ch, &assoc_types_acc);
+    let assoc_types_len = assoc_types_acc.len();
+    let assoc_consts_start = ast_ch_append(&mut *ch, &assoc_consts_acc);
+    let assoc_consts_len = assoc_consts_acc.len();
+    return ast_node_new(&mut *nd, AST_ITEM_TRAIT, name, pub_flag, -1, assoc_types_start, assoc_types_len, assoc_consts_start, assoc_consts_len, methods_start, methods_len, line, col);
 }
 
 fn parse_struct(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, pub_flag: i32) -> i32 {
@@ -1272,6 +1459,17 @@ pub fn parse_type(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut 
         return ast_node_new(&mut *nd, AST_TYPE_TUPLE, -1, -1, -1, -1, -1, -1, -1, elems_start, elems_len, line, col);
     }
     if code == 1 {
+        // v4.0: `dyn Trait` — a trait object type. `dyn` is a
+        // contextual keyword: an identifier everywhere else.
+        let w = parse_peek_text(t, &mut *st);
+        if w == "dyn" {
+            parse_advance(t, &mut *st);
+            let tname = parse_expect_ident(t, &mut *st, &mut *ss);
+            if tname < 0 {
+                return -1;
+            }
+            return ast_node_new(&mut *nd, AST_TYPE_DYN, tname, -1, -1, -1, -1, -1, -1, 0, 0, line, col);
+        }
         let path = parse_path(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
         if path < 0 {
             return -1;
@@ -1304,6 +1502,17 @@ pub fn parse_type(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut 
         let args_start = ast_ch_append(&mut *ch, &args_acc);
         let args_len = args_acc.len();
         return ast_node_new(&mut *nd, AST_TYPE_NAMED, path, -1, -1, -1, -1, -1, -1, args_start, args_len, line, col);
+    }
+    // v4.0: `impl Trait` — an opaque return type. Only valid
+    // as a function's return type; the type checker enforces
+    // the position. `impl` is keyword code 32.
+    if code == 32 {
+        parse_advance(t, &mut *st);
+        let tname = parse_expect_ident(t, &mut *st, &mut *ss);
+        if tname < 0 {
+            return -1;
+        }
+        return ast_node_new(&mut *nd, AST_TYPE_IMPL_TRAIT, tname, -1, -1, -1, -1, -1, -1, 0, 0, line, col);
     }
     let found = parse_describe_current(t, &mut *st);
     let mut msg = String::from("expected type, found ");
@@ -1877,7 +2086,15 @@ pub fn parse_postfix(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
             if fname < 0 {
                 return -1;
             }
-            expr = ast_node_new(&mut *nd, AST_EXPR_FIELD, fname, -1, -1, expr, -1, -1, -1, 0, 0, line, col);
+            // v4.0: `.await` — await a `Future<T>`. `await` is
+            // a contextual keyword: a field of that name is not
+            // accessible in v4.0 (it always means await).
+            let ftext = format!("{}", ss[fname]);
+            if ftext == "await" {
+                expr = ast_node_new(&mut *nd, AST_EXPR_AWAIT, -1, -1, -1, expr, -1, -1, -1, 0, 0, line, col);
+            } else {
+                expr = ast_node_new(&mut *nd, AST_EXPR_FIELD, fname, -1, -1, expr, -1, -1, -1, 0, 0, line, col);
+            }
             continue;
         }
         if code == 75 {

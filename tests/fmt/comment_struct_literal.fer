@@ -1,0 +1,12 @@
+fn main() {
+    let q = Point {
+        // comment inside struct literal
+        x: 3,
+        y: 4, // trailing comment
+    };
+    let r = Point {
+        // comment
+        x: 3,
+        y: 4,
+    };
+}

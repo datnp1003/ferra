@@ -1,0 +1,123 @@
+// docs/design/V4.2.md §4.8: crypto test vectors — SHA-256 (FIPS 180-4),
+// HMAC-SHA-256 (RFC 4231), HKDF-SHA-256 (RFC 5869), AES-128/256-GCM
+// (NIST), ChaCha20-Poly1305 (RFC 8439), X25519 (RFC 7748), P-256 +
+// ECDSA (openssl as oracle; RFC 6979 deterministic nonce), base64,
+// PEM, random_bytes. Every check prints `name OK` or `name MISMATCH ...`.
+// Expected stdout is asserted exactly by tests/crypto_e2e.rs.
+fn hexv(s: &str) -> Vec<u8> {
+    match crypto::from_hex(s) {
+        Ok(v) => return v,
+        Err(e) => {
+            println!("hex err {}", e);
+            let empty: Vec<u8> = Vec::new();
+            return empty;
+        },
+    }
+}
+
+fn check(name: &str, got: Vec<u8>, want_hex: &str) {
+    let h = crypto::to_hex(&got);
+    if h == want_hex {
+        println!("{} OK", name);
+    } else {
+        println!("{} MISMATCH got {} want {}", name, h, want_hex);
+    }
+}
+
+fn check_str(name: &str, got: &str, want: &str) {
+    if got == want {
+        println!("{} OK", name);
+    } else {
+        println!("{} MISMATCH got {} want {}", name, got, want);
+    }
+}
+
+fn main() {
+    // ---- P-256 + ECDSA (openssl as oracle; RFC 6979) ----
+    let priv = hexv("e712c536d73376e1eb0660deae02afb774cc0358ce9458841efb672b5a734716");
+    let pubwant = "04b9a2f39adac3bb6d3328da97e8ddd652ed45f3bc31e69ab98f5d9644e381a14b212c36fdbc844c062c42a826a595b7e1c8d66185df9f2e10ad06b155e35c0cb1";
+    match crypto::p256_base_mult(&priv) {
+        Ok(v) => check("p256_base_mult", v, pubwant),
+        Err(e) => println!("p256_base_mult err {}", e),
+    }
+    let zero32 = hexv("0000000000000000000000000000000000000000000000000000000000000000");
+    match crypto::p256_base_mult(&zero32) {
+        Ok(_) => println!("p256_base_mult zero UNEXPECTED OK"),
+        Err(e) => println!("p256_base_mult zero err {}", e),
+    }
+    let nscalar = hexv("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+    match crypto::p256_base_mult(&nscalar) {
+        Ok(_) => println!("p256_base_mult n UNEXPECTED OK"),
+        Err(e) => println!("p256_base_mult n err {}", e),
+    }
+    let two = hexv("0000000000000000000000000000000000000000000000000000000000000002");
+    let g = hexv(
+        "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+    );
+    match crypto::p256_point_mult(&two, &g) {
+        Ok(
+            v,
+        ) => check(
+            "p256_point_mult 2G",
+            v,
+            "047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1",
+        ),
+        Err(e) => println!("p256_point_mult err {}", e),
+    }
+    let bad_pt = hexv(
+        "0400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001",
+    );
+    match crypto::p256_point_mult(&two, &bad_pt) {
+        Ok(_) => println!("p256_point_mult bad UNEXPECTED OK"),
+        Err(e) => println!("p256_point_mult bad err {}", e),
+    }
+    let hash = hexv("18fbdd229707f4867e828a34a983468d009b6ad84b7d0e61e90fade2d2e331d7");
+    match crypto::ecdsa_p256_sign(&priv, &hash) {
+        Ok(sig) => {
+            let pubp = hexv(pubwant);
+            let ok = crypto::ecdsa_p256_verify(&pubp, &hash, &sig);
+            if ok {
+                println!("ecdsa_verify self OK");
+            } else {
+                println!("ecdsa_verify self MISMATCH false");
+            }
+            let mut bad_sig: Vec<u8> = Vec::new();
+            let mut bi = 0;
+            while bi < sig.len() {
+                bad_sig.push(sig[bi]);
+                bi = bi + 1;
+            }
+            bad_sig[0] = bad_sig[0] ^ 1;
+            let ok2 = crypto::ecdsa_p256_verify(&pubp, &hash, &bad_sig);
+            if !ok2 {
+                println!("ecdsa_verify tampered OK");
+            } else {
+                println!("ecdsa_verify tampered MISMATCH true");
+            }
+            let ossl = hexv(
+                "b6f81537f737861c19198916bd36d74ebf6834a1efa718d4fbaf7bb9d5e6a7c320684de5602dfad74f1755582db09b0a3e85e63cc1278e7850db61c7c8254eb9",
+            );
+            let ok3 = crypto::ecdsa_p256_verify(&pubp, &hash, &ossl);
+            if ok3 {
+                println!("ecdsa_verify openssl OK");
+            } else {
+                println!("ecdsa_verify openssl MISMATCH false");
+            }
+            check(
+                "ecdsa_sign",
+                sig,
+                "2beb69959035a79528c4535948255ae0be74d9161e312aaf838adc9001d7fd3f23131e4800a12c86c0a3316b51cb01360928624be043f2a223db0a3d938bdff4",
+            );
+        }
+        Err(e) => println!("ecdsa_sign err {}", e),
+    }
+    match crypto::ecdsa_p256_sign(&zero32, &hash) {
+        Ok(_) => println!("ecdsa_sign zero UNEXPECTED OK"),
+        Err(e) => println!("ecdsa_sign zero err {}", e),
+    }
+    let short_hash = hexv("18fbdd22");
+    match crypto::ecdsa_p256_sign(&priv, &short_hash) {
+        Ok(_) => println!("ecdsa_sign short hash UNEXPECTED OK"),
+        Err(e) => println!("ecdsa_sign short hash err {}", e),
+    }
+}

@@ -1,0 +1,29 @@
+// v3.2: atomics across threads — 4 threads x 250
+// compare_exchange increments of a shared AtomicI32
+// (retry loop with yield_now). No Mutex involved.
+// Expected stdout: `1000`.
+fn inc(a: std::sync::atomic::AtomicI32) -> i32 {
+    let mut i = 0;
+    while i < 250 {
+        let cur = a.load();
+        if a.compare_exchange(cur, cur + 1) {
+            i += 1;
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    return 0;
+}
+
+fn main() {
+    let a = std::sync::atomic::AtomicI32::new(0);
+    let h0 = std::thread::spawn(inc, a);
+    let h1 = std::thread::spawn(inc, a);
+    let h2 = std::thread::spawn(inc, a);
+    let h3 = std::thread::spawn(inc, a);
+    h0.join();
+    h1.join();
+    h2.join();
+    h3.join();
+    println!("{}", a.load());
+}

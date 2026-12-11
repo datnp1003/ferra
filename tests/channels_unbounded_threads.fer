@@ -1,0 +1,37 @@
+// v3.2: unbounded channels across threads — 4 producers
+// x 250 sends of `1` through an unbounded channel, drain
+// to `None` after the senders close.
+// Expected stdout: `1000`.
+fn producer(tx: Sender<i32>) -> i32 {
+    let mut i = 0;
+    while i < 250 {
+        tx.send(1);
+        i += 1;
+    }
+    return 0;
+}
+
+fn main() {
+    let (tx, rx) = std::sync::mpsc::unbounded_channel();
+    let h0 = std::thread::spawn(producer, tx.clone());
+    let h1 = std::thread::spawn(producer, tx.clone());
+    let h2 = std::thread::spawn(producer, tx.clone());
+    let h3 = std::thread::spawn(producer, tx);
+    let mut sum = 0;
+    let mut done = false;
+    while !done {
+        match rx.recv() {
+            Some(v) => {
+                sum += v;
+            }
+            None => {
+                done = true;
+            },
+        }
+    }
+    h0.join();
+    h1.join();
+    h2.join();
+    h3.join();
+    println!("{}", sum);
+}

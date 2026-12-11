@@ -1,0 +1,14 @@
+// v4.0: sleep futures — sleep(50) awaited, then `slept`;
+// sleep(0) awaited, then `zero`.
+// Expected stdout: `slept`, `zero` (one per line).
+async fn nap(ms: i32) -> i32 {
+    std::future::sleep(ms).await;
+    return ms;
+}
+
+fn main() {
+    let r = std::future::block_on(nap(50));
+    println!("slept");
+    let z = std::future::block_on(nap(0));
+    println!("zero");
+}

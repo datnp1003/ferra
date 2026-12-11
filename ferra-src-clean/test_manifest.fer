@@ -191,8 +191,10 @@ fn main() -> i32 {
     if report(ok12, "unsupported-requirement-is-error") { passed += 1; } else { failed += 1; }
 
     // 13. unsupported_dependency_key_is_error (exact string).
-    let m13 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = { path = \"../text-utils\", git = \"https://example.com\" }\n", "ferra.toml");
-    let ok13 = !m13.ok && m13.err == "error: unsupported dependency key 'git' for 'text-utils' in ferra.toml at ferra.toml:5: only 'path' and 'version' are supported in v2.0";
+    // v3.4: `git` is a supported key now; `features` is not
+    // ([features] is deferred to v4.x, docs/design/V3.4.md §3.1).
+    let m13 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = { path = \"../text-utils\", features = \"x\" }\n", "ferra.toml");
+    let ok13 = !m13.ok && m13.err == "error: unsupported dependency key 'features' for 'text-utils' in ferra.toml at ferra.toml:5: only 'path', 'version', 'registry', 'git', 'rev', 'tag', and 'branch' are supported in v3.4";
     if report(ok13, "unsupported-dependency-key-is-error") { passed += 1; } else { failed += 1; }
 
     // 14. missing_required_field_is_error.
@@ -340,10 +342,11 @@ fn main() -> i32 {
     let ok34 = m34.ok && manifest_lib_name(&m34) == "my_lib" && manifest_lib_path(&m34) == "src/lib.fer";
     if report(ok34, "lib-name-hyphen-normalizes") { passed += 1; } else { failed += 1; }
 
-    // 35. dependency_requires_path.
+    // 35. dependency_requires_path (v3.4): a bare version is
+    // a registry dep — no 'path' is needed any more.
     let m35 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = { version = \"^1.0.0\" }\n", "ferra.toml");
-    let ok35 = !m35.ok && m35.err.contains("dependency 'text-utils' requires a 'path'");
-    if report(ok35, "dependency-requires-path") { passed += 1; } else { failed += 1; }
+    let ok35 = m35.ok && manifest_dep_is_registry(&m35, 0) && manifest_dep_req_text(&m35, 0) == "^1.0.0";
+    if report(ok35, "dependency-bare-version-is-registry") { passed += 1; } else { failed += 1; }
 
     // 36. dependency_must_be_inline_table.
     let m36 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ntext-utils = \"../text-utils\"\n", "ferra.toml");
@@ -400,6 +403,44 @@ fn main() -> i32 {
     ok43 = ok43 && manifest_dir(&mf) == "/tmp/ferra-manifest-test";
     ok43 = ok43 && !mf_missing.ok && mf_missing.err.contains("cannot read /tmp/ferra-manifest-test/nope/ferra.toml");
     if report(ok43, "parse-file") { passed += 1; } else { failed += 1; }
+
+    // 44. registry_and_git_deps_parse (Rust src/manifest.rs,
+    // v3.4): bare version = registry dep, explicit registry,
+    // git + tag / rev / bare git.
+    let m44 = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nshout = { version = \"^0.2.0\" }\npinned = { version = \"=0.2.0\", registry = \"/srv/reg\" }\nnet-extra = { git = \"https://example.com/net-extra\", tag = \"v0.3.0\" }\nnet-dev = { git = \"/srv/git/net-extra\", rev = \"a1b2c3d4\" }\nplain-git = { git = \"https://example.com/plain\" }\n", "ferra.toml");
+    let mut ok44 = m44.ok && manifest_dep_count(&m44) == 5;
+    ok44 = ok44 && manifest_dep_is_registry(&m44, 0) && !manifest_dep_has_registry(&m44, 0) && manifest_dep_req_text(&m44, 0) == "^0.2.0";
+    ok44 = ok44 && manifest_dep_is_registry(&m44, 1) && manifest_dep_has_registry(&m44, 1) && manifest_dep_registry(&m44, 1) == "/srv/reg" && manifest_dep_req_text(&m44, 1) == "=0.2.0";
+    ok44 = ok44 && manifest_dep_is_git(&m44, 2) && manifest_dep_git(&m44, 2) == "https://example.com/net-extra" && manifest_dep_git_tag(&m44, 2) == "v0.3.0";
+    let gr44a = manifest_dep_git_ref(&m44, 2);
+    ok44 = ok44 && gr44a.0 == "v0.3.0" && gr44a.1 == 0;
+    ok44 = ok44 && manifest_dep_is_git(&m44, 3) && manifest_dep_git_rev(&m44, 3) == "a1b2c3d4";
+    let gr44b = manifest_dep_git_ref(&m44, 3);
+    ok44 = ok44 && gr44b.0 == "a1b2c3d4" && gr44b.1 == 1;
+    ok44 = ok44 && manifest_dep_is_git(&m44, 4);
+    let gr44c = manifest_dep_git_ref(&m44, 4);
+    ok44 = ok44 && gr44c.0 == "HEAD" && gr44c.1 == 0;
+    if report(ok44, "registry-and-git-deps-parse") { passed += 1; } else { failed += 1; }
+
+    // 45. dependency_source_conflicts_are_errors (Rust
+    // src/manifest.rs, v3.4): rev+tag, git+path,
+    // registry+path, registry+git, registry without version,
+    // git ref without git, no source at all.
+    let c45a = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { git = \"https://example.com/x\", rev = \"a\", tag = \"v1\" }\n", "ferra.toml");
+    let c45b = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { git = \"https://example.com/x\", path = \"../x\" }\n", "ferra.toml");
+    let c45c = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { registry = \"/srv/reg\", path = \"../x\" }\n", "ferra.toml");
+    let c45d = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { registry = \"/srv/reg\", git = \"https://example.com/x\" }\n", "ferra.toml");
+    let c45e = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { registry = \"/srv/reg\" }\n", "ferra.toml");
+    let c45f = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nx = { rev = \"a1b2c3d4\" }\n", "ferra.toml");
+    let c45g = manifest_parse_text("[package]\nname = \"app\"\nversion = \"0.1.0\"\n[features]\ndefault = [\"a\"]\n", "ferra.toml");
+    let mut ok45 = !c45a.ok && c45a.err.contains("more than one of 'rev', 'tag', 'branch'");
+    ok45 = ok45 && !c45b.ok && c45b.err.contains("specifies both 'git' and 'path'");
+    ok45 = ok45 && !c45c.ok && c45c.err.contains("specifies both 'registry' and 'path'");
+    ok45 = ok45 && !c45d.ok && c45d.err.contains("specifies both 'registry' and 'git'");
+    ok45 = ok45 && !c45e.ok && c45e.err.contains("has a 'registry' but no 'version'");
+    ok45 = ok45 && !c45f.ok && c45f.err.contains("has a git ref but no 'git'");
+    ok45 = ok45 && !c45g.ok && c45g.err.contains("unknown section '[features]'");
+    if report(ok45, "dependency-source-conflicts-are-errors") { passed += 1; } else { failed += 1; }
 
     println!("{} passed, {} failed", passed, failed);
     if failed > 0 {

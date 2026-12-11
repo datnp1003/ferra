@@ -1,0 +1,55 @@
+// v4.0: Condvar (§6.1, §9.4) — a waiter thread waits on a
+// `Condvar` + `Mutex<i32>` until the value is 1 (the loop
+// form); the main thread sleeps 50 ms, locks, sets 1, calls
+// `notify_one`, joins. A second phase uses `notify_all`
+// with two waiters; both print.
+// The waiter is spawned as an `async fn`, not via
+// `std::thread::spawn`: `spawn` takes exactly one
+// single-slot argument, and the waiter needs two handles
+// (the `Mutex` and the `Condvar`); an `async fn` takes any
+// number of single-slot `Send` arguments, so `waiter(m, cv)`
+// carries both. The main thread must drop its guard before
+// joining — holding the mutex while joining deadlocks the
+// waiter, which needs to re-lock to finish — so the
+// set-and-notify step lives in a helper whose guard drops
+// on return.
+// Expected stdout: `1`, `1`, `1` (one per line).
+async fn waiter(m: Mutex<i32>, cv: Condvar) -> i32 {
+    let mut g = m.lock();
+    while *g != 1 {
+        g = cv.wait(g);
+    }
+    println!("{}", *g);
+    return 0;
+}
+
+fn set_and_notify(m: Mutex<i32>, cv: Condvar) -> i32 {
+    let mut g = m.lock();
+    *g = 1;
+    cv.notify_one();
+    return 0;
+}
+
+fn set_and_notify_all(m: Mutex<i32>, cv: Condvar) -> i32 {
+    let mut g = m.lock();
+    *g = 1;
+    cv.notify_all();
+    return 0;
+}
+
+fn main() {
+    let m = Mutex::new(0);
+    let cv = Condvar::new();
+    let fut = waiter(m, cv);
+    std::thread::sleep(50);
+    set_and_notify(m, cv);
+    std::future::block_on(fut);
+    let m2 = Mutex::new(0);
+    let cv2 = Condvar::new();
+    let f1 = waiter(m2, cv2);
+    let f2 = waiter(m2, cv2);
+    std::thread::sleep(50);
+    set_and_notify_all(m2, cv2);
+    std::future::block_on(f1);
+    std::future::block_on(f2);
+}

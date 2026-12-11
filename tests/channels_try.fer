@@ -1,0 +1,55 @@
+// v3.2: try_send / try_recv on a cap-1 channel.
+// try_send(1) -> true, try_send(2) -> false (full; the
+// value is not consumed — asserted below by re-sending the
+// same value after a recv), try_recv -> Some(1),
+// try_recv -> None (empty).
+// Expected stdout: `1`, `0`, `1`, `-1` (one line each).
+fn main() {
+    let (tx, rx) = std::sync::mpsc::channel(1);
+    let ok1 = tx.try_send(1);
+    let ok1_i = if ok1 {
+        1
+    } else {
+        0
+    };
+    println!("{}", ok1_i);
+    let ok2 = tx.try_send(2);
+    let ok2_i = if ok2 {
+        1
+    } else {
+        0
+    };
+    println!("{}", ok2_i);
+    match rx.try_recv() {
+        Some(v) => {
+            println!("{}", v);
+        }
+        None => {
+            println!("-1");
+        },
+    }
+    match rx.try_recv() {
+        Some(v) => {
+            println!("{}", v);
+        }
+        None => {
+            println!("-1");
+        },
+    }
+    // The second value was not consumed by the failed
+    // try_send: sending it again after the drain works.
+    let ok3 = tx.try_send(2);
+    if !ok3 {
+        println!("bad-resend");
+    }
+    match rx.try_recv() {
+        Some(v) => {
+            if v != 2 {
+                println!("bad-value");
+            }
+        }
+        None => {
+            println!("bad-empty");
+        },
+    }
+}

@@ -1,0 +1,54 @@
+// v4.0 §9.5: async echo server — the twin of
+// examples/threaded_echo_server.fer (the same accept loop,
+// one async task per connection instead of one thread).
+// Binds 127.0.0.1:18102, echoes each chunk back, exits after
+// N connections. The accept loop is recursive, like the
+// threaded twin's: each level accepts one connection, spawns
+// its async handler (an eager thread-backed future), recurses,
+// and `block_on`s the future on the way back up — so all N
+// handlers run concurrently and main exits only after all
+// have finished.
+async fn handle(stream: TcpStream) -> i32 {
+    loop {
+        let data = match stream.read_up_to(1024) {
+            Ok(d) => d,
+            Err(_) => {
+                return 0;
+            },
+        };
+        if data.len() == 0 {
+            return 0;
+        }
+        let _ = stream.write_all(&data);
+    }
+}
+
+fn serve(listener: TcpListener, remaining: i32) -> i32 {
+    if remaining <= 0 {
+        return 0;
+    }
+    let stream = match listener.accept() {
+        Ok(s) => s,
+        Err(e) => {
+            println!("accept err {}", e);
+            return 0;
+        },
+    };
+    let fut = handle(stream);
+    let _ = serve(listener, remaining - 1);
+    std::future::block_on(fut);
+    return 0;
+}
+
+fn main() {
+    let listener = match std::net::TcpListener::bind("127.0.0.1:18102") {
+        Ok(l) => l,
+        Err(e) => {
+            println!("bind err {}", e);
+            return;
+        },
+    };
+    println!("ready");
+    serve(listener, 16);
+    println!("done");
+}

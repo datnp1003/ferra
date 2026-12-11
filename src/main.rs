@@ -12,6 +12,7 @@ mod borrowck;
 mod codegen;
 mod elf;
 mod expand;
+mod fingerprint;
 mod fmt;
 mod ir;
 mod json;
@@ -21,6 +22,7 @@ mod lockfile;
 mod lsp;
 mod manifest;
 mod modules;
+mod registry;
 mod resolve;
 mod parser;
 mod prelude;
@@ -106,6 +108,35 @@ fn print_help() {
     println!("        (a targeted textual insertion: comments and");
     println!("        formatting survive). Verifies the target exists");
     println!("        and is a package before editing.");
+    println!("    ferra add <name> --version <req> [--registry <url>]");
+    println!("        Add a registry dependency (resolved from a local");
+    println!("        file-based registry; the default registry is");
+    println!("        <ferra-home>/registry). Verifies a satisfying");
+    println!("        version exists in the registry before editing.");
+    println!("    ferra add <name> --git <url> [--rev <sha> | --tag <t> |");
+    println!("            --branch <b>] [--version <req>]");
+    println!("        Add a git dependency (cloned into the cache at");
+    println!("        build time). Verifies the URL + ref with");
+    println!("        `git ls-remote` before editing.");
+    println!("    ferra publish [--registry <path>] [--token <token>] [--dry-run]");
+    println!("        Publish the current package to a local registry");
+    println!("        (default: <ferra-home>/registry). Published");
+    println!("        versions are immutable and must exceed the");
+    println!("        latest published version. --token is accepted");
+    println!("        for forward compatibility and ignored for local");
+    println!("        registries; remote registries are not supported");
+    println!("        yet. See docs/design/V3.4.md §5.");
+    println!("    ferra clean [--cache] [--ferra-home <dir>]");
+    println!("        Remove the project's target/ directory (and the");
+    println!("        per-user cache with --cache). The lockfile,");
+    println!("        manifests, and sources are untouched.");
+    println!("    ferra build [--offline] [--registry <url>] [--ferra-home <dir>]");
+    println!("        --offline resolves registry/git dependencies");
+    println!("        from the populated cache only. --ferra-home");
+    println!("        selects the per-user directory (default:");
+    println!("        $HOME/.ferra, or $FERRA_HOME when set). A second");
+    println!("        build of an unchanged project is a no-op");
+    println!("        (`fresh <path>` per binary).");
     println!("    ferra build [--manifest-path <path>] [-p <pkg>] [--locked]");
     println!("            [--target <triple>] [--emit-asm] [--dump-ir]");
     println!("        Build the project found by walking up from the");
@@ -217,12 +248,20 @@ fn check_program_opts(
 ) -> Result<ast::Program, String> {
     // Phase 8: desugar `impl` blocks / drop `trait` declarations
     // (idempotent, so the later passes re-running it is a no-op).
-    let prog = expand::expand_program(prog).map_err(|e| {
+    let mut prog = expand::expand_program(prog).map_err(|e| {
         format!("error: {} at {}:{}:{}", e.message, label, e.line, e.col)
     })?;
     let info = typecheck::check_with_info_opts(&prog, freestanding).map_err(|e| {
         format!("error: {} at {}:{}:{}", e.message, label, e.line, e.col)
     })?;
+    // v4.0: the `-> impl Trait` concrete types (§8.5.1) travel to
+    // IR lowering through the program (lowering takes only
+    // `&Program`, never the check info).
+    for (name, ty) in &info.check_info.impl_trait_concrete {
+        if let Some(ast) = crate::traits::ty_to_ast(ty) {
+            prog.impl_trait_concrete.insert(name.clone(), ast);
+        }
+    }
     borrowck::check(&prog, &info).map_err(|e| {
         format!("error: {} at {}:{}:{}", e.message, label, e.line, e.col)
     })?;
@@ -352,6 +391,16 @@ struct Flags {
     bin: Option<String>,
     /// v2.0 `new` / `init`: `--lib` (library package).
     lib: bool,
+    /// v3.4 project mode: `--offline` (resolve registry/git deps
+    /// from the cache only — docs/design/V3.4.md §8.2).
+    offline: bool,
+    /// v3.4 project mode: `--registry <url>` (the registry to
+    /// resolve registry dependencies from when the dependency
+    /// names none).
+    registry: Option<String>,
+    /// v3.4: `--ferra-home <dir>` (the per-user Ferra directory;
+    /// default `$HOME/.ferra`, or `$FERRA_HOME` when set).
+    ferra_home: Option<String>,
 }
 
 impl Flags {
@@ -363,6 +412,18 @@ impl Flags {
             || self.workspace
             || self.locked
             || self.bin.is_some()
+            || self.offline
+            || self.registry.is_some()
+            || self.ferra_home.is_some()
+    }
+
+    /// The v3.4 resolution options for this build.
+    fn resolve_opts(&self) -> resolve::ResolveOpts {
+        resolve::ResolveOpts {
+            ferra_home: registry::ferra_home_with(self.ferra_home.as_deref()),
+            offline: self.offline,
+            registry_override: self.registry.clone(),
+        }
     }
 }
 
@@ -443,6 +504,27 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             }
             "--workspace" => flags.workspace = true,
             "--locked" => flags.locked = true,
+            "--offline" => flags.offline = true,
+            "--registry" => {
+                i += 1;
+                match args.get(i) {
+                    Some(r) => flags.registry = Some(r.clone()),
+                    None => return Err("error: --registry needs a value".to_string()),
+                }
+            }
+            other if other.starts_with("--registry=") => {
+                flags.registry = Some(other["--registry=".len()..].to_string());
+            }
+            "--ferra-home" => {
+                i += 1;
+                match args.get(i) {
+                    Some(h) => flags.ferra_home = Some(h.clone()),
+                    None => return Err("error: --ferra-home needs a value".to_string()),
+                }
+            }
+            other if other.starts_with("--ferra-home=") => {
+                flags.ferra_home = Some(other["--ferra-home=".len()..].to_string());
+            }
             "--bin" => {
                 i += 1;
                 match args.get(i) {
@@ -577,6 +659,38 @@ fn ir_uses_net(prog: &ir::IrProgram) -> bool {
     })
 }
 
+/// v3.2: whether the program uses an x86-64-only runtime helper —
+/// atomics (`ferra_atomic_*`), `sleep` / `yield`
+/// (`ferra_thread_sleep` / `ferra_thread_yield`), or `select`
+/// (`ferra_channel_select2`). Those helpers exist in the x86-64
+/// emitters (Linux, Windows, macOS) but not in the ARM64 emitter,
+/// so a program using them must not cross-compile to
+/// macOS ARM64 (docs/design/V3.2.md §1.4/§2.2/§4.2).
+fn ir_uses_v32_x86_only(prog: &ir::IrProgram) -> bool {
+    prog.fns.iter().any(|f| {
+        f.instrs.iter().any(|ins| match ins {
+            ir::IrInstr::Call { name, .. } => {
+                name.starts_with("ferra_atomic_")
+                    || name == "ferra_thread_sleep"
+                    || name == "ferra_thread_yield"
+                    || name == "ferra_channel_select2"
+            }
+            _ => false,
+        })
+    })
+}
+
+/// v4.2: `std::time::unix_now` exists in the Linux and macOS
+/// x86-64 emitters only (docs/design/V4.2.md §1.5).
+fn ir_uses_unix_now(prog: &ir::IrProgram) -> bool {
+    prog.fns.iter().any(|f| {
+        f.instrs.iter().any(|ins| match ins {
+            ir::IrInstr::Call { name, .. } => name == "ferra_unix_now",
+            _ => false,
+        })
+    })
+}
+
 /// v3.1.0: resolve the freestanding layout from `--boot` and an
 /// optional `--linker-script` (docs/design/V3.1.md §1.6). Defaults: `.text` at
 /// 0x100000, 16 MiB heap after the image, 64 KiB stack in `.bss`.
@@ -670,6 +784,24 @@ fn build_program(
     }
     if flags.target.is_macos() && ir_uses_net(&ir_prog) {
         return Err("error: std::net is not supported on macOS yet".to_string());
+    }
+    // v3.2: atomics / sleep / yield / select exist in the x86-64
+    // emitters only — a program using them must not cross-compile
+    // to macOS ARM64 (docs/design/V3.2.md §1.4/§2.2/§4.2).
+    if flags.target.is_macos_arm64() && ir_uses_v32_x86_only(&ir_prog) {
+        return Err(
+            "error: atomics, std::thread::sleep / yield_now and std::sync::mpsc::select are not supported on macos-aarch64 yet"
+                .to_string(),
+        );
+    }
+    // v4.2: `std::time::unix_now` is Linux / macOS x86-64 only.
+    if (flags.target.is_windows() || flags.target.is_macos_arm64())
+        && ir_uses_unix_now(&ir_prog)
+    {
+        return Err(
+            "error: std::time::unix_now is not supported on Windows or macos-aarch64 yet"
+                .to_string(),
+        );
     }
     if flags.dump_ir {
         println!("{ir_prog}");
@@ -1057,12 +1189,15 @@ fn select_package(manifest_path: &Path, flags: &Flags) -> Result<Selection, Stri
 
 /// Resolve the graph and write or verify the lockfile (§4.4).
 /// Prints `ferra.lock updated` on stdout when the lockfile changes.
+/// v3.4: resolution uses the build's `ResolveOpts` (offline /
+/// registry / ferra-home).
 fn resolve_and_lock(
     manifest_path: &Path,
     lockfile_dir: &Path,
     locked: bool,
+    opts: &resolve::ResolveOpts,
 ) -> Result<resolve::ResolvedGraph, String> {
-    let graph = resolve::resolve(manifest_path, lockfile_dir)?;
+    let graph = resolve::resolve_with_opts(manifest_path, lockfile_dir, opts.clone())?;
     let lock_path = lockfile_dir.join("ferra.lock");
     if locked {
         lockfile::verify_locked(&graph, &lock_path)?;
@@ -1078,10 +1213,11 @@ fn resolve_workspace_union(
     members: &[(manifest::Manifest, PathBuf)],
     lockfile_dir: &Path,
     locked: bool,
+    opts: &resolve::ResolveOpts,
 ) -> Result<resolve::ResolvedGraph, String> {
     let mut merged: Vec<resolve::ResolvedPackage> = Vec::new();
     for (m, _) in members {
-        let g = resolve::resolve(&m.path, lockfile_dir)?;
+        let g = resolve::resolve_with_opts(&m.path, lockfile_dir, opts.clone())?;
         for pkg in g.packages {
             if let Some(existing) = merged.iter().find(|p| p.normalized == pkg.normalized) {
                 if existing.version != pkg.version || existing.source != pkg.source {
@@ -1320,7 +1456,7 @@ fn run_one_package(
     }
     let graph = match graph {
         Some(g) => g,
-        None => match resolve_and_lock(&manifest.path, lockfile_dir, flags.locked) {
+        None => match resolve_and_lock(&manifest.path, lockfile_dir, flags.locked, &flags.resolve_opts()) {
             Ok(g) => g,
             Err(e) => {
                 eprintln!("{e}");
@@ -1410,7 +1546,48 @@ fn run_one_package(
         eprintln!("error: cannot create {}: {e}", target_dir.display());
         return ExitCode::from(1);
     }
+    // v3.4 incremental builds (docs/design/V3.4.md §6.2): when
+    // building (or running) with no dump flags, a build whose
+    // every package fingerprint is current and whose binaries
+    // all exist is a no-op — print `fresh <path>` per binary and
+    // skip compilation entirely. Otherwise print the stale
+    // package names and build normally.
     let mut built: Vec<PathBuf> = Vec::new();
+    if (action == "build" || action == "run") && !flags.dump_ast && !flags.dump_ir {
+        let outputs: Vec<PathBuf> = to_build
+            .iter()
+            .map(|spec| {
+                let mut p = target_dir.join(&spec.name);
+                if flags.target.is_windows() {
+                    p.set_extension("exe");
+                }
+                p
+            })
+            .collect();
+        let pkgs = graph_packages_for(&graph, &selected_norm);
+        let pkg_inputs: Vec<(PathBuf, String)> = pkgs
+            .iter()
+            .map(|p| (p.dir.clone(), p.normalized.clone()))
+            .collect();
+        let stale = fingerprint::stale_packages(
+            &target_dir,
+            &pkg_inputs,
+            VERSION,
+            flags.target.name(),
+            &outputs,
+        );
+        if stale.is_empty() {
+            for out in &outputs {
+                eprintln!("fresh {}", resolve::display_path(out));
+            }
+            built = outputs;
+            if action == "run" {
+                return run_built_binary(&built[0], prog_args);
+            }
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("stale: {}", stale.join(", "));
+    }
     for spec in to_build {
         let prog = match load_and_check_target(&graph, &selected_norm, spec, flags.target.is_freestanding()) {
             Ok(p) => p,
@@ -1440,10 +1617,53 @@ fn run_one_package(
             }
         }
     }
+    // v3.4: record the fingerprints of the packages just built,
+    // so the next build can be a no-op (§6.1).
+    if action == "build" || action == "run" {
+        for p in graph_packages_for(&graph, &selected_norm) {
+            if let Ok(hex) =
+                fingerprint::compute_fingerprint(&p.dir, VERSION, flags.target.name())
+            {
+                let _ = fingerprint::write_fingerprint(
+                    &target_dir,
+                    &p.normalized,
+                    &hex,
+                    VERSION,
+                    flags.target.name(),
+                );
+            }
+        }
+    }
     if action == "run" {
         return run_built_binary(&built[0], prog_args);
     }
     ExitCode::SUCCESS
+}
+
+/// The packages one build loads: the selected package and its
+/// transitive dependencies, in graph (topological) order
+/// (v3.4: the fingerprint set for the fresh check).
+fn graph_packages_for<'a>(
+    graph: &'a resolve::ResolvedGraph,
+    selected_norm: &str,
+) -> Vec<&'a resolve::ResolvedPackage> {
+    let mut wanted: Vec<String> = vec![selected_norm.to_string()];
+    let mut stack: Vec<String> = vec![selected_norm.to_string()];
+    while let Some(name) = stack.pop() {
+        if let Some(pkg) = graph.get(&name) {
+            for (d, _) in &pkg.deps {
+                if !wanted.contains(d) {
+                    wanted.push(d.clone());
+                    stack.push(d.clone());
+                }
+            }
+        }
+    }
+    graph
+        .packages
+        .iter()
+        .filter(|p| wanted.contains(&p.normalized))
+        .collect()
 }
 
 /// Build / run / check a whole workspace (`--workspace`).
@@ -1458,7 +1678,7 @@ fn run_workspace(
         eprintln!("error: 'ferra run --workspace' is not supported; pass -p <package> to run one member");
         return ExitCode::from(2);
     }
-    let graph = match resolve_workspace_union(members, lockfile_dir, flags.locked) {
+    let graph = match resolve_workspace_union(members, lockfile_dir, flags.locked, &flags.resolve_opts()) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("{e}");
@@ -1695,31 +1915,69 @@ fn cmd_init(lib: bool) -> ExitCode {
     }
 }
 
-/// `ferra add <name> --path <dir> [--version <req>]`: a targeted
-/// textual insertion into the current package's `ferra.toml` (§6.1).
+/// `ferra add <name> --path <dir> [--version <req>]` /
+/// `ferra add <name> --version <req> [--registry <url>]` /
+/// `ferra add <name> --git <url> [--rev <sha> | --tag <t> |
+/// --branch <b>] [--version <req>]`: a targeted textual
+/// insertion into the current package's `ferra.toml` (§6.1, §11).
 /// Comments and formatting survive: the file is never re-emitted.
 fn cmd_add(args: &[String]) -> ExitCode {
-    // Parse: `add <name> --path <dir> [--version <req>]`.
+    // Parse: `add <name> (--path <dir> | --version <req> |
+    // --git <url>) [--version <req>] [--registry <url>]
+    // [--rev <sha> | --tag <t> | --branch <b>] [--offline]`.
     let mut name: Option<String> = None;
     let mut path: Option<String> = None;
+    let mut git: Option<String> = None;
+    let mut rev: Option<String> = None;
+    let mut tag: Option<String> = None;
+    let mut branch: Option<String> = None;
+    let mut registry: Option<String> = None;
     let mut version: Option<String> = None;
+    let mut offline = false;
     let mut i = 0;
+    macro_rules! take_value {
+        ($slot:ident, $flag:expr) => {{
+            i += 1;
+            match args.get(i) {
+                Some(v) => $slot = Some(v.clone()),
+                None => {
+                    eprintln!("error: {} needs a value", $flag);
+                    return ExitCode::from(2);
+                }
+            }
+        }};
+    }
     while i < args.len() {
         match args[i].as_str() {
-            "--path" => {
-                i += 1;
-                path = args.get(i).cloned();
-            }
+            "--path" => take_value!(path, "--path"),
             other if other.starts_with("--path=") => {
                 path = Some(other["--path=".len()..].to_string());
             }
-            "--version" => {
-                i += 1;
-                version = args.get(i).cloned();
+            "--git" => take_value!(git, "--git"),
+            other if other.starts_with("--git=") => {
+                git = Some(other["--git=".len()..].to_string());
             }
+            "--rev" => take_value!(rev, "--rev"),
+            other if other.starts_with("--rev=") => {
+                rev = Some(other["--rev=".len()..].to_string());
+            }
+            "--tag" => take_value!(tag, "--tag"),
+            other if other.starts_with("--tag=") => {
+                tag = Some(other["--tag=".len()..].to_string());
+            }
+            "--branch" => take_value!(branch, "--branch"),
+            other if other.starts_with("--branch=") => {
+                branch = Some(other["--branch=".len()..].to_string());
+            }
+            "--registry" => take_value!(registry, "--registry"),
+            other if other.starts_with("--registry=") => {
+                registry = Some(other["--registry=".len()..].to_string());
+            }
+            "--version" => take_value!(version, "--version"),
             other if other.starts_with("--version=") => {
                 version = Some(other["--version=".len()..].to_string());
             }
+            "--offline" => offline = true,
             other if other.starts_with('-') => {
                 eprintln!("error: unknown flag for 'ferra add': {other}");
                 return ExitCode::from(2);
@@ -1734,10 +1992,45 @@ fn cmd_add(args: &[String]) -> ExitCode {
         }
         i += 1;
     }
-    let (Some(name), Some(dep_path)) = (name, path) else {
-        eprintln!("error: usage: ferra add <name> --path <dir> [--version <req>]");
+    let Some(name) = name else {
+        eprintln!("error: usage: ferra add <name> --path <dir> [--version <req>] | ferra add <name> --version <req> [--registry <url>] | ferra add <name> --git <url> [--rev <sha> | --tag <t> | --branch <b>] [--version <req>]");
         return ExitCode::from(2);
     };
+    // Exactly one source kind: `path` / `git` / bare `version`
+    // (registry). A `version` requirement may accompany `path`
+    // or `git`; `--registry` needs `--version`.
+    if path.is_some() && git.is_some() {
+        eprintln!("error: 'ferra add' takes exactly one source: --path, --version (registry), or --git");
+        return ExitCode::from(2);
+    }
+    if path.is_some() && registry.is_some() {
+        eprintln!("error: 'ferra add' takes exactly one source: --path, --version (registry), or --git");
+        return ExitCode::from(2);
+    }
+    if git.is_some() && registry.is_some() {
+        eprintln!("error: 'ferra add' takes exactly one source: --path, --version (registry), or --git");
+        return ExitCode::from(2);
+    }
+    if registry.is_some() && version.is_none() {
+        eprintln!("error: --registry needs --version");
+        return ExitCode::from(2);
+    }
+    if path.is_none() && git.is_none() && version.is_none() {
+        eprintln!("error: 'ferra add' needs one of --path, --version (registry), or --git");
+        return ExitCode::from(2);
+    }
+    let refs = [rev.is_some(), tag.is_some(), branch.is_some()]
+        .iter()
+        .filter(|b| **b)
+        .count();
+    if refs > 1 {
+        eprintln!("error: 'ferra add' takes exactly one of --rev, --tag, --branch");
+        return ExitCode::from(2);
+    }
+    if refs > 0 && git.is_none() {
+        eprintln!("error: --rev / --tag / --branch need --git");
+        return ExitCode::from(2);
+    }
     let manifest_path = match discover_manifest(None) {
         Ok(p) => p,
         Err(e) => {
@@ -1756,71 +2049,431 @@ fn cmd_add(args: &[String]) -> ExitCode {
         }
     }
     // Verify the target before editing (§6.1).
-    let target_dir = PathBuf::from(&dep_path);
-    if !target_dir.exists() {
-        eprintln!("error: cannot find '{dep_path}'");
-        return ExitCode::from(1);
+    let mut entry: String;
+    if let Some(dep_path) = &path {
+        let target_dir = PathBuf::from(dep_path);
+        if !target_dir.exists() {
+            eprintln!("error: cannot find '{dep_path}'");
+            return ExitCode::from(1);
+        }
+        let target_manifest_path = target_dir.join("ferra.toml");
+        if !target_manifest_path.exists() {
+            eprintln!("error: '{dep_path}' has no ferra.toml; a dependency must be a package");
+            return ExitCode::from(1);
+        }
+        let target_manifest = match manifest::parse_manifest_file(&target_manifest_path) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        if target_manifest.name != name {
+            eprintln!(
+                "error: package at '{dep_path}' is named '{}', not '{name}'",
+                target_manifest.name
+            );
+            return ExitCode::from(1);
+        }
+        entry = match &version {
+            Some(v) => format!("{name} = {{ path = \"{dep_path}\", version = \"{v}\" }}"),
+            None => format!("{name} = {{ path = \"{dep_path}\" }}"),
+        };
+        // The version warning below needs the target manifest.
+        let text = match read_manifest_for_add(&manifest_path, &name) {
+            Ok(t) => t,
+            Err(code) => return code,
+        };
+        return finish_add(&manifest_path, &name, &entry, text, version.as_deref(), Some(&target_manifest));
     }
-    let target_manifest_path = target_dir.join("ferra.toml");
-    if !target_manifest_path.exists() {
-        eprintln!("error: '{dep_path}' has no ferra.toml; a dependency must be a package");
-        return ExitCode::from(1);
+    if let Some(url) = &git {
+        // v3.4: verify the URL + ref with `git ls-remote`
+        // (unless --offline, where the entry is written
+        // unverified and the build verifies it).
+        let git_ref = rev.as_deref().or(tag.as_deref()).or(branch.as_deref());
+        if !offline {
+            match registry::git_ls_remote_ok(url, git_ref) {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!(
+                        "error: git dependency '{url}'{} was not found (git ls-remote failed)",
+                        git_ref.map(|r| format!(" ref '{r}'")).unwrap_or_default()
+                    );
+                    return ExitCode::from(1);
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            eprintln!("note: --offline: git dependency '{url}' added without remote verification; 'ferra build' will verify it");
+        }
+        let mut parts = vec![format!("git = \"{url}\"")];
+        if let Some(r) = &rev {
+            parts.push(format!("rev = \"{r}\""));
+        } else if let Some(t) = &tag {
+            parts.push(format!("tag = \"{t}\""));
+        } else if let Some(b) = &branch {
+            parts.push(format!("branch = \"{b}\""));
+        }
+        if let Some(v) = &version {
+            parts.push(format!("version = \"{v}\""));
+        }
+        entry = format!("{name} = {{ {} }}", parts.join(", "));
+        let text = match read_manifest_for_add(&manifest_path, &name) {
+            Ok(t) => t,
+            Err(code) => return code,
+        };
+        return finish_add(&manifest_path, &name, &entry, text, None, None);
     }
-    let target_manifest = match manifest::parse_manifest_file(&target_manifest_path) {
-        Ok(m) => m,
+    // Registry dependency: verify a satisfying version exists
+    // in the registry before editing.
+    let req_text = version.clone().unwrap();
+    let registry_dir = match &registry {
+        Some(spec) => match registry::registry_dir(spec) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => registry::default_registry(&registry::ferra_home()),
+    };
+    let entries = match registry::read_index(&registry_dir, &name) {
+        Ok(e) => e,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::from(1);
         }
     };
-    if target_manifest.name != name {
-        eprintln!(
-            "error: package at '{dep_path}' is named '{}', not '{name}'",
-            target_manifest.name
-        );
-        return ExitCode::from(1);
-    }
-    let text = match fs::read_to_string(&manifest_path) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("error: cannot read {}: {e}", manifest_path.display());
-            return ExitCode::from(1);
+    let req = manifest::VersionReq::parse(&req_text, &name, &manifest_path, 1).unwrap();
+    match registry::pick_version(&entries, Some(&req)) {
+        Some(found) => {
+            entry = match &registry {
+                Some(spec) => format!(
+                    "{name} = {{ version = \"{req_text}\", registry = \"{spec}\" }}"
+                ),
+                None => format!("{name} = {{ version = \"{req_text}\" }}"),
+            };
+            println!(
+                "note: registry dependency '{name}' {} resolves to {} in '{}'",
+                req.text,
+                found.version,
+                registry_dir.display()
+            );
         }
-    };
-    // The dependency must not already exist.
-    if let Ok(existing) = manifest::parse_manifest_text(&text, &manifest_path) {
-        if existing.dependencies.iter().any(|d| d.name == name) {
+        None => {
             eprintln!(
-                "error: dependency '{name}' already exists in ferra.toml; edit the file directly to change it"
+                "error: package '{name}' {} not found in registry '{}'",
+                req.text,
+                registry_dir.display()
             );
             return ExitCode::from(1);
         }
     }
-    let entry = match &version {
-        Some(v) => format!("{name} = {{ path = \"{dep_path}\", version = \"{v}\" }}"),
-        None => format!("{name} = {{ path = \"{dep_path}\" }}"),
+    let text = match read_manifest_for_add(&manifest_path, &name) {
+        Ok(t) => t,
+        Err(code) => return code,
     };
-    let new_text = match insert_dependency_line(&text, &entry) {
+    finish_add(&manifest_path, &name, &entry, text, None, None)
+}
+
+/// Read the current package's manifest for `ferra add`, failing
+/// when the dependency already exists.
+fn read_manifest_for_add(manifest_path: &Path, name: &str) -> Result<String, ExitCode> {
+    let text = match fs::read_to_string(manifest_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {e}", manifest_path.display());
+            return Err(ExitCode::from(1));
+        }
+    };
+    if let Ok(existing) = manifest::parse_manifest_text(&text, manifest_path) {
+        if existing.dependencies.iter().any(|d| d.name == name) {
+            eprintln!(
+                "error: dependency '{name}' already exists in ferra.toml; edit the file directly to change it"
+            );
+            return Err(ExitCode::from(1));
+        }
+    }
+    Ok(text)
+}
+
+/// Insert the entry into the manifest text and write it back.
+/// When `target_manifest` is given (path deps), warns when the
+/// `--version` requirement is not satisfied by the target.
+fn finish_add(
+    manifest_path: &Path,
+    name: &str,
+    entry: &str,
+    text: String,
+    version: Option<&str>,
+    target_manifest: Option<&manifest::Manifest>,
+) -> ExitCode {
+    let new_text = match insert_dependency_line(&text, entry) {
         Some(t) => t,
         None => {
             eprintln!("error: could not edit {}", manifest_path.display());
             return ExitCode::from(1);
         }
     };
-    if let Err(e) = fs::write(&manifest_path, &new_text) {
+    if let Err(e) = fs::write(manifest_path, &new_text) {
         eprintln!("error: cannot write {}: {e}", manifest_path.display());
         return ExitCode::from(1);
     }
-    if let Some(req) = &version {
-        let req = manifest::VersionReq::parse(req, &name, &manifest_path, 1).unwrap();
-        if !req.satisfies(&target_manifest.version) {
+    if let (Some(req_text), Some(target)) = (version, target_manifest) {
+        let req = manifest::VersionReq::parse(req_text, name, manifest_path, 1).unwrap();
+        if !req.satisfies(&target.version) {
             eprintln!(
                 "warning: '{name}' is version {}, which does not satisfy {}; 'ferra build' will fail until this is fixed",
-                target_manifest.version, req.text
+                target.version, req.text
             );
         }
     }
     println!("added dependency '{name}' to ferra.toml");
+    ExitCode::SUCCESS
+}
+
+/// `ferra publish [--registry <path>] [--token <token>]
+/// [--dry-run] [--manifest-path <path>]` (§5): publish the
+/// current package to a local file-based registry.
+fn cmd_publish(args: &[String]) -> ExitCode {
+    let mut registry_spec: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut dry_run = false;
+    let mut manifest_path: Option<String> = None;
+    let mut ferra_home: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--registry" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => registry_spec = Some(v.clone()),
+                    None => {
+                        eprintln!("error: --registry needs a value");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other if other.starts_with("--registry=") => {
+                registry_spec = Some(other["--registry=".len()..].to_string());
+            }
+            "--token" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => token = Some(v.clone()),
+                    None => {
+                        eprintln!("error: --token needs a value");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other if other.starts_with("--token=") => {
+                token = Some(other["--token=".len()..].to_string());
+            }
+            "--dry-run" => dry_run = true,
+            "--manifest-path" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => manifest_path = Some(v.clone()),
+                    None => {
+                        eprintln!("error: --manifest-path needs a value");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other if other.starts_with("--manifest-path=") => {
+                manifest_path = Some(other["--manifest-path=".len()..].to_string());
+            }
+            "--ferra-home" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => ferra_home = Some(v.clone()),
+                    None => {
+                        eprintln!("error: --ferra-home needs a value");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other if other.starts_with("--ferra-home=") => {
+                ferra_home = Some(other["--ferra-home=".len()..].to_string());
+            }
+            other => {
+                eprintln!("error: unknown flag for 'ferra publish': {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let home = registry::ferra_home_with(ferra_home.as_deref());
+    let registry_dir = match &registry_spec {
+        Some(spec) => match registry::registry_dir(spec) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => registry::default_registry(&home),
+    };
+    // A token is accepted for forward compatibility; a local
+    // file-based registry authenticates by filesystem access
+    // (§5.1). A remote registry rejects the publish outright.
+    if let Some(spec) = &registry_spec {
+        if spec.starts_with("http://") || spec.starts_with("https://") {
+            eprintln!(
+                "error: remote registry '{spec}' is not supported yet; use a local file-based registry (a path or file:// URL)"
+            );
+            return ExitCode::from(1);
+        }
+    }
+    let _ = token;
+    let manifest_path = match discover_manifest(manifest_path.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let manifest = match manifest::parse_manifest_file(&manifest_path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    if !manifest.has_package {
+        eprintln!(
+            "error: {} has no [package] section; only a package can be published",
+            manifest_path.display()
+        );
+        return ExitCode::from(1);
+    }
+    if manifest.description.is_none() {
+        eprintln!(
+            "warning: package '{}' has no 'description' in ferra.toml; add one so registry users know what it does",
+            manifest.name
+        );
+    }
+    match registry::publish_package(&manifest, &manifest.dir, &registry_dir, dry_run) {
+        Ok((version, checksum)) => {
+            if dry_run {
+                println!(
+                    "would publish {} {} to {} (checksum {checksum})",
+                    manifest.name,
+                    version,
+                    registry_dir.display()
+                );
+            } else {
+                println!(
+                    "published {} {} to {}",
+                    manifest.name,
+                    version,
+                    registry_dir.display()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `ferra clean [--cache] [--ferra-home <dir>]` (§5.3): remove
+/// the project's `target/` directory (and, with `--cache`, the
+/// per-user cache under `<ferra-home>/cache`).
+fn cmd_clean(args: &[String]) -> ExitCode {
+    let mut cache = false;
+    let mut ferra_home: Option<String> = None;
+    let mut manifest_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cache" => cache = true,
+            "--ferra-home" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => ferra_home = Some(v.clone()),
+                    None => {
+                        eprintln!("error: --ferra-home needs a value");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other if other.starts_with("--ferra-home=") => {
+                ferra_home = Some(other["--ferra-home=".len()..].to_string());
+            }
+            "--manifest-path" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => manifest_path = Some(v.clone()),
+                    None => {
+                        eprintln!("error: --manifest-path needs a value");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other if other.starts_with("--manifest-path=") => {
+                manifest_path = Some(other["--manifest-path=".len()..].to_string());
+            }
+            other => {
+                eprintln!("error: unknown flag for 'ferra clean': {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let manifest_path = match discover_manifest(manifest_path.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let manifest = match manifest::parse_manifest_file(&manifest_path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let target_dir = manifest.dir.join("target");
+    let mut removed_any = false;
+    if target_dir.exists() {
+        match fs::remove_dir_all(&target_dir) {
+            Ok(()) => {
+                println!("removed {}", target_dir.display());
+                removed_any = true;
+            }
+            Err(e) => {
+                eprintln!("error: cannot remove {}: {e}", target_dir.display());
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if cache {
+        let home = registry::ferra_home_with(ferra_home.as_deref());
+        let cache_dir = registry::cache_dir(&home);
+        if cache_dir.exists() {
+            match fs::remove_dir_all(&cache_dir) {
+                Ok(()) => {
+                    println!("removed {}", cache_dir.display());
+                    removed_any = true;
+                }
+                Err(e) => {
+                    eprintln!("error: cannot remove {}: {e}", cache_dir.display());
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+    if !removed_any {
+        println!("nothing to clean");
+    }
     ExitCode::SUCCESS
 }
 
@@ -2083,6 +2736,12 @@ fn main() -> ExitCode {
         }
         Some("add") => {
             return cmd_add(&args[2..]);
+        }
+        Some("publish") => {
+            return cmd_publish(&args[2..]);
+        }
+        Some("clean") => {
+            return cmd_clean(&args[2..]);
         }
         Some("fmt") => {
             return cmd_fmt(&args[2..]);
@@ -2887,6 +3546,400 @@ mod tests {
     }
 
     #[test]
+    fn e2e_atomics_basic() {
+        // v3.2: AtomicI32 store/load/compare_exchange (success
+        // + failure), AtomicBool flip, AtomicUsize store/load.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/atomics_basic.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "43\n1\n0\n99\n");
+    }
+
+    #[test]
+    fn e2e_atomics_basic_asm() {
+        // Same atomics fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/atomics_basic.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "43\n1\n0\n99\n");
+    }
+
+    #[test]
+    fn e2e_atomics_threads() {
+        // v3.2: 4 threads x 250 compare_exchange increments of
+        // a shared AtomicI32 (retry loop) — a lost update fails
+        // the test.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/atomics_threads.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1000\n");
+    }
+
+    #[test]
+    fn e2e_atomics_threads_asm() {
+        // Same CAS-counter fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/atomics_threads.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1000\n");
+    }
+
+    #[test]
+    fn e2e_thread_sleep() {
+        // v3.2: sleep(50), sleep(0), yield_now in a loop —
+        // the calls return and the program continues. Timing
+        // is not asserted.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/thread_sleep.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "slept\nyielded\n");
+    }
+
+    #[test]
+    fn e2e_thread_sleep_asm() {
+        // Same sleep/yield fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/thread_sleep.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "slept\nyielded\n");
+    }
+
+    #[test]
+    fn e2e_scope_basic() {
+        // v3.2: scope over &String and &mut i32; the borrowed
+        // values are usable again afterwards.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/scope_basic.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "5\n1\nhello\n");
+    }
+
+    #[test]
+    fn e2e_scope_basic_asm() {
+        // Same scoped-thread fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/scope_basic.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "5\n1\nhello\n");
+    }
+
+    #[test]
+    fn e2e_scope_string() {
+        // v3.2: scoped threads over a &Vec<i32> (sum) and a
+        // &Mutex<i32> (lock + read) without moving either.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/scope_string.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "10\n4\n42\n42\n");
+    }
+
+    #[test]
+    fn e2e_scope_string_asm() {
+        // Same fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/scope_string.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "10\n4\n42\n42\n");
+    }
+
+    // ---------- v4.0 (docs/design/V4.0.md §9) ----------
+
+    #[test]
+    fn e2e_v40_async_basic() {
+        // v4.0: an async fn returning an i32, an async fn
+        // awaiting another async fn, and sleep(10) awaited
+        // inside an async fn.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/async_basic.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "40\n42\n7\n");
+    }
+
+    #[test]
+    fn e2e_v40_async_basic_asm() {
+        // Same async fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/async_basic.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "40\n42\n7\n");
+    }
+
+    #[test]
+    fn e2e_v40_async_two() {
+        // v4.0: two futures created first, then both awaited;
+        // the sum proves both ran.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/async_two.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "42\n");
+    }
+
+    #[test]
+    fn e2e_v40_async_sleep() {
+        // v4.0: sleep(50) awaited, then `slept`; sleep(0)
+        // awaited, then `zero`.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/async_sleep.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "slept\nzero\n");
+    }
+
+    #[test]
+    fn e2e_v40_dyn_basic() {
+        // v4.0: a `dyn Show` parameter, a `dyn` held in a `let`
+        // and called twice, and a `dyn` returned from a function.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/dyn_basic.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "42\nHELLO\n7\n7\n42\n");
+    }
+
+    #[test]
+    fn e2e_v40_dyn_basic_asm() {
+        // Same dyn fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/dyn_basic.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "42\nHELLO\n7\n7\n42\n");
+    }
+
+    #[test]
+    fn e2e_v40_dyn_mut() {
+        // v4.0: a `&mut self` trait method through a `dyn`
+        // value — a counter incremented twice, read back.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/dyn_mut.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1\n2\n2\n");
+    }
+
+    #[test]
+    fn e2e_v40_dyn_mut_asm() {
+        // Same `&mut self` dyn fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/dyn_mut.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1\n2\n2\n");
+    }
+
+    #[test]
+    fn e2e_v40_traits_assoc() {
+        // v4.0: the `Iterator` / `Bounded` example — `Counter`
+        // iterated to `None`, `limit()` via `Self::MAX`, `first`
+        // through `T::Item`.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/traits_assoc.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "0\n1\n2\nnone\n100\n10\n");
+    }
+
+    #[test]
+    fn e2e_v40_traits_assoc_asm() {
+        // Same associated-items fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/traits_assoc.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "0\n1\n2\nnone\n100\n10\n");
+    }
+
+    #[test]
+    fn e2e_v40_traits_default() {
+        // v4.0: default trait method bodies — `i32` inherits
+        // `greet`, `String` overrides it.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/traits_default.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "hello, 42\nhi, 7\n");
+    }
+
+    #[test]
+    fn e2e_v40_traits_generic_method() {
+        // v4.0: generic trait methods — `convert` called with an
+        // `i32` and a `String`; `T` is inferred from the argument.
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/traits_generic_method.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "7\nx\n");
+    }
+
+    #[test]
+    fn e2e_v40_condvar_basic() {
+        // v4.0: a waiter thread waits on a `Condvar` + `Mutex<i32>`
+        // until the value is 1; a second phase uses `notify_all`
+        // with two waiters.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/condvar_basic.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1\n1\n1\n");
+    }
+
+    #[test]
+    fn e2e_v40_condvar_basic_asm() {
+        // Same Condvar fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/condvar_basic.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1\n1\n1\n");
+    }
+
+    #[test]
+    fn e2e_v40_impl_trait_basic() {
+        // v4.0: `impl Trait` return types — `make` returns an
+        // opaque `impl Show`; the caller sees only the trait.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/impl_trait_basic.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "142\n");
+    }
+
+    #[test]
+    fn e2e_v40_impl_trait_basic_asm() {
+        // Same `impl Trait` fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/impl_trait_basic.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "142\n");
+    }
+
+    #[test]
+    fn e2e_v40_async_negative() {
+        // v4.0 §1.4: the async negative tests.
+        check_fails_with(
+            "async fn f() -> i32 { return 1; }\nfn main() { let x = f().await; println!(\"{}\", x); }",
+            "`await` outside an `async fn` is not allowed",
+        );
+        check_fails_with(
+            "async fn f() -> i32 { let x = 5.await; return x; }\nfn main() { println!(\"{}\", std::future::block_on(f())); }",
+            "`await` expects a `Future<T>`, found `i32`",
+        );
+        check_fails_with(
+            "struct P { n: i32 }\nasync fn f(p: P) -> i32 { return p.n; }\nfn main() { println!(\"{}\", std::future::block_on(f(P { n: 1 }))); }",
+            "async function `f` must take single-slot `Send` arguments; type `P` cannot be sent to another thread",
+        );
+        check_fails_with(
+            "async fn f(x: i32) -> &i32 { return &x; }\nfn main() { println!(\"x\"); }",
+            "async function `f` cannot return a borrowed value: type `&i32` contains a reference",
+        );
+        check_fails_with(
+            "async fn main() { println!(\"x\"); }",
+            "`main` cannot be `async`",
+        );
+    }
+
+    #[test]
+    fn e2e_v40_dyn_negative() {
+        // v4.0 §2.4: the `dyn` negative tests.
+        check_fails_with(
+            "trait T { fn m(self) -> i32; }\nfn f(x: dyn T) -> i32 { return x.m(); }\nfn main() { println!(\"x\"); }",
+            "trait `T` is not object-safe and cannot be used as `dyn T`: method `m` takes `self` by value",
+        );
+        check_fails_with(
+            "trait T { fn m<U>(&self, x: U) -> i32; }\nfn f(x: dyn T) -> i32 { return x.m(1); }\nfn main() { println!(\"x\"); }",
+            "trait `T` is not object-safe and cannot be used as `dyn T`: method `m` is generic",
+        );
+        check_fails_with(
+            "trait T { fn m(&self) -> Self; }\nfn f(x: dyn T) -> i32 { println!(\"x\"); return 0; }\nfn main() { println!(\"x\"); }",
+            "trait `T` is not object-safe and cannot be used as `dyn T`: method `m` mentions `Self` in its signature",
+        );
+        check_fails_with(
+            "trait Show { fn show(&self) -> i32; }\nstruct C { n: i32 }\nimpl Show for C { fn show(&self) -> i32 { return self.n; } }\nfn main() { let c = C { n: 1 }; let d: dyn Show = c; println!(\"{}\", d.show()); }",
+            "cannot coerce `C` to `dyn Show`: only single-slot values can be a trait object",
+        );
+        check_fails_with(
+            "trait Show { fn show(&self) -> i32; }\nimpl Show for i32 { fn show(&self) -> i32 { return *self + 0; } }\nfn take(d: dyn Show) -> i32 { return d.show(); }\nfn main() { let d: dyn Show = 1; let h = std::thread::spawn(take, d); println!(\"{}\", h.join()); }",
+            "type `dyn Show` is not Send and cannot be sent to another thread",
+        );
+    }
+
+    #[test]
+    fn e2e_v40_traits_negative() {
+        // v4.0 §3.4: the associated-items negative tests.
+        check_fails_with(
+            "trait Iterator { type Item; fn next(&mut self) -> Option<Self::Item>; }\nstruct C { n: i32 }\nimpl Iterator for C { fn next(&mut self) -> Option<i32> { return None; } }\nfn main() { println!(\"x\"); }",
+            "impl of trait `Iterator` for `C` does not define associated type `Item`",
+        );
+        check_fails_with(
+            "trait T { fn m(&self) -> i32; fn n(&self) -> i32; }\nstruct C { x: i32 }\nimpl T for C { fn m(&self) -> i32 { return self.x; } }\nfn main() { println!(\"x\"); }",
+            "impl of trait `T` for `C` does not implement method `n`",
+        );
+        check_fails_with(
+            "trait Iterator { type Item; fn next(&mut self) -> Option<Self::Item>; }\nfn f<T>(x: T) -> Option<T::Item> { return None; }\nfn main() { println!(\"x\"); }",
+            "`T` has no bound declaring associated type `Item`",
+        );
+    }
+
+    #[test]
+    fn e2e_v40_condvar_negative() {
+        // v4.0 §6.4: `wait` on a non-guard.
+        check_fails_with(
+            "fn main() { let cv = Condvar::new(); let g = cv.wait(42); println!(\"x\"); }",
+            "`Condvar::wait` expects a `MutexGuard<T>`, found `i32`",
+        );
+        check_fails_with(
+            "fn main() { let m = Mutex::new(0); let cv = Condvar::new(); let g = cv.wait(m); println!(\"x\"); }",
+            "`Condvar::wait` expects a `MutexGuard<T>`, found `Mutex<i32>`",
+        );
+    }
+
+    #[test]
+    fn e2e_v40_impl_trait_negative() {
+        // v4.0 §8.5.1: the `impl Trait` negative tests.
+        check_fails_with(
+            "trait Show { fn show(&self) -> i32; }\nimpl Show for i32 { fn show(&self) -> i32 { return *self + 0; } }\nimpl Show for String { fn show(&self) -> i32 { return 0; } }\nfn make(b: bool) -> impl Show { if b { return 1; } else { return String::from(\"x\"); } }\nfn main() { println!(\"x\"); }",
+            "function `make` returns `impl Show` but its returns have different types: `i32` and `String`",
+        );
+        check_fails_with(
+            "trait Show { fn show(&self) -> i32; }\nfn make() -> impl Show { return true; }\nfn main() { println!(\"x\"); }",
+            "function `make` returns `impl Show` but `bool` does not implement `Show`",
+        );
+        check_fails_with(
+            "trait Show { fn show(&self) -> i32; }\nfn f(x: impl Show) -> i32 { return x.show(); }\nfn main() { println!(\"x\"); }",
+            "`impl Show` is only allowed as a function return type",
+        );
+    }
+
+    #[test]
     fn e2e_threads_rejected() {
         // v1.2: the borrow checker / type checker reject borrowed
         // values, non-Send values and oversized values at thread
@@ -2915,6 +3968,50 @@ mod tests {
         check_fails_with(
             "fn worker(x: i32) -> i32 { return x + 1; }\nfn main() { let h = std::thread::spawn(worker, 41); let a = h.join(); let b = h.join(); println!(\"{} {}\", a, b); }",
             "use of moved value `h`",
+        );
+        check_fails_with(
+            "fn main() { let m = Mutex::new(0); let g = m.try_lock(); let g2 = m.try_lock(); println!(\"{}\", 0); }",
+            "cannot use `m` because it is mutably borrowed",
+        );
+        check_fails_with(
+            "fn main() { let x = 1; let g = x.try_lock(); println!(\"{}\", 0); }",
+            "type `i32` has no method `try_lock()`",
+        );
+    }
+
+    #[test]
+    fn e2e_scope_rejected() {
+        // v3.2: scoped threads reject owned arguments, owned
+        // parameters, borrowed returns, moved / out-of-scope /
+        // temporary values and conflicting borrows — with the
+        // exact messages from docs/design/V3.2.md §3.4.
+        check_fails_with(
+            "fn f(x: &i32) -> i32 { return *x; }\nfn main() { let n = std::thread::scope(f, 1); println!(\"{}\", n); }",
+            "`std::thread::scope` expects a borrowed argument",
+        );
+        check_fails_with(
+            "fn f(x: i32) -> i32 { return x; }\nfn main() { let v = 41; let n = std::thread::scope(f, &v); println!(\"{}\", n); }",
+            "thread function `f` must take a borrowed argument for `std::thread::scope`",
+        );
+        check_fails_with(
+            "fn f(x: &i32) -> &i32 { return x; }\nfn main() { let v = 41; let r = std::thread::scope(f, &v); println!(\"{}\", *r); }",
+            "thread function `f` cannot return a borrowed value",
+        );
+        check_fails_with(
+            "fn f(s: &String) -> i32 { return s.len(); }\nfn main() { let text = String::from(\"hello\"); let other = text; let n = std::thread::scope(f, &text); println!(\"{}\", n); }",
+            "borrow of moved value `text`",
+        );
+        check_fails_with(
+            "fn f(s: &String) -> i32 { return s.len(); }\nfn main() { { let text = String::from(\"hello\"); } let n = std::thread::scope(f, &text); println!(\"{}\", n); }",
+            "unknown variable `text`",
+        );
+        check_fails_with(
+            "fn f(s: &String) -> i32 { return s.len(); }\nfn main() { let n = std::thread::scope(f, &String::from(\"x\")); println!(\"{}\", n); }",
+            "`std::thread::scope` expects a borrowed argument",
+        );
+        check_fails_with(
+            "fn f(x: &mut i32) -> i32 { *x += 1; return 0; }\nfn main() { let mut v = 41; let r = &mut v; let n = std::thread::scope(f, &mut v); *r += 1; println!(\"{}\", n); }",
+            "cannot borrow `v` as mutable more than once at a time",
         );
     }
 
@@ -3035,6 +4132,110 @@ mod tests {
         );
         assert_eq!(code, 0, "stderr: {stderr}");
         assert_eq!(stdout, "1000\n");
+    }
+
+    #[test]
+    fn e2e_channels_try() {
+        // v3.2: try_send on a cap-1 channel (true, then false
+        // when full), try_recv (Some, then None when empty);
+        // the failed send does not consume its value.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/channels_try.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1\n0\n1\n-1\n");
+    }
+
+    #[test]
+    fn e2e_channels_try_asm() {
+        // Same try_send/try_recv fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/channels_try.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1\n0\n1\n-1\n");
+    }
+
+    #[test]
+    fn e2e_channels_unbounded() {
+        // v3.2: 1000 sends through an unbounded channel with
+        // no receiver running, then drain to `None`.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/channels_unbounded.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1000\n");
+    }
+
+    #[test]
+    fn e2e_channels_unbounded_asm() {
+        // Same unbounded fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/channels_unbounded.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1000\n");
+    }
+
+    #[test]
+    fn e2e_channels_unbounded_threads() {
+        // v3.2: 4 producers x 250 sends through an unbounded
+        // channel, drain to `None` after the senders close.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/channels_unbounded_threads.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1000\n");
+    }
+
+    #[test]
+    fn e2e_channels_select() {
+        // v3.2: select returns `1` with the value waiting on
+        // the second receiver, then `0` with `None` once both
+        // channels are closed and drained.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/channels_select.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1\n42\n0\n-1\n");
+    }
+
+    #[test]
+    fn e2e_channels_select_asm() {
+        // Same select fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/channels_select.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1\n42\n0\n-1\n");
+    }
+
+    #[test]
+    fn e2e_mutex_try_lock() {
+        // v3.2: try_lock on a free mutex -> Some; while a guard
+        // is live in another thread -> None; after the holder
+        // exits -> Some again; is_poisoned() is false throughout.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/mutex_try_lock.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1\n0\n1\n0\n");
+    }
+
+    #[test]
+    fn e2e_mutex_try_lock_asm() {
+        // Same try_lock fixture through `--emit-asm`.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/mutex_try_lock.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1\n0\n1\n0\n");
     }
 
     /// Serialise the `std::net` e2e tests: the direct and
@@ -3245,6 +4446,153 @@ mod tests {
     }
 
     #[test]
+    fn e2e_net_ipv6_echo() {
+        // docs/design/V4.2.md §1.2: IPv6 TCP echo over "[::1]:18091"
+        // (direct emitter).
+        let _guard = net_test_lock();
+        let (stdout, stderr, code) = build_and_run_fixture("tests/net_ipv6_echo.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "ping6\n");
+    }
+
+    #[test]
+    fn e2e_net_ipv6_echo_asm() {
+        // Same IPv6 echo fixture through `--emit-asm`.
+        let _guard = net_test_lock();
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/net_ipv6_echo.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "ping6\n");
+    }
+
+    #[test]
+    fn e2e_net_shutdown() {
+        // docs/design/V4.2.md §1.5: `shutdown(1)` makes the peer
+        // read EOF; `shutdown(3)` fails with "invalid shutdown".
+        let _guard = net_test_lock();
+        let (stdout, stderr, code) = build_and_run_fixture("tests/net_shutdown.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "eof\ndone\ninvalid shutdown\n");
+    }
+
+    #[test]
+    fn e2e_net_try_clone() {
+        // docs/design/V4.2.md §1.5: `try_clone` on a listener and on
+        // a stream; the write goes through the clone, the read
+        // through the original.
+        let _guard = net_test_lock();
+        let (stdout, stderr, code) = build_and_run_fixture("tests/net_try_clone.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "listener cloned\nhello\nworld\n");
+    }
+
+    #[test]
+    fn e2e_net_timeouts() {
+        // docs/design/V4.2.md §1.5: a 200 ms read timeout fails with
+        // "timed out"; a negative timeout with "invalid timeout";
+        // clearing the timeout lets the late read succeed.
+        let _guard = net_test_lock();
+        let (stdout, stderr, code) = build_and_run_fixture("tests/net_timeouts.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "timed out\ninvalid timeout\nwrite timeout ok\nlate\n");
+    }
+
+    #[test]
+    fn e2e_net_nonblocking() {
+        // docs/design/V4.2.md §1.5: non-blocking `accept` and `read`
+        // fail with "would block"; restoring blocking mode reads
+        // the delayed "nb".
+        let _guard = net_test_lock();
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/net_nonblocking.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "accept would block\nwould block\nnb\n");
+    }
+
+    #[test]
+    fn e2e_net_local_addr() {
+        // docs/design/V4.2.md §1.5: `local_addr` on v4/v6 listeners,
+        // a UDP socket, a connected stream and a port-0 listener.
+        let _guard = net_test_lock();
+        let (stdout, stderr, code) = build_and_run_fixture("tests/net_local_addr.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "127.0.0.1:18096\n[::1]:18097\n127.0.0.1:18098\nstream ok\nport0 ok\n"
+        );
+    }
+
+    #[test]
+    fn e2e_net_addr_invalid() {
+        // docs/design/V4.2.md §1.2: bracketed-without-port, bare
+        // IPv6 and out-of-range port all fail with "invalid
+        // address".
+        let _guard = net_test_lock();
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/net_addr_invalid.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "invalid address\ninvalid address\ninvalid address\n");
+    }
+
+    #[test]
+    fn e2e_net_v42_rejected() {
+        // docs/design/V4.2.md §1.5: `shutdown` exists only on
+        // `TcpStream`; `set_read_timeout` only on `TcpStream` /
+        // `UdpSocket`; `try_clone` only on the three socket types.
+        check_fails_with(
+            "fn main() { let l = match std::net::TcpListener::bind(\"127.0.0.1:18096\") { Ok(l) => l, Err(_) => return, }; let _ = l.shutdown(0); }",
+            "type `TcpListener` has no method `shutdown()`",
+        );
+        check_fails_with(
+            "fn main() { let l = match std::net::TcpListener::bind(\"127.0.0.1:18096\") { Ok(l) => l, Err(_) => return, }; let _ = l.set_read_timeout(100); }",
+            "type `TcpListener` has no method `set_read_timeout()`",
+        );
+        check_fails_with(
+            "fn main() { let s = std::time::unix_now(); println!(\"{}\", s); let _ = s.try_clone(); }",
+            "type `i64` has no method `try_clone()`",
+        );
+    }
+
+    #[test]
+    fn e2e_fs_read_bytes() {
+        // docs/design/V4.2.md §1.5: `std::fs::read_bytes` round-trips
+        // a binary blob (0 and 255 included); a missing file fails
+        // with "cannot open file".
+        let (stdout, stderr, code) = build_and_run_fixture("tests/fs_read_bytes.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "6\n0 1 2 255 254 65 \ncannot open file\n");
+    }
+
+    #[test]
+    fn e2e_fs_read_up_to() {
+        // docs/design/V4.2.md §4.7: `std::fs::read_up_to` reads at
+        // most `n` bytes (stops at EOF); `n = 0` is empty; a missing
+        // file fails with "cannot open file"; `/dev/urandom` returns
+        // exactly `n` bytes (and does not hang, unlike `read_bytes`
+        // on an unbounded file).
+        let (stdout, stderr, code) = build_and_run_fixture("tests/fs_read_up_to.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "5\n104 101 108 108 111 \n11\n0\ncannot open file\n16\n32\n"
+        );
+    }
+
+    #[test]
+    fn e2e_time_now() {
+        // docs/design/V4.2.md §1.5: `std::time::unix_now` falls in a
+        // sane range.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/time_now.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "ok\n");
+    }
+
+    #[test]
     fn e2e_net_rejected() {
         // docs/design/NET.md §1: a `TcpStream` is `Move` — using it after
         // moving it into a spawned thread is a borrowck error;
@@ -3441,6 +4789,50 @@ mod tests {
         assert!(dir.join("a/b/c").is_dir());
         assert_eq!(fs::read(dir.join("a/b/hello.txt")).unwrap(), b"hi".as_slice());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // v3.4 (docs/design/V3.4.md §7): `std::fs::remove_file` /
+    // `std::fs::remove_dir` work at runtime, under both emitters.
+    fn fs_remove_once(emit_asm: bool) {
+        let dir = env::temp_dir().join(format!(
+            "ferra-e2e-{}-fs-remove-{}",
+            std::process::id(),
+            if emit_asm { "asm" } else { "direct" }
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let prog = parse_and_check("tests/fs_remove.fer").unwrap();
+        let flags = Flags {
+            output: Some(dir.join("prog").to_string_lossy().into_owned()),
+            emit_asm,
+            ..Default::default()
+        };
+        let built = build_program(&prog, "tests/fs_remove.fer", &flags).unwrap();
+        let output = run_built_args(
+            &built.output,
+            &[&dir.to_string_lossy()],
+        );
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stdout,
+            "rm file ok\nrm file again err: file not found\nrmdir ok\nrmdir again err: file not found\nrm missing err: file not found\nrmdir non-empty err: cannot remove directory\nrm file on dir err: cannot remove file\n"
+        );
+        assert!(stderr.is_empty());
+        assert!(!dir.join("gone.txt").exists());
+        assert!(!dir.join("gone-dir").exists());
+        assert!(dir.join("full/inner.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e2e_fs_remove() {
+        fs_remove_once(false);
+    }
+
+    #[test]
+    fn e2e_fs_remove_asm() {
+        fs_remove_once(true);
     }
 
     #[test]
@@ -4034,18 +5426,40 @@ mod tests {
         (dir, built.output)
     }
 
-    /// The 21 libSystem imports docs/design/WINDOWS-MACOS.md §4.5.1
+    /// The 25 libSystem imports docs/design/WINDOWS-MACOS.md §4.5.1
     /// promises, in the emitter's order (underscored, as they
     /// appear in the lazy-bind stream and the symbol table).
-    const MAC_IMPORTS: [&str; 21] = [
+    /// v3.2 adds `_nanosleep`, `_pthread_mutex_trylock` and
+    /// `_sched_yield` (atomics need none of these; the sleep /
+    /// yield helpers and `try_lock` do). v4.2 adds
+    /// `_clock_gettime` (`std::time::unix_now`).
+    const MAC_IMPORTS: [&str; 25] = [
+        "_chmod", "_clock_gettime", "_close", "_exit", "_mmap", "_munmap",
+        "_nanosleep", "_open", "_pthread_attr_destroy",
+        "_pthread_attr_init", "_pthread_attr_setstacksize",
+        "_pthread_cond_broadcast", "_pthread_cond_init",
+        "_pthread_cond_signal", "_pthread_cond_wait",
+        "_pthread_create", "_pthread_exit", "_pthread_join",
+        "_pthread_mutex_init", "_pthread_mutex_lock",
+        "_pthread_mutex_trylock", "_pthread_mutex_unlock", "_read",
+        "_sched_yield", "_write",
+    ];
+
+    /// The 22 libSystem imports the ARM64 emitter promises
+    /// (docs/design/WINDOWS-MACOS.md §4.5.1 / §2.6): the x86-64
+    /// list minus `_nanosleep` and `_sched_yield`, which the
+    /// gated `sleep` / `yield` helpers never call on ARM64 —
+    /// plus `_pthread_mutex_trylock` (v3.2, `try_lock` works on
+    /// every target).
+    const MAC64_IMPORTS_TEST: [&str; 22] = [
         "_chmod", "_close", "_exit", "_mmap", "_munmap", "_open",
         "_pthread_attr_destroy", "_pthread_attr_init",
         "_pthread_attr_setstacksize", "_pthread_cond_broadcast",
         "_pthread_cond_init", "_pthread_cond_signal",
         "_pthread_cond_wait", "_pthread_create", "_pthread_exit",
         "_pthread_join", "_pthread_mutex_init",
-        "_pthread_mutex_lock", "_pthread_mutex_unlock", "_read",
-        "_write",
+        "_pthread_mutex_lock", "_pthread_mutex_trylock",
+        "_pthread_mutex_unlock", "_read", "_write",
     ];
 
     #[derive(Debug)]
@@ -4694,19 +6108,19 @@ mod tests {
         assert_eq!(text_sect.addr, 0x100000000 + 0x1000, "__text addr");
         assert_eq!(text_sect.offset, 0x1000, "__text file offset");
         let stubs = m.section("__stubs");
-        assert_eq!(stubs.size, 21 * 6, "__stubs size");
+        assert_eq!(stubs.size, 25 * 6, "__stubs size");
         assert_eq!(stubs.reserved1, 6, "__stubs reserved1 (stub size)");
-        assert_eq!(stubs.reserved2, 21, "__stubs reserved2 (stub count)");
+        assert_eq!(stubs.reserved2, 25, "__stubs reserved2 (stub count)");
         let helper = m.section("__stub_helper");
-        assert_eq!(helper.size, 15 + 21 * 10, "__stub_helper size");
+        assert_eq!(helper.size, 15 + 25 * 10, "__stub_helper size");
         let la = m.section("__la_symbol_ptr");
-        assert_eq!(la.size, 21 * 8, "__la_symbol_ptr size");
-        assert_eq!(la.reserved1, 21, "__la_symbol_ptr reserved1");
+        assert_eq!(la.size, 25 * 8, "__la_symbol_ptr size");
+        assert_eq!(la.reserved1, 25, "__la_symbol_ptr reserved1");
         let got = m.section("__got");
         assert_eq!(got.size, 8, "__got size");
-        assert_eq!(got.reserved1, 42, "__got reserved1 (indirect index)");
+        assert_eq!(got.reserved1, 50, "__got reserved1 (indirect index)");
         let data_sect = m.section("__data");
-        assert_eq!(data_sect.size, 56, "__data size (cache word + 6 quads)");
+        assert_eq!(data_sect.size, 64, "__data size (cache word + 7 quads)");
         // LC_MAIN: entry is the first byte of __text.
         assert_eq!(m.entryoff, 0x1000, "LC_MAIN entryoff");
         assert_eq!(m.stacksize, 0, "LC_MAIN stacksize");
@@ -4734,60 +6148,131 @@ mod tests {
         let m = parse_macho(&bin);
         // Lazy bind: one block per import, in order.
         let lazy = decode_bind_stream(m.lazy_bytes());
-        assert_eq!(lazy.len(), 21, "lazy-bind entries: {lazy:?}");
+        assert_eq!(lazy.len(), 25, "lazy-bind entries: {lazy:?}");
         for (i, (seg, off, ord, name, _)) in lazy.iter().enumerate() {
             assert_eq!(*seg, 2, "lazy-bind segment for {name}");
-            assert_eq!(*off, 56 + (i * 8) as u64, "lazy-bind offset for {name}");
+            assert_eq!(*off, 64 + (i * 8) as u64, "lazy-bind offset for {name}");
             assert_eq!(*ord, 1, "lazy-bind ordinal for {name}");
             assert_eq!(*name, MAC_IMPORTS[i], "lazy-bind name at {i}");
         }
         // Bind: exactly one entry — `dyld_stub_binder` (no
         // underscore) into the `__got` slot, ordinal 1.
         let bind = decode_bind_stream(m.bind_bytes());
-        assert_eq!(bind, [(2, 224, 1, "dyld_stub_binder".to_string(), 0)], "bind stream: {bind:?}");
+        assert_eq!(bind, [(2, 264, 1, "dyld_stub_binder".to_string(), 0)], "bind stream: {bind:?}");
         // Weak bind: empty (DONE only).
         assert_eq!(m.weak_bytes(), &[0x00], "weak-bind stream");
-        // Rebase: exactly the 21 lazy-pointer slots.
+        // Rebase: exactly the 25 lazy-pointer slots.
         let rebase = decode_rebase_stream(m.rebase_bytes());
-        assert_eq!(rebase.len(), 21, "rebase entries: {rebase:?}");
+        assert_eq!(rebase.len(), 25, "rebase entries: {rebase:?}");
         for (i, (seg, off)) in rebase.iter().enumerate() {
-            assert_eq!((*seg, *off), (2, 56 + (i * 8) as u64), "rebase slot {i}");
+            assert_eq!((*seg, *off), (2, 64 + (i * 8) as u64), "rebase slot {i}");
         }
         // Export trie: exactly `_main`.
         let exports = decode_export_trie(m.export_bytes());
         assert_eq!(exports.len(), 1, "export trie: {exports:?}");
         assert_eq!(exports[0].0, "_main");
         assert_eq!(exports[0].1, 0, "export flags (KIND_REGULAR)");
-        // Symtab: 1 defined + 22 undefined.
+        // Symtab: 1 defined + 26 undefined.
         let syms = m.symtab();
-        assert_eq!(syms.len(), 23, "symtab entries: {syms:?}");
+        assert_eq!(syms.len(), 27, "symtab entries: {syms:?}");
         assert_eq!(m.iextdefsym, 0, "iextdefsym");
         assert_eq!(m.nextdefsym, 1, "nextdefsym");
         assert_eq!(m.iundefsym, 1, "iundefsym");
-        assert_eq!(m.nundefsym, 22, "nundefsym");
+        assert_eq!(m.nundefsym, 26, "nundefsym");
         let (name, n_type, n_sect, n_desc, n_value) = &syms[0];
         assert_eq!(name, "_main");
         assert_eq!(*n_type, 0x0F, "_main n_type (N_SECT|N_EXT)");
         assert_eq!(*n_sect, 1, "_main n_sect (__text)");
         assert_eq!(*n_desc, 0, "_main n_desc");
         assert_eq!(*n_value, exports[0].2, "_main address matches the export trie");
-        for (i, (name, n_type, n_sect, n_desc, n_value)) in syms[1..22].iter().enumerate() {
+        for (i, (name, n_type, n_sect, n_desc, n_value)) in syms[1..26].iter().enumerate() {
             assert_eq!(*name, MAC_IMPORTS[i], "undefined symbol {i}");
             assert_eq!(*n_type, 0x01, "{name} n_type (N_UNDF|N_EXT)");
             assert_eq!(*n_sect, 0, "{name} n_sect");
             assert_eq!(*n_desc, (1 << 8) | 0x01, "{name} n_desc (ordinal 1, UNDEFINED_LAZY)");
             assert_eq!(*n_value, 0, "{name} n_value");
         }
-        let (name, n_type, _, n_desc, _) = &syms[22];
+        let (name, n_type, _, n_desc, _) = &syms[26];
         assert_eq!(name, "dyld_stub_binder");
         assert_eq!(*n_type, 0x01, "dyld_stub_binder n_type");
         assert_eq!(*n_desc, (1 << 8) | 0x00, "dyld_stub_binder n_desc (ordinal 1, UNDEFINED_NON_LAZY)");
         // Indirect symbol table: stubs, then lazy pointers, then __got.
-        let mut want: Vec<u32> = (1..=21).collect();
-        want.extend(1..=21);
-        want.push(22);
+        let mut want: Vec<u32> = (1..=25).collect();
+        want.extend(1..=25);
+        want.push(26);
         assert_eq!(m.indirect(), want, "indirect symbol table");
-        assert_eq!(m.nindirect, 43, "nindirect");
+        assert_eq!(m.nindirect, 51, "nindirect");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mac_data_quads_layout() {
+        // B1 regression (fixed 2026-12-10, v3.3): the writable
+        // quads are SEVEN (`ferra_argc` … `ferra_alloc_lock`,
+        // 56 bytes), not six. Before the fix the Intel Mach-O
+        // writer used a 48-byte tail, so `ferra_argc` resolved
+        // into read-only `__const` — the entry shim would fault
+        // writing argc there on a real Mac — and `__data` was 8
+        // bytes short. Pin the layout: `__data` is 64 bytes
+        // (cache word + 7 quads), the lazy pointers start at
+        // `__data` + 64, `__got` at `__data` + 64 + 25*8, and
+        // the entry shim's RIP-relative stores land on
+        // `__data` + 8 (`ferra_argc`) and `__data` + 16
+        // (`ferra_argv`) — never in `__const`.
+        let (dir, bin) = build_macos_fixture("tests/fib.fer");
+        let m = parse_macho(&bin);
+        let data = m.section("__data");
+        let la = m.section("__la_symbol_ptr");
+        let got = m.section("__got");
+        let konst = m.section("__const");
+        assert_eq!(data.size, 64, "__data size (cache word + 7 quads)");
+        assert_eq!(data.offset + 64, la.offset, "__la_symbol_ptr offset");
+        assert_eq!(data.addr + 64, la.addr, "__la_symbol_ptr addr");
+        assert_eq!(data.offset + 64 + 25 * 8, got.offset, "__got offset");
+        assert_eq!(data.addr + 64 + 25 * 8, got.addr, "__got addr");
+        // Entry shim (docs/design/WINDOWS-MACOS.md §4.6):
+        //   0x1000: push %rbp
+        //   0x1001: mov %rdi, %rax          (argc)
+        //   0x1004: mov %rax, disp32(%rip)  (store ferra_argc)
+        //   0x100b: mov %rsi, %rax          (argv)
+        //   0x100e: mov %rax, disp32(%rip)  (store ferra_argv)
+        assert_eq!(&m.bytes[0x1000..0x1004], &[0x55, 0x48, 0x89, 0xF8]);
+        assert_eq!(&m.bytes[0x1004..0x1007], &[0x48, 0x89, 0x05], "argc store opcode");
+        let disp = i32::from_le_bytes(m.bytes[0x1007..0x100b].try_into().unwrap()) as i64;
+        let argc_target = 0x100000000i64 + 0x1004 + 7 + disp;
+        assert_eq!(
+            argc_target,
+            data.addr as i64 + 8,
+            "ferra_argc target (must be __data + 8)"
+        );
+        assert_eq!(&m.bytes[0x100b..0x100e], &[0x48, 0x89, 0xF0]);
+        assert_eq!(&m.bytes[0x100e..0x1011], &[0x48, 0x89, 0x05], "argv store opcode");
+        let disp = i32::from_le_bytes(m.bytes[0x1011..0x1015].try_into().unwrap()) as i64;
+        let argv_target = 0x100000000i64 + 0x100e + 7 + disp;
+        assert_eq!(
+            argv_target,
+            data.addr as i64 + 16,
+            "ferra_argv target (must be __data + 16)"
+        );
+        // Neither store may land inside __const (read-only).
+        assert!(
+            !(argc_target >= konst.addr as i64
+                && argc_target < (konst.addr + konst.size) as i64),
+            "ferra_argc must not point into __const"
+        );
+        assert!(
+            !(argv_target >= konst.addr as i64
+                && argv_target < (konst.addr + konst.size) as i64),
+            "ferra_argv must not point into __const"
+        );
+        // The cache word + seven quads start zeroed.
+        for i in 0..8 {
+            assert_eq!(
+                m.u64_at(data.offset as usize + i * 8),
+                0,
+                "__data quad {i} initial value"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4843,8 +6328,8 @@ mod tests {
         // block-start offset is the value its stub-helper entry
         // must push.
         let lazy = decode_bind_stream(m.lazy_bytes());
-        assert_eq!(lazy.len(), 21, "lazy-bind entries");
-        for i in 0..21 {
+        assert_eq!(lazy.len(), 25, "lazy-bind entries");
+        for i in 0..25 {
             // Stub: `jmp *slot(%rip)`; the target is the slot.
             let sat = stubs.offset as usize + i * 6;
             assert_eq!(&m.bytes[sat..sat + 2], &[0xFF, 0x25], "stub {i} opcode");
@@ -5056,17 +6541,17 @@ mod tests {
         assert_eq!(text_sect.offset, 0x4000, "__text file offset");
         assert_eq!(text_sect.align, 2, "__text align (2^2 = 4 bytes)");
         let stubs = m.section("__stubs");
-        assert_eq!(stubs.size, 21 * 12, "__stubs size");
+        assert_eq!(stubs.size, 22 * 12, "__stubs size");
         assert_eq!(stubs.reserved1, 12, "__stubs reserved1 (stub size)");
-        assert_eq!(stubs.reserved2, 21, "__stubs reserved2 (stub count)");
+        assert_eq!(stubs.reserved2, 22, "__stubs reserved2 (stub count)");
         let helper = m.section("__stub_helper");
-        assert_eq!(helper.size, 24 + 21 * 12, "__stub_helper size");
+        assert_eq!(helper.size, 24 + 22 * 12, "__stub_helper size");
         let la = m.section("__la_symbol_ptr");
-        assert_eq!(la.size, 21 * 8, "__la_symbol_ptr size");
-        assert_eq!(la.reserved1, 21, "__la_symbol_ptr reserved1");
+        assert_eq!(la.size, 22 * 8, "__la_symbol_ptr size");
+        assert_eq!(la.reserved1, 22, "__la_symbol_ptr reserved1");
         let got = m.section("__got");
         assert_eq!(got.size, 8, "__got size");
-        assert_eq!(got.reserved1, 42, "__got reserved1 (indirect index)");
+        assert_eq!(got.reserved1, 44, "__got reserved1 (indirect index)");
         let data_sect = m.section("__data");
         assert_eq!(
             data_sect.size,
@@ -5109,7 +6594,7 @@ mod tests {
         let m = parse_macho_arm64(&bin);
         // Lazy bind: one block per import, in order.
         let lazy = decode_bind_stream(m.lazy_bytes());
-        assert_eq!(lazy.len(), 21, "lazy-bind entries: {lazy:?}");
+        assert_eq!(lazy.len(), 22, "lazy-bind entries: {lazy:?}");
         // `__la_symbol_ptr` starts after the 8-byte
         // `__dyld_private` word + the seven writable quads.
         let la_off = 8 + crate::arm64_emit::MAC64_DATA_QUADS_BYTES as u64;
@@ -5117,7 +6602,7 @@ mod tests {
             assert_eq!(*seg, 2, "lazy-bind segment for {name}");
             assert_eq!(*off, la_off + (i * 8) as u64, "lazy-bind offset for {name}");
             assert_eq!(*ord, 1, "lazy-bind ordinal for {name}");
-            assert_eq!(*name, MAC_IMPORTS[i], "lazy-bind name at {i}");
+            assert_eq!(*name, MAC64_IMPORTS_TEST[i], "lazy-bind name at {i}");
         }
         // Bind: exactly one entry — `dyld_stub_binder` (no
         // underscore) into the `__got` slot, ordinal 1.
@@ -5126,7 +6611,7 @@ mod tests {
             bind,
             [(
                 2,
-                la_off + 21 * 8,
+                la_off + 22 * 8,
                 1,
                 "dyld_stub_binder".to_string(),
                 0
@@ -5135,9 +6620,9 @@ mod tests {
         );
         // Weak bind: empty (DONE only).
         assert_eq!(m.weak_bytes(), &[0x00], "weak-bind stream");
-        // Rebase: exactly the 21 lazy-pointer slots.
+        // Rebase: exactly the 22 lazy-pointer slots.
         let rebase = decode_rebase_stream(m.rebase_bytes());
-        assert_eq!(rebase.len(), 21, "rebase entries: {rebase:?}");
+        assert_eq!(rebase.len(), 22, "rebase entries: {rebase:?}");
         for (i, (seg, off)) in rebase.iter().enumerate() {
             assert_eq!((*seg, *off), (2, la_off + (i * 8) as u64), "rebase slot {i}");
         }
@@ -5148,34 +6633,34 @@ mod tests {
         assert_eq!(exports[0].1, 0, "export flags (KIND_REGULAR)");
         // Symtab: 1 defined + 22 undefined.
         let syms = m.symtab();
-        assert_eq!(syms.len(), 23, "symtab entries: {syms:?}");
+        assert_eq!(syms.len(), 24, "symtab entries: {syms:?}");
         assert_eq!(m.iextdefsym, 0, "iextdefsym");
         assert_eq!(m.nextdefsym, 1, "nextdefsym");
         assert_eq!(m.iundefsym, 1, "iundefsym");
-        assert_eq!(m.nundefsym, 22, "nundefsym");
+        assert_eq!(m.nundefsym, 23, "nundefsym");
         let (name, n_type, n_sect, n_desc, n_value) = &syms[0];
         assert_eq!(name, "_main");
         assert_eq!(*n_type, 0x0F, "_main n_type (N_SECT|N_EXT)");
         assert_eq!(*n_sect, 1, "_main n_sect (__text)");
         assert_eq!(*n_desc, 0, "_main n_desc");
         assert_eq!(*n_value, exports[0].2, "_main address matches the export trie");
-        for (i, (name, n_type, n_sect, n_desc, n_value)) in syms[1..22].iter().enumerate() {
-            assert_eq!(*name, MAC_IMPORTS[i], "undefined symbol {i}");
+        for (i, (name, n_type, n_sect, n_desc, n_value)) in syms[1..23].iter().enumerate() {
+            assert_eq!(*name, MAC64_IMPORTS_TEST[i], "undefined symbol {i}");
             assert_eq!(*n_type, 0x01, "{name} n_type (N_UNDF|N_EXT)");
             assert_eq!(*n_sect, 0, "{name} n_sect");
             assert_eq!(*n_desc, (1 << 8) | 0x01, "{name} n_desc (ordinal 1, UNDEFINED_LAZY)");
             assert_eq!(*n_value, 0, "{name} n_value");
         }
-        let (name, n_type, _, n_desc, _) = &syms[22];
+        let (name, n_type, _, n_desc, _) = &syms[23];
         assert_eq!(name, "dyld_stub_binder");
         assert_eq!(*n_type, 0x01, "dyld_stub_binder n_type");
         assert_eq!(*n_desc, (1 << 8) | 0x00, "dyld_stub_binder n_desc (ordinal 1, UNDEFINED_NON_LAZY)");
         // Indirect symbol table: stubs, then lazy pointers, then __got.
-        let mut want: Vec<u32> = (1..=21).collect();
-        want.extend(1..=21);
-        want.push(22);
+        let mut want: Vec<u32> = (1..=22).collect();
+        want.extend(1..=22);
+        want.push(23);
         assert_eq!(m.indirect(), want, "indirect symbol table");
-        assert_eq!(m.nindirect, 43, "nindirect");
+        assert_eq!(m.nindirect, 45, "nindirect");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5241,8 +6726,8 @@ mod tests {
         // block-start offset is the value its stub-helper entry
         // must load.
         let lazy = decode_bind_stream(m.lazy_bytes());
-        assert_eq!(lazy.len(), 21, "lazy-bind entries");
-        for i in 0..21 {
+        assert_eq!(lazy.len(), 22, "lazy-bind entries");
+        for i in 0..22 {
             // Stub: `adrp x16, slot@page` / `ldr x16, [x16,
             // #pageoff]` / `br x16`; the ADRP page offset +
             // LDR page offset must resolve to the slot.
@@ -6057,7 +7542,7 @@ mod tests {
             }
         let manifest =
             manifest::parse_manifest_file(&base.join("kern/ferra.toml")).unwrap();
-        let err = resolve_and_lock(&manifest.path, &base.join("kern"), false).unwrap_err();
+        let err = resolve_and_lock(&manifest.path, &base.join("kern"), false, &resolve::ResolveOpts::default()).unwrap_err();
         assert!(
             err.contains("freestanding package 'kern' cannot depend on hosted package 'text-utils'"),
             "got {err:?}"
@@ -6239,7 +7724,7 @@ mod project_tests {
         target_name: &str,
     ) -> Result<ast::Program, String> {
         let manifest = manifest_at(dir);
-        let graph = resolve_and_lock(&manifest.path, dir, false).unwrap();
+        let graph = resolve_and_lock(&manifest.path, dir, false, &resolve::ResolveOpts::default()).unwrap();
         let specs = targets_for(&manifest, true);
         let spec = specs
             .iter()
@@ -6487,7 +7972,7 @@ mod project_tests {
             locked: true,
             ..Default::default()
         };
-        let err = resolve_and_lock(&manifest.path, &app_dir, true).unwrap_err();
+        let err = resolve_and_lock(&manifest.path, &app_dir, true, &resolve::ResolveOpts::default()).unwrap_err();
         assert_eq!(
             err,
             "error: ferra.lock not found; run `ferra build` to generate it (or remove --locked)"
@@ -6504,7 +7989,7 @@ mod project_tests {
             "[package]\nname = \"text-utils\"\nversion = \"0.1.1\"\n\n[lib]\n",
         )
         .unwrap();
-        let err = resolve_and_lock(&manifest.path, &app_dir, true).unwrap_err();
+        let err = resolve_and_lock(&manifest.path, &app_dir, true, &resolve::ResolveOpts::default()).unwrap_err();
         assert_eq!(
             err,
             "error: ferra.lock is out of date: 'text-utils' is 0.1.0 in the lockfile but resolves to 0.1.1; run `ferra build` to update it"

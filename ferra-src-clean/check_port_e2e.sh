@@ -1,6 +1,7 @@
 #!/bin/sh
 # check_port_e2e.sh — P7 e2e: V2.0.md §8.1 T1–T7 + §8.2 negatives
-# 1–16, Rust compiler vs Ferra-written compiler.
+# 1–16, Rust compiler vs Ferra-written compiler, plus v3.4
+# (registry/git deps, publish, clean, incremental builds).
 #
 # Usage: sh ferra-src-clean/check_port_e2e.sh
 #   FERRA_BIN — Ferra-written compiler under test
@@ -31,6 +32,13 @@
 # - `ferra build` on a lib-only package resolves and writes
 #   ferra.lock before failing ("has no binary targets"), in both
 #   compilers; the lockfile it writes is compared too.
+# - `ferra add --git`: Rust verifies the URL + ref with
+#   `git ls-remote` (silent on success); the Ferra driver
+#   cannot spawn git and adds the entry unverified, with a
+#   note. The note and the identical manifest are asserted.
+# - Git builds: the Ferra driver is cache-only, so the harness
+#   copies the Rust side's git cache into the s1 home before
+#   the compared build (same checkout content, same checksum).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 RUST="$ROOT/target/debug/ferra"
@@ -441,6 +449,149 @@ else
     echo "--- rust (code $(cat "$WORK/tmp/r.code")):"; head -5 "$WORK/tmp/r.out"
     echo "--- s1 (code $(cat "$WORK/tmp/s.code")):"; head -5 "$WORK/tmp/s.out"
 fi
+
+# ---------- v3.4: registry / git deps, publish, clean, incremental ----------
+# Fixtures under $WORK/<side>/v34/. All --ferra-home / --registry
+# args are RELATIVE (../../home, ../../reg) so both sides run
+# the same command line; the Rust compiler's default home is
+# $HOME/.ferra and the Ferra driver's is ./.ferra, so every
+# build passes --ferra-home explicitly (a bare `ferra build`
+# would otherwise write into the real user home on the Rust
+# side and ./.ferra on the Ferra side).
+for _side in rust s1; do
+    mkdir -p "$WORK/$_side/v34/shout/src" "$WORK/$_side/v34/app/src"
+    printf '[package]\nname = "shout"\nversion = "0.2.0"\ndescription = "shout lib"\n\n[lib]\n' >"$WORK/$_side/v34/shout/ferra.toml"
+    printf 'pub fn shout() -> i32 { 42 }\n' >"$WORK/$_side/v34/shout/src/lib.fer"
+    printf '[package]\nname = "app"\nversion = "0.1.0"\n' >"$WORK/$_side/v34/app/ferra.toml"
+    printf 'fn main() { println!("{}", shout::shout()); }\n' >"$WORK/$_side/v34/app/src/main.fer"
+done
+run_case v34-publish v34/app -- publish --manifest-path ../shout/ferra.toml --registry ../../reg
+run_case v34-add-registry v34/app -- add shout --version ^0.2.0 --registry ../../reg
+# The add wrote the registry line into both manifests.
+if grep -q 'shout = { version = "^0.2.0", registry = "../../reg" }' "$WORK/s1/v34/app/ferra.toml"; then ok "v34-add-line"; else bad "v34-add-line"; fi
+run_case v34-build v34/app -- build --ferra-home ../../home
+cmp_lock v34/app v34
+run_bin v34-output v34/app/target/app
+run_case v34-second-build v34/app -- build --ferra-home ../../home
+run_case v34-offline v34/app -- build --offline --ferra-home ../../home
+run_case v34-offline-empty v34/app -- build --offline --ferra-home ../../empty-home
+# Publish --dry-run of a newer version writes nothing.
+for _side in rust s1; do
+    mkdir -p "$WORK/$_side/v34/shout3/src"
+    sed 's/version = "0.2.0"/version = "0.3.0"/' "$WORK/$_side/v34/shout/ferra.toml" >"$WORK/$_side/v34/shout3/ferra.toml"
+    cp "$WORK/$_side/v34/shout/src/lib.fer" "$WORK/$_side/v34/shout3/src/lib.fer"
+done
+run_case v34-publish-dry-run v34/app -- publish --manifest-path ../shout3/ferra.toml --registry ../../reg --dry-run
+if [ ! -d "$WORK/s1/v34/reg/shout-0.3.0" ] && [ ! -d "$WORK/rust/v34/reg/shout-0.3.0" ]; then ok "v34-dry-run-writes-nothing"; else bad "v34-dry-run-writes-nothing"; fi
+
+# ---------- v3.4: git dependencies ----------
+# A local git repo per side (same content; commit hashes may
+# differ — the lockfile records the ref, not the hash).
+for _side in rust s1; do
+    mkdir -p "$WORK/$_side/v34/whisper/src" "$WORK/$_side/v34/app2/src"
+    printf '[package]\nname = "whisper"\nversion = "0.2.0"\n\n[lib]\n' >"$WORK/$_side/v34/whisper/ferra.toml"
+    printf 'pub fn say() -> i32 { 7 }\n' >"$WORK/$_side/v34/whisper/src/lib.fer"
+    printf '[package]\nname = "app2"\nversion = "0.1.0"\n' >"$WORK/$_side/v34/app2/ferra.toml"
+    printf 'fn main() { println!("{}", whisper::say()); }\n' >"$WORK/$_side/v34/app2/src/main.fer"
+    (cd "$WORK/$_side/v34/whisper" && git init -q && git add -A && git -c user.email=test@example.com -c user.name=test commit -qm "whisper 0.2.0" && git tag v0.2.0)
+done
+# `ferra add --git`: asserted divergence — Rust verifies with
+# `git ls-remote` (silent); the Ferra driver cannot spawn git
+# and adds the entry unverified, with a note.
+(cd "$WORK/rust/v34/app2" && "$RUST" add whisper --git ../whisper --tag v0.2.0 >"$WORK/tmp/r.out" 2>&1; echo $? >"$WORK/tmp/r.code")
+(cd "$WORK/s1/v34/app2" && "$S1" add whisper --git ../whisper --tag v0.2.0 >"$WORK/tmp/s.out" 2>&1; echo $? >"$WORK/tmp/s.code")
+if [ "$(cat "$WORK/tmp/r.code")" = "0" ] && [ "$(cat "$WORK/tmp/s.code")" = "0" ] \
+    && grep -q "added dependency 'whisper' to ferra.toml" "$WORK/tmp/r.out" \
+    && grep -q "note: git dependency '../whisper' added without remote verification; 'ferra build' will verify it" "$WORK/tmp/s.out" \
+    && grep -q "added dependency 'whisper' to ferra.toml" "$WORK/tmp/s.out" \
+    && cmp -s "$WORK/rust/v34/app2/ferra.toml" "$WORK/s1/v34/app2/ferra.toml"; then
+    ok "v34-git-add-divergence"
+else
+    bad "v34-git-add-divergence"
+    echo "--- rust:"; cat "$WORK/tmp/r.out"; echo "--- s1:"; cat "$WORK/tmp/s.out"
+    diff "$WORK/rust/v34/app2/ferra.toml" "$WORK/s1/v34/app2/ferra.toml"
+fi
+# The Rust build populates its git cache; the Ferra driver is
+# cache-only, so copy the checkout into the s1 home, then
+# remove both targets so the compared build starts clean.
+# NOTE: from v34/app2, `../../home` is $WORK/<side>/home
+# (app2 is three levels below $WORK), so the cache lives
+# under $WORK/rust/home, not $WORK/rust/v34/home.
+(cd "$WORK/rust/v34/app2" && "$RUST" build --ferra-home ../../home >/dev/null 2>&1)
+if [ -d "$WORK/rust/home/cache/git" ]; then
+    mkdir -p "$WORK/s1/home/cache/git"
+    cp -r "$WORK/rust/home/cache/git/." "$WORK/s1/home/cache/git/"
+    ok "v34-git-cache-populated"
+else
+    bad "v34-git-cache-populated"
+fi
+rm -rf "$WORK/rust/v34/app2/target" "$WORK/s1/v34/app2/target"
+# The populate build also wrote the rust lockfile; remove it
+# too, so the compared build writes it (and prints
+# "ferra.lock updated") on both sides.
+rm -f "$WORK/rust/v34/app2/ferra.lock"
+run_case v34-git-build v34/app2 -- build --ferra-home ../../home
+cmp_lock v34/app2 v34-git
+run_bin v34-git-output v34/app2/target/app2
+run_case v34-git-second-build v34/app2 -- build --ferra-home ../../home
+run_case v34-git-offline v34/app2 -- build --offline --ferra-home ../../home
+
+# ---------- v3.4: clean ----------
+run_case v34-clean v34/app -- clean
+run_case v34-clean-again v34/app -- clean
+run_case v34-clean-cache v34/app -- clean --cache --ferra-home ../../home
+# The cache is gone: a build must re-fetch from the registry.
+run_case v34-rebuild-after-clean v34/app -- build --ferra-home ../../home
+
+# ---------- v4.0: async/dyn/assoc/defaults/generic trait methods/Condvar/impl Trait ----------
+# The 10 fixtures from tests/ (the same programs the Rust e2e
+# tests in src/main.rs run): each is built by both compilers
+# and the built binary is executed; stdout + exit code must
+# match byte-for-byte. Negative cases use `check` with the
+# location stripped (the two compilers report different
+# columns for the same error — the port convention).
+for _side in rust s1; do
+    mkdir -p "$WORK/$_side/v40"
+    for _f in async_basic async_two async_sleep dyn_basic dyn_mut traits_assoc traits_default traits_generic_method condvar_basic impl_trait_basic; do
+        cp "$ROOT/tests/$_f.fer" "$WORK/$_side/v40/$_f.fer"
+    done
+done
+for _f in async_basic async_two async_sleep dyn_basic dyn_mut traits_assoc traits_default traits_generic_method condvar_basic impl_trait_basic; do
+    run_case "v40-$_f-build" v40 -- build "$_f.fer" --output "$_f"
+    run_bin "v40-$_f-run" "v40/$_f"
+done
+# Negatives (one per feature area; same programs as the Rust
+# e2e_v40_*_negative tests in src/main.rs).
+for _side in rust s1; do
+    cat >"$WORK/$_side/v40/neg-await.fer" <<'EOF'
+async fn f() -> i32 { return 1; }
+fn main() { let x = f().await; println!("{}", x); }
+EOF
+    cat >"$WORK/$_side/v40/neg-dyn-objsafe.fer" <<'EOF'
+trait T { fn m(self) -> i32; }
+fn f(x: dyn T) -> i32 { return x.m(); }
+fn main() { println!("x"); }
+EOF
+    cat >"$WORK/$_side/v40/neg-dyn-spawn.fer" <<'EOF'
+trait Show { fn show(&self) -> i32; }
+impl Show for i32 { fn show(&self) -> i32 { return *self + 0; } }
+fn take(d: dyn Show) -> i32 { return d.show(); }
+fn main() { let d: dyn Show = 1; let h = std::thread::spawn(take, d); println!("{}", h.join()); }
+EOF
+    cat >"$WORK/$_side/v40/neg-cv-wait.fer" <<'EOF'
+fn main() { let cv = Condvar::new(); let g = cv.wait(42); println!("x"); }
+EOF
+    cat >"$WORK/$_side/v40/neg-impl-param.fer" <<'EOF'
+trait Show { fn show(&self) -> i32; }
+fn f(x: impl Show) -> i32 { return x.show(); }
+fn main() { println!("x"); }
+EOF
+done
+run_case_noloc v40-neg-await v40 -- check neg-await.fer
+run_case_noloc v40-neg-dyn-objsafe v40 -- check neg-dyn-objsafe.fer
+run_case_noloc v40-neg-dyn-spawn v40 -- check neg-dyn-spawn.fer
+run_case_noloc v40-neg-cv-wait v40 -- check neg-cv-wait.fer
+run_case_noloc v40-neg-impl-param v40 -- check neg-impl-param.fer
 
 echo "E2E: $PASS passed, $FAIL failed"
 if [ "$FAIL" -gt 0 ]; then exit 1; fi

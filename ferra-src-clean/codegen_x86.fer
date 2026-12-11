@@ -70,9 +70,13 @@ pub const X86_RDI: i32 = 7;
 pub const X86_R8: i32 = 8;
 pub const X86_R9: i32 = 9;
 pub const X86_R10: i32 = 10;
+pub const X86_R11: i32 = 11;
 pub const X86_R12: i32 = 12;
 pub const X86_R13: i32 = 13;
 pub const X86_R14: i32 = 14;
+// v3.2: r15 — callee-saved, used by the channel helpers to
+// hold a message node across `ferra_alloc` / lock calls.
+pub const X86_R15: i32 = 15;
 
 // ---------- condition codes for 0F 8x ----------
 

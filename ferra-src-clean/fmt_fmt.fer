@@ -405,6 +405,11 @@ fn fmt_space_before(r: &LexResult, unary: &Vec<i32>, angle_generic: &Vec<i32>, b
     }
     // No space after these.
     if pk == 73 || pk == 77 || pk == 67 || pk == 68 || pk == 71 || pk == 59 {
+        // `!` after `!`: `!!x` keeps its space, or the pair
+        // reads as an operator Ferra lacks.
+        if pk == 59 && ck == 59 {
+            return 1;
+        }
         return 0;
     }
     // `..=`: no space after the `=` that follows `..`.
@@ -413,8 +418,17 @@ fn fmt_space_before(r: &LexResult, unary: &Vec<i32>, angle_generic: &Vec<i32>, b
     }
     // No space after a unary operator (`-x`, `*p`, `&x`).
     // Except `& &x`: a space keeps the two `&` from lexing as `&&`.
+    // And a unary operator before the same operator (`- -a`,
+    // `* *p`): a space keeps the pair from reading as an
+    // operator Ferra lacks (`--`, `**`).
     if (pk == 41 || pk == 42 || pk == 60) && unary[prev] == 1 {
         if pk == 60 && ck == 60 {
+            return 1;
+        }
+        if pk == 41 && ck == 41 {
+            return 1;
+        }
+        if pk == 42 && ck == 42 {
             return 1;
         }
         return 0;
@@ -499,6 +513,14 @@ fn fmt_has_top_level(r: &LexResult, open: i32, close: i32, kind_code: i32) -> bo
     let mut i = open + 1;
     while i < close {
         let code = r.kinds[i];
+        // Comments are not field parts: a comment token must not
+        // be counted as the first token of a field (a multi-line
+        // struct literal with a comment inside would otherwise
+        // be misclassified and collapsed onto one line).
+        if code == 80 || code == 81 {
+            i += 1;
+            continue;
+        }
         if code == 73 || code == 77 || code == 75 {
             depth += 1;
         } else if code == 74 || code == 78 || code == 76 {
@@ -607,6 +629,14 @@ fn fmt_content_is_field_list(r: &LexResult, open: i32, close: i32) -> bool {
     let mut part_second = -1;
     while i < close {
         let code = r.kinds[i];
+        // Comments are not field parts: a comment token must not
+        // be counted as the first token of a field (a multi-line
+        // struct literal with a comment inside would otherwise
+        // be misclassified and collapsed onto one line).
+        if code == 80 || code == 81 {
+            i += 1;
+            continue;
+        }
         if code == 73 || code == 77 || code == 75 {
             depth += 1;
         } else if code == 74 || code == 78 || code == 76 {
@@ -665,10 +695,11 @@ fn fmt_item_boundary_blanks(prev_top: i32, next_kind: i32) -> i32 {
     return 0;
 }
 
-// The item kind starting at `idx` (`pub` skipped), or -1.
+// The item kind starting at `idx` (`pub`/`unsafe` prefixes
+// skipped, in any combination), or -1.
 fn fmt_item_kind_at(r: &LexResult, idx: i32, ntok: i32) -> i32 {
     let mut j = idx;
-    if j < ntok && r.kinds[j] == 30 {
+    while j < ntok && (r.kinds[j] == 30 || r.kinds[j] == 29) {
         j += 1;
         while j < ntok && fmt_is_comment(r.kinds[j]) {
             j += 1;
@@ -1422,7 +1453,7 @@ fn fmt_frame_push(a: &mut Vec<i32>, b: &mut Vec<i32>, c: &mut Vec<i32>, sp: i32,
 // `impl`, end at `=`, `;`, `=>` and `in`, and do not span
 // blocks. Type parameters (`fn f<T>`, `struct S<T>`,
 // `enum E<T>`) are generic by position.
-fn fmt_compute_angle_generic(r: &LexResult, grp_kind: &Vec<i32>, angle_generic: &mut Vec<i32>, bracket_type: &mut Vec<i32>) {
+fn fmt_compute_angle_generic(r: &LexResult, grp_kind: &Vec<i32>, angle_generic: &mut Vec<i32>, bracket_type: &mut Vec<i32>, angle_depth: &mut Vec<i32>) {
     let n = r.kinds.len();
     let mut st_in: Vec<i32> = Vec::new();
     st_in.push(0);
@@ -1435,6 +1466,12 @@ fn fmt_compute_angle_generic(r: &LexResult, grp_kind: &Vec<i32>, angle_generic: 
     while i < n {
         let code = r.kinds[i];
         let top = sp - 1;
+        // The frame's angle depth BEFORE this token's own
+        // effect: a comma inside a generic argument list
+        // (`HashMap<String, Vec<i32>>`) sits deeper than the
+        // comma of the enclosing parameter list, so the
+        // renderer must not break the enclosing list there.
+        angle_depth[i] = st_angle[top];
         if code == 73 {
             let inh = st_in[top];
             sp = fmt_frame_push(&mut st_in, &mut st_angle, &mut st_brace, sp, inh, 0, -1);
@@ -1621,7 +1658,7 @@ fn fmt_build_line_starts(src: &str) -> Vec<i32> {
 // excluding the trailing Eof. `lines` starts as one empty
 // element (the current line); `stack` holds open group
 // openers, `sp` its depth.
-fn fmt_run(src: &str, r: &LexResult, line_starts: &Vec<i32>, end_line: &Vec<i32>, grp_closer: &Vec<i32>, grp_kind: &Vec<i32>, grp_broken: &mut Vec<i32>, unary: &Vec<i32>, angle_generic: &Vec<i32>, bracket_type: &Vec<i32>, opener_of: &Vec<i32>, oneline: &Vec<String>, oneline_has: &Vec<i32>, trailing: &mut Vec<i32>) -> String {
+fn fmt_run(src: &str, r: &LexResult, line_starts: &Vec<i32>, end_line: &Vec<i32>, grp_closer: &Vec<i32>, grp_kind: &Vec<i32>, grp_broken: &mut Vec<i32>, unary: &Vec<i32>, angle_generic: &Vec<i32>, bracket_type: &Vec<i32>, opener_of: &Vec<i32>, oneline: &Vec<String>, oneline_has: &Vec<i32>, trailing: &mut Vec<i32>, angle_depth: &Vec<i32>) -> String {
     let ntok = r.kinds.len() - 1;
     let mut lines: Vec<String> = Vec::new();
     lines.push(String::from(""));
@@ -1879,7 +1916,7 @@ fn fmt_run(src: &str, r: &LexResult, line_starts: &Vec<i32>, end_line: &Vec<i32>
             prev_idx = i;
             if sp > 0 {
                 let open = stack[sp - 1];
-                if grp_broken[open] == 1 {
+                if grp_broken[open] == 1 && angle_depth[i] == angle_depth[open] {
                     let tk = grp_kind[open];
                     if tk == 0 || tk == 1 || tk == 3 || tk == 4 || tk == 5 || tk == 8 {
                         fmt_newline_deferred(&mut lines, r, end_line, &*grp_broken, &stack, sp, prev_idx, prev_top, i + 1, ntok);
@@ -1969,6 +2006,7 @@ pub fn fmt_format_source(src: &str, file: &str) -> FmtResult {
     let mut unary: Vec<i32> = Vec::new();
     let mut angle_generic: Vec<i32> = Vec::new();
     let mut bracket_type: Vec<i32> = Vec::new();
+    let mut angle_depth: Vec<i32> = Vec::new();
     let mut oneline: Vec<String> = Vec::new();
     let mut oneline_has: Vec<i32> = Vec::new();
     let mut trailing: Vec<i32> = Vec::new();
@@ -1983,6 +2021,7 @@ pub fn fmt_format_source(src: &str, file: &str) -> FmtResult {
         unary.push(0);
         angle_generic.push(0);
         bracket_type.push(0);
+        angle_depth.push(0);
         oneline.push(String::from(""));
         oneline_has.push(0);
         trailing.push(0);
@@ -1991,9 +2030,9 @@ pub fn fmt_format_source(src: &str, file: &str) -> FmtResult {
     fmt_match_brackets(&r, &mut grp_closer, &mut grp_kind, &mut opener_of, &mut parent_of);
     fmt_classify_braces(&r, &grp_closer, &mut grp_kind);
     fmt_compute_unary(&r, &mut unary);
-    fmt_compute_angle_generic(&r, &grp_kind, &mut angle_generic, &mut bracket_type);
+    fmt_compute_angle_generic(&r, &grp_kind, &mut angle_generic, &mut bracket_type, &mut angle_depth);
     fmt_compute_broken(&r, src, &line_starts, &grp_closer, &grp_kind, &mut grp_broken, &parent_of, &mut child_broken_count, &angle_generic, &bracket_type, &unary, &opener_of, &mut oneline, &mut oneline_has, &mut trailing);
-    let text = fmt_run(src, &r, &line_starts, &end_line, &grp_closer, &grp_kind, &mut grp_broken, &unary, &angle_generic, &bracket_type, &opener_of, &oneline, &oneline_has, &mut trailing);
+    let text = fmt_run(src, &r, &line_starts, &end_line, &grp_closer, &grp_kind, &mut grp_broken, &unary, &angle_generic, &bracket_type, &opener_of, &oneline, &oneline_has, &mut trailing, &angle_depth);
     return FmtResult { ok: true, text: text, err_message: String::from(""), err_line: 0, err_col: 0 };
 }
 
@@ -2013,10 +2052,27 @@ fn fmt_diff_range(start: i32, len: i32) -> String {
 // the compiler spawns no external tools. A hunk's count of 1
 // is written without `,1`, as `diff -u` does.
 pub fn fmt_unified_diff(path: &str, old: &str, new: &str) -> String {
-    let old_lines = old.lines();
-    let new_lines = new.lines();
+    let mut old_lines = old.lines();
+    let mut new_lines = new.lines();
     let old_len = old_lines.len();
     let new_len = new_lines.len();
+    // A final line without a trailing newline is marked with a
+    // NUL sentinel: without it, `old` and `new` differing only
+    // in the trailing newline would have identical line vecs
+    // and the diff would come out empty while exiting 1. The
+    // sentinel is stripped when the line is printed, and the
+    // `\ No newline at end of file` marker is emitted instead.
+    let nul: char = 0 as char;
+    if old_len > 0 && !old.ends_with("\n") {
+        let mut last = format!("{}", old_lines[old_len - 1]);
+        last.push(nul);
+        old_lines[old_len - 1] = last;
+    }
+    if new_len > 0 && !new.ends_with("\n") {
+        let mut last = format!("{}", new_lines[new_len - 1]);
+        last.push(nul);
+        new_lines[new_len - 1] = last;
+    }
     // Common prefix and suffix — the changed middle is usually
     // small, so the LCS table stays small.
     let mut prefix = 0;
@@ -2231,21 +2287,35 @@ pub fn fmt_unified_diff(path: &str, old: &str, new: &str) -> String {
         out.push_str(" @@\n");
         let mut t3 = hs;
         while t3 < he {
+            let mut prefix = " ";
+            let mut raw = String::from("");
             if ops_op[t3] == 0 {
-                out.push_str(" ");
-                let l = format!("{}", old_lines[ops_oi[t3]]);
-                out.push_str(&l);
-                out.push_str("\n");
+                raw = format!("{}", old_lines[ops_oi[t3]]);
             } else if ops_op[t3] == 1 {
-                out.push_str("-");
-                let l = format!("{}", old_lines[ops_oi[t3]]);
-                out.push_str(&l);
-                out.push_str("\n");
+                prefix = "-";
+                raw = format!("{}", old_lines[ops_oi[t3]]);
             } else {
-                out.push_str("+");
-                let l = format!("{}", new_lines[ops_ni[t3]]);
-                out.push_str(&l);
-                out.push_str("\n");
+                prefix = "+";
+                raw = format!("{}", new_lines[ops_ni[t3]]);
+            }
+            out.push_str(prefix);
+            // A trailing NUL sentinel marks a final line without
+            // a newline: print the line without it, then the
+            // `\ No newline at end of file` marker.
+            let mut has_nonl = false;
+            if raw.len() > 0 && raw[raw.len() - 1] == nul {
+                has_nonl = true;
+            }
+            let mut ci = 0;
+            while ci < raw.len() {
+                if !(has_nonl && ci == raw.len() - 1) {
+                    out.push(raw[ci]);
+                }
+                ci += 1;
+            }
+            out.push_str("\n");
+            if has_nonl {
+                out.push_str("\\ No newline at end of file\n");
             }
             t3 += 1;
         }

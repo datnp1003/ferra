@@ -14,8 +14,13 @@ use std::path::Path;
 pub struct LockEntry {
     pub name: String,
     pub version: Version,
-    /// Full `source` value, e.g. `path+../text-utils`.
+    /// Full `source` value, e.g. `path+../text-utils`,
+    /// `registry+shout@0.2.0`, `git+https://…@v0.3.0`.
     pub source: String,
+    /// v3.4: the §4 checksum of the resolved tree, for registry
+    /// and git dependencies (`None` for path dependencies, and
+    /// for lockfiles written before v3.4).
+    pub checksum: Option<String>,
 }
 
 /// Render the lockfile text for a resolved graph (§4.4 exact
@@ -36,6 +41,10 @@ pub fn lockfile_text(graph: &ResolvedGraph) -> String {
         out.push_str(&format!("name = \"{}\"\n", p.name));
         out.push_str(&format!("version = \"{}\"\n", p.version));
         out.push_str(&format!("source = \"{}\"\n", p.source));
+        // v3.4: registry/git packages record their checksum.
+        if let Some(checksum) = &p.checksum {
+            out.push_str(&format!("checksum = \"{checksum}\"\n"));
+        }
     }
     out
 }
@@ -80,6 +89,7 @@ pub fn read_lockfile(path: &Path) -> Result<Vec<LockEntry>, String> {
                 name: String::new(),
                 version: Version::new(0, 0, 0),
                 source: String::new(),
+                checksum: None,
             });
             continue;
         }
@@ -124,6 +134,8 @@ pub fn read_lockfile(path: &Path) -> Result<Vec<LockEntry>, String> {
                 })?
             }
             "source" => entry.source = s.to_string(),
+            // v3.4: optional checksum (registry/git packages).
+            "checksum" => entry.checksum = Some(s.to_string()),
             _ => {
                 return Err(format!(
                     "error: invalid ferra.lock at {}:{line_no}: unknown key '{key}'",
@@ -175,6 +187,15 @@ pub fn verify_locked(graph: &ResolvedGraph, lockfile_path: &Path) -> Result<(), 
                 return Err(format!(
                     "error: ferra.lock is out of date: '{}' source in the lockfile is '{}' but resolves to '{}'; run `ferra build` to update it",
                     pkg.name, e.source, pkg.source
+                ));
+            }
+            // v3.4: a checksum recorded in both places must match.
+            Some(e) if e.checksum.is_some() && pkg.checksum.is_some() && e.checksum != pkg.checksum => {
+                return Err(format!(
+                    "error: ferra.lock is out of date: '{}' checksum in the lockfile is '{}' but resolves to '{}'; run `ferra build` to update it",
+                    pkg.name,
+                    e.checksum.as_deref().unwrap_or(""),
+                    pkg.checksum.as_deref().unwrap_or("")
                 ));
             }
             _ => {}

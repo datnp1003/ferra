@@ -123,6 +123,16 @@ pub enum IrTy {
     /// pointer to the channel box. `Move`, never cloned; dropping
     /// it sets the box's `closed` flag (`DropKind::Receiver`).
     Receiver(Box<IrTy>),
+    /// v3.2: an `AtomicBool` — a single 64-bit slot holding a
+    /// pointer to a heap box `[value:8]` (0/1). `Copy` like a
+    /// `Mutex` handle; dropping it never frees the box.
+    AtomicBool,
+    /// v3.2: an `AtomicI32` — like `AtomicBool`, holding an `i32`.
+    AtomicI32,
+    /// v3.2: an `AtomicUsize` — like `AtomicBool`, holding an
+    /// `i64` (Ferra has no `usize` type; this is the 64-bit
+    /// atomic slot).
+    AtomicUsize,
     /// `std::net` (docs/design/NET.md §1.3): a `TcpListener` — a single
     /// 64-bit slot holding a pointer to a heap box `[fd:8]`.
     /// `Move`; dropping it closes the listen fd
@@ -136,6 +146,24 @@ pub enum IrTy {
     /// 64-bit slot holding a pointer to a heap box `[fd:8]`.
     /// `Move`; dropping it closes the fd (`DropKind::NetSocket`).
     UdpSocket,
+    /// v4.0: a `Condvar` — a single 64-bit slot holding a pointer
+    /// to a heap box `[seq:8]` (the futex generation counter,
+    /// docs/design/V4.0.md §6/§8.4). `Copy` like a `Mutex` handle;
+    /// dropping it never frees the box.
+    Condvar,
+    /// v4.0: a `dyn Trait` trait object — a single 64-bit slot
+    /// holding a pointer to a heap box `[vtable:8][data:8]`
+    /// (docs/design/V4.0.md §2/§8.2). The string is the trait's
+    /// name. `Move`, never `Send` (v4.0), dropped via the vtable's
+    /// drop slot (`DropKind::Dyn`).
+    Dyn(String),
+    /// v4.0: a `Future<T>` — a single 64-bit slot holding a
+    /// pointer to a thread-handle box (the `JoinHandle` layout:
+    /// `[child_tid:8][stack_ptr:8][result:8]`), produced by calling
+    /// an `async fn` (docs/design/V4.0.md §1/§8.1). `Move`;
+    /// dropping it without awaiting detaches the task (the
+    /// `JoinHandle` drop rule).
+    Future(Box<IrTy>),
     Unit,
     /// Heap box `[tag:8][payload:8]` (Phase 7): `None` = tag 0,
     /// `Some` = tag 1. The payload slot is unused for `None`.
@@ -192,11 +220,17 @@ impl fmt::Display for IrTy {
             IrTy::Mutex(inner) => write!(f, "Mutex<{inner}>"),
             IrTy::Guard(inner) => write!(f, "MutexGuard<{inner}>"),
             IrTy::Handle(inner) => write!(f, "JoinHandle<{inner}>"),
+            IrTy::Dyn(name) => write!(f, "dyn {name}"),
+            IrTy::Future(inner) => write!(f, "Future<{inner}>"),
             IrTy::Sender(inner) => write!(f, "Sender<{inner}>"),
             IrTy::Receiver(inner) => write!(f, "Receiver<{inner}>"),
+            IrTy::AtomicBool => write!(f, "AtomicBool"),
+            IrTy::AtomicI32 => write!(f, "AtomicI32"),
+            IrTy::AtomicUsize => write!(f, "AtomicUsize"),
             IrTy::TcpListener => write!(f, "TcpListener"),
             IrTy::TcpStream => write!(f, "TcpStream"),
             IrTy::UdpSocket => write!(f, "UdpSocket"),
+            IrTy::Condvar => write!(f, "Condvar"),
             IrTy::Unit => write!(f, "()"),
             IrTy::Option(inner) => write!(f, "Option<{inner}>"),
             IrTy::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
@@ -416,6 +450,12 @@ pub enum DropKind {
     /// (`ferra_net_close`, null-safe; the box itself is never
     /// freed, like a `Mutex` box).
     NetSocket,
+    /// v4.0: a `dyn Trait` trait object: call the drop function in
+    /// the vtable's first slot with the data pointer (`box + 8`),
+    /// then free the `[vtable, data]` box (`DropKind::Dyn` —
+    /// implemented by the emitters, which know the vtable layout).
+    /// Null-safe, like the other handle drops.
+    Dyn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -478,6 +518,15 @@ pub enum IrInstr {
     /// `std::thread::spawn` passes a thread function's address to
     /// the `clone` trampoline).
     FnAddr { dest: Temp, name: String },
+    /// v4.0: dest = address of the vtable for the (`trait_name`,
+    /// `concrete`) pair — the `__vtable_{Trait}_{mangle}` symbol
+    /// the emitters emit from `IrProgram::dyn_vtables` (§8.2).
+    /// Used by `coerce_to_dyn` when boxing a value as `dyn Trait`.
+    VTableAddr {
+        dest: Temp,
+        trait_name: String,
+        concrete: Type,
+    },
     /// dest = heap copy of the `&str`/`String` in src: malloc the
     /// length-prefixed buffer and copy the bytes (Phase 5a).
     StrFrom { dest: Temp, src: Temp },
@@ -595,6 +644,16 @@ pub enum IrInstr {
         name: String,
         args: Vec<Temp>,
     },
+    /// v4.0: an indirect call through a function pointer held in
+    /// a temp — `dest = (*fn_ptr)(args)`. Used for `dyn Trait`
+    /// method dispatch: the pointer is loaded out of the vtable
+    /// (see `try_lower_dyn_call`). The emitters lower it as an
+    /// indirect call (`call *%reg` / `blr`).
+    DynCall {
+        dest: Option<Temp>,
+        fn_ptr: Temp,
+        args: Vec<Temp>,
+    },
     /// Print one formatted value (`{}`) to stdout (fd 1) or stderr (fd 2).
     Print {
         kind: PrintKind,
@@ -694,6 +753,17 @@ impl fmt::Display for IrInstr {
             IrInstr::FnAddr { dest, name } => {
                 write!(f, "t{dest} = fnaddr {name}")
             }
+            IrInstr::VTableAddr {
+                dest,
+                trait_name,
+                concrete,
+            } => {
+                write!(
+                    f,
+                    "t{dest} = vtable {trait_name} for {}",
+                    crate::ast::type_mangle(concrete)
+                )
+            }
             IrInstr::StrFrom { dest, src } => {
                 write!(f, "t{dest} = String::from(t{src})")
             }
@@ -770,6 +840,7 @@ impl fmt::Display for IrInstr {
                     DropKind::Sender => "Sender",
                     DropKind::Receiver => "Receiver",
                     DropKind::NetSocket => "NetSocket",
+                    DropKind::Dyn => "dyn",
                 };
                 write!(f, "drop[{k}] t{src}")
             }
@@ -778,6 +849,19 @@ impl fmt::Display for IrInstr {
                 match dest {
                     Some(d) => write!(f, "t{d} = call {name}({})", a.join(", ")),
                     None => write!(f, "call {name}({})", a.join(", ")),
+                }
+            }
+            IrInstr::DynCall {
+                dest,
+                fn_ptr,
+                args,
+            } => {
+                let a: Vec<String> = args.iter().map(|t| format!("t{t}")).collect();
+                match dest {
+                    Some(d) => {
+                        write!(f, "t{d} = call *t{fn_ptr}({})", a.join(", "))
+                    }
+                    None => write!(f, "call *t{fn_ptr}({})", a.join(", ")),
                 }
             }
             IrInstr::Print { kind, src, stderr } => {
@@ -951,6 +1035,18 @@ impl fmt::Display for IrFn {
 pub struct IrProgram {
     pub fns: Vec<IrFn>,
     pub strings: Vec<StrLit>,
+    /// v4.0: the vtables to emit, one per (trait, concrete type)
+    /// pair actually used as a `dyn` value: (trait name, concrete
+    /// type, receiver kind, function names in vtable order — the
+    /// drop function first, then the trait's methods in
+    /// declaration order). The vtable symbol is
+    /// `__vtable_{Trait}_{mangle}` (§8.2). The receiver kind is
+    /// the word at vtable slot 0: 0 means a dyn call passes the
+    /// address of the data slot (`box + 8`) as the `&self` /
+    /// `&mut self` receiver; 1 means it passes the loaded data
+    /// value — the `String` case only, whose `&String` IS the
+    /// buffer pointer itself (see `lower_ref`).
+    pub dyn_vtables: Vec<(String, Type, i64, Vec<String>)>,
 }
 
 impl fmt::Display for IrProgram {
@@ -1100,6 +1196,15 @@ pub fn lower_with_opts(
     let mut builder = FnLower::new_opts(HashMap::new(), opts.freestanding);
     builder.collect_type_defs(prog);
     builder.collect_traits(prog);
+    // v4.0: `async fn` declarations and the type checker's
+    // `impl Trait` resolutions travel with the program (see
+    // `Program::async_fns` / `Program::impl_trait_concrete`).
+    builder.async_fns = prog
+        .async_fns
+        .iter()
+        .map(|a| (a.name.clone(), a.clone()))
+        .collect();
+    builder.impl_trait_concrete = prog.impl_trait_concrete.clone();
     // Function signatures first (needed for calls). Generic
     // functions get no signature here: each call site instantiates
     // one concrete copy (see `lower_generic_call`).
@@ -1122,7 +1227,27 @@ pub fn lower_with_opts(
                     .map_err(|m| IrError::new(m, f.line, f.col))?;
                 params.push((p.name.clone(), ty));
             }
+            // v4.0: an `impl Trait` return type resolves to the
+            // concrete type the type checker recorded for this
+            // function (the callers see only the trait, but
+            // codegen uses the concrete type — §8.5).
             let ret = match &f.ret {
+                Some(Type::ImplTrait(tr)) => {
+                    match prog.impl_trait_concrete.get(&f.name) {
+                        Some(concrete) => resolve_ty(concrete, &mut builder.tables)
+                            .map_err(|m| IrError::new(m, f.line, f.col))?,
+                        None => {
+                            return Err(IrError::new(
+                                format!(
+                                    "internal error: `fn {}` returns `impl {tr}` but the type checker recorded no concrete type for it",
+                                    f.name
+                                ),
+                                f.line,
+                                f.col,
+                            ));
+                        }
+                    }
+                }
                 Some(t) => resolve_ty(t, &mut builder.tables)
                     .map_err(|m| IrError::new(m, f.line, f.col))?,
                 None => IrTy::Unit,
@@ -1230,9 +1355,79 @@ pub fn lower_with_opts(
         })?;
         fns.push(ir_fn);
     }
+    // v4.0: synthesize the trampolines for the `async fn`s that
+    // were actually called, the `std::future::sleep` body if it
+    // was used, and one `__dyn_drop_*` function per concrete
+    // type used as a `dyn` value. These are synthesized here —
+    // after all user code is lowered — because the sets they
+    // depend on are only complete once lowering has finished.
+    // (Sorted for a deterministic `IrProgram`.)
+    let mut called_async: Vec<String> =
+        builder.called_async.iter().cloned().collect();
+    called_async.sort();
+    for name in &called_async {
+        let tramp = builder.synth_async_tramp(name).map_err(|m| {
+            IrError::new(m, builder.cur_line, builder.cur_col)
+        })?;
+        fns.push(tramp);
+    }
+    if builder.used_future_sleep {
+        let sleep_body = builder.synth_future_sleep_body();
+        fns.push(sleep_body);
+        let tramp = builder.synth_future_sleep_tramp().map_err(|m| {
+            IrError::new(m, builder.cur_line, builder.cur_col)
+        })?;
+        fns.push(tramp);
+    }
+    let mut dyn_concrete: Vec<Type> = Vec::new();
+    for (_, t) in &builder.dyn_vtables {
+        let m = crate::ast::type_mangle(t);
+        if !dyn_concrete
+            .iter()
+            .any(|c| crate::ast::type_mangle(c) == m)
+        {
+            dyn_concrete.push(t.clone());
+        }
+    }
+    dyn_concrete.sort_by_key(|t| crate::ast::type_mangle(t));
+    for concrete in &dyn_concrete {
+        let drop_fn = builder.synth_dyn_drop(concrete).map_err(|m| {
+            IrError::new(m, builder.cur_line, builder.cur_col)
+        })?;
+        fns.push(drop_fn);
+    }
+    // v4.0: the vtable list for the emitters — one entry per
+    // (trait, concrete type) pair recorded during lowering. The
+    // function list is the drop function first, then the trait's
+    // methods in declaration order (§8.2); the receiver kind is
+    // 1 for `String` (its `&self` is the loaded data value)
+    // and 0 otherwise (the receiver is `box + 8`).
+    let mut dyn_vtables: Vec<(String, Type, i64, Vec<String>)> = Vec::new();
+    let mut pairs: Vec<(String, Type)> = builder.dyn_vtables.clone();
+    pairs.sort_by_key(|(tr, t)| {
+        (tr.clone(), crate::ast::type_mangle(t))
+    });
+    for (tr, concrete) in pairs {
+        let mangle = crate::ast::type_mangle(&concrete);
+        let kind: i64 = match &concrete {
+            Type::Named(n, args) if n == "String" && args.is_empty() => 1,
+            _ => 0,
+        };
+        let mut fns_names =
+            vec![format!("__dyn_drop_{mangle}")];
+        let methods = builder.traits.get(&tr).cloned().unwrap_or_default();
+        for m in &methods {
+            fns_names.push(format!(
+                "__trait_{tr}_{mangle}_{}",
+                m.name
+            ));
+        }
+        dyn_vtables.push((tr, concrete, kind, fns_names));
+    }
     Ok(IrProgram {
         fns,
         strings: builder.strings,
+        dyn_vtables,
     })
 }
 
@@ -1428,6 +1623,18 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                     )),
                 }
             }
+            // v4.0: `Condvar` — a heap box `[seq:8]` (the futex
+            // generation counter, §6/§8.4). The `std::sync::`
+            // path normalises to the bare name (the socket
+            // precedent above).
+            "Condvar" | "std::sync::Condvar" => {
+                if !args.is_empty() {
+                    return err(format!(
+                        "type `{name}` does not take generic arguments"
+                    ));
+                }
+                Ok(IrTy::Condvar)
+            }
             // v1.2: `JoinHandle<T>` — a heap box
             // `[child_tid:8][stack_ptr:8][result:8]`; `T` must fit
             // in one 64-bit slot.
@@ -1446,6 +1653,26 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                         ))
                     }
                     _ => Ok(IrTy::Handle(Box::new(inner))),
+                }
+            }
+            // v4.0: `Future<T>` — the same heap box as a
+            // `JoinHandle<T>` (docs/design/V4.0.md §8.1); `T`
+            // must fit in one 64-bit slot.
+            "Future" => {
+                if args.len() != 1 {
+                    return err(format!(
+                        "type `Future` takes 1 type argument, got {}",
+                        args.len()
+                    ));
+                }
+                let inner = resolve_ty(&args[0], tables)?;
+                match inner {
+                    IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Array(_, _) => {
+                        err(format!(
+                            "type `Future<{inner}>` is {NOT_SUPPORTED} (only single-slot values can be an async result)"
+                        ))
+                    }
+                    _ => Ok(IrTy::Future(Box::new(inner))),
                 }
             }
             // v1.3: `Sender<T>` / `Receiver<T>` — a channel box
@@ -1474,6 +1701,27 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                             Ok(IrTy::Receiver(Box::new(inner)))
                         }
                     }
+                }
+            }
+            // v3.2: `AtomicBool` / `AtomicI32` / `AtomicUsize`
+            // (docs/design/V3.2.md §1) — concrete types, no type
+            // arguments. The `std::sync::atomic::` path is accepted
+            // in type position too, and normalises to the bare
+            // name (the `std::net` precedent above).
+            "AtomicBool" | "AtomicI32" | "AtomicUsize"
+            | "std::sync::atomic::AtomicBool"
+            | "std::sync::atomic::AtomicI32"
+            | "std::sync::atomic::AtomicUsize" => {
+                if !args.is_empty() {
+                    return err(format!(
+                        "type `{name}` takes 0 type arguments, got {}",
+                        args.len()
+                    ));
+                }
+                match name.rsplit("::").next().unwrap_or(name) {
+                    "AtomicBool" => Ok(IrTy::AtomicBool),
+                    "AtomicI32" => Ok(IrTy::AtomicI32),
+                    _ => Ok(IrTy::AtomicUsize),
                 }
             }
             // `std::net` (docs/design/NET.md §1.3): the socket handles — a
@@ -1689,6 +1937,17 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
             }
             Ok(IrTy::Tuple(elems))
         }
+        // v4.0: `dyn Trait` lowers to the trait-object IR type
+        // (docs/design/V4.0.md §8.2). The type checker has already
+        // validated object safety and the coercion.
+        Type::Dyn(name) => Ok(IrTy::Dyn(name.clone())),
+        // v4.0: `impl Trait` must have been resolved to its
+        // concrete type by the type checker (see
+        // `Program::impl_trait_concrete`); reaching `resolve_ty`
+        // with one means a caller bypassed the checker.
+        Type::ImplTrait(name) => err(format!(
+            "internal error: `impl {name}` reached codegen unresolved; the type checker must resolve it to its concrete type"
+        )),
     }
 }
 
@@ -1884,6 +2143,11 @@ fn ir_ty_to_ast(ty: &IrTy) -> Type {
         IrTy::Handle(inner) => {
             Type::Named("JoinHandle".to_string(), vec![ir_ty_to_ast(inner)])
         }
+        // v4.0: `dyn Trait` / `Future<T>` round-trip by name.
+        IrTy::Dyn(name) => Type::Dyn(name.clone()),
+        IrTy::Future(inner) => {
+            Type::Named("Future".to_string(), vec![ir_ty_to_ast(inner)])
+        }
         IrTy::Sender(inner) => {
             Type::Named("Sender".to_string(), vec![ir_ty_to_ast(inner)])
         }
@@ -1893,6 +2157,10 @@ fn ir_ty_to_ast(ty: &IrTy) -> Type {
         IrTy::TcpListener => Type::Named("TcpListener".to_string(), vec![]),
         IrTy::TcpStream => Type::Named("TcpStream".to_string(), vec![]),
         IrTy::UdpSocket => Type::Named("UdpSocket".to_string(), vec![]),
+        IrTy::Condvar => Type::Named("Condvar".to_string(), vec![]),
+        IrTy::AtomicBool => Type::Named("AtomicBool".to_string(), vec![]),
+        IrTy::AtomicI32 => Type::Named("AtomicI32".to_string(), vec![]),
+        IrTy::AtomicUsize => Type::Named("AtomicUsize".to_string(), vec![]),
         IrTy::Slice(inner) => Type::Ref {
             mutable: false,
             inner: Box::new(Type::Slice(Box::new(ir_ty_to_ast(inner)))),
@@ -2011,6 +2279,11 @@ fn subst_ast_ty(ty: &Type, subst: &HashMap<String, Type>) -> Type {
             Type::Tuple(tys.iter().map(|t| subst_ast_ty(t, subst)).collect())
         }
         Type::Unit => Type::Unit,
+        // v4.0: `dyn Trait` / `impl Trait` never mention a type
+        // parameter (a projection `T::Item` is a `Named("T::Item")`
+        // and is substituted by the first arm, via a `subst` entry
+        // keyed `"T::Item"` — see `lower_generic_call`).
+        Type::Dyn(_) | Type::ImplTrait(_) => ty.clone(),
     }
 }
 
@@ -2021,6 +2294,7 @@ fn subst_ast_ty(ty: &Type, subst: &HashMap<String, Type>) -> Type {
 fn subst_in_fn(f: &FnItem, subst: &HashMap<String, Type>) -> FnItem {
     let mut out = FnItem {
         is_unsafe: f.is_unsafe,
+        is_async: f.is_async,
         name: f.name.clone(),
         type_params: Vec::new(),
         params: f
@@ -2156,6 +2430,7 @@ fn subst_in_expr(e: &mut Expr, subst: &HashMap<String, Type>) {
             subst_in_expr(expr, subst);
         }
         Expr::Try(expr) => subst_in_expr(expr, subst),
+        Expr::Await(expr) => subst_in_expr(expr, subst),
         Expr::Range { start, end, .. } => {
             subst_in_expr(start, subst);
             subst_in_expr(end, subst);
@@ -2264,6 +2539,30 @@ struct FnLower {
     /// Names already queued, so a recursive generic call does not
     /// queue its own copy forever.
     mono_seen: HashSet<String>,
+    /// v4.0: `async fn` declarations, by name — the lowering of a
+    /// call to one spawns its trampoline (`__async_tramp_{name}`)
+    /// and returns a `Future<R>` (see `lower_async_call`).
+    async_fns: HashMap<String, AsyncFn>,
+    /// v4.0: the concrete type each `impl Trait`-returning
+    /// function returns (from `Program::impl_trait_concrete`,
+    /// computed by the type checker) — used to resolve `impl
+    /// Trait` return types in `sigs` and in monomorphized
+    /// generic calls.
+    impl_trait_concrete: HashMap<String, Type>,
+    /// v4.0: (trait, concrete type) pairs actually coerced to a
+    /// `dyn` value while lowering — drives the vtable list and
+    /// the synthesized `__dyn_drop_*` functions in `lower()`.
+    /// A `Vec`, not a set: `ast::Type` has no `Hash`/`Eq`
+    /// (see `coerce_to_dyn` for the dedup).
+    dyn_vtables: Vec<(String, Type)>,
+    /// v4.0: `async fn` names actually called while lowering —
+    /// only those get a synthesized trampoline in `lower()`.
+    called_async: HashSet<String>,
+    /// v4.0: set when `std::future::sleep` is lowered — only then
+    /// does `lower()` synthesize `__ferra_future_sleep_body`
+    /// (a program that never sleeps must carry no sleep call, so
+    /// the macOS ARM64 emitter keeps accepting it).
+    used_future_sleep: bool,
     // Per-function state, reset by lower_fn.
     temps: u32,
     labels: u32,
@@ -2318,6 +2617,11 @@ impl FnLower {
             trait_impls: Vec::new(),
             mono_queue: Vec::new(),
             mono_seen: HashSet::new(),
+            async_fns: HashMap::new(),
+            impl_trait_concrete: HashMap::new(),
+            dyn_vtables: Vec::new(),
+            called_async: HashSet::new(),
+            used_future_sleep: false,
             temps: 0,
             labels: 0,
             instrs: Vec::new(),
@@ -2552,7 +2856,10 @@ impl FnLower {
             | IrTy::Sender(_) | IrTy::Receiver(_)
             // `std::net`: a live socket handle local must be
             // dropped at scope end (close the fd).
-            | IrTy::TcpListener | IrTy::TcpStream | IrTy::UdpSocket => true,
+            | IrTy::TcpListener | IrTy::TcpStream | IrTy::UdpSocket
+            // v4.0: a live `dyn Trait` local must be dropped at
+            // scope end (vtable drop + free the box).
+            | IrTy::Dyn(_) => true,
             IrTy::Struct { fields, .. } => fields.iter().any(Self::is_heap_ty),
             IrTy::Tuple(elems) => elems.iter().any(Self::is_heap_ty),
             IrTy::Array(elem, _) => Self::is_heap_ty(elem),
@@ -2574,6 +2881,8 @@ impl FnLower {
             IrTy::Slice(_) => DropKind::Slice,
             IrTy::Option(_) | IrTy::Result(_, _) => DropKind::Enum,
             IrTy::Enum { .. } => DropKind::Enum,
+            // v4.0: a trait object drops via its vtable.
+            IrTy::Dyn(_) => DropKind::Dyn,
             _ => unreachable!("drop_kind called on a non-heap type"),
         }
     }
@@ -2702,6 +3011,17 @@ impl FnLower {
                 self.emit(IrInstr::Drop {
                     src,
                     kind: DropKind::NetSocket,
+                });
+            }
+            // v4.0: dropping a trait object calls the drop
+            // function in its vtable with the data pointer,
+            // then frees the `[vtable, data]` box. The emitter
+            // implements `DropKind::Dyn` (null-safe, like the
+            // other handle drops).
+            IrTy::Dyn(_) => {
+                self.emit(IrInstr::Drop {
+                    src,
+                    kind: DropKind::Dyn,
                 });
             }
             _ => {
@@ -3061,6 +3381,9 @@ impl FnLower {
                 } else {
                     (t, ty)
                 };
+                // v4.0: a concrete tail value where the function's
+                // return type is `dyn Trait` — box it (§8.2).
+                let (t, ty) = self.maybe_coerce_to_dyn(t, ty, &sig.ret)?;
                 // The tail value moves out to the caller: drop every
                 // other owned value, but not the returned temp itself.
                 self.drop_scopes_above(0, Some(t));
@@ -3095,6 +3418,295 @@ impl FnLower {
             instrs: std::mem::take(&mut self.instrs),
             ntemps: self.temps,
         })
+    }
+
+    // ---------- v4.0: synthesized functions ----------
+    //
+    // The async trampolines, the `std::future::sleep` body and the
+    // `dyn` drop functions have no Ferra source — they are built
+    // directly as IR here, after all user code is lowered (see
+    // `lower_with_opts`).
+
+    /// Reset the per-function lowering state the way `lower_fn`
+    /// does, for a synthesized function with the given return
+    /// type. `labels` is not reset (ids stay unique program-wide).
+    fn synth_begin(&mut self, ret: IrTy) {
+        self.temps = 0;
+        self.instrs = Vec::new();
+        self.scopes = vec![HashMap::new()];
+        self.loops = Vec::new();
+        self.cur_ret = ret;
+        self.cur_ret_ptr = None;
+        self.expected = None;
+    }
+
+    /// v4.0: the trampoline for the `async fn` named `name`
+    /// (docs/design/V4.0.md §8.1.1): `__async_tramp_{name}(box)`
+    /// loads each argument out of the heap box the call site
+    /// allocated (`[arg0:8][arg1:8]...`), frees the box, and calls
+    /// the body `__async_body_{name}`. The trampoline is the thread
+    /// function `ferra_thread_spawn` runs, so its own return value
+    /// is the task's result (stored in the handle box by the
+    /// spawn machinery).
+    fn synth_async_tramp(&mut self, name: &str) -> Result<IrFn, String> {
+        let body_name = format!("__async_body_{name}");
+        self.synth_async_tramp_for(&body_name, &format!("__async_tramp_{name}"))
+    }
+
+    /// v4.0: the trampoline for `std::future::sleep` — the body is
+    /// the synthesized `__ferra_future_sleep_body`.
+    fn synth_future_sleep_tramp(&mut self) -> Result<IrFn, String> {
+        self.synth_async_tramp_for(
+            "__ferra_future_sleep_body",
+            "__async_tramp_future_sleep",
+        )
+    }
+
+    /// v4.0: the shared trampoline shape, for the body function
+    /// named `body_name` (its signature is looked up in
+    /// `self.sigs`): one `i64` box-pointer parameter, one
+    /// `LoadOff` per body parameter, a `ferra_free` of the box,
+    /// then a call to the body with the loaded arguments.
+    fn synth_async_tramp_for(
+        &mut self,
+        body_name: &str,
+        tramp_name: &str,
+    ) -> Result<IrFn, String> {
+        let sig = self.sigs.get(body_name).cloned().ok_or_else(|| {
+            format!("internal error: missing signature for `{body_name}`")
+        })?;
+        self.synth_begin(sig.ret.clone());
+        // The single parameter is the args-box pointer.
+        let box_ptr = self.fresh_temp();
+        self.declare_var("__async_box".to_string(), box_ptr, IrTy::Int, false);
+        let mut args = Vec::new();
+        for i in 0..sig.params.len() {
+            let t = self.fresh_temp();
+            self.emit(IrInstr::LoadOff {
+                dest: t,
+                base: box_ptr,
+                offset: (i * 8) as i64,
+            });
+            args.push(t);
+        }
+        self.emit(IrInstr::Call {
+            dest: None,
+            name: "ferra_free".to_string(),
+            args: vec![box_ptr],
+        });
+        let ret = sig.ret.clone();
+        if ret == IrTy::Unit {
+            self.emit(IrInstr::Call {
+                dest: None,
+                name: body_name.to_string(),
+                args,
+            });
+            self.emit(IrInstr::Return { src: None });
+        } else {
+            let dest = self.fresh_temp();
+            self.emit(IrInstr::Call {
+                dest: Some(dest),
+                name: body_name.to_string(),
+                args,
+            });
+            self.emit(IrInstr::Return { src: Some(dest) });
+        }
+        Ok(IrFn {
+            name: tramp_name.to_string(),
+            params: vec![("__async_box".to_string(), IrTy::Int)],
+            param_temps: vec![box_ptr],
+            ret_ptr_temp: None,
+            ret,
+            instrs: std::mem::take(&mut self.instrs),
+            ntemps: self.temps,
+        })
+    }
+
+    /// v4.0: the body of `std::future::sleep` —
+    /// `__ferra_future_sleep_body(ms: i64) -> ()` calls
+    /// `ferra_thread_sleep` (the same runtime helper
+    /// `std::thread::sleep` lowers to) and returns. Its signature
+    /// is registered in `self.sigs` so `synth_future_sleep_tramp`
+    /// can find it (the body itself is synthesized directly, not
+    /// through `lower_fn`).
+    fn synth_future_sleep_body(&mut self) -> IrFn {
+        self.sigs.insert(
+            "__ferra_future_sleep_body".to_string(),
+            FnSig {
+                params: vec![("ms".to_string(), IrTy::Int)],
+                ret: IrTy::Unit,
+            },
+        );
+        self.synth_begin(IrTy::Unit);
+        let ms = self.fresh_temp();
+        self.declare_var("ms".to_string(), ms, IrTy::Int, false);
+        self.emit(IrInstr::Call {
+            dest: None,
+            name: "ferra_thread_sleep".to_string(),
+            args: vec![ms],
+        });
+        self.emit(IrInstr::Return { src: None });
+        IrFn {
+            name: "__ferra_future_sleep_body".to_string(),
+            params: vec![("ms".to_string(), IrTy::Int)],
+            param_temps: vec![ms],
+            ret_ptr_temp: None,
+            ret: IrTy::Unit,
+            instrs: std::mem::take(&mut self.instrs),
+            ntemps: self.temps,
+        }
+    }
+
+    /// v4.0: the drop function for the concrete type `concrete`
+    /// (docs/design/V4.0.md §8.2.1): `__dyn_drop_{mangle}(data)`
+    /// takes the concrete value (one slot — the type checker only
+    /// allows single-slot `dyn` coercions) and drops it by running
+    /// the ordinary function epilogue: the parameter is declared
+    /// owned, so `lower_fn`'s return path drops it. The function
+    /// is synthesized by lowering a synthetic `FnItem` with an
+    /// empty body, so the drop logic is exactly the normal one.
+    fn synth_dyn_drop(&mut self, concrete: &Type) -> Result<IrFn, String> {
+        let mangle = crate::ast::type_mangle(concrete);
+        let name = format!("__dyn_drop_{mangle}");
+        let f = FnItem {
+            name: name.clone(),
+            is_unsafe: false,
+            is_async: false,
+            type_params: Vec::new(),
+            params: vec![Param {
+                name: "data".to_string(),
+                ty: concrete.clone(),
+            }],
+            ret: None,
+            body: Vec::new(),
+            line: 0,
+            col: 0,
+        };
+        let param_ty = resolve_ty(concrete, &mut self.tables)?;
+        self.sigs.insert(
+            name.clone(),
+            FnSig {
+                params: vec![("data".to_string(), param_ty)],
+                ret: IrTy::Unit,
+            },
+        );
+        self.lower_fn(&f)
+    }
+
+    /// v4.0: coerce the single-slot value in temp `t` (of the
+    /// concrete AST type `ty`) to a `dyn Trait` object (§8.2):
+    /// allocate a 16-byte box, store the vtable address
+    /// (`VTableAddr` — the emitter resolves the
+    /// `__vtable_{Trait}_{mangle}` symbol) at offset 0 and the
+    /// data slot at offset 8, and record the (trait, concrete
+    /// type) pair so `lower()` emits the vtable and the
+    /// `__dyn_drop_*` function. The type checker guarantees the
+    /// value is single-slot, reference-free and implements the
+    /// trait; this is only called at positions whose expected
+    /// type is the `dyn` type (never on a sub-expression).
+    fn coerce_to_dyn(
+        &mut self,
+        t: Temp,
+        ty: &Type,
+        tr: &str,
+    ) -> Result<(Temp, IrTy), String> {
+        // Record the (trait, concrete type) pair once (a `Vec`
+        // dedup — `Type` has no `Hash`/`Eq`).
+        if !self
+            .dyn_vtables
+            .iter()
+            .any(|(t, c)| t == tr && c == ty)
+        {
+            self.dyn_vtables.push((tr.to_string(), ty.clone()));
+        }
+        let size = self.const_val(16);
+        let box_ptr = self.call_runtime("ferra_alloc", vec![size]);
+        let vt = self.fresh_temp();
+        self.emit(IrInstr::VTableAddr {
+            dest: vt,
+            trait_name: tr.to_string(),
+            concrete: ty.clone(),
+        });
+        self.emit(IrInstr::StoreOff {
+            base: box_ptr,
+            offset: 0,
+            src: vt,
+        });
+        self.emit(IrInstr::StoreOff {
+            base: box_ptr,
+            offset: 8,
+            src: t,
+        });
+        Ok((box_ptr, IrTy::Dyn(tr.to_string())))
+    }
+
+    /// v4.0: if `expected` is a `dyn Trait` type and `ty` is not
+    /// already that `dyn` type, coerce the value in `t` to the
+    /// trait object (§8.2). Returns the (possibly new) temp and
+    /// type. The concrete type is recovered from `ty` via
+    /// `ir_ty_to_ast` (the type checker guarantees the value is
+    /// a single-slot, reference-free value implementing the
+    /// trait). A value that is already `dyn` moves as-is.
+    fn maybe_coerce_to_dyn(
+        &mut self,
+        t: Temp,
+        ty: IrTy,
+        expected: &IrTy,
+    ) -> Result<(Temp, IrTy), String> {
+        if let IrTy::Dyn(tr) = expected {
+            if !matches!(&ty, IrTy::Dyn(_)) {
+                let concrete = ir_ty_to_ast(&ty);
+                return self.coerce_to_dyn(t, &concrete, tr);
+            }
+        }
+        Ok((t, ty))
+    }
+
+    /// v4.0: lower a call to an `async fn` (or to
+    /// `std::future::sleep`, whose body is the synthesized
+    /// `__ferra_future_sleep_body`): lower each argument in
+    /// `Move` context with its parameter type as the expected
+    /// type, allocate the args box (`8 * max(1, n)` bytes),
+    /// store each argument at `8 * i`, spawn the trampoline
+    /// named `tramp_name` via `ferra_thread_spawn`, and return
+    /// the handle as a `Future<R>` (`ret_ty` is the async
+    /// function's declared return type). `param_tys` are the
+    /// body function's parameter IR types, in order.
+    fn lower_async_call(
+        &mut self,
+        args: &[Expr],
+        param_tys: &[IrTy],
+        ret_ty: IrTy,
+        tramp_name: &str,
+        called_async_name: Option<&str>,
+    ) -> Result<(Temp, IrTy), String> {
+        if let Some(name) = called_async_name {
+            self.called_async.insert(name.to_string());
+        }
+        let mut arg_temps = Vec::new();
+        for (i, arg) in args.iter().enumerate() {
+            let expected = param_tys.get(i).cloned();
+            let (t, _ty) =
+                self.with_expected(expected, |s| s.lower_expr_ctx(arg, UseCtx::Move))?;
+            arg_temps.push(t);
+        }
+        let n = args.len().max(1);
+        let size = self.const_val((n * 8) as i64);
+        let box_ptr = self.call_runtime("ferra_alloc", vec![size]);
+        for (i, t) in arg_temps.iter().enumerate() {
+            self.emit(IrInstr::StoreOff {
+                base: box_ptr,
+                offset: (i * 8) as i64,
+                src: *t,
+            });
+        }
+        let tramp = self.fresh_temp();
+        self.emit(IrInstr::FnAddr {
+            dest: tramp,
+            name: tramp_name.to_string(),
+        });
+        let handle = self.call_runtime("ferra_thread_spawn", vec![tramp, box_ptr]);
+        Ok((handle, IrTy::Future(Box::new(ret_ty))))
     }
 
     /// Lower a block's statements in a fresh scope. Returns the block's
@@ -3223,6 +3835,14 @@ impl FnLower {
                             }
                             _ => vty,
                         };
+                        // v4.0: a concrete value initializes a
+                        // `dyn Trait` variable — box it (§8.2).
+                        let (vt, vty) = match &ann_ty {
+                            Some(ann) => {
+                                self.maybe_coerce_to_dyn(vt, vty, ann)?
+                            }
+                            None => (vt, vty),
+                        };
                         let owned = Self::is_heap_ty(&vty);
                         let dest = self.alloc_for_ty(&vty);
                         self.emit_copy_value(dest, vt, &vty);
@@ -3323,6 +3943,10 @@ impl FnLower {
                         } else {
                             (t, ty)
                         };
+                        // v4.0: a concrete value returned where the
+                        // function's return type is `dyn Trait` —
+                        // box it (§8.2).
+                        let (t, ty) = self.maybe_coerce_to_dyn(t, ty, &ret)?;
                         self.drop_scopes_above(0, Some(t));
                         self.emit_return(Some((t, ty)));
                     }
@@ -3372,14 +3996,35 @@ impl FnLower {
                         // B0c (G-29): assigning a `&Vec<T>` value
                         // into a `&[T]` variable coerces it to a
                         // slice box first.
-                        let vt = match target.as_ref() {
+                        let (vt, _) = match target.as_ref() {
                             Expr::Ident(name) => match self.lookup_var(name) {
-                                Some(slot) if matches!(slot.ty, IrTy::Slice(_)) => {
-                                    self.coerce_vec_ptr_to_slice(vt, &vty).0
+                                Some(slot)
+                                    if matches!(slot.ty, IrTy::Slice(_)) =>
+                                {
+                                    self.coerce_vec_ptr_to_slice(vt, &vty)
                                 }
-                                _ => vt,
+                                // v4.0: assigning a concrete value
+                                // into a `dyn Trait` variable — box
+                                // it (§8.2). `lower_store` drops
+                                // the old box.
+                                Some(slot) => {
+                                    let expected = slot.ty.clone();
+                                    self.maybe_coerce_to_dyn(vt, vty, &expected)?
+                                }
+                                _ => (vt, vty),
                             },
-                            _ => vt,
+                            // v4.0: assigning a concrete value into
+                            // a `dyn Trait` struct field — box it
+                            // (§8.2). `base_ir_ty` resolves the
+                            // field's type statically, without
+                            // lowering the base twice.
+                            Expr::Field { .. } => match self.base_ir_ty(target)? {
+                                Some(fty) => {
+                                    self.maybe_coerce_to_dyn(vt, vty, &fty)?
+                                }
+                                None => (vt, vty),
+                            },
+                            _ => (vt, vty),
                         };
                         self.lower_store(target, vt)
                     }
@@ -4340,9 +4985,16 @@ impl FnLower {
                                 .find(|(n, _)| n == fname)
                                 .map(|(_, t)| t.clone());
                             let (t, ty) = match fty {
-                                Some(ft) => self.with_expected(Some(ft), |s| {
-                                    s.lower_expr_ctx(fexpr, UseCtx::Move)
-                                })?,
+                                Some(ft) => {
+                                    let (t, ty) = self
+                                        .with_expected(Some(ft.clone()), |s| {
+                                            s.lower_expr_ctx(fexpr, UseCtx::Move)
+                                        })?;
+                                    // v4.0: a concrete field value
+                                    // where the field is `dyn Trait`
+                                    // — box it (§8.2).
+                                    self.maybe_coerce_to_dyn(t, ty, &ft)?
+                                }
                                 None => self.lower_expr_ctx(fexpr, UseCtx::Move)?,
                             };
                             lowered.push((fname.clone(), t, ty));
@@ -4356,9 +5008,16 @@ impl FnLower {
                                 .find(|(n, _)| n == fname)
                                 .map(|(_, t)| t.clone());
                             let (t, ty) = match fty {
-                                Some(ft) => self.with_expected(Some(ft), |s| {
-                                    s.lower_expr_ctx(fexpr, UseCtx::Move)
-                                })?,
+                                Some(ft) => {
+                                    let (t, ty) = self
+                                        .with_expected(Some(ft.clone()), |s| {
+                                            s.lower_expr_ctx(fexpr, UseCtx::Move)
+                                        })?;
+                                    // v4.0: a concrete field value
+                                    // where the field is `dyn Trait`
+                                    // — box it (§8.2).
+                                    self.maybe_coerce_to_dyn(t, ty, &ft)?
+                                }
                                 None => self.lower_expr_ctx(fexpr, UseCtx::Move)?,
                             };
                             lowered.push((fname.clone(), t, ty));
@@ -4582,9 +5241,30 @@ impl FnLower {
             Expr::Tuple(elems) => {
                 // B0a: tuple literal — flattened slots in element
                 // order, like a struct with anonymous fields.
+                // v4.0: when the expected type is a tuple, each
+                // element lowers with its expected element type,
+                // so a concrete element coerces to a `dyn Trait`
+                // element (§8.2).
+                let expected_elems: Option<Vec<IrTy>> =
+                    match &self.expected {
+                        Some(IrTy::Tuple(elems)) => {
+                            Some(elems.clone())
+                        }
+                        _ => None,
+                    };
                 let mut lowered: Vec<(Temp, IrTy)> = Vec::new();
-                for elem in elems {
-                    lowered.push(self.lower_expr_ctx(elem, UseCtx::Move)?);
+                for (i, elem) in elems.iter().enumerate() {
+                    let expected = expected_elems
+                        .as_ref()
+                        .and_then(|e| e.get(i).cloned());
+                    let (t, ty) = self.with_expected(expected.clone(), |s| {
+                        s.lower_expr_ctx(elem, UseCtx::Move)
+                    })?;
+                    let (t, ty) = match &expected {
+                        Some(exp) => self.maybe_coerce_to_dyn(t, ty, exp)?,
+                        None => (t, ty),
+                    };
+                    lowered.push((t, ty));
                 }
                 let elem_tys: Vec<IrTy> =
                     lowered.iter().map(|(_, t)| t.clone()).collect();
@@ -4753,6 +5433,30 @@ impl FnLower {
                     kind: DropKind::Enum,
                 });
                 Ok((payload, ok_ty))
+            }
+            // v4.0: `fut.await` joins the future's task and yields
+            // its result (docs/design/V4.0.md §8.1). The future is
+            // lowered in `Move` ctx — it is consumed by the await.
+            // The type checker guarantees the operand is a
+            // `Future<T>` and the enclosing function is `async`;
+            // the check below is defence in depth.
+            Expr::Await(expr) => {
+                let (ft, fty) = self.lower_expr_ctx(expr, UseCtx::Move)?;
+                let inner = match &fty {
+                    IrTy::Future(inner) => (**inner).clone(),
+                    _ => {
+                        return err(format!(
+                            "internal error: `.await` on a value of type `{fty}` reached codegen; the type checker should have rejected this"
+                        ))
+                    }
+                };
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_thread_join".to_string(),
+                    args: vec![ft],
+                });
+                Ok((dest, inner))
             }
         }
     }
@@ -7946,7 +8650,49 @@ impl FnLower {
                 ));
             }
         }
-        let mono = subst_in_fn(gf, &subst);
+        // v4.0: associated-type projections in the generic
+        // function's signature (`T::Item`) resolve through the
+        // impl of the bound trait for the concrete type (§3):
+        // for each type parameter and each of its bounds, look
+        // up the impl and record `"Param::Assoc" -> def`, so
+        // `subst_in_fn` (via `subst_ast_ty`) substitutes the
+        // projection in the parameters and the return type.
+        for tp in &gf.type_params {
+            let Some(concrete) = subst.get(&tp.name).cloned() else {
+                continue;
+            };
+            for bound in &tp.bounds {
+                for ti in &self.trait_impls {
+                    if ti.trait_name == *bound && ti.target == concrete {
+                        for (aname, aty) in &ti.assoc_types {
+                            subst.insert(
+                                format!("{}::{aname}", tp.name),
+                                aty.clone(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let mut mono = subst_in_fn(gf, &subst);
+        // v4.0: a generic function returning `impl Trait`
+        // resolves to the concrete type the type checker
+        // recorded (§8.5); the concrete type may itself
+        // mention the type parameters, so the same
+        // substitution applies.
+        if let Some(Type::ImplTrait(tr)) = &mono.ret {
+            let concrete = self
+                .impl_trait_concrete
+                .get(&gf.name)
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "internal error: generic fn `{}` returns `impl {tr}` but the type checker recorded no concrete type for it",
+                        gf.name
+                    )
+                })?;
+            mono.ret = Some(subst_ast_ty(&concrete, &subst));
+        }
         let mono_name = format!(
             "__mono_{}_{}",
             gf.name,
@@ -7960,6 +8706,25 @@ impl FnLower {
             Some(t) => resolve_ty(t, &mut self.tables)?,
             None => IrTy::Unit,
         };
+        // v4.0: a concrete argument where the monomorphized
+        // parameter is `dyn Trait` — box it (§8.2). This
+        // happens here, after unification, because the
+        // parameter type is only known once the type arguments
+        // are substituted. `arg_tys` is recomputed so the
+        // monomorphized-signature check below sees the coerced
+        // (dyn) argument types.
+        let arg_temps: Vec<(Temp, IrTy)> = {
+            let mut coerced = Vec::with_capacity(arg_temps.len());
+            for (i, (t, ty)) in arg_temps.into_iter().enumerate() {
+                let param_ty =
+                    resolve_ty(&mono.params[i].ty, &mut self.tables)?;
+                let (t, ty) = self.maybe_coerce_to_dyn(t, ty, &param_ty)?;
+                coerced.push((t, ty));
+            }
+            coerced
+        };
+        let arg_tys: Vec<IrTy> =
+            arg_temps.iter().map(|(_, ty)| ty.clone()).collect();
         if !self.mono_seen.contains(&mono_name) {
             self.mono_seen.insert(mono_name.clone());
             let mut sig_params = Vec::new();
@@ -9001,14 +9766,151 @@ impl FnLower {
                 return match bty {
                     IrTy::Mutex(inner) => {
                         let dest = self.fresh_temp();
+                        // v3.2: `Mutex::lock` goes through the
+                        // poison-checking entry point (a poisoned
+                        // mutex panics, docs/design/V3.2.md §5.2);
+                        // the channel boxes keep calling
+                        // `ferra_mutex_lock` directly.
                         self.emit(IrInstr::Call {
                             dest: Some(dest),
-                            name: "ferra_mutex_lock".to_string(),
+                            name: "ferra_mutex_lock_poisoned".to_string(),
                             args: vec![bt],
                         });
                         Ok((dest, IrTy::Guard(inner)))
                     }
                     _ => err(format!("type `{bty}` has no method `lock()`")),
+                };
+            }
+            // v4.0: `cv.wait(guard)` — atomically release the
+            // mutex and wait on the condition variable, then
+            // re-acquire the mutex and return the guard (§6/§8.4,
+            // Mesa semantics — the caller re-checks its condition
+            // in a loop). `notify_one` / `notify_all` wake one /
+            // all waiters. All three go through the
+            // `ferra_condvar_*` runtime helpers; `wait` takes the
+            // guard by value (the mutex box pointer) and returns
+            // it re-locked.
+            if name == "wait" && args.len() == 1 {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Condvar => {
+                        let (gt, gty) =
+                            self.lower_expr_ctx(&args[0], UseCtx::Move)?;
+                        match gty {
+                            IrTy::Guard(inner) => {
+                                let dest = self.fresh_temp();
+                                self.emit(IrInstr::Call {
+                                    dest: Some(dest),
+                                    name: "ferra_condvar_wait".to_string(),
+                                    args: vec![bt, gt],
+                                });
+                                Ok((dest, IrTy::Guard(inner)))
+                            }
+                            _ => err(format!(
+                                "`Condvar::wait` expects a `MutexGuard`, found `{gty}`"
+                            )),
+                        }
+                    }
+                    _ => err(format!("type `{bty}` has no method `wait()`")),
+                };
+            }
+            if (name == "notify_one" || name == "notify_all") && args.is_empty() {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Condvar => {
+                        let helper = if name == "notify_one" {
+                            "ferra_condvar_notify_one"
+                        } else {
+                            "ferra_condvar_notify_all"
+                        };
+                        self.emit(IrInstr::Call {
+                            dest: None,
+                            name: helper.to_string(),
+                            args: vec![bt],
+                        });
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Const { dest, val: 0 });
+                        Ok((dest, IrTy::Unit))
+                    }
+                    _ => err(format!("type `{bty}` has no method `{name}()`")),
+                };
+            }
+            // v3.2: `m.try_lock() -> Option<MutexGuard<T>>` — one
+            // non-blocking attempt: `None` when the mutex is
+            // contended or poisoned, `Some(guard)` when the lock
+            // was taken. The poison check runs first (the helper
+            // itself only attempts the lock), and both failures
+            // build the same `None` box.
+            if name == "try_lock" && args.is_empty() {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Mutex(inner) => {
+                        let dest = self.fresh_temp();
+                        let none_label = self.fresh_label();
+                        let done_label = self.fresh_label();
+                        let poisoned = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(poisoned),
+                            name: "ferra_mutex_is_poisoned".to_string(),
+                            args: vec![bt],
+                        });
+                        self.emit(IrInstr::JumpIf {
+                            cond: poisoned,
+                            label: none_label,
+                        });
+                        let got = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(got),
+                            name: "ferra_mutex_try_lock".to_string(),
+                            args: vec![bt],
+                        });
+                        self.emit(IrInstr::JumpIfNot {
+                            cond: got,
+                            label: none_label,
+                        });
+                        self.emit(IrInstr::EnumNew {
+                            dest,
+                            tag: 1,
+                            payload: got,
+                        });
+                        self.emit(IrInstr::Jump { label: done_label });
+                        self.emit(IrInstr::Label(none_label));
+                        let zero = self.fresh_temp();
+                        self.emit(IrInstr::Const { dest: zero, val: 0 });
+                        self.emit(IrInstr::EnumNew {
+                            dest,
+                            tag: 0,
+                            payload: zero,
+                        });
+                        self.emit(IrInstr::Label(done_label));
+                        Ok((
+                            dest,
+                            IrTy::Option(Box::new(IrTy::Guard(inner))),
+                        ))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `try_lock()`"
+                    )),
+                };
+            }
+            // v3.2: `m.is_poisoned() -> bool` — the poisoned word
+            // at box offset 16 (currently always false: no path
+            // can poison a mutex yet, docs/design/V3.2.md §5.2).
+            if name == "is_poisoned" && args.is_empty() {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Mutex(_) => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_mutex_is_poisoned".to_string(),
+                            args: vec![bt],
+                        });
+                        Ok((dest, IrTy::Bool))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `is_poisoned()`"
+                    )),
                 };
             }
             if name == "join" && args.is_empty() {
@@ -9080,7 +9982,163 @@ impl FnLower {
                     )),
                 };
             }
-            // `std::net` (docs/design/NET.md §1.1): the socket methods. Each
+            // v3.2: `tx.try_send(v) -> bool` — one non-blocking
+            // attempt (`ferra_channel_try_send`): `true` after
+            // enqueueing, `false` when the bounded queue is full.
+            // The value is lowered as a move (the checker treats
+            // it as moved whatever the result — see
+            // docs/design/V3.2.md §4.1).
+            if name == "try_send" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Sender(_) => {
+                        if args.len() != 1 {
+                            return err(
+                                "`try_send` takes 1 argument".to_string()
+                            );
+                        }
+                        let (at, _) =
+                            self.lower_expr_ctx(&args[0], UseCtx::Move)?;
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_channel_try_send".to_string(),
+                            args: vec![bt, at],
+                        });
+                        Ok((dest, IrTy::Bool))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `try_send()` in codegen v0.1"
+                    )),
+                };
+            }
+            // v3.2: `rx.try_recv() -> Option<T>` — the `recv`
+            // shape, without the wait (`ferra_channel_try_recv`
+            // builds the `Option` box itself).
+            if name == "try_recv" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::Receiver(inner) => {
+                        if !args.is_empty() {
+                            return err(format!(
+                                "`try_recv` takes 0 arguments, got {}",
+                                args.len()
+                            ));
+                        }
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_channel_try_recv".to_string(),
+                            args: vec![bt],
+                        });
+                        Ok((dest, IrTy::Option(inner)))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `try_recv()` in codegen v0.1"
+                    )),
+                };
+            }
+            // v3.2: atomics (docs/design/V3.2.md §1) — one helper
+            // call each; the payload type was validated at the
+            // constructor, so the methods only check arity and
+            // argument shape. `load` returns the payload type,
+            // `store` returns `()`, `compare_exchange` returns
+            // `bool`.
+            if name == "load" && args.is_empty() {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::AtomicBool => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_atomic_load".to_string(),
+                            args: vec![bt],
+                        });
+                        Ok((dest, IrTy::Bool))
+                    }
+                    IrTy::AtomicI32 | IrTy::AtomicUsize => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_atomic_load".to_string(),
+                            args: vec![bt],
+                        });
+                        Ok((dest, IrTy::Int))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `load()`"
+                    )),
+                };
+            }
+            if name == "store" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::AtomicBool | IrTy::AtomicI32 | IrTy::AtomicUsize => {
+                        if args.len() != 1 {
+                            return err(
+                                "`store` takes 1 argument".to_string()
+                            );
+                        }
+                        let (at, aty) = self.lower_expr(&args[0])?;
+                        match (&bty, &aty) {
+                            (IrTy::AtomicBool, IrTy::Bool)
+                            | (IrTy::AtomicI32, IrTy::Int)
+                            | (IrTy::AtomicUsize, IrTy::Int) => {}
+                            _ => {
+                                return err(format!(
+                                    "`store` on `{bty}` expects a value of the atomic's payload type, found `{aty}`"
+                                ))
+                            }
+                        }
+                        self.emit(IrInstr::Call {
+                            dest: None,
+                            name: "ferra_atomic_store".to_string(),
+                            args: vec![bt, at],
+                        });
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::Const { dest: t, val: 0 });
+                        Ok((t, IrTy::Unit))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `store()`"
+                    )),
+                };
+            }
+            if name == "compare_exchange" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::AtomicBool | IrTy::AtomicI32 | IrTy::AtomicUsize => {
+                        if args.len() != 2 {
+                            return err(format!(
+                                "`compare_exchange` takes 2 arguments, got {}",
+                                args.len()
+                            ));
+                        }
+                        let (et, ety) = self.lower_expr(&args[0])?;
+                        let (dt, dty) = self.lower_expr(&args[1])?;
+                        match (&bty, &ety, &dty) {
+                            (IrTy::AtomicBool, IrTy::Bool, IrTy::Bool)
+                            | (IrTy::AtomicI32, IrTy::Int, IrTy::Int)
+                            | (IrTy::AtomicUsize, IrTy::Int, IrTy::Int) => {}
+                            _ => {
+                                return err(format!(
+                                    "`compare_exchange` on `{bty}` expects two values of the atomic's payload type, found `{ety}` and `{dty}`"
+                                ))
+                            }
+                        }
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_atomic_compare_exchange".to_string(),
+                            args: vec![bt, et, dt],
+                        });
+                        Ok((dest, IrTy::Bool))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `compare_exchange()`"
+                    )),
+                };
+            }
             // is one runtime-helper call returning the `Result`
             // box directly (the `ferra_channel_recv` precedent),
             // so no branching in the IR. The receiver is only
@@ -9279,6 +10337,155 @@ impl FnLower {
                     }
                     _ => err(format!(
                         "type `{bty}` has no method `recv_from()` in codegen v0.1"
+                    )),
+                };
+            }
+            // v4.2 (docs/design/V4.2.md §1.5/§4.1): the socket
+            // extensions. Each is one runtime-helper call
+            // returning the `Result` box directly; the receiver
+            // is only borrowed. `try_clone` returns the
+            // receiver's own socket type.
+            if name == "shutdown" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::TcpStream => {
+                        if args.len() != 1 {
+                            return err(
+                                "`shutdown` takes 1 argument".to_string()
+                            );
+                        }
+                        let (mt, _) = self.lower_expr(&args[0])?;
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_net_shutdown".to_string(),
+                            args: vec![bt, mt],
+                        });
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::Unit),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `shutdown()` in codegen v0.1"
+                    )),
+                };
+            }
+            if name == "try_clone" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::TcpListener | IrTy::TcpStream | IrTy::UdpSocket => {
+                        if !args.is_empty() {
+                            return err(
+                                "`try_clone` takes 0 arguments".to_string()
+                            );
+                        }
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_net_clone".to_string(),
+                            args: vec![bt],
+                        });
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(bty.clone()),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `try_clone()` in codegen v0.1"
+                    )),
+                };
+            }
+            if name == "set_read_timeout" || name == "set_write_timeout" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::TcpStream | IrTy::UdpSocket => {
+                        if args.len() != 1 {
+                            return err(format!(
+                                "`{name}` takes 1 argument"
+                            ));
+                        }
+                        let (mt, _) = self.lower_expr(&args[0])?;
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: format!("ferra_net_{name}"),
+                            args: vec![bt, mt],
+                        });
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::Unit),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `{name}()` in codegen v0.1"
+                    )),
+                };
+            }
+            if name == "set_nonblocking" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::TcpListener | IrTy::TcpStream | IrTy::UdpSocket => {
+                        if args.len() != 1 {
+                            return err(
+                                "`set_nonblocking` takes 1 argument"
+                                    .to_string(),
+                            );
+                        }
+                        let (mt, _) = self.lower_expr(&args[0])?;
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_net_set_nonblocking".to_string(),
+                            args: vec![bt, mt],
+                        });
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::Unit),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `set_nonblocking()` in codegen v0.1"
+                    )),
+                };
+            }
+            if name == "local_addr" {
+                let (bt, bty) = self.lower_expr(base)?;
+                return match bty {
+                    IrTy::TcpListener | IrTy::TcpStream | IrTy::UdpSocket => {
+                        if !args.is_empty() {
+                            return err(
+                                "`local_addr` takes 0 arguments".to_string()
+                            );
+                        }
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_net_local_addr".to_string(),
+                            args: vec![bt],
+                        });
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::String),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "type `{bty}` has no method `local_addr()` in codegen v0.1"
                     )),
                 };
             }
@@ -10306,6 +11513,400 @@ impl FnLower {
                 });
                 Ok((dest, IrTy::Handle(Box::new(ret_ty))))
             }
+            // v3.2: `std::thread::scope(f, arg)` — the scoped-thread
+            // primitive (docs/design/V3.2.md §3): spawn the thread
+            // function `f` with the borrow's pointer as its one
+            // argument, then join at once and return the join's
+            // value. The type checker already validated `f` (a
+            // plain one-argument free function taking a borrow)
+            // and the argument (a borrow of a named place); the
+            // checks here are defence in depth for IR built
+            // without it. The borrow is lowered with the thread
+            // function's parameter type as the expected type, so
+            // `&v` yields a `&Vec<T>` pointer when the parameter
+            // is one (and a slice view when it is `&[T]`).
+            "std::thread::scope" => {
+                if args.len() != 2 {
+                    return err(format!(
+                        "`std::thread::scope` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let fname = match &args[0] {
+                    Expr::Ident(n) => n.clone(),
+                    _ => {
+                        return err(
+                            "`std::thread::scope` expects a function name as its first argument"
+                                .to_string(),
+                        )
+                    }
+                };
+                // The second argument must be a borrow of a named
+                // place (a local, a parameter, or a field of one)
+                // — never a borrow of a call result or other
+                // temporary (docs/design/V3.2.md §3.5 case 4).
+                match &args[1] {
+                    Expr::Unary { expr, .. } => match expr.as_ref() {
+                        Expr::Ident(_)
+                        | Expr::Field { .. }
+                        | Expr::Index { .. } => {}
+                        _ => {
+                            return err(
+                                "`std::thread::scope` expects a borrowed argument: pass `&x` or `&mut x`"
+                                    .to_string(),
+                            )
+                        }
+                    },
+                    _ => {
+                        return err(
+                            "`std::thread::scope` expects a borrowed argument: pass `&x` or `&mut x`"
+                                .to_string(),
+                        )
+                    }
+                }
+                let (param_ir, ret_ty) = match self.sigs.get(&fname) {
+                    Some(sig) => {
+                        if sig.params.len() != 1 {
+                            return err(format!(
+                                "thread function `{fname}` takes 1 argument, got {}",
+                                sig.params.len()
+                            ));
+                        }
+                        (sig.params[0].1.clone(), sig.ret.clone())
+                    }
+                    None => {
+                        return err(format!(
+                            "internal error: thread function `{fname}` has no signature"
+                        ))
+                    }
+                };
+                let fn_temp = self.fresh_temp();
+                self.emit(IrInstr::FnAddr {
+                    dest: fn_temp,
+                    name: fname,
+                });
+                let (at, _) = self.with_expected(Some(param_ir), |s| {
+                    s.lower_expr(&args[1])
+                })?;
+                let handle = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(handle),
+                    name: "ferra_thread_spawn".to_string(),
+                    args: vec![fn_temp, at],
+                });
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_thread_join".to_string(),
+                    args: vec![handle],
+                });
+                Ok((dest, ret_ty))
+            }
+            // v3.2: atomics (docs/design/V3.2.md §1) — one
+            // `ferra_atomic_new` call. The payload type is
+            // validated here: `bool` for `AtomicBool`, an integer
+            // for `AtomicI32` / `AtomicUsize` (any width — the
+            // doc's own example passes the literal `0` to both).
+            "std::sync::atomic::AtomicBool::new"
+            | "std::sync::atomic::AtomicI32::new"
+            | "std::sync::atomic::AtomicUsize::new" => {
+                if args.len() != 1 {
+                    return err(format!(
+                        "`{name}` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (t, ty) = self.lower_expr(&args[0])?;
+                let atomic_ty = match name.as_str() {
+                    "std::sync::atomic::AtomicBool::new" => {
+                        if ty != IrTy::Bool {
+                            return err(format!(
+                                "`AtomicBool::new` expects a `bool`, found `{ty}`"
+                            ));
+                        }
+                        IrTy::AtomicBool
+                    }
+                    "std::sync::atomic::AtomicI32::new" => {
+                        if ty != IrTy::Int {
+                            return err(format!(
+                                "`AtomicI32::new` expects an integer, found `{ty}`"
+                            ));
+                        }
+                        IrTy::AtomicI32
+                    }
+                    _ => {
+                        if ty != IrTy::Int {
+                            return err(format!(
+                                "`AtomicUsize::new` expects an integer, found `{ty}`"
+                            ));
+                        }
+                        IrTy::AtomicUsize
+                    }
+                };
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_atomic_new".to_string(),
+                    args: vec![t],
+                });
+                Ok((dest, atomic_ty))
+            }
+            // v3.2: `std::thread::sleep(ms)` / `yield_now()` —
+            // one helper call each (`ferra_thread_sleep` /
+            // `ferra_thread_yield`); `sleep` takes an `i32` count
+            // of milliseconds.
+            "std::thread::sleep" => {
+                if args.len() != 1 {
+                    return err(format!(
+                        "`std::thread::sleep` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (t, ty) = self.lower_expr(&args[0])?;
+                if ty != IrTy::Int {
+                    return err(format!(
+                        "`std::thread::sleep` expects an integer, found `{ty}`"
+                    ));
+                }
+                self.emit(IrInstr::Call {
+                    dest: None,
+                    name: "ferra_thread_sleep".to_string(),
+                    args: vec![t],
+                });
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Const { dest, val: 0 });
+                Ok((dest, IrTy::Unit))
+            }
+            "std::thread::yield_now" => {
+                if !args.is_empty() {
+                    return err(format!(
+                        "`std::thread::yield_now` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                self.emit(IrInstr::Call {
+                    dest: None,
+                    name: "ferra_thread_yield".to_string(),
+                    args: vec![],
+                });
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Const { dest, val: 0 });
+                Ok((dest, IrTy::Unit))
+            }
+            // v4.0: `std::sync::Condvar::new()` — one
+            // `ferra_condvar_new` call returning the `[seq:8]`
+            // box (§6/§8.4). The bare `Condvar::new` spelling
+            // is accepted too (the prelude re-exports it — the
+            // same pattern as `Mutex::new` above).
+            "std::sync::Condvar::new" | "Condvar::new" => {
+                if !args.is_empty() {
+                    return err(format!(
+                        "`Condvar::new` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_condvar_new".to_string(),
+                    args: vec![],
+                });
+                Ok((dest, IrTy::Condvar))
+            }
+            // v4.0: `std::future::block_on(fut)` — join the
+            // task's thread handle and return its result (§1).
+            // `block_on` is the single executor entry point;
+            // the `Future<T>` unwraps to `T`.
+            "std::future::block_on" => {
+                if args.len() != 1 {
+                    return err(format!(
+                        "`std::future::block_on` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (t, ty) = self.lower_expr_ctx(&args[0], UseCtx::Move)?;
+                let inner = match ty {
+                    IrTy::Future(inner) => (*inner).clone(),
+                    _ => {
+                        return err(format!(
+                            "internal error: `std::future::block_on` on a value of type `{ty}` reached codegen; the type checker should have rejected this"
+                        ));
+                    }
+                };
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_thread_join".to_string(),
+                    args: vec![t],
+                });
+                Ok((dest, inner))
+            }
+            // v4.0: `std::future::sleep(ms)` — an async sleep
+            // (§1.5): the call spawns the synthesized
+            // `__ferra_future_sleep_body` through the
+            // `__async_tramp_future_sleep` trampoline and returns
+            // a `Future<()>`, exactly like calling an `async fn`.
+            // The body is only synthesized when this is actually
+            // used (see `lower_with_opts`).
+            "std::future::sleep" => {
+                if args.len() != 1 {
+                    return err(format!(
+                        "`std::future::sleep` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                self.used_future_sleep = true;
+                self.lower_async_call(
+                    args,
+                    &[IrTy::Int],
+                    IrTy::Unit,
+                    "__async_tramp_future_sleep",
+                    None,
+                )
+            }
+            // v3.2: `std::sync::mpsc::unbounded_channel()` — the
+            // `channel()` shape with no capacity argument and the
+            // `ferra_channel_new_unbounded` helper (a 72-byte
+            // header, `cap = -1`, no ring buffer).
+            "std::sync::mpsc::unbounded_channel" => {
+                if !args.is_empty() {
+                    return err(format!(
+                        "`std::sync::mpsc::unbounded_channel` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let inner_expected = match &self.expected {
+                    Some(IrTy::Tuple(elems)) if elems.len() == 2 => {
+                        match &elems[0] {
+                            IrTy::Sender(t) => Some((**t).clone()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let boxed = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(boxed),
+                    name: "ferra_channel_new_unbounded".to_string(),
+                    args: vec![],
+                });
+                let inner = inner_expected.unwrap_or(IrTy::Int);
+                let tuple_ty = IrTy::Tuple(vec![
+                    IrTy::Sender(Box::new(inner.clone())),
+                    IrTy::Receiver(Box::new(inner)),
+                ]);
+                let base = self.alloc_for_ty(&tuple_ty);
+                self.emit(IrInstr::Copy {
+                    dest: base,
+                    src: boxed,
+                });
+                self.emit(IrInstr::Copy {
+                    dest: base + 1,
+                    src: boxed,
+                });
+                Ok((base, tuple_ty))
+            }
+            // v3.2: `std::sync::mpsc::select(&rx1, &rx2)` — the
+            // helper returns the ready receiver's index (0/1);
+            // the IR then `try_recv`s the chosen receiver and
+            // builds the `(i32, Option<T>)` tuple (see
+            // docs/design/V3.2.md §7.4). Each borrow lowers to a
+            // pointer to the receiver's slot, so the box pointer
+            // is loaded out of it first. `T` comes from the first
+            // receiver's type; the type checker already enforced
+            // that both receivers share it.
+            "std::sync::mpsc::select" => {
+                if args.len() != 2 {
+                    return err(format!(
+                        "`std::sync::mpsc::select` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let mut boxes = [0u32; 2];
+                let mut payload: Option<IrTy> = None;
+                for (i, arg) in args.iter().enumerate() {
+                    let (at, aty) = self.lower_expr(arg)?;
+                    let inner = match aty {
+                        IrTy::Ptr(inner) => match *inner {
+                            IrTy::Receiver(t) => *t,
+                            _ => {
+                                return err(
+                                    "`std::sync::mpsc::select` expects borrowed receivers (`&rx1`, `&rx2`)"
+                                        .to_string(),
+                                )
+                            }
+                        },
+                        _ => {
+                            return err(
+                                "`std::sync::mpsc::select` expects borrowed receivers (`&rx1`, `&rx2`)"
+                                    .to_string(),
+                            )
+                        }
+                    };
+                    if i == 0 {
+                        payload = Some(inner);
+                    }
+                    let b = self.fresh_temp();
+                    self.emit(IrInstr::Load { dest: b, addr: at });
+                    boxes[i] = b;
+                }
+                let inner = payload
+                    .expect("select payload from the first receiver");
+                let idx = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(idx),
+                    name: "ferra_channel_select2".to_string(),
+                    args: vec![boxes[0], boxes[1]],
+                });
+                let tuple_ty = IrTy::Tuple(vec![
+                    IrTy::Int,
+                    IrTy::Option(Box::new(inner)),
+                ]);
+                let base = self.alloc_for_ty(&tuple_ty);
+                self.emit(IrInstr::Copy {
+                    dest: base,
+                    src: idx,
+                });
+                let first_label = self.fresh_label();
+                let done_label = self.fresh_label();
+                let zero = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: zero, val: 0 });
+                let is_first = self.fresh_temp();
+                self.emit(IrInstr::Bin {
+                    dest: is_first,
+                    op: IrBinOp::Eq,
+                    lhs: idx,
+                    rhs: zero,
+                });
+                self.emit(IrInstr::JumpIf {
+                    cond: is_first,
+                    label: first_label,
+                });
+                let opt2 = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(opt2),
+                    name: "ferra_channel_try_recv".to_string(),
+                    args: vec![boxes[1]],
+                });
+                self.emit(IrInstr::Copy {
+                    dest: base + 1,
+                    src: opt2,
+                });
+                self.emit(IrInstr::Jump { label: done_label });
+                self.emit(IrInstr::Label(first_label));
+                let opt1 = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(opt1),
+                    name: "ferra_channel_try_recv".to_string(),
+                    args: vec![boxes[0]],
+                });
+                self.emit(IrInstr::Copy {
+                    dest: base + 1,
+                    src: opt1,
+                });
+                self.emit(IrInstr::Label(done_label));
+                Ok((base, tuple_ty))
+            }
             "format!" => {
                 // B0b: `format!("...", args)` builds a `String`
                 // (see `lower_format`).
@@ -10448,6 +12049,42 @@ impl FnLower {
                 self.emit(IrInstr::Call {
                     dest: Some(dest),
                     name: "ferra_create_dir_all".to_string(),
+                    args: vec![pt],
+                });
+                Ok((
+                    dest,
+                    IrTy::Result(Box::new(IrTy::Unit), Box::new(IrTy::String)),
+                ))
+            }
+            "std::fs::remove_file" | "std::fs::remove_dir" => {
+                // v3.4 (docs/design/V3.4.md §7): `std::fs::remove_file`
+                // / `remove_dir` -> the `ferra_remove_file` /
+                // `ferra_remove_dir` helper, returning a
+                // `Result<(), String>` box.
+                let helper = if name == "std::fs::remove_file" {
+                    "ferra_remove_file"
+                } else {
+                    "ferra_remove_dir"
+                };
+                if args.len() != 1 {
+                    return err(format!(
+                        "`{name}` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (pt, pty) = self.lower_expr(&args[0])?;
+                match pty {
+                    IrTy::Str | IrTy::String => {}
+                    _ => {
+                        return err(format!(
+                            "`{name}` expects `&str`, found `{pty}`"
+                        ))
+                    }
+                }
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: helper.to_string(),
                     args: vec![pt],
                 });
                 Ok((
@@ -10686,6 +12323,99 @@ impl FnLower {
                     )),
                 }
             }
+            "std::fs::read_bytes" => {
+                // v4.2: `std::fs::read_bytes(path: &str)` ->
+                // `Result<Vec<u8>, String>` via the
+                // `ferra_read_bytes` runtime helper (binary-safe).
+                if args.len() != 1 {
+                    return err(format!(
+                        "`std::fs::read_bytes` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (t, ty) = self.lower_expr(&args[0])?;
+                match ty {
+                    IrTy::Str | IrTy::String => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: "ferra_read_bytes".to_string(),
+                            args: vec![t],
+                        });
+                        Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(IrTy::Vec(Box::new(IrTy::Int))),
+                                Box::new(IrTy::String),
+                            ),
+                        ))
+                    }
+                    _ => err(format!(
+                        "`std::fs::read_bytes` expects `&str`, found `{ty}`"
+                    )),
+                }
+            }
+            "std::fs::read_up_to" => {
+                // v4.2: `std::fs::read_up_to(path: &str, n: i32)`
+                // -> `Result<Vec<u8>, String>` via the
+                // `ferra_read_up_to` runtime helper (at most `n`
+                // bytes; stops at EOF). The `n` argument is an
+                // `i32` lowered as a 64-bit int temp.
+                if args.len() != 2 {
+                    return err(format!(
+                        "`std::fs::read_up_to` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let (t, ty) = self.lower_expr(&args[0])?;
+                match ty {
+                    IrTy::Str | IrTy::String => {
+                        let (tn, tyn) = self.lower_expr(&args[1])?;
+                        match tyn {
+                            IrTy::Int => {
+                                let dest = self.fresh_temp();
+                                self.emit(IrInstr::Call {
+                                    dest: Some(dest),
+                                    name: "ferra_read_up_to".to_string(),
+                                    args: vec![t, tn],
+                                });
+                                Ok((
+                                    dest,
+                                    IrTy::Result(
+                                        Box::new(IrTy::Vec(Box::new(
+                                            IrTy::Int,
+                                        ))),
+                                        Box::new(IrTy::String),
+                                    ),
+                                ))
+                            }
+                            _ => err(format!(
+                                "`std::fs::read_up_to` expects `i32`, found `{tyn}`"
+                            )),
+                        }
+                    }
+                    _ => err(format!(
+                        "`std::fs::read_up_to` expects `&str`, found `{ty}`"
+                    )),
+                }
+            }
+            "std::time::unix_now" => {
+                // v4.2: `std::time::unix_now()` -> `i64` via the
+                // `ferra_unix_now` runtime helper.
+                if !args.is_empty() {
+                    return err(format!(
+                        "`std::time::unix_now` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_unix_now".to_string(),
+                    args: vec![],
+                });
+                Ok((dest, IrTy::Int))
+            }
             _ => {
                 if name.ends_with('!') {
                     return err(format!("unknown macro `{name}`"));
@@ -10754,6 +12484,38 @@ impl FnLower {
                     let ty = self.enum_ty(enum_name)?;
                     return Ok((dest, ty));
                 }
+                // v4.0: calling an `async fn` — the call does not
+                // run the body; it spawns the trampoline and
+                // returns a `Future<R>` (§8.1). `async fn` names
+                // are not in `sigs` (only their `__async_body_*`
+                // bodies are), so this must intercept before the
+                // plain-call fall-through.
+                if self.async_fns.contains_key(name) {
+                    let body_name = format!("__async_body_{name}");
+                    let body_sig = self.sigs.get(&body_name).cloned().ok_or_else(|| {
+                        format!(
+                            "internal error: missing signature for `{body_name}`"
+                        )
+                    })?;
+                    if args.len() != body_sig.params.len() {
+                        return err(format!(
+                            "internal error: wrong argument count for async fn `{name}` reached codegen"
+                        ));
+                    }
+                    let param_tys: Vec<IrTy> = body_sig
+                        .params
+                        .iter()
+                        .map(|(_, t)| t.clone())
+                        .collect();
+                    let ret_ty = body_sig.ret.clone();
+                    return self.lower_async_call(
+                        args,
+                        &param_tys,
+                        ret_ty,
+                        &format!("__async_tramp_{name}"),
+                        Some(name),
+                    );
+                }
                 // Phase 8: a generic function is monomorphized for
                 // this call's argument types; otherwise a plain
                 // call by name (also used for trait method calls,
@@ -10803,6 +12565,12 @@ impl FnLower {
                     self.coerce_vec_ptr_to_slice(t, &ty)
                 }
                 _ => (t, ty),
+            };
+            // v4.0: a concrete argument where the parameter is
+            // `dyn Trait` — box it (§8.2).
+            let (t, ty) = match &expected {
+                Some(exp) => self.maybe_coerce_to_dyn(t, ty, exp)?,
+                None => (t, ty),
             };
             // B0a: struct/tuple arguments are passed by
             // pointer (see `call_arg_temp`).
@@ -10980,6 +12748,11 @@ impl FnLower {
                 }
                 _ => None,
             },
+            // v4.0: `.await` on a `Future<T>` has type `T`.
+            Expr::Await(inner) => match self.base_ir_ty(inner)? {
+                Some(IrTy::Future(inner)) => Some(*inner),
+                _ => None,
+            },
             Expr::Range { .. } => None,
             Expr::If {
                 then_branch,
@@ -11069,6 +12842,19 @@ impl FnLower {
                         Box::new(IrTy::String),
                         Box::new(IrTy::String),
                     )),
+                    // v4.2: `std::fs::read_bytes` and
+                    // `std::time::unix_now`.
+                    "std::fs::read_bytes" => Some(IrTy::Result(
+                        Box::new(IrTy::Vec(Box::new(IrTy::Int))),
+                        Box::new(IrTy::String),
+                    )),
+                    // v4.2: `std::fs::read_up_to` (at most `n`
+                    // bytes; see the lowering arm above).
+                    "std::fs::read_up_to" => Some(IrTy::Result(
+                        Box::new(IrTy::Vec(Box::new(IrTy::Int))),
+                        Box::new(IrTy::String),
+                    )),
+                    "std::time::unix_now" => Some(IrTy::Int),
                     // `std::net` (docs/design/NET.md §1.1/§1.7).
                     "std::net::TcpListener::bind" => Some(IrTy::Result(
                         Box::new(IrTy::TcpListener),
@@ -11235,6 +13021,21 @@ impl FnLower {
                         ])),
                         Box::new(IrTy::String),
                     )),
+                    // v4.2 (docs/design/V4.2.md §1.5/§4.1): the
+                    // socket extensions. `try_clone`'s payload
+                    // type depends on the receiver, so it is
+                    // resolved by the lowering arm above, not here.
+                    "shutdown" | "set_read_timeout"
+                    | "set_write_timeout" | "set_nonblocking" => {
+                        Some(IrTy::Result(
+                            Box::new(IrTy::Unit),
+                            Box::new(IrTy::String),
+                        ))
+                    }
+                    "local_addr" => Some(IrTy::Result(
+                        Box::new(IrTy::String),
+                        Box::new(IrTy::String),
+                    )),
                     "push" | "push_str" | "insert" | "remove" => {
                         Some(IrTy::Unit)
                     }
@@ -11351,6 +13152,16 @@ impl FnLower {
                 (ir_ty_to_ast(&recv), is_ref, Some((bt, bty)))
             }
         };
+        // v4.0: a `dyn Trait` receiver — dynamic dispatch through
+        // the vtable (§8.2). Intercepted here, before
+        // `resolve_trait_method` (which only knows concrete
+        // impls and would find nothing for a trait-object
+        // receiver).
+        if let Type::Dyn(tr) = &recv_ast {
+            return Ok(Some(
+                self.try_lower_dyn_call(base, &tr, name, args, fallback)?,
+            ));
+        }
         let resolved = crate::traits::resolve_trait_method(
             &self.traits,
             &self.trait_impls,
@@ -11438,6 +13249,165 @@ impl FnLower {
         Ok(Some(self.lower_plain_call(&mangled, &call_args)?))
     }
 
+    /// v4.0: lower a method call on a `dyn Trait` receiver through
+    /// the vtable (docs/design/V4.0.md §8.2): the method's index
+    /// in the trait's declaration order is its vtable slot (slot
+    /// 0 is the drop function), so `fn_ptr = *(vtable + 8 *
+    /// (1 + idx))` and the receiver argument is the data pointer
+    /// (`box + 8`) — the method's `&self`/`&mut self` parameter.
+    /// The receiver lowers in `Read` context: the box itself is
+    /// not moved by the call (a `&mut self` method mutates
+    /// through the data pointer). The method's parameter and
+    /// return types come from the trait declaration directly —
+    /// object safety forbids `Self` (other than the receiver),
+    /// generics and associated types there, so no substitution
+    /// is needed.
+    fn try_lower_dyn_call(
+        &mut self,
+        base: &Expr,
+        tr: &str,
+        name: &str,
+        args: &[Expr],
+        fallback: Option<(Temp, IrTy)>,
+    ) -> Result<(Temp, IrTy), String> {
+        let methods = self.traits.get(tr).cloned().ok_or_else(|| {
+            format!("internal error: unknown trait `{tr}` reached codegen")
+        })?;
+        let Some(idx) = methods.iter().position(|m| m.name == name) else {
+            return err(format!(
+                "method `{name}` is not a method of trait `{tr}`"
+            ));
+        };
+        let method = methods[idx].clone();
+        let Some(kind) = crate::traits::trait_self_kind(&method) else {
+            return err(format!(
+                "internal error: trait method `{name}` of trait `{tr}` has no `self` parameter"
+            ));
+        };
+        if kind == SelfKind::ByValue {
+            return err(format!(
+                "internal error: `dyn {tr}` method `{name}` takes `self` by value; the type checker should have rejected the trait as not object-safe"
+            ));
+        }
+        let (bt, bty) = match fallback {
+            Some((bt, bty)) => (bt, bty),
+            None => self.lower_expr_ctx(base, UseCtx::Read)?,
+        };
+        if !matches!(bty, IrTy::Dyn(_)) {
+            return err(format!(
+                "internal error: expected a `dyn {tr}` receiver, found `{bty}`"
+            ));
+        }
+        // vtable = *box; kind = *(vtable + 0); fn_ptr =
+        // *(vtable + 8 * (2 + idx)) — the vtable layout is
+        // `[kind, drop, method_0, ...]` (§8.2). The receiver
+        // argument depends on the kind: 0 (every concrete type
+        // except `String`) passes the ADDRESS of the data slot
+        // (`box + 8`) — the method takes `&self` / `&mut self`,
+        // a pointer to the concrete value, and the box owns that
+        // value's slot, so a `&mut self` method mutates through
+        // it. 1 (`String` only) passes the LOADED data value:
+        // a `&String` IS the length-prefixed buffer pointer
+        // itself (see `lower_ref`), so the address of the slot
+        // holding it is the wrong shape — `self.len()` would
+        // read the pointer as the length. (The data VALUE itself
+        // is only the receiver for the drop function, which takes
+        // it by value — see `ferra_dyn_drop`.)
+        let vt = self.fresh_temp();
+        self.emit(IrInstr::Load { dest: vt, addr: bt });
+        let kind = self.fresh_temp();
+        self.emit(IrInstr::LoadOff {
+            dest: kind,
+            base: vt,
+            offset: 0,
+        });
+        let fn_ptr = self.fresh_temp();
+        self.emit(IrInstr::LoadOff {
+            dest: fn_ptr,
+            base: vt,
+            offset: 8 * (2 + idx) as i64,
+        });
+        let eight = self.const_val(8);
+        let data = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: data,
+            op: IrBinOp::Add,
+            lhs: bt,
+            rhs: eight,
+        });
+        // Branch on the kind: the receiver temp is assigned on
+        // both paths and read after the join (a temp assigned
+        // on two predecessor blocks is one slot, like an
+        // if/else assignment).
+        let is_str = self.fresh_temp();
+        let one = self.const_val(1);
+        self.emit(IrInstr::Bin {
+            dest: is_str,
+            op: IrBinOp::Eq,
+            lhs: kind,
+            rhs: one,
+        });
+        let str_label = self.fresh_label();
+        let join_label = self.fresh_label();
+        self.emit(IrInstr::JumpIf {
+            cond: is_str,
+            label: str_label,
+        });
+        let recv = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: recv,
+            op: IrBinOp::Add,
+            lhs: bt,
+            rhs: eight,
+        });
+        self.emit(IrInstr::Jump { label: join_label });
+        self.emit(IrInstr::Label(str_label));
+        self.emit(IrInstr::Load {
+            dest: recv,
+            addr: data,
+        });
+        self.emit(IrInstr::Label(join_label));
+        let mut call_args: Vec<Temp> = vec![recv];
+        for (i, arg) in args.iter().enumerate() {
+            // The method's parameters after the receiver
+            // (`method.params[0]` is `self`).
+            let param_ty = match method.params.get(i + 1) {
+                Some(p) => Some(resolve_ty(&p.ty, &mut self.tables)?),
+                None => None,
+            };
+            let (t, ty) = self.with_expected(param_ty.clone(), |s| {
+                s.lower_expr_ctx(arg, UseCtx::Move)
+            })?;
+            let (t, ty) = match &param_ty {
+                Some(exp) => self.maybe_coerce_to_dyn(t, ty, exp)?,
+                None => (t, ty),
+            };
+            call_args.push(self.call_arg_temp(t, &ty));
+        }
+        let ret_ty = match &method.ret {
+            Some(t) => resolve_ty(t, &mut self.tables)?,
+            None => IrTy::Unit,
+        };
+        if ret_ty == IrTy::Unit {
+            self.emit(IrInstr::DynCall {
+                dest: None,
+                fn_ptr,
+                args: call_args,
+            });
+            let t = self.fresh_temp();
+            self.emit(IrInstr::Const { dest: t, val: 0 });
+            Ok((t, IrTy::Unit))
+        } else {
+            let dest = self.fresh_temp();
+            self.emit(IrInstr::DynCall {
+                dest: Some(dest),
+                fn_ptr,
+                args: call_args,
+            });
+            Ok((dest, ret_ty))
+        }
+    }
+
     /// Lower a call by name from already-lowered (temp, type)
     /// arguments (v1.1): a generic function monomorphizes for the
     /// argument types, otherwise the callee's signature is looked
@@ -11469,6 +13439,9 @@ impl FnLower {
                 IrTy::Slice(_) => self.coerce_vec_ptr_to_slice(t, &ty),
                 _ => (t, ty),
             };
+            // v4.0: a concrete argument where the parameter is
+            // `dyn Trait` — box it (§8.2).
+            let (t, ty) = self.maybe_coerce_to_dyn(t, ty, pty)?;
             call_args.push(self.call_arg_temp(t, &ty));
         }
         let ret = sig.ret.clone();
@@ -11552,8 +13525,14 @@ impl FnLower {
                         | IrTy::Mutex(_)
                         | IrTy::Guard(_)
                         | IrTy::Handle(_)
+                        | IrTy::Dyn(_)
+                        | IrTy::Future(_)
                         | IrTy::Sender(_)
                         | IrTy::Receiver(_)
+                        | IrTy::AtomicBool
+                        | IrTy::AtomicI32
+                        | IrTy::AtomicUsize
+                        | IrTy::Condvar
                         | IrTy::TcpListener
                         | IrTy::TcpStream
                         | IrTy::UdpSocket => {

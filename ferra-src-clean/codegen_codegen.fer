@@ -147,9 +147,10 @@ pub fn codegen_data_add(names: &mut Vec<String>, offs: &mut Vec<i32>, rodata: &V
 
 // Build `.rodata` for a program: length-prefixed interned
 // strings, runtime constants, length-prefixed file-error
-// messages, then the writable `ferra_argc` / `ferra_argv`
-// quads. Mirrors `build_rodata` in `src/elf.rs`.
-pub fn codegen_build_rodata(strs: &Vec<String>, rodata: &mut Vec<i32>, data_names: &mut Vec<String>, data_off: &mut Vec<i32>) {
+// messages, then the `dyn Trait` vtables, then the writable
+// `ferra_argc` / `ferra_argv` quads. Mirrors `build_rodata`
+// in `src/elf.rs`.
+pub fn codegen_build_rodata(prog: &IrProgram, strs: &Vec<String>, rodata: &mut Vec<i32>, data_names: &mut Vec<String>, data_off: &mut Vec<i32>) {
     let mut i = 0;
     while i < strs.len() {
         let s = format!("{}", strs[i]);
@@ -186,6 +187,8 @@ pub fn codegen_build_rodata(strs: &Vec<String>, rodata: &mut Vec<i32>, data_name
     codegen_rodata_str(&mut *rodata, "send on closed channel\n");
     codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_chan_cap");
     codegen_rodata_str(&mut *rodata, "channel capacity must be positive\n");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, ".Lferra_mutex_poisoned");
+    codegen_rodata_str(&mut *rodata, "mutex is poisoned\n");
     // File-error payloads (length-prefixed, read through
     // `ferra_string_from`).
     let e1 = "cannot open file".to_string();
@@ -233,6 +236,26 @@ pub fn codegen_build_rodata(strs: &Vec<String>, rodata: &mut Vec<i32>, data_name
     codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l7);
     let idx7 = data_off.len() - 1;
     data_off[idx7] = data_off[idx7] - e7.len();
+    // v3.4 (docs/design/V3.4.md §7): the `Err` payloads of the
+    // two new std functions `remove_file` / `remove_dir`.
+    let e11 = "file not found".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e11);
+    let l11 = format!(".Lferra_notfound_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l11);
+    let idx11 = data_off.len() - 1;
+    data_off[idx11] = data_off[idx11] - e11.len();
+    let e12 = "cannot remove file".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e12);
+    let l12 = format!(".Lferra_remove_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l12);
+    let idx12 = data_off.len() - 1;
+    data_off[idx12] = data_off[idx12] - e12.len();
+    let e13 = "cannot remove directory".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e13);
+    let l13 = format!(".Lferra_rmdir_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l13);
+    let idx13 = data_off.len() - 1;
+    data_off[idx13] = data_off[idx13] - e13.len();
     // LSP port (P0): the `Err` payloads of the two new
     // stdin std functions.
     let e8 = "eof".to_string();
@@ -253,6 +276,80 @@ pub fn codegen_build_rodata(strs: &Vec<String>, rodata: &mut Vec<i32>, data_name
     codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l10);
     let idx10 = data_off.len() - 1;
     data_off[idx10] = data_off[idx10] - e10.len();
+    // v3.2 (B4): the `Err` payloads of the socket builtins
+    // and of `String::from_utf8` — length-prefixed, read
+    // through `ferra_string_from` (see `emit_net_err`).
+    let n1 = "invalid address".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n1);
+    let ln1 = format!(".Lferra_net_invalid_addr");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln1);
+    let idxn1 = data_off.len() - 1;
+    data_off[idxn1] = data_off[idxn1] - n1.len();
+    let n2 = "cannot bind address".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n2);
+    let ln2 = format!(".Lferra_net_bind_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln2);
+    let idxn2 = data_off.len() - 1;
+    data_off[idxn2] = data_off[idxn2] - n2.len();
+    let n3 = "cannot connect".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n3);
+    let ln3 = format!(".Lferra_net_connect_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln3);
+    let idxn3 = data_off.len() - 1;
+    data_off[idxn3] = data_off[idxn3] - n3.len();
+    let n4 = "accept failed".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n4);
+    let ln4 = format!(".Lferra_net_accept_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln4);
+    let idxn4 = data_off.len() - 1;
+    data_off[idxn4] = data_off[idxn4] - n4.len();
+    let n5 = "read failed".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n5);
+    let ln5 = format!(".Lferra_net_read_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln5);
+    let idxn5 = data_off.len() - 1;
+    data_off[idxn5] = data_off[idxn5] - n5.len();
+    let n6 = "invalid read size".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n6);
+    let ln6 = format!(".Lferra_net_readsize_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln6);
+    let idxn6 = data_off.len() - 1;
+    data_off[idxn6] = data_off[idxn6] - n6.len();
+    let n7 = "write failed".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n7);
+    let ln7 = format!(".Lferra_net_write_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln7);
+    let idxn7 = data_off.len() - 1;
+    data_off[idxn7] = data_off[idxn7] - n7.len();
+    let n8 = "invalid utf-8".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &n8);
+    let ln8 = format!(".Lferra_net_utf8_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &ln8);
+    let idxn8 = data_off.len() - 1;
+    data_off[idxn8] = data_off[idxn8] - n8.len();
+    // v4.0: `dyn Trait` vtables (§8.2) — one region per
+    // (trait, concrete type) pair, `[kind, drop,
+    // method_0, ...]`, 8 bytes per slot. The slots start
+    // zeroed and are filled by `ferra_dyn_vtables_init`
+    // at startup: rodata holds no relocations, so the
+    // function addresses cannot be baked in here.
+    let mut v = 0;
+    while v < ir_program_dyn_vt_count(prog) {
+        while rodata.len() % 8 != 0 {
+            rodata.push(0);
+        }
+        let tr = ir_program_dyn_vt_trait(prog, v);
+        let mg = ir_program_dyn_vt_mangle(prog, v);
+        let label = format!("__vtable_{}_{}", tr, mg);
+        codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &label);
+        let nfns = ir_program_dyn_vt_nfns(prog, v);
+        let mut z = 0;
+        while z < 8 * (nfns + 1) {
+            rodata.push(0);
+            z += 1;
+        }
+        v += 1;
+    }
     // Two writable quads for argc/argv, written by
     // `_start` and read by `ferra_args`.
     while rodata.len() % 8 != 0 {
@@ -376,6 +473,53 @@ pub fn codegen_emit_call(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i3
         j += 1;
     }
     x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, name);
+    let cleanup = n_stack * 8 + pad;
+    if cleanup > 0 {
+        if cleanup <= 127 {
+            x86_imm8_reg(&mut *code, 0, X86_RSP, cleanup);
+        } else {
+            x86_b(&mut *code, 72);
+            x86_b(&mut *code, 129);
+            x86_b(&mut *code, 196);
+            x86_u32(&mut *code, cleanup);
+        }
+    }
+}
+
+// v4.0: an indirect call through the function pointer in
+// the `fn_ptr` temp (`dyn Trait` dispatch, §8.2) — the same
+// argument passing and stack discipline as
+// `codegen_emit_call`, but the target is loaded into %rax
+// after the arguments are placed (`call *%rax`), so %rax
+// is free as the call target (it is not an argument
+// register). Mirrors `emit_dyn_call` in `src/elf.rs`.
+pub fn codegen_emit_dyn_call(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, fn_ptr: i32, args: &Vec<i32>) {
+    let mut n_stack = 0;
+    if args.len() > 6 {
+        n_stack = args.len() - 6;
+    }
+    let mut pad = 0;
+    if n_stack % 2 == 1 {
+        pad = 8;
+    }
+    if pad > 0 {
+        x86_imm8_reg(&mut *code, 5, X86_RSP, 8);
+    }
+    // Stack arguments, pushed in reverse order.
+    let mut i = args.len();
+    while i > 6 {
+        i -= 1;
+        x86_mov_slot_to_reg(&mut *code, args[i], X86_RAX);
+        x86_push_reg(&mut *code, X86_RAX);
+    }
+    let mut j = 0;
+    while j < args.len() && j < 6 {
+        x86_mov_slot_to_reg(&mut *code, args[j], codegen_arg_reg(j));
+        j += 1;
+    }
+    x86_mov_slot_to_reg(&mut *code, fn_ptr, X86_RAX);
+    let bs = vec![255, 208];
+    x86_raw(&mut *code, &bs);
     let cleanup = n_stack * 8 + pad;
     if cleanup > 0 {
         if cleanup <= 127 {
@@ -554,7 +698,7 @@ pub fn codegen_emit_bin(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32
 // Emit one IR instruction row. `f` is the function index
 // (labels are per-function). `strs` is the program's
 // string table (for `PrintLit` lengths).
-pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, asm_strs: &Vec<String>, f: i32, row: i32, cerr: &mut Vec<String>) {
+pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, asm_strs: &Vec<String>, irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, f: i32, row: i32, cerr: &mut Vec<String>) {
     let kind = ir_ins_kind(ins, row);
     let dest = ir_ins_dest(ins, row);
     let a = ir_ins_a(ins, row);
@@ -903,6 +1047,39 @@ pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i
         }
         return;
     }
+    // v4.0: `t{dest} = vtable_addr {trait} (ty {b})` — the
+    // address of the vtable for the (trait, concrete type)
+    // pair (§8.2), a rodata symbol filled by
+    // `ferra_dyn_vtables_init` at startup. RIP-relative
+    // `lea` against a DATA symbol (like `IR_STRCONST`).
+    if kind == IR_VTABLEADDR {
+        let tr = format!("{}", call_names[a]);
+        let mg = ir_ty_mangle(&*irt, &*irch, &*iss, b);
+        let label = format!("__vtable_{}_{}", tr, mg);
+        x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RAX, &label);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    // v4.0: an indirect call through a function pointer
+    // (`dyn Trait` dispatch, §8.2) — the same argument
+    // passing as `IR_CALL`, but the target comes from a
+    // temp, loaded into %rax after the arguments are
+    // placed (`call *%rax`).
+    if kind == IR_DYNCALL {
+        let lst = ir_ins_lst(ins, row);
+        let llen = ir_ins_llen(ins, row);
+        let mut args: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < llen {
+            args.push(ich[lst + i]);
+            i += 1;
+        }
+        codegen_emit_dyn_call(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, a, &args);
+        if dest >= 0 {
+            x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        }
+        return;
+    }
     if kind == IR_PRINT {
         let mut fd = 1;
         if c == 1 {
@@ -996,7 +1173,7 @@ pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i
 // 16(%rbp), 24(%rbp), ...), the hidden out-pointer for a
 // struct/tuple return (extra last argument, after all
 // declared parameters — B0a ABI), then every instruction.
-pub fn codegen_emit_fn(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, asm_strs: &Vec<String>, fn_names: &Vec<String>, fn_meta: &Vec<i32>, fnch: &Vec<i32>, f: i32, cerr: &mut Vec<String>) {
+pub fn codegen_emit_fn(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, asm_strs: &Vec<String>, irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, fn_names: &Vec<String>, fn_meta: &Vec<i32>, fnch: &Vec<i32>, f: i32, cerr: &mut Vec<String>) {
     let name = format!("{}", fn_names[f]);
     let base = f * IR_FN_STRIDE;
     let ret_ptr = fn_meta[base + 1];
@@ -1043,7 +1220,7 @@ pub fn codegen_emit_fn(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>
     let mut j = 0;
     while j < ins_len {
         let row = ins_start + j;
-        codegen_emit_instr(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *labf, &mut *labi, &mut *labo, &*ins, &*ich, &*call_names, &*strs, &*asm_strs, f, row, &mut *cerr);
+        codegen_emit_instr(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *labf, &mut *labi, &mut *labo, &*ins, &*ich, &*call_names, &*strs, &*asm_strs, &*irt, &*irch, &*iss, f, row, &mut *cerr);
         j += 1;
     }
 }
@@ -1066,6 +1243,41 @@ pub fn codegen_emit_fn(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>
 // carry the function/instruction in the message, so no
 // rejection is ever a bare `error: codegen:` with no
 // location or context.
+// v4.0: `ferra_dyn_vtables_init()` — fill every
+// vtable's slots with the function addresses
+// (docs/design/V4.0.md §8.2). The vtables live in
+// rodata as zeroed regions (see
+// `codegen_build_rodata`); this runs once from the
+// entry shim before `main`, so a `VTableAddr` always
+// reads initialised slots. Slot 0 is the receiver
+// kind (0/1, §8.2); the drop function goes in slot 1
+// and the methods in slots 2+. One `lea` per function
+// address, stored at `8 * (slot)` from the vtable base.
+// Mirrors `emit_dyn_vtables_init` in `src/elf.rs`.
+pub fn codegen_emit_dyn_vtables_init(prog: &IrProgram, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>) {
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_dyn_vtables_init");
+    let mut v = 0;
+    while v < ir_program_dyn_vt_count(prog) {
+        let tr = ir_program_dyn_vt_trait(prog, v);
+        let mg = ir_program_dyn_vt_mangle(prog, v);
+        let kind = ir_program_dyn_vt_kind(prog, v);
+        let label = format!("__vtable_{}_{}", tr, mg);
+        x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, &label);
+        x86_mov_imm32_reg(&mut *code, X86_RAX, kind);
+        x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RCX, 0);
+        let nfns = ir_program_dyn_vt_nfns(prog, v);
+        let mut i = 0;
+        while i < nfns {
+            let fname = ir_program_dyn_vt_fn(prog, v, i);
+            x86_lea_rip_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RAX, &fname);
+            x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RCX, (i + 1) * 8);
+            i += 1;
+        }
+        v += 1;
+    }
+    x86_ret(&mut *code);
+}
+
 pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
     let fn_names: Vec<String> = ir_opt_copy_str(&prog.fn_names);
     let fn_meta: Vec<i32> = ir_opt_copy_i32(&prog.fn_meta);
@@ -1102,7 +1314,7 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
     let mut ri = 0;
     while ri < ir_ins_count(&ins) {
         let k = ir_ins_kind(&ins, ri);
-        if k < 0 || k > IR_ASM {
+        if k < 0 || k > IR_DYNCALL {
             let msg = format!("unsupported IR instruction kind {}", k);
             return codegen_result_err(msg, "".to_string(), 0, 1);
         }
@@ -1134,6 +1346,11 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
     let bs2 = vec![72, 141, 68, 36, 8];
     x86_raw(&mut code, &bs2);
     x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_argv");
+    // v4.0: fill the `dyn Trait` vtables before any user
+    // code can coerce a value (§8.2).
+    if ir_program_dyn_vt_count(prog) > 0 {
+        x86_call_sym(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, "ferra_dyn_vtables_init");
+    }
     x86_call_sym(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, "main");
     x86_rr(&mut code, 137, -1, X86_RAX, X86_RDI);
     x86_mov_imm32_reg(&mut code, X86_RAX, 231);
@@ -1141,14 +1358,20 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
     let mut cerr: Vec<String> = Vec::new();
     let mut f = 0;
     while f < fn_names.len() {
-        codegen_emit_fn(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &asm_strs, &fn_names, &fn_meta, &fnch, f, &mut cerr);
+        codegen_emit_fn(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &asm_strs, &irt, &irch, &iss, &fn_names, &fn_meta, &fnch, f, &mut cerr);
         f += 1;
     }
     if cerr.len() > 0 {
         return codegen_result_err(cerr[0].clone(), "".to_string(), 0, 1);
     }
     runtime_emit(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut ln, &mut lo);
-    codegen_build_rodata(&strs, &mut rodata, &mut data_names, &mut data_off);
+    // v4.0: the `dyn Trait` vtable initializer (only when
+    // the program has vtables — it is called from `_start`
+    // before `main`).
+    if ir_program_dyn_vt_count(prog) > 0 {
+        codegen_emit_dyn_vtables_init(prog, &mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so);
+    }
+    codegen_build_rodata(prog, &strs, &mut rodata, &mut data_names, &mut data_off);
     let text_vaddr = X86_BASE + X86_TEXT_OFF;
     let data_vaddr = text_vaddr + code.len();
     let bad = x86_patch_fixups(&mut code, &fp, &fk, &fnm, &ff, &fl, &sn, &so, &labf, &labi, &labo, &ln, &lo, &data_names, &data_off, text_vaddr, data_vaddr);
@@ -1248,7 +1471,7 @@ pub fn codegen_emit_freestanding(prog: &IrProgram, text_base: i32, multiboot: i3
     let mut ri = 0;
     while ri < ir_ins_count(&ins) {
         let k = ir_ins_kind(&ins, ri);
-        if k < 0 || k > IR_ASM {
+        if k < 0 || k > IR_DYNCALL {
             let msg = format!("unsupported IR instruction kind {}", k);
             return codegen_result_err(msg, "".to_string(), 0, 1);
         }
@@ -1303,7 +1526,7 @@ pub fn codegen_emit_freestanding(prog: &IrProgram, text_base: i32, multiboot: i3
     let mut cerr: Vec<String> = Vec::new();
     let mut f = 0;
     while f < fn_names.len() {
-        codegen_emit_fn(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &asm_strs, &fn_names, &fn_meta, &fnch, f, &mut cerr);
+        codegen_emit_fn(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &asm_strs, &irt, &irch, &iss, &fn_names, &fn_meta, &fnch, f, &mut cerr);
         f += 1;
     }
     if cerr.len() > 0 {

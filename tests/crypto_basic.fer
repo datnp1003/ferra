@@ -1,0 +1,412 @@
+// docs/design/V4.2.md §4.8: crypto test vectors — SHA-256 (FIPS 180-4),
+// HMAC-SHA-256 (RFC 4231), HKDF-SHA-256 (RFC 5869), AES-128/256-GCM
+// (NIST), ChaCha20-Poly1305 (RFC 8439), X25519 (RFC 7748), P-256 +
+// ECDSA (openssl as oracle; RFC 6979 deterministic nonce), base64,
+// PEM, random_bytes. Every check prints `name OK` or `name MISMATCH ...`.
+// Expected stdout is asserted exactly by tests/crypto_e2e.rs.
+fn hexv(s: &str) -> Vec<u8> {
+    match crypto::from_hex(s) {
+        Ok(v) => return v,
+        Err(e) => {
+            println!("hex err {}", e);
+            let empty: Vec<u8> = Vec::new();
+            return empty;
+        },
+    }
+}
+
+fn check(name: &str, got: Vec<u8>, want_hex: &str) {
+    let h = crypto::to_hex(&got);
+    if h == want_hex {
+        println!("{} OK", name);
+    } else {
+        println!("{} MISMATCH got {} want {}", name, h, want_hex);
+    }
+}
+
+fn check_str(name: &str, got: &str, want: &str) {
+    if got == want {
+        println!("{} OK", name);
+    } else {
+        println!("{} MISMATCH got {} want {}", name, got, want);
+    }
+}
+
+fn main() {
+    // ---- SHA-256 (FIPS 180-4) ----
+    check(
+        "sha256 empty",
+        crypto::sha256(&hexv("")),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    );
+    check(
+        "sha256 abc",
+        crypto::sha256(&hexv("616263")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    );
+    check(
+        "sha256 56byte",
+        crypto::sha256(
+            &hexv(
+                "6162636462636465636465666465666765666768666768696768696a68696a6b696a6b6c6a6b6c6d6b6c6d6e6c6d6e6f6d6e6f706e6f7071",
+            ),
+        ),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+    );
+    // 1,000,000 x "a"
+    let mut million: Vec<u8> = Vec::new();
+    let mut mi = 0;
+    while mi < 1000000 {
+        million.push(97);
+        mi = mi + 1;
+    }
+    check(
+        "sha256 1M a",
+        crypto::sha256(&million),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+    );
+
+    // ---- HMAC-SHA-256 (RFC 4231 test cases 1-3) ----
+    let k1 = hexv("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+    check(
+        "hmac 1",
+        crypto::hmac_sha256(&k1, &hexv("4869205468657265")),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+    );
+    check(
+        "hmac 2",
+        crypto::hmac_sha256(
+            &hexv("4a656665"),
+            &hexv("7768617420646f2079612077616e7420666f72206e6f7468696e673f"),
+        ),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    );
+    let k3 = hexv("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let m3 = hexv(
+        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    );
+    check(
+        "hmac 3",
+        crypto::hmac_sha256(&k3, &m3),
+        "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+    );
+
+    // ---- HKDF-SHA-256 (RFC 5869 test cases 1 and 3) ----
+    let ikm1 = hexv("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+    let salt1 = hexv("000102030405060708090a0b0c");
+    let info1 = hexv("f0f1f2f3f4f5f6f7f8f9");
+    match crypto::hkdf_sha256(&salt1, &ikm1, &info1, 42) {
+        Ok(
+            v,
+        ) => check(
+            "hkdf 1",
+            v,
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+        ),
+        Err(e) => println!("hkdf 1 err {}", e),
+    }
+    let empty: Vec<u8> = Vec::new();
+    match crypto::hkdf_sha256(
+        &empty,
+        &hexv("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"),
+        &empty,
+        42,
+    ) {
+        Ok(
+            v,
+        ) => check(
+            "hkdf 3",
+            v,
+            "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+        ),
+        Err(e) => println!("hkdf 3 err {}", e),
+    }
+    match crypto::hkdf_sha256(&salt1, &ikm1, &info1, 8161) {
+        Ok(_) => println!("hkdf too large UNEXPECTED OK"),
+        Err(e) => println!("hkdf too large err {}", e),
+    }
+
+    // ---- AES-GCM (NIST vectors; ciphertext+tag) ----
+    // AES-128, empty plaintext, 96-bit zero IV.
+    let aes128_zero = hexv("00000000000000000000000000000000");
+    let iv12 = hexv("000000000000000000000000");
+    match crypto::aes_gcm_encrypt(&aes128_zero, &iv12, &empty, &empty) {
+        Ok(v) => check("aes128 tc3", v, "58e2fccefa7e3061367f1d57a4e7455a"),
+        Err(e) => println!("aes128 tc3 err {}", e),
+    }
+    // AES-128, 16 zero bytes, 96-bit zero IV.
+    let pt16 = hexv("00000000000000000000000000000000");
+    match crypto::aes_gcm_encrypt(&aes128_zero, &iv12, &pt16, &empty) {
+        Ok(
+            v,
+        ) => check(
+            "aes128 tc4",
+            v,
+            "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf",
+        ),
+        Err(e) => println!("aes128 tc4 err {}", e),
+    }
+    // AES-128, 64 zero bytes.
+    let mut pt64: Vec<u8> = Vec::new();
+    let mut pi = 0;
+    while pi < 64 {
+        pt64.push(0);
+        pi = pi + 1;
+    }
+    match crypto::aes_gcm_encrypt(&aes128_zero, &iv12, &pt64, &empty) {
+        Ok(
+            v,
+        ) => check(
+            "aes128 tc5",
+            v,
+            "0388dace60b6a392f328c2b971b2fe78f795aaab494b5923f7fd89ff948bc1e0200211214e7394da2089b6acd093abe0c94da219118e297d7b7ebcbcc9c388f2a25c524b069089f1674445d64e18c4f5",
+        ),
+        Err(e) => println!("aes128 tc5 err {}", e),
+    }
+    // AES-128, 60 bytes + AAD.
+    let mut pt60: Vec<u8> = Vec::new();
+    let mut pj = 0;
+    while pj < 60 {
+        pt60.push(0);
+        pj = pj + 1;
+    }
+    let aad60 = hexv("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+    match crypto::aes_gcm_encrypt(&aes128_zero, &iv12, &pt60, &aad60) {
+        Ok(
+            v,
+        ) => check(
+            "aes128 tc6",
+            v,
+            "0388dace60b6a392f328c2b971b2fe78f795aaab494b5923f7fd89ff948bc1e0200211214e7394da2089b6acd093abe0c94da219118e297d7b7ebcbcb2f2efa9aea5cd41574a935c360dab7d",
+        ),
+        Err(e) => println!("aes128 tc6 err {}", e),
+    }
+    // AES-256.
+    let aes256_zero = hexv("0000000000000000000000000000000000000000000000000000000000000000");
+    match crypto::aes_gcm_encrypt(&aes256_zero, &iv12, &empty, &empty) {
+        Ok(v) => check("aes256 tc13", v, "530f8afbc74536b9a963b4f1c4cb738b"),
+        Err(e) => println!("aes256 tc13 err {}", e),
+    }
+    match crypto::aes_gcm_encrypt(&aes256_zero, &iv12, &pt16, &empty) {
+        Ok(
+            v,
+        ) => check(
+            "aes256 tc14",
+            v,
+            "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919",
+        ),
+        Err(e) => println!("aes256 tc14 err {}", e),
+    }
+    match crypto::aes_gcm_encrypt(&aes256_zero, &iv12, &pt64, &empty) {
+        Ok(
+            v,
+        ) => check(
+            "aes256 tc15",
+            v,
+            "cea7403d4d606b6e074ec5d3baf39d18726003ca37a62a74d1a2f58e7506358edd4ab1284d4ae17b41e85924470c36f74741cbe181bb7f30617c1de3ab0c3a1f5d5c0cd0c7b0138ac868f227d053cd0b",
+        ),
+        Err(e) => println!("aes256 tc15 err {}", e),
+    }
+    match crypto::aes_gcm_encrypt(&aes256_zero, &iv12, &pt60, &aad60) {
+        Ok(
+            v,
+        ) => check(
+            "aes256 tc16",
+            v,
+            "cea7403d4d606b6e074ec5d3baf39d18726003ca37a62a74d1a2f58e7506358edd4ab1284d4ae17b41e85924470c36f74741cbe181bb7f30617c1de3578e68dd32f3e9424c13697ff9d54f0a",
+        ),
+        Err(e) => println!("aes256 tc16 err {}", e),
+    }
+    // AES-GCM round trip + tamper.
+    match crypto::aes_gcm_encrypt(&aes128_zero, &iv12, &hexv("68656c6c6f"), &empty) {
+        Ok(ct) => {
+            match crypto::aes_gcm_decrypt(&aes128_zero, &iv12, &ct, &empty) {
+                Ok(pt) => check("aes roundtrip", pt, "68656c6c6f"),
+                Err(e) => println!("aes roundtrip err {}", e),
+            }
+            let mut bad: Vec<u8> = Vec::new();
+            let mut bi = 0;
+            while bi < ct.len() {
+                bad.push(ct[bi]);
+                bi = bi + 1;
+            }
+            bad[0] = bad[0] ^ 1;
+            match crypto::aes_gcm_decrypt(&aes128_zero, &iv12, &bad, &empty) {
+                Ok(_) => println!("aes tamper UNEXPECTED OK"),
+                Err(e) => println!("aes tamper err {}", e),
+            }
+        }
+        Err(e) => println!("aes enc err {}", e),
+    }
+    // AES-GCM bad key / nonce lengths.
+    match crypto::aes_gcm_encrypt(
+        &hexv("000000000000000000000000000000000000000000000000"),
+        &iv12,
+        &empty,
+        &empty,
+    ) {
+        Ok(_) => println!("aes bad key UNEXPECTED OK"),
+        Err(e) => println!("aes bad key err {}", e),
+    }
+
+    // ---- ChaCha20-Poly1305 (RFC 8439 section 2.8.2) ----
+    let chacha_key = hexv("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+    let chacha_nonce = hexv("070000004041424344454647");
+    let chacha_aad = hexv("50515253c0c1c2c3c4c5c6c7");
+    let chacha_pt = hexv(
+        "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e",
+    );
+    match crypto::chacha20_poly1305_encrypt(&chacha_key, &chacha_nonce, &chacha_pt, &chacha_aad) {
+        Ok(
+            v,
+        ) => check(
+            "chacha 2.8.2",
+            v,
+            "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691",
+        ),
+        Err(e) => println!("chacha 2.8.2 err {}", e),
+    }
+    // Empty plaintext tag (independent Python reference).
+    match crypto::chacha20_poly1305_encrypt(&chacha_key, &chacha_nonce, &empty, &empty) {
+        Ok(v) => check("chacha empty", v, "a0784d7a4716f3feb4f64e7f4b39bf04"),
+        Err(e) => println!("chacha empty err {}", e),
+    }
+    // ChaCha round trip + tamper.
+    match crypto::chacha20_poly1305_encrypt(
+        &chacha_key,
+        &chacha_nonce,
+        &hexv("68656c6c6f"),
+        &chacha_aad,
+    ) {
+        Ok(ct) => {
+            match crypto::chacha20_poly1305_decrypt(&chacha_key, &chacha_nonce, &ct, &chacha_aad) {
+                Ok(pt) => check("chacha roundtrip", pt, "68656c6c6f"),
+                Err(e) => println!("chacha roundtrip err {}", e),
+            }
+            let mut bad: Vec<u8> = Vec::new();
+            let mut bi = 0;
+            while bi < ct.len() {
+                bad.push(ct[bi]);
+                bi = bi + 1;
+            }
+            bad[0] = bad[0] ^ 1;
+            match crypto::chacha20_poly1305_decrypt(&chacha_key, &chacha_nonce, &bad, &chacha_aad) {
+                Ok(_) => println!("chacha tamper UNEXPECTED OK"),
+                Err(e) => println!("chacha tamper err {}", e),
+            }
+        }
+        Err(e) => println!("chacha enc err {}", e),
+    }
+
+    // ---- X25519 (RFC 7748 section 5.2 + 6.1) ----
+    let alice_priv = hexv("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    let bob_priv = hexv("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    let bob_pub = hexv("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    let alice_pub = hexv("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    match crypto::x25519_base(&alice_priv) {
+        Ok(
+            v,
+        ) => check(
+            "x25519 alice_pub",
+            v,
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+        ),
+        Err(e) => println!("x25519 alice_pub err {}", e),
+    }
+    match crypto::x25519(&alice_priv, &bob_pub) {
+        Ok(
+            v,
+        ) => check(
+            "x25519 shared_a",
+            v,
+            "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
+        ),
+        Err(e) => println!("x25519 shared_a err {}", e),
+    }
+    match crypto::x25519(&bob_priv, &alice_pub) {
+        Ok(
+            v,
+        ) => check(
+            "x25519 shared_b",
+            v,
+            "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
+        ),
+        Err(e) => println!("x25519 shared_b err {}", e),
+    }
+    // RFC 7748 section 6.1: iterate x25519 1000 times from u=9.
+    let mut k: Vec<u8> = Vec::new();
+    k.push(9);
+    let mut ki = 1;
+    while ki < 32 {
+        k.push(0);
+        ki = ki + 1;
+    }
+    let mut iter = 0;
+    while iter < 1000 {
+        match crypto::x25519(&k, &k) {
+            Ok(v) => {
+                k = v;
+            }
+            Err(e) => {
+                println!("x25519 iter err {}", e);
+                break;
+            },
+        }
+        iter = iter + 1;
+    }
+    if k[0] == 67 {
+        println!("x25519 iter1000 low byte 67 OK");
+    } else {
+        println!("x25519 iter1000 MISMATCH low byte {}", k[0]);
+    }
+    // All-zero point.
+    let zero_pt = hexv("0000000000000000000000000000000000000000000000000000000000000000");
+    match crypto::x25519(&alice_priv, &zero_pt) {
+        Ok(_) => println!("x25519 zero UNEXPECTED OK"),
+        Err(e) => println!("x25519 zero err {}", e),
+    }
+
+    // ---- base64 / PEM / random ----
+    let b64hello = crypto::base64_encode(&hexv("48656c6c6f"));
+    check_str("b64 hello", &b64hello, "SGVsbG8=");
+    match crypto::base64_decode("aGVsbG8=") {
+        Ok(v) => check("b64 decode", v, "68656c6c6f"),
+        Err(e) => println!("b64 decode err {}", e),
+    }
+    match crypto::base64_decode("!!!") {
+        Ok(_) => println!("b64 bad UNEXPECTED OK"),
+        Err(e) => println!("b64 bad err {}", e),
+    }
+    let pem = "-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n";
+    match crypto::pem_decode(pem) {
+        Ok(v) => check("pem", v, "68656c6c6f"),
+        Err(e) => println!("pem err {}", e),
+    }
+    match crypto::pem_decode("no pem here") {
+        Ok(_) => println!("pem bad UNEXPECTED OK"),
+        Err(e) => println!("pem bad err {}", e),
+    }
+    match crypto::random_bytes(16) {
+        Ok(v) => println!("random16 len {}", v.len()),
+        Err(e) => println!("random16 err {}", e),
+    }
+    match crypto::random_bytes(0) {
+        Ok(_) => println!("random0 UNEXPECTED OK"),
+        Err(e) => println!("random0 err {}", e),
+    }
+    match crypto::random_bytes(32) {
+        Ok(a) => {
+            match crypto::random_bytes(32) {
+                Ok(b) => {
+                    if crypto::to_hex(&a) == crypto::to_hex(&b) {
+                        println!("random32 MISMATCH same");
+                    } else {
+                        println!("random32 differ OK");
+                    }
+                }
+                Err(e) => println!("random32b err {}", e),
+            }
+        }
+        Err(e) => println!("random32a err {}", e),
+    }
+}

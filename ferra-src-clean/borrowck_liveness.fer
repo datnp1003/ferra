@@ -507,7 +507,8 @@ fn bc_live_check_block(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname
     // v1.2: a `MutexGuard` variable's loan must live until the end
     // of its scope (the IR unlocks a guard at scope end, not at
     // last use), so extend its liveness to the current statement
-    // sequence.
+    // sequence. v3.2: an `Option<MutexGuard<T>>` from `try_lock`
+    // holds the same loan, so it gets the same extension.
     let d = bc[BC_DEPTH];
     let mut s = 0;
     while s < bc[BC_SCOPE_LEN] {
@@ -516,7 +517,17 @@ fn bc_live_check_block(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname
             let gty = vars[gid * BC_VAR_STRIDE + BC_VAR_TY];
             if tc_info_ty_kind(info, gty) == TY_NAMED {
                 let nm = tc_info_ty_named_name(info, gty);
+                let mut is_guard = false;
                 if nm == "MutexGuard" {
+                    is_guard = true;
+                }
+                if nm == "Option" && tc_info_ty_nargs(info, gty) == 1 {
+                    let inner = tc_info_ty_arg(info, gty, 0);
+                    if tc_info_ty_kind(info, inner) == TY_NAMED && tc_info_ty_named_name(info, inner) == "MutexGuard" {
+                        is_guard = true;
+                    }
+                }
+                if is_guard {
                     live[gid] = bc[BC_SEQ];
                 }
             }

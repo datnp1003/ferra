@@ -4,7 +4,7 @@
 
 **A memory-safe systems language that compiles straight to native machine code.**
 
-![version](https://img.shields.io/badge/version-3.1.0-orange)
+![version](https://img.shields.io/badge/version-4.1.0-orange)
 ![targets](https://img.shields.io/badge/targets-x86--64%20%7C%20ARM64-blue)
 ![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![self-hosted](https://img.shields.io/badge/self--hosted-yes-success)
@@ -63,7 +63,7 @@ Project status and roadmap: [`.agents/plan.md`](.agents/plan.md).
 curl -fsSL -o install.sh \
   https://raw.githubusercontent.com/datnp1003/ferra/main/tooling/install.sh
 sh install.sh                     # latest release → ~/.local/bin
-sh install.sh --version v3.1.0    # a specific release
+sh install.sh --version v4.1.0    # a specific release
 ```
 
 The installer verifies the SHA-256 checksum. The release binary is a
@@ -79,7 +79,7 @@ Requires a stable Rust toolchain.
 git clone https://github.com/datnp1003/ferra
 cd ferra
 cargo build --release
-./target/release/ferra --version  # ferra 3.1.0
+./target/release/ferra --version  # ferra 4.1.0
 ```
 
 ## Quick start

@@ -3,11 +3,12 @@
 //
 // The server speaks JSON-RPC over stdio with Content-Length framing
 // (one frame per message, written with a single `print!`, which flushes
-// immediately). It owns a document store (full sync only), reuses the
-// Ferra compiler for checking (loader document-text overrides, so the
+// immediately). It owns a document store (incremental sync, v4.1),
+// reuses the Ferra compiler for checking (loader document-text overrides, so the
 // analysis always sees the open text, never stale disk text), and
-// answers hover, go-to-definition and completion from the symbol index
-// in `analysis_analysis.fer`.
+// answers hover, go-to-definition, references, rename, symbols,
+// semantic tokens, signature help and completion (with resolve)
+// from the symbol index in `analysis_analysis.fer`.
 //
 // Design notes (all deliberate):
 //
@@ -895,6 +896,242 @@ fn lsp_handle_definition(doc: &JsonDoc, params: i32, a: &Analysis, has_analysis:
 }
 
 // ---------------------------------------------------------------------
+// UTF-16 positions, ranges and incremental sync (v4.1).
+// ---------------------------------------------------------------------
+
+// The 0-based UTF-16 column of 1-based byte column `byte_col`
+// in `line_text`: walk the UTF-8 bytes before it; a 4-byte
+// sequence counts 2 UTF-16 units, any other character 1.
+// (ASCII: the identity, which is what the tests exercise.)
+fn lsp_byte_col_to_utf16(line_text: &str, byte_col: i32) -> i32 {
+    let mut units = 0;
+    let mut i = 0;
+    let limit = byte_col - 1;
+    while i < limit && i < line_text.len() {
+        let b = line_text[i] as i32;
+        if b >= 240 {
+            units += 2;
+            i += 4;
+        } else if b >= 224 {
+            units += 1;
+            i += 3;
+        } else if b >= 192 {
+            units += 1;
+            i += 2;
+        } else {
+            units += 1;
+            i += 1;
+        }
+    }
+    return units;
+}
+
+// The 1-based byte column of 0-based UTF-16 column `utf16_col`
+// in `line_text` (clamped to the line end).
+fn lsp_utf16_col_to_byte(line_text: &str, utf16_col: i32) -> i32 {
+    let mut units = 0;
+    let mut i = 0;
+    while i < line_text.len() && units < utf16_col {
+        let b = line_text[i] as i32;
+        if b >= 240 {
+            units += 2;
+            i += 4;
+        } else if b >= 224 {
+            units += 1;
+            i += 3;
+        } else if b >= 192 {
+            units += 1;
+            i += 2;
+        } else {
+            units += 1;
+            i += 1;
+        }
+    }
+    return i + 1;
+}
+
+// A byte index in a document (for incremental edits).
+pub struct LspBytePos {
+    ok: bool,
+    idx: i32,
+}
+
+// The byte index of the LSP position (1-based line, 0-based
+// UTF-16 character), clamped to the line end. Not ok when the
+// line does not exist.
+fn lsp_pos_to_byte(text: &str, line: i32, character: i32) -> LspBytePos {
+    let mut idx = 0;
+    let mut cur = 1;
+    while idx < text.len() && cur < line {
+        if text[idx] == '\n' {
+            cur += 1;
+        }
+        idx += 1;
+    }
+    if cur != line {
+        return LspBytePos { ok: false, idx: 0 };
+    }
+    let mut end = idx;
+    while end < text.len() && text[end] != '\n' {
+        end += 1;
+    }
+    let mut units = 0;
+    let mut i = idx;
+    while i < end && units < character {
+        let b = text[i] as i32;
+        if b >= 240 {
+            units += 2;
+            i += 4;
+        } else if b >= 224 {
+            units += 1;
+            i += 3;
+        } else if b >= 192 {
+            units += 1;
+            i += 2;
+        } else {
+            units += 1;
+            i += 1;
+        }
+    }
+    return LspBytePos { ok: true, idx: i };
+}
+
+// The LSP range (0-based UTF-16) of the 1-based byte span
+// (line, col, len) in `text`.
+fn lsp_range_json(text: &str, line: i32, col: i32, len: i32) -> String {
+    let lt = analysis_line_text(text, line);
+    let sc = lsp_byte_col_to_utf16(&lt, col);
+    let ec = lsp_byte_col_to_utf16(&lt, col + len);
+    let mut out = String::from("{\"start\":{\"line\":");
+    out.push_str(&format!("{}", line - 1));
+    out.push_str(",\"character\":");
+    out.push_str(&format!("{}", sc));
+    out.push_str("},\"end\":{\"line\":");
+    out.push_str(&format!("{}", line - 1));
+    out.push_str(",\"character\":");
+    out.push_str(&format!("{}", ec));
+    out.push_str("}}");
+    return out;
+}
+
+// The LSP location (uri + range) of the 1-based byte span
+// (line, col, len) in `file`, whose text is `text`.
+fn lsp_location_json(file: &str, text: &str, line: i32, col: i32, len: i32) -> String {
+    let uri = lsp_path_to_uri(file);
+    let mut out = String::from("{\"uri\":");
+    out.push_str(&json_escape(&uri));
+    out.push_str(",\"range\":");
+    out.push_str(&lsp_range_json(text, line, col, len));
+    out.push('}');
+    return out;
+}
+
+// The indexed text of a file in the analysis (the text the
+// analysis was built from), or "" when the file is not indexed.
+fn lsp_idx_text(a: &Analysis, file: &str) -> String {
+    let mut i = 0;
+    while i < a.idx_files.len() {
+        if a.idx_files[i] == file {
+            return format!("{}", a.idx_texts[i]);
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+// A valid rename target: `[A-Za-z_][A-Za-z0-9_]*`, not a keyword.
+fn lsp_is_valid_rename(name: &str) -> bool {
+    if name == "" {
+        return false;
+    }
+    let first = name[0];
+    if !(first >= 'a' && first <= 'z' || first >= 'A' && first <= 'Z' || first == '_') {
+        return false;
+    }
+    let mut i = 1;
+    while i < name.len() {
+        if !analysis_is_word_char(name[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    if name == "fn" || name == "let" || name == "mut" || name == "const" || name == "struct" || name == "enum" || name == "if" || name == "else" || name == "match" || name == "loop" || name == "while" || name == "for" || name == "in" || name == "break" || name == "continue" || name == "return" || name == "true" || name == "false" || name == "as" || name == "unsafe" || name == "pub" || name == "mod" || name == "impl" || name == "trait" || name == "self" {
+        return false;
+    }
+    return true;
+}
+
+// The result of applying a didChange notification.
+pub struct LspApplyOut {
+    ok: bool,
+    text: String,
+}
+
+// Apply one didChange's `contentChanges` to `text`, in order:
+// a change without `range` replaces the whole text, a ranged
+// change splices. Atomic per notification: not ok when any
+// change cannot be applied (unresolvable range, missing text),
+// in which case the caller keeps the old text.
+fn lsp_apply_incremental(doc: &JsonDoc, text: &str, changes: i32) -> LspApplyOut {
+    let mut out = format!("{}", text);
+    let mut ok = true;
+    let mut ci = 0;
+    while ci < json_arr_len(doc, changes) && ok {
+        let c = json_arr_at(doc, changes, ci);
+        if c < 0 {
+            ok = false;
+        } else {
+            let text_node = json_get(doc, c, "text");
+            if text_node < 0 || json_kind(doc, text_node) != JSON_STR {
+                ok = false;
+            } else {
+                let change_text = json_str(doc, text_node);
+                let range = json_get(doc, c, "range");
+                if range < 0 {
+                    out = change_text;
+                } else {
+                    let start = json_get(doc, range, "start");
+                    let end = json_get(doc, range, "end");
+                    if start < 0 || end < 0 {
+                        ok = false;
+                    } else {
+                        let sl = json_get(doc, start, "line");
+                        let sc = json_get(doc, start, "character");
+                        let el = json_get(doc, end, "line");
+                        let ec = json_get(doc, end, "character");
+                        if sl < 0 || sc < 0 || el < 0 || ec < 0 || json_kind(doc, sl) != JSON_NUM || json_kind(doc, sc) != JSON_NUM || json_kind(doc, el) != JSON_NUM || json_kind(doc, ec) != JSON_NUM {
+                            ok = false;
+                        } else {
+                            let s = lsp_pos_to_byte(&out, json_num(doc, sl) as i32 + 1, json_num(doc, sc) as i32);
+                            let e = lsp_pos_to_byte(&out, json_num(doc, el) as i32 + 1, json_num(doc, ec) as i32);
+                            if !s.ok || !e.ok || e.idx < s.idx {
+                                ok = false;
+                            } else {
+                                let mut next = String::from("");
+                                let mut i = 0;
+                                while i < s.idx {
+                                    next.push(out[i]);
+                                    i += 1;
+                                }
+                                next.push_str(&change_text);
+                                let mut j = e.idx;
+                                while j < out.len() {
+                                    next.push(out[j]);
+                                    j += 1;
+                                }
+                                out = next;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ci += 1;
+    }
+    return LspApplyOut { ok: ok, text: out };
+}
+
+// ---------------------------------------------------------------------
 // Completion.
 // ---------------------------------------------------------------------
 
@@ -1436,10 +1673,517 @@ fn lsp_handle_completion(doc: &JsonDoc, params: i32, a: &Analysis, has_analysis:
     return LspOutcome { has_reply: true, is_error: false, code: 0, result: items, message: String::from("") };
 }
 
+// ---------------------------------------------------------------------
+// Request handlers: references, rename, symbols, semantic tokens,
+// signature help, completion resolve (v4.1).
+// ---------------------------------------------------------------------
+
+// The 1-based byte column of the client's position `p` in
+// `text` (the client's character is a 0-based UTF-16 column;
+// `lsp_doc_pos` already added 1, treating it as a byte column,
+// which is exact for ASCII).
+fn lsp_pos_col(text: &str, p: &LspPos) -> i32 {
+    let lt = analysis_line_text(text, p.line);
+    return lsp_utf16_col_to_byte(&lt, p.col - 1);
+}
+
+fn lsp_handle_references(doc: &JsonDoc, params: i32, a: &Analysis, has_analysis: bool, doc_paths: &Vec<String>, doc_texts: &Vec<String>) -> LspOutcome {
+    let p = lsp_doc_pos(doc, params);
+    if !p.ok {
+        let e = format!("{}", p.err);
+        return lsp_error_outcome(-32602, &e);
+    }
+    let ppath = format!("{}", p.path);
+    let di = lsp_doc_index(doc_paths, &ppath);
+    if di < 0 || !has_analysis {
+        return LspOutcome { has_reply: true, is_error: false, code: 0, result: String::from("[]"), message: String::from("") };
+    }
+    let text = format!("{}", doc_texts[di]);
+    let col = lsp_pos_col(&text, &p);
+    let mut include_decl = true;
+    let ctx = json_get(doc, params, "context");
+    if ctx >= 0 {
+        let inc = json_get(doc, ctx, "includeDeclaration");
+        if inc >= 0 && json_kind(doc, inc) == JSON_BOOL {
+            include_decl = json_bool(doc, inc);
+        }
+    }
+    let mut files: Vec<String> = Vec::new();
+    let mut lines: Vec<i32> = Vec::new();
+    let mut cols: Vec<i32> = Vec::new();
+    let mut lens: Vec<i32> = Vec::new();
+    analysis_references_of(a, &ppath, &text, p.line, col, include_decl, &mut files, &mut lines, &mut cols, &mut lens);
+    let mut out = String::from("[");
+    let mut i = 0;
+    while i < files.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        let f = format!("{}", files[i]);
+        let ftext = lsp_idx_text(a, &f);
+        let ft = if ftext == "" && f == ppath { format!("{}", text) } else { format!("{}", ftext) };
+        out.push_str(&lsp_location_json(&f, &ft, lines[i], cols[i], lens[i]));
+        i += 1;
+    }
+    out.push(']');
+    return LspOutcome { has_reply: true, is_error: false, code: 0, result: out, message: String::from("") };
+}
+
+fn lsp_handle_rename(doc: &JsonDoc, params: i32, a: &Analysis, has_analysis: bool, doc_paths: &Vec<String>, doc_texts: &Vec<String>) -> LspOutcome {
+    let p = lsp_doc_pos(doc, params);
+    if !p.ok {
+        let e = format!("{}", p.err);
+        return lsp_error_outcome(-32602, &e);
+    }
+    let name_node = json_get(doc, params, "newName");
+    if name_node < 0 || json_kind(doc, name_node) != JSON_STR {
+        return lsp_error_outcome(-32602, "missing newName");
+    }
+    let new_name = json_str(doc, name_node);
+    if !lsp_is_valid_rename(&new_name) {
+        return lsp_error_outcome(-32602, "invalid new name");
+    }
+    let ppath = format!("{}", p.path);
+    let di = lsp_doc_index(doc_paths, &ppath);
+    if di < 0 || !has_analysis {
+        return lsp_error_outcome(-32602, "no symbol at position");
+    }
+    let text = format!("{}", doc_texts[di]);
+    let col = lsp_pos_col(&text, &p);
+    let r = analysis_resolve_at(a, &ppath, &text, p.line, col);
+    if !r.found || !r.has_identity {
+        return lsp_error_outcome(-32602, "no symbol at position");
+    }
+    // Copy the identity out first: a method call on a struct
+    // field borrows the field, which miscompiles like an
+    // explicit `&` of it (PORT-V2.0.md P1).
+    let rident = format!("{}", r.identity);
+    if rident.starts_with("builtin:") {
+        return lsp_error_outcome(-32602, "cannot rename a builtin method");
+    }
+    let mut files: Vec<String> = Vec::new();
+    let mut lines: Vec<i32> = Vec::new();
+    let mut cols: Vec<i32> = Vec::new();
+    let mut lens: Vec<i32> = Vec::new();
+    analysis_references_of(a, &ppath, &text, p.line, col, true, &mut files, &mut lines, &mut cols, &mut lens);
+    // Group edits by file, in encounter order.
+    let mut ufiles: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < files.len() {
+        let f = format!("{}", files[i]);
+        if lsp_doc_index(&ufiles, &f) < 0 {
+            ufiles.push(f);
+        }
+        i += 1;
+    }
+    let mut out = String::from("{\"changes\":{");
+    let mut u = 0;
+    while u < ufiles.len() {
+        if u > 0 {
+            out.push(',');
+        }
+        let f = format!("{}", ufiles[u]);
+        let uri = lsp_path_to_uri(&f);
+        let ftext = lsp_idx_text(a, &f);
+        let ft = if ftext == "" && f == ppath { format!("{}", text) } else { format!("{}", ftext) };
+        out.push_str(&json_escape(&uri));
+        out.push_str(":[");
+        let mut first = true;
+        let mut j = 0;
+        while j < files.len() {
+            if files[j] == f {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push_str("{\"range\":");
+                out.push_str(&lsp_range_json(&ft, lines[j], cols[j], lens[j]));
+                out.push_str(",\"newText\":");
+                out.push_str(&json_escape(&new_name));
+                out.push('}');
+            }
+            j += 1;
+        }
+        out.push(']');
+        u += 1;
+    }
+    out.push_str("}}");
+    return LspOutcome { has_reply: true, is_error: false, code: 0, result: out, message: String::from("") };
+}
+
+fn lsp_handle_prepare_rename(doc: &JsonDoc, params: i32, a: &Analysis, has_analysis: bool, doc_paths: &Vec<String>, doc_texts: &Vec<String>) -> LspOutcome {
+    let p = lsp_doc_pos(doc, params);
+    if !p.ok {
+        let e = format!("{}", p.err);
+        return lsp_error_outcome(-32602, &e);
+    }
+    let ppath = format!("{}", p.path);
+    let di = lsp_doc_index(doc_paths, &ppath);
+    if di < 0 || !has_analysis {
+        return lsp_result_null();
+    }
+    let text = format!("{}", doc_texts[di]);
+    let col = lsp_pos_col(&text, &p);
+    let r = analysis_resolve_at(a, &ppath, &text, p.line, col);
+    // Copy the identity out first: a method call on a struct
+    // field borrows the field, which miscompiles like an
+    // explicit `&` of it (PORT-V2.0.md P1).
+    let rident = format!("{}", r.identity);
+    if !r.found || !r.has_identity || rident.starts_with("builtin:") {
+        return lsp_result_null();
+    }
+    let w = analysis_word_at(&text, p.line, col);
+    if !w.found {
+        return lsp_result_null();
+    }
+    let name = format!("{}", w.word);
+    let mut out = String::from("{\"range\":");
+    out.push_str(&lsp_range_json(&text, p.line, w.start, w.end - w.start));
+    out.push_str(",\"placeholder\":");
+    out.push_str(&json_escape(&name));
+    out.push('}');
+    return LspOutcome { has_reply: true, is_error: false, code: 0, result: out, message: String::from("") };
+}
+
+fn lsp_handle_document_symbols(doc: &JsonDoc, params: i32, a: &Analysis, has_analysis: bool, doc_paths: &Vec<String>, doc_texts: &Vec<String>) -> LspOutcome {
+    let mut path = String::from("");
+    let mut ok = true;
+    if params < 0 {
+        ok = false;
+    } else {
+        let td = json_get(doc, params, "textDocument");
+        if td < 0 {
+            ok = false;
+        } else {
+            let uri_node = json_get(doc, td, "uri");
+            if uri_node < 0 || json_kind(doc, uri_node) != JSON_STR {
+                ok = false;
+            } else {
+                let uri = json_str(&doc, uri_node);
+                let raw = lsp_uri_to_path(&uri);
+                path = resolve_normalize_path(&raw);
+            }
+        }
+    }
+    if !ok {
+        return lsp_error_outcome(-32602, "missing textDocument.uri");
+    }
+    let ppath = format!("{}", path);
+    let di = lsp_doc_index(doc_paths, &ppath);
+    if di < 0 || !has_analysis {
+        return LspOutcome { has_reply: true, is_error: false, code: 0, result: String::from("[]"), message: String::from("") };
+    }
+    let text = format!("{}", doc_texts[di]);
+    let mut names: Vec<String> = Vec::new();
+    let mut kinds: Vec<i32> = Vec::new();
+    let mut lines: Vec<i32> = Vec::new();
+    let mut cols: Vec<i32> = Vec::new();
+    let mut lens: Vec<i32> = Vec::new();
+    let mut parents: Vec<i32> = Vec::new();
+    analysis_document_symbols(a, &ppath, &mut names, &mut kinds, &mut lines, &mut cols, &mut lens, &mut parents);
+    let mut out = String::from("[");
+    let mut i = 0;
+    let mut first_top = true;
+    while i < names.len() {
+        if parents[i] == -1 {
+            if !first_top {
+                out.push(',');
+            }
+            first_top = false;
+            let nm = format!("{}", names[i]);
+            out.push_str("{\"name\":");
+            out.push_str(&json_escape(&nm));
+            out.push_str(",\"kind\":");
+            out.push_str(&format!("{}", kinds[i]));
+            out.push_str(",\"range\":");
+            let rg = lsp_range_json(&text, lines[i], cols[i], lens[i]);
+            out.push_str(&rg);
+            out.push_str(",\"selectionRange\":");
+            out.push_str(&rg);
+            let mut has_child = false;
+            let mut j = 0;
+            while j < names.len() {
+                if parents[j] == i {
+                    has_child = true;
+                    j = names.len();
+                } else {
+                    j += 1;
+                }
+            }
+            if has_child {
+                out.push_str(",\"children\":[");
+                let mut first_child = true;
+                let mut k = 0;
+                while k < names.len() {
+                    if parents[k] == i {
+                        if !first_child {
+                            out.push(',');
+                        }
+                        first_child = false;
+                        let cnm = format!("{}", names[k]);
+                        out.push_str("{\"name\":");
+                        out.push_str(&json_escape(&cnm));
+                        out.push_str(",\"kind\":");
+                        out.push_str(&format!("{}", kinds[k]));
+                        out.push_str(",\"range\":");
+                        let crg = lsp_range_json(&text, lines[k], cols[k], lens[k]);
+                        out.push_str(&crg);
+                        out.push_str(",\"selectionRange\":");
+                        out.push_str(&crg);
+                        out.push('}');
+                    }
+                    k += 1;
+                }
+                out.push(']');
+            }
+            out.push('}');
+        }
+        i += 1;
+    }
+    out.push(']');
+    return LspOutcome { has_reply: true, is_error: false, code: 0, result: out, message: String::from("") };
+}
+
+fn lsp_handle_workspace_symbols(doc: &JsonDoc, params: i32, a: &Analysis, has_analysis: bool) -> LspOutcome {
+    let mut query = String::from("");
+    if params >= 0 {
+        let q = json_get(doc, params, "query");
+        if q >= 0 && json_kind(doc, q) == JSON_STR {
+            query = json_str(doc, q);
+        }
+    }
+    if !has_analysis {
+        return LspOutcome { has_reply: true, is_error: false, code: 0, result: String::from("[]"), message: String::from("") };
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut kinds: Vec<i32> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut lines: Vec<i32> = Vec::new();
+    let mut cols: Vec<i32> = Vec::new();
+    let mut modules: Vec<String> = Vec::new();
+    analysis_workspace_symbols(a, &query, &mut names, &mut kinds, &mut files, &mut lines, &mut cols, &mut modules);
+    let mut out = String::from("[");
+    let mut i = 0;
+    while i < names.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        let nm = format!("{}", names[i]);
+        let f = format!("{}", files[i]);
+        let ftext = lsp_idx_text(a, &f);
+        let md = format!("{}", modules[i]);
+        out.push_str("{\"name\":");
+        out.push_str(&json_escape(&nm));
+        out.push_str(",\"kind\":");
+        out.push_str(&format!("{}", kinds[i]));
+        out.push_str(",\"location\":");
+        out.push_str(&lsp_location_json(&f, &ftext, lines[i], cols[i], nm.len()));
+        out.push_str(",\"containerName\":");
+        out.push_str(&json_escape(&md));
+        out.push('}');
+        i += 1;
+    }
+    out.push(']');
+    return LspOutcome { has_reply: true, is_error: false, code: 0, result: out, message: String::from("") };
+}
+
+fn lsp_handle_semantic_tokens(doc: &JsonDoc, params: i32, a: &Analysis, has_analysis: bool, doc_paths: &Vec<String>, doc_texts: &Vec<String>) -> LspOutcome {
+    let mut path = String::from("");
+    let mut ok = true;
+    if params < 0 {
+        ok = false;
+    } else {
+        let td = json_get(doc, params, "textDocument");
+        if td < 0 {
+            ok = false;
+        } else {
+            let uri_node = json_get(doc, td, "uri");
+            if uri_node < 0 || json_kind(doc, uri_node) != JSON_STR {
+                ok = false;
+            } else {
+                let uri = json_str(&doc, uri_node);
+                let raw = lsp_uri_to_path(&uri);
+                path = resolve_normalize_path(&raw);
+            }
+        }
+    }
+    if !ok {
+        return lsp_error_outcome(-32602, "missing textDocument.uri");
+    }
+    let ppath = format!("{}", path);
+    let di = lsp_doc_index(doc_paths, &ppath);
+    if di < 0 || !has_analysis {
+        return LspOutcome { has_reply: true, is_error: false, code: 0, result: String::from("{\"data\":[]}"), message: String::from("") };
+    }
+    let text = format!("{}", doc_texts[di]);
+    let mut lines: Vec<i32> = Vec::new();
+    let mut cols: Vec<i32> = Vec::new();
+    let mut lens: Vec<i32> = Vec::new();
+    let mut tys: Vec<i32> = Vec::new();
+    let mut mods: Vec<i32> = Vec::new();
+    analysis_semantic_tokens(a, &ppath, &text, &mut lines, &mut cols, &mut lens, &mut tys, &mut mods);
+    let mut out = String::from("{\"data\":[");
+    let mut prev_line = 0;
+    let mut prev_col = 0;
+    let mut emitted = 0;
+    let mut i = 0;
+    while i < lines.len() {
+        let lt = analysis_line_text(&text, lines[i]);
+        let ucol = lsp_byte_col_to_utf16(&lt, cols[i]);
+        let ulen = lsp_byte_col_to_utf16(&lt, cols[i] + lens[i]) - ucol;
+        if ulen > 0 {
+            let line0 = lines[i] - 1;
+            let dline = line0 - prev_line;
+            let mut dcol = ucol;
+            if dline == 0 {
+                dcol = ucol - prev_col;
+            }
+            if emitted > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("{}", dline));
+            out.push(',');
+            out.push_str(&format!("{}", dcol));
+            out.push(',');
+            out.push_str(&format!("{}", ulen));
+            out.push(',');
+            out.push_str(&format!("{}", tys[i]));
+            out.push(',');
+            out.push_str(&format!("{}", mods[i]));
+            prev_line = line0;
+            prev_col = ucol;
+            emitted += 1;
+        }
+        i += 1;
+    }
+    out.push_str("]}");
+    return LspOutcome { has_reply: true, is_error: false, code: 0, result: out, message: String::from("") };
+}
+
+fn lsp_handle_signature_help(doc: &JsonDoc, params: i32, a: &Analysis, has_analysis: bool, doc_paths: &Vec<String>, doc_texts: &Vec<String>) -> LspOutcome {
+    let p = lsp_doc_pos(doc, params);
+    if !p.ok {
+        let e = format!("{}", p.err);
+        return lsp_error_outcome(-32602, &e);
+    }
+    let ppath = format!("{}", p.path);
+    let di = lsp_doc_index(doc_paths, &ppath);
+    if di < 0 || !has_analysis {
+        return lsp_result_null();
+    }
+    let text = format!("{}", doc_texts[di]);
+    let col = lsp_pos_col(&text, &p);
+    let sig = analysis_signature_at(a, &ppath, &text, p.line, col);
+    if !sig.found {
+        return lsp_result_null();
+    }
+    let label = format!("{}", sig.label);
+    let mut out = String::from("{\"signatures\":[{\"label\":");
+    out.push_str(&json_escape(&label));
+    out.push_str(",\"parameters\":[");
+    let mut i = 0;
+    while i < sig.params.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        let prm = format!("{}", sig.params[i]);
+        out.push_str("{\"label\":");
+        out.push_str(&json_escape(&prm));
+        out.push('}');
+        i += 1;
+    }
+    out.push_str("]}],\"activeSignature\":0,\"activeParameter\":");
+    out.push_str(&format!("{}", sig.active_param));
+    out.push('}');
+    return LspOutcome { has_reply: true, is_error: false, code: 0, result: out, message: String::from("") };
+}
+
+fn lsp_handle_resolve_completion_item(doc: &JsonDoc, params: i32) -> LspOutcome {
+    if params < 0 {
+        return lsp_error_outcome(-32602, "missing params");
+    }
+    if json_kind(doc, params) != JSON_OBJ {
+        let item = json_serialize(doc, params);
+        return LspOutcome { has_reply: true, is_error: false, code: 0, result: item, message: String::from("") };
+    }
+    let detail_node = json_get(doc, params, "detail");
+    if detail_node < 0 || json_kind(doc, detail_node) != JSON_STR {
+        let item = json_serialize(doc, params);
+        return LspOutcome { has_reply: true, is_error: false, code: 0, result: item, message: String::from("") };
+    }
+    let detail = json_str(doc, detail_node);
+    if json_get(doc, params, "documentation") >= 0 {
+        let item = json_serialize(doc, params);
+        return LspOutcome { has_reply: true, is_error: false, code: 0, result: item, message: String::from("") };
+    }
+    let mut value = String::from("");
+    let kind_node = json_get(doc, params, "kind");
+    let mut is_snippet = false;
+    if kind_node >= 0 && json_kind(doc, kind_node) == JSON_NUM && json_num(doc, kind_node) == 15 {
+        is_snippet = true;
+    }
+    if is_snippet {
+        let mut v = String::from("Snippet: `");
+        let label_node = json_get(doc, params, "label");
+        if label_node >= 0 && json_kind(doc, label_node) == JSON_STR {
+            let lb = json_str(doc, label_node);
+            v.push_str(&lb);
+        }
+        v.push_str("`");
+        value = v;
+    } else if detail == "" || detail == "snippet" {
+        let item = json_serialize(doc, params);
+        return LspOutcome { has_reply: true, is_error: false, code: 0, result: item, message: String::from("") };
+    } else {
+        let mut v = String::from("```ferra\n");
+        v.push_str(&detail);
+        v.push_str("\n```");
+        value = v;
+    }
+    // Serialize the item, then splice the documentation in
+    // before the closing `}`.
+    let item = json_serialize(doc, params);
+    let mut out = String::from("");
+    let mut i = 0;
+    while i + 1 < item.len() {
+        out.push(item[i]);
+        i += 1;
+    }
+    out.push_str(",\"documentation\":{\"kind\":\"markdown\",\"value\":");
+    out.push_str(&json_escape(&value));
+    out.push_str("}}");
+    return LspOutcome { has_reply: true, is_error: false, code: 0, result: out, message: String::from("") };
+}
+
 // The `initialize` result: capabilities exactly per docs/design/LSP-FMT.md §2.4,
-// `serverInfo` version 3.1.0.
+// `serverInfo` version 4.1.0.
 fn lsp_initialize_result() -> String {
-    return String::from("{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"],\"resolveProvider\":false}},\"serverInfo\":{\"name\":\"ferra-lsp\",\"version\":\"3.1.0\"}}");
+    let mut out = String::from("{\"capabilities\":{\"textDocumentSync\":2,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[");
+    let mut tys: Vec<String> = Vec::new();
+    analysis_semantic_token_types(&mut tys);
+    let mut i = 0;
+    while i < tys.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        let t = format!("{}", tys[i]);
+        out.push_str(&json_escape(&t));
+        i += 1;
+    }
+    out.push_str("],\"tokenModifiers\":[");
+    let mut mds: Vec<String> = Vec::new();
+    analysis_semantic_token_modifiers(&mut mds);
+    let mut j = 0;
+    while j < mds.len() {
+        if j > 0 {
+            out.push(',');
+        }
+        let m = format!("{}", mds[j]);
+        out.push_str(&json_escape(&m));
+        j += 1;
+    }
+    out.push_str("]},\"full\":true},\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"],\"resolveProvider\":true}},\"serverInfo\":{\"name\":\"ferra-lsp\",\"version\":\"4.1.0\"}}");
+    return out;
 }
 
 // ---------------------------------------------------------------------
@@ -1614,7 +2358,7 @@ pub fn lsp_run(args: Vec<String>) -> i32 {
             let mut version: i64 = 0;
             let mut new_text = String::from("");
             let mut have_change = false;
-            let mut incremental = false;
+            let mut apply_failed = false;
             if params_node < 0 {
                 err = String::from("missing params");
             } else {
@@ -1637,27 +2381,18 @@ pub fn lsp_run(args: Vec<String>) -> i32 {
                         if changes < 0 || json_kind(&doc, changes) != JSON_ARR {
                             err = String::from("missing contentChanges");
                         } else {
-                            let mut ci = 0;
-                            while ci < json_arr_len(&doc, changes) {
-                                let c = json_arr_at(&doc, changes, ci);
-                                if c >= 0 && json_get(&doc, c, "range") >= 0 {
-                                    incremental = true;
-                                }
-                                ci += 1;
+                            let idx = lsp_doc_index(&doc_paths, &path);
+                            let mut cur = String::from("");
+                            if idx >= 0 {
+                                cur = format!("{}", doc_texts[idx]);
                             }
-                            if incremental {
-                                eprintln!("ferra-lsp: incremental didChange ignored (full sync only); document text unchanged");
-                            } else if json_arr_len(&doc, changes) == 0 {
-                                have_change = false;
+                            let applied = lsp_apply_incremental(&doc, &cur, changes);
+                            if !applied.ok {
+                                eprintln!("ferra-lsp: didChange range could not be applied; document text unchanged");
+                                apply_failed = true;
                             } else {
-                                let last = json_arr_at(&doc, changes, json_arr_len(&doc, changes) - 1);
-                                let text_node = json_get(&doc, last, "text");
-                                if text_node < 0 || json_kind(&doc, text_node) != JSON_STR {
-                                    err = String::from("missing change text");
-                                } else {
-                                    new_text = json_str(&doc, text_node);
-                                    have_change = true;
-                                }
+                                new_text = applied.text;
+                                have_change = true;
                             }
                         }
                     }
@@ -1670,7 +2405,7 @@ pub fn lsp_run(args: Vec<String>) -> i32 {
                 }
                 continue;
             }
-            if incremental {
+            if apply_failed {
                 continue;
             }
             if have_change {
@@ -1756,7 +2491,119 @@ pub fn lsp_run(args: Vec<String>) -> i32 {
             }
             continue;
         }
-        if id_node >= 0 {
+        if method == "textDocument/references" {
+            let outcome = lsp_handle_references(&doc, params_node, &analysis, has_analysis, &doc_paths, &doc_texts);
+            if outcome.has_reply && id_node >= 0 {
+                let id_json = json_serialize(&doc, id_node);
+                if outcome.is_error {
+                    let m = format!("{}", outcome.message);
+                    lsp_send_error(&id_json, outcome.code, &m);
+                } else {
+                    let r = format!("{}", outcome.result);
+                    lsp_send_result(&id_json, &r);
+                }
+            }
+            continue;
+        }
+        if method == "textDocument/rename" {
+            let outcome = lsp_handle_rename(&doc, params_node, &analysis, has_analysis, &doc_paths, &doc_texts);
+            if outcome.has_reply && id_node >= 0 {
+                let id_json = json_serialize(&doc, id_node);
+                if outcome.is_error {
+                    let m = format!("{}", outcome.message);
+                    lsp_send_error(&id_json, outcome.code, &m);
+                } else {
+                    let r = format!("{}", outcome.result);
+                    lsp_send_result(&id_json, &r);
+                }
+            }
+            continue;
+        }
+        if method == "textDocument/prepareRename" {
+            let outcome = lsp_handle_prepare_rename(&doc, params_node, &analysis, has_analysis, &doc_paths, &doc_texts);
+            if outcome.has_reply && id_node >= 0 {
+                let id_json = json_serialize(&doc, id_node);
+                if outcome.is_error {
+                    let m = format!("{}", outcome.message);
+                    lsp_send_error(&id_json, outcome.code, &m);
+                } else {
+                    let r = format!("{}", outcome.result);
+                    lsp_send_result(&id_json, &r);
+                }
+            }
+            continue;
+        }
+        if method == "textDocument/documentSymbol" {
+            let outcome = lsp_handle_document_symbols(&doc, params_node, &analysis, has_analysis, &doc_paths, &doc_texts);
+            if outcome.has_reply && id_node >= 0 {
+                let id_json = json_serialize(&doc, id_node);
+                if outcome.is_error {
+                    let m = format!("{}", outcome.message);
+                    lsp_send_error(&id_json, outcome.code, &m);
+                } else {
+                    let r = format!("{}", outcome.result);
+                    lsp_send_result(&id_json, &r);
+                }
+            }
+            continue;
+        }
+        if method == "workspace/symbol" {
+            let outcome = lsp_handle_workspace_symbols(&doc, params_node, &analysis, has_analysis);
+            if outcome.has_reply && id_node >= 0 {
+                let id_json = json_serialize(&doc, id_node);
+                if outcome.is_error {
+                    let m = format!("{}", outcome.message);
+                    lsp_send_error(&id_json, outcome.code, &m);
+                } else {
+                    let r = format!("{}", outcome.result);
+                    lsp_send_result(&id_json, &r);
+                }
+            }
+            continue;
+        }
+        if method == "textDocument/semanticTokens/full" {
+            let outcome = lsp_handle_semantic_tokens(&doc, params_node, &analysis, has_analysis, &doc_paths, &doc_texts);
+            if outcome.has_reply && id_node >= 0 {
+                let id_json = json_serialize(&doc, id_node);
+                if outcome.is_error {
+                    let m = format!("{}", outcome.message);
+                    lsp_send_error(&id_json, outcome.code, &m);
+                } else {
+                    let r = format!("{}", outcome.result);
+                    lsp_send_result(&id_json, &r);
+                }
+            }
+            continue;
+        }
+        if method == "textDocument/signatureHelp" {
+            let outcome = lsp_handle_signature_help(&doc, params_node, &analysis, has_analysis, &doc_paths, &doc_texts);
+            if outcome.has_reply && id_node >= 0 {
+                let id_json = json_serialize(&doc, id_node);
+                if outcome.is_error {
+                    let m = format!("{}", outcome.message);
+                    lsp_send_error(&id_json, outcome.code, &m);
+                } else {
+                    let r = format!("{}", outcome.result);
+                    lsp_send_result(&id_json, &r);
+                }
+            }
+            continue;
+        }
+        if method == "completionItem/resolve" {
+            let outcome = lsp_handle_resolve_completion_item(&doc, params_node);
+            if outcome.has_reply && id_node >= 0 {
+                let id_json = json_serialize(&doc, id_node);
+                if outcome.is_error {
+                    let m = format!("{}", outcome.message);
+                    lsp_send_error(&id_json, outcome.code, &m);
+                } else {
+                    let r = format!("{}", outcome.result);
+                    lsp_send_result(&id_json, &r);
+                }
+            }
+            continue;
+        }
+                if id_node >= 0 {
             let id_json = json_serialize(&doc, id_node);
             let msg = format!("Method not found: {}", method);
             lsp_send_error(&id_json, -32601, &msg);

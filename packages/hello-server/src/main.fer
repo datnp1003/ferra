@@ -24,12 +24,13 @@ fn route(req: &http::Request) -> http::Response {
     }
     if req.path == "/api/hello" {
         if req.method == "GET" {
-            let msg = http::json_escape("hello, ferra");
-            let field = http::json_field("message", &msg);
-            let mut fields: Vec<String> = Vec::new();
-            fields.push(field);
-            let body = http::json_object(fields);
-            return http::response_json(body);
+            // The /api/hello body is built with the §3.3 JSON
+            // builder (V4.2.md §7) — the same 26 bytes as the
+            // v1 json_escape/json_field/json_object spelling.
+            let mut obj = json::new_object();
+            let root = json::root(&obj);
+            let _ = json::set(&mut obj, root, "message", json::string("hello, ferra"));
+            return http::response_json(json::to_string(&obj));
         }
         return http::response_status(405, String::from("method not allowed\n"));
     }

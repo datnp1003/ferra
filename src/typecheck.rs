@@ -81,6 +81,11 @@ pub struct MethodCallInfo {
 pub struct CheckInfo {
     pub locals: Vec<LocalInfo>,
     pub method_calls: Vec<MethodCallInfo>,
+    /// v4.0: function name -> concrete return type for functions
+    /// declared `-> impl Trait`, collected while checking their
+    /// bodies. `check_program` (main.rs) copies this into
+    /// `Program::impl_trait_concrete` for IR lowering.
+    pub impl_trait_concrete: HashMap<String, Ty>,
 }
 
 impl fmt::Display for TypeError {
@@ -203,6 +208,16 @@ pub enum Ty {
     Never,
     /// Error recovery: unifies with anything, suppresses follow-on errors.
     Error,
+    /// v4.0: `dyn Trait` — a trait object (a heap box
+    /// `[vtable, data]`). Never `Send`; single-slot; `Move`.
+    Dyn(String),
+    /// v4.0: `impl Trait` in return position — an opaque type
+    /// whose concrete type the checker knows once the producing
+    /// function has been checked (recorded in
+    /// `Checker::impl_trait_concrete`; `None` while the producer
+    /// has not been checked yet, e.g. a forward reference).
+    /// `Send` iff the concrete type is `Send` (when known).
+    ImplTrait(String, Option<Box<Ty>>),
 }
 
 impl fmt::Display for Ty {
@@ -257,6 +272,8 @@ impl fmt::Display for Ty {
             Ty::Range(inner) => write!(f, "Range<{inner}>"),
             Ty::Never => write!(f, "!"),
             Ty::Error => write!(f, "<error>"),
+            Ty::Dyn(name) => write!(f, "dyn {name}"),
+            Ty::ImplTrait(name, _) => write!(f, "impl {name}"),
         }
     }
 }
@@ -381,6 +398,17 @@ pub(crate) fn subst_ty(ty: &Ty, subst: &HashMap<String, Ty>) -> Ty {
             Ty::Tuple(elems.iter().map(|e| subst_ty(e, subst)).collect())
         }
         Ty::Range(inner) => Ty::Range(Box::new(subst_ty(inner, subst))),
+        // v4.0: `dyn Trait` never mentions a type parameter;
+        // an `impl Trait` value's concrete type may (a generic
+        // fn returning `impl Trait` with `C = T`, §8.5.1), so
+        // substitute inside it.
+        Ty::Dyn(name) => Ty::Dyn(name.clone()),
+        Ty::ImplTrait(name, concrete) => Ty::ImplTrait(
+            name.clone(),
+            concrete
+                .as_ref()
+                .map(|c| Box::new(subst_ty(c, subst))),
+        ),
         _ => ty.clone(),
     }
 }
@@ -493,16 +521,30 @@ pub(crate) fn ty_is_send(
         Ty::Tuple(elems) => elems
             .iter()
             .all(|e| ty_is_send(e, structs, enums, generic_structs)),
+        // v4.0: `dyn Trait` is never `Send` (§2.1); `impl Trait`
+        // is `Send` iff its concrete type is (§8.5) — when the
+        // concrete type is not known yet (a forward reference),
+        // conservatively not `Send`.
+        Ty::Dyn(_) => false,
+        Ty::ImplTrait(_, concrete) => match concrete {
+            Some(c) => ty_is_send(c, structs, enums, generic_structs),
+            None => false,
+        },
         Ty::Named(name, args) => match name.as_str() {
             // v1.3: `Sender<T>` / `Receiver<T>` are `Send` iff
             // `T: Send` (same recursion as `JoinHandle<T>`).
-            "Mutex" | "JoinHandle" | "Sender" | "Receiver" => args
+            // v4.0: `Future<T>` is `Send` iff `T: Send` (§1.1);
+            // `Condvar` is a `Send` handle like `Mutex` (§6.1).
+            "Mutex" | "JoinHandle" | "Sender" | "Receiver" | "Future" | "Condvar" => args
                 .iter()
                 .all(|a| ty_is_send(a, structs, enums, generic_structs)),
             // `std::net` (docs/design/NET.md §1.3): the socket handles are
             // `Send` — a single-slot owned fd box, no reference —
             // so a `TcpStream` can cross into a handler thread.
+            // v3.2: the atomics are `Send` too (sharing them
+            // between threads is the point).
             "TcpListener" | "TcpStream" | "UdpSocket" => true,
+            "AtomicBool" | "AtomicI32" | "AtomicUsize" => true,
             "MutexGuard" => false,
             "Option" | "Result" | "HashMap" => args
                 .iter()
@@ -564,6 +606,13 @@ pub(crate) fn ty_is_sync(
         Ty::Tuple(elems) => elems
             .iter()
             .all(|e| ty_is_sync(e, structs, enums, generic_structs)),
+        // v4.0: `dyn Trait` is never `Sync`; `impl Trait` is
+        // `Sync` iff its concrete type is (when known).
+        Ty::Dyn(_) => false,
+        Ty::ImplTrait(_, concrete) => match concrete {
+            Some(c) => ty_is_sync(c, structs, enums, generic_structs),
+            None => false,
+        },
         Ty::Named(name, args) => match name.as_str() {
             "Mutex" => args
                 .iter()
@@ -571,6 +620,11 @@ pub(crate) fn ty_is_sync(
             // v1.3: `Sender<T>` / `Receiver<T>` are never `Sync`
             // (like `JoinHandle<T>`).
             "MutexGuard" | "JoinHandle" | "Sender" | "Receiver" => false,
+            // v3.2: the atomics are `Sync` — a shared `&AtomicI32`
+            // is the point (unlike `Mutex`, whose `Sync` comes
+            // only via its lock, an atomic's operations are
+            // themselves the synchronisation).
+            "AtomicBool" | "AtomicI32" | "AtomicUsize" => true,
             // `std::net` (docs/design/NET.md §1.3): socket handles are never
             // `Sync` — a `&TcpStream` cannot be shared between
             // threads (references never cross, §2.3).
@@ -620,14 +674,25 @@ pub(crate) fn ty_is_single_slot(ty: &Ty) -> bool {
     match ty {
         Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit | Ty::String => true,
         Ty::Vec(_) | Ty::Box(_) | Ty::Ref { .. } | Ty::Slice(_) => true,
+        // v4.0: a `dyn Trait` value is one slot (the box
+        // pointer, §2.1) and an `impl Trait` value is one slot
+        // (its concrete type must be, §8.5).
+        Ty::Dyn(_) | Ty::ImplTrait(_, _) => true,
         Ty::Named(name, _) => matches!(
             name.as_str(),
             // v1.3: `Sender<T>` / `Receiver<T>` are one 64-bit
             // slot (the box pointer).
             // `std::net` (docs/design/NET.md §1.3): the socket handles are
             // one 64-bit slot (the fd box pointer) too.
+            // v3.2: the atomics are one 64-bit slot (the box
+            // pointer) too.
+            // v4.0: `Future<T>` is one slot (the handle box
+            // pointer, §1.1) and `Condvar` is one slot (the box
+            // pointer, §6.1).
             "Option" | "Result" | "HashMap" | "Mutex" | "MutexGuard" | "JoinHandle" | "Sender" | "Receiver"
                 | "TcpListener" | "TcpStream" | "UdpSocket"
+                | "AtomicBool" | "AtomicI32" | "AtomicUsize"
+                | "Future" | "Condvar"
         ),
         Ty::Never | Ty::Error => true,
         _ => false,
@@ -711,6 +776,17 @@ pub fn is_copy(ty: &Ty) -> bool {
         Ty::Tuple(elems) => elems.iter().all(is_copy),
         Ty::Named(name, _) if name == "Option" || name == "Result" => false,
         Ty::Named(name, _) if name == "Mutex" => true,
+        // v4.0: `Condvar` is a `Copy` handle like `Mutex` (§6.1).
+        Ty::Named(name, _) if name == "Condvar" => true,
+        // v3.2: the atomics are `Copy` handles like `Mutex<T>`
+        // (docs/design/V3.2.md §1.2).
+        Ty::Named(name, _)
+            if name == "AtomicBool"
+                || name == "AtomicI32"
+                || name == "AtomicUsize" =>
+        {
+            true
+        }
         Ty::Range(inner) => is_copy(inner),
         Ty::Never | Ty::Error => true,
         _ => false,
@@ -860,6 +936,27 @@ pub struct Checker {
     /// `read` / `write` / `offset`), for the mixing check.
     volatile_names: std::collections::HashSet<String>,
     nonvolatile_names: std::collections::HashSet<String>,
+    /// v4.0: trait name -> (associated type names, associated
+    /// constant declarations (name, type)). Registered with the
+    /// trait declaration; used to resolve `T::Item` / `Self::Item`
+    /// projections and to validate `dyn` object safety.
+    trait_assoc: HashMap<String, (Vec<String>, Vec<(String, Ty)>)>,
+    /// v4.0: async functions by name, from `Program::async_fns`.
+    /// A call to one returns a `Future<T>` (see `infer_call`).
+    async_fns: HashMap<String, AsyncFn>,
+    /// v4.0: whether the function currently being checked is an
+    /// async body (its `__async_body_` wrapper) — `.await` is
+    /// only allowed there.
+    cur_fn_is_async: bool,
+    /// v4.0: concrete return type collected while checking a
+    /// function declared `-> impl Trait`; `None` outside such a
+    /// function, or before its first `return`.
+    impl_concrete_cur: Option<Ty>,
+    /// v4.0: function name -> concrete return type for `-> impl
+    /// Trait` functions, once checked. Copied into
+    /// `CheckInfo::impl_trait_concrete` at the end of
+    /// `check_with_info_opts`.
+    impl_trait_concrete: HashMap<String, Ty>,
     /// LSP (§6.4): locals and method-call sites recorded so far.
     check_info: CheckInfo,
 }
@@ -902,6 +999,15 @@ pub fn check_with_info_opts(
         type_param_bounds: HashMap::new(),
         traits: HashMap::new(),
         trait_impls: prog.trait_impls.clone(),
+        trait_assoc: HashMap::new(),
+        async_fns: prog
+            .async_fns
+            .iter()
+            .map(|a| (a.name.clone(), a.clone()))
+            .collect(),
+        cur_fn_is_async: false,
+        impl_concrete_cur: None,
+        impl_trait_concrete: HashMap::new(),
         scopes: Vec::new(),
         cur_ret: Ty::Unit,
         cur_line: 1,
@@ -932,6 +1038,9 @@ pub fn check_with_info_opts(
         }
         return Err(e);
     }
+    // v4.0: the `-> impl Trait` concrete types, for IR lowering
+    // (via `check_program` in main.rs).
+    ck.check_info.impl_trait_concrete = ck.impl_trait_concrete.clone();
     let check_info = std::mem::take(&mut ck.check_info);
     Ok(ProgramInfo {
         fns: ck
@@ -1209,9 +1318,33 @@ impl Checker {
         // Before function signatures, so trait bounds on generic
         // fns can be validated against them.
         for item in &prog.items {
-            if let Item::Trait { name, methods, line } = item {
+            if let Item::Trait {
+                name,
+                methods,
+                assoc_types,
+                assoc_consts,
+                line,
+            } = item
+            {
                 self.set_cur_item(name);
-                self.register_trait(name, methods, *line)?;
+                self.register_trait(name, methods, assoc_types, assoc_consts, *line)?;
+            }
+        }
+        // Pass 2c (v4.0): struct/enum fields are registered in
+        // pass 2, before the traits — so a `dyn Trait` field
+        // could not be object-safety-checked there. Re-validate
+        // every `dyn` inside a registered field type now that
+        // all traits are known.
+        for fields in self.structs.values() {
+            for (_, ty) in fields {
+                self.check_dyn_in_ty(ty)?;
+            }
+        }
+        for variants in self.enums.values() {
+            for (_, payloads) in variants {
+                for ty in payloads {
+                    self.check_dyn_in_ty(ty)?;
+                }
             }
         }
         // Pass 3: function signatures.
@@ -1282,6 +1415,15 @@ impl Checker {
                     }
                 }
             }
+        }
+        // v4.0: `async fn` is a compile error in freestanding
+        // mode (§1.2).
+        if self.freestanding && !prog.async_fns.is_empty() {
+            return self.err_at(
+                "async functions are not available in freestanding mode: the executor needs the hosted runtime"
+                    .to_string(),
+                1,
+            );
         }
         // Pass 5: function bodies.
         for item in &prog.items {
@@ -1358,16 +1500,52 @@ impl Checker {
     /// discarded; only the error matters). The signatures are
     /// stored as parsed (with the `__Self` placeholder); each call
     /// site substitutes the receiver type in.
+    ///
+    /// v4.0: associated types / constants are registered too
+    /// (constants must be `i32`, §3.3); a method's own type
+    /// parameters (§5) are in scope for its signature; `Self::Item`
+    /// in a signature stands for the impl's definition and is
+    /// replaced by the dummy for validation, like `Self` itself.
     fn register_trait(
         &mut self,
         name: &str,
         methods: &[TraitMethod],
+        assoc_types: &[String],
+        assoc_consts: &[(String, Type)],
         line: usize,
     ) -> Result<(), TypeError> {
         self.type_params = HashSet::new();
         self.type_param_bounds = HashMap::new();
-        let mut seen: HashSet<&str> = HashSet::new();
+        // The trait itself is visible to its own methods' bounds
+        // (`fn m<T: Show>` inside `trait Show`).
+        self.traits.insert(name.to_string(), methods.to_vec());
+        // v4.0: associated constants must be `i32` (§3.3).
+        let mut assoc_const_tys: Vec<(String, Ty)> = Vec::new();
+        for (cname, cty) in assoc_consts {
+            let rt = self.resolve_type(cty).map_err(|mut e| {
+                e.line = line;
+                e
+            })?;
+            if rt != Ty::Int(IntTy::I32) {
+                return Err(TypeError::new(
+                    format!(
+                        "associated constant `{cname}` of trait `{name}` must have type `i32`; found `{rt}`"
+                    ),
+                    line, 1,
+                ));
+            }
+            assoc_const_tys.push((cname.clone(), rt));
+        }
+        self.trait_assoc.insert(
+            name.to_string(),
+            (assoc_types.to_vec(), assoc_const_tys),
+        );
         let dummy = Type::Named("i32".to_string(), vec![]);
+        let assoc_dummy: Vec<(String, Type)> = assoc_types
+            .iter()
+            .map(|n| (n.clone(), dummy.clone()))
+            .collect();
+        let mut seen: HashSet<&str> = HashSet::new();
         for m in methods {
             if !seen.insert(m.name.as_str()) {
                 return Err(TypeError::new(
@@ -1387,15 +1565,36 @@ impl Checker {
                     ));
                 }
             }
+            // v4.0: a generic trait method's own type parameters
+            // are in scope for its signature (§5).
+            let (tps, bounds) =
+                self.check_fn_type_params(&m.type_params).map_err(|mut e| {
+                    e.line = line;
+                    e
+                })?;
+            self.type_params = tps;
+            self.type_param_bounds = bounds;
             for p in &m.params {
-                let t = subst_self_ty(&p.ty, &dummy);
+                let t = subst_self_assoc_ty(&subst_self_ty(&p.ty, &dummy), &assoc_dummy);
+                if let Some(it) = type_contains_impl_trait(&t) {
+                    return Err(TypeError::new(
+                        format!("`impl {it}` is only allowed as a function return type"),
+                        line, 1,
+                    ));
+                }
                 self.resolve_type(&t).map_err(|mut e| {
                     e.line = line;
                     e
                 })?;
             }
             if let Some(ret) = &m.ret {
-                let t = subst_self_ty(ret, &dummy);
+                let t = subst_self_assoc_ty(&subst_self_ty(ret, &dummy), &assoc_dummy);
+                if let Some(it) = type_contains_impl_trait(&t) {
+                    return Err(TypeError::new(
+                        format!("`impl {it}` is only allowed as a function return type"),
+                        line, 1,
+                    ));
+                }
                 self.resolve_type(&t).map_err(|mut e| {
                     e.line = line;
                     e
@@ -1404,6 +1603,256 @@ impl Checker {
         }
         self.traits.insert(name.to_string(), methods.to_vec());
         Ok(())
+    }
+
+    /// v4.0: validate every `dyn Trait` inside a resolved type —
+    /// the trait must be declared and object-safe (§2.3). Used for
+    /// struct/enum fields, whose types are resolved before the
+    /// traits (pass 2c).
+    fn check_dyn_in_ty(&self, ty: &Ty) -> Result<(), TypeError> {
+        match ty {
+            Ty::Dyn(name) => {
+                let Some(methods) = self.traits.get(name) else {
+                    return Err(TypeError::new(
+                        format!("`dyn {name}` requires trait `{name}` to be declared"),
+                        1, 1,
+                    ));
+                };
+                if let Some((m, reason)) =
+                    Self::object_safety_violation(methods)
+                {
+                    return Err(TypeError::new(
+                        format!(
+                            "trait `{name}` is not object-safe and cannot be used as `dyn {name}`: method `{m}` {reason}"
+                        ),
+                        1, 1,
+                    ));
+                }
+                Ok(())
+            }
+            Ty::Array(inner, _)
+            | Ty::Slice(inner)
+            | Ty::Vec(inner)
+            | Ty::Box(inner)
+            | Ty::Range(inner) => self.check_dyn_in_ty(inner),
+            Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => {
+                self.check_dyn_in_ty(inner)
+            }
+            Ty::Tuple(elems) | Ty::Named(_, elems) => {
+                for e in elems {
+                    self.check_dyn_in_ty(e)?;
+                }
+                Ok(())
+            }
+            Ty::ImplTrait(_, concrete) => {
+                if let Some(c) = concrete {
+                    self.check_dyn_in_ty(c)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// v4.0: the first object-safety violation in a trait (§2.3),
+    /// as (method, reason), or `None` when the trait is
+    /// object-safe. The reasons are the §2.4 strings.
+    fn object_safety_violation(methods: &[TraitMethod]) -> Option<(String, &'static str)> {
+        for m in methods {
+            match m.params.first().and_then(|p| self_kind_of(&p.ty)) {
+                Some(SelfKind::Ref) | Some(SelfKind::RefMut) => {}
+                _ => {
+                    return Some((m.name.clone(), "takes `self` by value"));
+                }
+            }
+            if !m.type_params.is_empty() {
+                return Some((m.name.clone(), "is generic"));
+            }
+            for p in m.params.iter().skip(1) {
+                if type_mentions_self(&p.ty) {
+                    return Some((
+                        m.name.clone(),
+                        "mentions `Self` in its signature",
+                    ));
+                }
+                if type_mentions_assoc(&p.ty) {
+                    return Some((
+                        m.name.clone(),
+                        "mentions an associated type in its signature",
+                    ));
+                }
+            }
+            if let Some(ret) = &m.ret {
+                if type_mentions_self(ret) {
+                    return Some((
+                        m.name.clone(),
+                        "mentions `Self` in its signature",
+                    ));
+                }
+                if type_mentions_assoc(ret) {
+                    return Some((
+                        m.name.clone(),
+                        "mentions an associated type in its signature",
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// v4.0: `types_match_or_coerce`, plus the `dyn Trait`
+    /// coercion: a concrete single-slot value implementing `T`
+    /// coerces to `dyn T` (§2.5). Used at every value-flow check
+    /// site (let annotations, call arguments, returns, struct
+    /// fields).
+    fn types_match_c(&self, actual: &Ty, expected: &Ty) -> bool {
+        if types_match_or_coerce(actual, expected) {
+            return true;
+        }
+        match expected {
+            Ty::Dyn(tr) => self.dyn_coercion_ok(actual, tr),
+            _ => false,
+        }
+    }
+
+    /// v4.0 (§2.4): when a value fails to flow into a `dyn Trait`
+    /// position because the coercion does not apply, the error
+    /// names the coercion, not the generic mismatch. A multi-slot
+    /// value (or a reference) gets the doc's message; a
+    /// single-slot value that simply does not implement the trait
+    /// gets the implementation reason. `None` when this is not a
+    /// failed `dyn` coercion.
+    fn dyn_coercion_error(&self, actual: &Ty, expected: &Ty) -> Option<String> {
+        match expected {
+            Ty::Dyn(tr) if !self.dyn_coercion_ok(actual, tr) => {
+                if !ty_is_single_slot(actual) || contains_ref(actual) {
+                    Some(format!(
+                        "cannot coerce `{actual}` to `dyn {tr}`: only single-slot values can be a trait object"
+                    ))
+                } else {
+                    Some(format!(
+                        "cannot coerce `{actual}` to `dyn {tr}`: type `{actual}` does not implement trait `{tr}`"
+                    ))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// v4.0: does a value of type `actual` coerce to `dyn Trait`?
+    /// Only a concrete single-slot, reference-free value whose
+    /// type implements the trait (§2.5).
+    fn dyn_coercion_ok(&self, actual: &Ty, tr: &str) -> bool {
+        if matches!(actual, Ty::Dyn(_) | Ty::ImplTrait(_, _)) {
+            return false;
+        }
+        if contains_ref(actual) {
+            return false;
+        }
+        if !ty_is_single_slot(actual) {
+            return false;
+        }
+        let Some(ast) = crate::traits::ty_to_ast(actual) else {
+            return false;
+        };
+        self.trait_impls
+            .iter()
+            .any(|imp| imp.trait_name == tr && imp.target == ast)
+    }
+
+    /// v4.0: the trait name when a resolved type is (or contains)
+    /// an `impl Trait` type, or `None`.
+    fn ty_contains_impl_trait(ty: &Ty) -> Option<String> {
+        match ty {
+            Ty::ImplTrait(name, _) => Some(name.clone()),
+            Ty::Array(inner, _)
+            | Ty::Slice(inner)
+            | Ty::Vec(inner)
+            | Ty::Box(inner)
+            | Ty::Range(inner) => Self::ty_contains_impl_trait(inner),
+            Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => {
+                Self::ty_contains_impl_trait(inner)
+            }
+            Ty::Tuple(elems) | Ty::Named(_, elems) => {
+                elems.iter().find_map(Self::ty_contains_impl_trait)
+            }
+            _ => None,
+        }
+    }
+
+    /// v4.0: record one return type of a function declared
+    /// `-> impl Trait` (§8.5.1). All returns must be one
+    /// concrete single-slot type implementing the trait.
+    fn note_impl_return(&mut self, t: Ty, tr: &str) -> Result<(), TypeError> {
+        if t == Ty::Error || t == Ty::Never {
+            return Ok(());
+        }
+        // v4.0: returning another `impl Trait` value passes its
+        // concrete type through (§8.5.1) — when the producer has
+        // already been checked. A forward reference cannot be
+        // resolved yet, so it is an error naming the ordering.
+        if let Ty::ImplTrait(tr2, concrete) = &t {
+            if tr2 != tr {
+                return self.err(format!(
+                    "function `{}` returns `impl {tr}` but `{t}` does not implement `{tr}`",
+                    self.disp(&self.cur_fn)
+                ));
+            }
+            return match concrete {
+                Some(c) => self.note_impl_return((**c).clone(), tr),
+                None => self.err(format!(
+                    "function `{}` returns `impl {tr}` but the concrete type of the returned value is not known yet; define the function producing it before this one",
+                    self.disp(&self.cur_fn)
+                )),
+            };
+        }
+        if !ty_is_single_slot(&t) {
+            return self.err(format!(
+                "function `{}` returns `impl {tr}` but `{t}` is not a single-slot type",
+                self.disp(&self.cur_fn)
+            ));
+        }
+        match &self.impl_concrete_cur {
+            Some(prev) => {
+                if *prev != t {
+                    return self.err(format!(
+                        "function `{}` returns `impl {tr}` but its returns have different types: `{prev}` and `{t}`",
+                        self.disp(&self.cur_fn)
+                    ));
+                }
+            }
+            None => {
+                if !self.impl_trait_check(&t, tr) {
+                    return self.err(format!(
+                        "function `{}` returns `impl {tr}` but `{t}` does not implement `{tr}`",
+                        self.disp(&self.cur_fn)
+                    ));
+                }
+                self.impl_concrete_cur = Some(t);
+            }
+        }
+        Ok(())
+    }
+
+    /// v4.0: does type `t` implement trait `tr`? A type parameter
+    /// implements it when bounded by it; a concrete type when a
+    /// recorded impl matches.
+    fn impl_trait_check(&self, t: &Ty, tr: &str) -> bool {
+        if let Ty::Named(name, args) = t {
+            if args.is_empty() && self.type_params.contains(name) {
+                return self
+                    .type_param_bounds
+                    .get(name)
+                    .map(|b| b.iter().any(|x| x == tr))
+                    .unwrap_or(false);
+            }
+        }
+        let Some(ast) = crate::traits::ty_to_ast(t) else {
+            return false;
+        };
+        self.trait_impls
+            .iter()
+            .any(|imp| imp.trait_name == tr && imp.target == ast)
     }
 
     fn register_struct(&mut self, s: &StructItem) -> Result<(), TypeError> {
@@ -1422,6 +1871,12 @@ impl Checker {
                 ));
             }
             let rt = self.resolve_type(fty)?;
+            if let Some(it) = Self::ty_contains_impl_trait(&rt) {
+                return Err(TypeError::new(
+                    format!("`impl {it}` is only allowed as a function return type"),
+                    1, 1,
+                ));
+            }
             if contains_bare_str(&rt) {
                 return Err(TypeError::new(
                     format!(
@@ -1462,6 +1917,12 @@ impl Checker {
             let mut fields = Vec::new();
             for fty in &v.fields {
                 let rt = self.resolve_type(fty)?;
+                if let Some(it) = Self::ty_contains_impl_trait(&rt) {
+                    return Err(TypeError::new(
+                        format!("`impl {it}` is only allowed as a function return type"),
+                        1, 1,
+                    ));
+                }
                 if contains_bare_str(&rt) {
                     return Err(TypeError::new(
                         format!(
@@ -1503,6 +1964,13 @@ impl Checker {
                 ));
             }
             let rt = self.resolve_type(&p.ty)?;
+            if let Some(it) = Self::ty_contains_impl_trait(&rt) {
+                return Err(TypeError::new(
+                    format!("`impl {it}` is only allowed as a function return type"),
+                    f.line,
+                    f.col,
+                ));
+            }
             if contains_bare_str(&rt) {
                 return Err(TypeError::new(
                     format!(
@@ -1519,6 +1987,74 @@ impl Checker {
             Some(t) => self.resolve_type(t)?,
             None => Ty::Unit,
         };
+        // v4.0: an async body (`__async_body_f`) follows the
+        // `spawn` rules for its parameters and return type
+        // (§1.2), with the §1.4 messages, checked here at
+        // declaration time so an uncalled async fn still errors.
+        if let Some(async_name) = f.name.strip_prefix("__async_body_") {
+            if self.async_fns.contains_key(async_name) {
+                for (_, pty) in params.iter() {
+                    if contains_ref(pty) {
+                        return Err(TypeError::new(
+                            format!(
+                                "async function `{async_name}` must take single-slot `Send` arguments; type `{pty}` contains a reference"
+                            ),
+                            f.line, f.col,
+                        ));
+                    }
+                    if !ty_is_send(
+                        pty,
+                        &self.structs,
+                        &self.enums,
+                        &self.generic_structs,
+                    ) {
+                        return Err(TypeError::new(
+                            format!(
+                                "async function `{async_name}` must take single-slot `Send` arguments; type `{pty}` is not Send"
+                            ),
+                            f.line, f.col,
+                        ));
+                    }
+                    if !ty_is_single_slot(pty) {
+                        return Err(TypeError::new(
+                            format!(
+                                "async function `{async_name}` must take single-slot `Send` arguments; type `{pty}` cannot be sent to another thread: only single-slot values can cross a thread boundary"
+                            ),
+                            f.line, f.col,
+                        ));
+                    }
+                }
+                if contains_ref(&ret) {
+                    return Err(TypeError::new(
+                        format!(
+                            "async function `{async_name}` cannot return a borrowed value: type `{ret}` contains a reference"
+                        ),
+                        f.line, f.col,
+                    ));
+                }
+                if !ty_is_send(
+                    &ret,
+                    &self.structs,
+                    &self.enums,
+                    &self.generic_structs,
+                ) {
+                    return Err(TypeError::new(
+                        format!(
+                            "async function `{async_name}` cannot return type `{ret}`: type `{ret}` is not Send"
+                        ),
+                        f.line, f.col,
+                    ));
+                }
+                if !ty_is_single_slot(&ret) {
+                    return Err(TypeError::new(
+                        format!(
+                            "async function `{async_name}` cannot return type `{ret}`: type `{ret}` cannot be sent to another thread: only single-slot values can cross a thread boundary"
+                        ),
+                        f.line, f.col,
+                    ));
+                }
+            }
+        }
         if contains_bare_str(&ret) {
             return Err(TypeError::new(
                 format!(
@@ -1594,6 +2130,57 @@ impl Checker {
                     out.push(self.resolve_type(ty)?);
                 }
                 Ok(Ty::Tuple(out))
+            }
+            // v4.0: `dyn Trait` — the trait must be declared and
+            // object-safe (§2.3/§2.4).
+            Type::Dyn(name) => {
+                // v4.0: `dyn Trait` needs the hosted runtime
+                // (the arena allocator + the vtable initializer
+                // run at startup), so it is a compile error in
+                // freestanding mode — like `async fn` and
+                // `Condvar` (§7).
+                if self.freestanding {
+                    return Err(TypeError::new(
+                        format!(
+                            "`dyn {name}` is not available in freestanding mode: trait objects need the hosted runtime"
+                        ),
+                        1, 1,
+                    ));
+                }
+                let Some(methods) = self.traits.get(name) else {
+                    return Err(TypeError::new(
+                        format!("`dyn {name}` requires trait `{name}` to be declared"),
+                        1, 1,
+                    ));
+                };
+                if let Some((m, reason)) =
+                    Self::object_safety_violation(methods)
+                {
+                    return Err(TypeError::new(
+                        format!(
+                            "trait `{name}` is not object-safe and cannot be used as `dyn {name}`: method `{m}` {reason}"
+                        ),
+                        1, 1,
+                    ));
+                }
+                Ok(Ty::Dyn(name.clone()))
+            }
+            // v4.0: `impl Trait` — the trait must be declared.
+            // Position rules (return position only, §8.5.1) are
+            // enforced by the callers that resolve a type in a
+            // non-return position (register_fn params, struct /
+            // enum fields, trait method signatures, let
+            // annotations).
+            Type::ImplTrait(name) => {
+                if !self.traits.contains_key(name) {
+                    return Err(TypeError::new(
+                        format!(
+                            "`impl {name}` requires trait `{name}` to be declared"
+                        ),
+                        1, 1,
+                    ));
+                }
+                Ok(Ty::ImplTrait(name.clone(), None))
             }
             Type::Named(name, args) => {
                 if let Some(it) = IntTy::from_name(name) {
@@ -1796,6 +2383,48 @@ impl Checker {
                         }
                         Ok(Ty::Named(name.clone(), vec![inner]))
                     }
+                    // v3.2: `AtomicBool` / `AtomicI32` /
+                    // `AtomicUsize` (docs/design/V3.2.md §1) —
+                    // concrete types, no type arguments. The
+                    // `std::sync::atomic::` path is accepted in
+                    // type position too, and normalises to the
+                    // bare name (the socket precedent above).
+                    "AtomicBool" | "AtomicI32" | "AtomicUsize"
+                    | "std::sync::atomic::AtomicBool"
+                    | "std::sync::atomic::AtomicI32"
+                    | "std::sync::atomic::AtomicUsize" => {
+                        if !args.is_empty() {
+                            return Err(TypeError::new(
+                                format!(
+                                    "type `{name}` does not take generic arguments"
+                                ),
+                                1, 1,
+                            ));
+                        }
+                        let bare = name
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(name)
+                            .to_string();
+                        Ok(Ty::Named(bare, vec![]))
+                    }
+                    // v4.0: `Condvar` (docs/design/V4.0.md §6) — a
+                    // concrete type, no type arguments. The
+                    // `std::sync::` path is accepted in type
+                    // position too, and normalises to the bare
+                    // name (the socket precedent above). `Copy`,
+                    // single-slot, `Send`, not `Sync`.
+                    "Condvar" | "std::sync::Condvar" => {
+                        if !args.is_empty() {
+                            return Err(TypeError::new(
+                                format!(
+                                    "type `{name}` does not take generic arguments"
+                                ),
+                                1, 1,
+                            ));
+                        }
+                        Ok(Ty::Named("Condvar".to_string(), vec![]))
+                    }
                     // `std::net` (docs/design/NET.md §1.1–§1.3): the socket
                     // handles. Bare names (`TcpListener`), like
                     // `Mutex` / `Sender`; the `std::net::` path
@@ -1822,6 +2451,93 @@ impl Checker {
                         Ok(Ty::Named(bare, vec![]))
                     }
                     _ => {
+                        // v4.0: associated-type projections
+                        // (`T::Item` / `Concrete::Item`, §3). A
+                        // single `A::B` name where `B` has no
+                        // further `::` — multi-segment paths
+                        // (`pkg::Type`, `std::net::TcpListener`)
+                        // fall through to the rules below.
+                        if let Some((base, assoc)) = name.split_once("::") {
+                            if !assoc.contains("::") && args.is_empty() {
+                                if base == "Self" {
+                                    return Err(TypeError::new(
+                                        format!(
+                                            "`Self::{assoc}` is only valid inside a trait or impl"
+                                        ),
+                                        1, 1,
+                                    ));
+                                }
+                                // `T::Item` where `T` is a type
+                                // parameter: opaque, valid only
+                                // when a bound declares `Item`.
+                                if self.type_params.contains(base) {
+                                    let bounds = self
+                                        .type_param_bounds
+                                        .get(base)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    for b in &bounds {
+                                        if let Some((types, _)) =
+                                            self.trait_assoc.get(b)
+                                        {
+                                            if types.iter().any(|n| n == assoc) {
+                                                return Ok(Ty::Named(
+                                                    format!("{base}::{assoc}"),
+                                                    vec![],
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    return Err(TypeError::new(
+                                        format!(
+                                            "`{base}` has no bound declaring associated type `{assoc}`"
+                                        ),
+                                        1, 1,
+                                    ));
+                                }
+                                // `Concrete::Item`: the impl's
+                                // definition, looked up in the
+                                // recorded impls.
+                                if self.type_names.contains(base) {
+                                    let target =
+                                        Type::Named(base.to_string(), vec![]);
+                                    let mut saw_impl = false;
+                                    for imp in &self.trait_impls {
+                                        if imp.target != target {
+                                            continue;
+                                        }
+                                        saw_impl = true;
+                                        if let Some((_, def)) = imp
+                                            .assoc_types
+                                            .iter()
+                                            .find(|(n, _)| n == assoc)
+                                        {
+                                            return self.resolve_type(def);
+                                        }
+                                    }
+                                    if saw_impl {
+                                        let tr = self
+                                            .trait_impls
+                                            .iter()
+                                            .find(|i| i.target == target)
+                                            .map(|i| i.trait_name.clone())
+                                            .unwrap_or_default();
+                                        return Err(TypeError::new(
+                                            format!(
+                                                "type `{base}::{assoc}` is not an associated type of trait `{tr}`"
+                                            ),
+                                            1, 1,
+                                        ));
+                                    }
+                                    return Err(TypeError::new(
+                                        format!(
+                                            "type `{base}` has no associated type `{assoc}`"
+                                        ),
+                                        1, 1,
+                                    ));
+                                }
+                            }
+                        }
                         // Phase 8: a type parameter in scope (e.g.
                         // `T` in `fn id<T>(x: T) -> T`) resolves to
                         // a placeholder type of the same name.
@@ -1953,6 +2669,19 @@ impl Checker {
             .ok_or_else(|| TypeError::new(format!("missing signature for `{}`", f.name), f.line, f.col))?;
         self.cur_ret = sig.ret.clone();
         self.cur_fn_is_unsafe = f.is_unsafe;
+        // v4.0: `.await` is only allowed in an async body (the
+        // `__async_body_` wrapper of an async fn).
+        self.cur_fn_is_async = self
+            .async_fns
+            .values()
+            .any(|a| format!("__async_body_{}", a.name) == f.name);
+        // v4.0: collect the concrete return type of an
+        // `-> impl Trait` function while checking its body.
+        self.impl_concrete_cur = None;
+        let impl_trait = match &sig.ret {
+            Ty::ImplTrait(name, _) => Some(name.clone()),
+            _ => None,
+        };
         self.unsafe_depth = if f.is_unsafe { 1 } else { 0 };
         self.volatile_names.clear();
         self.nonvolatile_names.clear();
@@ -1986,7 +2715,38 @@ impl Checker {
                 f.col,
             ));
         }
-        if !types_match_or_coerce(&body_ty, &sig.ret) && !block_always_returns(&f.body) {
+        // v4.0: an `-> impl Trait` function must return one
+        // concrete type from every return (§8.5.1); the tail
+        // value counts as a return unless the body always
+        // returns through `return` statements.
+        if let Some(tr) = &impl_trait {
+            if body_ty != Ty::Never && body_ty != Ty::Error {
+                self.note_impl_return(body_ty.clone(), tr)?;
+            }
+            match &self.impl_concrete_cur {
+                Some(c) => {
+                    self.impl_trait_concrete
+                        .insert(f.name.clone(), c.clone());
+                }
+                None => {
+                    if !block_always_returns(&f.body) {
+                        return Err(TypeError::new(
+                            format!(
+                                "function `{}` returns `impl {tr}` but never returns a value",
+                                self.disp(&f.name)
+                            ),
+                            f.line,
+                            f.col,
+                        ));
+                    }
+                    // The body always returns, but no `return`
+                    // recorded a type — unreachable in practice
+                    // (`return;` is an error in the Return arm).
+                }
+            }
+            return Ok(());
+        }
+        if !self.types_match_c(&body_ty, &sig.ret) && !block_always_returns(&f.body) {
             return Err(TypeError::new(
                 format!(
                     "function `{}` must return `{}`, but its body has type `{}`",
@@ -2057,6 +2817,15 @@ impl Checker {
                     Some(t) => Some(self.resolve_type(t)?),
                     None => None,
                 };
+                // v4.0: `impl Trait` is only a function return
+                // type (§8.5.1), never a `let` annotation.
+                if let Some(a) = &ann {
+                    if let Some(it) = Self::ty_contains_impl_trait(a) {
+                        return self.err(format!(
+                            "`impl {it}` is only allowed as a function return type"
+                        ));
+                    }
+                }
                 if let Some(a) = &ann {
                     if contains_bare_str(a) {
                         return self.err(format!(
@@ -2074,7 +2843,10 @@ impl Checker {
                     Some(v) => {
                         let t = self.infer(v, ann.as_ref())?;
                         if let Some(a) = &ann {
-                            if !types_match_or_coerce(&t, a) {
+                            if !self.types_match_c(&t, a) {
+                                if let Some(m) = self.dyn_coercion_error(&t, a) {
+                                    return self.err(m);
+                                }
                                 return self.err(format!(
                                     "mismatched types in `let {name}`: expected `{a}`, found `{t}`"
                                 ));
@@ -2082,7 +2854,7 @@ impl Checker {
                         }
                         t
                     }
-                    None => match ann {
+                    None => match &ann {
                         Some(a) => a.clone(),
                         None => {
                             return self.err(format!(
@@ -2090,6 +2862,18 @@ impl Checker {
                             ))
                         }
                     },
+                };
+                // v4.0 (§2.5): the variable takes the ANNOTATION's
+                // type, not the value's — a coercion (e.g. `i32`
+                // to `dyn Show`) changes the type, and the value
+                // must flow as the coerced type afterwards
+                // (passing it to a `dyn`-taking function, returning
+                // it as `dyn`, ...). Declaring it with the value's
+                // type silently kept `let d: dyn Show = 1;` as an
+                // `i32`, and a later `dyn` use resolved concretely.
+                let vt = match &ann {
+                    Some(a) => a.clone(),
+                    None => vt,
                 };
                 // Shadowing is allowed, as in Rust.
                 self.declare_var(name.clone(), vt, *mutable, false);
@@ -2110,6 +2894,15 @@ impl Checker {
                     Some(t) => Some(self.resolve_type(t)?),
                     None => None,
                 };
+                // v4.0: `impl Trait` is only a function return
+                // type (§8.5.1), never a `let` annotation.
+                if let Some(a) = &ann {
+                    if let Some(it) = Self::ty_contains_impl_trait(a) {
+                        return self.err(format!(
+                            "`impl {it}` is only allowed as a function return type"
+                        ));
+                    }
+                }
                 if let Some(a) = &ann {
                     if contains_bare_str(a) {
                         return self.err(format!(
@@ -2126,20 +2919,24 @@ impl Checker {
                 }
                 let vt = self.infer(value, ann.as_ref())?;
                 if let Some(a) = &ann {
-                    if !types_match_or_coerce(&vt, a) {
+                    if !self.types_match_c(&vt, a) {
                         return self.err(format!(
                             "mismatched types in `let ({})`: expected `{a}`, found `{vt}`",
                             names.join(", ")
                         ));
                     }
                 }
-                let elems = match (&vt, &ann) {
-                    (Ty::Tuple(elems), _) if elems.len() == names.len() => {
-                        elems.clone()
-                    }
-                    (_, Some(Ty::Tuple(elems)))
+                let elems = match (&ann, &vt) {
+                    // v4.0 (§2.5): the annotation's elements win,
+                    // like the plain `let` — a coerced element
+                    // (e.g. `dyn Trait`) must keep the coerced
+                    // type, not the value's type.
+                    (Some(Ty::Tuple(elems)), _)
                         if elems.len() == names.len() =>
                     {
+                        elems.clone()
+                    }
+                    (_, Ty::Tuple(elems)) if elems.len() == names.len() => {
                         elems.clone()
                     }
                     _ => {
@@ -2160,11 +2957,23 @@ impl Checker {
                 let ret = self.cur_ret.clone();
                 match expr {
                     Some(e) => {
-                        let t = self.infer(e, Some(&ret))?;
-                        if !types_match_or_coerce(&t, &ret) {
-                            return self.err(format!(
-                                "return type mismatch: expected `{ret}`, found `{t}`"
-                            ));
+                        // v4.0: a return in an `-> impl Trait`
+                        // function records its concrete type
+                        // (§8.5.1) instead of matching against
+                        // the opaque type.
+                        if let Ty::ImplTrait(tr, _) = &ret {
+                            let t = self.infer(e, None)?;
+                            self.note_impl_return(t, tr)?;
+                        } else {
+                            let t = self.infer(e, Some(&ret))?;
+                            if !self.types_match_c(&t, &ret) {
+                                if let Some(m) = self.dyn_coercion_error(&t, &ret) {
+                                    return self.err(m);
+                                }
+                                return self.err(format!(
+                                    "return type mismatch: expected `{ret}`, found `{t}`"
+                                ));
+                            }
                         }
                     }
                     None => {
@@ -2231,7 +3040,7 @@ impl Checker {
         match op {
             AssignOp::Assign => {
                 let vt = self.infer(value, Some(&tt))?;
-                if !types_match_or_coerce(&vt, &tt) {
+                if !self.types_match_c(&vt, &tt) {
                     return self.err(format!(
                         "mismatched types in assignment: expected `{tt}`, found `{vt}`"
                     ));
@@ -2431,6 +3240,26 @@ impl Checker {
             Expr::Char(_) => Ok(Ty::Char),
             Expr::Bool(_) => Ok(Ty::Bool),
             Expr::Ident(name) => self.infer_ident(name, expected),
+            // v4.0: `expr.await` — only inside an `async fn`
+            // (§1.4); the operand must be a `Future<T>`.
+            Expr::Await(inner) => {
+                if !self.cur_fn_is_async {
+                    return self.err(
+                        "`await` outside an `async fn` is not allowed; use `std::future::block_on(fut)` in sync code"
+                            .to_string(),
+                    );
+                }
+                let t = self.infer(inner, None)?;
+                match t {
+                    Ty::Named(n, a) if n == "Future" && a.len() == 1 => {
+                        Ok(a[0].clone())
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "`await` expects a `Future<T>`, found `{t}`"
+                    )),
+                }
+            }
             Expr::Tuple(elems) => {
                 if elems.is_empty() {
                     return Ok(Ty::Unit);
@@ -2531,6 +3360,15 @@ impl Checker {
                         _ => None,
                     };
                     let t = self.infer(expr, inner_exp)?;
+                    // v4.0: borrowing a whole `dyn` value is a
+                    // compile error (§2.5) — a trait object is
+                    // already a heap box; its `&self` methods
+                    // take the box, not a borrow of it.
+                    if let Ty::Dyn(name) = &t {
+                        return self.err(format!(
+                            "cannot take a reference to a value of type `dyn {name}`; `dyn Trait` values are already heap boxes"
+                        ));
+                    }
                     // Phase 7: `&String` coerces to `&str` (like
                     // Rust's `Deref` coercion): a `String` value is
                     // already a pointer to length-prefixed data, so
@@ -2763,7 +3601,7 @@ impl Checker {
                             match def_fields.iter().find(|(n, _)| n == fname) {
                                 Some((_, fty)) => {
                                     let t = self.infer(fexpr, Some(fty))?;
-                                    if !types_match(&t, fty) {
+                                    if !self.types_match_c(&t, fty) {
                                         return self.err(format!(
                                             "field `{fname}` of struct `{name}` has wrong type: expected `{fty}`, found `{t}`"
                                         ));
@@ -3417,7 +4255,58 @@ impl Checker {
     /// actual type (Phase 8): bind each type parameter in `params`
     /// to the corresponding part of `actual`, or report a type
     /// mismatch when the shapes disagree.
-    fn unify_param(
+    /// v4.0 (§3): after inferring a generic call's type parameters,
+/// record the associated-type projections they imply, so a return
+/// type mentioning `T::Item` substitutes to the concrete
+/// definition. For each inferred `T = Concrete`, each bound trait
+/// of `T` that has an impl for `Concrete` contributes a
+/// `"T::Assoc" -> def` entry (the same key shape the IR's
+/// monomorphization uses — `subst_ty` picks it up by the full
+/// `"T::Item"` name). When `Concrete` is itself a type parameter
+/// (`U`), the projection stays opaque, renamed to `U::Assoc`.
+fn add_assoc_subst(
+    &mut self,
+    subst: &mut HashMap<String, Ty>,
+    type_params: &[TypeParam],
+) -> Result<(), TypeError> {
+    for tp in type_params {
+        let Some(concrete) = subst.get(&tp.name).cloned() else {
+            continue;
+        };
+        if let Ty::Named(cname, cargs) = &concrete {
+            if cargs.is_empty() && self.type_params.contains(cname) {
+                for bound in &tp.bounds {
+                    if let Some((assocs, _)) = self.trait_assoc.get(bound) {
+                        for assoc in assocs {
+                            subst.insert(
+                                format!("{}::{assoc}", tp.name),
+                                Ty::Named(format!("{cname}::{assoc}"), vec![]),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        let Some(recv_ast) = crate::traits::ty_to_ast(&concrete) else {
+            continue;
+        };
+        for bound in &tp.bounds {
+            let Some(imp) = self.trait_impls.iter().find(|i| {
+                i.trait_name == *bound && i.target == recv_ast
+            }) else {
+                continue;
+            };
+            for (assoc, def) in &imp.assoc_types {
+                let def_ty = self.resolve_type(def)?;
+                subst.insert(format!("{}::{assoc}", tp.name), def_ty);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unify_param(
         &self,
         param: &Ty,
         actual: &Ty,
@@ -3474,7 +4363,7 @@ impl Checker {
             }
             return Ok(());
         }
-        if !types_match(param, actual) {
+        if !self.types_match_c(param, actual) {
             return Err(TypeError::new(
                 format!("argument has wrong type: expected `{param}`, found `{actual}`"),
                 self.cur_line,
@@ -3482,6 +4371,27 @@ impl Checker {
             ));
         }
         Ok(())
+    }
+
+    /// v4.0: attach the known concrete type to an `impl Trait`
+    /// return type, when the producing function has already been
+    /// checked (§8.5). The caller then sees the opaque type with
+    /// its concrete type available for `Send` checks and for
+    /// trait-method resolution. Returns the type unchanged when
+    /// it is not an `impl Trait` return, or when the producer
+    /// has not been checked yet.
+    fn attach_impl_concrete(&self, name: &str, ret: Ty) -> Ty {
+        match ret {
+            Ty::ImplTrait(tr, _) => {
+                let concrete = self
+                    .impl_trait_concrete
+                    .get(name)
+                    .cloned()
+                    .map(Box::new);
+                Ty::ImplTrait(tr, concrete)
+            }
+            _ => ret,
+        }
     }
 
     /// Resolve a trait method call `recv.method(args)` (v1.1).
@@ -3510,6 +4420,48 @@ impl Checker {
             Ty::Ref { mutable, inner } => ((**inner).clone(), true, *mutable),
             _ => (bt.clone(), false, false),
         };
+        // v4.0: a `dyn Trait` / `impl Trait` receiver resolves
+        // through the trait declaration (§2.3/§8.5): there is no
+        // concrete impl to look up, so the method is taken from
+        // the trait and its signature is used as declared (object
+        // safety guarantees a `dyn` method never mentions `Self`
+        // except as the receiver; an `impl Trait` value uses its
+        // known concrete type for `Self` when available).
+        if let Ty::Dyn(tr) = &recv_ty {
+            let Some(methods) = self.traits.get(tr) else {
+                return Ok(None);
+            };
+            let Some(method) = methods.iter().find(|m| m.name == name).cloned()
+            else {
+                return self.err(format!(
+                    "method `{name}` is not a method of trait `{tr}`"
+                ));
+            };
+            let dummy = Type::Named("i32".to_string(), vec![]);
+            let ret = self.check_trait_call_sig(
+                base, name, args, tr, &method, &dummy, is_ref, is_mut_ref,
+            )?;
+            return Ok(Some(ret));
+        }
+        if let Ty::ImplTrait(tr, concrete) = &recv_ty {
+            let Some(methods) = self.traits.get(tr) else {
+                return Ok(None);
+            };
+            let Some(method) = methods.iter().find(|m| m.name == name).cloned()
+            else {
+                return self.err(format!(
+                    "method `{name}` is not a method of trait `{tr}`"
+                ));
+            };
+            let recv_ast = concrete
+                .as_ref()
+                .and_then(|c| crate::traits::ty_to_ast(c))
+                .unwrap_or_else(|| Type::Named("i32".to_string(), vec![]));
+            let ret = self.check_trait_call_sig(
+                base, name, args, tr, &method, &recv_ast, is_ref, is_mut_ref,
+            )?;
+            return Ok(Some(ret));
+        }
         let Some(recv_ast) = crate::traits::ty_to_ast(&recv_ty) else {
             return Ok(None);
         };
@@ -3540,7 +4492,30 @@ impl Checker {
         let Some((trait_name, method)) = resolved else {
             return Ok(None);
         };
-        let Some(kind) = crate::traits::trait_self_kind(&method) else {
+        let ret = self.check_trait_call_sig(
+            base, name, args, &trait_name, &method, &recv_ast, is_ref, is_mut_ref,
+        )?;
+        Ok(Some(ret))
+    }
+
+    /// Check a trait method call once the method is resolved:
+    /// the receiver must fit the method's self kind, the
+    /// arguments must match the signature (with `Self` replaced
+    /// by `recv_ast`), and a generic method's type parameters
+    /// are inferred from the arguments (§5). Returns the return
+    /// type.
+    fn check_trait_call_sig(
+        &mut self,
+        base: &Expr,
+        name: &str,
+        args: &[Expr],
+        trait_name: &str,
+        method: &TraitMethod,
+        recv_ast: &Type,
+        is_ref: bool,
+        is_mut_ref: bool,
+    ) -> Result<Ty, TypeError> {
+        let Some(kind) = crate::traits::trait_self_kind(method) else {
             return self.err(format!(
                 "internal error: trait method `{name}` of trait `{trait_name}` has no `self` parameter"
             ));
@@ -3573,14 +4548,67 @@ impl Checker {
         }
         // The method's signature, with `Self` replaced by the
         // receiver type (or the type parameter, for a bound call).
-        let (params, ret) =
-            crate::traits::subst_trait_sig(&method, &recv_ast);
+        let (params, ret) = crate::traits::subst_trait_sig(method, recv_ast);
+        // v4.0 (§3): the signature may mention `Self::Item`.
+        // `subst_trait_sig` only replaces a bare `Self`, so a
+        // projection survives it and `resolve_type` would reject
+        // it as outside a trait/impl. For a concrete receiver,
+        // substitute the impl's associated-type definition; for
+        // a type-parameter receiver, rewrite it to `T::Item`
+        // (opaque — the bound declares it). A `dyn` receiver
+        // cannot reach here with an associated type (object
+        // safety, §2.3 rule 4), and no impl means no substitution.
+        let (params, ret) = match recv_ast {
+            Type::Named(recv_name, recv_args)
+                if recv_args.is_empty()
+                    && self.type_params.contains(recv_name) =>
+            {
+                (
+                    params
+                        .iter()
+                        .map(|p| crate::ast::subst_self_assoc_base(p, recv_name))
+                        .collect(),
+                    ret.as_ref()
+                        .map(|r| crate::ast::subst_self_assoc_base(r, recv_name)),
+                )
+            }
+            _ => {
+                if let Some(imp) = self.trait_impls.iter().find(|i| {
+                    i.trait_name == trait_name && i.target == *recv_ast
+                }) {
+                    let defs = &imp.assoc_types;
+                    (
+                        params
+                            .iter()
+                            .map(|p| crate::ast::subst_self_assoc_ty(p, defs))
+                            .collect(),
+                        ret.as_ref()
+                            .map(|r| crate::ast::subst_self_assoc_ty(r, defs)),
+                    )
+                } else {
+                    (params, ret)
+                }
+            }
+        };
         if args.len() + 1 != params.len() {
             return self.err(format!(
                 "method `{name}` takes {} argument(s), got {}",
                 params.len() - 1,
                 args.len()
             ));
+        }
+        // v4.0 (§5): a generic trait method's own type
+        // parameters are in scope while its signature is
+        // resolved (a parameter may mention one, e.g. `x: T`)
+        // and while its arguments are inferred; the caller's
+        // own type parameters stay in scope too (the receiver
+        // may mention them). Restored before returning.
+        let saved_tps = self.type_params.clone();
+        let saved_bounds = self.type_param_bounds.clone();
+        for tp in &method.type_params {
+            self.type_params.insert(tp.name.clone());
+            self.type_param_bounds
+                .insert(tp.name.clone(), tp.bounds.clone());
         }
         let mut param_tys: Vec<Ty> = Vec::with_capacity(params.len());
         for p in &params {
@@ -3594,7 +4622,7 @@ impl Checker {
         // parameters pass through to the generated free fn) infers
         // them from the non-receiver arguments, like a generic
         // free function.
-        let mangled = trait_method_fn_name(&trait_name, &recv_ast, name);
+        let mangled = trait_method_fn_name(trait_name, recv_ast, name);
         // v3.1.0 (§2.4): an `unsafe fn` trait method needs `unsafe`
         // at the call site, like any other unsafe function.
         if let Some(sig) = self.fns.get(&mangled) {
@@ -3619,18 +4647,26 @@ impl Checker {
                         ));
                     }
                 }
-                return Ok(Some(subst_ty(&ret_ty, &subst)));
+                // v4.0 (§3): a return type mentioning `T::Item`
+                // substitutes to the inferred concrete type's
+                // associated-type definition.
+                self.add_assoc_subst(&mut subst, &sig.type_params)?;
+                self.type_params = saved_tps;
+                self.type_param_bounds = saved_bounds;
+                return Ok(subst_ty(&ret_ty, &subst));
             }
         }
         for (arg, pty) in args.iter().zip(param_tys.iter().skip(1)) {
             let at = self.infer(arg, Some(pty))?;
-            if !types_match_or_coerce(&at, pty) {
+            if !self.types_match_c(&at, pty) {
                 return self.err(format!(
                     "argument to method `{name}` has wrong type: expected `{pty}`, found `{at}`"
                 ));
             }
         }
-        Ok(Some(ret_ty))
+        self.type_params = saved_tps;
+        self.type_param_bounds = saved_bounds;
+        Ok(ret_ty)
     }
 
     /// `std::net` (docs/design/NET.md §1.1): `TcpListener::bind(addr)` /
@@ -4012,12 +5048,41 @@ impl Checker {
                         "std::env::args is not available in freestanding mode: no argv exists; use ferra_boot_info() for the Multiboot2 info pointer (docs/design/V3.1.md §6.2)"
                             .to_string(),
                     ),
+                    // v4.2: `std::time::unix_now` needs the hosted
+                    // clock (`clock_gettime`); no clock exists yet
+                    // in freestanding mode.
+                    "std::time::unix_now" => Some(
+                        "std::time::unix_now is not available in freestanding mode: no clock exists yet"
+                            .to_string(),
+                    ),
                     "std::thread::spawn" => Some(
                         "std::thread / Mutex is not available in freestanding mode: no scheduler exists yet (FerOS F2)"
                             .to_string(),
                     ),
-                    "std::sync::mpsc::channel" => Some(
+                    "std::thread::sleep" | "std::thread::yield_now"
+                    | "std::thread::scope" => Some(
+                        "std::thread is not available in freestanding mode: no scheduler exists yet (FerOS F2)"
+                            .to_string(),
+                    ),
+                    // v4.0: `std::future` needs the hosted runtime
+                    // (threads + the allocator, §1.2).
+                    "std::future::block_on" | "std::future::sleep" => Some(
+                        "async functions are not available in freestanding mode: the executor needs the hosted runtime"
+                            .to_string(),
+                    ),
+                    // v4.0: `Condvar` needs the hosted runtime (§6.4).
+                    n if n.starts_with("std::sync::Condvar") || n.starts_with("Condvar::") => Some(
+                        "`std::sync::Condvar` is not available in freestanding mode: condition variables need the hosted runtime"
+                            .to_string(),
+                    ),
+                    "std::sync::mpsc::channel"
+                    | "std::sync::mpsc::unbounded_channel"
+                    | "std::sync::mpsc::select" => Some(
                         "std::sync::mpsc is not available in freestanding mode: channels need threads (FerOS F2)"
+                            .to_string(),
+                    ),
+                    n if n.starts_with("std::sync::atomic::") => Some(
+                        "std::sync::atomic is not available in freestanding mode: no scheduler exists yet (FerOS F2)"
                             .to_string(),
                     ),
                     n if n.starts_with("std::fs::") => Some(
@@ -4238,6 +5303,65 @@ impl Checker {
                     }
                     return Ok(Ty::Named("Mutex".to_string(), vec![at]));
                 }
+                // v4.0: `std::sync::Condvar::new()` / `Condvar::new()`
+                // allocates a condition-variable box (§6.1). A
+                // `Condvar` is a `Copy` handle like `Mutex`.
+                "std::sync::Condvar::new" | "Condvar::new" => {
+                    if !args.is_empty() {
+                        return self.err(format!(
+                            "`std::sync::Condvar::new` takes 0 arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    return Ok(Ty::Named("Condvar".to_string(), vec![]));
+                }
+                // v4.0: `std::future::block_on(fut: Future<T>) -> T`
+                // — the sync entry point (§1.1). It consumes the
+                // future, like `.await`.
+                "std::future::block_on" => {
+                    if args.len() != 1 {
+                        return self.err(format!(
+                            "`std::future::block_on` takes 1 argument, got {}",
+                            args.len()
+                        ));
+                    }
+                    let at = self.infer(&args[0], None)?;
+                    return match at {
+                        Ty::Named(n, a) if n == "Future" && a.len() == 1 => {
+                            Ok(a[0].clone())
+                        }
+                        Ty::Error => Ok(Ty::Error),
+                        _ => self.err(format!(
+                            "`std::future::block_on` expects a `Future<T>`, found `{at}`"
+                        )),
+                    };
+                }
+                // v4.0: `std::future::sleep(ms: i32) -> Future<()>`
+                // — a future that completes after at least `ms`
+                // milliseconds (§1.1). IR lowers it as an async
+                // call to a synthesized body that calls
+                // `std::thread::sleep` (§8.1); it is NOT a Ferra
+                // prelude function, so programs that never sleep
+                // never carry a sleep call (the macOS ARM64
+                // emitter rejects `sleep` outright).
+                "std::future::sleep" => {
+                    if args.len() != 1 {
+                        return self.err(format!(
+                            "`std::future::sleep` takes 1 argument, got {}",
+                            args.len()
+                        ));
+                    }
+                    let at = self.infer(&args[0], Some(&Ty::Int(IntTy::I32)))?;
+                    if !matches!(at, Ty::Int(_)) {
+                        return self.err(format!(
+                            "argument to `std::future::sleep` has wrong type: expected `i32`, found `{at}`"
+                        ));
+                    }
+                    return Ok(Ty::Named(
+                        "Future".to_string(),
+                        vec![Ty::Unit],
+                    ));
+                }
                 // Phase 5b: `Vec::new()` allocates an empty Vec. The
                 // element type comes from the expected type (a `let`
                 // annotation, a parameter or a return type); with no
@@ -4318,6 +5442,80 @@ impl Checker {
                     "Result".to_string(),
                     vec![Ty::String, Ty::String],
                 ));
+            }
+            // v4.2: `std::fs::read_bytes(path: &str)` -> the
+            // file's contents as `Vec<u8>` (binary-safe), or
+            // `Err` with a message (same errors as
+            // `read_to_string`).
+            if name == "std::fs::read_bytes" {
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`std::fs::read_bytes` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let str_ref = Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(Ty::Str),
+                };
+                let at = self.infer(&args[0], Some(&str_ref))?;
+                if !types_match(&at, &str_ref) {
+                    return self.err(format!(
+                        "`std::fs::read_bytes` expects `&str`, found `{at}`"
+                    ));
+                }
+                return Ok(Ty::Named(
+                    "Result".to_string(),
+                    vec![Ty::Vec(Box::new(Ty::Int(IntTy::U8))), Ty::String],
+                ));
+            }
+            // v4.2: `std::fs::read_up_to(path: &str, n: i32)` ->
+            // at most `n` bytes of the file as `Vec<u8>`, or
+            // `Err` (same errors as `read_to_string`). Unlike
+            // `read_bytes` it stops after `n` bytes (or at EOF),
+            // so it can read a prefix of an unbounded file such
+            // as `/dev/urandom` (docs/design/V4.2.md §4.7:
+            // `crypto::random_bytes` uses this).
+            if name == "std::fs::read_up_to" {
+                if args.len() != 2 {
+                    return self.err(format!(
+                        "`std::fs::read_up_to` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let str_ref = Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(Ty::Str),
+                };
+                let at = self.infer(&args[0], Some(&str_ref))?;
+                if !types_match(&at, &str_ref) {
+                    return self.err(format!(
+                        "`std::fs::read_up_to` expects `&str`, found `{at}`"
+                    ));
+                }
+                let nt = self.infer(&args[1], Some(&Ty::Int(IntTy::I32)))?;
+                if !types_match(&nt, &Ty::Int(IntTy::I32)) {
+                    return self.err(format!(
+                        "`std::fs::read_up_to` expects `i32`, found `{nt}`"
+                    ));
+                }
+                return Ok(Ty::Named(
+                    "Result".to_string(),
+                    vec![Ty::Vec(Box::new(Ty::Int(IntTy::U8))), Ty::String],
+                ));
+            }
+            // v4.2: `std::time::unix_now()` -> seconds since the
+            // Unix epoch as `i64`. Linux and macOS x86-64 only
+            // (the Windows / macOS ARM64 gate is in main.rs;
+            // freestanding is rejected below).
+            if name == "std::time::unix_now" {
+                if !args.is_empty() {
+                    return self.err(format!(
+                        "`std::time::unix_now` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                return Ok(Ty::Int(IntTy::I64));
             }
             // B0b: `std::fs::write(path: &str, content: &str)` /
             // `std::fs::write(path, content: String)` writes a whole
@@ -4438,6 +5636,33 @@ impl Checker {
                 if !types_match(&at, &str_ref) {
                     return self.err(format!(
                         "`std::fs::create_dir_all` expects `&str`, found `{at}`"
+                    ));
+                }
+                return Ok(Ty::Named(
+                    "Result".to_string(),
+                    vec![Ty::Unit, Ty::String],
+                ));
+            }
+            // v3.4 (docs/design/V3.4.md §7): `std::fs::remove_file(path: &str)`
+            // removes a file, returning `Ok(())` or `Err` with a
+            // message (`"file not found"` when the path does not
+            // exist). Needed by the Ferra-written compiler's
+            // `ferra clean` (it has no other way to delete a file).
+            if name == "std::fs::remove_file" || name == "std::fs::remove_dir" {
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`{name}` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let str_ref = Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(Ty::Str),
+                };
+                let at = self.infer(&args[0], Some(&str_ref))?;
+                if !types_match(&at, &str_ref) {
+                    return self.err(format!(
+                        "`{name}` expects `&str`, found `{at}`"
                     ));
                 }
                 return Ok(Ty::Named(
@@ -4682,6 +5907,297 @@ impl Checker {
                 }
                 return Ok(Ty::Named("JoinHandle".to_string(), vec![ret_ty]));
             }
+            // v3.2: `std::thread::scope(f, &x)` / `(&mut x)` — the
+            // scoped-thread primitive (docs/design/V3.2.md §3).
+            // `f` must be a plain one-argument free function whose
+            // parameter is a borrow of a single-slot type; the
+            // argument must be a borrow of a named place; the
+            // return type follows the `spawn` rules (no reference,
+            // `Send`, single-slot). The borrowed argument itself
+            // is NOT `Send`-checked — that is the point of the
+            // feature.
+            if name == "std::thread::scope" {
+                if args.len() != 2 {
+                    return self.err(format!(
+                        "`std::thread::scope` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let fname = match &args[0] {
+                    Expr::Ident(n) => n.clone(),
+                    _ => {
+                        return self.err(
+                            "`std::thread::scope` expects a function name as its first argument"
+                                .to_string(),
+                        );
+                    }
+                };
+                let Some(sig) = self.fns.get(&fname).cloned() else {
+                    return self.err(format!(
+                        "thread function `{fname}` not found"
+                    ));
+                };
+                if !sig.type_params.is_empty() {
+                    return self.err(format!(
+                        "thread function `{fname}` is generic; generic thread functions are not supported"
+                    ));
+                }
+                if sig.params.len() != 1 {
+                    if sig.params.is_empty() {
+                        return self.err(format!(
+                            "`std::thread::scope` thread function `{fname}` must take exactly 1 argument"
+                        ));
+                    }
+                    return self.err(format!(
+                        "thread function `{fname}` takes 1 argument, got {}",
+                        sig.params.len()
+                    ));
+                }
+                let param_ty = sig.params[0].1.clone();
+                let ret_ty = sig.ret.clone();
+                // The second argument must be a borrow of a named
+                // place (a local, a parameter, or a field of one)
+                // — never a borrow of a call result or other
+                // temporary (docs/design/V3.2.md §3.5 case 4).
+                let place_ok = match &args[1] {
+                    Expr::Unary { op, expr }
+                        if matches!(op, UnOp::Ref | UnOp::RefMut) =>
+                    {
+                        matches!(
+                            expr.as_ref(),
+                            Expr::Ident(_)
+                                | Expr::Field { .. }
+                                | Expr::Index { .. }
+                        )
+                    }
+                    _ => false,
+                };
+                if !place_ok {
+                    return self.err(
+                        "`std::thread::scope` expects a borrowed argument: pass `&x` or `&mut x`"
+                            .to_string(),
+                    );
+                }
+                let inner_ty = match &param_ty {
+                    Ty::Ref { inner, .. } => (**inner).clone(),
+                    _ => {
+                        return self.err(format!(
+                            "thread function `{fname}` must take a borrowed argument for `std::thread::scope`"
+                        ));
+                    }
+                };
+                if !ty_is_single_slot(&inner_ty) {
+                    return self.err(format!(
+                        "type `{inner_ty}` cannot be borrowed into a scoped thread: only single-slot values can cross a thread boundary"
+                    ));
+                }
+                let at = self.infer(&args[1], Some(&param_ty))?;
+                if !types_match_or_coerce(&at, &param_ty) {
+                    return self.err(format!(
+                        "argument to thread function `{fname}` has wrong type: expected `{param_ty}`, found `{at}`"
+                    ));
+                }
+                if contains_ref(&ret_ty) {
+                    return self.err(format!(
+                        "thread function `{fname}` cannot return a borrowed value: type `{ret_ty}` contains a reference"
+                    ));
+                }
+                if !ty_is_send(
+                    &ret_ty,
+                    &self.structs,
+                    &self.enums,
+                    &self.generic_structs,
+                ) {
+                    return self.err(format!(
+                        "type `{ret_ty}` is not Send and cannot be returned from a thread"
+                    ));
+                }
+                if !ty_is_single_slot(&ret_ty) {
+                    return self.err(format!(
+                        "type `{ret_ty}` cannot be returned from a thread: only single-slot values can cross a thread boundary"
+                    ));
+                }
+                return Ok(ret_ty);
+            }
+            // v3.2: the atomic constructors
+            // (docs/design/V3.2.md §1) — one argument of the
+            // payload type: `bool` for `AtomicBool`, an integer
+            // for `AtomicI32` / `AtomicUsize`.
+            if name == "std::sync::atomic::AtomicBool::new"
+                || name == "std::sync::atomic::AtomicI32::new"
+                || name == "std::sync::atomic::AtomicUsize::new"
+            {
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`{name}` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let bare = name.rsplit("::").nth(1).unwrap_or(name);
+                let at = self.infer(&args[0], None)?;
+                let ok = match bare {
+                    "AtomicBool" => at == Ty::Bool,
+                    _ => matches!(at, Ty::Int(_)),
+                };
+                if !ok {
+                    let want = if bare == "AtomicBool" {
+                        "a `bool`"
+                    } else {
+                        "an integer"
+                    };
+                    return self.err(format!(
+                        "`{bare}::new` expects {want}, found `{at}`"
+                    ));
+                }
+                return Ok(Ty::Named(bare.to_string(), vec![]));
+            }
+            // v3.2: `std::thread::sleep(ms: i32)` /
+            // `yield_now()` (docs/design/V3.2.md §2).
+            if name == "std::thread::sleep" {
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`std::thread::sleep` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let at = self.infer(&args[0], None)?;
+                if !matches!(at, Ty::Int(_)) {
+                    return self.err(format!(
+                        "`std::thread::sleep` expects an integer, found `{at}`"
+                    ));
+                }
+                return Ok(Ty::Unit);
+            }
+            if name == "std::thread::yield_now" {
+                if !args.is_empty() {
+                    return self.err(format!(
+                        "`std::thread::yield_now` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                return Ok(Ty::Unit);
+            }
+            // v3.2: `std::sync::mpsc::unbounded_channel()` — the
+            // `channel()` shape with no capacity argument; `T`
+            // comes from the expected type, like `channel()`.
+            if name == "std::sync::mpsc::unbounded_channel" {
+                if !args.is_empty() {
+                    return self.err(format!(
+                        "`std::sync::mpsc::unbounded_channel` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let inner = match expected {
+                    Some(Ty::Tuple(elems)) if elems.len() == 2 => {
+                        match &elems[0] {
+                            Ty::Named(n, a)
+                                if n == "Sender" && a.len() == 1 =>
+                            {
+                                a[0].clone()
+                            }
+                            _ => Ty::Int(IntTy::I32),
+                        }
+                    }
+                    _ => Ty::Int(IntTy::I32),
+                };
+                if let Some(msg) = channel_payload_error(
+                    &inner,
+                    &self.structs,
+                    &self.enums,
+                    &self.generic_structs,
+                ) {
+                    return self.err(msg);
+                }
+                return Ok(Ty::Tuple(vec![
+                    Ty::Named("Sender".to_string(), vec![inner.clone()]),
+                    Ty::Named("Receiver".to_string(), vec![inner]),
+                ]));
+            }
+            // v3.2: `std::sync::mpsc::select(&rx1, &rx2)` — two
+            // borrowed receivers of the same `T`, returning
+            // `(i32, Option<T>)` (docs/design/V3.2.md §4.2).
+            if name == "std::sync::mpsc::select" {
+                if args.len() != 2 {
+                    return self.err(format!(
+                        "`std::sync::mpsc::select` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let mut payload: Option<Ty> = None;
+                for arg in args {
+                    let recv_ty = match arg {
+                        Expr::Unary {
+                            op: UnOp::Ref,
+                            expr,
+                        } => self.infer(expr, None)?,
+                        _ => {
+                            return self.err(
+                                "`std::sync::mpsc::select` expects borrowed receivers (`&rx1`, `&rx2`)"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    let t = match recv_ty {
+                        Ty::Named(n, a)
+                            if n == "Receiver" && a.len() == 1 =>
+                        {
+                            a[0].clone()
+                        }
+                        _ => {
+                            return self.err(
+                                "`std::sync::mpsc::select` expects borrowed receivers (`&rx1`, `&rx2`)"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    match &payload {
+                        None => payload = Some(t),
+                        Some(prev) if *prev != t => {
+                            return self.err(format!(
+                                "receivers passed to `std::sync::mpsc::select` must have the same payload type: expected `{prev}`, found `{t}`"
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let inner = payload.expect("select payload");
+                return Ok(Ty::Tuple(vec![
+                    Ty::Int(IntTy::I32),
+                    Ty::Named("Option".to_string(), vec![inner]),
+                ]));
+            }
+            // v4.0: calling an `async fn` returns a `Future<T>` —
+            // the body is not run by the call; it runs on its own
+            // thread (§1.5). The parameters and return type were
+            // validated against the `spawn` rules at declaration
+            // time (see `register_fn`); here only the argument
+            // types are checked against the declared parameters.
+            if let Some(af) = self.async_fns.get(name).cloned() {
+                if args.len() != af.params.len() {
+                    return self.err(format!(
+                        "async function `{name}` takes {} argument(s), got {}",
+                        af.params.len(),
+                        args.len()
+                    ));
+                }
+                let mut param_tys = Vec::with_capacity(af.params.len());
+                for p in &af.params {
+                    param_tys.push(self.resolve_type(&p.ty)?);
+                }
+                let ret_ty = match &af.ret {
+                    Some(t) => self.resolve_type(t)?,
+                    None => Ty::Unit,
+                };
+                for (arg, pty) in args.iter().zip(param_tys.iter()) {
+                    let at = self.infer(arg, Some(pty))?;
+                    if !self.types_match_c(&at, pty) {
+                        return self.err(format!(
+                            "argument to async function `{name}` has wrong type: expected `{pty}`, found `{at}`"
+                        ));
+                    }
+                }
+                return Ok(Ty::Named("Future".to_string(), vec![ret_ty]));
+            }
             if let Some(sig) = self.fns.get(name).cloned() {
                 // v3.1.0 (§2.1): calling an `unsafe fn` requires
                 // `unsafe`.
@@ -4721,17 +6237,29 @@ impl Checker {
                             ));
                         }
                     }
-                    return Ok(subst_ty(&sig.ret, &subst));
+                    // v4.0 (§3): a return type mentioning `T::Item`
+                    // substitutes to the inferred concrete type's
+                    // associated-type definition.
+                    self.add_assoc_subst(&mut subst, &sig.type_params)?;
+                    // v4.0: an `-> impl Trait` return carries its
+                    // concrete type (substituted per call, §8.5.1).
+                    let ret = subst_ty(
+                        &self.attach_impl_concrete(name, sig.ret.clone()),
+                        &subst,
+                    );
+                    return Ok(ret);
                 }
                 for (arg, (_, pty)) in args.iter().zip(sig.params.iter()) {
                     let at = self.infer(arg, Some(pty))?;
-                    if !types_match_or_coerce(&at, pty) {
+                    if !self.types_match_c(&at, pty) {
                         return self.err(format!(
                             "argument to `{disp_name}` has wrong type: expected `{pty}`, found `{at}`"
                         ));
                     }
                 }
-                return Ok(sig.ret.clone());
+                // v4.0: an `-> impl Trait` return carries its
+                // concrete type (§8.5.1).
+                return Ok(self.attach_impl_concrete(name, sig.ret.clone()));
             }
             if let Some(ty) = self.try_variant_call(name, args, expected)? {
                 return Ok(ty);
@@ -4895,6 +6423,290 @@ impl Checker {
                     Ty::Error => Ok(Ty::Error),
                     _ => self.err(format!(
                         "type `{bt}` has no method `recv()`"
+                    )),
+                };
+            }
+            // v3.2: `tx.try_send(v) -> bool` — one non-blocking
+            // attempt; `rx.try_recv() -> Option<T>` — the `recv`
+            // shape without the wait (docs/design/V3.2.md §4.1).
+            // The arms fire on the method name first, like `send`
+            // / `recv` above.
+            if name == "try_send" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, a) if n == "Sender" && a.len() == 1 => {
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`try_send` takes 1 argument, got {}",
+                                args.len()
+                            ));
+                        }
+                        let at = self.infer(&args[0], Some(&a[0]))?;
+                        if !types_match_or_coerce(&at, &a[0]) {
+                            return self.err(format!(
+                                "argument to 'try_send' has wrong type: expected '{}', found '{}'",
+                                a[0], at
+                            ));
+                        }
+                        Ok(Ty::Bool)
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `try_send()`"
+                    )),
+                };
+            }
+            if name == "try_recv" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, a) if n == "Receiver" && a.len() == 1 => {
+                        if !args.is_empty() {
+                            return self.err(format!(
+                                "`try_recv` takes 0 arguments, got {}",
+                                args.len()
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Option".to_string(),
+                            vec![a[0].clone()],
+                        ))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `try_recv()`"
+                    )),
+                };
+            }
+            // v3.2: `m.try_lock() -> Option<MutexGuard<T>>` and
+            // `m.is_poisoned() -> bool` (docs/design/V3.2.md §5).
+            if name == "try_lock" && args.is_empty() {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, a) if n == "Mutex" && a.len() == 1 => Ok(
+                        Ty::Named(
+                            "Option".to_string(),
+                            vec![Ty::Named(
+                                "MutexGuard".to_string(),
+                                vec![a[0].clone()],
+                            )],
+                        ),
+                    ),
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `try_lock()`"
+                    )),
+                };
+            }
+            if name == "is_poisoned" && args.is_empty() {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, a) if n == "Mutex" && a.len() == 1 => {
+                        Ok(Ty::Bool)
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `is_poisoned()`"
+                    )),
+                };
+            }
+            // v4.0: `cv.wait(g)` / `cv.notify_one()` /
+            // `cv.notify_all()` (docs/design/V4.0.md §6). `wait`
+            // consumes the guard and returns a fresh guard for
+            // the same mutex (Mesa semantics — re-check the
+            // condition in a loop, §6.1).
+            if name == "wait" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "Condvar" => {
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`Condvar::wait` takes 1 argument, got {}",
+                                args.len()
+                            ));
+                        }
+                        let at = self.infer(&args[0], None)?;
+                        match at {
+                            Ty::Named(g, a)
+                                if g == "MutexGuard" && a.len() == 1 =>
+                            {
+                                Ok(Ty::Named(
+                                    "MutexGuard".to_string(),
+                                    vec![a[0].clone()],
+                                ))
+                            }
+                            Ty::Error => Ok(Ty::Error),
+                            _ => self.err(format!(
+                                "`Condvar::wait` expects a `MutexGuard<T>`, found `{at}`"
+                            )),
+                        }
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `wait()`"
+                    )),
+                };
+            }
+            if name == "notify_one" && args.is_empty() {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "Condvar" => Ok(Ty::Unit),
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `notify_one()`"
+                    )),
+                };
+            }
+            if name == "notify_one" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "Condvar" => self.err(format!(
+                        "`Condvar::notify_one` takes 0 arguments, got {}",
+                        args.len()
+                    )),
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `notify_one()`"
+                    )),
+                };
+            }
+            if name == "notify_all" && args.is_empty() {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "Condvar" => Ok(Ty::Unit),
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `notify_all()`"
+                    )),
+                };
+            }
+            if name == "notify_all" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "Condvar" => self.err(format!(
+                        "`Condvar::notify_all` takes 0 arguments, got {}",
+                        args.len()
+                    )),
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `notify_all()`"
+                    )),
+                };
+            }
+            // v3.2: the atomic methods (docs/design/V3.2.md §1):
+            // `load() -> T`, `store(v: T) -> ()`,
+            // `compare_exchange(expected: T, desired: T) -> bool`.
+            if name == "load" && args.is_empty() {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "AtomicBool" => Ok(Ty::Bool),
+                    Ty::Named(n, _) if n == "AtomicI32" => {
+                        Ok(Ty::Int(IntTy::I32))
+                    }
+                    Ty::Named(n, _) if n == "AtomicUsize" => {
+                        Ok(Ty::Int(IntTy::I64))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `load()`"
+                    )),
+                };
+            }
+            if name == "store" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "AtomicBool" => {
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`store` takes 1 argument, got {}",
+                                args.len()
+                            ));
+                        }
+                        let at = self.infer(&args[0], None)?;
+                        if at != Ty::Bool {
+                            return self.err(format!(
+                                "argument to 'store' has wrong type: expected 'bool', found '{at}'"
+                            ));
+                        }
+                        Ok(Ty::Unit)
+                    }
+                    Ty::Named(n, _) if n == "AtomicI32" => {
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`store` takes 1 argument, got {}",
+                                args.len()
+                            ));
+                        }
+                        let at = self.infer(&args[0], None)?;
+                        if !matches!(at, Ty::Int(_)) {
+                            return self.err(format!(
+                                "argument to 'store' has wrong type: expected an integer, found '{at}'"
+                            ));
+                        }
+                        Ok(Ty::Unit)
+                    }
+                    Ty::Named(n, _) if n == "AtomicUsize" => {
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`store` takes 1 argument, got {}",
+                                args.len()
+                            ));
+                        }
+                        let at = self.infer(&args[0], None)?;
+                        if !matches!(at, Ty::Int(_)) {
+                            return self.err(format!(
+                                "argument to 'store' has wrong type: expected an integer, found '{at}'"
+                            ));
+                        }
+                        Ok(Ty::Unit)
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `store()`"
+                    )),
+                };
+            }
+            if name == "compare_exchange" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "AtomicBool" => {
+                        if args.len() != 2 {
+                            return self.err(format!(
+                                "`compare_exchange` takes 2 arguments, got {}",
+                                args.len()
+                            ));
+                        }
+                        for arg in args {
+                            let at = self.infer(arg, None)?;
+                            if at != Ty::Bool {
+                                return self.err(format!(
+                                    "argument to 'compare_exchange' has wrong type: expected 'bool', found '{at}'"
+                                ));
+                            }
+                        }
+                        Ok(Ty::Bool)
+                    }
+                    Ty::Named(n, _)
+                        if n == "AtomicI32" || n == "AtomicUsize" =>
+                    {
+                        if args.len() != 2 {
+                            return self.err(format!(
+                                "`compare_exchange` takes 2 arguments, got {}",
+                                args.len()
+                            ));
+                        }
+                        for arg in args {
+                            let at = self.infer(arg, None)?;
+                            if !matches!(at, Ty::Int(_)) {
+                                return self.err(format!(
+                                    "argument to 'compare_exchange' has wrong type: expected an integer, found '{at}'"
+                                ));
+                            }
+                        }
+                        Ok(Ty::Bool)
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `compare_exchange()`"
                     )),
                 };
             }
@@ -5108,6 +6920,164 @@ impl Checker {
                     Ty::Error => Ok(Ty::Error),
                     _ => self.err(format!(
                         "type `{bt}` has no method `recv_from()`"
+                    )),
+                };
+            }
+            // v4.2 (docs/design/V4.2.md §1.5/§4.1): the socket
+            // extensions. `shutdown` is TcpStream-only;
+            // `try_clone` / `set_nonblocking` / `local_addr`
+            // work on all three socket types; the timeout
+            // setters work on TcpStream and UdpSocket (not on a
+            // listener — `accept` has no timeout).
+            if name == "shutdown" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _) if n == "TcpStream" => {
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`shutdown` takes 1 argument, got {}",
+                                args.len()
+                            ));
+                        }
+                        let at = self.infer(
+                            &args[0],
+                            Some(&Ty::Int(IntTy::I32)),
+                        )?;
+                        if !types_match_or_coerce(
+                            &at,
+                            &Ty::Int(IntTy::I32),
+                        ) {
+                            return self.err(format!(
+                                "argument to `shutdown` has wrong type: expected `i32`, found `{at}`"
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Result".to_string(),
+                            vec![Ty::Unit, Ty::String],
+                        ))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `shutdown()`"
+                    )),
+                };
+            }
+            if name == "try_clone" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _)
+                        if n == "TcpListener"
+                            || n == "TcpStream"
+                            || n == "UdpSocket" =>
+                    {
+                        if !args.is_empty() {
+                            return self.err(format!(
+                                "`try_clone` takes 0 arguments, got {}",
+                                args.len()
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Result".to_string(),
+                            vec![
+                                Ty::Named(n.to_string(), vec![]),
+                                Ty::String,
+                            ],
+                        ))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `try_clone()`"
+                    )),
+                };
+            }
+            if name == "set_read_timeout" || name == "set_write_timeout" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _)
+                        if n == "TcpStream" || n == "UdpSocket" =>
+                    {
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`{name}` takes 1 argument, got {}",
+                                args.len()
+                            ));
+                        }
+                        let at = self.infer(
+                            &args[0],
+                            Some(&Ty::Int(IntTy::I32)),
+                        )?;
+                        if !types_match_or_coerce(
+                            &at,
+                            &Ty::Int(IntTy::I32),
+                        ) {
+                            return self.err(format!(
+                                "argument to `{name}` has wrong type: expected `i32`, found `{at}`"
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Result".to_string(),
+                            vec![Ty::Unit, Ty::String],
+                        ))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `{name}()`"
+                    )),
+                };
+            }
+            if name == "set_nonblocking" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _)
+                        if n == "TcpListener"
+                            || n == "TcpStream"
+                            || n == "UdpSocket" =>
+                    {
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`set_nonblocking` takes 1 argument, got {}",
+                                args.len()
+                            ));
+                        }
+                        let at = self.infer(&args[0], Some(&Ty::Bool))?;
+                        if at != Ty::Bool {
+                            return self.err(format!(
+                                "argument to `set_nonblocking` has wrong type: expected `bool`, found `{at}`"
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Result".to_string(),
+                            vec![Ty::Unit, Ty::String],
+                        ))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `set_nonblocking()`"
+                    )),
+                };
+            }
+            if name == "local_addr" {
+                let bt = self.infer(base, None)?;
+                return match bt {
+                    Ty::Named(n, _)
+                        if n == "TcpListener"
+                            || n == "TcpStream"
+                            || n == "UdpSocket" =>
+                    {
+                        if !args.is_empty() {
+                            return self.err(format!(
+                                "`local_addr` takes 0 arguments, got {}",
+                                args.len()
+                            ));
+                        }
+                        Ok(Ty::Named(
+                            "Result".to_string(),
+                            vec![Ty::String, Ty::String],
+                        ))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `local_addr()`"
                     )),
                 };
             }

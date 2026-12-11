@@ -5,6 +5,7 @@ edition = "1"
 
 [dependencies]
 http = { path = "../http" }
+json = { path = "../json" }
 
 # Explicit bin name: the default binary would be the normalized
 # package name (`hello_server`); NET.md §3.1 names the output

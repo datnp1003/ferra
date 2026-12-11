@@ -1,0 +1,18 @@
+// docs/design/V4.2.md §1.2: address parsing rejects a bracketed
+// address without a port, a bare IPv6 address, and a port above
+// 65535 — all with "invalid address".
+// Expected stdout: `invalid address\ninvalid address\ninvalid address`.
+fn main() {
+    match std::net::TcpListener::bind("[::1]") {
+        Ok(_) => println!("bind1 ok?!"),
+        Err(e) => println!("{}", e),
+    }
+    match std::net::TcpListener::bind("::1:8080") {
+        Ok(_) => println!("bind2 ok?!"),
+        Err(e) => println!("{}", e),
+    }
+    match std::net::TcpListener::bind("127.0.0.1:99999") {
+        Ok(_) => println!("bind3 ok?!"),
+        Err(e) => println!("{}", e),
+    }
+}

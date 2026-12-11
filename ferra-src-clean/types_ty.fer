@@ -79,6 +79,13 @@ pub const TY_ERROR: i32 = 16;
 // b = mutable 0/1). `Copy`, never `Send`/`Sync`, owns
 // nothing (mirrors `Ty::RawPtr` in `src/typecheck.rs`).
 pub const TY_RAWPTR: i32 = 17;
+// v4.0: `dyn Trait` (a = trait name strs idx) and
+// `impl Trait` (a = trait name strs idx, b = concrete Ty
+// idx, or -1 when the producing fn has not been checked
+// yet). Mirrors `Ty::Dyn` / `Ty::ImplTrait` in
+// `src/typecheck.rs`.
+pub const TY_DYN: i32 = 18;
+pub const TY_IMPL_TRAIT: i32 = 19;
 
 // IntTy codes (mirror `IntTy` in `src/typecheck.rs`).
 pub const TY_I8: i32 = 0;
@@ -184,6 +191,25 @@ pub fn ty_ref(tys: &mut Vec<i32>, mutable: i32, inner: i32) -> i32 {
 // v3.1.0: raw pointer type.
 pub fn ty_rawptr(tys: &mut Vec<i32>, mutable: i32, inner: i32) -> i32 {
     return ty_new(&mut *tys, TY_RAWPTR, inner, mutable, -1, -1);
+}
+
+// v4.0: `dyn Trait` (a = trait name strs idx).
+pub fn ty_dyn(tys: &mut Vec<i32>, ss: &mut Vec<String>, name: &str) -> i32 {
+    let nidx = ty_ss_intern(&mut *ss, name);
+    return ty_new(&mut *tys, TY_DYN, nidx, -1, -1, -1);
+}
+
+// v4.0: `impl Trait` (a = trait name strs idx, b = -1 until
+// the producing fn is checked and its concrete type recorded).
+pub fn ty_impl_trait(tys: &mut Vec<i32>, ss: &mut Vec<String>, name: &str) -> i32 {
+    let nidx = ty_ss_intern(&mut *ss, name);
+    return ty_new(&mut *tys, TY_IMPL_TRAIT, nidx, -1, -1, -1);
+}
+
+// v4.0: record the concrete type of an `impl Trait` value
+// (slot b) once the producing fn has been checked.
+pub fn ty_impl_trait_set_concrete(tys: &mut Vec<i32>, t: i32, concrete: i32) {
+    tys[t * TY_STRIDE + 2] = concrete;
 }
 
 pub fn ty_tuple(tys: &mut Vec<i32>, tych: &mut Vec<i32>, elems: &Vec<i32>) -> i32 {
@@ -592,6 +618,14 @@ pub fn ty_eq(tys: &Vec<i32>, tych: &Vec<i32>, a: i32, b: i32) -> bool {
         }
         return ty_eq(tys, tych, ty_a(tys, a), ty_a(tys, b));
     }
+    // v4.0: `dyn Trait` / `impl Trait` compare by trait name
+    // only — the `impl Trait` concrete type is an internal
+    // annotation, not part of the type's identity (a let
+    // annotation may not name `impl Trait` at all, so two
+    // different concretes never meet at a value position).
+    if ka == TY_DYN || ka == TY_IMPL_TRAIT {
+        return ty_a(tys, a) == ty_a(tys, b);
+    }
     if ka == TY_TUPLE {
         let na = ty_nargs(tys, a);
         let nb = ty_nargs(tys, b);
@@ -719,7 +753,15 @@ pub fn ty_is_copy(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -> 
         // `is_copy` in `src/typecheck.rs`) — a mutex value
         // is just a shared box pointer. `MutexGuard`,
         // `JoinHandle`, `Sender` and `Receiver` are Move.
+        // v3.2: the atomics are `Copy` handles like `Mutex<T>`.
+        // v4.0: `Condvar` is a `Copy` handle like `Mutex` (§6.1).
         if name == "Mutex" {
+            return true;
+        }
+        if name == "Condvar" {
+            return true;
+        }
+        if name == "AtomicBool" || name == "AtomicI32" || name == "AtomicUsize" {
             return true;
         }
         return false;
@@ -771,9 +813,20 @@ pub fn ty_is_single_slot(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i
     if k == TY_INT || k == TY_FLOAT || k == TY_BOOL || k == TY_CHAR || k == TY_UNIT || k == TY_STRING || k == TY_VEC || k == TY_BOX || k == TY_REF || k == TY_SLICE {
         return true;
     }
+    // v4.0: a `dyn Trait` value is one slot (the box pointer,
+    // §2.1) and an `impl Trait` value is one slot (its
+    // concrete type must be, §8.5).
+    if k == TY_DYN || k == TY_IMPL_TRAIT {
+        return true;
+    }
     if k == TY_NAMED {
         let name = format!("{}", ss[ty_a(tys, t)]);
-        if name == "Option" || name == "Result" || name == "HashMap" || name == "Mutex" || name == "MutexGuard" || name == "JoinHandle" || name == "Sender" || name == "Receiver" {
+        // v3.2: the atomics are one 64-bit slot (the box
+        // pointer) too.
+        // v4.0: `Future<T>` is one slot (the handle box
+        // pointer, §1.1) and `Condvar` is one slot (the box
+        // pointer, §6.1).
+        if name == "Option" || name == "Result" || name == "HashMap" || name == "Mutex" || name == "MutexGuard" || name == "JoinHandle" || name == "Sender" || name == "Receiver" || name == "AtomicBool" || name == "AtomicI32" || name == "AtomicUsize" || name == "TcpListener" || name == "TcpStream" || name == "UdpSocket" || name == "Future" || name == "Condvar" {
             return true;
         }
         return false;
@@ -821,6 +874,36 @@ pub fn ty_contains_bare_str(tys: &Vec<i32>, tych: &Vec<i32>, t: i32) -> bool {
         return false;
     }
     return false;
+}
+
+// v4.0: the trait name when a resolved type is (or
+// contains) an `impl Trait` type, or "" — `impl Trait` is
+// only allowed as a function return type (§8.5.1). Mirrors
+// `ty_contains_impl_trait` in `src/typecheck.rs`.
+pub fn ty_contains_impl_trait(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -> String {
+    let k = ty_kind(tys, t);
+    if k == TY_IMPL_TRAIT {
+        return format!("{}", ss[ty_a(tys, t)]);
+    }
+    if k == TY_ARRAY || k == TY_SLICE || k == TY_VEC || k == TY_BOX || k == TY_RANGE {
+        return ty_contains_impl_trait(tys, tych, ss, ty_a(tys, t));
+    }
+    if k == TY_REF || k == TY_RAWPTR {
+        return ty_contains_impl_trait(tys, tych, ss, ty_a(tys, t));
+    }
+    if k == TY_TUPLE || k == TY_NAMED {
+        let n = ty_nargs(tys, t);
+        let mut i = 0;
+        while i < n {
+            let found = ty_contains_impl_trait(tys, tych, ss, ty_arg(tys, tych, t, i));
+            if found != "" {
+                return found;
+            }
+            i += 1;
+        }
+        return String::from("");
+    }
+    return String::from("");
 }
 
 // Strip `&`/`Box` layers for field access and indexing, which
@@ -907,6 +990,26 @@ pub fn ty_subst(tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, t
         let m = ty_b(&*tys, t);
         return ty_rawptr(&mut *tys, m, si);
     }
+    // v4.0: `dyn Trait` has no type parameters to substitute.
+    if k == TY_DYN {
+        return t;
+    }
+    // v4.0: `impl Trait` substitutes inside its concrete type
+    // (when known); the trait name is unchanged.
+    if k == TY_IMPL_TRAIT {
+        let c = ty_b(&*tys, t);
+        if c < 0 {
+            return t;
+        }
+        let sc = ty_subst(&mut *tys, &mut *tych, &mut *ss, c, subst);
+        if sc == c {
+            return t;
+        }
+        let name = format!("{}", ss[ty_a(&*tys, t)]);
+        let nt = ty_impl_trait(&mut *tys, &mut *ss, &name);
+        ty_impl_trait_set_concrete(&mut *tys, nt, sc);
+        return nt;
+    }
     if k == TY_TUPLE {
         let n = ty_nargs(&*tys, t);
         let mut new_elems: Vec<i32> = Vec::new();
@@ -989,6 +1092,15 @@ pub fn ty_to_string(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -
             return format!("*mut {}", inner);
         }
         return format!("*const {}", inner);
+    }
+    // v4.0: `dyn Trait` / `impl Trait`.
+    if k == TY_DYN {
+        let name = format!("{}", ss[ty_a(tys, t)]);
+        return format!("dyn {}", name);
+    }
+    if k == TY_IMPL_TRAIT {
+        let name = format!("{}", ss[ty_a(tys, t)]);
+        return format!("impl {}", name);
     }
     if k == TY_TUPLE {
         let n = ty_nargs(tys, t);
@@ -1108,6 +1220,15 @@ pub fn ty_mangle(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -> S
         }
         return format!("rawconst_{}", inner);
     }
+    // v4.0: `dyn Trait` / `impl Trait`.
+    if k == TY_DYN {
+        let name = format!("{}", ss[ty_a(tys, t)]);
+        return format!("dyn_{}", name);
+    }
+    if k == TY_IMPL_TRAIT {
+        let name = format!("{}", ss[ty_a(tys, t)]);
+        return format!("impl_{}", name);
+    }
     if k == TY_TUPLE {
         let n = ty_nargs(tys, t);
         let mut s = String::from("tuple");
@@ -1214,6 +1335,16 @@ pub fn ty_mangle_erased(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i3
             return format!("rawmut_{}", inner);
         }
         return format!("rawconst_{}", inner);
+    }
+    // v4.0: `dyn Trait` / `impl Trait` (same rendering as
+    // `ty_mangle`; trait method names never contain them).
+    if k == TY_DYN {
+        let name = format!("{}", ss[ty_a(tys, t)]);
+        return format!("dyn_{}", name);
+    }
+    if k == TY_IMPL_TRAIT {
+        let name = format!("{}", ss[ty_a(tys, t)]);
+        return format!("impl_{}", name);
     }
     if k == TY_TUPLE {
         let n = ty_nargs(tys, t);
