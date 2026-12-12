@@ -637,6 +637,72 @@ normal-build exclusion, `std::process::run_capture`, implemented
 in both compilers; cargo test 617, port e2e 175/175, LSP 144/144,
 re-bootstrap byte-identical; not yet pushed/tagged/released.
 
+## 8.6. v4.6 — `std::time` completed + `std::fs` append
+
+**Decided by Dat on 2026-12-11**: Dat asked why Ferra has no
+`std::time` and approved adding it. (In fact
+`std::time::unix_now() -> i64`, whole epoch seconds, has existed
+since v4.2 for TLS/DNS, but it was never documented in SPEC §8,
+has no nanoseconds and no monotonic clock — so
+`packages/datetime` read `/proc/stat` + `/proc/uptime` instead,
+and `packages/log` appended to files by read-modify-write
+because `std::fs` has no append.) Design:
+`docs/design/V4.6.md` (semantics frozen before implementation).
+
+### Features
+
+- `std::time::unix_now_parts() -> (i64, i32)` (epoch seconds +
+  nanoseconds from one `CLOCK_REALTIME` read),
+  `unix_now_millis() -> i64`, `monotonic_nanos() -> i64`
+  (`CLOCK_MONOTONIC` instant value; duration arithmetic is
+  subtraction), `elapsed_nanos(start)` / `elapsed_millis(start)`.
+  Existing `unix_now()` and `std::thread::sleep` unchanged (no
+  duplicate sleep). Linux + macOS x86-64, consistent with the
+  existing `unix_now` gate; Windows / macOS ARM64 / freestanding
+  are compile errors.
+- `std::fs::append` / `append_bytes` with `O_APPEND` semantics
+  on every hosted target (Windows `FILE_APPEND_DATA` +
+  `OPEN_ALWAYS`), same shapes and error strings as
+  `write` / `write_bytes`.
+- `packages/datetime` switches `now_utc` to `std::time`
+  (deleting the `/proc` clock); `packages/log` timestamps
+  inherit it and its file sink uses real append.
+
+### Acceptance gates
+
+- `cargo test` green with new time/append fixtures (direct +
+  `--emit-asm`); datetime/log `ferra test` suites green; all
+  §0.1 release gates green under both compilers; port with
+  re-bootstrap byte-identical.
+
+### Not in scope
+
+`Instant`/`Duration`/`SystemTime` builtin types, calendar or
+time-zone logic in `std::time`, Windows/ARM64/freestanding
+clocks, file handles/`OpenOptions`/seek/fsync. See
+`docs/design/V4.6.md` §5.
+
+**Outcome: done 2026-12-11 as v4.6.0** (docs/design/V4.6.md,
+docs/self-hosting/PORT-V4.6.md, docs/releases/RELEASE-v4.6.0.md):
+`std::time` completed + `std::fs::append`/`append_bytes` in
+both compilers, datetime/log switched onto them (38/38 and
+16/16), gates green under both compilers, re-bootstrap
+byte-identical; not yet pushed/tagged/released.
+
+## 8.7. v4.7 — language fixes + stdlib completion
+
+**Decided by Dat on 2026-12-11** (queued after v4.6.0):
+DOGFOOD 15 (Vec-field push), DOGFOOD 1 (branch move —
+already fixed in v1.1, regression fixture), struct as
+`Result` payload, plus `std::io` (stdin + buffered
+reader/writer), `std::path`, full `std::process`
+(spawn/wait/pipes), HashMap iteration (DOGFOOD 4), float
+math, `Vec` sort, and iterator adapters. Design:
+`docs/design/V4.7.md` (semantics frozen before
+implementation). Acceptance: fixtures per item in both
+compilers, `cargo test` green, §0.1 gates both compilers,
+re-bootstrap byte-identical, then 4.7.0.
+
 ## 9. Open bugs and verification debt (the register)
 
 These are not features; they are things already known to be wrong or

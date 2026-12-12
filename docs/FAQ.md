@@ -1,6 +1,6 @@
 # Ferra — Frequently Asked Questions
 
-> Status: 2026-12-11, Ferra **4.5.0**, `cargo test` **617**.
+> Status: 2026-12-11, Ferra **4.7.0** (prepared locally, not yet published; latest published release v4.5.0).
 > This page answers questions from the verified state of the project
 > only. Every section has a **Shipped / Not yet** table: "shipped"
 > means it is implemented and measured in this repository; "not yet"
@@ -273,6 +273,7 @@ buffer-only workflows show a "cannot read" diagnostic until saved).
 | GUI library | shipped as `packages/ui/` (software rendering, PNG/themes/widgets/desktop shell); FerOS display-server/QEMU desktop not yet — blocked on FerOS framebuffer driver, input, shared memory, and display server |
 | Web server / network libraries | shipped as packages (`packages/http/`, `packages/hello-server/`) on `std::net` |
 | Post-quantum crypto | shipped in `packages/crypto/` (v4.4.0): SHA3/SHAKE, ML-KEM-768, ML-DSA-65, hybrid X25519+ML-KEM combiner API; hybrid TLS negotiation not yet |
+| Time / file append | shipped (v4.7.0): `std::time` wall clock with nanoseconds + monotonic clock (Linux/macOS x86-64; compile error on Windows/macOS ARM64/freestanding), `std::fs::append`/`append_bytes` on every hosted target |
 | Unit tests | shipped (v4.5.0): `#[test]` + `ferra test` (package/single-file, filter, feature flags, per-test process isolation), `assert!`/`assert_eq!`; no `#[should_panic]`/`#[ignore]`/`#[cfg(test)]`, no `tests/` directory, no parallel runner/timeouts yet |
 | Game library | not yet |
 | macOS target | implemented (Intel + ARM64), not yet executed on a real Mac |
@@ -362,7 +363,7 @@ Published on https://github.com/datnp1003/ferra/releases:
 
 v2.1, v3.2–v3.4 and v4.0–v4.4 were prepared (notes in
 `docs/releases/`) but not published separately; their changes are
-included in v4.5.0. The release binary lives in `release/`
+included in v4.5.0. v4.7.0 (`std::time` + `std::fs` append) is prepared locally, not yet published. The release binary lives in `release/`
 (git-ignored), so it is not in a `git clone` — download it from the
 release page.
 

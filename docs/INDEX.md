@@ -6,7 +6,7 @@ For current project status, start with `.agents/plan.md`.
 ## Reference
 
 - `README.md` — overview, install, quick start
-- `docs/SPEC.md` — language specification (current: v4.5.0)
+- `docs/SPEC.md` — language specification (current: v4.7.0)
 - `docs/ROADMAP.md` — development roadmap v3.2.0 → complete (v3.3–v4.5 milestones, open-bug register, definition of done)
 - `docs/FAQ.md` — frequently asked questions; shipped / not-yet tables from verified state only
 - `docs/BENCHMARK.md` — benchmark pack: measured p50 table, machine/commit/binary, variance, re-run rules (raw record `bench/results.json`, runner `bench/run.sh`)
@@ -30,6 +30,8 @@ For current project status, start with `.agents/plan.md`.
 - `docs/design/V4.3.1.md` — v4.3.1: `[features]` in `ferra.toml` (v3.4 follow-up, Dat's 2026-12-11 decision) — optional dependencies (`dep:<name>`, no implicit features), feature requests + `default-features`, `#[cfg(feature = "...")]` item/module gating, feature unification, lockfile/fingerprint recording, `--features`/`--no-default-features`/`--all-features` (implemented + ported + verified 2026-12-11; see docs/self-hosting/PORT-V4.3.1.md)
 - `docs/design/V4.4.md` — v4.4.0: post-quantum crypto in `packages/crypto` (SHA3-256/SHAKE128/256, ML-KEM-768, ML-DSA-65, hybrid X25519+ML-KEM combiner; full hybrid TLS negotiation is a follow-up) (implemented + port-verified 2026-12-11; ACVP KAT + PQClean interop; hybrid TLS negotiation is a follow-up)
 - `docs/design/V4.5.md` — v4.5.0: unit tests — `#[test]`, `ferra test` discovery/harness/reporting, `assert!`/`assert_eq!`, normal-build exclusion, `std::process::run_capture` (implemented in both compilers + verified 2026-12-11)
+- `docs/design/V4.6.md` — v4.7.0: `std::time` completed (wall-clock parts/millis, monotonic instant + elapsed) + `std::fs::append`/`append_bytes` (implemented in both compilers + verified 2026-12-11)
+- `docs/design/V4.7.md` — v4.7.0: DOGFOOD 15/1 fixes, struct `Result` payloads, `std::path`, float math, HashMap `values()`, `Vec::sort`, iterator adapters (bare fn names), `std::io` buffered reader/writer, `std::process` spawn/wait/pipes (design frozen 2026-12-11, Dat's decision)
 - `docs/design/NET.md` — `std::net` (TCP/UDP sockets) + HTTP library (`packages/http/`) and example server (`packages/hello-server/`)
 - `docs/design/LSP-FMT.md` — v2.0: formatter + language server, plus implementation notes
 - `docs/design/WINDOWS-MACOS.md` — Windows (PE32+) and macOS (Mach-O x86-64 + ARM64) targets: design + implementation record; macOS verified structurally only
@@ -51,6 +53,7 @@ For current project status, start with `.agents/plan.md`.
 - `docs/self-hosting/PORT-V4.3.md` — v4.3 port verification: no compiler changes; UI fixtures identical under port-stage3 (`check_port_ui.sh` 5/5), re-bootstrap byte-identical, Vec-field-push limitation recorded
 - `docs/self-hosting/PORT-V4.4.md` — v4.4 port verification: no compiler changes; SHA3/PQC fixtures identical under port-stage3, re-bootstrap byte-identical 5,401,152 bytes
 - `docs/self-hosting/PORT-V4.5.md` — porting v4.5.0 (unit tests) to the Ferra-written compiler (re-bootstrap stage-2 vs stage-3 byte-identical 5,557,145 bytes; e2e harness 175/175; LSP harness 144/144)
+- `docs/self-hosting/PORT-V4.6.md` — porting v4.7.0 (`std::time` + `std::fs` append) to the Ferra-written compiler (re-bootstrap stage-2 vs stage-3 byte-identical; datetime 38/38, log 16/16)
 - `docs/self-hosting/PORT-V4.3.1.md` — porting v4.3.1 (`[features]`, optional deps, `#[cfg(feature)]`) to the Ferra-written compiler (fixpoint resolver, cfg side-table; re-bootstrap stage-2 vs stage-3 byte-identical 5,401,152 bytes; e2e harness 150/150; LSP harness 137/137)
 - `ferra-src/STRUCTURE.md` — canonical compiler structure
 - `ferra-src/STAGE1.md` — bootstrap profiling, RAM / freelist notes
@@ -59,7 +62,7 @@ For current project status, start with `.agents/plan.md`.
 
 ## Release notes (`docs/releases/`)
 
-- `docs/releases/RELEASE-v1.0.md`, `docs/releases/RELEASE-v1.2.md`, `docs/releases/RELEASE-v1.3.md`, `docs/releases/RELEASE-v2.0.md`, `docs/releases/RELEASE-v2.1.0.md`, `docs/releases/RELEASE-v3.0.0.md`, `docs/releases/RELEASE-v3.1.0.md`, `docs/releases/RELEASE-v3.2.0.md`, `docs/releases/RELEASE-v3.3.0.md`, `docs/releases/RELEASE-v3.4.0.md`, `docs/releases/RELEASE-v4.0.0.md`, `docs/releases/RELEASE-v4.1.0.md`, `docs/releases/RELEASE-v4.2.0.md`, `docs/releases/RELEASE-v4.3.0.md`, `docs/releases/RELEASE-v4.3.1.md`, `docs/releases/RELEASE-v4.4.0.md`, `docs/releases/RELEASE-v4.5.0.md`
+- `docs/releases/RELEASE-v1.0.md`, `docs/releases/RELEASE-v1.2.md`, `docs/releases/RELEASE-v1.3.md`, `docs/releases/RELEASE-v2.0.md`, `docs/releases/RELEASE-v2.1.0.md`, `docs/releases/RELEASE-v3.0.0.md`, `docs/releases/RELEASE-v3.1.0.md`, `docs/releases/RELEASE-v3.2.0.md`, `docs/releases/RELEASE-v3.3.0.md`, `docs/releases/RELEASE-v3.4.0.md`, `docs/releases/RELEASE-v4.0.0.md`, `docs/releases/RELEASE-v4.1.0.md`, `docs/releases/RELEASE-v4.2.0.md`, `docs/releases/RELEASE-v4.3.0.md`, `docs/releases/RELEASE-v4.3.1.md`, `docs/releases/RELEASE-v4.4.0.md`, `docs/releases/RELEASE-v4.5.0.md`, `docs/releases/RELEASE-v4.7.0.md`
 
 ## Tooling
 

@@ -92,11 +92,43 @@ fn expand_is_int_name(name: &str) -> bool {
     return false;
 }
 
+fn expand_substr(s: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn expand_uses_std_prelude(ss: &Vec<String>) -> bool {
+    let mut i = 0;
+    while i < ss.len() {
+        if ss[i] == "sort" || ss[i].starts_with("__ferra_path_") || ss[i].starts_with("__ferra_math_") {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn expand_uses_io_prelude(ss: &Vec<String>) -> bool {
+    let mut i = 0;
+    while i < ss.len() {
+        if ss[i] == "BufReader" || ss[i] == "BufWriter" || ss[i] == "read_line" || ss[i] == "read_bytes" || ss[i] == "write_line" || ss[i] == "flush" || ss[i].starts_with("__ferra_buf_") || ss[i] == "__ferra_io_read_all" {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
 // The builtin methods (`.len()` / `.push()` / the B0b `String`
 // methods): never rewritten, even when a method of the same
 // name exists.
 fn expand_is_builtin_method(name: &str) -> bool {
-    if name == "len" || name == "push" || name == "push_str" || name == "is_empty" || name == "starts_with" || name == "ends_with" || name == "contains" || name == "find" || name == "trim" || name == "trim_start" || name == "trim_end" || name == "split" || name == "to_string" {
+    if name == "len" || name == "push" || name == "push_str" || name == "is_empty" || name == "starts_with" || name == "ends_with" || name == "contains" || name == "find" || name == "trim" || name == "trim_start" || name == "trim_end" || name == "split" || name == "to_string" || name == "values" || name == "sort" || name == "map" || name == "filter" || name == "fold" || name == "read_line" || name == "read_bytes" || name == "write_line" || name == "flush" {
         return true;
     }
     return false;
@@ -458,7 +490,7 @@ pub fn expand_self_kind(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, target: 
 // would be silently shadowed (builtins resolve first), so
 // expansion rejects it.
 pub fn expand_is_builtin_method_name(name: &str) -> bool {
-    return name == "len" || name == "push" || name == "push_str" || name == "is_empty" || name == "starts_with" || name == "ends_with" || name == "contains" || name == "find" || name == "trim" || name == "trim_start" || name == "trim_end" || name == "split" || name == "to_lowercase" || name == "to_uppercase" || name == "to_ascii_lowercase" || name == "to_ascii_uppercase" || name == "clone" || name == "lines" || name == "keys" || name == "to_string" || name == "insert" || name == "get" || name == "remove";
+    return name == "len" || name == "push" || name == "push_str" || name == "is_empty" || name == "starts_with" || name == "ends_with" || name == "contains" || name == "find" || name == "trim" || name == "trim_start" || name == "trim_end" || name == "split" || name == "to_lowercase" || name == "to_uppercase" || name == "to_ascii_lowercase" || name == "to_ascii_uppercase" || name == "clone" || name == "lines" || name == "keys" || name == "to_string" || name == "insert" || name == "get" || name == "remove" || name == "values" || name == "sort" || name == "sqrt" || name == "pow" || name == "exp" || name == "log" || name == "sin" || name == "cos" || name == "tan" || name == "floor" || name == "ceil" || name == "round" || name == "abs" || name == "map" || name == "filter" || name == "fold" || name == "read_line" || name == "read_bytes" || name == "write_line" || name == "flush";
 }
 
 // The internal free-function name for a trait method: the
@@ -1986,6 +2018,28 @@ fn expand_rewrite_stmt(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String
 // changes, so the walk that reached it stays valid.
 fn expand_rewrite_call(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, call: i32, m_names: &Vec<String>, m_mangled: &Vec<String>, m_kind: &Vec<i32>) {
     let callee = exp_a(&mut *nd, call);
+    // v4.7: `std::path::join(...)` / `std::math::sqrt(...)`
+    // are prelude functions (mirrors src/expand.rs).
+    if exp_kind(&mut *nd, callee) == AST_EXPR_IDENT {
+        let nidx = exp_text(&mut *nd, callee);
+        let cname = format!("{}", ss[nidx]);
+        if cname.starts_with("std::path::") {
+            let rest = expand_substr(&cname, 11, cname.len());
+            let nn = format!("__ferra_path_{}", rest);
+            nd[callee * AST_STRIDE + 1] = ast_ss_push(&mut *ss, nn);
+        } else if cname.starts_with("std::math::") {
+            let rest = expand_substr(&cname, 11, cname.len());
+            let nn = format!("__ferra_math_{}", rest);
+            nd[callee * AST_STRIDE + 1] = ast_ss_push(&mut *ss, nn);
+        } else if cname == "std::io::read_all" {
+            nd[callee * AST_STRIDE + 1] = ast_ss_push(&mut *ss, String::from("__ferra_io_read_all"));
+        } else if cname.starts_with("std::io::buf_") {
+            let rest = expand_substr(&cname, 13, cname.len());
+            let nn = format!("__ferra_buf_{}", rest);
+            nd[callee * AST_STRIDE + 1] = ast_ss_push(&mut *ss, nn);
+        }
+        return;
+    }
     if exp_kind(&mut *nd, callee) != AST_EXPR_FIELD {
         return;
     }
@@ -2002,11 +2056,18 @@ fn expand_rewrite_call(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String
         }
         j += 1;
     }
-    if found < 0 {
+    // v4.7: float math methods are prelude functions unless
+    // an inherent method of the same name exists.
+    let is_math = name == "sqrt" || name == "pow" || name == "exp" || name == "log" || name == "sin" || name == "cos" || name == "tan" || name == "floor" || name == "ceil" || name == "round" || name == "abs";
+    if found < 0 && !is_math {
         return;
     }
-    let mangled = format!("{}", m_mangled[found]);
-    let skind = m_kind[found];
+    let mut mangled = format!("__ferra_math_{}", name);
+    let mut skind = EXPAND_SELF_BYVALUE;
+    if found >= 0 {
+        mangled = format!("{}", m_mangled[found]);
+        skind = m_kind[found];
+    }
     let recv = exp_a(&mut *nd, callee);
     let line = exp_line(&mut *nd, call);
     let col = exp_col(&mut *nd, call);
@@ -3252,6 +3313,41 @@ pub fn expand_program(p: &Program) -> Program {
             loader_merge(&pr, "", "", fidx, &mut new_roots, &mut nodes2, &mut children2, &mut strs2, &mut node_files2, &mut vis_names2, &mut vis_modules2, &mut vis_public2, &mut vis_packages2);
         }
     }
+    // v4.7: inject the std prelude only when used (mirrors
+    // src/expand.rs).
+    if es[0] == 1 && !expand_str_in(&fn_names, "__ferra_path_join") && expand_uses_std_prelude(&strs2) {
+        let psrc = expand_std_prelude_src();
+        let pr = parse_source(psrc, String::from("<prelude>"));
+        if !pr.ok {
+            es[0] = 0;
+            em[0] = format!("internal error: std prelude failed to parse: {}", pr.err_message);
+            em[1] = format!("{}", pr.file);
+            es[1] = pr.err_line;
+            es[2] = pr.err_col;
+        } else {
+            let fidx = files2.len();
+            files2.push(String::from("<prelude>"));
+            file_modules2.push(String::from(""));
+            loader_merge(&pr, "", "", fidx, &mut new_roots, &mut nodes2, &mut children2, &mut strs2, &mut node_files2, &mut vis_names2, &mut vis_modules2, &mut vis_public2, &mut vis_packages2);
+        }
+    }
+    // v4.7: inject the io prelude only when used.
+    if es[0] == 1 && !expand_str_in(&fn_names, "__ferra_buf_flush") && expand_uses_io_prelude(&strs2) {
+        let psrc = expand_io_prelude_src();
+        let pr = parse_source(psrc, String::from("<prelude>"));
+        if !pr.ok {
+            es[0] = 0;
+            em[0] = format!("internal error: io prelude failed to parse: {}", pr.err_message);
+            em[1] = format!("{}", pr.file);
+            es[1] = pr.err_line;
+            es[2] = pr.err_col;
+        } else {
+            let fidx = files2.len();
+            files2.push(String::from("<prelude>"));
+            file_modules2.push(String::from(""));
+            loader_merge(&pr, "", "", fidx, &mut new_roots, &mut nodes2, &mut children2, &mut strs2, &mut node_files2, &mut vis_names2, &mut vis_modules2, &mut vis_public2, &mut vis_packages2);
+        }
+    }
     let mut out_ok = true;
     if es[0] == 0 {
         out_ok = false;
@@ -3269,4 +3365,18 @@ pub fn expand_program(p: &Program) -> Program {
 // by hand; regenerate from the Rust prelude instead.
 pub fn expand_float_prelude_src() -> String {
     return "fn __ferra_f64_to_string(x: f64) -> String {\n    if x != x {\n        return String::from(\"NaN\");\n    }\n    if x != 0.0 && x / 2.0 == x {\n        if x > 0.0 {\n            return String::from(\"inf\");\n        }\n        return String::from(\"-inf\");\n    }\n    let mut sign = String::from(\"\");\n    let mut v = x;\n    if v < 0.0 {\n        sign = String::from(\"-\");\n        v = 0.0 - v;\n    }\n    if v == 0.0 {\n        // -0.0 compares equal to 0.0 but keeps its sign bit:\n        // `1.0 / -0.0` is -inf, `1.0 / 0.0` is +inf.\n        if 1.0 / v < 0.0 {\n            return String::from(\"-0\");\n        }\n        return sign + \"0\";\n    }\n    let orig = v;\n    let mut e = 0;\n    while v >= 10.0 {\n        v = v / 10.0;\n        e = e + 1;\n    }\n    while v < 1.0 {\n        v = v * 10.0;\n        e = e - 1;\n    }\n    // 18 digits: 17 significant + 1 guard digit (digits[17]).\n    let mut digits: Vec<i32> = Vec::new();\n    let mut i = 0;\n    while i < 18 {\n        let d = v as i32;\n        digits.push(d);\n        v = (v - d as f64) * 10.0;\n        i = i + 1;\n    }\n    // Shortest prefix that round-trips: for k = 1..=17, round\n    // the k-digit prefix (guard digit digits[k], or digits[17]\n    // for k = 17) and check whether it rebuilds to `orig`.\n    let mut used = 17;\n    let mut round_up = false;\n    let mut k = 1;\n    while k <= 17 {\n        let guard = if k < 17 { digits[k] >= 5 } else { digits[17] >= 5 };\n        let mut cand = 0.0;\n        let mut i = 0;\n        while i < k {\n            cand = cand * 10.0 + digits[i] as f64;\n            i = i + 1;\n        }\n        if guard {\n            cand = cand + 1.0;\n        }\n        let mut exp = e - k + 1;\n        while exp > 0 {\n            cand = cand * 10.0;\n            exp = exp - 1;\n        }\n        while exp < 0 {\n            cand = cand / 10.0;\n            exp = exp + 1;\n        }\n        if cand == orig {\n            used = k;\n            round_up = guard;\n            break;\n        }\n        k = k + 1;\n    }\n    if used == 17 && !round_up {\n        // No shorter prefix round-trips: print all 17 digits,\n        // correctly rounded with the guard digit.\n        round_up = digits[17] >= 5;\n    }\n    if round_up {\n        // Increment digits[used - 1] with carry; if it carries\n        // past digits[0] the value becomes 1.0 x 10^(e+1).\n        let mut j = used - 1;\n        let mut done = false;\n        while !done {\n            if digits[j] < 9 {\n                digits[j] = digits[j] + 1;\n                done = true;\n            } else {\n                digits[j] = 0;\n                if j == 0 {\n                    digits[0] = 1;\n                    e = e + 1;\n                    done = true;\n                } else {\n                    j = j - 1;\n                }\n            }\n        }\n    }\n    let mut last = used - 1;\n    while last > 0 && digits[last] == 0 {\n        last = last - 1;\n    }\n    let mut out = String::from(\"\");\n    if e >= -4 && e <= 16 {\n        if e >= 0 {\n            let mut j = 0;\n            while j <= e {\n                out.push((48 + digits[j]) as char);\n                j = j + 1;\n            }\n            if last > e {\n                out.push('.');\n                let mut j = e + 1;\n                while j <= last {\n                    out.push((48 + digits[j]) as char);\n                    j = j + 1;\n                }\n            }\n        } else {\n            out.push('0');\n            out.push('.');\n            let mut j = e + 1;\n            while j < 0 {\n                out.push('0');\n                j = j + 1;\n            }\n            let mut k = 0;\n            while k <= last {\n                out.push((48 + digits[k]) as char);\n                k = k + 1;\n            }\n        }\n    } else {\n        out.push((48 + digits[0]) as char);\n        if last > 0 {\n            out.push('.');\n            let mut j = 1;\n            while j <= last {\n                out.push((48 + digits[j]) as char);\n                j = j + 1;\n            }\n        }\n        out.push('e');\n        if e >= 0 {\n            out.push('+');\n        }\n        let es = e.to_string();\n        out.push_str(&es);\n    }\n    return sign + out;\n}\n".to_string();
+}
+
+// The v4.7 std prelude, as Ferra source (see
+// `src/prelude.rs`: STD_PRELUDE). Generated from the Rust
+// prelude — do not edit by hand; regenerate instead.
+pub fn expand_std_prelude_src() -> String {
+    return "// v4.7 std prelude: std::path, float math (std::math and\n// f64/f32 methods), and Vec sort. Pure Ferra, no libc, so it\n// works on every target including freestanding. Injected by\n// expand only when a program uses it. See docs/design/V4.7.md.\nfn __ferra_path_substr(s: &str, start: i32, end: i32) -> String {\n    let mut out = String::from(\"\");\n    let mut i = start;\n    while i < end {\n        out.push(s[i]);\n        i += 1;\n    }\n    return out;\n}\nfn __ferra_path_trim_len(path: &str) -> i32 {\n    let mut n = path.len();\n    while n > 1 && path[n - 1] == '/' {\n        n -= 1;\n    }\n    return n;\n}\nfn __ferra_path_is_absolute(path: &str) -> bool {\n    return path.len() > 0 && path[0] == '/';\n}\nfn __ferra_path_join(a: &str, b: &str) -> String {\n    if __ferra_path_is_absolute(b) {\n        return String::from(b);\n    }\n    if a.len() == 0 {\n        return String::from(b);\n    }\n    if b.len() == 0 {\n        return String::from(a);\n    }\n    let mut n = a.len();\n    while n > 0 && a[n - 1] == '/' {\n        n -= 1;\n    }\n    if n == 0 {\n        return String::from(\"/\") + b;\n    }\n    return __ferra_path_substr(a, 0, n) + \"/\" + b;\n}\nfn __ferra_path_parent(path: &str) -> String {\n    let n = __ferra_path_trim_len(path);\n    let mut i = n - 1;\n    while i >= 0 {\n        if path[i] == '/' {\n            if i == 0 {\n                if n == 1 {\n                    return String::from(\"\");\n                }\n                return String::from(\"/\");\n            }\n            let mut m = i;\n            while m > 1 && path[m - 1] == '/' {\n                m -= 1;\n            }\n            return __ferra_path_substr(path, 0, m);\n        }\n        i -= 1;\n    }\n    return String::from(\"\");\n}\nfn __ferra_path_file_name(path: &str) -> String {\n    let n = __ferra_path_trim_len(path);\n    if n == 0 || (n == 1 && path[0] == '/') {\n        return String::from(\"\");\n    }\n    let mut i = n - 1;\n    while i >= 0 {\n        if path[i] == '/' {\n            return __ferra_path_substr(path, i + 1, n);\n        }\n        i -= 1;\n    }\n    return __ferra_path_substr(path, 0, n);\n}\nfn __ferra_path_dot(name: &str) -> i32 {\n    let mut i = name.len() - 1;\n    while i > 0 {\n        if name[i] == '.' {\n            return i;\n        }\n        i -= 1;\n    }\n    return -1;\n}\nfn __ferra_path_stem(path: &str) -> String {\n    let name = __ferra_path_file_name(path);\n    let d = __ferra_path_dot(&name);\n    if d < 0 {\n        return __ferra_path_substr(&name, 0, name.len());\n    }\n    return __ferra_path_substr(&name, 0, d);\n}\nfn __ferra_path_extension(path: &str) -> String {\n    let name = __ferra_path_file_name(path);\n    let d = __ferra_path_dot(&name);\n    if d < 0 || d == name.len() - 1 {\n        return String::from(\"\");\n    }\n    return __ferra_path_substr(&name, d + 1, name.len());\n}\nfn __ferra_path_split(path: &str) -> Vec<String> {\n    let mut out: Vec<String> = Vec::new();\n    let mut start = 0;\n    let mut i = 0;\n    while i <= path.len() {\n        if i == path.len() || path[i] == '/' {\n            if i > start {\n                out.push(__ferra_path_substr(path, start, i));\n            }\n            start = i + 1;\n        }\n        i += 1;\n    }\n    return out;\n}\nfn __ferra_math_nan() -> f64 {\n    return 0.0 / 0.0;\n}\nfn __ferra_math_inf() -> f64 {\n    return 1.0 / 0.0;\n}\nfn __ferra_math_is_nan(x: f64) -> bool {\n    return x != x;\n}\nfn __ferra_math_is_inf(x: f64) -> bool {\n    return x != 0.0 && x / 2.0 == x;\n}\nfn __ferra_math_pi() -> f64 {\n    return 3.141592653589793;\n}\nfn __ferra_math_e() -> f64 {\n    return 2.718281828459045;\n}\nfn __ferra_math_abs(x: f64) -> f64 {\n    if x < 0.0 {\n        return 0.0 - x;\n    }\n    return x;\n}\nfn __ferra_math_floor(x: f64) -> f64 {\n    if __ferra_math_is_nan(x) || __ferra_math_is_inf(x) {\n        return x;\n    }\n    if __ferra_math_abs(x) >= 9007199254740992.0 {\n        return x;\n    }\n    let t = (x as i64) as f64;\n    if x >= 0.0 || t == x {\n        return t;\n    }\n    return t - 1.0;\n}\nfn __ferra_math_ceil(x: f64) -> f64 {\n    if __ferra_math_is_nan(x) || __ferra_math_is_inf(x) {\n        return x;\n    }\n    if __ferra_math_abs(x) >= 9007199254740992.0 {\n        return x;\n    }\n    let t = (x as i64) as f64;\n    if x <= 0.0 || t == x {\n        return t;\n    }\n    return t + 1.0;\n}\nfn __ferra_math_round(x: f64) -> f64 {\n    if __ferra_math_is_nan(x) || __ferra_math_is_inf(x) {\n        return x;\n    }\n    if __ferra_math_abs(x) >= 4503599627370496.0 {\n        return x;\n    }\n    let f = __ferra_math_floor(x);\n    let frac = x - f;\n    if frac < 0.5 {\n        return f;\n    }\n    if frac > 0.5 {\n        return f + 1.0;\n    }\n    if x >= 0.0 {\n        return f + 1.0;\n    }\n    return f;\n}\nfn __ferra_math_sqrt(x: f64) -> f64 {\n    if __ferra_math_is_nan(x) || x < 0.0 {\n        return __ferra_math_nan();\n    }\n    if x == 0.0 || __ferra_math_is_inf(x) {\n        return x;\n    }\n    let mut m = x;\n    let mut k = 0;\n    while m >= 4.0 {\n        m = m / 4.0;\n        k += 1;\n    }\n    while m < 1.0 {\n        m = m * 4.0;\n        k -= 1;\n    }\n    let mut y = (1.0 + m) / 2.0;\n    let mut i = 0;\n    while i < 10 {\n        y = (y + m / y) / 2.0;\n        i += 1;\n    }\n    while k > 0 {\n        y = y * 2.0;\n        k -= 1;\n    }\n    while k < 0 {\n        y = y / 2.0;\n        k += 1;\n    }\n    return y;\n}\nfn __ferra_math_exp(x: f64) -> f64 {\n    if __ferra_math_is_nan(x) {\n        return x;\n    }\n    if x > 709.782712893384 {\n        return __ferra_math_inf();\n    }\n    if x < -745.1332191019411 {\n        return 0.0;\n    }\n    let kf = __ferra_math_round(x / 0.6931471805599453);\n    let r = x - kf * 0.6931471803691238 - kf * 0.00000000019082149292705877;\n    let mut sum = 1.0;\n    let mut term = 1.0;\n    let mut i = 1;\n    while i <= 18 {\n        term = term * r / (i as f64);\n        sum = sum + term;\n        i += 1;\n    }\n    let mut k = kf as i64;\n    while k > 0 {\n        sum = sum * 2.0;\n        k -= 1;\n    }\n    while k < 0 {\n        sum = sum / 2.0;\n        k += 1;\n    }\n    return sum;\n}\nfn __ferra_math_log(x: f64) -> f64 {\n    if __ferra_math_is_nan(x) || x < 0.0 {\n        return __ferra_math_nan();\n    }\n    if x == 0.0 {\n        return 0.0 - __ferra_math_inf();\n    }\n    if __ferra_math_is_inf(x) {\n        return x;\n    }\n    let mut m = x;\n    let mut k = 0;\n    while m >= 1.4142135623730951 {\n        m = m / 2.0;\n        k += 1;\n    }\n    while m < 0.7071067811865476 {\n        m = m * 2.0;\n        k -= 1;\n    }\n    let z = (m - 1.0) / (m + 1.0);\n    let z2 = z * z;\n    let mut sum = 0.0;\n    let mut term = z;\n    let mut i = 0;\n    while i < 25 {\n        sum = sum + term / ((2 * i + 1) as f64);\n        term = term * z2;\n        i += 1;\n    }\n    return (k as f64) * 0.6931471805599453 + 2.0 * sum;\n}\nfn __ferra_math_reduce(x: f64) -> f64 {\n    let n = __ferra_math_round(x / 6.283185307179586);\n    return x - n * 6.283185307179586 - n * 0.00000000000000024492935982947064;\n}\nfn __ferra_math_sin(x: f64) -> f64 {\n    if __ferra_math_is_nan(x) || __ferra_math_is_inf(x) {\n        return __ferra_math_nan();\n    }\n    let r = __ferra_math_reduce(x);\n    let mut sum = r;\n    let mut term = r;\n    let mut i = 1;\n    while i <= 12 {\n        term = 0.0 - term * r * r / (((2 * i) * (2 * i + 1)) as f64);\n        sum = sum + term;\n        i += 1;\n    }\n    return sum;\n}\nfn __ferra_math_cos(x: f64) -> f64 {\n    if __ferra_math_is_nan(x) || __ferra_math_is_inf(x) {\n        return __ferra_math_nan();\n    }\n    let r = __ferra_math_reduce(x);\n    let mut sum = 1.0;\n    let mut term = 1.0;\n    let mut i = 1;\n    while i <= 12 {\n        term = 0.0 - term * r * r / (((2 * i - 1) * (2 * i)) as f64);\n        sum = sum + term;\n        i += 1;\n    }\n    return sum;\n}\nfn __ferra_math_tan(x: f64) -> f64 {\n    if __ferra_math_is_nan(x) || __ferra_math_is_inf(x) {\n        return __ferra_math_nan();\n    }\n    return __ferra_math_sin(x) / __ferra_math_cos(x);\n}\nfn __ferra_math_pow(x: f64, y: f64) -> f64 {\n    if y == 0.0 {\n        return 1.0;\n    }\n    if x == 1.0 {\n        return 1.0;\n    }\n    if __ferra_math_is_nan(x) || __ferra_math_is_nan(y) {\n        return __ferra_math_nan();\n    }\n    if y == __ferra_math_floor(y) && __ferra_math_abs(y) <= 10000.0 {\n        let mut n = y as i64;\n        let mut base = x;\n        if n < 0 {\n            base = 1.0 / x;\n            n = 0i64 - n;\n        }\n        let mut result = 1.0;\n        while n > 0i64 {\n            if n % 2i64 == 1i64 {\n                result = result * base;\n            }\n            n = n / 2i64;\n            if n > 0i64 {\n                base = base * base;\n            }\n        }\n        return result;\n    }\n    if x < 0.0 {\n        return __ferra_math_nan();\n    }\n    if x == 0.0 {\n        if y > 0.0 {\n            return 0.0;\n        }\n        return __ferra_math_inf();\n    }\n    if __ferra_math_is_inf(x) {\n        if y > 0.0 {\n            return __ferra_math_inf();\n        }\n        return 0.0;\n    }\n    if __ferra_math_is_inf(y) {\n        if x > 1.0 {\n            if y > 0.0 {\n                return __ferra_math_inf();\n            }\n            return 0.0;\n        }\n        if y > 0.0 {\n            return 0.0;\n        }\n        return __ferra_math_inf();\n    }\n    return __ferra_math_exp(y * __ferra_math_log(x));\n}\nfn __ferra_math_less(a: f64, b: f64) -> bool {\n    if __ferra_math_is_nan(a) {\n        return false;\n    }\n    if __ferra_math_is_nan(b) {\n        return true;\n    }\n    return a < b;\n}\nfn __ferra_sort_i32(v: &mut Vec<i32>) {\n    let n = v.len();\n    if n < 2 {\n        return;\n    }\n    let mut aux: Vec<i32> = Vec::new();\n    let mut i = 0;\n    while i < n {\n        aux.push(v[i]);\n        i += 1;\n    }\n    let mut width = 1;\n    while width < n {\n        let mut lo = 0;\n        while lo < n {\n            let mut mid = lo + width;\n            if mid > n {\n                mid = n;\n            }\n            let mut hi = lo + 2 * width;\n            if hi > n {\n                hi = n;\n            }\n            let mut a = lo;\n            let mut b = mid;\n            let mut k = lo;\n            while k < hi {\n                if a < mid && (b >= hi || v[a] <= v[b]) {\n                    aux[k] = v[a];\n                    a += 1;\n                } else {\n                    aux[k] = v[b];\n                    b += 1;\n                }\n                k += 1;\n            }\n            lo += 2 * width;\n        }\n        i = 0;\n        while i < n {\n            v[i] = aux[i];\n            i += 1;\n        }\n        width = width * 2;\n    }\n}\nfn __ferra_sort_f64(v: &mut Vec<f64>) {\n    let n = v.len();\n    if n < 2 {\n        return;\n    }\n    let mut aux: Vec<f64> = Vec::new();\n    let mut i = 0;\n    while i < n {\n        aux.push(v[i]);\n        i += 1;\n    }\n    let mut width = 1;\n    while width < n {\n        let mut lo = 0;\n        while lo < n {\n            let mut mid = lo + width;\n            if mid > n {\n                mid = n;\n            }\n            let mut hi = lo + 2 * width;\n            if hi > n {\n                hi = n;\n            }\n            let mut a = lo;\n            let mut b = mid;\n            let mut k = lo;\n            while k < hi {\n                if a < mid && (b >= hi || !__ferra_math_less(v[b], v[a])) {\n                    aux[k] = v[a];\n                    a += 1;\n                } else {\n                    aux[k] = v[b];\n                    b += 1;\n                }\n                k += 1;\n            }\n            lo += 2 * width;\n        }\n        i = 0;\n        while i < n {\n            v[i] = aux[i];\n            i += 1;\n        }\n        width = width * 2;\n    }\n}\nfn __ferra_sort_string(v: &mut Vec<String>) {\n    let n = v.len();\n    if n < 2 {\n        return;\n    }\n    let mut aux: Vec<String> = Vec::new();\n    let mut i = 0;\n    while i < n {\n        aux.push(v[i].clone());\n        i += 1;\n    }\n    let mut width = 1;\n    while width < n {\n        let mut lo = 0;\n        while lo < n {\n            let mut mid = lo + width;\n            if mid > n {\n                mid = n;\n            }\n            let mut hi = lo + 2 * width;\n            if hi > n {\n                hi = n;\n            }\n            let mut a = lo;\n            let mut b = mid;\n            let mut k = lo;\n            while k < hi {\n                if a < mid && (b >= hi || v[a] <= v[b]) {\n                    aux[k] = v[a].clone();\n                    a += 1;\n                } else {\n                    aux[k] = v[b].clone();\n                    b += 1;\n                }\n                k += 1;\n            }\n            lo += 2 * width;\n        }\n        i = 0;\n        while i < n {\n            v[i] = aux[i].clone();\n            i += 1;\n        }\n        width = width * 2;\n    }\n}\nfn __ferra_sort_bool(v: &mut Vec<bool>) {\n    let n = v.len();\n    if n < 2 {\n        return;\n    }\n    let mut aux: Vec<bool> = Vec::new();\n    let mut i = 0;\n    while i < n {\n        aux.push(v[i]);\n        i += 1;\n    }\n    let mut width = 1;\n    while width < n {\n        let mut lo = 0;\n        while lo < n {\n            let mut mid = lo + width;\n            if mid > n {\n                mid = n;\n            }\n            let mut hi = lo + 2 * width;\n            if hi > n {\n                hi = n;\n            }\n            let mut a = lo;\n            let mut b = mid;\n            let mut k = lo;\n            while k < hi {\n                if a < mid && (b >= hi || v[b] || !v[a]) {\n                    aux[k] = v[a];\n                    a += 1;\n                } else {\n                    aux[k] = v[b];\n                    b += 1;\n                }\n                k += 1;\n            }\n            lo += 2 * width;\n        }\n        i = 0;\n        while i < n {\n            v[i] = aux[i];\n            i += 1;\n        }\n        width = width * 2;\n    }\n}\n".to_string();
+}
+
+// The v4.7 io prelude, as Ferra source (see
+// `src/prelude.rs`: IO_PRELUDE). Generated from the Rust
+// prelude — do not edit by hand; regenerate instead.
+pub fn expand_io_prelude_src() -> String {
+    return "// v4.7 std::io buffered reader/writer prelude (docs/design/V4.7.md).\n// Injected only when a program uses the buffered constructors,\n// read_all, or names BufReader/BufWriter. Fields are an\n// implementation detail; construct via std::io::buf_*.\n// Buffer capacity is 8192 bytes. There is no drop-flush (Ferra\n// has no Drop trait): call flush() explicitly.\npub struct BufReader {\n    fd: i32,\n    buf: String,\n    pos: i32,\n    eof: bool\n}\npub struct BufWriter {\n    fd: i32,\n    buf: String\n}\nfn __ferra_io_substr(s: &str, start: i32, end: i32) -> String {\n    let mut out = String::from(\"\");\n    let mut i = start;\n    while i < end {\n        out.push(s[i]);\n        i += 1;\n    }\n    return out;\n}\nfn __ferra_io_read_all() -> Result<String, String> {\n    let mut out = String::from(\"\");\n    let mut done = false;\n    while !done {\n        let chunk = std::io::read_fd(0, 8192)?;\n        if chunk.len() == 0 {\n            done = true;\n        } else {\n            out.push_str(&chunk);\n        }\n    }\n    return Ok(out);\n}\nfn __ferra_buf_reader_stdin() -> BufReader {\n    return BufReader { fd: 0, buf: String::from(\"\"), pos: 0, eof: false };\n}\nfn __ferra_buf_reader_file(path: &str) -> Result<BufReader, String> {\n    let fd = __ferra_io_open(path, 0);\n    if fd < 0i64 {\n        return Err(String::from(\"cannot open file\"));\n    }\n    return Ok(BufReader { fd: fd as i32, buf: String::from(\"\"), pos: 0, eof: false });\n}\nfn __ferra_buf_writer_stdout() -> BufWriter {\n    return BufWriter { fd: 1, buf: String::from(\"\") };\n}\nfn __ferra_buf_writer_stderr() -> BufWriter {\n    return BufWriter { fd: 2, buf: String::from(\"\") };\n}\nfn __ferra_buf_writer_file(path: &str) -> Result<BufWriter, String> {\n    let fd = __ferra_io_open(path, 1);\n    if fd < 0i64 {\n        return Err(String::from(\"cannot open file\"));\n    }\n    return Ok(BufWriter { fd: fd as i32, buf: String::from(\"\") });\n}\nfn __ferra_buf_writer_append(path: &str) -> Result<BufWriter, String> {\n    let fd = __ferra_io_open(path, 2);\n    if fd < 0i64 {\n        return Err(String::from(\"cannot open file\"));\n    }\n    return Ok(BufWriter { fd: fd as i32, buf: String::from(\"\") });\n}\nfn __ferra_buf_fill(r: &mut BufReader) -> Result<(), String> {\n    if r.pos > 0 {\n        r.buf = __ferra_io_substr(&r.buf.clone(), r.pos, r.buf.len());\n        r.pos = 0;\n    }\n    let chunk = std::io::read_fd(r.fd, 8192)?;\n    if chunk.len() == 0 {\n        r.eof = true;\n    } else {\n        r.buf.push_str(&chunk);\n    }\n    return Ok(());\n}\nfn __ferra_buf_read_line(r: &mut BufReader) -> Result<String, String> {\n    let mut done = false;\n    let mut result = String::from(\"\");\n    while !done {\n        let mut i = r.pos;\n        let mut found = 0 - 1;\n        while i < r.buf.len() {\n            if r.buf[i] == 10 {\n                found = i;\n                i = r.buf.len();\n            } else {\n                i += 1;\n            }\n        }\n        if found >= 0 {\n            result = __ferra_io_substr(&r.buf.clone(), r.pos, found);\n            r.pos = found + 1;\n            done = true;\n        } else if r.eof {\n            result = __ferra_io_substr(&r.buf.clone(), r.pos, r.buf.len());\n            r.pos = r.buf.len();\n            done = true;\n        } else {\n            __ferra_buf_fill(&mut *r)?;\n        }\n    }\n    return Ok(result);\n}\nfn __ferra_buf_read_bytes(r: &mut BufReader, n: i32) -> Result<String, String> {\n    if n < 0 {\n        return Err(String::from(\"invalid read size\"));\n    }\n    let mut out = String::from(\"\");\n    let mut done = false;\n    while !done && out.len() < n {\n        let avail = r.buf.len() - r.pos;\n        if avail > 0 {\n            let want = n - out.len();\n            let take = if avail < want { avail } else { want };\n            out.push_str(&__ferra_io_substr(&r.buf.clone(), r.pos, r.pos + take));\n            r.pos += take;\n        } else if r.eof {\n            done = true;\n        } else {\n            __ferra_buf_fill(&mut *r)?;\n        }\n    }\n    return Ok(out);\n}\nfn __ferra_buf_flush(w: &mut BufWriter) -> Result<(), String> {\n    if w.buf.len() > 0 {\n        std::io::write_fd(w.fd, &w.buf)?;\n        w.buf = String::from(\"\");\n    }\n    return Ok(());\n}\nfn __ferra_buf_write(w: &mut BufWriter, s: &str) -> Result<(), String> {\n    if w.buf.len() + s.len() > 8192 {\n        __ferra_buf_flush(&mut *w)?;\n    }\n    if s.len() >= 8192 {\n        return std::io::write_fd(w.fd, s);\n    }\n    w.buf.push_str(s);\n    return Ok(());\n}\nfn __ferra_buf_write_line(w: &mut BufWriter, s: &str) -> Result<(), String> {\n    __ferra_buf_write(&mut *w, s)?;\n    return __ferra_buf_write(&mut *w, \"\\n\");\n}\n".to_string();
 }

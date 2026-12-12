@@ -823,7 +823,8 @@ pub fn ir_raw_ptr_elem_size(irt: &Vec<i32>, irch: &Vec<i32>, inner: i32, inner_n
 // slot per element after the tag, the `EnumNewMulti` layout).
 pub fn ir_ty_is_enum_payload(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> bool {
     let k = ir_ty_kind(irt, t);
-    if k == IR_TY_TUPLE {
+    // v4.7: struct payloads use the tuple multi-slot layout.
+    if k == IR_TY_TUPLE || k == IR_TY_STRUCT {
         let n = ir_ty_nfields(irt, t);
         let mut i = 0;
         while i < n {
@@ -5273,10 +5274,33 @@ pub fn ir_lower_try(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &m
         ir_emit(&mut *ins, IR_ENUMNEW, ret_temp, 0, payload, -1, -1);
         ir_emit(&mut *ins, IR_DROP, -1, IR_DROP_ENUM, et, -1, -1);
     } else {
-        let payload = ir_fresh_temp(&mut *st);
-        ir_emit(&mut *ins, IR_ENUMPAYLOAD, payload, et, -1, -1, -1);
-        ir_emit(&mut *ins, IR_DROP, -1, IR_DROP_ENUM, et, -1, -1);
-        ir_emit(&mut *ins, IR_ENUMNEW, ret_temp, 1, payload, -1, -1);
+        // v4.7: tuple/struct error payloads occupy one slot
+        // per element/field; extract all slots and rebuild
+        // with the multi-slot layout (mirrors Rust).
+        let err_ty = ir_ty_b(&*irt, ety);
+        let ek2 = ir_ty_kind(&*irt, err_ty);
+        if ek2 == IR_TY_TUPLE || ek2 == IR_TY_STRUCT {
+            let payload = ir_alloc_for_ty(&mut *st, &*irt, &*irch, err_ty);
+            let n = ir_ty_slot_count(&*irt, &*irch, err_ty);
+            let mut s2 = 0;
+            while s2 < n {
+                ir_emit(&mut *ins, IR_LOADOFF, payload + s2, et, 8 + s2 * 8, -1, -1);
+                s2 += 1;
+            }
+            ir_emit(&mut *ins, IR_DROP, -1, IR_DROP_ENUM, et, -1, -1);
+            let mut flat: Vec<i32> = Vec::new();
+            let mut s3 = 0;
+            while s3 < n {
+                flat.push(payload + s3);
+                s3 += 1;
+            }
+            ir_emit_multi(&mut *ins, &mut *ich, IR_ENUMNEWMULTI, ret_temp, 1, &flat);
+        } else {
+            let payload = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_ENUMPAYLOAD, payload, et, -1, -1, -1);
+            ir_emit(&mut *ins, IR_DROP, -1, IR_DROP_ENUM, et, -1, -1);
+            ir_emit(&mut *ins, IR_ENUMNEW, ret_temp, 1, payload, -1, -1);
+        }
     }
     ir_drop_scopes_above(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, &*vars, &*scopes, 0, ret_temp);
     ir_emit_return(&mut *st, &mut *ins, ret_temp, ret_ty, &*irt, &*irch);
@@ -5284,7 +5308,7 @@ pub fn ir_lower_try(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &m
     // v4.2: a tuple payload occupies one slot per element
     // after the tag (`EnumNewMulti` layout); load each
     // element out of the box into the tuple temp.
-    if ir_ty_kind(&*irt, ok_ty) == IR_TY_TUPLE {
+    if ir_ty_kind(&*irt, ok_ty) == IR_TY_TUPLE || ir_ty_kind(&*irt, ok_ty) == IR_TY_STRUCT {
         let payload = ir_alloc_for_ty(&mut *st, &*irt, &*irch, ok_ty);
         let n = ir_ty_slot_count(&*irt, &*irch, ok_ty);
         let mut s = 0;
@@ -5759,7 +5783,40 @@ pub fn ir_lower_push(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
             return -1;
         }
         ir_emit(&mut *ins, IR_VECPUSH, -1, bt, at, -1, -1);
-        if ast_kind(&p.nodes, base) != AST_EXPR_IDENT {
+        // DOGFOOD 15 (v4.7, mirrors Rust): write the possibly
+        // moved Vec header back to a field/index/deref place
+        // (without dropping — same Vec), or the push does not
+        // persist. A temporary Vec is dropped as before.
+        let bk9 = ast_kind(&p.nodes, base);
+        if bk9 == AST_EXPR_FIELD {
+            let inner = ast_a(&p.nodes, base);
+            let fname = program_node_text(p, base);
+            ir_field_loc(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, inner, &fname);
+            if st[IR_ST_ERR] == 1 {
+                return -1;
+            }
+            ir_store_field_value(&mut *st, &mut *ins, bt, &*irt, &*irch);
+            let root_idx = st[IR_ST_FL_ROOT];
+            if root_idx >= 0 {
+                ir_var_set_owned(&mut *vars, root_idx, 1);
+            }
+        } else if bk9 == AST_EXPR_INDEX {
+            ir_lower_store(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base, bt);
+            if st[IR_ST_ERR] == 1 {
+                return -1;
+            }
+        } else if bk9 == AST_EXPR_UNARY && ast_i0(&p.nodes, base) == AST_UN_DEREF {
+            let inner = ast_a(&p.nodes, base);
+            let at2 = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, inner);
+            if st[IR_ST_ERR] == 1 {
+                return -1;
+            }
+            if ir_ty_kind(&*irt, st[IR_ST_EXPR_TY]) == IR_TY_GUARD {
+                ir_emit(&mut *ins, IR_STOREOFF, -1, at2, 8, bt, -1);
+            } else {
+                ir_emit(&mut *ins, IR_STORE, -1, at2, bt, -1, -1);
+            }
+        } else if bk9 != AST_EXPR_IDENT {
             ir_emit_drop_value(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, bt, bty);
         }
         let t = ir_fresh_temp(&mut *st);
@@ -6547,10 +6604,16 @@ pub fn ir_call_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
             let err = ir_ty_string(&mut *irt);
             return ir_ty_result(&mut *irt, vec, err);
         }
-        if name == "std::time::unix_now" {
+        if name == "std::time::unix_now" || name == "std::time::unix_now_millis" || name == "std::time::monotonic_nanos" || name == "std::time::elapsed_nanos" || name == "std::time::elapsed_millis" {
             return ir_ty_int(&mut *irt);
         }
-        if name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::set_executable" {
+        if name == "std::time::unix_now_parts" {
+            let mut elems: Vec<i32> = Vec::new();
+            elems.push(ir_ty_int(&mut *irt));
+            elems.push(ir_ty_int(&mut *irt));
+            return ir_ty_tuple(&mut *irt, &mut *irch, &elems);
+        }
+        if name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::append" || name == "std::fs::append_bytes" || name == "std::fs::set_executable" {
             let ok = ir_ty_unit(&mut *irt);
             let err = ir_ty_string(&mut *irt);
             return ir_ty_result(&mut *irt, ok, err);
@@ -6558,8 +6621,31 @@ pub fn ir_call_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "assert!" || name == "assert_eq!" {
             return ir_ty_unit(&mut *irt);
         }
-        if name == "std::process::run_capture" {
+        if name == "std::process::run_capture" || name == "std::process::id" || name == "std::process::exit" || name == "__ferra_io_open" {
             return ir_ty_int(&mut *irt);
+        }
+        if name == "std::io::read_fd" {
+            let ok = ir_ty_string(&mut *irt);
+            let err = ir_ty_string(&mut *irt);
+            return ir_ty_result(&mut *irt, ok, err);
+        }
+        if name == "std::io::write_fd" || name == "std::io::close_fd" {
+            let ok = ir_ty_unit(&mut *irt);
+            let err = ir_ty_string(&mut *irt);
+            return ir_ty_result(&mut *irt, ok, err);
+        }
+        if name == "std::process::spawn" || name == "std::process::wait" {
+            let ok = ir_ty_int(&mut *irt);
+            let err = ir_ty_string(&mut *irt);
+            return ir_ty_result(&mut *irt, ok, err);
+        }
+        if name == "std::process::spawn_pipe" {
+            let mut elems: Vec<i32> = Vec::new();
+            elems.push(ir_ty_int(&mut *irt));
+            elems.push(ir_ty_int(&mut *irt));
+            let ok = ir_ty_tuple(&mut *irt, &mut *irch, &elems);
+            let err = ir_ty_string(&mut *irt);
+            return ir_ty_result(&mut *irt, ok, err);
         }
         if ir_is_enum_variant_call(p, info, &name) {
             let parts = ir_split_path(&name);
@@ -6723,7 +6809,22 @@ pub fn ir_call_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
             }
             return -1;
         }
-        if mname == "write" || mname == "write_volatile" {
+        if mname == "write_volatile" {
+            return ir_ty_unit(&mut *irt);
+        }
+        if mname == "write" {
+            let bt = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, base);
+            if bt >= 0 {
+                let mut sty2 = bt;
+                if ir_ty_kind(&*irt, bt) == IR_TY_PTR {
+                    sty2 = ir_ty_a(&*irt, bt);
+                }
+                if ir_ty_to_string(&*irt, &*irch, &*iss, sty2) == "BufWriter" {
+                    let ok = ir_ty_unit(&mut *irt);
+                    let err = ir_ty_string(&mut *irt);
+                    return ir_ty_result(&mut *irt, ok, err);
+                }
+            }
             return ir_ty_unit(&mut *irt);
         }
         if mname == "into_raw" {
@@ -6747,6 +6848,55 @@ pub fn ir_call_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         if mname == "lines" || mname == "split" || mname == "keys" {
             let inner = ir_ty_string(&mut *irt);
             return ir_ty_vec(&mut *irt, inner);
+        }
+        if mname == "values" {
+            let bt = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, base);
+            if bt < 0 {
+                return -1;
+            }
+            let mut mt = bt;
+            if ir_ty_kind(&*irt, bt) == IR_TY_PTR {
+                mt = ir_ty_a(&*irt, bt);
+            }
+            if ir_ty_kind(&*irt, mt) == IR_TY_MAP {
+                let val = ir_ty_a(&*irt, mt);
+                return ir_ty_vec(&mut *irt, val);
+            }
+            return -1;
+        }
+        if mname == "sort" {
+            return ir_ty_unit(&mut *irt);
+        }
+        if mname == "read_line" || mname == "read_bytes" {
+            let ok = ir_ty_string(&mut *irt);
+            let err = ir_ty_string(&mut *irt);
+            return ir_ty_result(&mut *irt, ok, err);
+        }
+        if mname == "write_line" || mname == "flush" {
+            let ok = ir_ty_unit(&mut *irt);
+            let err = ir_ty_string(&mut *irt);
+            return ir_ty_result(&mut *irt, ok, err);
+        }
+        if mname == "map" || mname == "filter" {
+            let bt = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, base);
+            if bt < 0 {
+                return -1;
+            }
+            let mut vt = bt;
+            if ir_ty_kind(&*irt, bt) == IR_TY_PTR {
+                vt = ir_ty_a(&*irt, bt);
+            }
+            if ir_ty_kind(&*irt, vt) == IR_TY_VEC {
+                let elem = ir_ty_a(&*irt, vt);
+                return ir_ty_vec(&mut *irt, elem);
+            }
+            return -1;
+        }
+        if mname == "fold" {
+            if llen >= 1 {
+                return ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, p.children[lst]);
+            }
+            return -1;
         }
         if mname == "is_empty" || mname == "starts_with" || mname == "ends_with" || mname == "contains" {
             return ir_ty_bool(&mut *irt);
@@ -8014,6 +8164,24 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
     if ck == AST_EXPR_FIELD {
         let base = ast_a(&p.nodes, callee);
         let name = program_node_text(p, callee);
+        if name == "read_line" || name == "read_bytes" || name == "write_line" || name == "flush" {
+            return ir_lower_buf_method(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base, &name, lst, llen);
+        }
+        if name == "map" || name == "filter" || name == "fold" {
+            return ir_lower_adapter(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base, &name, lst, llen);
+        }
+        if name == "write" {
+            let bt0 = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, base);
+            if bt0 >= 0 {
+                let mut sty0 = bt0;
+                if ir_ty_kind(&*irt, bt0) == IR_TY_PTR {
+                    sty0 = ir_ty_a(&*irt, bt0);
+                }
+                if ir_ty_to_string(&*irt, &*irch, &*iss, sty0) == "BufWriter" {
+                    return ir_lower_buf_method(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base, &name, lst, llen);
+                }
+            }
+        }
         // v3.1.0: raw-pointer methods (see docs/design/V3.1.md §2/§4).
         if name == "is_null" || name == "offset" || name == "add" || name == "sub" || name == "read" || name == "write" || name == "read_volatile" || name == "write_volatile" {
             return ir_lower_raw_ptr_method(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base, &name, lst, llen);
@@ -8045,8 +8213,11 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         if name == "push_str" {
             return ir_lower_push_str(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base, lst, llen);
         }
-        if name == "insert" || name == "get" || name == "remove" || name == "keys" {
+        if name == "insert" || name == "get" || name == "remove" || name == "keys" || name == "values" {
             return ir_lower_map_method(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base, &name, lst, llen);
+        }
+        if name == "sort" {
+            return ir_lower_sort(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base, lst, llen);
         }
         if name == "contains" {
             return ir_lower_contains(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base, lst, llen);
@@ -8780,6 +8951,151 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         st[IR_ST_EXPR_TY] = ir_ty_unit(&mut *irt);
         return t;
     }
+    // v4.7: std::io fd APIs + std::process (mirrors Rust).
+    if name == "std::io::read_fd" || name == "std::io::write_fd" || name == "std::io::close_fd" || name == "__ferra_io_open" {
+        let mut temps: Vec<i32> = Vec::new();
+        let mut ai = 0;
+        while ai < llen {
+            let ae = p.children[lst + ai];
+            let mut at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae);
+            if st[IR_ST_ERR] == 1 {
+                return -1;
+            }
+            if ir_ty_kind(&*irt, st[IR_ST_EXPR_TY]) == IR_TY_PTR {
+                let loaded = ir_fresh_temp(&mut *st);
+                ir_emit(&mut *ins, IR_LOAD, loaded, at, -1, -1, -1);
+                at = loaded;
+            }
+            temps.push(at);
+            ai += 1;
+        }
+        let mut helper = String::from("ferra_io_read_fd");
+        if name == "std::io::write_fd" {
+            helper = String::from("ferra_io_write_fd");
+        } else if name == "std::io::close_fd" {
+            helper = String::from("ferra_io_close_fd");
+        } else if name == "__ferra_io_open" {
+            helper = String::from("ferra_io_open");
+        }
+        let t = ir_call_runtime(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &helper, &temps);
+        if name == "__ferra_io_open" {
+            st[IR_ST_EXPR_TY] = ir_ty_int(&mut *irt);
+        } else if name == "std::io::read_fd" {
+            let ok = ir_ty_string(&mut *irt);
+            let err = ir_ty_string(&mut *irt);
+            st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, ok, err);
+        } else {
+            let ok = ir_ty_unit(&mut *irt);
+            let err = ir_ty_string(&mut *irt);
+            st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, ok, err);
+        }
+        return t;
+    }
+    if name == "std::process::id" || name == "std::process::exit" {
+        let mut temps: Vec<i32> = Vec::new();
+        let mut ai = 0;
+        while ai < llen {
+            let at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, p.children[lst + ai]);
+            if st[IR_ST_ERR] == 1 {
+                return -1;
+            }
+            temps.push(at);
+            ai += 1;
+        }
+        let mut helper = String::from("ferra_process_id");
+        if name == "std::process::exit" {
+            helper = String::from("ferra_process_exit");
+        }
+        let t = ir_call_runtime(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &helper, &temps);
+        st[IR_ST_EXPR_TY] = ir_ty_int(&mut *irt);
+        return t;
+    }
+    if name == "std::process::spawn" || name == "std::process::spawn_pipe" || name == "std::process::wait" {
+        let mut temps: Vec<i32> = Vec::new();
+        let mut ai = 0;
+        while ai < llen {
+            let at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, p.children[lst + ai]);
+            if st[IR_ST_ERR] == 1 {
+                return -1;
+            }
+            temps.push(at);
+            ai += 1;
+        }
+        let mut raw = -1;
+        if name == "std::process::wait" {
+            raw = ir_call_runtime(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_process_wait", &temps);
+        } else {
+            let mut pipe_flag = 0;
+            if name == "std::process::spawn_pipe" {
+                pipe_flag = 1;
+            }
+            temps.push(ir_const_val(&mut *st, &mut *ins, pipe_flag));
+            raw = ir_call_runtime(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_process_spawn", &temps);
+        }
+        let neg1 = ir_const_val(&mut *st, &mut *ins, -1);
+        let is_err = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_BIN, is_err, IR_BIN_EQ, raw, neg1, -1);
+        let err_lab = ir_fresh_label(&mut *st);
+        let done_lab = ir_fresh_label(&mut *st);
+        let dest = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_JUMPIF, -1, err_lab, is_err, -1, -1);
+        if name == "std::process::spawn_pipe" {
+            let shift = ir_const_val(&mut *st, &mut *ins, 32);
+            let pid = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_BIN, pid, IR_BIN_SHR, raw, shift, -1);
+            let mask = ir_const_val(&mut *st, &mut *ins, 2147483647);
+            let fd0 = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_BIN, fd0, IR_BIN_BITAND, raw, mask, -1);
+            let mut payload: Vec<i32> = Vec::new();
+            payload.push(pid);
+            payload.push(fd0);
+            let pl = ir_ich_append(&mut *ich, &payload);
+            ir_ins_push(&mut *ins, IR_ENUMNEWMULTI, dest, 0, -1, -1, -1, pl, 2);
+        } else if name == "std::process::spawn" {
+            let shift = ir_const_val(&mut *st, &mut *ins, 32);
+            let pid = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_BIN, pid, IR_BIN_SHR, raw, shift, -1);
+            ir_emit(&mut *ins, IR_ENUMNEW, dest, 0, pid, -1, -1);
+        } else {
+            ir_emit(&mut *ins, IR_ENUMNEW, dest, 0, raw, -1, -1);
+        }
+        ir_emit(&mut *ins, IR_JUMP, -1, done_lab, -1, -1, -1);
+        ir_emit(&mut *ins, IR_LABEL, -1, err_lab, -1, -1, -1);
+        let mut msg_text = String::from("cannot spawn process");
+        if name == "std::process::wait" {
+            msg_text = String::from("cannot wait for process");
+        }
+        let sidx = ir_intern(&mut *strs, &msg_text);
+        let lit = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_STRCONST, lit, sidx, -1, -1, -1);
+        let msg = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_STRFROM, msg, lit, -1, -1, -1);
+        if name == "std::process::spawn_pipe" {
+            let zero = ir_const_val(&mut *st, &mut *ins, 0);
+            let mut payload: Vec<i32> = Vec::new();
+            payload.push(msg);
+            payload.push(zero);
+            let pl = ir_ich_append(&mut *ich, &payload);
+            ir_ins_push(&mut *ins, IR_ENUMNEWMULTI, dest, 1, -1, -1, -1, pl, 2);
+        } else {
+            ir_emit(&mut *ins, IR_ENUMNEW, dest, 1, msg, -1, -1);
+        }
+        ir_emit(&mut *ins, IR_LABEL, -1, done_lab, -1, -1, -1);
+        if name == "std::process::spawn_pipe" {
+            let mut elems: Vec<i32> = Vec::new();
+            elems.push(ir_ty_int(&mut *irt));
+            elems.push(ir_ty_int(&mut *irt));
+            let ok = ir_ty_tuple(&mut *irt, &mut *irch, &elems);
+            let err = ir_ty_string(&mut *irt);
+            st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, ok, err);
+        } else {
+            let ok = ir_ty_int(&mut *irt);
+            let err = ir_ty_string(&mut *irt);
+            st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, ok, err);
+        }
+        return dest;
+    }
+
     // v4.5 (§7): `std::process::run_capture(path, arg,
     // capture) -> i32` via the `ferra_process_run_capture`
     // runtime helper (Linux x86-64; other targets are
@@ -9005,6 +9321,76 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         st[IR_ST_EXPR_TY] = ir_ty_int(&mut *irt);
         return t;
     }
+    // v4.6 (docs/design/V4.6.md §1): the rest of `std::time`,
+    // lowered from `ferra_clock_nanos(kind)` exactly like the
+    // Rust compiler (kind 0 = wall, 1 = monotonic).
+    if name == "std::time::unix_now_parts" {
+        if llen != 0 {
+            ir_err(&mut *st, &mut *errs, format!("`std::time::unix_now_parts` takes 0 arguments, got {}", llen));
+            return -1;
+        }
+        let kind = ir_fresh_temp(&mut *st);
+        ir_emit_const(&mut *ins, kind, 0);
+        let total = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_clock_nanos", kind);
+        let mut elems: Vec<i32> = Vec::new();
+        elems.push(ir_ty_int(&mut *irt));
+        elems.push(ir_ty_int(&mut *irt));
+        let tuple_ty = ir_ty_tuple(&mut *irt, &mut *irch, &elems);
+        let base = ir_alloc_for_ty(&mut *st, &*irt, &*irch, tuple_ty);
+        let billion = ir_fresh_temp(&mut *st);
+        ir_emit_const(&mut *ins, billion, 1000000000);
+        ir_emit(&mut *ins, IR_BIN, base, IR_BIN_DIV, total, billion, -1);
+        ir_emit(&mut *ins, IR_BIN, base + 1, IR_BIN_MOD, total, billion, -1);
+        st[IR_ST_EXPR_TY] = tuple_ty;
+        return base;
+    }
+    if name == "std::time::unix_now_millis" || name == "std::time::monotonic_nanos" {
+        if llen != 0 {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes 0 arguments, got {}", name, llen));
+            return -1;
+        }
+        let kind = ir_fresh_temp(&mut *st);
+        if name == "std::time::monotonic_nanos" {
+            ir_emit_const(&mut *ins, kind, 1);
+        } else {
+            ir_emit_const(&mut *ins, kind, 0);
+        }
+        let total = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_clock_nanos", kind);
+        st[IR_ST_EXPR_TY] = ir_ty_int(&mut *irt);
+        if name == "std::time::monotonic_nanos" {
+            return total;
+        }
+        let million = ir_fresh_temp(&mut *st);
+        ir_emit_const(&mut *ins, million, 1000000);
+        let dest = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_BIN, dest, IR_BIN_DIV, total, million, -1);
+        return dest;
+    }
+    if name == "std::time::elapsed_nanos" || name == "std::time::elapsed_millis" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes 1 argument, got {}", name, llen));
+            return -1;
+        }
+        let a0 = p.children[lst + 0];
+        let start = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, a0);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let kind = ir_fresh_temp(&mut *st);
+        ir_emit_const(&mut *ins, kind, 1);
+        let now = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_clock_nanos", kind);
+        let diff = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_BIN, diff, IR_BIN_SUB, now, start, -1);
+        st[IR_ST_EXPR_TY] = ir_ty_int(&mut *irt);
+        if name == "std::time::elapsed_nanos" {
+            return diff;
+        }
+        let million = ir_fresh_temp(&mut *st);
+        ir_emit_const(&mut *ins, million, 1000000);
+        let dest = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_BIN, dest, IR_BIN_DIV, diff, million, -1);
+        return dest;
+    }
     // B0b: `std::fs::set_executable(path)` takes ONE argument
     // (unlike `write` / `write_bytes`, which take two) and
     // calls the `ferra_set_executable` helper (chmod 0o755),
@@ -9152,7 +9538,7 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, ir_ty126, ir_ty127);
         return t;
     }
-    if name == "std::fs::write" || name == "std::fs::write_bytes" {
+    if name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::fs::append" || name == "std::fs::append_bytes" {
         if llen != 2 {
             ir_err(&mut *st, &mut *errs, format!("`{}` takes 2 arguments, got {}", name, llen));
             return -1;
@@ -9168,8 +9554,12 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
             return -1;
         }
         let bty = st[IR_ST_EXPR_TY];
-        let rt = "ferra_write_to_string";
-        if name == "std::fs::write_bytes" {
+        // v4.6: append variants call the append helpers.
+        let mut rt = "ferra_write_to_string";
+        if name == "std::fs::append" {
+            rt = "ferra_append_to_string";
+        }
+        if name == "std::fs::write_bytes" || name == "std::fs::append_bytes" {
             // `ferra_write_bytes` takes (path, data, len): the
             // data pointer and length must be extracted from
             // the bytes argument (Rust `lower_call`). The Ferra
@@ -9193,10 +9583,14 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
                 ir_emit(&mut *ins, IR_SLICELEN, len, t1, -1, -1, -1);
             } else {
                 let bs = ir_ty_to_string(&*irt, &*irch, &*iss, bty);
-                ir_err(&mut *st, &mut *errs, format!("`std::fs::write_bytes` expects `Vec<u8>` or `&[u8]`, found `{}`", bs));
+                ir_err(&mut *st, &mut *errs, format!("`{}` expects `Vec<u8>` or `&[u8]`, found `{}`", name, bs));
                 return -1;
             }
-            let t = ir_call_runtime_3(&mut *st, &mut *ins, &mut *ich, &mut *cnames, "ferra_write_bytes", t0, data, len);
+            let mut brt = "ferra_write_bytes";
+            if name == "std::fs::append_bytes" {
+                brt = "ferra_append_bytes";
+            }
+            let t = ir_call_runtime_3(&mut *st, &mut *ins, &mut *ich, &mut *cnames, brt, t0, data, len);
             let ir_ty111 = ir_ty_unit(&mut *irt);
             let ir_ty112 = ir_ty_string(&mut *irt);
             st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, ir_ty111, ir_ty112);
@@ -10128,7 +10522,7 @@ pub fn ir_lower_match_enum(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, e
                 // element after the tag (`EnumNewMulti`
                 // layout); load each element out of the box
                 // into the tuple temp.
-                if ir_ty_kind(&*irt, pty) == IR_TY_TUPLE {
+                if ir_ty_kind(&*irt, pty) == IR_TY_TUPLE || ir_ty_kind(&*irt, pty) == IR_TY_STRUCT {
                     let payload = ir_alloc_for_ty(&mut *st, &*irt, &*irch, pty);
                     let n = ir_ty_slot_count(&*irt, &*irch, pty);
                     let mut s = 0;
@@ -10706,7 +11100,7 @@ pub fn ir_lower_some_ok_err(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, 
     // (`EnumNewMulti`, one slot per element after the tag) —
     // the same layout the `recv_from` builtin returns. A
     // single-slot payload keeps the `EnumNew` form.
-    if pk == IR_TY_TUPLE {
+    if pk == IR_TY_TUPLE || pk == IR_TY_STRUCT {
         let n = ir_ty_slot_count(&*irt, &*irch, aty);
         let mut flat: Vec<i32> = Vec::new();
         let mut s = 0;
@@ -11573,6 +11967,45 @@ pub fn ir_lower_map_method(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, e
         st[IR_ST_EXPR_TY] = ir_ty_vec(&mut *irt, ir_ty108);
         return dest;
     }
+    // v4.7 (DOGFOOD 4): `HashMap::values()` (mirrors Rust).
+    if name == "values" {
+        if llen != 0 {
+            ir_err(&mut *st, &mut *errs, format!("`values` takes 0 arguments, got {}", llen));
+            return -1;
+        }
+        let dest = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_VECNEW, dest, -1, -1, -1, -1);
+        let vals = ir_map_load(&mut *st, &mut *ins, map, IR_MAP_VALS_OFF);
+        let live = ir_map_load(&mut *st, &mut *ins, map, IR_MAP_LIVE_OFF);
+        let n = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_VECLEN, n, vals, -1, -1, -1);
+        let one = ir_const_val(&mut *st, &mut *ins, 1);
+        let i = ir_const_val(&mut *st, &mut *ins, 0);
+        let top = ir_fresh_label(&mut *st);
+        let done = ir_fresh_label(&mut *st);
+        let next = ir_fresh_label(&mut *st);
+        ir_emit(&mut *ins, IR_LABEL, -1, top, -1, -1, -1);
+        let cond = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_BIN, cond, IR_BIN_LT, i, n, -1);
+        ir_emit(&mut *ins, IR_JUMPIFNOT, -1, done, cond, -1, -1);
+        let is_live = ir_map_vec_load(&mut *st, &mut *ins, live, i);
+        ir_emit(&mut *ins, IR_JUMPIFNOT, -1, next, is_live, -1, -1);
+        let v = ir_map_vec_load(&mut *st, &mut *ins, vals, i);
+        let mut elem = v;
+        if ir_ty_kind(&*irt, val_ty) == IR_TY_STRING {
+            elem = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_STRFROM, elem, v, -1, -1, -1);
+        }
+        ir_emit(&mut *ins, IR_VECPUSH, -1, dest, elem, -1, -1);
+        ir_emit(&mut *ins, IR_LABEL, -1, next, -1, -1, -1);
+        let i_next = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_BIN, i_next, IR_BIN_ADD, i, one, -1);
+        ir_emit_copy(&mut *ins, i, i_next);
+        ir_emit(&mut *ins, IR_JUMP, -1, top, -1, -1, -1);
+        ir_emit(&mut *ins, IR_LABEL, -1, done, -1, -1, -1);
+        st[IR_ST_EXPR_TY] = ir_ty_vec(&mut *irt, val_ty);
+        return dest;
+    }
     ir_err(&mut *st, &mut *errs, format!("no method `{}` for `HashMap` in codegen v0.1", name));
     return -1;
 }
@@ -12356,4 +12789,294 @@ pub fn ir_lower_freestanding(p: &Program, info: &ProgramInfo, freestanding: i32)
     }
     let prog_out = ir_program_new(fnames, fmeta, fch, fstrs, ins, ich, cnames, irt, irch, iss, strs, asm_strs, dyn_vt_traits, dyn_vt_mangles, dyn_vt_kinds, dyn_vt_fns, dyn_vt_fns_meta);
     return ir_lower_result_new(true, String::from(""), String::from(""), 0, 0, prog_out);
+}
+
+// v4.7: `v.sort()` — call the prelude merge sort with
+// `&mut Vec<T>` (mirrors src/ir.rs). The header never
+// moves; a temporary Vec is dropped after sorting.
+pub fn ir_lower_sort(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, base: i32, lst: i32, llen: i32) -> i32 {
+    if llen != 0 {
+        ir_err(&mut *st, &mut *errs, format!("`sort` takes 0 arguments, got {}", llen));
+        return -1;
+    }
+    let bt = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base);
+    if st[IR_ST_ERR] == 1 {
+        return -1;
+    }
+    let bty = st[IR_ST_EXPR_TY];
+    let bk = ir_ty_kind(&*irt, bty);
+    let mut vec_ty = bty;
+    if bk == IR_TY_PTR {
+        vec_ty = ir_ty_a(&*irt, bty);
+    }
+    if ir_ty_kind(&*irt, vec_ty) != IR_TY_VEC {
+        let bs = ir_ty_to_string(&*irt, &*irch, &*iss, bty);
+        ir_err(&mut *st, &mut *errs, format!("type `{}` has no method `sort()` in codegen v0.1", bs));
+        return -1;
+    }
+    let elem = ir_ty_a(&*irt, vec_ty);
+    let ek = ir_ty_kind(&*irt, elem);
+    let mut helper = String::from("");
+    if ek == IR_TY_INT {
+        helper = String::from("__ferra_sort_i32");
+    } else if ek == IR_TY_FLOAT {
+        helper = String::from("__ferra_sort_f64");
+    } else if ek == IR_TY_STRING {
+        helper = String::from("__ferra_sort_string");
+    } else if ek == IR_TY_BOOL {
+        helper = String::from("__ferra_sort_bool");
+    } else {
+        ir_err(&mut *st, &mut *errs, format!("`sort()` is not supported for this element type"));
+        return -1;
+    }
+    let base_kind = ast_kind(&p.nodes, base);
+    let mut addr = bt;
+    let mut holder = -1;
+    if base_kind == AST_EXPR_IDENT {
+        let vname = program_node_text(p, base);
+        let vi = ir_var_lookup(&*vars, &*vnames, &vname);
+        if vi >= 0 && ir_ty_kind(&*irt, ir_var_ty(&*vars, vi)) == IR_TY_VEC {
+            addr = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_ADDROF, addr, ir_var_temp(&*vars, vi), -1, -1, -1);
+        }
+    } else if base_kind == AST_EXPR_FIELD {
+        let inner = ast_a(&p.nodes, base);
+        let fname = program_node_text(p, base);
+        ir_field_loc(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, inner, &fname);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        if st[IR_ST_FL_KIND] == 1 {
+            let off_t = ir_const_val(&mut *st, &mut *ins, st[IR_ST_FL_OFF]);
+            addr = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_BIN, addr, IR_BIN_ADD, st[IR_ST_FL_TEMP], off_t, -1);
+        } else {
+            addr = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_ADDROF, addr, st[IR_ST_FL_TEMP], -1, -1, -1);
+        }
+    } else if base_kind == AST_EXPR_UNARY && ast_i0(&p.nodes, base) == AST_UN_DEREF {
+        let inner = ast_a(&p.nodes, base);
+        let pt = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, inner);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        if ir_ty_kind(&*irt, st[IR_ST_EXPR_TY]) == IR_TY_GUARD {
+            let off_t = ir_const_val(&mut *st, &mut *ins, 8);
+            addr = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_BIN, addr, IR_BIN_SUB, pt, off_t, -1);
+        } else {
+            addr = pt;
+        }
+    } else {
+        holder = ir_fresh_temp(&mut *st);
+        ir_emit_copy(&mut *ins, holder, bt);
+        addr = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_ADDROF, addr, holder, -1, -1, -1);
+        if base_kind == AST_EXPR_INDEX {
+            holder = -1;
+        }
+    }
+    let _unused = ir_call_runtime_1(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &helper, addr);
+    if holder >= 0 {
+        ir_emit_drop_value(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, holder, bty);
+    }
+    let t = ir_fresh_temp(&mut *st);
+    ir_emit_const(&mut *ins, t, 0);
+    st[IR_ST_EXPR_TY] = ir_ty_unit(&mut *irt);
+    return t;
+}
+
+// v4.7: BufReader/BufWriter methods (mirrors Rust ir.rs).
+pub fn ir_lower_buf_method(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, base: i32, name: &str, lst: i32, llen: i32) -> i32 {
+    let bt = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base);
+    if st[IR_ST_ERR] == 1 {
+        return -1;
+    }
+    let bty = st[IR_ST_EXPR_TY];
+    let mut sty2 = bty;
+    if ir_ty_kind(&*irt, bty) == IR_TY_PTR {
+        sty2 = ir_ty_a(&*irt, bty);
+    }
+    let recv = ir_ty_to_string(&*irt, &*irch, &*iss, sty2);
+    let mut helper = String::from("");
+    if recv == "BufReader" && name == "read_line" {
+        helper = String::from("__ferra_buf_read_line");
+    } else if recv == "BufReader" && name == "read_bytes" {
+        helper = String::from("__ferra_buf_read_bytes");
+    } else if recv == "BufWriter" && name == "write" {
+        helper = String::from("__ferra_buf_write");
+    } else if recv == "BufWriter" && name == "write_line" {
+        helper = String::from("__ferra_buf_write_line");
+    } else if recv == "BufWriter" && name == "flush" {
+        helper = String::from("__ferra_buf_flush");
+    } else {
+        ir_err(&mut *st, &mut *errs, format!("type `{}` has no method `{}()` in codegen", recv, name));
+        return -1;
+    }
+    let base_kind = ast_kind(&p.nodes, base);
+    let mut addr = bt;
+    if base_kind == AST_EXPR_IDENT {
+        let vname = program_node_text(p, base);
+        let vi = ir_var_lookup(&*vars, &*vnames, &vname);
+        if vi >= 0 && ir_ty_kind(&*irt, ir_var_ty(&*vars, vi)) == IR_TY_STRUCT {
+            addr = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_ADDROF, addr, ir_var_temp(&*vars, vi), -1, -1, -1);
+        }
+    } else if base_kind == AST_EXPR_FIELD {
+        let inner = ast_a(&p.nodes, base);
+        let fname = program_node_text(p, base);
+        ir_field_loc(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, inner, &fname);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        if st[IR_ST_FL_KIND] == 1 {
+            let off_t = ir_const_val(&mut *st, &mut *ins, st[IR_ST_FL_OFF]);
+            addr = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_BIN, addr, IR_BIN_ADD, st[IR_ST_FL_TEMP], off_t, -1);
+        } else {
+            addr = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_ADDROF, addr, st[IR_ST_FL_TEMP], -1, -1, -1);
+        }
+    } else if base_kind == AST_EXPR_UNARY && ast_i0(&p.nodes, base) == AST_UN_DEREF {
+        let inner = ast_a(&p.nodes, base);
+        addr = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, inner);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+    }
+    let mut args: Vec<i32> = Vec::new();
+    args.push(addr);
+    let mut ai = 0;
+    while ai < llen {
+        let ae = p.children[lst + ai];
+        let at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, ae);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        args.push(at);
+        ai += 1;
+    }
+    let t = ir_call_runtime(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &helper, &args);
+    let mut ok_ty = ir_ty_unit(&mut *irt);
+    if recv == "BufReader" {
+        ok_ty = ir_ty_string(&mut *irt);
+    }
+    let err_ty = ir_ty_string(&mut *irt);
+    st[IR_ST_EXPR_TY] = ir_ty_result(&mut *irt, ok_ty, err_ty);
+    return t;
+}
+
+// v4.7: iterator adapters map/filter/fold (mirrors Rust).
+pub fn ir_lower_adapter(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, base: i32, name: &str, lst: i32, llen: i32) -> i32 {
+    let bt = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base);
+    if st[IR_ST_ERR] == 1 {
+        return -1;
+    }
+    let bty = st[IR_ST_EXPR_TY];
+    let mut vec = bt;
+    let mut vec_ty = bty;
+    if ir_ty_kind(&*irt, bty) == IR_TY_PTR {
+        vec_ty = ir_ty_a(&*irt, bty);
+        vec = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_LOAD, vec, bt, -1, -1, -1);
+    }
+    if ir_ty_kind(&*irt, vec_ty) != IR_TY_VEC {
+        let bs = ir_ty_to_string(&*irt, &*irch, &*iss, bty);
+        ir_err(&mut *st, &mut *errs, format!("type `{}` has no method `{}()` in codegen", bs, name));
+        return -1;
+    }
+    let elem = ir_ty_a(&*irt, vec_ty);
+    let mut acc = -1;
+    let mut acc_ty = -1;
+    let mut farg = -1;
+    if name == "fold" {
+        if llen != 2 {
+            ir_err(&mut *st, &mut *errs, "`fold()` takes 2 arguments".to_string());
+            return -1;
+        }
+        acc = ir_lower_expr_move(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, p.children[lst]);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        acc_ty = st[IR_ST_EXPR_TY];
+        farg = p.children[lst + 1];
+    } else {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, format!("`{}()` takes 1 argument", name));
+            return -1;
+        }
+        farg = p.children[lst];
+    }
+    if ast_kind(&p.nodes, farg) != AST_EXPR_IDENT {
+        ir_err(&mut *st, &mut *errs, format!("`{}()` expects a bare function name", name));
+        return -1;
+    }
+    let fname = program_node_text(p, farg);
+    let fi = ir_fn_lookup(&*fnames, &fname);
+    if fi < 0 {
+        ir_err(&mut *st, &mut *errs, format!("`{}()` function `{}` not found", name, fname));
+        return -1;
+    }
+    let ret_ty = ir_fn_ret_ty(&*fmeta, fi);
+    let n = ir_fresh_temp(&mut *st);
+    ir_emit(&mut *ins, IR_VECLEN, n, vec, -1, -1, -1);
+    let one = ir_const_val(&mut *st, &mut *ins, 1);
+    let i = ir_const_val(&mut *st, &mut *ins, 0);
+    let top = ir_fresh_label(&mut *st);
+    let done = ir_fresh_label(&mut *st);
+    let next = ir_fresh_label(&mut *st);
+    let dest = ir_fresh_temp(&mut *st);
+    if name != "fold" {
+        ir_emit(&mut *ins, IR_VECNEW, dest, -1, -1, -1, -1);
+    }
+    ir_emit(&mut *ins, IR_LABEL, -1, top, -1, -1, -1);
+    let cond = ir_fresh_temp(&mut *st);
+    ir_emit(&mut *ins, IR_BIN, cond, IR_BIN_LT, i, n, -1);
+    ir_emit(&mut *ins, IR_JUMPIFNOT, -1, done, cond, -1, -1);
+    let raw = ir_map_vec_load(&mut *st, &mut *ins, vec, i);
+    let mut elem_arg = raw;
+    if ir_ty_kind(&*irt, elem) == IR_TY_STRING {
+        elem_arg = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_STRFROM, elem_arg, raw, -1, -1, -1);
+    }
+    if name == "map" {
+        let mut args: Vec<i32> = Vec::new();
+        args.push(elem_arg);
+        let mapped = ir_call_runtime(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &fname, &args);
+        ir_emit(&mut *ins, IR_VECPUSH, -1, dest, mapped, -1, -1);
+    } else if name == "filter" {
+        let mut args: Vec<i32> = Vec::new();
+        args.push(elem_arg);
+        let keep = ir_call_runtime(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &fname, &args);
+        ir_emit(&mut *ins, IR_JUMPIFNOT, -1, next, keep, -1, -1);
+        let raw2 = ir_map_vec_load(&mut *st, &mut *ins, vec, i);
+        let mut pushed = raw2;
+        if ir_ty_kind(&*irt, elem) == IR_TY_STRING {
+            pushed = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_STRFROM, pushed, raw2, -1, -1, -1);
+        }
+        ir_emit(&mut *ins, IR_VECPUSH, -1, dest, pushed, -1, -1);
+    } else {
+        let mut args: Vec<i32> = Vec::new();
+        args.push(acc);
+        args.push(elem_arg);
+        let new_acc = ir_call_runtime(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &fname, &args);
+        ir_emit_copy(&mut *ins, acc, new_acc);
+    }
+    ir_emit(&mut *ins, IR_LABEL, -1, next, -1, -1, -1);
+    let i_next = ir_fresh_temp(&mut *st);
+    ir_emit(&mut *ins, IR_BIN, i_next, IR_BIN_ADD, i, one, -1);
+    ir_emit_copy(&mut *ins, i, i_next);
+    ir_emit(&mut *ins, IR_JUMP, -1, top, -1, -1, -1);
+    ir_emit(&mut *ins, IR_LABEL, -1, done, -1, -1, -1);
+    if name == "fold" {
+        st[IR_ST_EXPR_TY] = acc_ty;
+        return acc;
+    }
+    let mut out_elem = elem;
+    if name == "map" {
+        out_elem = ret_ty;
+    }
+    st[IR_ST_EXPR_TY] = ir_ty_vec(&mut *irt, out_elem);
+    return dest;
 }

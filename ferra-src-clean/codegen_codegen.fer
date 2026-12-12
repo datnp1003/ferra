@@ -276,6 +276,25 @@ pub fn codegen_build_rodata(prog: &IrProgram, strs: &Vec<String>, rodata: &mut V
     codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l10);
     let idx10 = data_off.len() - 1;
     data_off[idx10] = data_off[idx10] - e10.len();
+    // v4.7: std::io fd Err payloads.
+    let e14 = "cannot read fd".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e14);
+    let l14 = format!(".Lferra_io_read_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l14);
+    let idx14 = data_off.len() - 1;
+    data_off[idx14] = data_off[idx14] - e14.len();
+    let e15 = "cannot write fd".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e15);
+    let l15 = format!(".Lferra_io_write_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l15);
+    let idx15 = data_off.len() - 1;
+    data_off[idx15] = data_off[idx15] - e15.len();
+    let e16 = "cannot close fd".to_string();
+    codegen_rodata_lenpref(&mut *rodata, &e16);
+    let l16 = format!(".Lferra_io_close_err");
+    codegen_data_add(&mut *data_names, &mut *data_off, &*rodata, &l16);
+    let idx16 = data_off.len() - 1;
+    data_off[idx16] = data_off[idx16] - e16.len();
     // v3.2 (B4): the `Err` payloads of the socket builtins
     // and of `String::from_utf8` — length-prefixed, read
     // through `ferra_string_from` (see `emit_net_err`).
@@ -1443,6 +1462,13 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
         codegen_emit_dyn_vtables_init(prog, &mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so);
     }
     codegen_build_rodata(prog, &strs, &mut rodata, &mut data_names, &mut data_off);
+    // Align `.rodata` to 16 bytes (mirrors the Rust emitter):
+    // its tail holds the writable quads including
+    // `ferra_alloc_lock`, and an unaligned lock word crossing
+    // a cache line makes every allocator `xchg` a split lock.
+    while code.len() % 16 != 0 {
+        code.push(204);
+    }
     let text_vaddr = X86_BASE + X86_TEXT_OFF;
     let data_vaddr = text_vaddr + code.len();
     let bad = x86_patch_fixups(&mut code, &fp, &fk, &fnm, &ff, &fl, &sn, &so, &labf, &labi, &labo, &ln, &lo, &data_names, &data_off, text_vaddr, data_vaddr);

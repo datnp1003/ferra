@@ -1,7 +1,7 @@
 # Ferra — Project Plan
 
 Living plan for the Ferra programming language. All docs in English.
-Updated: 2026-12-11. Current version: **4.5.0** (SPEC v4.5.0).
+Updated: 2026-12-11. Current version: **4.7.0** (SPEC v4.7.0; prepared locally, not yet pushed/tagged/released; latest published v4.5.0).
 v3.1.0 was released 2026-12-10 (freestanding mode, raw pointers,
 inline asm, `volatile`); v3.2.0 adds concurrency complete
 (atomics, `sleep`/`yield_now`, scoped threads, channel
@@ -18,6 +18,18 @@ simplified borrow checker, no null, no raw pointers in safe code.
 Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
 ## Verified state (2026-12-11)
+
+- **v4.7.0 `std::time` + `std::fs` append implemented in both
+  compilers + verified locally (2026-12-11, not yet
+  pushed/tagged/released):** `unix_now_parts`/`unix_now_millis`/
+  `monotonic_nanos`/`elapsed_nanos`/`elapsed_millis` beside the
+  v4.2 `unix_now` (Linux + macOS x86-64; compile error on
+  Windows/macOS ARM64/freestanding), `append`/`append_bytes`
+  on every hosted target; `packages/datetime` off `/proc`
+  (38/38), `packages/log` on real append (16/16). Design:
+  `docs/design/V4.6.md`; port: `docs/self-hosting/PORT-V4.6.md`;
+  numbers: `docs/releases/RELEASE-v4.7.0.md`. Based on GitHub
+  `7ebc58a5` (synced as `cacbf8c`).
 
 - **v4.5.0 unit tests implemented in both compilers + verified
   locally (2026-12-11, not yet pushed/tagged/released):**

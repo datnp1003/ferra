@@ -39,7 +39,7 @@ Both tools build and run identically under the Rust compiler
 `clean-stage3`. `cargo test` stays at 175/175, `fib` = 55,
 `wc` = 4 13 75.
 
-## 1. (High) Borrow checker: a move in one branch is treated as a move on all paths
+## 1. (High) Borrow checker: a move in one branch is treated as a move on all paths — FIXED (v1.1; regression fixture v4.7)
 
 **Hit in:** `examples/wordfreq.fer`, `count_word` (and the same
 pattern in the scan loop).
@@ -86,7 +86,13 @@ Only one branch ever executes, so the `else` use is safe — but the
 checker rejects it. It does not join move-states per branch; a move
 anywhere after a point poisons every later use on every path.
 
-**Workaround used:** restructure so the move happens exactly once,
+**Fixed:** flow-sensitive move analysis landed in v1.1 (SPEC
+changelog); verified again in v4.7 in both compilers — the
+minimal repro and the `count_word` shape compile and run, and
+use-after-merge on a path where the value did move still
+errors. Regression fixture: `tests/branch_move.fer`.
+
+**Workaround used (at the time):** restructure so the move happens exactly once,
 unconditionally, after the branch, and compute everything else with
 borrows first:
 
@@ -177,7 +183,7 @@ word character-by-character. A `to_lowercase()` / `to_uppercase()`
 case-insensitive `contains` would delete ~30 lines from `grep` and
 the per-character loop from `wordfreq`.
 
-## 4. (Medium) No `HashMap` iteration
+## 4. (Medium) No `HashMap` iteration — fixed v1.1 (`keys()`) + v4.7 (`values()`)
 
 **Hit in:** `examples/wordfreq.fer` — the whole output stage.
 
@@ -441,7 +447,7 @@ this port. (The one known v2.0 limitation that did *not* bite
 here: cross-package inherent methods on builtin targets are
 not callable — `wc` uses free functions, so it never met it.)
 
-## 15. (High) Pushing to a Vec field of a struct does not persist (v4.3 GUI toolkit, 2026-12-11)
+## 15. (High) Pushing to a Vec field of a struct does not persist (v4.3 GUI toolkit, 2026-12-11) — FIXED (v4.7)
 
 Hit writing `packages/ui` (the v4.3 GUI toolkit arena). Direct
 push to a struct's Vec field loses the header update, owned or
@@ -462,6 +468,12 @@ persists correctly:
 fn push_col(v: &mut Vec<i32>, x: i32) { v.push(x); }
 push_col(&mut s.v, 3); // persists
 ```
+
+**Fixed in v4.7** (both compilers): `Vec::push` lowering now
+writes the possibly-moved Vec header back to field/index/deref
+places. Regression fixture: `tests/field_vec_push.fer`. The
+workarounds below are no longer needed (left in place; removing
+them is optional cleanup).
 
 This is why `packages/json` builds its arena columns as locals
 and only assigns them into the struct wholesale at the end. The

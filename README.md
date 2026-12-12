@@ -4,7 +4,7 @@
 
 **A memory-safe systems language that compiles straight to native machine code.**
 
-![version](https://img.shields.io/badge/version-4.5.0-orange)
+![version](https://img.shields.io/badge/version-4.7.0-orange)
 ![targets](https://img.shields.io/badge/targets-x86--64%20%7C%20ARM64-blue)
 ![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![self-hosted](https://img.shields.io/badge/self--hosted-yes-success)
@@ -69,7 +69,7 @@ Project status and roadmap: [`.agents/plan.md`](.agents/plan.md).
 curl -fsSL -o install.sh \
   https://raw.githubusercontent.com/datnp1003/ferra/main/tooling/install.sh
 sh install.sh                     # latest release → ~/.local/bin
-sh install.sh --version v4.5.0    # a specific release
+sh install.sh --version v4.7.0    # a specific release
 ```
 
 The installer verifies the SHA-256 checksum. The release binary is a
@@ -85,7 +85,7 @@ Requires a stable Rust toolchain.
 git clone https://github.com/datnp1003/ferra
 cd ferra
 cargo build --release
-./target/release/ferra --version  # ferra 4.5.0
+./target/release/ferra --version  # ferra 4.7.0
 ```
 
 ## Quick start
@@ -178,7 +178,7 @@ display-server protocol: [`docs/design/V4.3.md`](docs/design/V4.3.md).
 | Low level | `unsafe`, raw pointers (`*const T`/`*mut T`), `asm!`, `volatile`, freestanding mode (v3.1.0) |
 | Crypto | `packages/crypto/`: SHA-2/SHA-3/SHAKE, HMAC/HKDF, AES-GCM, ChaCha20-Poly1305, X25519, P-256/P-384/P-521, RSA, ML-KEM-768, ML-DSA-65, hybrid X25519+ML-KEM combiner (v4.4.0); TLS 1.3 client and server in `packages/tls/`, interop-tested against `curl` and OpenSSL (hybrid negotiation not yet) |
 | GUI | `packages/ui/`: software framebuffer, PNG decoding, themes, widgets, layout, desktop shell; FerOS/QEMU presentation not yet available |
-| Modules and std | `mod`/`pub`, `std::env::args`, `std::fs` (read, write, directories) |
+| Modules and std | `mod`/`pub`, `std::env::args`, `std::fs` (read, write, append, directories), `std::time` (wall clock with nanoseconds, monotonic clock; Linux/macOS x86-64) (v4.7.0) |
 | Packages | `ferra.toml` manifests, path/registry/git dependencies, workspaces, `ferra.lock`, incremental builds, `[features]` with optional dependencies (`dep:<name>`) and `#[cfg(feature = "...")]` gating (v4.3.1) |
 | Testing | `#[test]` functions, `assert!`/`assert_eq!`, `ferra test` with filters and per-test process isolation (v4.5.0) |
 

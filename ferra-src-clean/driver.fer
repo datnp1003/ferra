@@ -144,11 +144,11 @@ mod fmt_fmt;
 // ---------- help / version ----------
 
 pub fn driver_version() -> String {
-    return String::from("ferra 4.5.0");
+    return String::from("ferra 4.7.0");
 }
 
 pub fn driver_help() -> String {
-    let mut s = String::from("Ferra 4.5.0 — a memory-safe language that compiles straight to machine code\n");
+    let mut s = String::from("Ferra 4.7.0 — a memory-safe language that compiles straight to machine code\n");
     s.push_str("\n");
     s.push_str("USAGE:\n");
     s.push_str("    ferra build <file.fer> [--dump-ir] [--dump-ast] [--output <path>]\n");
@@ -446,7 +446,7 @@ pub fn driver_dump_tokens(file: String, content: String) -> i32 {
 // requirements against (docs/design/V2.0.md §7): the driver version
 // without the `ferra ` prefix.
 pub fn driver_compiler_version() -> String {
-    return String::from("4.5.0");
+    return String::from("4.7.0");
 }
 
 // The process working directory, or "" when it cannot be

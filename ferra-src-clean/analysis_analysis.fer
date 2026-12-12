@@ -3944,6 +3944,27 @@ fn analysis_assoc_fn_detail(path: &str) -> String {
     if path == "std::time::unix_now" {
         return String::from("fn std::time::unix_now() -> i64");
     }
+    if path == "std::time::unix_now_parts" {
+        return String::from("fn std::time::unix_now_parts() -> (i64, i32)");
+    }
+    if path == "std::time::unix_now_millis" {
+        return String::from("fn std::time::unix_now_millis() -> i64");
+    }
+    if path == "std::time::monotonic_nanos" {
+        return String::from("fn std::time::monotonic_nanos() -> i64");
+    }
+    if path == "std::time::elapsed_nanos" {
+        return String::from("fn std::time::elapsed_nanos(start: i64) -> i64");
+    }
+    if path == "std::time::elapsed_millis" {
+        return String::from("fn std::time::elapsed_millis(start: i64) -> i64");
+    }
+    if path == "std::fs::append" {
+        return String::from("fn std::fs::append(path: &str, content: &str) -> Result<(), String>");
+    }
+    if path == "std::fs::append_bytes" {
+        return String::from("fn std::fs::append_bytes(path: &str, bytes: Vec<u8>) -> Result<(), String>");
+    }
     return String::from("");
 }
 
