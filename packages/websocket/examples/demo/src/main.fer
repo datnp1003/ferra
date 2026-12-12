@@ -1,0 +1,1 @@
+fn main() { println!("{}", websocket::accept_key("dGhlIHNhbXBsZSBub25jZQ==")); }

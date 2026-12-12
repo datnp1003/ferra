@@ -926,6 +926,10 @@ impl Emitter {
                 ".Lferra_stdin_size_err",
                 b"invalid read size".as_slice(),
             ),
+            // v4.7: std::io fd Err payloads.
+            (".Lferra_io_read_err", b"cannot read fd".as_slice()),
+            (".Lferra_io_write_err", b"cannot write fd".as_slice()),
+            (".Lferra_io_close_err", b"cannot close fd".as_slice()),
             // `std::net` (docs/design/NET.md §1.4): the `Err` payloads of the
             // socket builtins, length-prefixed like the interned
             // strings (read through `ferra_string_from`).
@@ -1051,6 +1055,16 @@ impl Emitter {
                 rdata_rva,
                 idata_rva,
             ));
+        }
+        // Align `.rodata` to 16 bytes: its tail holds the
+        // writable quads (`ferra_argc`, arena pointers,
+        // `ferra_alloc_lock`), and an unaligned allocator lock
+        // word can cross a cache line, turning every `xchg`
+        // into a split lock (~15x slower allocation-heavy
+        // programs; found via the v4.6 TLS timeouts). The pad
+        // sits after the runtime, never executed.
+        while self.code.len() % 16 != 0 {
+            self.b(0xCC);
         }
         let text_vaddr = BASE + TEXT_OFF;
         let data_vaddr = text_vaddr + self.code.len() as u64;
@@ -3067,8 +3081,11 @@ impl Emitter {
         self.emit_str_contains();
         self.emit_str_find();
         self.emit_path_to_cstr();
-        self.emit_write_to_string();
-        self.emit_write_bytes();
+        self.emit_write_to_string(false);
+        self.emit_write_bytes(false);
+        // v4.6: `std::fs::append` / `append_bytes`.
+        self.emit_write_to_string(true);
+        self.emit_write_bytes(true);
         self.emit_set_executable();
         self.emit_args();
         self.emit_read_to_string();
@@ -3076,6 +3093,8 @@ impl Emitter {
         // and `std::time::unix_now`.
         self.emit_read_bytes();
         self.emit_unix_now();
+        // v4.6: `ferra_clock_nanos` for the rest of `std::time`.
+        self.emit_clock_nanos();
         // v4.2: `std::fs::read_up_to` (at most `n` bytes;
         // docs/design/V4.2.md §4.7 `crypto::random_bytes`).
         self.emit_read_up_to();
@@ -3090,6 +3109,15 @@ impl Emitter {
         // LSP port (P0): the two new stdin std functions.
         self.emit_read_stdin_line();
         self.emit_read_stdin_bytes();
+        // v4.7: std::io fd helpers + std::process spawn/wait.
+        self.emit_io_read_fd();
+        self.emit_io_write_fd();
+        self.emit_io_close_fd();
+        self.emit_io_open();
+        self.emit_process_spawn();
+        self.emit_process_wait();
+        self.emit_process_id();
+        self.emit_process_exit();
         // v4.5 (docs/design/V4.5.md §7): process capture.
         self.emit_process_run_capture();
         // v1.2: threads and mutexes (see docs/design/V1.2.md §3–§4).
@@ -8755,8 +8783,19 @@ impl Emitter {
     /// String>` box), via `CreateFileA` / `WriteFile` /
     /// `CloseHandle`. Frame slots (from %rbp): -8 handle, -16
     /// pathbuf, -24 content, -32 len, -40 written, -48 written_count.
-    fn emit_write_to_string_windows(&mut self) {
-        self.sym("ferra_write_to_string");
+    fn emit_write_to_string_windows(&mut self, append: bool) {
+        // v4.6: `append` emits `ferra_append_to_string` instead
+        // (FILE_APPEND_DATA + OPEN_ALWAYS; labels was_*).
+        let (l_loop, l_done, l_open, l_write) = if append {
+            ("was_loop", "was_done", "was_open_err", "was_write_err")
+        } else {
+            ("wws_loop", "wws_done", "wws_open_err", "wws_write_err")
+        };
+        self.sym(if append {
+            "ferra_append_to_string"
+        } else {
+            "ferra_write_to_string"
+        });
         self.b(0x55); // push %rbp
         self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
         self.imm8_reg(5, RSP, 48); // sub $48, %rsp
@@ -8766,16 +8805,21 @@ impl Emitter {
         self.call_sym("ferra_path_to_cstr");
         self.mem_rbp(&[0x89], RAX, -16); // pathbuf
         self.mem_rbp(&[0x8B], RCX, -16); // lpFileName
-        self.mov_imm32_reg(RDX, 0x4000_0000); // GENERIC_WRITE
-        self.win_create_file(2); // CREATE_ALWAYS
-        self.win_check_handle("wws_open_err");
+        if append {
+            self.mov_imm32_reg(RDX, 0x0000_0004); // FILE_APPEND_DATA
+            self.win_create_file(4); // OPEN_ALWAYS
+        } else {
+            self.mov_imm32_reg(RDX, 0x4000_0000); // GENERIC_WRITE
+            self.win_create_file(2); // CREATE_ALWAYS
+        }
+        self.win_check_handle(l_open);
         self.mem_rbp(&[0x89], RAX, -8); // handle
         self.mem_rbp(&[0xC7], 0, -40);
         self.u32(0); // movq $0, -40(%rbp) (written)
-        self.local("wws_loop");
+        self.local(l_loop);
         self.mem_rbp(&[0x8B], RAX, -40); // written
         self.mem_rbp(&[0x3B], RAX, -32); // cmp -32(%rbp), %rax
-        self.jcc_local(CC_JAE, "wws_done"); // written >= len
+        self.jcc_local(CC_JAE, l_done); // written >= len
         self.mem_rbp(&[0x8B], RCX, -8); // hFile
         self.mem_rbp(&[0x8B], RDX, -24); // content
         self.mem_rbp(&[0x03], RDX, -40); // add -40(%rbp), %rdx (content + written)
@@ -8786,14 +8830,14 @@ impl Emitter {
         self.mov_imm32_rsp(32, 0); // lpOverlapped = NULL
         self.win_call("WriteFile");
         self.rr(&[0x85], RAX, RAX); // test %rax, %rax (BOOL)
-        self.jcc_local(CC_JE, "wws_write_err");
+        self.jcc_local(CC_JE, l_write);
         self.mem_rbp(&[0x8B], RAX, -48); // bytes written (a DWORD:
         self.zext_eax(); // zero-extend it — see `zext_eax`)
         self.rr(&[0x85], RAX, RAX);
-        self.jcc_local(CC_JE, "wws_write_err"); // 0 bytes: no progress
+        self.jcc_local(CC_JE, l_write); // 0 bytes: no progress
         self.mem_rbp(&[0x01], RAX, -40); // add %rax, -40(%rbp) (written += n)
-        self.jmp_local("wws_loop");
-        self.local("wws_done");
+        self.jmp_local(l_loop);
+        self.local(l_done);
         self.mem_rbp(&[0x8B], RDI, -8); // CloseHandle(handle)
         self.win_close_handle();
         self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
@@ -8803,7 +8847,7 @@ impl Emitter {
         self.call_sym("ferra_enum_new");
         self.b(0xC9); // leave
         self.ret();
-        self.local("wws_open_err");
+        self.local(l_open);
         self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
         self.call_sym("ferra_free");
         self.lea_rip(RDI, ".Lferra_open_err");
@@ -8813,7 +8857,7 @@ impl Emitter {
         self.call_sym("ferra_enum_new");
         self.b(0xC9); // leave
         self.ret();
-        self.local("wws_write_err");
+        self.local(l_write);
         self.mem_rbp(&[0x8B], RDI, -8); // CloseHandle(handle)
         self.win_close_handle();
         self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
@@ -8832,8 +8876,17 @@ impl Emitter {
     /// per `WriteFile` call, from the low byte of each 8-byte
     /// slot — the slot address itself is the buffer). Frame slots:
     /// -8 handle, -16 pathbuf, -24 data, -32 len, -40 i, -48 count.
-    fn emit_write_bytes_windows(&mut self) {
-        self.sym("ferra_write_bytes");
+    fn emit_write_bytes_windows(&mut self, append: bool) {
+        let (l_loop, l_done, l_open, l_write) = if append {
+            ("wab_loop", "wab_done", "wab_open_err", "wab_write_err")
+        } else {
+            ("wwb_loop", "wwb_done", "wwb_open_err", "wwb_write_err")
+        };
+        self.sym(if append {
+            "ferra_append_bytes"
+        } else {
+            "ferra_write_bytes"
+        });
         self.b(0x55); // push %rbp
         self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
         self.imm8_reg(5, RSP, 48); // sub $48, %rsp
@@ -8842,16 +8895,21 @@ impl Emitter {
         self.call_sym("ferra_path_to_cstr");
         self.mem_rbp(&[0x89], RAX, -16); // pathbuf
         self.mem_rbp(&[0x8B], RCX, -16); // lpFileName
-        self.mov_imm32_reg(RDX, 0x4000_0000); // GENERIC_WRITE
-        self.win_create_file(2); // CREATE_ALWAYS
-        self.win_check_handle("wwb_open_err");
+        if append {
+            self.mov_imm32_reg(RDX, 0x0000_0004); // FILE_APPEND_DATA
+            self.win_create_file(4); // OPEN_ALWAYS
+        } else {
+            self.mov_imm32_reg(RDX, 0x4000_0000); // GENERIC_WRITE
+            self.win_create_file(2); // CREATE_ALWAYS
+        }
+        self.win_check_handle(l_open);
         self.mem_rbp(&[0x89], RAX, -8); // handle
         self.mem_rbp(&[0xC7], 0, -40);
         self.u32(0); // movq $0, -40(%rbp) (i)
-        self.local("wwb_loop");
+        self.local(l_loop);
         self.mem_rbp(&[0x8B], RAX, -40); // i
         self.mem_rbp(&[0x3B], RAX, -32); // cmp -32(%rbp), %rax
-        self.jcc_local(CC_JAE, "wwb_done"); // i >= len
+        self.jcc_local(CC_JAE, l_done); // i >= len
         self.mem_rbp(&[0x8B], RCX, -8); // hFile
         self.mem_rbp(&[0x8B], RDX, -24); // data
         self.mem_rbp(&[0x8B], RAX, -40); // i
@@ -8863,14 +8921,14 @@ impl Emitter {
         self.mov_imm32_rsp(32, 0); // lpOverlapped = NULL
         self.win_call("WriteFile");
         self.rr(&[0x85], RAX, RAX);
-        self.jcc_local(CC_JE, "wwb_write_err");
+        self.jcc_local(CC_JE, l_write);
         self.mem_rbp(&[0x8B], RAX, -48); // count (a DWORD:
         self.zext_eax(); // zero-extend it — see `zext_eax`)
         self.rr(&[0x85], RAX, RAX);
-        self.jcc_local(CC_JE, "wwb_write_err");
+        self.jcc_local(CC_JE, l_write);
         self.mem_rbp(&[0xFF], 0, -40); // incq -40(%rbp) (i += 1)
-        self.jmp_local("wwb_loop");
-        self.local("wwb_done");
+        self.jmp_local(l_loop);
+        self.local(l_done);
         self.mem_rbp(&[0x8B], RDI, -8); // CloseHandle(handle)
         self.win_close_handle();
         self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
@@ -8880,7 +8938,7 @@ impl Emitter {
         self.call_sym("ferra_enum_new");
         self.b(0xC9); // leave
         self.ret();
-        self.local("wwb_open_err");
+        self.local(l_open);
         self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
         self.call_sym("ferra_free");
         self.lea_rip(RDI, ".Lferra_open_err");
@@ -8890,7 +8948,7 @@ impl Emitter {
         self.call_sym("ferra_enum_new");
         self.b(0xC9); // leave
         self.ret();
-        self.local("wwb_write_err");
+        self.local(l_write);
         self.mem_rbp(&[0x8B], RDI, -8); // CloseHandle(handle)
         self.win_close_handle();
         self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
@@ -9043,11 +9101,22 @@ impl Emitter {
     /// content (looping over partial writes). Frame slots (from
     /// %rbp): -8 fd, -16 pathbuf, -24 content, -32 len,
     /// -40 written.
-    fn emit_write_to_string(&mut self) {
+    fn emit_write_to_string(&mut self, append: bool) {
         if self.is_windows() {
-            return self.emit_write_to_string_windows();
+            return self.emit_write_to_string_windows(append);
         }
-        self.sym("ferra_write_to_string");
+        // v4.6: `append` emits `ferra_append_to_string`
+        // (O_APPEND instead of O_TRUNC; labels fas_*).
+        let (l_loop, l_done, l_open, l_write) = if append {
+            ("fas_loop", "fas_done", "fas_open_err", "fas_write_err")
+        } else {
+            ("fws_loop", "fws_done", "fws_open_err", "fws_write_err")
+        };
+        self.sym(if append {
+            "ferra_append_to_string"
+        } else {
+            "ferra_write_to_string"
+        });
         self.b(0x55); // push %rbp
         self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
         self.imm8_reg(5, RSP, 48); // sub $48, %rsp
@@ -9058,26 +9127,27 @@ impl Emitter {
         self.mem_rbp(&[0x89], RAX, -16); // pathbuf
         self.mem_rbp(&[0x8B], RDI, -16); // open(pathbuf, O_WRONLY|O_CREAT|O_TRUNC, 0644)
         if self.is_macos() {
-            self.mov_imm32_reg(RSI, 0x601); // macOS O_WRONLY|O_CREAT|O_TRUNC
+            // O_WRONLY|O_CREAT|O_TRUNC, or |O_APPEND (v4.6).
+            self.mov_imm32_reg(RSI, if append { 0x209 } else { 0x601 });
             self.mov_imm32_reg(RDX, 420); // mode 0644
             self.mac_call("open");
             self.imm8_reg(7, RAX, 0xFF); // cmp $-1, %rax
-            self.jcc_local(CC_JE, "fws_open_err");
+            self.jcc_local(CC_JE, l_open);
         } else {
-            self.mov_imm32_reg(RSI, 577);
+            self.mov_imm32_reg(RSI, if append { 1089 } else { 577 });
             self.mov_imm32_reg(RDX, 420);
             self.mov_imm32_reg(RAX, 2); // SYS_open
             self.syscall();
             self.rr(&[0x85], RAX, RAX);
-            self.jcc_local(CC_JS, "fws_open_err");
+            self.jcc_local(CC_JS, l_open);
         }
         self.mem_rbp(&[0x89], RAX, -8); // fd
         self.mem_rbp(&[0xC7], 0, -40);
         self.u32(0); // movq $0, -40(%rbp) (written)
-        self.local("fws_loop");
+        self.local(l_loop);
         self.mem_rbp(&[0x8B], RAX, -40); // written
         self.mem_rbp(&[0x3B], RAX, -32); // cmp -32(%rbp), %rax
-        self.jcc_local(CC_JAE, "fws_done"); // written >= len
+        self.jcc_local(CC_JAE, l_done); // written >= len
         self.mem_rbp(&[0x8B], RDI, -8); // fd
         self.mem_rbp(&[0x8B], RSI, -24); // content
         self.mem_rbp(&[0x03], RSI, -40); // add -40(%rbp), %rsi (content + written)
@@ -9090,10 +9160,10 @@ impl Emitter {
             self.syscall();
         }
         self.rr(&[0x85], RAX, RAX);
-        self.jcc_local(CC_JLE, "fws_write_err");
+        self.jcc_local(CC_JLE, l_write);
         self.mem_rbp(&[0x01], RAX, -40); // add %rax, -40(%rbp) (written += n)
-        self.jmp_local("fws_loop");
-        self.local("fws_done");
+        self.jmp_local(l_loop);
+        self.local(l_done);
         self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
         if self.is_macos() {
             self.mac_call("close");
@@ -9108,7 +9178,7 @@ impl Emitter {
         self.call_sym("ferra_enum_new");
         self.b(0xC9); // leave
         self.ret();
-        self.local("fws_open_err");
+        self.local(l_open);
         self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
         self.call_sym("ferra_free");
         self.lea_rip(RDI, ".Lferra_open_err");
@@ -9118,7 +9188,7 @@ impl Emitter {
         self.call_sym("ferra_enum_new");
         self.b(0xC9); // leave
         self.ret();
-        self.local("fws_write_err");
+        self.local(l_write);
         self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
         if self.is_macos() {
             self.mac_call("close");
@@ -9143,11 +9213,20 @@ impl Emitter {
     /// slice's data) and the low byte of each slot is written, one
     /// byte per `write` syscall. Frame slots (from %rbp): -8 fd,
     /// -16 pathbuf, -24 data, -32 len, -40 i.
-    fn emit_write_bytes(&mut self) {
+    fn emit_write_bytes(&mut self, append: bool) {
         if self.is_windows() {
-            return self.emit_write_bytes_windows();
+            return self.emit_write_bytes_windows(append);
         }
-        self.sym("ferra_write_bytes");
+        let (l_loop, l_done, l_open, l_write) = if append {
+            ("fab_loop", "fab_done", "fab_open_err", "fab_write_err")
+        } else {
+            ("fwb_loop", "fwb_done", "fwb_open_err", "fwb_write_err")
+        };
+        self.sym(if append {
+            "ferra_append_bytes"
+        } else {
+            "ferra_write_bytes"
+        });
         self.b(0x55); // push %rbp
         self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
         self.imm8_reg(5, RSP, 48); // sub $48, %rsp
@@ -9157,26 +9236,26 @@ impl Emitter {
         self.mem_rbp(&[0x89], RAX, -16); // pathbuf
         self.mem_rbp(&[0x8B], RDI, -16); // open(pathbuf, O_WRONLY|O_CREAT|O_TRUNC, 0644)
         if self.is_macos() {
-            self.mov_imm32_reg(RSI, 0x601); // macOS O_WRONLY|O_CREAT|O_TRUNC
+            self.mov_imm32_reg(RSI, if append { 0x209 } else { 0x601 });
             self.mov_imm32_reg(RDX, 420); // mode 0644
             self.mac_call("open");
             self.imm8_reg(7, RAX, 0xFF); // cmp $-1, %rax
-            self.jcc_local(CC_JE, "fwb_open_err");
+            self.jcc_local(CC_JE, l_open);
         } else {
-            self.mov_imm32_reg(RSI, 577);
+            self.mov_imm32_reg(RSI, if append { 1089 } else { 577 });
             self.mov_imm32_reg(RDX, 420);
             self.mov_imm32_reg(RAX, 2); // SYS_open
             self.syscall();
             self.rr(&[0x85], RAX, RAX);
-            self.jcc_local(CC_JS, "fwb_open_err");
+            self.jcc_local(CC_JS, l_open);
         }
         self.mem_rbp(&[0x89], RAX, -8); // fd
         self.mem_rbp(&[0xC7], 0, -40);
         self.u32(0); // movq $0, -40(%rbp) (i)
-        self.local("fwb_loop");
+        self.local(l_loop);
         self.mem_rbp(&[0x8B], RAX, -40); // i
         self.mem_rbp(&[0x3B], RAX, -32); // cmp -32(%rbp), %rax
-        self.jcc_local(CC_JAE, "fwb_done"); // i >= len
+        self.jcc_local(CC_JAE, l_done); // i >= len
         self.mem_rbp(&[0x8B], RDI, -8); // fd
         self.mem_rbp(&[0x8B], RSI, -24); // data
         self.mem_rbp(&[0x8B], RCX, -40); // i
@@ -9190,10 +9269,10 @@ impl Emitter {
             self.syscall();
         }
         self.rr(&[0x85], RAX, RAX);
-        self.jcc_local(CC_JLE, "fwb_write_err");
+        self.jcc_local(CC_JLE, l_write);
         self.mem_rbp(&[0xFF], 0, -40); // incq -40(%rbp) (i += 1)
-        self.jmp_local("fwb_loop");
-        self.local("fwb_done");
+        self.jmp_local(l_loop);
+        self.local(l_done);
         self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
         if self.is_macos() {
             self.mac_call("close");
@@ -9208,7 +9287,7 @@ impl Emitter {
         self.call_sym("ferra_enum_new");
         self.b(0xC9); // leave
         self.ret();
-        self.local("fwb_open_err");
+        self.local(l_open);
         self.mem_rbp(&[0x8B], RDI, -16); // free(pathbuf)
         self.call_sym("ferra_free");
         self.lea_rip(RDI, ".Lferra_open_err");
@@ -9218,7 +9297,7 @@ impl Emitter {
         self.call_sym("ferra_enum_new");
         self.b(0xC9); // leave
         self.ret();
-        self.local("fwb_write_err");
+        self.local(l_write);
         self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
         if self.is_macos() {
             self.mac_call("close");
@@ -9284,6 +9363,416 @@ impl Emitter {
         self.ret();
     }
 
+
+    /// v4.7: `ferra_io_read_fd(fd, n) -> Result<String,String>`
+    /// box: one `read` of up to `n` bytes (`Ok("")` at EOF,
+    /// short reads are returned as-is). Linux syscall /
+    /// macOS libSystem; Windows stub `Err` (gated in main.rs).
+    fn emit_io_read_fd(&mut self) {
+        self.sym("ferra_io_read_fd");
+        if self.is_windows() {
+            self.lea_rip(RDI, ".Lferra_io_read_err");
+            self.call_sym("ferra_string_from");
+            self.rr(&[0x89], RAX, RSI);
+            self.mov_imm32_reg(RDI, 1);
+            self.call_sym("ferra_enum_new");
+            self.ret();
+            return;
+        }
+        self.b(0x55);
+        self.rr(&[0x89], RSP, RBP);
+        self.imm8_reg(5, RSP, 48);
+        self.bytes(&[0x48, 0x63, 0xFF]); // movslq %edi, %rdi
+        self.mem_rbp(&[0x89], RDI, -8); // fd
+        self.bytes(&[0x48, 0x63, 0xF6]); // movslq %esi, %rsi
+        self.mem_rbp(&[0x89], RSI, -16); // n
+        self.rr(&[0x85], RSI, RSI);
+        self.jcc_local(CC_JS, "fio_r_size_err");
+        self.mem_rbp(&[0x8B], RAX, -16);
+        self.imm8_reg(0, RAX, 8);
+        self.rr(&[0x89], RAX, RDI);
+        self.call_sym("ferra_alloc");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_rbp(&[0x89], RAX, -24); // buf
+        self.local("fio_r_loop");
+        self.mem_rbp(&[0x8B], RDI, -8); // fd
+        self.mem_rbp(&[0x8B], RSI, -24);
+        self.imm8_reg(0, RSI, 8); // buf+8
+        self.mem_rbp(&[0x8B], RDX, -16); // n
+        if self.is_macos() {
+            self.mac_call("read");
+            self.imm8_reg(7, RAX, 0xFF); // cmp $-1
+            self.jcc_local(CC_JE, "fio_r_err");
+        } else {
+            self.bytes(&[0x31, 0xC0]); // SYS_read
+            self.syscall();
+            self.imm8_reg(7, RAX, 0xFC); // EINTR
+            self.jcc_local(CC_JE, "fio_r_loop");
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_local(CC_JS, "fio_r_err");
+        }
+        self.mem_rbp(&[0x89], RAX, -32); // len
+        self.mem_rbp(&[0x8B], RAX, -24); // buf
+        self.mem_rbp(&[0x8B], RCX, -32);
+        self.mem_base(&[0x89], RCX, RAX, 0);
+        self.mem_base(&[0x8D], RSI, RAX, 8);
+        self.bytes(&[0x31, 0xFF]);
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9);
+        self.ret();
+        self.local("fio_r_err");
+        self.mem_rbp(&[0x8B], RDI, -24);
+        self.call_sym("ferra_free");
+        self.lea_rip(RDI, ".Lferra_io_read_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI);
+        self.mov_imm32_reg(RDI, 1);
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9);
+        self.ret();
+        self.local("fio_r_size_err");
+        self.lea_rip(RDI, ".Lferra_stdin_size_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI);
+        self.mov_imm32_reg(RDI, 1);
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9);
+        self.ret();
+    }
+
+    /// v4.7: `ferra_io_write_fd(fd, s) -> Result<(),String>`
+    /// box: write all bytes, looping over short writes.
+    fn emit_io_write_fd(&mut self) {
+        self.sym("ferra_io_write_fd");
+        if self.is_windows() {
+            self.lea_rip(RDI, ".Lferra_io_write_err");
+            self.call_sym("ferra_string_from");
+            self.rr(&[0x89], RAX, RSI);
+            self.mov_imm32_reg(RDI, 1);
+            self.call_sym("ferra_enum_new");
+            self.ret();
+            return;
+        }
+        self.b(0x55);
+        self.rr(&[0x89], RSP, RBP);
+        self.imm8_reg(5, RSP, 48);
+        self.bytes(&[0x48, 0x63, 0xFF]);
+        self.mem_rbp(&[0x89], RDI, -8); // fd
+        self.mem_rbp(&[0x89], RSI, -16); // ptr
+        self.mem_base(&[0x8B], RAX, RSI, -8); // len
+        self.mem_rbp(&[0x89], RAX, -24);
+        self.mem_rbp(&[0xC7], 0, -32);
+        self.u32(0); // written
+        self.local("fio_w_loop");
+        self.mem_rbp(&[0x8B], RAX, -32);
+        self.mem_rbp(&[0x3B], RAX, -24); // cmp len, written
+        self.jcc_local(CC_JAE, "fio_w_ok");
+        self.mem_rbp(&[0x8B], RDI, -8);
+        self.mem_rbp(&[0x8B], RSI, -16);
+        self.mem_rbp(&[0x03], RSI, -32); // ptr+written
+        self.mem_rbp(&[0x8B], RDX, -24);
+        self.mem_rbp(&[0x2B], RDX, -32); // len-written
+        if self.is_macos() {
+            self.mac_call("write");
+        } else {
+            self.mov_imm32_reg(RAX, 1); // SYS_write
+            self.syscall();
+            self.imm8_reg(7, RAX, 0xFC);
+            self.jcc_local(CC_JE, "fio_w_loop");
+        }
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JLE, "fio_w_err");
+        self.mem_rbp(&[0x01], RAX, -32); // written += rax
+        self.jmp_local("fio_w_loop");
+        self.local("fio_w_ok");
+        self.bytes(&[0x31, 0xFF]);
+        self.bytes(&[0x31, 0xF6]);
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9);
+        self.ret();
+        self.local("fio_w_err");
+        self.lea_rip(RDI, ".Lferra_io_write_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI);
+        self.mov_imm32_reg(RDI, 1);
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9);
+        self.ret();
+    }
+
+    /// v4.7: `ferra_io_close_fd(fd) -> Result<(),String>` box.
+    fn emit_io_close_fd(&mut self) {
+        self.sym("ferra_io_close_fd");
+        if self.is_windows() {
+            self.lea_rip(RDI, ".Lferra_io_close_err");
+            self.call_sym("ferra_string_from");
+            self.rr(&[0x89], RAX, RSI);
+            self.mov_imm32_reg(RDI, 1);
+            self.call_sym("ferra_enum_new");
+            self.ret();
+            return;
+        }
+        self.b(0x55);
+        self.rr(&[0x89], RSP, RBP);
+        self.imm8_reg(5, RSP, 16);
+        self.bytes(&[0x48, 0x63, 0xFF]);
+        if self.is_macos() {
+            self.mac_call("close");
+        } else {
+            self.mov_imm32_reg(RAX, 3); // SYS_close
+            self.syscall();
+        }
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JNE, "fio_c_err");
+        self.bytes(&[0x31, 0xFF]);
+        self.bytes(&[0x31, 0xF6]);
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9);
+        self.ret();
+        self.local("fio_c_err");
+        self.lea_rip(RDI, ".Lferra_io_close_err");
+        self.call_sym("ferra_string_from");
+        self.rr(&[0x89], RAX, RSI);
+        self.mov_imm32_reg(RDI, 1);
+        self.call_sym("ferra_enum_new");
+        self.b(0xC9);
+        self.ret();
+    }
+
+    /// v4.7 internal: `ferra_io_open(path, mode) -> fd or -1`
+    /// (mode 0 read, 1 write/truncate, 2 append; 0644).
+    fn emit_io_open(&mut self) {
+        self.sym("ferra_io_open");
+        if self.is_windows() {
+            self.bytes(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]);
+            self.ret();
+            return;
+        }
+        self.b(0x55);
+        self.rr(&[0x89], RSP, RBP);
+        self.imm8_reg(5, RSP, 48);
+        self.mem_rbp(&[0x89], RSI, -8); // mode
+        self.call_sym("ferra_path_to_cstr"); // path in rdi
+        self.mem_rbp(&[0x89], RAX, -16); // pathbuf
+        self.mem_rbp(&[0x8B], RAX, -8);
+        self.imm8_reg(7, RAX, 1);
+        self.jcc_local(CC_JE, "fio_o_write");
+        self.imm8_reg(7, RAX, 2);
+        self.jcc_local(CC_JE, "fio_o_append");
+        self.bytes(&[0x31, 0xF6]); // O_RDONLY
+        self.jmp_local("fio_o_do");
+        self.local("fio_o_write");
+        self.mov_imm32_reg(RSI, if self.is_macos() { 0x601 } else { 577 });
+        self.jmp_local("fio_o_do");
+        self.local("fio_o_append");
+        self.mov_imm32_reg(RSI, if self.is_macos() { 0x209 } else { 1089 });
+        self.local("fio_o_do");
+        self.mem_rbp(&[0x8B], RDI, -16);
+        self.mov_imm32_reg(RDX, 420);
+        if self.is_macos() {
+            self.mac_call("open");
+        } else {
+            self.mov_imm32_reg(RAX, 2); // SYS_open
+            self.syscall();
+        }
+        self.mem_rbp(&[0x89], RAX, -24); // fd / error
+        self.mem_rbp(&[0x8B], RDI, -16);
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RAX, -24);
+        self.b(0xC9);
+        self.ret();
+    }
+
+    /// v4.7: `ferra_process_spawn(path, arg, pipe) -> i64`:
+    /// packed `(pid << 32) | (read_fd & 0xffffffff)`, read_fd
+    /// -1 when `pipe == 0`; -1 on failure. Linux only (stub
+    /// elsewhere; gated in main.rs). Child stdout goes to the
+    /// pipe when requested; exec failure exits 127.
+    fn emit_process_spawn(&mut self) {
+        self.sym("ferra_process_spawn");
+        if self.is_windows() || self.is_macos() {
+            self.bytes(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]);
+            self.ret();
+            return;
+        }
+        self.b(0x55);
+        self.rr(&[0x89], RSP, RBP);
+        self.imm8_reg(5, RSP, 128);
+        self.mem_rbp(&[0x89], RSI, -64); // arg src
+        self.mem_rbp(&[0x89], RDX, -24); // pipe flag
+        self.call_sym("ferra_path_to_cstr");
+        self.mem_rbp(&[0x89], RAX, -8); // pathbuf
+        self.mem_rbp(&[0x8B], RDI, -64);
+        self.call_sym("ferra_path_to_cstr");
+        self.mem_rbp(&[0x89], RAX, -16); // argbuf
+        self.mem_rbp(&[0xC7], 0, -32);
+        self.u32(0xFFFFFFFF); // read fd = -1
+        self.mem_rbp(&[0xC7], 0, -40);
+        self.u32(0xFFFFFFFF); // write fd = -1
+        self.mem_rbp(&[0x8B], RAX, -24);
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JE, "fps_fork");
+        self.mem_rbp(&[0x8D], RDI, -104); // pipe fds
+        self.mov_imm32_reg(RAX, 22); // SYS_pipe
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JS, "fps_fail");
+        self.bytes(&[0x8B, 0x45, 0x98]); // mov -104(%rbp), %eax
+        self.bytes(&[0x48, 0x63, 0xC0]); // movslq %eax, %rax
+        self.mem_rbp(&[0x89], RAX, -32);
+        self.bytes(&[0x8B, 0x45, 0x9C]); // mov -100(%rbp), %eax
+        self.bytes(&[0x48, 0x63, 0xC0]);
+        self.mem_rbp(&[0x89], RAX, -40);
+        self.local("fps_fork");
+        self.mov_imm32_reg(RAX, 57); // SYS_fork
+        self.syscall();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JS, "fps_fail_close");
+        self.jcc_local(CC_JE, "fps_child");
+        self.mem_rbp(&[0x89], RAX, -48); // pid
+        self.mem_rbp(&[0x8B], RAX, -24);
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JE, "fps_pack");
+        self.mem_rbp(&[0x8B], RDI, -40); // close write end
+        self.mov_imm32_reg(RAX, 3);
+        self.syscall();
+        self.local("fps_pack");
+        self.mem_rbp(&[0x8B], RAX, -48); // pid
+        self.shift_imm8(4, RAX, 32); // shl $32
+        self.mem_rbp(&[0x8B], RCX, -32); // read fd
+        self.bytes(&[0x89, 0xC9]); // mov %ecx, %ecx (zero-extend)
+        self.rr(&[0x09], RCX, RAX); // or %rcx, %rax
+        self.jmp_local("fps_done");
+        self.local("fps_fail_close");
+        self.mem_rbp(&[0x8B], RAX, -24);
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JE, "fps_fail");
+        self.mem_rbp(&[0x8B], RDI, -32);
+        self.mov_imm32_reg(RAX, 3);
+        self.syscall();
+        self.mem_rbp(&[0x8B], RDI, -40);
+        self.mov_imm32_reg(RAX, 3);
+        self.syscall();
+        self.local("fps_fail");
+        self.bytes(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]);
+        self.local("fps_done");
+        self.mem_rbp(&[0x89], RAX, -56); // result
+        self.mem_rbp(&[0x8B], RDI, -8);
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RDI, -16);
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RAX, -56);
+        self.b(0xC9);
+        self.ret();
+        self.local("fps_child");
+        self.mem_rbp(&[0x8B], RAX, -24);
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JE, "fps_exec");
+        self.mem_rbp(&[0x8B], RDI, -40);
+        self.mov_imm32_reg(RSI, 1);
+        self.mov_imm32_reg(RAX, 33); // dup2(write, 1)
+        self.syscall();
+        self.mem_rbp(&[0x8B], RDI, -32);
+        self.mov_imm32_reg(RAX, 3);
+        self.syscall();
+        self.mem_rbp(&[0x8B], RAX, -40);
+        self.imm8_reg(7, RAX, 2);
+        self.jcc_local(CC_JBE, "fps_exec");
+        self.rr(&[0x89], RAX, RDI);
+        self.mov_imm32_reg(RAX, 3);
+        self.syscall();
+        self.local("fps_exec");
+        self.mem_rbp(&[0x8B], RAX, -8);
+        self.mem_rbp(&[0x89], RAX, -88); // argv[0]
+        self.mem_rbp(&[0x8B], RAX, -16);
+        self.mem_rbp(&[0x89], RAX, -80); // argv[1]
+        self.mem_rbp(&[0xC7], 0, -72);
+        self.u32(0); // argv[2] = NULL
+        self.mem_rbp(&[0x8B], RDI, -8);
+        self.mem_rbp(&[0x8D], RSI, -88);
+        self.load_rip(RAX, "ferra_argc");
+        self.shift_imm8(4, RAX, 3);
+        self.load_rip(RDX, "ferra_argv");
+        self.rr(&[0x01], RAX, RDX);
+        self.imm8_reg(0, RDX, 8);
+        self.mov_imm32_reg(RAX, 59); // execve
+        self.syscall();
+        self.mov_imm32_reg(RDI, 127);
+        self.mov_imm32_reg(RAX, 231);
+        self.syscall();
+    }
+
+    /// v4.7: `ferra_process_wait(pid) -> exit code / 128+signal
+    /// / -1`. Linux only.
+    fn emit_process_wait(&mut self) {
+        self.sym("ferra_process_wait");
+        if self.is_windows() || self.is_macos() {
+            self.bytes(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]);
+            self.ret();
+            return;
+        }
+        self.b(0x55);
+        self.rr(&[0x89], RSP, RBP);
+        self.imm8_reg(5, RSP, 32);
+        self.mem_rbp(&[0x89], RDI, -8); // pid
+        self.local("fpw_loop");
+        self.mem_rbp(&[0x8B], RDI, -8);
+        self.mem_rbp(&[0x8D], RSI, -16); // &status
+        self.mov_imm32_reg(RDX, 0);
+        self.mov_imm32_reg(R10, 0);
+        self.mov_imm32_reg(RAX, 61); // wait4
+        self.syscall();
+        self.imm8_reg(7, RAX, 0xFC);
+        self.jcc_local(CC_JE, "fpw_loop");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JS, "fpw_fail");
+        self.mem_rbp(&[0x8B], RAX, -16); // status
+        self.rr(&[0x89], RAX, RCX);
+        self.bytes(&[0x48, 0x81, 0xE1, 0x7F, 0x00, 0x00, 0x00]);
+        self.jcc_local(CC_JNE, "fpw_signal");
+        self.shift_imm8(5, RAX, 8);
+        self.bytes(&[0x25, 0xFF, 0x00, 0x00, 0x00]);
+        self.b(0xC9);
+        self.ret();
+        self.local("fpw_signal");
+        self.rr(&[0x89], RCX, RAX);
+        self.imm8_reg(0, RAX, 0x7F);
+        self.reg_op(&[0xFF], 0, RAX);
+        self.b(0xC9);
+        self.ret();
+        self.local("fpw_fail");
+        self.bytes(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]);
+        self.b(0xC9);
+        self.ret();
+    }
+
+    /// v4.7: `ferra_process_id() -> pid`. Linux only.
+    fn emit_process_id(&mut self) {
+        self.sym("ferra_process_id");
+        if self.is_windows() || self.is_macos() {
+            self.bytes(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]);
+            self.ret();
+            return;
+        }
+        self.mov_imm32_reg(RAX, 39); // getpid
+        self.syscall();
+        self.ret();
+    }
+
+    /// v4.7: `ferra_process_exit(code)` — never returns.
+    /// Linux only (stub returns; gated in main.rs).
+    fn emit_process_exit(&mut self) {
+        self.sym("ferra_process_exit");
+        if self.is_windows() || self.is_macos() {
+            self.ret();
+            return;
+        }
+        self.bytes(&[0x48, 0x63, 0xFF]); // movslq %edi, %rdi
+        self.mov_imm32_reg(RAX, 231); // exit_group
+        self.syscall();
+        self.ret();
+    }
 
     /// v4.5 (docs/design/V4.5.md §7):
     /// `ferra_process_run_capture(path in %rdi, arg in %rsi,
@@ -9856,6 +10345,50 @@ impl Emitter {
         self.b(0xC9); // leave
         self.ret();
         self.local("un_zero");
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
+        self.b(0xC9); // leave
+        self.ret();
+    }
+
+    /// v4.6: `ferra_clock_nanos(kind in %rdi) -> i64` — total
+    /// nanoseconds from one `clock_gettime` read: kind 0 =
+    /// wall clock (`CLOCK_REALTIME`), kind 1 = monotonic
+    /// (`CLOCK_MONOTONIC` = 1 on Linux, 6 on Darwin). Returns
+    /// `sec * 1000000000 + nsec`, or 0 on failure (the
+    /// `ferra_unix_now` convention). Same target set as
+    /// `ferra_unix_now` (Linux + macOS x86-64; other targets
+    /// are compile errors in main.rs, so this is never called
+    /// there — but it is still emitted, like `ferra_unix_now`).
+    /// Frame (32 bytes): timespec at -16(%rbp).
+    fn emit_clock_nanos(&mut self) {
+        self.sym("ferra_clock_nanos");
+        self.b(0x55); // push %rbp
+        self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+        self.imm8_reg(5, RSP, 32); // sub $32, %rsp
+        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi (kind)
+        self.jcc_local(CC_JE, "clk_have_clock"); // kind 0: %edi = 0
+        if self.is_macos() {
+            self.mov_imm32_reg(RDI, 6); // Darwin CLOCK_MONOTONIC
+        } else {
+            self.mov_imm32_reg(RDI, 1); // Linux CLOCK_MONOTONIC
+        }
+        self.local("clk_have_clock");
+        self.mem_rbp(&[0x8D], RSI, -16); // lea -16(%rbp), %rsi
+        if self.is_macos() {
+            self.mac_call("clock_gettime");
+        } else {
+            self.mov_imm32_reg(RAX, 228); // clock_gettime
+            self.syscall();
+        }
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+        self.jcc_local(CC_JNE, "clk_zero");
+        self.mem_rbp(&[0x8B], RAX, -16); // sec
+        self.bytes(&[0x48, 0x69, 0xC0]); // imul $1000000000, %rax, %rax
+        self.u32(1_000_000_000);
+        self.mem_rbp(&[0x03], RAX, -8); // add nsec
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("clk_zero");
         self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
         self.b(0xC9); // leave
         self.ret();

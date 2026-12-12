@@ -1,0 +1,55 @@
+// demo — a tour of the `datetime` package: the current time,
+// ISO 8601 parsing/formatting, offset conversion, weekday, and
+// duration arithmetic. Build and run from this directory with
+// `ferra run`.
+
+fn main() {
+    let now = datetime::now_utc();
+    println!("now (UTC):        {}", datetime::format_iso8601(&now));
+    let local = datetime::now_with_offset(420);
+    println!("now (+07:00):     {}", datetime::format_iso8601(&local));
+
+    let mut parsed = datetime::epoch_datetime();
+    if datetime::parse_iso8601("2026-12-11T23:04:15.25+07:00", &mut parsed) {
+        println!("parsed:           {}", datetime::format_iso8601(&parsed));
+        println!(
+            "weekday:          {} (day {} of {})",
+            datetime::weekday_name(datetime::weekday(&parsed)),
+            datetime::day_of_year(&parsed),
+            parsed.year,
+        );
+        println!("unix epoch:       {}", datetime::to_unix_epoch(&parsed));
+        let utc = datetime::utc_of(&parsed);
+        println!("same instant UTC: {}", datetime::format_iso8601(&utc));
+    }
+
+    let manual = datetime::DateTime {
+        year: 2000,
+        month: 2,
+        day: 29,
+        hour: 12,
+        minute: 0,
+        second: 0,
+        nanos: 0,
+        offset_minutes: 0,
+    };
+    println!("manual literal:   {}", datetime::format_iso8601(&manual));
+
+    let epoch = datetime::from_unix_epoch(-1, 500000000);
+    println!("epoch -0.5s:      {}", datetime::format_iso8601(&epoch));
+
+    let mut later = datetime::epoch_datetime();
+    let span = datetime::duration_seconds(93600);
+    if datetime::add_duration(&parsed, &span, &mut later) {
+        println!(
+            "parsed + {}: {}",
+            datetime::format_duration_iso8601(&span),
+            datetime::format_iso8601(&later),
+        );
+    }
+    let diff = datetime::difference(&later, &parsed);
+    println!("difference:       {}", datetime::format_duration_iso8601(&diff));
+
+    let mut bad = datetime::epoch_datetime();
+    println!("2023-02-29 valid: {}", datetime::parse_iso8601("2023-02-29T00:00:00Z", &mut bad));
+}

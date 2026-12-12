@@ -1,0 +1,1586 @@
+// gzip — gzip compression and decompression in pure Ferra.
+//
+// Implements the gzip container (RFC 1952) on top of DEFLATE
+// (RFC 1951). No compiler builtins and no dependencies: this is
+// ordinary Ferra code, in the same style as `packages/crypto`,
+// `packages/json` and the DEFLATE inflater in `packages/ui`
+// (whose inflate approach — puff-style canonical Huffman walk,
+// `inf_build` Kraft-sum validation, LSB-first bit reader — this
+// package adapts; it does not depend on `ui`).
+//
+// Decompression handles all three DEFLATE block types (stored,
+// fixed-Huffman and dynamic-Huffman), every gzip header flag
+// (FTEXT, FHCRC, FEXTRA, FNAME, FCOMMENT), and concatenated
+// multi-member streams. The header (magic, method, reserved
+// flag bits, FHCRC) and the trailer (CRC-32 and ISIZE) of every
+// member are validated. Malformed input returns `Err(...)` with
+// a fixed message; it never panics and never loops forever
+// (every inflate step consumes input or errors, and the output
+// is capped, see `MAX_OUTPUT`).
+//
+// Compression is a single fixed-Huffman DEFLATE stream with
+// greedy LZ77 matching (3-byte hash chains, 32 KiB window,
+// matches of 3..258 bytes, chain search capped at 64
+// candidates), split into blocks of at most 65535 input bytes.
+// Each block is emitted as a stored block instead when that is
+// smaller, so incompressible data grows by only the stored
+// block overhead (5 bytes per 65535) plus the 18-byte gzip
+// header/trailer. There is no dynamic-Huffman encoding and no
+// lazy matching, so the ratio on text is worse than `gzip -6`
+// (see README.md for measured numbers); repetitive data still
+// compresses to a small fraction of its size. Output is
+// deterministic: MTIME is 0, no file name, OS byte 255
+// (unknown).
+//
+// Ferra integers are 64-bit slots, so 32-bit arithmetic does not
+// wrap: CRC and bit-buffer values are masked with 4294967295
+// (0xFFFFFFFF; hex literals do not parse) wherever a 32-bit
+// result is required, and bytes pushed into a `Vec<u8>` are
+// masked with 255. `>>` is a logical shift even for signed
+// values, which the bit readers rely on. Slices are Move in
+// Ferra, so a `&[u8]` parameter is reborrowed as
+// `&data[0..data.len()]` at every call site that needs it
+// again afterwards.
+
+// Maximum decompressed size accepted by `decompress`, summed
+// over all members of a multi-member stream. This bounds the
+// memory a hostile stream can make the caller allocate (a
+// "zip bomb" is rejected once the cap is reached, before the
+// trailer is even read). Valid streams expanding past this are
+// rejected with "gzip output too large".
+const MAX_OUTPUT: i32 = 268435456; // 256 MiB
+
+const MASK32: u32 = 4294967295u32;
+
+// Input bytes per DEFLATE block when compressing. 65535 is the
+// largest payload a stored block can carry, so every block can
+// fall back to stored form.
+const BLOCK_INPUT: i32 = 65535;
+
+// Hash table size for LZ77 matching (power of two) and the
+// maximum number of chain candidates examined per position.
+const HASH_SIZE: i32 = 8192;
+
+const MAX_CHAIN: i32 = 64;
+
+// Push helper (see packages/ui/src/png.fer: a direct push on a
+// Vec field of a struct does not persist in Ferra v4.5; routing
+// through `&mut Vec` does).
+fn push_byte(v: &mut Vec<u8>, x: u8) {
+    v.push(x);
+}
+
+// ---- CRC-32 (RFC 1952 polynomial 0xEDB88320, table-driven) ----
+
+fn crc32_table() -> Vec<u32> {
+    let mut table: Vec<u32> = Vec::new();
+    let mut n = 0;
+    while n < 256 {
+        let mut c = n as u32;
+        let mut k = 0;
+        while k < 8 {
+            if (c & 1u32) == 1u32 {
+                c = (c >> 1) ^ 3988292384u32; // 0xEDB88320
+            } else {
+                c = c >> 1;
+            }
+            k += 1;
+        }
+        table.push(c & MASK32);
+        n += 1;
+    }
+    return table;
+}
+
+// CRC-32 of `data[start..start + len]`.
+fn crc32_range(data: &[u8], start: i32, len: i32) -> u32 {
+    let table = crc32_table();
+    let mut crc: u32 = MASK32;
+    let mut i = 0;
+    while i < len {
+        let idx = ((crc ^ (data[start + i] as u32)) & 255u32) as i32;
+        crc = (table[idx] ^ (crc >> 8)) & MASK32;
+        i += 1;
+    }
+    return crc ^ MASK32;
+}
+
+// The CRC-32 used by the gzip trailer (and by PNG/zlib).
+pub fn crc32(data: &[u8]) -> u32 {
+    return crc32_range(&data[0..data.len()], 0, data.len());
+}
+
+// ---- DEFLATE tables (RFC 1951 §3.2.5) ----
+
+fn length_bases() -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(3);
+    v.push(4);
+    v.push(5);
+    v.push(6);
+    v.push(7);
+    v.push(8);
+    v.push(9);
+    v.push(10);
+    v.push(11);
+    v.push(13);
+    v.push(15);
+    v.push(17);
+    v.push(19);
+    v.push(23);
+    v.push(27);
+    v.push(31);
+    v.push(35);
+    v.push(43);
+    v.push(51);
+    v.push(59);
+    v.push(67);
+    v.push(83);
+    v.push(99);
+    v.push(115);
+    v.push(131);
+    v.push(163);
+    v.push(195);
+    v.push(227);
+    v.push(258);
+    return v;
+}
+
+fn length_extra() -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(1);
+    v.push(1);
+    v.push(1);
+    v.push(1);
+    v.push(2);
+    v.push(2);
+    v.push(2);
+    v.push(2);
+    v.push(3);
+    v.push(3);
+    v.push(3);
+    v.push(3);
+    v.push(4);
+    v.push(4);
+    v.push(4);
+    v.push(4);
+    v.push(5);
+    v.push(5);
+    v.push(5);
+    v.push(5);
+    v.push(0);
+    return v;
+}
+
+fn dist_bases() -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    v.push(4);
+    v.push(5);
+    v.push(7);
+    v.push(9);
+    v.push(13);
+    v.push(17);
+    v.push(25);
+    v.push(33);
+    v.push(49);
+    v.push(65);
+    v.push(97);
+    v.push(129);
+    v.push(193);
+    v.push(257);
+    v.push(385);
+    v.push(513);
+    v.push(769);
+    v.push(1025);
+    v.push(1537);
+    v.push(2049);
+    v.push(3073);
+    v.push(4097);
+    v.push(6145);
+    v.push(8193);
+    v.push(12289);
+    v.push(16385);
+    v.push(24577);
+    return v;
+}
+
+fn dist_extra() -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(1);
+    v.push(1);
+    v.push(2);
+    v.push(2);
+    v.push(3);
+    v.push(3);
+    v.push(4);
+    v.push(4);
+    v.push(5);
+    v.push(5);
+    v.push(6);
+    v.push(6);
+    v.push(7);
+    v.push(7);
+    v.push(8);
+    v.push(8);
+    v.push(9);
+    v.push(9);
+    v.push(10);
+    v.push(10);
+    v.push(11);
+    v.push(11);
+    v.push(12);
+    v.push(12);
+    v.push(13);
+    v.push(13);
+    return v;
+}
+
+// ---- Inflate ----
+
+struct Inflater {
+    pos: i32, // bytes pulled into bitbuf
+    bitbuf: u32, // bit accumulator, LSB first; bitbuf < 2^bitcnt
+    bitcnt: i32, // valid bits in bitbuf (<= 7 between calls)
+    err: bool,
+}
+
+// Read n bits, LSB first. Sets err (and returns 0) when the
+// input is exhausted. After the call bitcnt <= 7, which is
+// what makes byte alignment (stored blocks, the gzip trailer)
+// exact: the next unread byte is always data[pos].
+fn inf_bits(inf: &mut Inflater, data: &[u8], n: i32) -> i32 {
+    if inf.err {
+        return 0;
+    }
+    if n == 0 {
+        return 0;
+    }
+    while inf.bitcnt < n {
+        if inf.pos >= data.len() {
+            inf.err = true;
+            return 0;
+        }
+        let byte = data[inf.pos] as u32;
+        inf.bitbuf = (inf.bitbuf | (byte << inf.bitcnt)) & MASK32;
+        inf.pos += 1;
+        inf.bitcnt += 8;
+    }
+    let mask = ((1u32 << n) - 1u32) & MASK32;
+    let v = (inf.bitbuf & mask) as i32;
+    inf.bitbuf = inf.bitbuf >> n;
+    inf.bitcnt -= n;
+    return v;
+}
+
+// Build a canonical Huffman table from code lengths.
+// counts[len] = number of codes of that length (len 0..15);
+// symbols = symbol ids sorted by (length, id). Returns false on
+// an over-subscribed or illegally incomplete code. A single
+// symbol total (one 1-bit code) and an empty table are allowed:
+// zlib emits the former for a lone distance code, and an empty
+// distance table is only an error if a match actually uses it
+// (inf_decode then fails). This mirrors zlib's rules.
+fn inf_build(lengths: &Vec<i32>, counts: &mut Vec<i32>, symbols: &mut Vec<i32>) -> bool {
+    let mut len = 0;
+    while len < 16 {
+        counts.push(0);
+        len += 1;
+    }
+    let mut total = 0;
+    let mut i = 0;
+    while i < lengths.len() {
+        let l = lengths[i];
+        if l < 0 || l > 15 {
+            return false;
+        }
+        counts[l] += 1;
+        if l > 0 {
+            total += 1;
+        }
+        i += 1;
+    }
+    if total == 0 {
+        return true; // empty table; decode fails if used
+    }
+    // Over-subscribed / incomplete check (Kraft sum walk).
+    let mut left = 1;
+    len = 1;
+    while len < 16 {
+        left = left << 1;
+        left -= counts[len];
+        if left < 0 {
+            return false; // over-subscribed
+        }
+        len += 1;
+    }
+    if left > 0 && total != 1 {
+        return false; // incomplete (single-code case excepted)
+    }
+    // Offsets into symbols[] per length.
+    let mut offs: Vec<i32> = Vec::new();
+    len = 0;
+    while len < 16 {
+        offs.push(0);
+        len += 1;
+    }
+    len = 1;
+    while len < 15 {
+        offs[len + 1] = offs[len] + counts[len];
+        len += 1;
+    }
+    let mut j = 0;
+    while j < total {
+        symbols.push(0);
+        j += 1;
+    }
+    i = 0;
+    while i < lengths.len() {
+        let l = lengths[i];
+        if l != 0 {
+            symbols[offs[l]] = i;
+            offs[l] += 1;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Decode one Huffman symbol, bit by bit (puff-style canonical
+// walk). Returns -1 on error.
+fn inf_decode(
+    inf: &mut Inflater,
+    data: &[u8],
+    counts: &Vec<i32>,
+    symbols: &Vec<i32>,
+) -> i32 {
+    let mut code = 0;
+    let mut first = 0;
+    let mut index = 0;
+    let mut len = 1;
+    while len < 16 {
+        code = code | inf_bits(&mut *inf, &data[0..data.len()], 1);
+        if inf.err {
+            return 0 - 1;
+        }
+        let count = counts[len];
+        if code - count < first {
+            return symbols[index + (code - first)];
+        }
+        index += count;
+        first = (first + count) << 1;
+        code = code << 1;
+        len += 1;
+    }
+    inf.err = true;
+    return 0 - 1;
+}
+
+// One compressed block (fixed or dynamic tables already built).
+// `member_start` is where this gzip member's output begins in
+// `out`: a match distance may not reach back into a previous
+// member (the DEFLATE window resets per member).
+fn inf_block(
+    inf: &mut Inflater,
+    data: &[u8],
+    out: &mut Vec<u8>,
+    member_start: i32,
+    lit_counts: &Vec<i32>,
+    lit_symbols: &Vec<i32>,
+    dist_counts: &Vec<i32>,
+    dist_symbols: &Vec<i32>,
+) {
+    let len_bases = length_bases();
+    let len_extra = length_extra();
+    let dst_bases = dist_bases();
+    let dst_extra = dist_extra();
+    let mut done = false;
+    while !done && !inf.err {
+        let sym = inf_decode(&mut *inf, &data[0..data.len()], lit_counts, lit_symbols);
+        if inf.err || sym < 0 {
+            inf.err = true;
+            return;
+        }
+        if sym < 256 {
+            if out.len() >= MAX_OUTPUT {
+                inf.err = true;
+                return;
+            }
+            push_byte(&mut *out, sym as u8);
+        } else if sym == 256 {
+            done = true;
+        } else if sym <= 285 {
+            let li = sym - 257;
+            let length = len_bases[li] + inf_bits(&mut *inf, &data[0..data.len()], len_extra[li]);
+            let dsym = inf_decode(&mut *inf, &data[0..data.len()], dist_counts, dist_symbols);
+            if inf.err || dsym < 0 || dsym > 29 {
+                inf.err = true;
+                return;
+            }
+            let dist = dst_bases[dsym] + inf_bits(&mut *inf, &data[0..data.len()], dst_extra[dsym]);
+            let available = out.len() - member_start;
+            if inf.err || dist < 1 || dist > 32768 || dist > available {
+                inf.err = true;
+                return;
+            }
+            if out.len() + length > MAX_OUTPUT {
+                inf.err = true;
+                return;
+            }
+            let mut k = 0;
+            while k < length {
+                let b = out[out.len() - dist];
+                push_byte(&mut *out, b);
+                k += 1;
+            }
+        } else {
+            inf.err = true;
+            return;
+        }
+    }
+}
+
+// Inflate one raw DEFLATE stream starting at inf.pos. On
+// success inf.pos is the first byte after the stream's last
+// (padded) byte — where the gzip trailer lives.
+fn inf_run(inf: &mut Inflater, data: &[u8], out: &mut Vec<u8>, member_start: i32) {
+    let mut final_block = false;
+    while !final_block && !inf.err {
+        final_block = inf_bits(&mut *inf, &data[0..data.len()], 1) == 1;
+        let btype = inf_bits(&mut *inf, &data[0..data.len()], 2);
+        if inf.err {
+            return;
+        }
+        if btype == 0 {
+            // Stored: align to byte boundary, LEN/NLEN, copy.
+            inf.bitbuf = 0u32;
+            inf.bitcnt = 0;
+            if inf.pos + 4 > data.len() {
+                inf.err = true;
+                return;
+            }
+            let len = (data[inf.pos] as i32) | ((data[inf.pos + 1] as i32) << 8);
+            let nlen = (data[inf.pos + 2] as i32) | ((data[inf.pos + 3] as i32) << 8);
+            inf.pos += 4;
+            if len != ((nlen ^ 65535) & 65535) {
+                inf.err = true;
+                return;
+            }
+            if inf.pos + len > data.len() || out.len() + len > MAX_OUTPUT {
+                inf.err = true;
+                return;
+            }
+            let mut k = 0;
+            while k < len {
+                let byte = data[inf.pos + k];
+                push_byte(&mut *out, byte);
+                k += 1;
+            }
+            inf.pos += len;
+        } else if btype == 1 || btype == 2 {
+            let mut lit_lengths: Vec<i32> = Vec::new();
+            let mut dst_lengths: Vec<i32> = Vec::new();
+            if btype == 1 {
+                // Fixed tables (RFC 1951 §3.2.6).
+                let mut i = 0;
+                while i < 288 {
+                    if i < 144 {
+                        lit_lengths.push(8);
+                    } else if i < 256 {
+                        lit_lengths.push(9);
+                    } else if i < 280 {
+                        lit_lengths.push(7);
+                    } else {
+                        lit_lengths.push(8);
+                    }
+                    i += 1;
+                }
+                i = 0;
+                while i < 32 {
+                    dst_lengths.push(5);
+                    i += 1;
+                }
+            } else {
+                // Dynamic tables (RFC 1951 §3.2.7).
+                let hlit = inf_bits(&mut *inf, &data[0..data.len()], 5) + 257;
+                let hdist = inf_bits(&mut *inf, &data[0..data.len()], 5) + 1;
+                let hclen = inf_bits(&mut *inf, &data[0..data.len()], 4) + 4;
+                if inf.err || hlit > 286 || hdist > 32 {
+                    inf.err = true;
+                    return;
+                }
+                // Code-length code order: 16 17 18 0 8 7 9 6 10 5
+                // 11 4 12 3 13 2 14 1 15.
+                let mut order: Vec<i32> = Vec::new();
+                order.push(16);
+                order.push(17);
+                order.push(18);
+                order.push(0);
+                order.push(8);
+                order.push(7);
+                order.push(9);
+                order.push(6);
+                order.push(10);
+                order.push(5);
+                order.push(11);
+                order.push(4);
+                order.push(12);
+                order.push(3);
+                order.push(13);
+                order.push(2);
+                order.push(14);
+                order.push(1);
+                order.push(15);
+                let mut cl_lengths: Vec<i32> = Vec::new();
+                let mut i = 0;
+                while i < 19 {
+                    cl_lengths.push(0);
+                    i += 1;
+                }
+                i = 0;
+                while i < hclen {
+                    cl_lengths[order[i]] = inf_bits(&mut *inf, &data[0..data.len()], 3);
+                    i += 1;
+                }
+                if inf.err {
+                    return;
+                }
+                let mut cl_counts: Vec<i32> = Vec::new();
+                let mut cl_symbols: Vec<i32> = Vec::new();
+                if !inf_build(&cl_lengths, &mut cl_counts, &mut cl_symbols) {
+                    inf.err = true;
+                    return;
+                }
+                // Read lit + dist lengths with repeat codes.
+                let total = hlit + hdist;
+                let mut lengths: Vec<i32> = Vec::new();
+                while lengths.len() < total && !inf.err {
+                    let sym = inf_decode(&mut *inf, &data[0..data.len()], &cl_counts, &cl_symbols);
+                    if inf.err || sym < 0 {
+                        inf.err = true;
+                        return;
+                    }
+                    if sym < 16 {
+                        lengths.push(sym);
+                    } else if sym == 16 {
+                        if lengths.len() == 0 {
+                            inf.err = true;
+                            return;
+                        }
+                        let prev = lengths[lengths.len() - 1];
+                        let rep = 3 + inf_bits(&mut *inf, &data[0..data.len()], 2);
+                        let mut k = 0;
+                        while k < rep {
+                            lengths.push(prev);
+                            k += 1;
+                        }
+                    } else if sym == 17 {
+                        let rep = 3 + inf_bits(&mut *inf, &data[0..data.len()], 3);
+                        let mut k = 0;
+                        while k < rep {
+                            lengths.push(0);
+                            k += 1;
+                        }
+                    } else if sym == 18 {
+                        let rep = 11 + inf_bits(&mut *inf, &data[0..data.len()], 7);
+                        let mut k = 0;
+                        while k < rep {
+                            lengths.push(0);
+                            k += 1;
+                        }
+                    } else {
+                        inf.err = true;
+                        return;
+                    }
+                }
+                if inf.err || lengths.len() != total {
+                    inf.err = true;
+                    return;
+                }
+                // The end-of-block code (256) must be present.
+                if lengths[256] == 0 {
+                    inf.err = true;
+                    return;
+                }
+                let mut i2 = 0;
+                while i2 < hlit {
+                    lit_lengths.push(lengths[i2]);
+                    i2 += 1;
+                }
+                while i2 < total {
+                    dst_lengths.push(lengths[i2]);
+                    i2 += 1;
+                }
+            }
+            let mut lit_counts: Vec<i32> = Vec::new();
+            let mut lit_symbols: Vec<i32> = Vec::new();
+            let mut dst_counts: Vec<i32> = Vec::new();
+            let mut dst_symbols: Vec<i32> = Vec::new();
+            if !inf_build(&lit_lengths, &mut lit_counts, &mut lit_symbols) {
+                inf.err = true;
+                return;
+            }
+            if !inf_build(&dst_lengths, &mut dst_counts, &mut dst_symbols) {
+                inf.err = true;
+                return;
+            }
+            inf_block(
+                &mut *inf,
+                data,
+                &mut *out,
+                member_start,
+                &lit_counts,
+                &lit_symbols,
+                &dst_counts,
+                &dst_symbols,
+            );
+        } else {
+            inf.err = true;
+            return;
+        }
+    }
+}
+
+// ---- gzip container (RFC 1952) ----
+
+fn le16(data: &[u8], pos: i32) -> i32 {
+    return (data[pos] as i32) | ((data[pos + 1] as i32) << 8);
+}
+
+fn le32(data: &[u8], pos: i32) -> u32 {
+    let v = (data[pos] as u32) | ((data[pos + 1] as u32) << 8) | ((data[pos + 2] as u32) << 16) | ((data[pos + 3] as u32) << 24);
+    return v & MASK32;
+}
+
+// Parse and validate one member header starting at `start`.
+// Returns the offset of the first DEFLATE byte, or -1 when the
+// header is invalid or truncated.
+fn parse_header(data: &[u8], start: i32) -> i32 {
+    if start + 10 > data.len() {
+        return 0 - 1;
+    }
+    if data[start] != 31 || data[start + 1] != 139 {
+        return 0 - 1; // magic 1F 8B
+    }
+    if data[start + 2] != 8 {
+        return 0 - 1; // CM must be 8 (deflate)
+    }
+    let flg = data[start + 3] as i32;
+    if (flg & 224) != 0 {
+        return 0 - 1; // reserved flag bits must be zero
+    }
+    // MTIME (4), XFL (1), OS (1): any values are accepted.
+    let mut pos = start + 10;
+    if (flg & 4) != 0 {
+        // FEXTRA: XLEN little-endian, then XLEN bytes.
+        if pos + 2 > data.len() {
+            return 0 - 1;
+        }
+        let xlen = le16(&data[0..data.len()], pos);
+        pos += 2;
+        if pos + xlen > data.len() {
+            return 0 - 1;
+        }
+        pos += xlen;
+    }
+    if (flg & 8) != 0 {
+        // FNAME: zero-terminated.
+        while pos < data.len() && data[pos] != 0 {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            return 0 - 1;
+        }
+        pos += 1;
+    }
+    if (flg & 16) != 0 {
+        // FCOMMENT: zero-terminated.
+        while pos < data.len() && data[pos] != 0 {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            return 0 - 1;
+        }
+        pos += 1;
+    }
+    if (flg & 2) != 0 {
+        // FHCRC: low 16 bits of the CRC-32 of the header so far.
+        if pos + 2 > data.len() {
+            return 0 - 1;
+        }
+        let want = le16(&data[0..data.len()], pos);
+        let got = (crc32_range(&data[0..data.len()], start, pos - start) & 65535u32) as i32;
+        if want != got {
+            return 0 - 1;
+        }
+        pos += 2;
+    }
+    return pos;
+}
+
+// Decompress a gzip stream (one or more concatenated members).
+//
+// Errors (fixed strings): "invalid gzip header" (bad magic,
+// method, reserved flags, FHCRC, or a truncated/unterminated
+// header field), "invalid deflate stream" (any DEFLATE-level
+// corruption or truncation), "gzip crc mismatch",
+// "gzip size mismatch" (ISIZE), "gzip output too large"
+// (expanded size over 256 MiB), "invalid gzip" (empty input or
+// a truncated trailer / trailing garbage that is not a member).
+pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() == 0 {
+        return Err(String::from("invalid gzip"));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let member_start = out.len();
+        let body = parse_header(&data[0..data.len()], pos);
+        if body < 0 {
+            return Err(String::from("invalid gzip header"));
+        }
+        let mut inf = Inflater {
+            pos: body,
+            bitbuf: 0u32,
+            bitcnt: 0,
+            err: false,
+        };
+        inf_run(&mut inf, &data[0..data.len()], &mut out, member_start);
+        if inf.err {
+            if out.len() >= MAX_OUTPUT {
+                return Err(String::from("gzip output too large"));
+            }
+            return Err(String::from("invalid deflate stream"));
+        }
+        // Trailer: CRC-32 then ISIZE, both little-endian. ISIZE
+        // is the member's input size modulo 2^32; members here
+        // are capped far below that, so it must match exactly.
+        if inf.pos + 8 > data.len() {
+            return Err(String::from("invalid gzip"));
+        }
+        let want_crc = le32(&data[0..data.len()], inf.pos);
+        let want_size = le32(&data[0..data.len()], inf.pos + 4);
+        let produced = out.len() - member_start;
+        if (produced as u32) != want_size {
+            return Err(String::from("gzip size mismatch"));
+        }
+        if crc32_range(&out, member_start, produced) != want_crc {
+            return Err(String::from("gzip crc mismatch"));
+        }
+        pos = inf.pos + 8;
+    }
+    return Ok(out);
+}
+
+// ---- Deflate (fixed Huffman + greedy LZ77, stored fallback) ----
+
+struct BitWriter {
+    out: Vec<u8>,
+    bitbuf: u32, // pending bits, LSB first; bitbuf < 2^bitcnt
+    bitcnt: i32, // pending bit count (0..7 between calls)
+}
+
+// Append `n` bits of `code`, LSB first (the DEFLATE order for
+// block headers and extra-bit fields).
+fn put_bits(w: &mut BitWriter, code: i32, n: i32) {
+    if n == 0 {
+        return;
+    }
+    w.bitbuf = (w.bitbuf | (((code as u32) & MASK32) << w.bitcnt)) & MASK32;
+    w.bitcnt += n;
+    while w.bitcnt >= 8 {
+        let byte = (w.bitbuf & 255u32) as u8;
+        push_byte(&mut w.out, byte);
+        w.bitbuf = w.bitbuf >> 8;
+        w.bitcnt -= 8;
+    }
+}
+
+// Huffman codes are packed starting with the most significant
+// bit of the code (RFC 1951 §3.1.1), so reverse before writing.
+fn put_huff(w: &mut BitWriter, code: i32, n: i32) {
+    let mut rev = 0;
+    let mut c = code;
+    let mut i = 0;
+    while i < n {
+        rev = (rev << 1) | (c & 1);
+        c = c >> 1;
+        i += 1;
+    }
+    put_bits(&mut *w, rev, n);
+}
+
+// Flush pending bits, padding the final byte with zeros.
+fn put_align(w: &mut BitWriter) {
+    if w.bitcnt > 0 {
+        let byte = (w.bitbuf & 255u32) as u8;
+        push_byte(&mut w.out, byte);
+        w.bitbuf = 0u32;
+        w.bitcnt = 0;
+    }
+}
+
+// Fixed literal/length code for `sym` (0..287), RFC 1951
+// §3.2.6: 0-143: 8 bits from 0x30, 144-255: 9 bits from
+// 0x190, 256-279: 7 bits from 0, 280-287: 8 bits from 0xC0.
+fn fixed_lit_code(sym: i32) -> i32 {
+    if sym < 144 {
+        return 48 + sym;
+    }
+    if sym < 256 {
+        return 400 + (sym - 144);
+    }
+    if sym < 280 {
+        return sym - 256;
+    }
+    return 192 + (sym - 280);
+}
+
+fn fixed_lit_bits(sym: i32) -> i32 {
+    if sym < 144 {
+        return 8;
+    }
+    if sym < 256 {
+        return 9;
+    }
+    if sym < 280 {
+        return 7;
+    }
+    return 8;
+}
+
+// Index into the length tables for a match length 3..258.
+// Length 258 uses symbol 285 (index 28, no extra bits); every
+// other length uses the largest base not exceeding it.
+fn length_index(len_bases: &Vec<i32>, len: i32) -> i32 {
+    if len == 258 {
+        return 28;
+    }
+    let mut idx = 0;
+    let mut i = 0;
+    while i < 28 {
+        if len_bases[i] <= len {
+            idx = i;
+        }
+        i += 1;
+    }
+    return idx;
+}
+
+// Index into the distance tables for a distance 1..32768.
+fn dist_index(dst_bases: &Vec<i32>, dist: i32) -> i32 {
+    let mut idx = 0;
+    let mut i = 0;
+    while i < 30 {
+        if dst_bases[i] <= dist {
+            idx = i;
+        }
+        i += 1;
+    }
+    return idx;
+}
+
+// Bit cost of one token: a literal (dist == 0, sym is the byte)
+// or a match (sym is the length, dist the distance).
+fn token_bits(
+    sym: i32,
+    dist: i32,
+    len_bases: &Vec<i32>,
+    len_extra: &Vec<i32>,
+    dst_bases: &Vec<i32>,
+    dst_extra: &Vec<i32>,
+) -> i32 {
+    if dist == 0 {
+        return fixed_lit_bits(sym);
+    }
+    let li = length_index(len_bases, sym);
+    let di = dist_index(dst_bases, dist);
+    return fixed_lit_bits(257 + li) + len_extra[li] + 5 + dst_extra[di];
+}
+
+fn hash3(data: &[u8], pos: i32) -> i32 {
+    let a = data[pos] as i32;
+    let b = data[pos + 1] as i32;
+    let c = data[pos + 2] as i32;
+    return (((a * 251) + b) * 251 + c) & (HASH_SIZE - 1);
+}
+
+// Insert `pos` at the head of its hash chain. Positions without
+// 3 bytes ahead of them can never start a match, so they are
+// skipped.
+fn insert_pos(data: &[u8], head: &mut Vec<i32>, prev: &mut Vec<i32>, pos: i32) {
+    if pos + 2 >= data.len() {
+        return;
+    }
+    let h = hash3(&data[0..data.len()], pos);
+    prev[pos] = head[h];
+    head[h] = pos;
+}
+
+// Tokenize data[start..end] into parallel vectors: syms[i] is a
+// literal byte (dists[i] == 0) or a match length, dists[i] the
+// match distance. Greedy matching: at each position the longest
+// match among up to MAX_CHAIN hash-chain candidates inside the
+// 32 KiB window wins (ties keep the nearest candidate, which
+// the chain visits first); matches never cross `end`, so each
+// block is self-contained apart from the window. Every position
+// covered by a match is inserted into the chains, which keeps
+// later matches long on repetitive data. Returns the block's
+// fixed-Huffman bit cost including the 3-bit header and the
+// 7-bit end-of-block code.
+fn tokenize(
+    data: &[u8],
+    start: i32,
+    end: i32,
+    head: &mut Vec<i32>,
+    prev: &mut Vec<i32>,
+    syms: &mut Vec<i32>,
+    dists: &mut Vec<i32>,
+    len_bases: &Vec<i32>,
+    len_extra: &Vec<i32>,
+    dst_bases: &Vec<i32>,
+    dst_extra: &Vec<i32>,
+) -> i32 {
+    let mut cost = 3 + 7;
+    let mut i = start;
+    while i < end {
+        let mut best_len = 0;
+        let mut best_dist = 0;
+        if i + 2 < end {
+            let max_len = if end - i < 258 {
+                end - i
+            } else {
+                258
+            };
+            let mut cand = head[hash3(&data[0..data.len()], i)];
+            let mut steps = 0;
+            while cand >= 0 && steps < MAX_CHAIN && i - cand <= 32768 {
+                // Cheap reject: a candidate that cannot beat the
+                // current best at the deciding byte is skipped
+                // without a full compare. Overlapping matches
+                // are fine: both sides read the original input.
+                let mut l = 0;
+                if best_len == 0 || data[cand + best_len] == data[i + best_len] {
+                    while l < max_len && data[cand + l] == data[i + l] {
+                        l += 1;
+                    }
+                }
+                if l > best_len {
+                    best_len = l;
+                    best_dist = i - cand;
+                    if l >= max_len {
+                        break;
+                    }
+                }
+                cand = prev[cand];
+                steps += 1;
+            }
+        }
+        if best_len >= 3 {
+            syms.push(best_len);
+            dists.push(best_dist);
+            cost += token_bits(best_len, best_dist, len_bases, len_extra, dst_bases, dst_extra);
+            let mut p = i;
+            while p < i + best_len {
+                insert_pos(&data[0..data.len()], &mut *head, &mut *prev, p);
+                p += 1;
+            }
+            i += best_len;
+        } else {
+            let byte = data[i] as i32;
+            syms.push(byte);
+            dists.push(0);
+            cost += token_bits(byte, 0, len_bases, len_extra, dst_bases, dst_extra);
+            insert_pos(&data[0..data.len()], &mut *head, &mut *prev, i);
+            i += 1;
+        }
+    }
+    return cost;
+}
+
+// Emit one fixed-Huffman block (BTYPE=01) for the tokens.
+fn emit_fixed(
+    w: &mut BitWriter,
+    final_block: bool,
+    syms: &Vec<i32>,
+    dists: &Vec<i32>,
+    len_bases: &Vec<i32>,
+    len_extra: &Vec<i32>,
+    dst_bases: &Vec<i32>,
+    dst_extra: &Vec<i32>,
+) {
+    put_bits(
+        &mut *w,
+        if final_block {
+            1
+        } else {
+            0
+        },
+        1,
+    );
+    put_bits(&mut *w, 1, 2);
+    let mut i = 0;
+    while i < syms.len() {
+        let sym = syms[i];
+        let dist = dists[i];
+        if dist == 0 {
+            put_huff(&mut *w, fixed_lit_code(sym), fixed_lit_bits(sym));
+        } else {
+            let li = length_index(len_bases, sym);
+            let ls = 257 + li;
+            put_huff(&mut *w, fixed_lit_code(ls), fixed_lit_bits(ls));
+            put_bits(&mut *w, sym - len_bases[li], len_extra[li]);
+            let di = dist_index(dst_bases, dist);
+            put_huff(&mut *w, di, 5); // fixed distance codes are 5 bits
+            put_bits(&mut *w, dist - dst_bases[di], dst_extra[di]);
+        }
+        i += 1;
+    }
+    put_huff(&mut *w, fixed_lit_code(256), fixed_lit_bits(256));
+}
+
+// Emit one stored block (BTYPE=00) for data[start..end], whose
+// length must fit in 65535.
+fn emit_stored(w: &mut BitWriter, data: &[u8], start: i32, end: i32, final_block: bool) {
+    put_bits(
+        &mut *w,
+        if final_block {
+            1
+        } else {
+            0
+        },
+        1,
+    );
+    put_bits(&mut *w, 0, 2);
+    put_align(&mut *w);
+    let len = end - start;
+    let nlen = (len ^ 65535) & 65535;
+    push_byte(&mut w.out, (len & 255) as u8);
+    push_byte(&mut w.out, ((len >> 8) & 255) as u8);
+    push_byte(&mut w.out, (nlen & 255) as u8);
+    push_byte(&mut w.out, ((nlen >> 8) & 255) as u8);
+    let mut i = start;
+    while i < end {
+        push_byte(&mut w.out, data[i]);
+        i += 1;
+    }
+}
+
+// Compress `data` into a complete gzip stream (one member).
+//
+// Strategy (see the file header): fixed-Huffman DEFLATE with
+// greedy LZ77 hash-chain matching, in blocks of at most 65535
+// input bytes; a block falls back to stored form when that is
+// smaller, so the output is never much larger than the input
+// (at most 5 bytes of stored overhead per 65535 input bytes,
+// plus 18 bytes of gzip header/trailer). The header carries no
+// name or timestamp (MTIME 0, OS 255), so compressing the same
+// input always yields the same bytes.
+pub fn compress(data: &[u8]) -> Vec<u8> {
+    let len_bases = length_bases();
+    let len_extra = length_extra();
+    let dst_bases = dist_bases();
+    let dst_extra = dist_extra();
+    let mut head: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < HASH_SIZE {
+        head.push(0 - 1);
+        i += 1;
+    }
+    let mut prev: Vec<i32> = Vec::new();
+    i = 0;
+    while i < data.len() {
+        prev.push(0 - 1);
+        i += 1;
+    }
+    let mut w = BitWriter {
+        out: Vec::new(),
+        bitbuf: 0u32,
+        bitcnt: 0,
+    };
+    // Header: magic, CM=8, FLG=0, MTIME=0, XFL=0, OS=255.
+    push_byte(&mut w.out, 31u8);
+    push_byte(&mut w.out, 139u8);
+    push_byte(&mut w.out, 8u8);
+    push_byte(&mut w.out, 0u8);
+    push_byte(&mut w.out, 0u8);
+    push_byte(&mut w.out, 0u8);
+    push_byte(&mut w.out, 0u8);
+    push_byte(&mut w.out, 0u8);
+    push_byte(&mut w.out, 0u8);
+    push_byte(&mut w.out, 255u8);
+    let mut start = 0;
+    let mut done = false;
+    while !done {
+        let mut end = start + BLOCK_INPUT;
+        if end > data.len() {
+            end = data.len();
+        }
+        let final_block = end >= data.len();
+        let mut syms: Vec<i32> = Vec::new();
+        let mut dists: Vec<i32> = Vec::new();
+        let fixed_cost = tokenize(
+            &data[0..data.len()],
+            start,
+            end,
+            &mut head,
+            &mut prev,
+            &mut syms,
+            &mut dists,
+            &len_bases,
+            &len_extra,
+            &dst_bases,
+            &dst_extra,
+        );
+        // Stored cost: 3 header bits, padding to a byte
+        // boundary, 4 LEN/NLEN bytes, then the raw bytes.
+        let pad = (8 - ((w.bitcnt + 3) % 8)) % 8;
+        let stored_cost = 3 + pad + 32 + (end - start) * 8;
+        if fixed_cost <= stored_cost {
+            emit_fixed(
+                &mut w,
+                final_block,
+                &syms,
+                &dists,
+                &len_bases,
+                &len_extra,
+                &dst_bases,
+                &dst_extra,
+            );
+        } else {
+            emit_stored(&mut w, &data[0..data.len()], start, end, final_block);
+        }
+        start = end;
+        done = final_block;
+    }
+    put_align(&mut w);
+    // Trailer: CRC-32 and ISIZE (input size modulo 2^32).
+    let crc = crc32(&data[0..data.len()]);
+    push_byte(&mut w.out, (crc & 255u32) as u8);
+    push_byte(&mut w.out, ((crc >> 8) & 255u32) as u8);
+    push_byte(&mut w.out, ((crc >> 16) & 255u32) as u8);
+    push_byte(&mut w.out, ((crc >> 24) & 255u32) as u8);
+    let size = data.len();
+    push_byte(&mut w.out, (size & 255) as u8);
+    push_byte(&mut w.out, ((size >> 8) & 255) as u8);
+    push_byte(&mut w.out, ((size >> 16) & 255) as u8);
+    push_byte(&mut w.out, ((size >> 24) & 255) as u8);
+    return w.out;
+}
+
+// ---- Tests ----
+//
+// The fixtures below are embedded as hex so `ferra test` is
+// self-contained. Provenance: the stored/fixed/dynamic/header-
+// flags/multi-member streams were produced with zlib (raw
+// DEFLATE at level 0, level 6 with Z_FIXED, and level 9
+// respectively, wrapped in a hand-built RFC 1952 header); the
+// level 1/6/9 streams are verbatim output of the system gzip
+// 1.12 (`gzip -<level> -n`). Interop against the system gzip in
+// both directions was additionally verified outside the test
+// suite (see README.md).
+
+fn test_str_bytes(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        out.push(s[i] as u8);
+        i += 1;
+    }
+    return out;
+}
+
+fn test_hex_val(c: char) -> i32 {
+    if c >= '0' && c <= '9' {
+        return (c as i32) - 48;
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c as i32) - 87;
+    }
+    return 0 - 1;
+}
+
+fn test_hex_bytes(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i + 1 < s.len() {
+        let hi = test_hex_val(s[i]);
+        let lo = test_hex_val(s[i + 1]);
+        out.push((hi * 16 + lo) as u8);
+        i += 2;
+    }
+    return out;
+}
+
+fn test_bytes_eq(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn test_clone(data: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        out.push(data[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn test_must_decompress(data: &Vec<u8>) -> Vec<u8> {
+    match decompress(data) {
+        Ok(plain) => {
+            return plain;
+        }
+        Err(e) => {
+            panic!("decompress failed: {}", e);
+        },
+    }
+    let empty: Vec<u8> = Vec::new();
+    return empty;
+}
+
+// The error message from decompress, or "" when it succeeds.
+fn test_err(data: &Vec<u8>) -> String {
+    match decompress(data) {
+        Ok(plain) => {
+            let _ = plain.len();
+            return String::from("");
+        }
+        Err(e) => {
+            return e;
+        },
+    }
+}
+
+fn test_roundtrip(data: &Vec<u8>) -> Vec<u8> {
+    let packed = compress(data);
+    let plain = test_must_decompress(&packed);
+    assert!(test_bytes_eq(&plain, data));
+    return packed;
+}
+
+// Deterministic pseudo-random bytes (a 32-bit LCG; the high
+// byte is taken because the low bits of an LCG are weak).
+fn test_random(n: i32, seed: u32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut state = seed;
+    let mut i = 0;
+    while i < n {
+        state = (state * 1664525u32 + 1013904223u32) & MASK32;
+        out.push(((state >> 24) & 255u32) as u8);
+        i += 1;
+    }
+    return out;
+}
+
+#[test]
+fn crc32_known_values() {
+    let empty: Vec<u8> = Vec::new();
+    assert_eq!(crc32(&empty), 0u32);
+    let digits = test_str_bytes("123456789");
+    assert_eq!(crc32(&digits), 3421780262u32); // 0xCBF43926
+}
+
+#[test]
+fn empty_roundtrip_exact_bytes() {
+    let empty: Vec<u8> = Vec::new();
+    let packed = test_roundtrip(&empty);
+    // Header, one fixed block holding only end-of-block
+    // (03 00), then a zero CRC and zero ISIZE.
+    let want = test_hex_bytes("1f8b08000000000000ff03000000000000000000");
+    assert!(test_bytes_eq(&packed, &want));
+    let plain = test_must_decompress(&want);
+    assert_eq!(plain.len(), 0);
+}
+
+#[test]
+fn small_roundtrip_and_header() {
+    let data = test_str_bytes("hello gzip\n");
+    let packed = test_roundtrip(&data);
+    assert_eq!(packed[0] as i32, 31);
+    assert_eq!(packed[1] as i32, 139);
+    assert_eq!(packed[2] as i32, 8);
+    assert_eq!(packed[3] as i32, 0);
+    assert_eq!(packed[9] as i32, 255);
+    // ISIZE trailer field is the input length.
+    assert_eq!(packed[packed.len() - 4] as i32, data.len());
+    assert_eq!(packed[packed.len() - 1] as i32, 0);
+}
+
+#[test]
+fn compress_is_deterministic() {
+    let data = test_str_bytes("same input, same output, every time. same input!");
+    let a = compress(&data);
+    let b = compress(&data);
+    assert!(test_bytes_eq(&a, &b));
+}
+
+#[test]
+fn repetitive_compresses_well() {
+    let mut text = String::from("");
+    let mut i = 0;
+    while i < 200 {
+        text.push_str("Ferra gzip: pure Ferra DEFLATE, no dependencies. ");
+        i += 1;
+    }
+    let data = test_str_bytes(&text);
+    let packed = test_roundtrip(&data);
+    assert!(packed.len() * 10 < data.len());
+}
+
+#[test]
+fn all_byte_values_roundtrip() {
+    let mut data: Vec<u8> = Vec::new();
+    let mut rep = 0;
+    while rep < 40 {
+        let mut b = 0;
+        while b < 256 {
+            data.push(b as u8);
+            b += 1;
+        }
+        rep += 1;
+    }
+    test_roundtrip(&data);
+}
+
+#[test]
+fn incompressible_roundtrip_stored_bound() {
+    let data = test_random(50000, 12345u32);
+    let packed = test_roundtrip(&data);
+    // Stored fallback: at most the 18-byte container plus one
+    // 5-byte stored block header over the input size.
+    assert!(packed.len() <= data.len() + 32);
+}
+
+#[test]
+fn larger_input_crosses_blocks() {
+    // 200000 bytes crosses three 65535-byte blocks; the period
+    // (251) exercises matches at a non-trivial distance.
+    let mut data: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 200000 {
+        data.push((i % 251) as u8);
+        i += 1;
+    }
+    let packed = test_roundtrip(&data);
+    assert!(packed.len() * 20 < data.len());
+}
+
+#[test]
+fn larger_incompressible_crosses_blocks() {
+    let data = test_random(150000, 987654321u32);
+    let packed = test_roundtrip(&data);
+    assert!(packed.len() <= data.len() + 64);
+}
+
+#[test]
+fn fixture_stored_block() {
+    let packed = test_hex_bytes(
+        "1f8b08000000000000ff012c00d3ff73746f72656420626c6f636b207061796c6f61642c206e6f7420636f6d7072657373656420617420616c6c2100a5a0af2c000000",
+    );
+    let plain = test_must_decompress(&packed);
+    let want = test_str_bytes("stored block payload, not compressed at all!");
+    assert!(test_bytes_eq(&plain, &want));
+}
+
+#[test]
+fn fixture_fixed_huffman() {
+    let packed = test_hex_bytes(
+        "1f8b08000000000000ffcb48cdc9c957c840903a0a699915a9290a19a56969b989790ae5f94539298ac82a20a42200caa122d13a000000",
+    );
+    let plain = test_must_decompress(&packed);
+    let want = test_str_bytes("hello hello hello, fixed huffman world! hello hello hello!");
+    assert!(test_bytes_eq(&plain, &want));
+}
+
+#[test]
+fn fixture_dynamic_huffman() {
+    // 100 generated lines, zlib level 9 (dynamic Huffman).
+    let mut hex = String::from(
+        "1f8b08000000000000ffa5d85b6a23410c85e1f759452da125956eb39b66d24e0c6d67701c02597d",
+    );
+    hex.push_str("c8065482b381f3f453faa8f37a3fc6f6775c8ec7631fafdfd7ffe3e5b89cfbf3186f9f97cb6dbf8f");
+    hex.push_str("6d7c5def2fef5fe3bc3e8fc77e8edbfefcf7363e9e8f63bffd397f07a81ca0f5009703bc1e907240");
+    hex.push_str("d603b31c98eb012d07743d60e580ad07bc1cf0f5409403b11ec872201b21d52952a7c5458c8d1aa9");
+    hex.push_str("ce911a3d521d24358aa43a496a34497594d4a892ea2ca9d125d56152a34caad3a4469b54c7498d3a");
+    hex.push_str("b9ae931b75725d2777decac563d9a893eb3ab95127d77572a34eaeebe4469d5cd7c98d3ab9ae931b");
+    hex.push_str("75725d2737eae4ba4e6ed429759dd2a853ea3aa551a7d4754ae7962f8e79a34ea9eb94469d52d729");
+    hex.push_str("8d3aa5ae531a758aa3369340712689ea6c6e30cf08f5d96414685350a1cd89126d2a6ab46928d2a6");
+    hex.push_str("c3489b01236d268c34dd60a429c148538691a602234d278c345518696a30d2d461a469c048d38491");
+    hex.push_str("661b8c34231869c630d24c60a4d98491660a23cd0c469a398c340b18699630d27c8391e60423cd19");
+    hex.push_str("469a0b8c349f28d25c51a4b9a148734791e68122cd13455a6c28d282e07f3446911682222d268cb4");
+    hex.push_str("5018696130d2c261a445c0488b8491961b8cb4241869c930d25260a4e58491960a232d0d465a3a8c");
+    hex.push_str("b40c18699908d27e00fe56ac9b041a0000");
+    let packed = test_hex_bytes(&hex);
+    let mut text = String::from("");
+    let mut i = 0;
+    while i < 100 {
+        let line = format!(
+            "line {}: ferra gzip deflate huffman {} window literal match stream\n",
+            i,
+            i % 37,
+        );
+        text.push_str(&line);
+        i += 1;
+    }
+    let want = test_str_bytes(&text);
+    assert_eq!(want.len(), 6660);
+    let plain = test_must_decompress(&packed);
+    assert!(test_bytes_eq(&plain, &want));
+}
+
+#[test]
+fn fixture_system_gzip_levels() {
+    // Verbatim `gzip -1/-6/-9 -n` output (gzip 1.12) for the
+    // fox sentence repeated 40 times (1800 bytes).
+    let mut text = String::from("");
+    let mut i = 0;
+    while i < 40 {
+        text.push_str("The quick brown fox jumps over the lazy dog. ");
+        i += 1;
+    }
+    let want = test_str_bytes(&text);
+    let level1 = test_hex_bytes(
+        "1f8b08000000000004030bc94855282ccd4cce56482aca2fcf5348cbaf50c82acd2d2856c82f4b2d5228014ae72456552aa4e4a7eb29848c2a1e0d8dd1b4319a53468b82d1827178551300e6c3956408070000",
+    );
+    let level6 = test_hex_bytes(
+        "1f8b08000000000000030bc94855282ccd4cce56482aca2fcf5348cbaf50c82acd2d2856c82f4b2d5228014ae72456552aa4e4a7eb29848c2a1e553caa7854f1a8e251c5c34b3100e6c3956408070000",
+    );
+    let level9 = test_hex_bytes(
+        "1f8b08000000000002030bc94855282ccd4cce56482aca2fcf5348cbaf50c82acd2d2856c82f4b2d5228014ae72456552aa4e4a7eb29848c2a1e553caa7854f1a8e251c5c34b3100e6c3956408070000",
+    );
+    assert!(test_bytes_eq(&test_must_decompress(&level1), &want));
+    assert!(test_bytes_eq(&test_must_decompress(&level6), &want));
+    assert!(test_bytes_eq(&test_must_decompress(&level9), &want));
+}
+
+#[test]
+fn fixture_header_flags() {
+    // FTEXT | FHCRC | FEXTRA | FNAME | FCOMMENT all set, with
+    // an extra field, name "hello.txt" and a comment.
+    let packed = test_hex_bytes(
+        "1f8b081f0000000000ff0800414204006162636468656c6c6f2e747874006120636f6d6d656e740060b9cb484d4c492d5248cb494c2f562848acccc94f4c010076bde90e14000000",
+    );
+    let plain = test_must_decompress(&packed);
+    let want = test_str_bytes("header flags payload");
+    assert!(test_bytes_eq(&plain, &want));
+}
+
+#[test]
+fn fixture_multi_member() {
+    let packed = test_hex_bytes(
+        "1f8b08000000000000ff4bcb2c2a2e51c84dcd4d4a2dd25300005c9d3c500e0000001f8b08000000000000ff2b4e4dcecf4b51c84dcd4d4a2d52040076e1f7a20e000000",
+    );
+    let plain = test_must_decompress(&packed);
+    let want = test_str_bytes("first member. second member!");
+    assert!(test_bytes_eq(&plain, &want));
+}
+
+#[test]
+fn corrupt_headers_rejected() {
+    let empty: Vec<u8> = Vec::new();
+    assert_eq!(test_err(&empty), "invalid gzip");
+    let plain = test_str_bytes("not a gzip stream at all, just text");
+    assert_eq!(test_err(&plain), "invalid gzip header");
+    let data = test_str_bytes("hello gzip\n");
+    let packed = compress(&data);
+    let mut bad_magic = test_clone(&packed);
+    bad_magic[0] = 30u8;
+    assert_eq!(test_err(&bad_magic), "invalid gzip header");
+    let mut bad_method = test_clone(&packed);
+    bad_method[2] = 7u8;
+    assert_eq!(test_err(&bad_method), "invalid gzip header");
+    let mut bad_flags = test_clone(&packed);
+    bad_flags[3] = 32u8; // reserved flag bit
+    assert_eq!(test_err(&bad_flags), "invalid gzip header");
+    // Header claims a file name that never terminates.
+    let mut bad_name = test_clone(&packed);
+    bad_name[3] = 8u8;
+    assert!(test_err(&bad_name).len() > 0);
+}
+
+#[test]
+fn corrupt_trailer_rejected() {
+    let data = test_str_bytes("trailer checks matter, trailer checks matter");
+    let packed = compress(&data);
+    let mut bad_crc = test_clone(&packed);
+    let n = bad_crc.len();
+    bad_crc[n - 8] = (bad_crc[n - 8] ^ 1u8) as u8;
+    assert_eq!(test_err(&bad_crc), "gzip crc mismatch");
+    let mut bad_size = test_clone(&packed);
+    let m = bad_size.len();
+    bad_size[m - 1] = (bad_size[m - 1] ^ 1u8) as u8;
+    assert_eq!(test_err(&bad_size), "gzip size mismatch");
+}
+
+#[test]
+fn corrupt_body_rejected() {
+    let data = test_str_bytes("hello hello hello, fixed huffman world! hello hello hello!");
+    let packed = compress(&data);
+    // Truncated stream (trailer cut off).
+    let mut truncated: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < packed.len() - 4 {
+        truncated.push(packed[i]);
+        i += 1;
+    }
+    assert!(test_err(&truncated).len() > 0);
+    // Truncated to just the header.
+    let mut header_only: Vec<u8> = Vec::new();
+    i = 0;
+    while i < 10 {
+        header_only.push(packed[i]);
+        i += 1;
+    }
+    assert!(test_err(&header_only).len() > 0);
+    // A flipped payload byte must not silently succeed: it
+    // either breaks DEFLATE or fails the CRC check.
+    let mut flipped = test_clone(&packed);
+    flipped[12] = (flipped[12] ^ 255u8) as u8;
+    assert!(test_err(&flipped).len() > 0);
+    // Trailing garbage after a valid member.
+    let mut garbage = test_clone(&packed);
+    garbage.push(65u8);
+    assert!(test_err(&garbage).len() > 0);
+}
+
+#[test]
+fn corrupt_deflate_rejected() {
+    // BFINAL=1, BTYPE=11 (reserved) as the only DEFLATE byte.
+    let reserved = test_hex_bytes("1f8b08000000000000ff070000000000000000");
+    assert_eq!(test_err(&reserved), "invalid deflate stream");
+    // Stored block whose NLEN is not the complement of LEN.
+    let bad_nlen = test_hex_bytes("1f8b08000000000000ff010200000068690000000000000000");
+    assert_eq!(test_err(&bad_nlen), "invalid deflate stream");
+    // Header-flags fixture with one name byte changed: the
+    // FHCRC no longer matches.
+    let mut bad_fhcrc = test_hex_bytes(
+        "1f8b081f0000000000ff0800414204006162636468656c6c6f2e747874006120636f6d6d656e740060b9cb484d4c492d5248cb494c2f562848acccc94f4c010076bde90e14000000",
+    );
+    bad_fhcrc[20] = 120u8;
+    assert_eq!(test_err(&bad_fhcrc), "invalid gzip header");
+}

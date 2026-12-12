@@ -775,8 +775,39 @@ impl<'a> BChecker<'a> {
                         // v4.5: assert macros return `()`;
                         // run_capture returns an exit code.
                         "assert!" | "assert_eq!" => return Ty::Unit,
-                        "std::process::run_capture" => {
+                        "std::process::run_capture"
+                        | "std::process::exit" => {
                             return Ty::Int(crate::typecheck::IntTy::I32);
+                        }
+                        "std::process::id" | "__ferra_io_open" => {
+                            return Ty::Int(crate::typecheck::IntTy::I64);
+                        }
+                        "std::process::spawn" | "std::process::wait" => {
+                            return Ty::Named(
+                                "Result".to_string(),
+                                vec![
+                                    Ty::Int(crate::typecheck::IntTy::I64),
+                                    Ty::String,
+                                ],
+                            );
+                        }
+                        "std::process::spawn_pipe" => {
+                            return Ty::Named(
+                                "Result".to_string(),
+                                vec![
+                                    Ty::Tuple(vec![
+                                        Ty::Int(crate::typecheck::IntTy::I64),
+                                        Ty::Int(crate::typecheck::IntTy::I32),
+                                    ]),
+                                    Ty::String,
+                                ],
+                            );
+                        }
+                        "std::io::write_fd" | "std::io::close_fd" => {
+                            return Ty::Named(
+                                "Result".to_string(),
+                                vec![Ty::Unit, Ty::String],
+                            );
                         }
                         // B0b: `format!` builds a `String`; the
                         // `std::fs` builtins return `Result`s (and
@@ -788,7 +819,8 @@ impl<'a> BChecker<'a> {
                         "std::fs::read_to_string"
                         | "std::env::current_dir"
                         | "std::io::read_stdin_line"
-                        | "std::io::read_stdin_bytes" => {
+                        | "std::io::read_stdin_bytes"
+                        | "std::io::read_fd" => {
                             return Ty::Named(
                                 "Result".to_string(),
                                 vec![Ty::String, Ty::String],
@@ -845,6 +877,8 @@ impl<'a> BChecker<'a> {
                         }
                         "std::fs::write"
                         | "std::fs::write_bytes"
+                        | "std::fs::append"
+                        | "std::fs::append_bytes"
                         | "std::fs::set_executable"
                         | "std::fs::create_dir_all"
                         | "std::fs::remove_file"
@@ -967,6 +1001,21 @@ impl<'a> BChecker<'a> {
                         }
                         "std::thread::sleep" | "std::thread::yield_now" => {
                             return Ty::Unit;
+                        }
+                        // v4.6: `std::time` returns plain integers
+                        // (and one integer tuple) — all Copy.
+                        "std::time::unix_now"
+                        | "std::time::unix_now_millis"
+                        | "std::time::monotonic_nanos"
+                        | "std::time::elapsed_nanos"
+                        | "std::time::elapsed_millis" => {
+                            return Ty::Int(crate::typecheck::IntTy::I64);
+                        }
+                        "std::time::unix_now_parts" => {
+                            return Ty::Tuple(vec![
+                                Ty::Int(crate::typecheck::IntTy::I64),
+                                Ty::Int(crate::typecheck::IntTy::I32),
+                            ]);
                         }
                         "std::sync::mpsc::unbounded_channel" => {
                             return Ty::Tuple(vec![
@@ -1362,6 +1411,43 @@ impl<'a> BChecker<'a> {
                     }
                     if name == "split" || name == "lines" || name == "keys" {
                         return Ty::Vec(Box::new(Ty::String));
+                    }
+                    if name == "values" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, a)
+                                if n == "HashMap" && a.len() == 2 =>
+                            {
+                                Ty::Vec(Box::new(a[1].clone()))
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "sort" {
+                        return Ty::Unit;
+                    }
+                    if name == "read_line" || name == "read_bytes" {
+                        return Ty::Named(
+                            "Result".to_string(),
+                            vec![Ty::String, Ty::String],
+                        );
+                    }
+                    if name == "write_line" || name == "flush" {
+                        return Ty::Named(
+                            "Result".to_string(),
+                            vec![Ty::Unit, Ty::String],
+                        );
+                    }
+                    if name == "map" || name == "filter" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Vec(e) => Ty::Vec(e),
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "fold" {
+                        return args
+                            .first()
+                            .map(|a| self.expr_ty(a))
+                            .unwrap_or(Ty::Error);
                     }
                     // v1.1: a trait method call — its return type,
                     // with `Self` replaced by the receiver type (or
@@ -2066,6 +2152,14 @@ impl<'a> BChecker<'a> {
                         | "std::fs::read_to_string"
                         | "std::fs::write"
                         | "std::fs::write_bytes"
+                        | "std::fs::append"
+                        | "std::fs::append_bytes"
+                        | "std::time::unix_now"
+                        | "std::time::unix_now_parts"
+                        | "std::time::unix_now_millis"
+                        | "std::time::monotonic_nanos"
+                        | "std::time::elapsed_nanos"
+                        | "std::time::elapsed_millis"
                         | "std::fs::set_executable"
                         | "std::fs::create_dir_all"
                         | "std::fs::remove_file"
@@ -2073,7 +2167,16 @@ impl<'a> BChecker<'a> {
                         | "std::fs::read_dir"
                         | "std::env::current_dir"
                         | "std::io::read_stdin_line"
-                        | "std::io::read_stdin_bytes" => {
+                        | "std::io::read_stdin_bytes"
+                        | "std::io::read_fd"
+                        | "std::io::write_fd"
+                        | "std::io::close_fd"
+                        | "__ferra_io_open"
+                        | "std::process::spawn"
+                        | "std::process::spawn_pipe"
+                        | "std::process::wait"
+                        | "std::process::id"
+                        | "std::process::exit" => {
                             // B0b: these return owned values (or
                             // `()`) that borrow from nothing local;
                             // their arguments are only read.
@@ -3612,12 +3715,29 @@ impl<'a> BChecker<'a> {
                 | "std::fs::read_to_string"
                 | "std::fs::write"
                 | "std::fs::write_bytes"
+                | "std::fs::append"
+                | "std::fs::append_bytes"
+                | "std::time::unix_now"
+                | "std::time::unix_now_parts"
+                | "std::time::unix_now_millis"
+                | "std::time::monotonic_nanos"
+                | "std::time::elapsed_nanos"
+                | "std::time::elapsed_millis"
                 | "std::fs::set_executable"
                 | "std::fs::create_dir_all"
                 | "std::fs::read_dir"
                 | "std::env::current_dir"
                 | "std::io::read_stdin_line"
-                | "std::io::read_stdin_bytes" => {
+                | "std::io::read_stdin_bytes"
+                | "std::io::read_fd"
+                | "std::io::write_fd"
+                | "std::io::close_fd"
+                | "__ferra_io_open"
+                | "std::process::spawn"
+                | "std::process::spawn_pipe"
+                | "std::process::wait"
+                | "std::process::id"
+                | "std::process::exit" => {
                     for arg in args {
                         self.check_expr(arg, Ctx::Read, Dest::Transient)?;
                     }
@@ -3732,6 +3852,50 @@ impl<'a> BChecker<'a> {
                     self.check_place_intermediates(&res)?;
                     self.check_place_roots(&res.roots, UseKind::Write)?;
                 }
+                return Ok(());
+            }
+            if name == "sort" {
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                if self.mode == Mode::Check {
+                    let res = self.resolve_place(base);
+                    self.check_place_intermediates(&res)?;
+                    self.check_place_roots(&res.roots, UseKind::Write)?;
+                }
+                return Ok(());
+            }
+            // v4.7: buffered reader/writer methods mutate the
+            // receiver (write use); arguments are only read.
+            // `write` here is only reached for BufWriter (an
+            // inherent `write` is rewritten in expand; raw
+            // pointer write is handled by type in typecheck but
+            // also lands here — a write use of the pointer
+            // place is conservative and sound).
+            if matches!(
+                name.as_str(),
+                "read_line" | "read_bytes" | "write_line" | "flush"
+            ) {
+                for arg in args {
+                    self.check_expr(arg, Ctx::Read, Dest::Transient)?;
+                }
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                if self.mode == Mode::Check {
+                    let res = self.resolve_place(base);
+                    self.check_place_intermediates(&res)?;
+                    self.check_place_roots(&res.roots, UseKind::Write)?;
+                }
+                return Ok(());
+            }
+            // v4.7: adapters borrow the source Vec; the function
+            // name is not a value. fold's init is moved.
+            if name == "map" || name == "filter" {
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                return Ok(());
+            }
+            if name == "fold" {
+                if let Some(init) = args.first() {
+                    self.check_expr(init, Ctx::Move, Dest::Transient)?;
+                }
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
                 return Ok(());
             }
             if name == "push" {

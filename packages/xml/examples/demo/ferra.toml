@@ -1,0 +1,11 @@
+[package]
+name = "xml-demo"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+xml = { path = "../.." }
+
+[[bin]]
+name = "demo"
+path = "src/main.fer"

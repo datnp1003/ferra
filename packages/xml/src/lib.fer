@@ -1,0 +1,92 @@
+
+// xml — well-formed subset: elements, attributes, text, entities.
+pub fn escape(s: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == 38 { out.push_str("&amp;"); }
+        else if c == 60 { out.push_str("&lt;"); }
+        else if c == 62 { out.push_str("&gt;"); }
+        else if c == 34 { out.push_str("&quot;"); }
+        else { out.push(c); }
+        i += 1;
+    }
+    return out;
+}
+pub fn unescape(s: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == 38 {
+            if i + 4 < s.len() && s[i+1] == 97 && s[i+2] == 109 && s[i+3] == 112 && s[i+4] == 59 { out.push(38); i += 5; }
+            else if i + 3 < s.len() && s[i+1] == 108 && s[i+2] == 116 && s[i+3] == 59 { out.push(60); i += 4; }
+            else if i + 3 < s.len() && s[i+1] == 103 && s[i+2] == 116 && s[i+3] == 59 { out.push(62); i += 4; }
+            else if i + 5 < s.len() && s[i+1] == 113 { out.push(34); i += 6; }
+            else if i + 5 < s.len() && s[i+1] == 97 && s[i+2] == 112 { out.push(39); i += 6; }
+            else { out.push(s[i]); i += 1; }
+        } else { out.push(s[i]); i += 1; }
+    }
+    return out;
+}
+pub fn element(name: &str, text: &str) -> String {
+    let mut out = String::from("<");
+    out.push_str(name); out.push(62); out.push_str(&escape(text));
+    out.push_str("</"); out.push_str(name); out.push(62);
+    return out;
+}
+pub fn root_name(doc: &str) -> String {
+    let mut i = 0;
+    while i < doc.len() && doc[i] != 60 { i += 1; }
+    i += 1;
+    if i < doc.len() && doc[i] == 63 { while i < doc.len() && doc[i] != 62 { i += 1; } i += 1; while i < doc.len() && doc[i] != 60 { i += 1; } i += 1; }
+    let mut out = String::from("");
+    while i < doc.len() && doc[i] != 62 && doc[i] != 32 && doc[i] != 47 { out.push(doc[i]); i += 1; }
+    return out;
+}
+pub fn text_of(doc: &str, name: &str) -> String {
+    // Find <name...>text</name>, return unescaped text or "".
+    let mut i = 0;
+    while i + name.len() + 1 < doc.len() {
+        if doc[i] == 60 {
+            let mut j = 0; let mut ok = true;
+            while j < name.len() { if doc[i+1+j] != name[j] { ok = false; } j += 1; }
+            if ok {
+                let mut k = i + 1 + name.len();
+                while k < doc.len() && doc[k] != 62 { k += 1; }
+                k += 1;
+                let start = k;
+                while k < doc.len() && doc[k] != 60 { k += 1; }
+                let mut raw = String::from("");
+                let mut m = start;
+                while m < k { raw.push(doc[m]); m += 1; }
+                return unescape(&raw);
+            }
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+pub fn attr_of(doc: &str, name: &str) -> String {
+    let mut i = 0;
+    while i + name.len() + 2 < doc.len() {
+        let mut j = 0; let mut ok = true;
+        while j < name.len() { if doc[i+j] != name[j] { ok = false; } j += 1; }
+        if ok && doc[i+name.len()] == 61 && doc[i+name.len()+1] == 34 {
+            let mut k = i + name.len() + 2;
+            let mut raw = String::from("");
+            while k < doc.len() && doc[k] != 34 { raw.push(doc[k]); k += 1; }
+            return unescape(&raw);
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+#[test]
+fn escape_round_trip() { assert_eq!(unescape(&escape("a<b>&\"c\"")), "a<b>&\"c\""); }
+#[test]
+fn element_write() { assert_eq!(element("p", "x&y"), "<p>x&amp;y</p>"); }
+#[test]
+fn parse_root_and_text() { let d = "<root><name>ferra</name></root>"; assert_eq!(root_name(d), "root"); assert_eq!(text_of(d, "name"), "ferra"); }
+#[test]
+fn parse_attr() { assert_eq!(attr_of("<a href=\"x&amp;y\">t</a>", "href"), "x&y"); }

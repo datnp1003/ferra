@@ -1,0 +1,143 @@
+
+// websocket — RFC 6455 handshake + frames (pure protocol helpers).
+fn rol(x: i32, n: i32) -> i32 { return (x << n) | ((x >> (32 - n)) & ((1 << n) - 1)); }
+pub fn sha1(data: &Vec<u8>) -> Vec<u8> {
+    let mut msg: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < data.len() { msg.push(data[i]); i += 1; }
+    let bitlen = data.len() as i64 * 8i64;
+    msg.push(128 as u8);
+    while msg.len() % 64 != 56 { msg.push(0 as u8); }
+    let mut shift = 56i64;
+    while shift >= 0 { msg.push(((bitlen >> shift) & 255i64) as u8); shift -= 8i64; }
+    let mut h0 = 1732584193; let mut h1 = -271733879; let mut h2 = -1732584194; let mut h3 = 271733878; let mut h4 = -1009589776;
+    let mut chunk = 0;
+    while chunk < msg.len() {
+        let mut w: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < 16 {
+            let o = chunk + j * 4;
+            w.push(((msg[o] as i32) << 24) | ((msg[o+1] as i32) << 16) | ((msg[o+2] as i32) << 8) | (msg[o+3] as i32));
+            j += 1;
+        }
+        while j < 80 { w.push(rol(w[j-3] ^ w[j-8] ^ w[j-14] ^ w[j-16], 1)); j += 1; }
+        let mut a = h0; let mut b = h1; let mut c = h2; let mut d = h3; let mut e = h4;
+        let mut t = 0;
+        while t < 80 {
+            let mut f = 0; let mut k = 0;
+            if t < 20 { f = (b & c) | ((0 - b - 1) & d); k = 1518500249; }
+            else if t < 40 { f = b ^ c ^ d; k = 1859775393; }
+            else if t < 60 { f = (b & c) | (b & d) | (c & d); k = -1894007588; }
+            else { f = b ^ c ^ d; k = -899497514; }
+            let tmp = rol(a, 5) + f + e + k + w[t];
+            e = d; d = c; c = rol(b, 30); b = a; a = tmp;
+            t += 1;
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+        chunk += 64;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let hs = vec![h0, h1, h2, h3, h4];
+    let mut m = 0;
+    while m < 5 { let mut s2 = 24; while s2 >= 0 { out.push(((hs[m] >> s2) & 255) as u8); s2 -= 8; } m += 1; }
+    return out;
+}
+pub fn base64_encode(data: &Vec<u8>) -> String {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < data.len() {
+        let b0 = data[i] as i32;
+        let mut b1 = 0; let mut b2 = 0;
+        if i + 1 < data.len() { b1 = data[i+1] as i32; }
+        if i + 2 < data.len() { b2 = data[i+2] as i32; }
+        out.push(alpha[b0 >> 2]);
+        out.push(alpha[((b0 & 3) << 4) | (b1 >> 4)]);
+        if i + 1 < data.len() { out.push(alpha[((b1 & 15) << 2) | (b2 >> 6)]); } else { out.push(61); }
+        if i + 2 < data.len() { out.push(alpha[b2 & 63]); } else { out.push(61); }
+        i += 3;
+    }
+    return out;
+}
+pub fn accept_key(client_key: &str) -> String {
+    let mut data: Vec<u8> = Vec::new();
+    let guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut i = 0;
+    while i < client_key.len() { data.push(client_key[i] as u8); i += 1; }
+    i = 0;
+    while i < guid.len() { data.push(guid[i] as u8); i += 1; }
+    return base64_encode(&sha1(&data));
+}
+pub fn handshake_response(client_key: &str) -> String {
+    return format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", accept_key(client_key));
+}
+pub fn handshake_request(host: &str, path: &str, client_key: &str) -> String {
+    return format!("GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n", path, host, client_key);
+}
+pub struct Frame { opcode: i32, payload: Vec<u8>, consumed: i32 }
+pub fn encode_frame(opcode: i32, payload: &Vec<u8>, mask: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push((128 | opcode) as u8);
+    let masked = mask.len() == 4;
+    let mut len_byte = payload.len();
+    if masked { len_byte += 128; }
+    if payload.len() < 126 { out.push(len_byte as u8); }
+    else if payload.len() < 65536 {
+        out.push((126 + if masked { 128 } else { 0 }) as u8);
+        out.push((payload.len() >> 8) as u8); out.push((payload.len() & 255) as u8);
+    } else {
+        out.push((127 + if masked { 128 } else { 0 }) as u8);
+        let mut s = 56;
+        while s >= 0 { out.push(((payload.len() >> s) & 255) as u8); s -= 8; }
+    }
+    if masked { let mut i = 0; while i < 4 { out.push(mask[i]); i += 1; } }
+    let mut i = 0;
+    while i < payload.len() {
+        let mut b = payload[i] as i32;
+        if masked { b = b ^ (mask[i % 4] as i32); }
+        out.push(b as u8); i += 1;
+    }
+    return out;
+}
+pub fn decode_frame(data: &Vec<u8>) -> Result<Frame, String> {
+    if data.len() < 2 { return Err(String::from("short frame")); }
+    let opcode = (data[0] as i32) & 15;
+    let masked = ((data[1] as i32) & 128) != 0;
+    let mut len = (data[1] as i32) & 127;
+    let mut pos = 2;
+    if len == 126 { if data.len() < 4 { return Err(String::from("short frame")); } len = ((data[2] as i32) << 8) | (data[3] as i32); pos = 4; }
+    else if len == 127 { return Err(String::from("64-bit frame length not supported")); }
+    let mut mask: Vec<u8> = Vec::new();
+    if masked { let mut i = 0; while i < 4 { mask.push(data[pos + i]); i += 1; } pos += 4; }
+    if data.len() < pos + len { return Err(String::from("short frame")); }
+    let mut payload: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < len {
+        let mut b = data[pos + i] as i32;
+        if masked { b = b ^ (mask[i % 4] as i32); }
+        payload.push(b as u8); i += 1;
+    }
+    return Ok(Frame { opcode: opcode, payload: payload, consumed: pos + len });
+}
+#[test]
+fn accept_key_rfc6455() { assert_eq!(accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="); }
+#[test]
+fn frame_round_trip_masked() {
+    let mut payload: Vec<u8> = Vec::new();
+    payload.push(72 as u8); payload.push(105 as u8);
+    let mut mask: Vec<u8> = Vec::new();
+    mask.push(1 as u8); mask.push(2 as u8); mask.push(3 as u8); mask.push(4 as u8);
+    let wire = encode_frame(1, &payload, &mask);
+    let f = match decode_frame(&wire) { Ok(v) => v, Err(e) => panic!("{}", e) };
+    assert_eq!(f.opcode, 1); assert_eq!(f.payload.len(), 2); assert_eq!(f.payload[0] as i32, 72);
+}
+#[test]
+fn frame_round_trip_unmasked_long() {
+    let mut payload: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 200 { payload.push(65 as u8); i += 1; }
+    let empty: Vec<u8> = Vec::new();
+    let wire = encode_frame(2, &payload, &empty);
+    let f = match decode_frame(&wire) { Ok(v) => v, Err(e) => panic!("{}", e) };
+    assert_eq!(f.payload.len(), 200);
+}

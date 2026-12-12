@@ -6837,6 +6837,22 @@ fn tc_infer_raw_ptr_method(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>,
     return ty_unit(&mut *tys);
 }
 
+// v4.7: adapter element/accumulator types.
+fn tc_adapter_ty_ok(tys: &Vec<i32>, t: i32) -> bool {
+    let k = ty_kind(&*tys, t);
+    if k == TY_STRING || k == TY_BOOL {
+        return true;
+    }
+    if k == TY_FLOAT {
+        return ty_a(&*tys, t) == TY_F64;
+    }
+    if k == TY_INT {
+        let code = ty_a(&*tys, t);
+        return code == TY_I32 || code == TY_I64;
+    }
+    return false;
+}
+
 fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, expected: i32) -> i32 {
     let callee = ast_a(&p.nodes, expr);
     let lst = ast_lst(&p.nodes, expr);
@@ -6866,8 +6882,12 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
                 fs_msg = "std::fs is not available in freestanding mode: no filesystem exists yet (FerOS F4)".to_string();
             } else if tc_starts_with(&name, "std::net::") {
                 fs_msg = "std::net is not available in freestanding mode: no network stack exists yet (FerOS F6)".to_string();
-            } else if name == "std::process::run_capture" {
+            } else if tc_starts_with(&name, "std::time::") {
+                fs_msg = "std::time is not available in freestanding mode: no clock exists yet".to_string();
+            } else if tc_starts_with(&name, "std::process::") {
                 fs_msg = "std::process is not available in freestanding mode: no processes exist yet (FerOS user processes)".to_string();
+            } else if tc_starts_with(&name, "std::io::") || tc_starts_with(&name, "__ferra_buf_") || name == "__ferra_io_read_all" || name == "__ferra_io_open" {
+                fs_msg = "std::io fd APIs are not available in freestanding mode: no file descriptors exist yet".to_string();
             }
             if fs_msg != "" {
                 tc_fail(&mut *ck, &mut *em, p, expr, fs_msg);
@@ -6996,6 +7016,91 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
                     return tc_err_ty(&*ck);
                 }
                 i += 1;
+            }
+            return ty_int(&mut *tys, TY_I32);
+        }
+        // v4.7: std::process spawn/wait/spawn_pipe/id/exit.
+        if name == "std::process::spawn" || name == "std::process::spawn_pipe" {
+            if llen != 2 {
+                let msg = format!("`{}` takes 2 arguments, got {}", name, llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let mut i = 0;
+            while i < llen {
+                let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], str_ref);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                if !ty_match(&*tys, &*tych, at, str_ref) && ty_kind(&*tys, at) != TY_STRING {
+                    let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                    let msg = format!("`{}` expects `&str` arguments, found `{}`", name, at_s);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                i += 1;
+            }
+            let string_ty = ty_string(&mut *tys);
+            let mut args: Vec<i32> = Vec::new();
+            if name == "std::process::spawn" {
+                args.push(ty_int(&mut *tys, TY_I64));
+            } else {
+                let mut elems: Vec<i32> = Vec::new();
+                elems.push(ty_int(&mut *tys, TY_I64));
+                elems.push(ty_int(&mut *tys, TY_I32));
+                args.push(ty_tuple(&mut *tys, &mut *tych, &elems));
+            }
+            args.push(string_ty);
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        if name == "std::process::wait" {
+            if llen != 1 {
+                let msg = format!("`std::process::wait` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let i64_ty = ty_int(&mut *tys, TY_I64);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], i64_ty);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, at, i64_ty) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`std::process::wait` expects `i64`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            args.push(ty_int(&mut *tys, TY_I32));
+            args.push(ty_string(&mut *tys));
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        if name == "std::process::id" {
+            if llen != 0 {
+                let msg = format!("`std::process::id` takes 0 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return ty_int(&mut *tys, TY_I64);
+        }
+        if name == "std::process::exit" {
+            if llen != 1 {
+                let msg = format!("`std::process::exit` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let i32_ty = ty_int(&mut *tys, TY_I32);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], i32_ty);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match_or_coerce(&*tys, &*tych, at, i32_ty) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`std::process::exit` expects `i32`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
             }
             return ty_int(&mut *tys, TY_I32);
         }
@@ -7392,9 +7497,51 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             }
             return ty_int(&mut *tys, TY_I64);
         }
-        if name == "std::fs::write" {
+        // v4.6 (docs/design/V4.6.md §1): the rest of
+        // `std::time` — same shapes as the Rust compiler.
+        if name == "std::time::unix_now_parts" {
+            if llen != 0 {
+                let msg = format!("`std::time::unix_now_parts` takes 0 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut elems: Vec<i32> = Vec::new();
+            elems.push(ty_int(&mut *tys, TY_I64));
+            elems.push(ty_int(&mut *tys, TY_I32));
+            return ty_tuple(&mut *tys, &mut *tych, &elems);
+        }
+        if name == "std::time::unix_now_millis" || name == "std::time::monotonic_nanos" {
+            if llen != 0 {
+                let msg = format!("`{}` takes 0 arguments, got {}", name, llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return ty_int(&mut *tys, TY_I64);
+        }
+        if name == "std::time::elapsed_nanos" || name == "std::time::elapsed_millis" {
+            if llen != 1 {
+                let msg = format!("`{}` takes 1 argument, got {}", name, llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let i64_ty = ty_int(&mut *tys, TY_I64);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], i64_ty);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match_or_coerce(&*tys, &*tych, at, i64_ty) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`{}` expects `i64`, found `{}`", name, at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return ty_int(&mut *tys, TY_I64);
+        }
+        // v4.6: `std::fs::append` is the `write` shape with
+        // append semantics (docs/design/V4.6.md §2).
+        if name == "std::fs::write" || name == "std::fs::append" {
             if llen != 2 {
-                let msg = format!("`std::fs::write` takes 2 arguments, got {}", llen);
+                let msg = format!("`{}` takes 2 arguments, got {}", name, llen);
                 tc_fail(&mut *ck, &mut *em, p, expr, msg);
                 return tc_err_ty(&*ck);
             }
@@ -7406,7 +7553,7 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             }
             if !ty_match(&*tys, &*tych, pt, str_ref) {
                 let pt_s = ty_to_string(&*tys, &*tych, &*ss, pt);
-                let msg = format!("`std::fs::write` expects `&str` as its first argument, found `{}`", pt_s);
+                let msg = format!("`{}` expects `&str` as its first argument, found `{}`", name, pt_s);
                 tc_fail(&mut *ck, &mut *em, p, expr, msg);
                 return tc_err_ty(&*ck);
             }
@@ -7416,7 +7563,7 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             }
             if ty_kind(&*tys, ct) != TY_STRING && !ty_eq(&*tys, &*tych, ct, str_ref) {
                 let ct_s = ty_to_string(&*tys, &*tych, &*ss, ct);
-                let msg = format!("`std::fs::write` expects `&str` or `String` as its second argument, found `{}`", ct_s);
+                let msg = format!("`{}` expects `&str` or `String` as its second argument, found `{}`", name, ct_s);
                 tc_fail(&mut *ck, &mut *em, p, expr, msg);
                 return tc_err_ty(&*ck);
             }
@@ -7427,9 +7574,9 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             args.push(string_ty);
             return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
         }
-        if name == "std::fs::write_bytes" {
+        if name == "std::fs::write_bytes" || name == "std::fs::append_bytes" {
             if llen != 2 {
-                let msg = format!("`std::fs::write_bytes` takes 2 arguments, got {}", llen);
+                let msg = format!("`{}` takes 2 arguments, got {}", name, llen);
                 tc_fail(&mut *ck, &mut *em, p, expr, msg);
                 return tc_err_ty(&*ck);
             }
@@ -7441,7 +7588,7 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             }
             if !ty_match(&*tys, &*tych, pt, str_ref) {
                 let pt_s = ty_to_string(&*tys, &*tych, &*ss, pt);
-                let msg = format!("`std::fs::write_bytes` expects `&str` as its first argument, found `{}`", pt_s);
+                let msg = format!("`{}` expects `&str` as its first argument, found `{}`", name, pt_s);
                 tc_fail(&mut *ck, &mut *em, p, expr, msg);
                 return tc_err_ty(&*ck);
             }
@@ -7460,7 +7607,7 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             }
             if !is_bytes {
                 let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
-                let msg = format!("`std::fs::write_bytes` expects `Vec<u8>` or `&[u8]` as its second argument, found `{}`", bt_s);
+                let msg = format!("`{}` expects `Vec<u8>` or `&[u8]` as its second argument, found `{}`", name, bt_s);
                 tc_fail(&mut *ck, &mut *em, p, expr, msg);
                 return tc_err_ty(&*ck);
             }
@@ -7671,6 +7818,120 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             args.push(string_ty);
             args.push(string_ty);
             return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        // v4.7: std::io fd APIs.
+        if name == "std::io::read_fd" {
+            if llen != 2 {
+                let msg = format!("`std::io::read_fd` takes 2 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let i32_ty = ty_int(&mut *tys, TY_I32);
+            let mut i = 0;
+            while i < llen {
+                let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], i32_ty);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                if !ty_match_or_coerce(&*tys, &*tych, at, i32_ty) {
+                    let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                    let msg = format!("`std::io::read_fd` expects `i32` arguments, found `{}`", at_s);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                i += 1;
+            }
+            let mut args: Vec<i32> = Vec::new();
+            let string_ty = ty_string(&mut *tys);
+            args.push(string_ty);
+            args.push(string_ty);
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        if name == "std::io::write_fd" {
+            if llen != 2 {
+                let msg = format!("`std::io::write_fd` takes 2 arguments, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let i32_ty = ty_int(&mut *tys, TY_I32);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], i32_ty);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match_or_coerce(&*tys, &*tych, at, i32_ty) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`std::io::write_fd` expects `i32` fd, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let at2 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + 1], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !tc_is_stringy(&*tys, at2) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at2);
+                let msg = format!("`std::io::write_fd` expects `&str`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            args.push(ty_unit(&mut *tys));
+            args.push(ty_string(&mut *tys));
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        if name == "std::io::close_fd" {
+            if llen != 1 {
+                let msg = format!("`std::io::close_fd` takes 1 argument, got {}", llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let i32_ty = ty_int(&mut *tys, TY_I32);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], i32_ty);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match_or_coerce(&*tys, &*tych, at, i32_ty) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`std::io::close_fd` expects `i32`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut args: Vec<i32> = Vec::new();
+            args.push(ty_unit(&mut *tys));
+            args.push(ty_string(&mut *tys));
+            return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+        }
+        if name == "__ferra_io_open" {
+            if llen != 2 {
+                tc_fail(&mut *ck, &mut *em, p, expr, "`__ferra_io_open` takes 2 arguments".to_string());
+                return tc_err_ty(&*ck);
+            }
+            let s_inner = ty_str(&mut *tys);
+            let str_ref = ty_ref(&mut *tys, 0, s_inner);
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !tc_is_stringy(&*tys, at) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`__ferra_io_open` expects `&str`, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let i32_ty = ty_int(&mut *tys, TY_I32);
+            let at2 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + 1], i32_ty);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match_or_coerce(&*tys, &*tych, at2, i32_ty) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at2);
+                let msg = format!("`__ferra_io_open` expects `i32` mode, found `{}`", at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return ty_int(&mut *tys, TY_I64);
         }
         // v1.2: `Mutex::new(v)` moves `v` into a mutex box.
         // The protected type comes from the expected type
@@ -8321,10 +8582,20 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             if ty_kind(&*tys, bt) == TY_ERROR {
                 return tc_err_ty(&*ck);
             }
-            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
-            let msg = format!("type `{}` has no method `{}()`", bt_s, mname);
-            tc_fail(&mut *ck, &mut *em, p, expr, msg);
-            return tc_err_ty(&*ck);
+            // v4.7: `BufWriter::write` is handled below.
+            let bt_stripped = ty_strip_refs(&*tys, bt);
+            let mut is_buf_writer = false;
+            if ty_kind(&*tys, bt_stripped) == TY_NAMED && ty_nargs(&*tys, bt_stripped) == 0 {
+                if ty_named_name(&*tys, &*ss, bt_stripped) == "BufWriter" {
+                    is_buf_writer = true;
+                }
+            }
+            if !is_buf_writer {
+                let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+                let msg = format!("type `{}` has no method `{}()`", bt_s, mname);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
         }
         // v3.1.0 (§2.5): `Box::into_raw(self) -> *mut T`,
         // unsafe only. Anything else falls through to the
@@ -9370,6 +9641,255 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
             tc_fail(&mut *ck, &mut *em, p, expr, msg);
             return tc_err_ty(&*ck);
         }
+        // v4.7 (DOGFOOD 4): `HashMap::values()`.
+        if mname == "values" && llen == 0 {
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            if ty_kind(&*tys, bt) == TY_NAMED {
+                let nm = ty_named_name(&*tys, &*ss, bt);
+                if nm == "HashMap" && ty_nargs(&*tys, bt) == 2 {
+                    let elem = ty_arg(&*tys, &*tych, bt, 1);
+                    return ty_vec(&mut *tys, elem);
+                }
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `values()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        // v4.7: `Vec::sort()` (stable merge sort, prelude).
+        if mname == "sort" && llen == 0 {
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            if ty_kind(&*tys, bt) == TY_VEC {
+                let elem = ty_a(&*tys, bt);
+                let ek = ty_kind(&*tys, elem);
+                let mut ok = ek == TY_FLOAT || ek == TY_STRING || ek == TY_BOOL;
+                if ek == TY_INT {
+                    let code = ty_a(&*tys, elem);
+                    if code == TY_I32 || code == TY_I64 {
+                        ok = true;
+                    }
+                }
+                if !ok {
+                    let elem_s = ty_to_string(&*tys, &*tych, &*ss, elem);
+                    let msg = format!("`sort()` is not supported for `Vec<{}>` (supported: i32, i64, f32, f64, String, bool)", elem_s);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                let mut is_mut_ref = false;
+                if ty_kind(&*tys, bt0) == TY_REF && ty_a(&*tys, bt0) == 1 {
+                    is_mut_ref = true;
+                }
+                if !is_mut_ref {
+                    tc_check_mutable_place(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                }
+                return ty_unit(&mut *tys);
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+            let msg = format!("type `{}` has no method `sort()`", bt_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        // v4.7: BufReader/BufWriter methods.
+        if mname == "read_line" || mname == "read_bytes" || mname == "write" || mname == "write_line" || mname == "flush" {
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            let mut recv = String::from("");
+            if ty_kind(&*tys, bt) == TY_NAMED && ty_nargs(&*tys, bt) == 0 {
+                recv = ty_named_name(&*tys, &*ss, bt);
+            }
+            if recv == "BufReader" || recv == "BufWriter" {
+                let mut is_mut_ref = false;
+                if ty_kind(&*tys, bt0) == TY_REF && ty_a(&*tys, bt0) == 1 {
+                    is_mut_ref = true;
+                }
+                if !is_mut_ref {
+                    tc_check_mutable_place(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                }
+                if recv == "BufReader" && mname == "read_line" && llen == 0 {
+                    let mut args: Vec<i32> = Vec::new();
+                    let string_ty = ty_string(&mut *tys);
+                    args.push(string_ty);
+                    args.push(string_ty);
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+                }
+                if recv == "BufReader" && mname == "read_bytes" && llen == 1 {
+                    let i32_ty = ty_int(&mut *tys, TY_I32);
+                    let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], i32_ty);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    if !ty_match_or_coerce(&*tys, &*tych, at, i32_ty) {
+                        let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                        let msg = format!("`read_bytes()` expects `i32`, found `{}`", at_s);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let mut args: Vec<i32> = Vec::new();
+                    let string_ty = ty_string(&mut *tys);
+                    args.push(string_ty);
+                    args.push(string_ty);
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+                }
+                if recv == "BufWriter" && (mname == "write" || mname == "write_line") && llen == 1 {
+                    let s_inner = ty_str(&mut *tys);
+                    let str_ref = ty_ref(&mut *tys, 0, s_inner);
+                    let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], str_ref);
+                    if !tc_ok(&*ck) {
+                        return tc_err_ty(&*ck);
+                    }
+                    if !tc_is_stringy(&*tys, at) {
+                        let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                        let msg = format!("`{}()` expects `&str`, found `{}`", mname, at_s);
+                        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                        return tc_err_ty(&*ck);
+                    }
+                    let mut args: Vec<i32> = Vec::new();
+                    args.push(ty_unit(&mut *tys));
+                    args.push(ty_string(&mut *tys));
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+                }
+                if recv == "BufWriter" && mname == "flush" && llen == 0 {
+                    let mut args: Vec<i32> = Vec::new();
+                    args.push(ty_unit(&mut *tys));
+                    args.push(ty_string(&mut *tys));
+                    return ty_named(&mut *tys, &mut *tych, &mut *ss, "Result", &args);
+                }
+                let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+                let msg = format!("type `{}` has no method `{}()` with {} argument(s)", bt_s, mname, llen);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+        }
+        // v4.7: iterator adapters map/filter/fold.
+        if mname == "map" || mname == "filter" || mname == "fold" {
+            let bt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let bt = ty_strip_refs(&*tys, bt0);
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            if ty_kind(&*tys, bt) != TY_VEC {
+                let bt_s = ty_to_string(&*tys, &*tych, &*ss, bt);
+                let msg = format!("type `{}` has no method `{}()`", bt_s, mname);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let elem = ty_a(&*tys, bt);
+            if !tc_adapter_ty_ok(&*tys, elem) {
+                let elem_s = ty_to_string(&*tys, &*tych, &*ss, elem);
+                let msg = format!("`{}()` is not supported for `Vec<{}>` (supported element types: i32, i64, f64, String, bool)", mname, elem_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let mut init_ty = -1;
+            let mut farg = -1;
+            if mname == "fold" {
+                if llen != 2 {
+                    let msg = format!("`fold()` takes 2 arguments (init, function name), got {}", llen);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                init_ty = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], -1);
+                if !tc_ok(&*ck) {
+                    return tc_err_ty(&*ck);
+                }
+                farg = p.children[lst + 1];
+            } else {
+                if llen != 1 {
+                    let msg = format!("`{}()` takes 1 argument (a function name), got {}", mname, llen);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                farg = p.children[lst];
+            }
+            if ast_kind(&p.nodes, farg) != AST_EXPR_IDENT {
+                let msg = format!("`{}()` expects a bare function name (Ferra has no closures or function pointers yet)", mname);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let fname = program_node_text(p, farg);
+            let fname_ss = ty_ss_intern(&mut *ss, &fname);
+            let fidx = tc_defs_find(&*defs, TC_DEF_FN, fname_ss);
+            if fidx < 0 {
+                let msg = format!("`{}()` function `{}` not found", mname, fname);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            if defs[fidx * TC_DEFS_STRIDE + 6] > 0 {
+                let msg = format!("`{}()` function `{}` is generic; generic adapter functions are not supported", mname, fname);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            let pstart = defs[fidx * TC_DEFS_STRIDE + 2];
+            let nparams = defs[fidx * TC_DEFS_STRIDE + 3];
+            let ret_ty = defs[fidx * TC_DEFS_STRIDE + 4];
+            if mname == "map" {
+                if nparams != 1 || !ty_match(&*tys, &*tych, ch[pstart + 1], elem) {
+                    let elem_s = ty_to_string(&*tys, &*tych, &*ss, elem);
+                    let msg = format!("`map()` function `{}` must take one `{}` argument", fname, elem_s);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                if !tc_adapter_ty_ok(&*tys, ret_ty) {
+                    let ret_s = ty_to_string(&*tys, &*tych, &*ss, ret_ty);
+                    let msg = format!("`map()` function `{}` returns `{}` (supported: i32, i64, f64, String, bool)", fname, ret_s);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                return ty_vec(&mut *tys, ret_ty);
+            }
+            if mname == "filter" {
+                if nparams != 1 || !ty_match(&*tys, &*tych, ch[pstart + 1], elem) || ty_kind(&*tys, ret_ty) != TY_BOOL {
+                    let elem_s = ty_to_string(&*tys, &*tych, &*ss, elem);
+                    let msg = format!("`filter()` function `{}` must be `fn({}) -> bool`", fname, elem_s);
+                    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                    return tc_err_ty(&*ck);
+                }
+                return ty_vec(&mut *tys, elem);
+            }
+            if !tc_adapter_ty_ok(&*tys, init_ty) {
+                let acc_s = ty_to_string(&*tys, &*tych, &*ss, init_ty);
+                let msg = format!("`fold()` accumulator type `{}` is not supported (supported: i32, i64, f64, String, bool)", acc_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            if nparams != 2 || !ty_match(&*tys, &*tych, ch[pstart + 1], init_ty) || !ty_match(&*tys, &*tych, ch[pstart + 3], elem) || !ty_match(&*tys, &*tych, ret_ty, init_ty) {
+                let acc_s = ty_to_string(&*tys, &*tych, &*ss, init_ty);
+                let elem_s = ty_to_string(&*tys, &*tych, &*ss, elem);
+                let msg = format!("`fold()` function `{}` must be `fn({}, {}) -> {}`", fname, acc_s, elem_s, acc_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            return init_ty;
+        }
         if mname == "push_str" {
             if llen != 1 {
                 let msg = format!("`push_str` takes 1 argument, got {}", llen);
@@ -9653,7 +10173,7 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
         }
-        let msg = format!("no method `{}` for this type; v1.0 methods come from `impl` blocks on i32, bool, String, Vec<T> and Box<T> (plus `.len()` and `.push()`, and the `String` methods `.push_str()`, `.is_empty()`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.trim()` / `.trim_start()` / `.trim_end()`, `.split()`, `.to_lowercase()`, `.to_uppercase()`, `.clone()`, `.lines()` and `.to_string()`, the `char` methods `.to_ascii_lowercase()` and `.to_ascii_uppercase()`, and the `HashMap` methods `.insert()`, `.get()`, `.contains()`, `.remove()` and `.keys()`), and method names must be unique across `impl` blocks", mname);
+        let msg = format!("no method `{}` for this type; v1.0 methods come from `impl` blocks on i32, bool, String, Vec<T> and Box<T> (plus `.len()` and `.push()`, and the `String` methods `.push_str()`, `.is_empty()`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.trim()` / `.trim_start()` / `.trim_end()`, `.split()`, `.to_lowercase()`, `.to_uppercase()`, `.clone()`, `.lines()` and `.to_string()`, the `char` methods `.to_ascii_lowercase()` and `.to_ascii_uppercase()`, and the `HashMap` methods `.insert()`, `.get()`, `.contains()`, `.remove()`, `.keys()` and `.values()`, `Vec::sort()`, the float math methods `.sqrt()`, `.pow()`, `.exp()`, `.log()`, `.sin()`, `.cos()`, `.tan()`, `.floor()`, `.ceil()`, `.round()` and `.abs()`), and method names must be unique across `impl` blocks", mname);
         tc_fail(&mut *ck, &mut *em, p, expr, msg);
         return tc_err_ty(&*ck);
     }

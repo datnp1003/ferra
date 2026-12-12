@@ -1,0 +1,11 @@
+[package]
+name = "csv-demo"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+csv = { path = "../.." }
+
+[[bin]]
+name = "demo"
+path = "src/main.fer"

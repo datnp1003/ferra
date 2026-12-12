@@ -1,0 +1,10 @@
+[package]
+name = "pg"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+crypto = { path = "../crypto" }
+dns = { path = "../dns" }
+
+[lib]

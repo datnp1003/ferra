@@ -1,0 +1,2030 @@
+// datetime — dates, times, durations, and ISO 8601 in pure Ferra.
+//
+// Proleptic Gregorian calendar, fixed UTC offsets (no time-zone
+// database, no DST rules), nanosecond resolution. The supported
+// civil range for validation, formatting, and parsing is years
+// 1..=9999; the epoch conversions themselves use `i64` arithmetic
+// and do not clamp, so `from_unix_epoch` can produce years
+// outside that range for extreme inputs (such values then fail
+// `is_valid_datetime`).
+//
+// NOTE (codegen v0.1): a struct cannot be a `Result` payload, so
+// fallible constructors and parsers fill a caller-provided value
+// and return `bool` (the same out-parameter pattern
+// `http::parse_request` and `json::parse` use, with `bool`
+// instead of `Result<(), String>` because there is exactly one
+// failure mode: the input is not a valid date/time). On `false`
+// the out-parameter is left unchanged.
+//
+// CLOCK: `now_utc` reads `std::time::unix_now_parts`
+// (Ferra 4.6: wall clock as epoch seconds + nanoseconds from
+// one `clock_gettime(CLOCK_REALTIME)` read). `std::time`
+// exists on Linux and macOS x86-64; on Windows, macOS ARM64,
+// and freestanding it is a compile error, so this package
+// compiles only where `std::time` exists. (Before 4.6 this
+// package read `/proc/stat` + `/proc/uptime` on Linux and
+// fell back to the Unix epoch elsewhere, because the only
+// clock builtin, `std::time::unix_now`, was undocumented and
+// second-resolution.) `try_now_utc` / `try_unix_now` keep
+// their `bool` shape for compatibility and now always
+// succeed on supported targets.
+
+// ---------- types ----------
+
+// A calendar date. `month` is 1..=12, `day` is 1..=31.
+pub struct Date {
+    year: i32,
+    month: i32,
+    day: i32,
+}
+
+// A time of day. `hour` 0..=23, `minute`/`second` 0..=59
+// (leap seconds are not represented), `nanos` 0..=999999999.
+pub struct Time {
+    hour: i32,
+    minute: i32,
+    second: i32,
+    nanos: i32,
+}
+
+// A date-time at a fixed offset from UTC. `offset_minutes` is
+// minutes east of UTC (e.g. 420 for +07:00, -300 for -05:00);
+// the civil fields are the local wall time at that offset.
+pub struct DateTime {
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+    nanos: i32,
+    offset_minutes: i32,
+}
+
+// A signed span of time, normalized so `seconds` and `nanos`
+// have the same sign (or are zero) and `|nanos| < 1000000000`.
+// Constructors and arithmetic in this package always produce
+// normalized values; hand-built values should keep the invariant
+// (`is_valid_duration` checks it).
+pub struct Duration {
+    seconds: i64,
+    nanos: i32,
+}
+
+// ---------- calendar ----------
+
+// Proleptic Gregorian leap-year rule. Works for year 0 and
+// negative years too (astronomical year numbering), although
+// validation only accepts 1..=9999.
+pub fn is_leap_year(year: i32) -> bool {
+    if year % 4 != 0 {
+        return false;
+    }
+    if year % 100 != 0 {
+        return true;
+    }
+    return year % 400 == 0;
+}
+
+// Days in `month` of `year`, or 0 when `month` is not 1..=12.
+pub fn days_in_month(year: i32, month: i32) -> i32 {
+    if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+        return 31;
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30;
+    }
+    if month == 2 {
+        if is_leap_year(year) {
+            return 29;
+        }
+        return 28;
+    }
+    return 0;
+}
+
+pub fn days_in_year(year: i32) -> i32 {
+    if is_leap_year(year) {
+        return 366;
+    }
+    return 365;
+}
+
+pub fn is_valid_date(year: i32, month: i32, day: i32) -> bool {
+    if year < 1 || year > 9999 {
+        return false;
+    }
+    let dim = days_in_month(year, month);
+    return dim > 0 && day >= 1 && day <= dim;
+}
+
+pub fn is_valid_time(hour: i32, minute: i32, second: i32, nanos: i32) -> bool {
+    return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59 && nanos >= 0 && nanos <= 999999999;
+}
+
+// Real-world UTC offsets run from -12:00 to +14:00.
+pub fn is_valid_offset(offset_minutes: i32) -> bool {
+    return offset_minutes >= -720 && offset_minutes <= 840;
+}
+
+pub fn is_valid_datetime(dt: &DateTime) -> bool {
+    return is_valid_date(
+        dt.year,
+        dt.month,
+        dt.day,
+    ) && is_valid_time(dt.hour, dt.minute, dt.second, dt.nanos) && is_valid_offset(
+        dt.offset_minutes,
+    );
+}
+
+pub fn is_valid_duration(d: &Duration) -> bool {
+    if d.nanos <= -1000000000 || d.nanos >= 1000000000 {
+        return false;
+    }
+    if d.seconds > 0 && d.nanos < 0 {
+        return false;
+    }
+    if d.seconds < 0 && d.nanos > 0 {
+        return false;
+    }
+    return true;
+}
+
+// ---------- constructors (out-parameter, `false` = invalid) ----------
+
+pub fn make_date(year: i32, month: i32, day: i32, out: &mut Date) -> bool {
+    if !is_valid_date(year, month, day) {
+        return false;
+    }
+    out.year = year;
+    out.month = month;
+    out.day = day;
+    return true;
+}
+
+pub fn make_time(hour: i32, minute: i32, second: i32, nanos: i32, out: &mut Time) -> bool {
+    if !is_valid_time(hour, minute, second, nanos) {
+        return false;
+    }
+    out.hour = hour;
+    out.minute = minute;
+    out.second = second;
+    out.nanos = nanos;
+    return true;
+}
+
+pub fn make_datetime(
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+    nanos: i32,
+    offset_minutes: i32,
+    out: &mut DateTime,
+) -> bool {
+    if !is_valid_date(
+        year,
+        month,
+        day,
+    ) || !is_valid_time(hour, minute, second, nanos) || !is_valid_offset(offset_minutes) {
+        return false;
+    }
+    out.year = year;
+    out.month = month;
+    out.day = day;
+    out.hour = hour;
+    out.minute = minute;
+    out.second = second;
+    out.nanos = nanos;
+    out.offset_minutes = offset_minutes;
+    return true;
+}
+
+// 1970-01-01T00:00:00Z. Also the `now_utc` fallback value.
+pub fn epoch_datetime() -> DateTime {
+    return DateTime {
+        year: 1970,
+        month: 1,
+        day: 1,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        nanos: 0,
+        offset_minutes: 0,
+    };
+}
+
+pub fn date_of(dt: &DateTime) -> Date {
+    return Date {
+        year: dt.year,
+        month: dt.month,
+        day: dt.day,
+    };
+}
+
+pub fn time_of(dt: &DateTime) -> Time {
+    return Time {
+        hour: dt.hour,
+        minute: dt.minute,
+        second: dt.second,
+        nanos: dt.nanos,
+    };
+}
+
+// ---------- civil <-> day count ----------
+//
+// Howard Hinnant's `days_from_civil` / `civil_from_days`
+// algorithms (public domain), in `i64` so the full supported
+// range and far beyond is exact. Day 0 is 1970-01-01; negative
+// day counts are before the epoch.
+
+// Days from 1970-01-01 to `year`-`month`-`day` (negative before
+// the epoch). The date is not validated.
+pub fn days_from_civil(year: i32, month: i32, day: i32) -> i64 {
+    let mut y = year as i64;
+    if month <= 2 {
+        y -= 1;
+    }
+    let era = floor_div(y, 400);
+    let yoe = y - era * 400; // [0, 399]
+    let mp_i32 = if month > 2 {
+        month - 3
+    } else {
+        month + 9
+    }; // Mar=0 .. Feb=11
+    let mp = mp_i32 as i64;
+    let doy = (153i64 * mp + 2i64) / 5i64 + (day as i64) - 1i64; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    return era * 146097 + doe - 719468;
+}
+
+// Inverse of `days_from_civil`.
+pub fn civil_from_days(days: i64, out: &mut Date) {
+    let z = days + 719468;
+    let era = floor_div(z, 146097);
+    let doe = z - era * 146097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
+    let mut y = yoe + era * 400;
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64); // [0, 365]
+    let mp = (5i64 * doy + 2i64) / 153i64; // [0, 11]
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64; // [1, 31]
+    let m = if mp < 10i64 {
+        mp + 3i64
+    } else {
+        mp - 9i64
+    }; // [1, 12]
+    if m <= 2 {
+        y += 1;
+    }
+    out.year = y as i32;
+    out.month = m as i32;
+    out.day = d as i32;
+}
+
+// Floor division for a positive divisor (Ferra `/` truncates
+// toward zero, which is wrong for negative day counts).
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b;
+    if a % b != 0 && a < 0 {
+        return q - 1;
+    }
+    return q;
+}
+
+// `a` modulo positive `b`, always in [0, b).
+fn floor_mod(a: i64, b: i64) -> i64 {
+    return a - floor_div(a, b) * b;
+}
+
+// ---------- weekday / day of year ----------
+
+// 0 = Sunday .. 6 = Saturday, for a day count since 1970-01-01
+// (a Thursday, hence the +4).
+pub fn weekday_from_days(days: i64) -> i32 {
+    return floor_mod(days + 4, 7) as i32;
+}
+
+pub fn weekday(dt: &DateTime) -> i32 {
+    return weekday_from_days(days_from_civil(dt.year, dt.month, dt.day));
+}
+
+pub fn weekday_of_date(date: &Date) -> i32 {
+    return weekday_from_days(days_from_civil(date.year, date.month, date.day));
+}
+
+// "Sunday" .. "Saturday" for 0..=6, "" otherwise.
+pub fn weekday_name(weekday: i32) -> String {
+    if weekday == 0 {
+        return String::from("Sunday");
+    }
+    if weekday == 1 {
+        return String::from("Monday");
+    }
+    if weekday == 2 {
+        return String::from("Tuesday");
+    }
+    if weekday == 3 {
+        return String::from("Wednesday");
+    }
+    if weekday == 4 {
+        return String::from("Thursday");
+    }
+    if weekday == 5 {
+        return String::from("Friday");
+    }
+    if weekday == 6 {
+        return String::from("Saturday");
+    }
+    return String::from("");
+}
+
+// "January" .. "December" for 1..=12, "" otherwise.
+pub fn month_name(month: i32) -> String {
+    if month == 1 {
+        return String::from("January");
+    }
+    if month == 2 {
+        return String::from("February");
+    }
+    if month == 3 {
+        return String::from("March");
+    }
+    if month == 4 {
+        return String::from("April");
+    }
+    if month == 5 {
+        return String::from("May");
+    }
+    if month == 6 {
+        return String::from("June");
+    }
+    if month == 7 {
+        return String::from("July");
+    }
+    if month == 8 {
+        return String::from("August");
+    }
+    if month == 9 {
+        return String::from("September");
+    }
+    if month == 10 {
+        return String::from("October");
+    }
+    if month == 11 {
+        return String::from("November");
+    }
+    if month == 12 {
+        return String::from("December");
+    }
+    return String::from("");
+}
+
+// 1-based day within the year (Jan 1 = 1). Not validated.
+pub fn day_of_year(dt: &DateTime) -> i32 {
+    let days = days_from_civil(dt.year, dt.month, dt.day) - days_from_civil(dt.year, 1, 1);
+    return (days as i32) + 1;
+}
+
+pub fn day_of_year_date(date: &Date) -> i32 {
+    let days = days_from_civil(date.year, date.month, date.day) - days_from_civil(date.year, 1, 1);
+    return (days as i32) + 1;
+}
+
+// ---------- Unix epoch conversion ----------
+
+// The instant `seconds`/`nanos` after 1970-01-01T00:00:00Z
+// (negative `seconds` = before the epoch), expressed at
+// `offset_minutes`. `nanos` may be outside 0..=999999999; the
+// excess carries into `seconds` (so (-1, 500000000) is half a
+// second before the epoch: 1969-12-31T23:59:59.5Z). The offset
+// is not validated here; pass a valid one.
+pub fn from_unix_epoch_offset(seconds: i64, nanos: i32, offset_minutes: i32) -> DateTime {
+    let carry = floor_div(nanos as i64, 1000000000i64);
+    let norm_nanos = (nanos as i64) - carry * 1000000000i64;
+    let local = seconds + carry + (offset_minutes as i64) * 60;
+    let days = floor_div(local, 86400);
+    let secs_of_day = local - days * 86400; // [0, 86399]
+    let mut date = Date {
+        year: 1970,
+        month: 1,
+        day: 1,
+    };
+    civil_from_days(days, &mut date);
+    return DateTime {
+        year: date.year,
+        month: date.month,
+        day: date.day,
+        hour: (secs_of_day / 3600) as i32,
+        minute: ((secs_of_day % 3600) / 60) as i32,
+        second: (secs_of_day % 60) as i32,
+        nanos: norm_nanos as i32,
+        offset_minutes: offset_minutes,
+    };
+}
+
+// `from_unix_epoch_offset` at UTC (offset 0).
+pub fn from_unix_epoch(seconds: i64, nanos: i32) -> DateTime {
+    return from_unix_epoch_offset(seconds, nanos, 0);
+}
+
+// Whole seconds from 1970-01-01T00:00:00Z to `dt`, honouring
+// its offset; negative before the epoch. The sub-second part is
+// dropped toward the floor second, so 1969-12-31T23:59:59.5Z
+// gives -1 (pair with `dt.nanos` for the exact instant, or use
+// `duration_since_epoch`). `dt` is not validated.
+pub fn to_unix_epoch(dt: &DateTime) -> i64 {
+    let days = days_from_civil(dt.year, dt.month, dt.day);
+    let local = days * 86400 + (dt.hour as i64) * 3600 + (dt.minute as i64) * 60 + (dt.second as i64);
+    return local - (dt.offset_minutes as i64) * 60;
+}
+
+// The exact signed span from the Unix epoch to `dt`, including
+// nanoseconds.
+pub fn duration_since_epoch(dt: &DateTime) -> Duration {
+    return Duration {
+        seconds: to_unix_epoch(dt),
+        nanos: dt.nanos,
+    };
+}
+
+// Inverse of `duration_since_epoch`, at `offset_minutes`.
+pub fn from_duration_since_epoch(d: &Duration, offset_minutes: i32) -> DateTime {
+    return from_unix_epoch_offset(d.seconds, d.nanos, offset_minutes);
+}
+
+// ---------- offset conversion ----------
+
+// The same instant as `dt`, expressed at `offset_minutes`.
+// Returns `false` (leaving `out` unchanged) when `dt` is invalid
+// or the target offset is outside -12:00..=+14:00.
+pub fn to_offset(dt: &DateTime, offset_minutes: i32, out: &mut DateTime) -> bool {
+    if !is_valid_datetime(dt) || !is_valid_offset(offset_minutes) {
+        return false;
+    }
+    let converted = from_unix_epoch_offset(to_unix_epoch(dt), dt.nanos, offset_minutes);
+    out.year = converted.year;
+    out.month = converted.month;
+    out.day = converted.day;
+    out.hour = converted.hour;
+    out.minute = converted.minute;
+    out.second = converted.second;
+    out.nanos = converted.nanos;
+    out.offset_minutes = converted.offset_minutes;
+    return true;
+}
+
+// The same instant as `dt`, in UTC. `dt` is not validated.
+pub fn utc_of(dt: &DateTime) -> DateTime {
+    return from_unix_epoch(to_unix_epoch(dt), dt.nanos);
+}
+
+// ---------- durations ----------
+
+pub fn duration_zero() -> Duration {
+    return Duration {
+        seconds: 0,
+        nanos: 0,
+    };
+}
+
+// `seconds` + `nanos` as a normalized `Duration` (`nanos` may
+// be any value; the excess carries into `seconds`).
+pub fn normalize_duration(seconds: i64, nanos: i64) -> Duration {
+    let carry = floor_div(nanos, 1000000000i64);
+    let mut secs = seconds + carry;
+    let mut ns = nanos - carry * 1000000000i64; // [0, 999999999]
+    // Re-sign so both fields share a sign: -1.5s is
+    // seconds=-1, nanos=-500000000, not seconds=-2, nanos=+5e8.
+    if secs < 0 && ns > 0 {
+        secs += 1;
+        ns -= 1000000000i64;
+    }
+    return Duration {
+        seconds: secs,
+        nanos: ns as i32,
+    };
+}
+
+pub fn duration_seconds(seconds: i64) -> Duration {
+    return Duration {
+        seconds: seconds,
+        nanos: 0,
+    };
+}
+
+pub fn duration_millis(millis: i64) -> Duration {
+    return normalize_duration(millis / 1000, (millis % 1000) * 1000000i64);
+}
+
+pub fn duration_micros(micros: i64) -> Duration {
+    return normalize_duration(micros / 1000000i64, (micros % 1000000i64) * 1000);
+}
+
+pub fn duration_nanos(nanos: i64) -> Duration {
+    return normalize_duration(0, nanos);
+}
+
+pub fn duration_days(days: i64) -> Duration {
+    return Duration {
+        seconds: days * 86400,
+        nanos: 0,
+    };
+}
+
+pub fn duration_is_zero(d: &Duration) -> bool {
+    return d.seconds == 0 && d.nanos == 0;
+}
+
+pub fn duration_is_negative(d: &Duration) -> bool {
+    return d.seconds < 0 || d.nanos < 0;
+}
+
+pub fn duration_is_positive(d: &Duration) -> bool {
+    return d.seconds > 0 || d.nanos > 0;
+}
+
+// -1 / 0 / 1 as `a` is shorter than / equal to / longer than
+// `b`. Both are assumed normalized.
+pub fn compare_durations(a: &Duration, b: &Duration) -> i32 {
+    if a.seconds != b.seconds {
+        if a.seconds < b.seconds {
+            return -1;
+        }
+        return 1;
+    }
+    if a.nanos != b.nanos {
+        if a.nanos < b.nanos {
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+pub fn add_durations(a: &Duration, b: &Duration) -> Duration {
+    return normalize_duration(a.seconds + b.seconds, (a.nanos as i64) + (b.nanos as i64));
+}
+
+pub fn negate_duration(d: &Duration) -> Duration {
+    return Duration {
+        seconds: -d.seconds,
+        nanos: -d.nanos,
+    };
+}
+
+pub fn subtract_durations(a: &Duration, b: &Duration) -> Duration {
+    let neg = negate_duration(b);
+    return add_durations(a, &neg);
+}
+
+// Whole seconds, truncated toward zero (so -1.5s gives -1).
+pub fn duration_total_seconds(d: &Duration) -> i64 {
+    return d.seconds;
+}
+
+// The sub-second part, with the duration's sign
+// (-1.5s gives -500000000).
+pub fn duration_subsec_nanos(d: &Duration) -> i32 {
+    return d.nanos;
+}
+
+// Whole milliseconds, truncated toward zero.
+pub fn duration_total_millis(d: &Duration) -> i64 {
+    return d.seconds * 1000 + (d.nanos as i64) / 1000000i64;
+}
+
+// Whole microseconds, truncated toward zero.
+pub fn duration_total_micros(d: &Duration) -> i64 {
+    return d.seconds * 1000000i64 + (d.nanos as i64) / 1000;
+}
+
+// ---------- datetime arithmetic ----------
+
+// -1 / 0 / 1 as instant `a` is before / equal to / after
+// instant `b`, comparing through offsets (so the same instant
+// written at two offsets compares equal). Not validated.
+pub fn compare_datetime(a: &DateTime, b: &DateTime) -> i32 {
+    let sa = to_unix_epoch(a);
+    let sb = to_unix_epoch(b);
+    if sa != sb {
+        if sa < sb {
+            return -1;
+        }
+        return 1;
+    }
+    if a.nanos != b.nanos {
+        if a.nanos < b.nanos {
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+pub fn datetime_equal(a: &DateTime, b: &DateTime) -> bool {
+    return compare_datetime(a, b) == 0;
+}
+
+// `dt` shifted by `d`, keeping `dt`'s offset. Returns `false`
+// (leaving `out` unchanged) when `dt` is invalid or the result
+// leaves the supported year range 1..=9999.
+pub fn add_duration(dt: &DateTime, d: &Duration, out: &mut DateTime) -> bool {
+    if !is_valid_datetime(dt) {
+        return false;
+    }
+    let total = normalize_duration(
+        to_unix_epoch(dt) + d.seconds,
+        (dt.nanos as i64) + (d.nanos as i64),
+    );
+    let shifted = from_unix_epoch_offset(total.seconds, total.nanos, dt.offset_minutes);
+    if shifted.year < 1 || shifted.year > 9999 {
+        return false;
+    }
+    out.year = shifted.year;
+    out.month = shifted.month;
+    out.day = shifted.day;
+    out.hour = shifted.hour;
+    out.minute = shifted.minute;
+    out.second = shifted.second;
+    out.nanos = shifted.nanos;
+    out.offset_minutes = shifted.offset_minutes;
+    return true;
+}
+
+pub fn subtract_duration(dt: &DateTime, d: &Duration, out: &mut DateTime) -> bool {
+    let neg = negate_duration(d);
+    return add_duration(dt, &neg, out);
+}
+
+// `dt` shifted by whole days (negative = backwards), keeping
+// the time of day and offset. Same failure rules as
+// `add_duration`.
+pub fn add_days(dt: &DateTime, days: i64, out: &mut DateTime) -> bool {
+    let d = duration_days(days);
+    return add_duration(dt, &d, out);
+}
+
+// `a - b` as a `Duration` (negative when `a` is the earlier
+// instant), comparing through offsets. Not validated.
+pub fn difference(a: &DateTime, b: &DateTime) -> Duration {
+    return normalize_duration(
+        to_unix_epoch(a) - to_unix_epoch(b),
+        (a.nanos as i64) - (b.nanos as i64),
+    );
+}
+
+// ---------- ISO 8601 formatting ----------
+
+// `value` in decimal, zero-padded to at least `width` digits.
+// Negative values get a leading '-'; the width counts digits
+// only, so pad(-5, 4) is "-0005".
+fn pad(value: i32, width: i32) -> String {
+    let mut digits = String::from("");
+    let mut v = value;
+    if v < 0 {
+        v = -v;
+    }
+    if v == 0 {
+        digits.push('0');
+    }
+    while v > 0 {
+        let d = v % 10;
+        let mut one = String::from("");
+        one.push((48 + d) as char);
+        digits = one + digits;
+        v = v / 10;
+    }
+    let mut out = String::from("");
+    if value < 0 {
+        out.push('-');
+    }
+    let mut i = digits.len();
+    while i < width {
+        out.push('0');
+        i += 1;
+    }
+    out.push_str(&digits);
+    return out;
+}
+
+// ".5" / ".12" / ".123456789" for a nanosecond count, trailing
+// zeros trimmed; "" when `nanos` is 0. Assumes 0..=999999999.
+fn format_fraction(nanos: i32) -> String {
+    if nanos == 0 {
+        return String::from("");
+    }
+    let mut digits = pad(nanos, 9);
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' {
+        digits = substr(&digits, 0, digits.len() - 1);
+    }
+    return String::from(".") + digits;
+}
+
+// Byte-exact substring (same shape as `http::substr` — String
+// range slicing does not compile).
+fn substr(s: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// "+07:00" / "-05:30" / "+00:00" (never "Z"; that spelling is
+// `format_iso8601`'s choice for a zero offset).
+pub fn format_offset(offset_minutes: i32) -> String {
+    let mut sign = "+";
+    let mut total = offset_minutes;
+    if total < 0 {
+        sign = "-";
+        total = -total;
+    }
+    return format!("{}{}:{}", sign, pad(total / 60, 2), pad(total % 60, 2));
+}
+
+// "2026-12-11". The date is not validated; years outside
+// 0..=9999 print with more digits (or a sign).
+pub fn format_date_iso8601(date: &Date) -> String {
+    return format!("{}-{}-{}", pad(date.year, 4), pad(date.month, 2), pad(date.day, 2));
+}
+
+// "23:04:15" / "23:04:15.25". No offset suffix.
+pub fn format_time_iso8601(time: &Time) -> String {
+    let base = format!("{}:{}:{}", pad(time.hour, 2), pad(time.minute, 2), pad(time.second, 2));
+    return base + format_fraction(time.nanos);
+}
+
+// "2026-12-11T23:04:15+07:00", with "Z" for a zero offset and
+// a trimmed fractional part when `nanos` is non-zero
+// ("1970-01-01T00:00:00.5Z"). `dt` is not validated.
+pub fn format_iso8601(dt: &DateTime) -> String {
+    let date = date_of(dt);
+    let time = time_of(dt);
+    let mut out = format_date_iso8601(&date);
+    out.push('T');
+    out.push_str(&format_time_iso8601(&time));
+    if dt.offset_minutes == 0 {
+        out.push('Z');
+    } else {
+        out.push_str(&format_offset(dt.offset_minutes));
+    }
+    return out;
+}
+
+// ISO 8601 duration: "PT0S", "PT1H30M", "P2DT3H", "PT0.5S",
+// "-P1DT12H". Days are the largest unit (no weeks/months/years,
+// whose lengths vary). Assumes a normalized duration.
+pub fn format_duration_iso8601(d: &Duration) -> String {
+    if duration_is_zero(d) {
+        return String::from("PT0S");
+    }
+    let mut out = String::from("");
+    let mut secs = d.seconds;
+    let mut nanos = d.nanos;
+    if duration_is_negative(d) {
+        out.push('-');
+        secs = -secs;
+        nanos = -nanos;
+    }
+    out.push('P');
+    let days = secs / 86400;
+    let rest = secs % 86400;
+    let hours = rest / 3600;
+    let minutes = (rest % 3600) / 60;
+    let seconds = rest % 60;
+    if days > 0 {
+        out.push_str(&format!("{}D", days));
+    }
+    if hours > 0 || minutes > 0 || seconds > 0 || nanos > 0 {
+        out.push('T');
+        if hours > 0 {
+            out.push_str(&format!("{}H", hours));
+        }
+        if minutes > 0 {
+            out.push_str(&format!("{}M", minutes));
+        }
+        if seconds > 0 || nanos > 0 {
+            out.push_str(&format!("{}", seconds));
+            out.push_str(&format_fraction(nanos));
+            out.push('S');
+        }
+    }
+    return out;
+}
+
+// ---------- ISO 8601 parsing ----------
+//
+// Accepted grammar (strict; no basic format, no week dates, no
+// ordinal dates):
+//   date     = YYYY "-" MM "-" DD
+//   time     = HH ":" MM [ ":" SS [ ("." | ",") fraction ] ]
+//   offset   = "Z" | "z" | ("+" | "-") HH [ [ ":" ] MM ]
+//   datetime = date [ ("T" | "t" | " ") time [ offset ] ]
+//   duration = ["+" | "-"] "P" ( n "W" | [n "D"] ["T" [n "H"]
+//              [n "M"] [n ["." fraction] "S"]] )
+// A datetime with no time is midnight; with no offset it is
+// taken as UTC (offset 0). Fraction digits beyond nanosecond
+// precision are truncated. Leap second 60 is rejected, as are
+// out-of-range fields (month 13, Feb 30, hour 24, offset
+// beyond -12:00..=+14:00). The whole string must be consumed.
+//
+// Parser helpers thread the cursor by value and return it in a
+// tuple, with -1 for failure: assigning through a dereferenced
+// `&mut i32` does not compile in Ferra (see packages/dns), and
+// a `&mut` parameter cannot be reborrowed for a second call.
+
+fn is_digit(c: char) -> bool {
+    return c >= '0' && c <= '9';
+}
+
+// Exactly `width` decimal digits at `pos`. Returns
+// (value, new_pos), or (-1, pos) on failure.
+fn parse_fixed(s: &str, pos: i32, width: i32) -> (i32, i32) {
+    if pos + width > s.len() {
+        return (-1, pos);
+    }
+    let mut value = 0;
+    let mut i = 0;
+    while i < width {
+        let c = s[pos + i];
+        if !is_digit(c) {
+            return (-1, pos);
+        }
+        value = value * 10 + ((c as i32) - 48);
+        i += 1;
+    }
+    return (value, pos + width);
+}
+
+// One or more decimal digits as an `i64`, capped to keep later
+// multiplications far from overflow. (value, new_pos), or
+// (-1, pos) on failure.
+fn parse_number(s: &str, pos: i32) -> (i64, i32) {
+    let mut p = pos;
+    let mut value: i64 = 0;
+    while p < s.len() && is_digit(s[p]) {
+        value = value * 10 + ((s[p] as i32) - 48) as i64;
+        if value > 1000000000000000i64 {
+            return (-1, pos);
+        }
+        p += 1;
+    }
+    if p == pos {
+        return (-1, pos);
+    }
+    return (value, p);
+}
+
+// Fraction digits after a '.' or ',' already consumed: at
+// least one digit, scaled to nanoseconds, extra digits
+// truncated. (nanos, new_pos), or (-1, pos) on failure.
+fn parse_fraction(s: &str, pos: i32) -> (i32, i32) {
+    let mut p = pos;
+    let mut nanos = 0;
+    let mut scale = 100000000;
+    while p < s.len() && is_digit(s[p]) {
+        if scale > 0 {
+            nanos += ((s[p] as i32) - 48) * scale;
+            scale = scale / 10;
+        }
+        p += 1;
+    }
+    if p == pos {
+        return (-1, pos);
+    }
+    return (nanos, p);
+}
+
+// New position after `want`, or -1.
+fn expect_char(s: &str, pos: i32, want: char) -> i32 {
+    if pos < s.len() && s[pos] == want {
+        return pos + 1;
+    }
+    return -1;
+}
+
+// YYYY-MM-DD at `pos` (validated as a real date). Returns the
+// new position, or -1; `out` is written only on success.
+fn parse_date_at(s: &str, pos: i32, out: &mut Date) -> i32 {
+    let (year, p1) = parse_fixed(s, pos, 4);
+    if year < 0 {
+        return -1;
+    }
+    let p2 = expect_char(s, p1, '-');
+    if p2 < 0 {
+        return -1;
+    }
+    let (month, p3) = parse_fixed(s, p2, 2);
+    if month < 0 {
+        return -1;
+    }
+    let p4 = expect_char(s, p3, '-');
+    if p4 < 0 {
+        return -1;
+    }
+    let (day, p5) = parse_fixed(s, p4, 2);
+    if day < 0 {
+        return -1;
+    }
+    if !make_date(year, month, day, out) {
+        return -1;
+    }
+    return p5;
+}
+
+// HH:MM[:SS[.fraction]] at `pos` (validated). New position or
+// -1; `out` is written only on success.
+fn parse_time_at(s: &str, pos: i32, out: &mut Time) -> i32 {
+    let (hour, p1) = parse_fixed(s, pos, 2);
+    if hour < 0 {
+        return -1;
+    }
+    let p2 = expect_char(s, p1, ':');
+    if p2 < 0 {
+        return -1;
+    }
+    let (minute, p3) = parse_fixed(s, p2, 2);
+    if minute < 0 {
+        return -1;
+    }
+    let mut second = 0;
+    let mut nanos = 0;
+    let mut p = p3;
+    if p < s.len() && s[p] == ':' {
+        let (sec, p4) = parse_fixed(s, p + 1, 2);
+        if sec < 0 {
+            return -1;
+        }
+        second = sec;
+        p = p4;
+        if p < s.len() && (s[p] == '.' || s[p] == ',') {
+            let (frac, p5) = parse_fraction(s, p + 1);
+            if frac < 0 {
+                return -1;
+            }
+            nanos = frac;
+            p = p5;
+        }
+    }
+    if !make_time(hour, minute, second, nanos, out) {
+        return -1;
+    }
+    return p;
+}
+
+// Offset at `pos`: Z/z, or a sign with HH, HHMM, or HH:MM.
+// Returns (offset_minutes, new_pos), or (0, -1) on failure.
+fn parse_offset_at(s: &str, pos: i32) -> (i32, i32) {
+    if pos >= s.len() {
+        return (0, -1);
+    }
+    let c = s[pos];
+    if c == 'Z' || c == 'z' {
+        return (0, pos + 1);
+    }
+    let mut sign = 1;
+    if c == '+' {
+        sign = 1;
+    } else if c == '-' {
+        sign = -1;
+    } else {
+        return (0, -1);
+    }
+    let (hours, p1) = parse_fixed(s, pos + 1, 2);
+    if hours < 0 {
+        return (0, -1);
+    }
+    let mut minutes = 0;
+    let mut p = p1;
+    if p < s.len() && s[p] == ':' {
+        let (mins, p2) = parse_fixed(s, p + 1, 2);
+        if mins < 0 {
+            return (0, -1);
+        }
+        minutes = mins;
+        p = p2;
+    } else if p < s.len() && is_digit(s[p]) {
+        let (mins, p2) = parse_fixed(s, p, 2);
+        if mins < 0 {
+            return (0, -1);
+        }
+        minutes = mins;
+        p = p2;
+    }
+    if minutes > 59 {
+        return (0, -1);
+    }
+    let total = sign * (hours * 60 + minutes);
+    if !is_valid_offset(total) {
+        return (0, -1);
+    }
+    return (total, p);
+}
+
+// Parse a full ISO 8601 date ("2026-12-11").
+pub fn parse_date_iso8601(s: &str, out: &mut Date) -> bool {
+    let mut date = Date {
+        year: 1970,
+        month: 1,
+        day: 1,
+    };
+    let pos = parse_date_at(s, 0, &mut date);
+    if pos < 0 || pos != s.len() {
+        return false;
+    }
+    out.year = date.year;
+    out.month = date.month;
+    out.day = date.day;
+    return true;
+}
+
+// Parse an ISO 8601 time of day ("23:04:15", "23:04:15.25").
+// Offsets are not accepted here; use `parse_iso8601` for a
+// time with an offset.
+pub fn parse_time_iso8601(s: &str, out: &mut Time) -> bool {
+    let mut time = Time {
+        hour: 0,
+        minute: 0,
+        second: 0,
+        nanos: 0,
+    };
+    let pos = parse_time_at(s, 0, &mut time);
+    if pos < 0 || pos != s.len() {
+        return false;
+    }
+    out.hour = time.hour;
+    out.minute = time.minute;
+    out.second = time.second;
+    out.nanos = time.nanos;
+    return true;
+}
+
+// Parse an ISO 8601 datetime: a date, optionally followed by
+// 'T'/'t'/space, a time, and an offset. Examples:
+// "2026-12-11", "2026-12-11T23:04:15+07:00",
+// "2026-12-11T16:04:15.123456789Z", "1969-12-31 23:59:59".
+pub fn parse_iso8601(s: &str, out: &mut DateTime) -> bool {
+    let mut date = Date {
+        year: 1970,
+        month: 1,
+        day: 1,
+    };
+    let mut pos = parse_date_at(s, 0, &mut date);
+    if pos < 0 {
+        return false;
+    }
+    let mut time = Time {
+        hour: 0,
+        minute: 0,
+        second: 0,
+        nanos: 0,
+    };
+    let mut offset = 0;
+    if pos < s.len() {
+        let sep = s[pos];
+        if sep != 'T' && sep != 't' && sep != ' ' {
+            return false;
+        }
+        pos = parse_time_at(s, pos + 1, &mut time);
+        if pos < 0 {
+            return false;
+        }
+        if pos < s.len() {
+            let (off, p) = parse_offset_at(s, pos);
+            if p < 0 {
+                return false;
+            }
+            offset = off;
+            pos = p;
+        }
+    }
+    if pos != s.len() {
+        return false;
+    }
+    out.year = date.year;
+    out.month = date.month;
+    out.day = date.day;
+    out.hour = time.hour;
+    out.minute = time.minute;
+    out.second = time.second;
+    out.nanos = time.nanos;
+    out.offset_minutes = offset;
+    return true;
+}
+
+// Parse an ISO 8601 duration ("P1DT12H", "PT1H30M", "PT0.5S",
+// "P2W", "-PT15M"). Weeks cannot combine with other units;
+// a fraction is allowed only on seconds.
+pub fn parse_duration_iso8601(s: &str, out: &mut Duration) -> bool {
+    let mut pos = 0;
+    let mut sign: i64 = 1;
+    if pos < s.len() && (s[pos] == '+' || s[pos] == '-') {
+        if s[pos] == '-' {
+            sign = -1;
+        }
+        pos += 1;
+    }
+    pos = expect_char(s, pos, 'P');
+    if pos < 0 {
+        return false;
+    }
+    let mut total_seconds: i64 = 0;
+    let mut nanos = 0;
+    let mut any = false;
+    // Date part: [nW] or [nD].
+    if pos < s.len() && is_digit(s[pos]) {
+        let (n, p1) = parse_number(s, pos);
+        if n < 0 {
+            return false;
+        }
+        pos = p1;
+        if pos < s.len() && s[pos] == 'W' {
+            pos += 1;
+            if pos != s.len() {
+                return false;
+            }
+            let d = normalize_duration(sign * n * 7 * 86400, 0);
+            out.seconds = d.seconds;
+            out.nanos = d.nanos;
+            return true;
+        }
+        pos = expect_char(s, pos, 'D');
+        if pos < 0 {
+            return false;
+        }
+        total_seconds += n * 86400;
+        any = true;
+    }
+    // Time part: T [nH] [nM] [n[.fraction]S], in order.
+    if pos < s.len() && s[pos] == 'T' {
+        pos += 1;
+        let mut any_time = false;
+        let mut stage = 0; // 0 = H ok, 1 = M ok, 2 = S ok, 3 = done
+        while pos < s.len() && is_digit(s[pos]) {
+            let (n, p1) = parse_number(s, pos);
+            if n < 0 {
+                return false;
+            }
+            pos = p1;
+            let mut frac = 0;
+            let mut has_frac = false;
+            if pos < s.len() && (s[pos] == '.' || s[pos] == ',') {
+                let (f, p2) = parse_fraction(s, pos + 1);
+                if f < 0 {
+                    return false;
+                }
+                frac = f;
+                has_frac = true;
+                pos = p2;
+            }
+            if pos >= s.len() {
+                return false;
+            }
+            let unit = s[pos];
+            pos += 1;
+            if unit == 'H' && stage == 0 && !has_frac {
+                total_seconds += n * 3600;
+                stage = 1;
+            } else if unit == 'M' && stage <= 1 && !has_frac {
+                total_seconds += n * 60;
+                stage = 2;
+            } else if unit == 'S' && stage <= 2 {
+                total_seconds += n;
+                nanos = frac;
+                stage = 3;
+            } else {
+                return false;
+            }
+            any_time = true;
+        }
+        if !any_time {
+            return false;
+        }
+        any = true;
+    }
+    if !any || pos != s.len() {
+        return false;
+    }
+    let d = normalize_duration(sign * total_seconds, sign * (nanos as i64));
+    out.seconds = d.seconds;
+    out.nanos = d.nanos;
+    return true;
+}
+
+// ---------- system clock (see the header note) ----------
+
+// Current Unix time as a `Duration` since the epoch, from
+// `std::time::unix_now_parts`. Always succeeds on targets
+// with `std::time` (Linux, macOS x86-64); the `bool` return
+// is kept from the pre-4.6 `/proc` clock API.
+pub fn try_unix_now(out: &mut Duration) -> bool {
+    let (seconds, nanos) = std::time::unix_now_parts();
+    out.seconds = seconds;
+    out.nanos = nanos;
+    return true;
+}
+
+// Current time in UTC. Always succeeds on targets with
+// `std::time`; see `try_unix_now`.
+pub fn try_now_utc(out: &mut DateTime) -> bool {
+    let mut unix = duration_zero();
+    if !try_unix_now(&mut unix) {
+        return false;
+    }
+    let now = from_unix_epoch(unix.seconds, unix.nanos);
+    out.year = now.year;
+    out.month = now.month;
+    out.day = now.day;
+    out.hour = now.hour;
+    out.minute = now.minute;
+    out.second = now.second;
+    out.nanos = now.nanos;
+    out.offset_minutes = 0;
+    return true;
+}
+
+// Current time in UTC (from `std::time`; see the header
+// note for target support).
+pub fn now_utc() -> DateTime {
+    let mut out = epoch_datetime();
+    let _ok = try_now_utc(&mut out);
+    return out;
+}
+
+// Current time at a fixed offset. An invalid offset is
+// treated as UTC.
+pub fn now_with_offset(offset_minutes: i32) -> DateTime {
+    let mut offset = offset_minutes;
+    if !is_valid_offset(offset) {
+        offset = 0;
+    }
+    let mut unix = duration_zero();
+    if try_unix_now(&mut unix) {
+        return from_unix_epoch_offset(unix.seconds, unix.nanos, offset);
+    }
+    return from_unix_epoch_offset(0, 0, offset);
+}
+
+// ---------- tests ----------
+//
+// Helpers are ordinary functions (v4.5 has no #[cfg(test)]), so
+// they are part of the normal build; they are private and tiny.
+
+fn test_dt(
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+    nanos: i32,
+    offset_minutes: i32,
+) -> DateTime {
+    return DateTime {
+        year: year,
+        month: month,
+        day: day,
+        hour: hour,
+        minute: minute,
+        second: second,
+        nanos: nanos,
+        offset_minutes: offset_minutes,
+    };
+}
+
+fn assert_dt(
+    dt: &DateTime,
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+    nanos: i32,
+    offset_minutes: i32,
+) {
+    assert_eq!(dt.year, year);
+    assert_eq!(dt.month, month);
+    assert_eq!(dt.day, day);
+    assert_eq!(dt.hour, hour);
+    assert_eq!(dt.minute, minute);
+    assert_eq!(dt.second, second);
+    assert_eq!(dt.nanos, nanos);
+    assert_eq!(dt.offset_minutes, offset_minutes);
+}
+
+fn parse_ok(s: &str) -> DateTime {
+    let mut dt = epoch_datetime();
+    assert!(parse_iso8601(s, &mut dt), "should parse: {}", s);
+    return dt;
+}
+
+fn parse_bad(s: &str) {
+    let mut dt = test_dt(2001, 2, 3, 4, 5, 6, 7, 60);
+    assert!(!parse_iso8601(s, &mut dt), "should reject: {}", s);
+    // Out-parameter unchanged on failure.
+    assert_dt(&dt, 2001, 2, 3, 4, 5, 6, 7, 60);
+}
+
+#[test]
+fn leap_years() {
+    assert!(is_leap_year(2000));
+    assert!(is_leap_year(2024));
+    assert!(is_leap_year(1600));
+    assert!(!is_leap_year(1900));
+    assert!(!is_leap_year(2100));
+    assert!(!is_leap_year(2023));
+    assert!(!is_leap_year(2026));
+    assert_eq!(days_in_year(2024), 366);
+    assert_eq!(days_in_year(1900), 365);
+}
+
+#[test]
+fn month_lengths() {
+    assert_eq!(days_in_month(2023, 1), 31);
+    assert_eq!(days_in_month(2023, 2), 28);
+    assert_eq!(days_in_month(2024, 2), 29);
+    assert_eq!(days_in_month(1900, 2), 28);
+    assert_eq!(days_in_month(2000, 2), 29);
+    assert_eq!(days_in_month(2023, 4), 30);
+    assert_eq!(days_in_month(2023, 12), 31);
+    assert_eq!(days_in_month(2023, 0), 0);
+    assert_eq!(days_in_month(2023, 13), 0);
+    assert_eq!(days_in_month(2023, -1), 0);
+}
+
+#[test]
+fn valid_dates() {
+    assert!(is_valid_date(2024, 2, 29));
+    assert!(is_valid_date(2000, 2, 29));
+    assert!(is_valid_date(1, 1, 1));
+    assert!(is_valid_date(9999, 12, 31));
+    assert!(!is_valid_date(2023, 2, 29));
+    assert!(!is_valid_date(1900, 2, 29));
+    assert!(!is_valid_date(2100, 2, 29));
+    assert!(!is_valid_date(2023, 4, 31));
+    assert!(!is_valid_date(2023, 13, 1));
+    assert!(!is_valid_date(2023, 0, 1));
+    assert!(!is_valid_date(2023, 1, 0));
+    assert!(!is_valid_date(2023, 1, 32));
+    assert!(!is_valid_date(0, 1, 1));
+    assert!(!is_valid_date(10000, 1, 1));
+    assert!(!is_valid_date(-44, 3, 15));
+}
+
+#[test]
+fn valid_times_and_offsets() {
+    assert!(is_valid_time(0, 0, 0, 0));
+    assert!(is_valid_time(23, 59, 59, 999999999));
+    assert!(!is_valid_time(24, 0, 0, 0));
+    assert!(!is_valid_time(-1, 0, 0, 0));
+    assert!(!is_valid_time(0, 60, 0, 0));
+    assert!(!is_valid_time(0, 0, 60, 0)); // leap second rejected
+    assert!(!is_valid_time(0, 0, 0, 1000000000));
+    assert!(!is_valid_time(0, 0, 0, -1));
+    assert!(is_valid_offset(0));
+    assert!(is_valid_offset(840));
+    assert!(is_valid_offset(-720));
+    assert!(!is_valid_offset(841));
+    assert!(!is_valid_offset(-721));
+}
+
+#[test]
+fn make_constructors() {
+    let mut date = Date {
+        year: 1970,
+        month: 1,
+        day: 1,
+    };
+    assert!(make_date(2024, 2, 29, &mut date));
+    assert_eq!(date.year, 2024);
+    assert_eq!(date.month, 2);
+    assert_eq!(date.day, 29);
+    assert!(!make_date(2023, 2, 29, &mut date));
+    assert_eq!(date.year, 2024); // unchanged
+    let mut time = Time {
+        hour: 0,
+        minute: 0,
+        second: 0,
+        nanos: 0,
+    };
+    assert!(make_time(23, 59, 58, 5, &mut time));
+    assert_eq!(time.hour, 23);
+    assert_eq!(time.nanos, 5);
+    assert!(!make_time(24, 0, 0, 0, &mut time));
+    assert_eq!(time.hour, 23);
+    let mut dt = epoch_datetime();
+    assert!(make_datetime(2026, 12, 11, 23, 4, 15, 0, 420, &mut dt));
+    assert_dt(&dt, 2026, 12, 11, 23, 4, 15, 0, 420);
+    assert!(!make_datetime(2026, 12, 11, 23, 4, 15, 0, 900, &mut dt));
+    assert_dt(&dt, 2026, 12, 11, 23, 4, 15, 0, 420);
+    assert!(is_valid_datetime(&dt));
+    let bad = test_dt(2023, 2, 29, 0, 0, 0, 0, 0);
+    assert!(!is_valid_datetime(&bad));
+}
+
+#[test]
+fn epoch_zero() {
+    let dt = from_unix_epoch(0, 0);
+    assert_dt(&dt, 1970, 1, 1, 0, 0, 0, 0, 0);
+    assert_eq!(to_unix_epoch(&dt), 0);
+    assert_eq!(to_unix_epoch(&epoch_datetime()), 0);
+}
+
+#[test]
+fn pre_epoch_instants() {
+    let dt = from_unix_epoch(-1, 0);
+    assert_dt(&dt, 1969, 12, 31, 23, 59, 59, 0, 0);
+    assert_eq!(to_unix_epoch(&dt), -1);
+    let day_before = from_unix_epoch(-86400, 0);
+    assert_dt(&day_before, 1969, 12, 31, 0, 0, 0, 0, 0);
+    let y1900 = from_unix_epoch(-2208988800i64, 0);
+    assert_dt(&y1900, 1900, 1, 1, 0, 0, 0, 0, 0);
+    assert_eq!(to_unix_epoch(&y1900), -2208988800i64);
+    let year_one = from_unix_epoch(-62135596800i64, 0);
+    assert_dt(&year_one, 1, 1, 1, 0, 0, 0, 0, 0);
+    assert_eq!(to_unix_epoch(&year_one), -62135596800i64);
+}
+
+#[test]
+fn known_epoch_values() {
+    // Independently known Unix timestamps (UTC).
+    assert_eq!(to_unix_epoch(&test_dt(2000, 1, 1, 0, 0, 0, 0, 0)), 946684800);
+    assert_eq!(to_unix_epoch(&test_dt(2000, 2, 29, 12, 0, 0, 0, 0)), 951825600);
+    assert_eq!(to_unix_epoch(&test_dt(2023, 1, 1, 0, 0, 0, 0, 0)), 1672531200);
+    assert_eq!(to_unix_epoch(&test_dt(2024, 2, 29, 0, 0, 0, 0, 0)), 1709164800);
+    assert_eq!(to_unix_epoch(&test_dt(2026, 12, 11, 16, 4, 15, 0, 0)), 1797005055);
+    assert_eq!(to_unix_epoch(&test_dt(9999, 12, 31, 23, 59, 59, 0, 0)), 253402300799i64);
+    let dt = from_unix_epoch(951825600, 0);
+    assert_dt(&dt, 2000, 2, 29, 12, 0, 0, 0, 0);
+    let last = from_unix_epoch(253402300799i64, 0);
+    assert_dt(&last, 9999, 12, 31, 23, 59, 59, 0, 0);
+}
+
+#[test]
+fn epoch_nanos_normalization() {
+    let a = from_unix_epoch(0, 1500000000);
+    assert_dt(&a, 1970, 1, 1, 0, 0, 1, 500000000, 0);
+    let b = from_unix_epoch(-1, 500000000);
+    assert_dt(&b, 1969, 12, 31, 23, 59, 59, 500000000, 0);
+    assert_eq!(to_unix_epoch(&b), -1); // floor second
+    let c = from_unix_epoch(0, -1);
+    assert_dt(&c, 1969, 12, 31, 23, 59, 59, 999999999, 0);
+    let d = from_unix_epoch(10, -1500000000);
+    assert_dt(&d, 1970, 1, 1, 0, 0, 8, 500000000, 0);
+}
+
+#[test]
+fn civil_day_roundtrip() {
+    assert_eq!(days_from_civil(1970, 1, 1), 0);
+    assert_eq!(days_from_civil(1969, 12, 31), -1);
+    assert_eq!(days_from_civil(2000, 1, 1), 10957);
+    assert_eq!(days_from_civil(1, 1, 1), -719162);
+    let mut days: i64 = -719162;
+    while days < 2932897 {
+        // 0001-01-01 .. 9999-12-31, sampled.
+        let mut date = Date {
+            year: 1970,
+            month: 1,
+            day: 1,
+        };
+        civil_from_days(days, &mut date);
+        assert!(is_valid_date(date.year, date.month, date.day));
+        assert_eq!(days_from_civil(date.year, date.month, date.day), days);
+        days += 977;
+    }
+}
+
+#[test]
+fn epoch_roundtrip_sampled() {
+    let mut secs: i64 = -62135596800i64;
+    while secs < 253402300799i64 {
+        let dt = from_unix_epoch(secs, 123456789);
+        assert_eq!(to_unix_epoch(&dt), secs);
+        assert_eq!(dt.nanos, 123456789);
+        secs += 98765431i64;
+    }
+}
+
+#[test]
+fn weekdays() {
+    assert_eq!(weekday(&epoch_datetime()), 4); // Thursday
+    assert_eq!(weekday(&test_dt(2026, 12, 11, 0, 0, 0, 0, 0)), 5); // Friday
+    assert_eq!(weekday(&test_dt(2000, 2, 29, 0, 0, 0, 0, 0)), 2); // Tuesday
+    assert_eq!(weekday(&test_dt(1900, 1, 1, 0, 0, 0, 0, 0)), 1); // Monday
+    assert_eq!(weekday(&test_dt(1, 1, 1, 0, 0, 0, 0, 0)), 1); // Monday
+    assert_eq!(weekday(&test_dt(1969, 12, 31, 0, 0, 0, 0, 0)), 3); // Wednesday
+    assert_eq!(weekday(&test_dt(2023, 1, 1, 0, 0, 0, 0, 0)), 0); // Sunday
+    assert_eq!(weekday_name(0), "Sunday");
+    assert_eq!(weekday_name(6), "Saturday");
+    assert_eq!(weekday_name(7), "");
+    assert_eq!(weekday_name(-1), "");
+    assert_eq!(month_name(1), "January");
+    assert_eq!(month_name(12), "December");
+    assert_eq!(month_name(0), "");
+    // Consecutive days advance the weekday by one, across epoch.
+    let mut days: i64 = -1000;
+    while days < 1000 {
+        let next = weekday_from_days(days + 1);
+        assert_eq!(next, (weekday_from_days(days) + 1) % 7);
+        days += 1;
+    }
+}
+
+#[test]
+fn day_of_year_values() {
+    assert_eq!(day_of_year(&test_dt(2023, 1, 1, 0, 0, 0, 0, 0)), 1);
+    assert_eq!(day_of_year(&test_dt(2023, 12, 31, 0, 0, 0, 0, 0)), 365);
+    assert_eq!(day_of_year(&test_dt(2024, 12, 31, 0, 0, 0, 0, 0)), 366);
+    assert_eq!(day_of_year(&test_dt(2024, 2, 29, 0, 0, 0, 0, 0)), 60);
+    assert_eq!(day_of_year(&test_dt(1900, 3, 1, 0, 0, 0, 0, 0)), 60);
+    assert_eq!(day_of_year(&test_dt(2026, 12, 11, 0, 0, 0, 0, 0)), 345);
+}
+
+#[test]
+fn format_iso8601_values() {
+    assert_eq!(format_iso8601(&epoch_datetime()), "1970-01-01T00:00:00Z");
+    assert_eq!(
+        format_iso8601(&test_dt(2026, 12, 11, 23, 4, 15, 0, 420)),
+        "2026-12-11T23:04:15+07:00",
+    );
+    assert_eq!(format_iso8601(&test_dt(2026, 1, 2, 3, 4, 5, 0, -330)), "2026-01-02T03:04:05-05:30");
+    assert_eq!(format_iso8601(&test_dt(1, 1, 1, 0, 0, 0, 0, 0)), "0001-01-01T00:00:00Z");
+    assert_eq!(
+        format_iso8601(&test_dt(9999, 12, 31, 23, 59, 59, 999999999, 840)),
+        "9999-12-31T23:59:59.999999999+14:00",
+    );
+}
+
+#[test]
+fn format_fraction_trimming() {
+    assert_eq!(
+        format_iso8601(&test_dt(1970, 1, 1, 0, 0, 0, 500000000, 0)),
+        "1970-01-01T00:00:00.5Z",
+    );
+    assert_eq!(
+        format_iso8601(&test_dt(1970, 1, 1, 0, 0, 0, 120000000, 0)),
+        "1970-01-01T00:00:00.12Z",
+    );
+    assert_eq!(
+        format_iso8601(&test_dt(1970, 1, 1, 0, 0, 0, 123456000, 0)),
+        "1970-01-01T00:00:00.123456Z",
+    );
+    assert_eq!(
+        format_iso8601(&test_dt(1970, 1, 1, 0, 0, 0, 1, 0)),
+        "1970-01-01T00:00:00.000000001Z",
+    );
+    assert_eq!(
+        format_iso8601(&test_dt(1970, 1, 1, 0, 0, 0, 100000000, 0)),
+        "1970-01-01T00:00:00.1Z",
+    );
+}
+
+#[test]
+fn format_parts() {
+    let date = Date {
+        year: 2026,
+        month: 12,
+        day: 11,
+    };
+    assert_eq!(format_date_iso8601(&date), "2026-12-11");
+    let time = Time {
+        hour: 9,
+        minute: 8,
+        second: 7,
+        nanos: 250000000,
+    };
+    assert_eq!(format_time_iso8601(&time), "09:08:07.25");
+    assert_eq!(format_offset(0), "+00:00");
+    assert_eq!(format_offset(420), "+07:00");
+    assert_eq!(format_offset(-330), "-05:30");
+    assert_eq!(format_offset(345), "+05:45");
+    assert_eq!(format_offset(-720), "-12:00");
+}
+
+#[test]
+fn parse_basic_forms() {
+    assert_dt(&parse_ok("2026-12-11T23:04:15+07:00"), 2026, 12, 11, 23, 4, 15, 0, 420);
+    assert_dt(&parse_ok("1970-01-01T00:00:00Z"), 1970, 1, 1, 0, 0, 0, 0, 0);
+    assert_dt(&parse_ok("2026-12-11"), 2026, 12, 11, 0, 0, 0, 0, 0);
+    assert_dt(&parse_ok("2026-12-11T23:04"), 2026, 12, 11, 23, 4, 0, 0, 0);
+    assert_dt(&parse_ok("1969-12-31 23:59:59"), 1969, 12, 31, 23, 59, 59, 0, 0);
+    assert_dt(&parse_ok("2026-12-11t16:04:15z"), 2026, 12, 11, 16, 4, 15, 0, 0);
+    assert_dt(&parse_ok("0001-01-01T00:00:00Z"), 1, 1, 1, 0, 0, 0, 0, 0);
+    assert_dt(&parse_ok("9999-12-31T23:59:59Z"), 9999, 12, 31, 23, 59, 59, 0, 0);
+}
+
+#[test]
+fn parse_fraction_forms() {
+    assert_eq!(parse_ok("1970-01-01T00:00:00.5Z").nanos, 500000000);
+    assert_eq!(parse_ok("1970-01-01T00:00:00,25Z").nanos, 250000000);
+    assert_eq!(parse_ok("1970-01-01T00:00:00.123456789Z").nanos, 123456789);
+    // Beyond nanosecond precision: truncated, not rounded.
+    assert_eq!(parse_ok("1970-01-01T00:00:00.1234567899Z").nanos, 123456789);
+    assert_eq!(parse_ok("1970-01-01T00:00:00.000000001Z").nanos, 1);
+}
+
+#[test]
+fn parse_offset_forms() {
+    assert_eq!(parse_ok("2026-12-11T23:04:15+07").offset_minutes, 420);
+    assert_eq!(parse_ok("2026-12-11T23:04:15+0700").offset_minutes, 420);
+    assert_eq!(parse_ok("2026-12-11T23:04:15+07:00").offset_minutes, 420);
+    assert_eq!(parse_ok("2026-12-11T23:04:15-0530").offset_minutes, -330);
+    assert_eq!(parse_ok("2026-12-11T23:04:15+05:45").offset_minutes, 345);
+    assert_eq!(parse_ok("2026-12-11T23:04:15+14:00").offset_minutes, 840);
+    assert_eq!(parse_ok("2026-12-11T23:04:15-12:00").offset_minutes, -720);
+    assert_eq!(parse_ok("2026-12-11T23:04:15-00:00").offset_minutes, 0);
+}
+
+#[test]
+fn parse_rejects_invalid_values() {
+    parse_bad("2023-02-29T00:00:00Z");
+    parse_bad("1900-02-29");
+    parse_bad("2023-04-31");
+    parse_bad("2023-13-01");
+    parse_bad("2023-00-10");
+    parse_bad("2023-01-00");
+    parse_bad("2023-01-32");
+    parse_bad("0000-01-01");
+    parse_bad("2023-01-01T24:00:00Z");
+    parse_bad("2023-01-01T23:60:00Z");
+    parse_bad("2023-01-01T23:59:60Z"); // leap second
+    parse_bad("2023-01-01T00:00:00+15:00");
+    parse_bad("2023-01-01T00:00:00-13:00");
+    parse_bad("2023-01-01T00:00:00+07:60");
+    parse_bad("2023-01-01T00:00:00+14:01");
+}
+
+#[test]
+fn parse_rejects_malformed() {
+    parse_bad("");
+    parse_bad("20231211");
+    parse_bad("2023-1-01");
+    parse_bad("2023/01/01");
+    parse_bad("2023-01-01T");
+    parse_bad("2023-01-01T12");
+    parse_bad("2023-01-01T12:00:00Zjunk");
+    parse_bad("2023-01-01T12:00:00.");
+    parse_bad("2023-01-01T12:00:00+");
+    parse_bad("2023-01-01T12:00:00+7");
+    parse_bad("2023-01-01X12:00:00");
+    parse_bad(" 2023-01-01");
+    parse_bad("2023-01-01 ");
+    parse_bad("abcd-ef-gh");
+    parse_bad("2023-01-01T12:00:00+07:0");
+}
+
+#[test]
+fn parse_date_and_time_parts() {
+    let mut date = Date {
+        year: 1970,
+        month: 1,
+        day: 1,
+    };
+    assert!(parse_date_iso8601("2024-02-29", &mut date));
+    assert_eq!(date.year, 2024);
+    assert_eq!(date.day, 29);
+    assert!(!parse_date_iso8601("2024-02-29T00:00:00Z", &mut date));
+    assert!(!parse_date_iso8601("2023-02-29", &mut date));
+    let mut time = Time {
+        hour: 0,
+        minute: 0,
+        second: 0,
+        nanos: 0,
+    };
+    assert!(parse_time_iso8601("23:04:15.5", &mut time));
+    assert_eq!(time.hour, 23);
+    assert_eq!(time.nanos, 500000000);
+    assert!(parse_time_iso8601("23:04", &mut time));
+    assert_eq!(time.second, 0);
+    assert!(!parse_time_iso8601("23:04:15Z", &mut time));
+    assert!(!parse_time_iso8601("24:00:00", &mut time));
+}
+
+#[test]
+fn format_parse_roundtrip() {
+    let samples: Vec<String> = Vec::new();
+    let mut list = samples;
+    list.push(String::from("1970-01-01T00:00:00Z"));
+    list.push(String::from("1969-12-31T23:59:59.5Z"));
+    list.push(String::from("2026-12-11T23:04:15+07:00"));
+    list.push(String::from("2024-02-29T12:30:45.123456789-05:30"));
+    list.push(String::from("0001-01-01T00:00:00Z"));
+    list.push(String::from("9999-12-31T23:59:59+14:00"));
+    let mut i = 0;
+    while i < list.len() {
+        let text = list[i].clone();
+        let dt = parse_ok(&text);
+        assert_eq!(format_iso8601(&dt), text);
+        i += 1;
+    }
+}
+
+#[test]
+fn offset_conversion() {
+    let mut out = epoch_datetime();
+    let vietnam = test_dt(2024, 1, 1, 0, 0, 0, 0, 420);
+    assert!(to_offset(&vietnam, 0, &mut out));
+    assert_dt(&out, 2023, 12, 31, 17, 0, 0, 0, 0);
+    assert_eq!(to_unix_epoch(&vietnam), 1704042000);
+    let utc_midnight = test_dt(2023, 12, 31, 17, 0, 0, 0, 0);
+    assert!(to_offset(&utc_midnight, 840, &mut out));
+    assert_dt(&out, 2024, 1, 1, 7, 0, 0, 0, 840);
+    let utc = utc_of(&vietnam);
+    assert_dt(&utc, 2023, 12, 31, 17, 0, 0, 0, 0);
+    // Invalid target offset / invalid input leave out unchanged.
+    assert!(!to_offset(&vietnam, 900, &mut out));
+    assert_dt(&out, 2024, 1, 1, 7, 0, 0, 0, 840);
+    let bad = test_dt(2023, 2, 29, 0, 0, 0, 0, 0);
+    assert!(!to_offset(&bad, 0, &mut out));
+    // from_unix_epoch_offset rolls the date both ways.
+    assert_dt(&from_unix_epoch_offset(0, 0, 420), 1970, 1, 1, 7, 0, 0, 0, 420);
+    assert_dt(&from_unix_epoch_offset(0, 0, -720), 1969, 12, 31, 12, 0, 0, 0, -720);
+}
+
+#[test]
+fn compare_instants() {
+    let a = test_dt(2024, 1, 1, 7, 0, 0, 0, 420);
+    let b = test_dt(2024, 1, 1, 0, 0, 0, 0, 0);
+    assert_eq!(compare_datetime(&a, &b), 0);
+    assert!(datetime_equal(&a, &b));
+    let c = test_dt(2024, 1, 1, 0, 0, 0, 1, 0);
+    assert_eq!(compare_datetime(&c, &b), 1);
+    assert_eq!(compare_datetime(&b, &c), -1);
+    let pre = test_dt(1969, 12, 31, 23, 59, 59, 500000000, 0);
+    assert_eq!(compare_datetime(&pre, &b), -1);
+    assert!(!datetime_equal(&pre, &b));
+}
+
+#[test]
+fn duration_constructors() {
+    let zero = duration_zero();
+    assert!(duration_is_zero(&zero));
+    assert!(!duration_is_negative(&zero));
+    assert!(!duration_is_positive(&zero));
+    let a = duration_millis(1500);
+    assert_eq!(a.seconds, 1);
+    assert_eq!(a.nanos, 500000000);
+    let b = duration_millis(-1500);
+    assert_eq!(b.seconds, -1);
+    assert_eq!(b.nanos, -500000000);
+    assert!(duration_is_negative(&b));
+    let c = duration_nanos(-1);
+    assert_eq!(c.seconds, 0);
+    assert_eq!(c.nanos, -1);
+    let d = duration_micros(1234567);
+    assert_eq!(d.seconds, 1);
+    assert_eq!(d.nanos, 234567000);
+    let e = normalize_duration(1, -1500000000i64);
+    assert_eq!(e.seconds, 0);
+    assert_eq!(e.nanos, -500000000);
+    let f = normalize_duration(-2, 500000000);
+    assert_eq!(f.seconds, -1);
+    assert_eq!(f.nanos, -500000000);
+    assert!(is_valid_duration(&f));
+    let bad = Duration {
+        seconds: 1,
+        nanos: -5,
+    };
+    assert!(!is_valid_duration(&bad));
+    let bad2 = Duration {
+        seconds: 0,
+        nanos: 1000000000,
+    };
+    assert!(!is_valid_duration(&bad2));
+}
+
+#[test]
+fn duration_arithmetic() {
+    let a = duration_millis(1500);
+    let b = duration_millis(2500);
+    let sum = add_durations(&a, &b);
+    assert_eq!(sum.seconds, 4);
+    assert_eq!(sum.nanos, 0);
+    let diff = subtract_durations(&a, &b);
+    assert_eq!(diff.seconds, -1);
+    assert_eq!(diff.nanos, 0);
+    let neg = negate_duration(&a);
+    assert_eq!(neg.seconds, -1);
+    assert_eq!(neg.nanos, -500000000);
+    assert_eq!(compare_durations(&a, &b), -1);
+    assert_eq!(compare_durations(&b, &a), 1);
+    assert_eq!(compare_durations(&a, &a), 0);
+    // Borrow across the second boundary.
+    let x = duration_nanos(1);
+    let y = subtract_durations(&duration_zero(), &x);
+    assert_eq!(y.seconds, 0);
+    assert_eq!(y.nanos, -1);
+    let z = add_durations(&duration_seconds(-1), &duration_millis(500));
+    assert_eq!(z.seconds, 0);
+    assert_eq!(z.nanos, -500000000);
+}
+
+#[test]
+fn duration_totals_truncate_toward_zero() {
+    let a = duration_millis(-1500);
+    assert_eq!(duration_total_seconds(&a), -1);
+    assert_eq!(duration_subsec_nanos(&a), -500000000);
+    assert_eq!(duration_total_millis(&a), -1500);
+    assert_eq!(duration_total_micros(&a), -1500000);
+    let b = duration_nanos(1999999);
+    assert_eq!(duration_total_millis(&b), 1);
+    assert_eq!(duration_total_micros(&b), 1999);
+}
+
+#[test]
+fn add_and_subtract_duration() {
+    let mut out = epoch_datetime();
+    let start = test_dt(2024, 2, 28, 23, 0, 0, 0, 420);
+    assert!(add_duration(&start, &duration_seconds(7200), &mut out));
+    assert_dt(&out, 2024, 2, 29, 1, 0, 0, 0, 420); // leap day, offset kept
+    let leap_day = test_dt(2024, 2, 29, 1, 0, 0, 0, 420);
+    assert!(add_duration(&leap_day, &duration_days(1), &mut out));
+    assert_dt(&out, 2024, 3, 1, 1, 0, 0, 0, 420);
+    let march_first = test_dt(2024, 3, 1, 1, 0, 0, 0, 420);
+    assert!(subtract_duration(&march_first, &duration_seconds(3600), &mut out));
+    assert_dt(&out, 2024, 3, 1, 0, 0, 0, 0, 420);
+    // Nanosecond carry and negative durations.
+    let frac = test_dt(1970, 1, 1, 0, 0, 0, 750000000, 0);
+    assert!(add_duration(&frac, &duration_millis(500), &mut out));
+    assert_dt(&out, 1970, 1, 1, 0, 0, 1, 250000000, 0);
+    assert!(add_duration(&epoch_datetime(), &duration_seconds(-1), &mut out));
+    assert_dt(&out, 1969, 12, 31, 23, 59, 59, 0, 0);
+    // Year boundary.
+    let nye = test_dt(2023, 12, 31, 23, 59, 59, 0, 0);
+    assert!(add_duration(&nye, &duration_seconds(1), &mut out));
+    assert_dt(&out, 2024, 1, 1, 0, 0, 0, 0, 0);
+}
+
+#[test]
+fn add_days_and_range_limits() {
+    let mut out = epoch_datetime();
+    assert!(add_days(&epoch_datetime(), -1, &mut out));
+    assert_dt(&out, 1969, 12, 31, 0, 0, 0, 0, 0);
+    assert!(add_days(&test_dt(2023, 1, 31, 12, 0, 0, 0, 0), 365, &mut out));
+    assert_dt(&out, 2024, 1, 31, 12, 0, 0, 0, 0);
+    // Leaving 1..=9999 fails and leaves out unchanged.
+    let last = test_dt(9999, 12, 31, 0, 0, 0, 0, 0);
+    assert!(!add_days(&last, 1, &mut out));
+    assert_dt(&out, 2024, 1, 31, 12, 0, 0, 0, 0);
+    let first = test_dt(1, 1, 1, 0, 0, 0, 0, 0);
+    assert!(!add_days(&first, -1, &mut out));
+    assert!(!add_duration(&test_dt(2023, 2, 29, 0, 0, 0, 0, 0), &duration_seconds(1), &mut out));
+}
+
+#[test]
+fn difference_between_datetimes() {
+    let a = test_dt(2024, 3, 1, 1, 0, 0, 0, 420);
+    let b = test_dt(2024, 2, 28, 23, 0, 0, 0, 420);
+    let d = difference(&a, &b);
+    assert_eq!(d.seconds, 93600); // 26 hours, across Feb 29
+    assert_eq!(d.nanos, 0);
+    let back = difference(&b, &a);
+    assert_eq!(back.seconds, -93600);
+    // Same instant at different offsets: zero.
+    let same = difference(
+        &test_dt(2024, 1, 1, 7, 0, 0, 0, 420),
+        &test_dt(2024, 1, 1, 0, 0, 0, 0, 0),
+    );
+    assert!(duration_is_zero(&same));
+    // Nanosecond borrow.
+    let frac = difference(
+        &test_dt(1970, 1, 1, 0, 0, 1, 0, 0),
+        &test_dt(1970, 1, 1, 0, 0, 0, 500000000, 0),
+    );
+    assert_eq!(frac.seconds, 0);
+    assert_eq!(frac.nanos, 500000000);
+    let neg_frac = difference(&test_dt(1969, 12, 31, 23, 59, 59, 500000000, 0), &epoch_datetime());
+    assert_eq!(neg_frac.seconds, 0);
+    assert_eq!(neg_frac.nanos, -500000000);
+}
+
+#[test]
+fn duration_format_values() {
+    assert_eq!(format_duration_iso8601(&duration_zero()), "PT0S");
+    assert_eq!(format_duration_iso8601(&duration_seconds(5400)), "PT1H30M");
+    assert_eq!(format_duration_iso8601(&duration_seconds(90061)), "P1DT1H1M1S");
+    assert_eq!(format_duration_iso8601(&duration_days(2)), "P2D");
+    assert_eq!(format_duration_iso8601(&duration_millis(500)), "PT0.5S");
+    assert_eq!(format_duration_iso8601(&duration_millis(-90000)), "-PT1M30S");
+    assert_eq!(format_duration_iso8601(&duration_nanos(1)), "PT0.000000001S");
+    assert_eq!(format_duration_iso8601(&duration_seconds(-172800)), "-P2D");
+}
+
+#[test]
+fn duration_parse_values() {
+    let mut d = duration_zero();
+    assert!(parse_duration_iso8601("PT1H30M", &mut d));
+    assert_eq!(d.seconds, 5400);
+    assert!(parse_duration_iso8601("P1DT12H", &mut d));
+    assert_eq!(d.seconds, 129600);
+    assert!(parse_duration_iso8601("P2W", &mut d));
+    assert_eq!(d.seconds, 1209600);
+    assert!(parse_duration_iso8601("PT0.5S", &mut d));
+    assert_eq!(d.seconds, 0);
+    assert_eq!(d.nanos, 500000000);
+    assert!(parse_duration_iso8601("-PT15M", &mut d));
+    assert_eq!(d.seconds, -900);
+    assert!(parse_duration_iso8601("-PT0.5S", &mut d));
+    assert_eq!(d.seconds, 0);
+    assert_eq!(d.nanos, -500000000);
+    assert!(parse_duration_iso8601("P0D", &mut d));
+    assert!(duration_is_zero(&d));
+    assert!(parse_duration_iso8601("PT90S", &mut d));
+    assert_eq!(d.seconds, 90);
+}
+
+#[test]
+fn duration_parse_rejects() {
+    let mut d = duration_seconds(42);
+    assert!(!parse_duration_iso8601("", &mut d));
+    assert!(!parse_duration_iso8601("P", &mut d));
+    assert!(!parse_duration_iso8601("PT", &mut d));
+    assert!(!parse_duration_iso8601("P1DT", &mut d));
+    assert!(!parse_duration_iso8601("P1W2D", &mut d));
+    assert!(!parse_duration_iso8601("PT1S2M", &mut d)); // out of order
+    assert!(!parse_duration_iso8601("PT1.5H", &mut d)); // fraction only on S
+    assert!(!parse_duration_iso8601("P1Y", &mut d)); // years unsupported
+    assert!(!parse_duration_iso8601("P1M", &mut d)); // months unsupported
+    assert!(!parse_duration_iso8601("1H30M", &mut d));
+    assert!(!parse_duration_iso8601("PT-5M", &mut d));
+    assert_eq!(d.seconds, 42); // unchanged through every failure
+}
+
+#[test]
+fn duration_format_parse_roundtrip() {
+    let mut values: Vec<i64> = Vec::new();
+    values.push(0);
+    values.push(1);
+    values.push(-1);
+    values.push(5400);
+    values.push(90061);
+    values.push(-172800);
+    values.push(123456789);
+    let mut i = 0;
+    while i < values.len() {
+        let original = duration_seconds(values[i]);
+        let text = format_duration_iso8601(&original);
+        let mut parsed = duration_zero();
+        assert!(parse_duration_iso8601(&text, &mut parsed), "roundtrip {}", text);
+        assert_eq!(parsed.seconds, original.seconds);
+        assert_eq!(parsed.nanos, original.nanos);
+        i += 1;
+    }
+    let frac = duration_millis(1500);
+    let mut parsed = duration_zero();
+    assert!(parse_duration_iso8601(&format_duration_iso8601(&frac), &mut parsed));
+    assert_eq!(parsed.seconds, 1);
+    assert_eq!(parsed.nanos, 500000000);
+}
+
+#[test]
+fn epoch_duration_roundtrip() {
+    let dt = test_dt(2026, 12, 11, 23, 4, 15, 123, 420);
+    let d = duration_since_epoch(&dt);
+    assert_eq!(d.seconds, to_unix_epoch(&dt));
+    assert_eq!(d.nanos, 123);
+    let back = from_duration_since_epoch(&d, 420);
+    assert_dt(&back, 2026, 12, 11, 23, 4, 15, 123, 420);
+    let pre = duration_since_epoch(&test_dt(1969, 12, 31, 23, 59, 59, 500000000, 0));
+    assert_eq!(pre.seconds, -1);
+    assert_eq!(pre.nanos, 500000000);
+}
+
+#[test]
+fn now_utc_is_sane() {
+    // std::time must produce a plausible current time, and
+    // try_now_utc / now_utc must agree.
+    let mut out = epoch_datetime();
+    if try_now_utc(&mut out) {
+        assert!(is_valid_datetime(&out));
+        assert_eq!(out.offset_minutes, 0);
+        let secs = to_unix_epoch(&out);
+        assert!(secs > 1700000000, "now too early: {}", secs); // after 2023-11
+        assert!(secs < 4102444800i64, "now too late: {}", secs); // before 2100
+        let now = now_utc();
+        let drift = to_unix_epoch(&now) - secs;
+        assert!(drift >= -2 && drift <= 2);
+    } else {
+        assert_eq!(to_unix_epoch(&now_utc()), 0);
+    }
+}
+
+#[test]
+fn now_with_offset_agrees() {
+    let local = now_with_offset(420);
+    assert_eq!(local.offset_minutes, 420);
+    assert!(is_valid_datetime(&local));
+    let mut utc = epoch_datetime();
+    if try_now_utc(&mut utc) {
+        let drift = to_unix_epoch(&local) - to_unix_epoch(&utc);
+        assert!(drift >= -2 && drift <= 2);
+    }
+    // Invalid offset falls back to UTC.
+    let fallback = now_with_offset(9999);
+    assert_eq!(fallback.offset_minutes, 0);
+}

@@ -1,0 +1,95 @@
+
+// redis — RESP client: command encoding, reply parsing, TCP send.
+pub struct Reply { kind: String, text: String, int_val: i64, items: Vec<String> }
+fn empty_items() -> Vec<String> { let v: Vec<String> = Vec::new(); return v; }
+pub fn encode_command(args: &Vec<String>) -> String {
+    let mut out = format!("*{}\r\n", args.len());
+    let mut i = 0;
+    while i < args.len() {
+        out.push_str(&format!("${}\r\n", args[i].len()));
+        out.push_str(&args[i]); out.push_str("\r\n");
+        i += 1;
+    }
+    return out;
+}
+fn line_at(s: &str, start: i32) -> (String, i32) {
+    let mut i = start;
+    let mut out = String::from("");
+    while i < s.len() && s[i] != 13 { out.push(s[i]); i += 1; }
+    return (out, i + 2);
+}
+fn parse_int(s: &str) -> i64 {
+    let mut v = 0i64; let mut i = 0; let mut neg = false;
+    if s.len() > 0 && s[0] == 45 { neg = true; i = 1; }
+    while i < s.len() { v = v * 10i64 + (s[i] - 48) as i64; i += 1; }
+    if neg { return 0i64 - v; }
+    return v;
+}
+pub fn parse_reply(s: &str) -> Result<Reply, String> {
+    if s.len() == 0 { return Err(String::from("empty reply")); }
+    let k = s[0];
+    let (line, next) = line_at(s, 1);
+    let mut items: Vec<String> = Vec::new();
+    if k == 43 { return Ok(Reply { kind: String::from("simple"), text: line.clone(), int_val: 0i64, items: empty_items() }); }
+    if k == 45 { return Ok(Reply { kind: String::from("error"), text: line.clone(), int_val: 0i64, items: empty_items() }); }
+    if k == 58 { return Ok(Reply { kind: String::from("integer"), text: String::from(""), int_val: parse_int(&line), items: empty_items() }); }
+    if k == 36 {
+        let n = parse_int(&line) as i32;
+        if n < 0 { return Ok(Reply { kind: String::from("null"), text: String::from(""), int_val: 0i64, items: empty_items() }); }
+        let mut text = String::from("");
+        let mut i = 0;
+        while i < n && next + i < s.len() { text.push(s[next + i]); i += 1; }
+        return Ok(Reply { kind: String::from("bulk"), text: text, int_val: 0i64, items: empty_items() });
+    }
+    if k == 42 {
+        let n = parse_int(&line) as i32;
+        if n < 0 { return Ok(Reply { kind: String::from("null"), text: String::from(""), int_val: 0i64, items: empty_items() }); }
+        let mut pos = next;
+        let mut i = 0;
+        while i < n {
+            if pos >= s.len() { return Err(String::from("truncated array")); }
+            let (len_line, after) = line_at(s, pos + 1);
+            let blen = parse_int(&len_line) as i32;
+            let mut text = String::from("");
+            let mut j = 0;
+            while j < blen && after + j < s.len() { text.push(s[after + j]); j += 1; }
+            items.push(text);
+            pos = after + blen + 2;
+            i += 1;
+        }
+        return Ok(Reply { kind: String::from("array"), text: String::from(""), int_val: 0i64, items: items });
+    }
+    return Err(String::from("unknown reply type"));
+}
+pub fn command(addr: &str, args: &Vec<String>) -> Result<Reply, String> {
+    let mut stream = std::net::TcpStream::connect(addr)?;
+    stream.write_all_str(&encode_command(args))?;
+    let chunk = stream.read_up_to(65536)?;
+    let mut text = String::from("");
+    let mut i = 0;
+    while i < chunk.len() { text.push(chunk[i] as char); i += 1; }
+    return parse_reply(&text);
+}
+#[test]
+fn encode() { let mut a: Vec<String> = Vec::new(); a.push(String::from("PING")); assert_eq!(encode_command(&a), "*1\r\n$4\r\nPING\r\n"); }
+#[test]
+fn parse_simple_and_error() {
+    let r = match parse_reply("+OK\r\n") { Ok(v) => v, Err(e) => panic!("{}", e) };
+    assert_eq!(r.kind.clone(), "simple"); assert_eq!(r.text.clone(), "OK");
+    let r2 = match parse_reply("-ERR bad\r\n") { Ok(v) => v, Err(e) => panic!("{}", e) };
+    assert_eq!(r2.kind.clone(), "error");
+}
+#[test]
+fn parse_int_bulk_null() {
+    let r = match parse_reply(":42\r\n") { Ok(v) => v, Err(e) => panic!("{}", e) };
+    assert_eq!(r.int_val, 42i64);
+    let b = match parse_reply("$5\r\nhello\r\n") { Ok(v) => v, Err(e) => panic!("{}", e) };
+    assert_eq!(b.text.clone(), "hello");
+    let n = match parse_reply("$-1\r\n") { Ok(v) => v, Err(e) => panic!("{}", e) };
+    assert_eq!(n.kind.clone(), "null");
+}
+#[test]
+fn parse_array() {
+    let r = match parse_reply("*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n") { Ok(v) => v, Err(e) => panic!("{}", e) };
+    assert_eq!(r.items.len(), 2); assert_eq!(r.items[1].clone(), "bar");
+}

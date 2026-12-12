@@ -1,0 +1,9 @@
+[package]
+name = "log"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+datetime = { path = "../datetime" }
+
+[lib]

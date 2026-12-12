@@ -1,0 +1,62 @@
+// demo — the `log` package in use.
+//
+// Shows level filtering on the console sink (stderr), raising the
+// level at runtime with `set_level`, parsing a level name with
+// `parse_level`, and appending to a file sink. The file part
+// writes `./demo.log` in the current directory and prints it back;
+// delete it afterwards if you do not want to keep it.
+//
+// Run from this directory with `ferra run`, or from `packages/log`
+// with `ferra run --manifest-path examples/demo/ferra.toml`.
+
+fn report(what: &str, result: Result<bool, String>) {
+    match result {
+        Ok(emitted) => {
+            if emitted {
+                println!("({} emitted)", what);
+            } else {
+                println!("({} filtered out)", what);
+            }
+        },
+        Err(e) => {
+            eprintln!("({} failed: {})", what, e);
+        },
+    }
+}
+
+fn main() {
+    // Console sink at Info, tagged with a target name. The debug
+    // record is filtered out until the level is raised.
+    let mut console = log::console_logger(log::Level::Info);
+    log::set_target(&mut console, "demo");
+    report("info", log::info(&console, "starting up"));
+    report("warn", log::warn(&console, "cache is cold"));
+    report("debug", log::debug(&console, "you should not see this yet"));
+
+    // Parse the new level from text, as a CLI flag or config file
+    // would supply it, then raise the logger to it.
+    let mut level = log::Level::Info;
+    if log::parse_level("debug", &mut level) {
+        log::set_level(&mut console, level);
+    }
+    report("debug", log::debug(&console, "now debug is visible"));
+    report("error", log::error(&console, "something broke"));
+
+    // File sink: appends to ./demo.log (created if missing,
+    // existing content preserved).
+    let file = log::file_logger(log::Level::Debug, "demo.log");
+    report("file info", log::info(&file, "written to the file sink"));
+    report("file debug", log::debug(&file, "file sinks filter too"));
+    report("file trace", log::trace(&file, "trace is below debug"));
+
+    match std::fs::read_to_string("demo.log") {
+        Ok(content) => {
+            println!("--- demo.log ---");
+            print!("{}", content);
+            println!("--- end demo.log ---");
+        },
+        Err(e) => {
+            eprintln!("cannot read demo.log: {}", e);
+        },
+    }
+}

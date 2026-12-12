@@ -1,0 +1,11 @@
+[package]
+name = "encoding-demo"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+encoding = { path = "../.." }
+
+[[bin]]
+name = "encoding-demo"
+path = "src/main.fer"

@@ -1,0 +1,61 @@
+// encoding-demo — a small program using the `encoding` package
+// by path dependency (`../..`). Encodes one message every way
+// the package supports, decodes it back, and shows one strict
+// rejection.
+
+fn bytes_of(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        out.push((s[i] as i32) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn unwrap(r: Result<Vec<u8>, String>) -> Vec<u8> {
+    match r {
+        Ok(v) => v,
+        Err(e) => panic!("unexpected decode error: {}", e),
+    }
+}
+
+fn as_text(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => panic!("decoded bytes are not UTF-8: {}", e),
+    }
+}
+
+fn main() {
+    let message = "hello, ferra!";
+    let data = bytes_of(message);
+
+    let b64 = encoding::base64_encode(&data);
+    let b64url = encoding::base64url_encode(&data);
+    let hex = encoding::hex_encode(&data);
+    let percent = encoding::percent_encode(&data);
+    let form = encoding::form_encode(&data);
+
+    println!("input:      {}", message);
+    println!("base64:     {}", b64);
+    println!("base64url:  {}", b64url);
+    println!("hex:        {}", hex);
+    println!("percent:    {}", percent);
+    println!("form:       {}", form);
+
+    let round_trip = as_text(unwrap(encoding::base64_decode(&b64)));
+    let round_trip_url = as_text(unwrap(encoding::base64url_decode(&b64url)));
+    let round_trip_hex = as_text(unwrap(encoding::hex_decode(&hex)));
+    let round_trip_percent = as_text(unwrap(encoding::percent_decode(&percent)));
+    let round_trip_form = as_text(unwrap(encoding::form_decode(&form)));
+    let all_ok = round_trip == message && round_trip_url == message && round_trip_hex == message && round_trip_percent == message && round_trip_form == message;
+    println!("round-trip: {}", round_trip);
+    println!("all ok:     {}", all_ok);
+
+    // Strict decoding: `Zh==` has non-canonical trailing bits.
+    match encoding::base64_decode("Zh==") {
+        Ok(_) => println!("Zh==:       accepted (unexpected)"),
+        Err(e) => println!("Zh==:       rejected: {}", e),
+    }
+}

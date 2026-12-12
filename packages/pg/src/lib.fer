@@ -1,0 +1,2657 @@
+// pg — a PostgreSQL wire-protocol client in pure Ferra.
+//
+// Implements the frontend/backend protocol (protocol 3.0) over
+// `std::net::TcpStream`: startup, trust / cleartext / MD5 /
+// SCRAM-SHA-256 authentication, the simple query protocol, and
+// the extended protocol (Parse/Bind/Describe/Execute/Sync) with
+// text-format parameters. Row values are requested in text
+// format and decoded into typed parallel columns (int / float /
+// bool / text / null) by column type OID. Server
+// ErrorResponse fields are preserved in `PgError`.
+//
+// Dependencies are the sibling pure-Ferra packages `crypto`
+// (SHA-256, HMAC-SHA-256, base64, random bytes) and `dns`
+// (hostname resolution; `std::net` connect is literal-only).
+// MD5 is implemented here because `crypto` has no MD5.
+//
+// Language-shape notes (same constraints as packages/http and
+// packages/json): a struct cannot be a `Result` payload, so
+// `Client` / `ResultSet` / `PgError` travel as out-parameters;
+// `Vec<struct>` is unsupported, so rows and parameters are
+// parallel `Vec` columns; string indexing is byte-wise.
+//
+// Not supported: TLS (so no SCRAM-SHA-256-PLUS channel
+// binding), GSSAPI/SSPI/SCM-credential auth, SASLprep password
+// normalisation (password bytes are sent as-is; ASCII
+// passwords are unaffected), binary-format parameters or
+// results, COPY, LISTEN/NOTIFY delivery to the caller
+// (notifications are consumed and the last one is kept in
+// `Client.last_notice`), prepared-statement reuse (the
+// extended protocol uses the unnamed statement/portal),
+// pipelining, and connection pooling. One backend message is
+// capped at 256 MiB.
+
+const MAX_MESSAGE: i32 = 268435456;
+
+const MASK32: u32 = 4294967295u32;
+
+// Cell kinds stored in `ResultSet.cell_kinds`.
+const KIND_NULL: i32 = 0;
+
+const KIND_INT: i32 = 1;
+
+const KIND_FLOAT: i32 = 2;
+
+const KIND_BOOL: i32 = 3;
+
+const KIND_TEXT: i32 = 4;
+
+// ---------- public types ----------
+
+pub struct Config {
+    host: String,
+    port: i32,
+    user: String,
+    password: String,
+    database: String,
+    application_name: String,
+    // Read/write timeout in milliseconds; 0 = blocking.
+    timeout_ms: i32,
+}
+
+pub fn new_config(
+    host: &str,
+    port: i32,
+    user: &str,
+    password: &str,
+    database: &str,
+) -> Config {
+    return Config {
+        host: String::from(host),
+        port: port,
+        user: String::from(user),
+        password: String::from(password),
+        database: String::from(database),
+        application_name: String::from("ferra-pg"),
+        timeout_ms: 0,
+    };
+}
+
+// One server ErrorResponse (or NoticeResponse), with every
+// field preserved in `field_codes` / `field_values` and the
+// common fields lifted out. Field codes are the one-letter
+// codes from the protocol (S/V/C/M/D/H/P/F/L/R/...).
+pub struct PgError {
+    severity: String,
+    code: String,
+    message: String,
+    detail: String,
+    hint: String,
+    position: String,
+    schema: String,
+    table: String,
+    column: String,
+    constraint: String,
+    file: String,
+    line: String,
+    routine: String,
+    field_codes: Vec<String>,
+    field_values: Vec<String>,
+}
+
+pub fn empty_error() -> PgError {
+    let codes: Vec<String> = Vec::new();
+    let values: Vec<String> = Vec::new();
+    return PgError {
+        severity: String::from(""),
+        code: String::from(""),
+        message: String::from(""),
+        detail: String::from(""),
+        hint: String::from(""),
+        position: String::from(""),
+        schema: String::from(""),
+        table: String::from(""),
+        column: String::from(""),
+        constraint: String::from(""),
+        file: String::from(""),
+        line: String::from(""),
+        routine: String::from(""),
+        field_codes: codes,
+        field_values: values,
+    };
+}
+
+pub fn format_error(err: &PgError) -> String {
+    let mut out = String::from("");
+    if !err.severity.is_empty() {
+        out = out + err.severity.clone();
+        out += ": ";
+    }
+    out = out + err.message.clone();
+    if !err.code.is_empty() {
+        out += " (SQLSTATE ";
+        out = out + err.code.clone();
+        out += ")";
+    }
+    if !err.detail.is_empty() {
+        out += " DETAIL: ";
+        out = out + err.detail.clone();
+    }
+    if !err.hint.is_empty() {
+        out += " HINT: ";
+        out = out + err.hint.clone();
+    }
+    return out;
+}
+
+// A query result: column descriptions plus rows as flat
+// parallel cell columns in row-major order
+// (cell index = row * ncols + col). `cell_texts` always holds
+// the raw text-format value ("" for NULL); the typed columns
+// hold the decoded value when `cell_kinds` says so.
+pub struct ResultSet {
+    col_names: Vec<String>,
+    col_type_oids: Vec<i32>,
+    cell_texts: Vec<String>,
+    cell_kinds: Vec<i32>,
+    cell_ints: Vec<i64>,
+    cell_floats: Vec<f64>,
+    cell_bools: Vec<i32>,
+    nrows: i32,
+    command_tag: String,
+    rows_affected: i64,
+}
+
+pub fn empty_result() -> ResultSet {
+    let names: Vec<String> = Vec::new();
+    let oids: Vec<i32> = Vec::new();
+    let texts: Vec<String> = Vec::new();
+    let kinds: Vec<i32> = Vec::new();
+    let ints: Vec<i64> = Vec::new();
+    let floats: Vec<f64> = Vec::new();
+    let bools: Vec<i32> = Vec::new();
+    return ResultSet {
+        col_names: names,
+        col_type_oids: oids,
+        cell_texts: texts,
+        cell_kinds: kinds,
+        cell_ints: ints,
+        cell_floats: floats,
+        cell_bools: bools,
+        nrows: 0,
+        command_tag: String::from(""),
+        rows_affected: -1i64,
+    };
+}
+
+// Extended-protocol parameters, built with the
+// `params_push_*` functions. Values are sent in text format
+// with an explicit type OID (int8 / float8 / bool / text), or
+// NULL. `params_push_text_typed` sends a caller-chosen OID
+// (0 = let the server infer the type).
+pub struct Params {
+    texts: Vec<String>,
+    nulls: Vec<i32>,
+    type_oids: Vec<i32>,
+}
+
+pub fn new_params() -> Params {
+    let texts: Vec<String> = Vec::new();
+    let nulls: Vec<i32> = Vec::new();
+    let oids: Vec<i32> = Vec::new();
+    return Params {
+        texts: texts,
+        nulls: nulls,
+        type_oids: oids,
+    };
+}
+
+pub fn params_len(params: &Params) -> i32 {
+    return params.texts.len();
+}
+
+pub fn params_push_null(params: &mut Params) {
+    push_string_col(&mut params.texts, String::from(""));
+    push_i32_col(&mut params.nulls, 1);
+    push_i32_col(&mut params.type_oids, 0);
+}
+
+pub fn params_push_int(params: &mut Params, value: i64) {
+    push_string_col(&mut params.texts, value.to_string());
+    push_i32_col(&mut params.nulls, 0);
+    push_i32_col(&mut params.type_oids, 20);
+}
+
+pub fn params_push_float(params: &mut Params, value: f64) {
+    push_string_col(&mut params.texts, format_float(value));
+    push_i32_col(&mut params.nulls, 0);
+    push_i32_col(&mut params.type_oids, 701);
+}
+
+pub fn params_push_bool(params: &mut Params, value: bool) {
+    if value {
+        push_string_col(&mut params.texts, String::from("true"));
+    } else {
+        push_string_col(&mut params.texts, String::from("false"));
+    }
+    push_i32_col(&mut params.nulls, 0);
+    push_i32_col(&mut params.type_oids, 16);
+}
+
+pub fn params_push_text(params: &mut Params, value: &str) {
+    push_string_col(&mut params.texts, String::from(value));
+    push_i32_col(&mut params.nulls, 0);
+    push_i32_col(&mut params.type_oids, 25);
+}
+
+pub fn params_push_text_typed(params: &mut Params, value: &str, type_oid: i32) {
+    push_string_col(&mut params.texts, String::from(value));
+    push_i32_col(&mut params.nulls, 0);
+    push_i32_col(&mut params.type_oids, type_oid);
+}
+
+// A connected (or connecting) session. Build one with
+// `new_client(stream)`, then `startup` (see
+// `resolve_addresses` for the full sequence).
+pub struct Client {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    pos: i32,
+    backend_pid: i32,
+    backend_key: i32,
+    // ReadyForQuery transaction status: "I" idle, "T" in a
+    // transaction, "E" in a failed transaction.
+    txn_status: String,
+    server_names: Vec<String>,
+    server_values: Vec<String>,
+    last_notice: String,
+    closed: i32,
+}
+
+pub fn new_client(stream: TcpStream) -> Client {
+    let buf: Vec<u8> = Vec::new();
+    let names: Vec<String> = Vec::new();
+    let values: Vec<String> = Vec::new();
+    return Client {
+        stream: stream,
+        buf: buf,
+        pos: 0,
+        backend_pid: 0,
+        backend_key: 0,
+        txn_status: String::from(""),
+        server_names: names,
+        server_values: values,
+        last_notice: String::from(""),
+        closed: 0,
+    };
+}
+
+pub fn server_param(client: &Client, name: &str) -> String {
+    let mut i = 0;
+    while i < client.server_names.len() {
+        if client.server_names[i] == name {
+            return client.server_values[i].clone();
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+// ---------- byte helpers ----------
+
+fn push_u8(out: &mut Vec<u8>, v: i32) {
+    out.push((v & 255) as u8);
+}
+
+// Pushing directly to a struct's Vec field loses the header
+// update (docs/DOGFOOD.md item 15); routing the push through
+// a &mut Vec parameter persists. Every struct-column push in
+// this file goes through one of these helpers.
+fn push_string_col(col: &mut Vec<String>, value: String) {
+    col.push(value);
+}
+
+fn push_i32_col(col: &mut Vec<i32>, value: i32) {
+    col.push(value);
+}
+
+fn push_i64_col(col: &mut Vec<i64>, value: i64) {
+    col.push(value);
+}
+
+fn push_f64_col(col: &mut Vec<f64>, value: f64) {
+    col.push(value);
+}
+
+fn push_i16be(out: &mut Vec<u8>, v: i32) {
+    push_u8(&mut *out, v >> 8);
+    push_u8(&mut *out, v);
+}
+
+fn push_i32be(out: &mut Vec<u8>, v: i32) {
+    push_u8(&mut *out, v >> 24);
+    push_u8(&mut *out, v >> 16);
+    push_u8(&mut *out, v >> 8);
+    push_u8(&mut *out, v);
+}
+
+fn push_bytes(out: &mut Vec<u8>, data: &[u8]) {
+    let mut i = 0;
+    while i < data.len() {
+        out.push(data[i]);
+        i += 1;
+    }
+}
+
+fn push_str_bytes(out: &mut Vec<u8>, s: &str) {
+    let mut i = 0;
+    while i < s.len() {
+        push_u8(&mut *out, s[i] as i32);
+        i += 1;
+    }
+}
+
+fn push_cstr(out: &mut Vec<u8>, s: &str) {
+    push_str_bytes(&mut *out, s);
+    out.push(0);
+}
+
+fn str_bytes(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_str_bytes(&mut out, s);
+    return out;
+}
+
+// Bytes as a String, byte for byte (`push` appends the low
+// byte, so UTF-8 survives even when it is not validated).
+fn bytes_to_string(data: &[u8], start: i32, len: i32) -> String {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < len {
+        bytes.push(data[start + i]);
+        i += 1;
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => return s,
+        Err(_) => {},
+    }
+    let mut out = String::from("");
+    let mut j = 0;
+    while j < len {
+        out.push((data[start + j] as i32) as char);
+        j += 1;
+    }
+    return out;
+}
+
+fn i16be(data: &[u8], pos: i32) -> i32 {
+    let v = ((data[pos] as i32) << 8) | (data[pos + 1] as i32);
+    if v >= 32768 {
+        return v - 65536;
+    }
+    return v;
+}
+
+fn i32be(data: &[u8], pos: i32) -> i32 {
+    // Build through i64 so the sign bit does not overflow i32
+    // arithmetic on the way.
+    let v: i64 = ((data[pos] as i64) << 24) | ((data[pos + 1] as i64) << 16) | ((data[pos + 2] as i64) << 8) | (data[pos + 3] as i64);
+    if v >= 2147483648i64 {
+        return (v - 4294967296i64) as i32;
+    }
+    return v as i32;
+}
+
+// Read a NUL-terminated string at `pos`; returns the string
+// and the position just past the NUL, or ("", -1) when there
+// is no NUL before the end of `data`.
+fn read_cstr(data: &[u8], pos: i32) -> (String, i32) {
+    let mut end = pos;
+    while end < data.len() && data[end] != 0 {
+        end += 1;
+    }
+    if end >= data.len() {
+        return (String::from(""), -1);
+    }
+    return (bytes_to_string(&*data, pos, end - pos), end + 1);
+}
+
+fn has_nul(s: &str) -> bool {
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] as i32 == 0 {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Wrap a frontend message body with its type byte and length
+// (the length includes itself, not the type byte).
+fn frame(type_byte: i32, body: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_u8(&mut out, type_byte);
+    push_i32be(&mut out, body.len() + 4);
+    push_bytes(&mut out, body);
+    return out;
+}
+
+// ---------- frontend message builders ----------
+// Public so callers (and the demo) can inspect or fixture-test
+// the exact bytes without a live server.
+
+// StartupMessage: length, protocol 196608 (3.0), then
+// name/value NUL-terminated pairs and a final zero byte. No
+// type byte. Empty database/application_name are omitted
+// (the server then defaults the database to the user name).
+pub fn build_startup(cfg: &Config) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    push_i32be(&mut body, 196608);
+    // String fields are cloned to locals before borrowing:
+    // taking & of a struct field does not produce a usable
+    // &str in current Ferra codegen.
+    let user = cfg.user.clone();
+    let database = cfg.database.clone();
+    let application_name = cfg.application_name.clone();
+    push_cstr(&mut body, "user");
+    push_cstr(&mut body, &user);
+    if !database.is_empty() {
+        push_cstr(&mut body, "database");
+        push_cstr(&mut body, &database);
+    }
+    if !application_name.is_empty() {
+        push_cstr(&mut body, "application_name");
+        push_cstr(&mut body, &application_name);
+    }
+    push_cstr(&mut body, "client_encoding");
+    push_cstr(&mut body, "UTF8");
+    body.push(0);
+    let mut out: Vec<u8> = Vec::new();
+    push_i32be(&mut out, body.len() + 4);
+    push_bytes(&mut out, &body);
+    return out;
+}
+
+// CancelRequest: length 16, code 80877102, backend pid, key.
+// Sent on a fresh connection; the server sends no reply.
+pub fn build_cancel(backend_pid: i32, backend_key: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_i32be(&mut out, 16);
+    push_i32be(&mut out, 80877102);
+    push_i32be(&mut out, backend_pid);
+    push_i32be(&mut out, backend_key);
+    return out;
+}
+
+pub fn build_simple_query(sql: &str) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    push_cstr(&mut body, sql);
+    return frame(81, &body);
+}
+
+// PasswordMessage ('p'), used for cleartext and MD5 replies.
+pub fn build_password_message(password: &str) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    push_cstr(&mut body, password);
+    return frame(112, &body);
+}
+
+// SASLInitialResponse ('p'): mechanism name, initial-response
+// length, initial response bytes.
+pub fn build_sasl_initial(mechanism: &str, initial: &str) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    push_cstr(&mut body, mechanism);
+    push_i32be(&mut body, initial.len());
+    push_str_bytes(&mut body, initial);
+    return frame(112, &body);
+}
+
+// SASLResponse ('p'): the client-final message, no length
+// prefix inside the body.
+pub fn build_sasl_response(data: &str) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    push_str_bytes(&mut body, data);
+    return frame(112, &body);
+}
+
+// Parse ('P') for the unnamed statement.
+pub fn build_parse(sql: &str, params: &Params) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    body.push(0);
+    push_cstr(&mut body, sql);
+    push_i16be(&mut body, params.type_oids.len());
+    let mut i = 0;
+    while i < params.type_oids.len() {
+        push_i32be(&mut body, params.type_oids[i]);
+        i += 1;
+    }
+    return frame(80, &body);
+}
+
+// Bind ('B') for the unnamed portal/statement. All parameters
+// and results use text format (one format code 0 applies to
+// every parameter; one result format code 0 likewise).
+pub fn build_bind(params: &Params) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    body.push(0);
+    body.push(0);
+    if params.texts.len() == 0 {
+        push_i16be(&mut body, 0);
+    } else {
+        push_i16be(&mut body, 1);
+        push_i16be(&mut body, 0);
+    }
+    push_i16be(&mut body, params.texts.len());
+    let mut i = 0;
+    while i < params.texts.len() {
+        if params.nulls[i] != 0 {
+            push_i32be(&mut body, -1);
+        } else {
+            let text = params.texts[i].clone();
+            push_i32be(&mut body, text.len());
+            push_str_bytes(&mut body, &text);
+        }
+        i += 1;
+    }
+    push_i16be(&mut body, 1);
+    push_i16be(&mut body, 0);
+    return frame(66, &body);
+}
+
+// Describe ('D'): kind 83 = statement, 80 = portal.
+pub fn build_describe(kind: i32) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    push_u8(&mut body, kind);
+    body.push(0);
+    return frame(68, &body);
+}
+
+// Execute ('E') the unnamed portal, no row limit.
+pub fn build_execute() -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    body.push(0);
+    push_i32be(&mut body, 0);
+    return frame(69, &body);
+}
+
+pub fn build_sync() -> Vec<u8> {
+    let body: Vec<u8> = Vec::new();
+    return frame(83, &body);
+}
+
+pub fn build_terminate() -> Vec<u8> {
+    let body: Vec<u8> = Vec::new();
+    return frame(88, &body);
+}
+
+// ---------- scalar parsing / formatting ----------
+
+pub fn parse_int(text: &str) -> Result<i64, String> {
+    if text.is_empty() {
+        return Err(String::from("invalid integer"));
+    }
+    let mut i = 0;
+    let mut neg = false;
+    if text[0] == '-' {
+        neg = true;
+        i = 1;
+    } else if text[0] == '+' {
+        i = 1;
+    }
+    if i >= text.len() {
+        return Err(String::from("invalid integer"));
+    }
+    // Accumulate negatively so i64::MIN is representable.
+    let mut acc: i64 = 0;
+    while i < text.len() {
+        let c = text[i];
+        if c < '0' || c > '9' {
+            return Err(String::from("invalid integer"));
+        }
+        let d = (c as i64) - 48i64;
+        if acc < (-9223372036854775807i64 - 1i64 + d) / 10i64 {
+            return Err(String::from("integer out of range"));
+        }
+        acc = acc * 10i64 - d;
+        i += 1;
+    }
+    if neg {
+        return Ok(acc);
+    }
+    if acc == -9223372036854775807i64 - 1i64 {
+        return Err(String::from("integer out of range"));
+    }
+    return Ok(-acc);
+}
+
+fn pow10(exp: i32) -> f64 {
+    let mut result = 1.0;
+    let mut e = exp;
+    if e >= 0 {
+        while e > 0 {
+            result = result * 10.0;
+            e -= 1;
+        }
+    } else {
+        while e < 0 {
+            result = result / 10.0;
+            e += 1;
+        }
+    }
+    return result;
+}
+
+// Parse a PostgreSQL float8 text value, including the
+// spellings Infinity / -Infinity / NaN. The mantissa is
+// accumulated in f64, so values with more than about 15
+// significant digits may differ from the server's exact
+// binary value by a few ulp; the raw text is always kept in
+// the result set.
+pub fn parse_float(text: &str) -> Result<f64, String> {
+    if text == "NaN" {
+        return Ok(0.0 / 0.0);
+    }
+    if text == "Infinity" || text == "+Infinity" || text == "inf" {
+        return Ok(1.0 / 0.0);
+    }
+    if text == "-Infinity" || text == "-inf" {
+        return Ok(-1.0 / 0.0);
+    }
+    if text.is_empty() {
+        return Err(String::from("invalid float"));
+    }
+    let mut i = 0;
+    let mut neg = false;
+    if text[0] == '-' {
+        neg = true;
+        i = 1;
+    } else if text[0] == '+' {
+        i = 1;
+    }
+    let mut mantissa = 0.0;
+    let mut digits = 0;
+    let mut frac_digits = 0;
+    while i < text.len() && text[i] >= '0' && text[i] <= '9' {
+        mantissa = mantissa * 10.0 + ((text[i] as i32) - 48) as f64;
+        digits += 1;
+        i += 1;
+    }
+    if i < text.len() && text[i] == '.' {
+        i += 1;
+        while i < text.len() && text[i] >= '0' && text[i] <= '9' {
+            mantissa = mantissa * 10.0 + ((text[i] as i32) - 48) as f64;
+            digits += 1;
+            frac_digits += 1;
+            i += 1;
+        }
+    }
+    if digits == 0 {
+        return Err(String::from("invalid float"));
+    }
+    let mut exp = 0;
+    if i < text.len() && (text[i] == 'e' || text[i] == 'E') {
+        i += 1;
+        let mut exp_neg = false;
+        if i < text.len() && text[i] == '-' {
+            exp_neg = true;
+            i += 1;
+        } else if i < text.len() && text[i] == '+' {
+            i += 1;
+        }
+        if i >= text.len() {
+            return Err(String::from("invalid float"));
+        }
+        while i < text.len() && text[i] >= '0' && text[i] <= '9' {
+            exp = exp * 10 + ((text[i] as i32) - 48);
+            if exp > 10000 {
+                return Err(String::from("float out of range"));
+            }
+            i += 1;
+        }
+        if exp_neg {
+            exp = -exp;
+        }
+    }
+    if i != text.len() {
+        return Err(String::from("invalid float"));
+    }
+    let mut value = mantissa * pow10(exp - frac_digits);
+    if neg {
+        value = -value;
+    }
+    return Ok(value);
+}
+
+pub fn format_float(value: f64) -> String {
+    if value != value {
+        return String::from("NaN");
+    }
+    if value != 0.0 && value * 2.0 == value {
+        if value > 0.0 {
+            return String::from("Infinity");
+        }
+        return String::from("-Infinity");
+    }
+    return value.to_string();
+}
+
+pub fn parse_bool(text: &str) -> Result<bool, String> {
+    if text == "t" || text == "true" || text == "TRUE" || text == "1" {
+        return Ok(true);
+    }
+    if text == "f" || text == "false" || text == "FALSE" || text == "0" {
+        return Ok(false);
+    }
+    return Err(String::from("invalid boolean"));
+}
+
+// Common type OID names; unknown OIDs report as "oid:<n>".
+pub fn type_name(oid: i32) -> String {
+    if oid == 16 {
+        return String::from("bool");
+    }
+    if oid == 17 {
+        return String::from("bytea");
+    }
+    if oid == 18 {
+        return String::from("char");
+    }
+    if oid == 19 {
+        return String::from("name");
+    }
+    if oid == 20 {
+        return String::from("int8");
+    }
+    if oid == 21 {
+        return String::from("int2");
+    }
+    if oid == 23 {
+        return String::from("int4");
+    }
+    if oid == 25 {
+        return String::from("text");
+    }
+    if oid == 26 {
+        return String::from("oid");
+    }
+    if oid == 114 {
+        return String::from("json");
+    }
+    if oid == 700 {
+        return String::from("float4");
+    }
+    if oid == 701 {
+        return String::from("float8");
+    }
+    if oid == 1042 {
+        return String::from("bpchar");
+    }
+    if oid == 1043 {
+        return String::from("varchar");
+    }
+    if oid == 1082 {
+        return String::from("date");
+    }
+    if oid == 1083 {
+        return String::from("time");
+    }
+    if oid == 1114 {
+        return String::from("timestamp");
+    }
+    if oid == 1184 {
+        return String::from("timestamptz");
+    }
+    if oid == 1700 {
+        return String::from("numeric");
+    }
+    if oid == 2950 {
+        return String::from("uuid");
+    }
+    if oid == 3802 {
+        return String::from("jsonb");
+    }
+    return format!("oid:{}", oid);
+}
+
+fn oid_kind(oid: i32) -> i32 {
+    if oid == 16 {
+        return KIND_BOOL;
+    }
+    if oid == 20 || oid == 21 || oid == 23 || oid == 26 {
+        return KIND_INT;
+    }
+    if oid == 700 || oid == 701 || oid == 1700 {
+        return KIND_FLOAT;
+    }
+    return KIND_TEXT;
+}
+
+// ---------- backend message parsing ----------
+// Public fixture-level parsers: each takes a message body
+// (without the type byte and length) as read from the wire.
+
+// Parse an ErrorResponse / NoticeResponse body into `err`.
+// Fields are (code byte, NUL-terminated value) pairs ended by
+// a zero byte. Returns Err on a truncated body.
+pub fn parse_error_body(body: &[u8], err: &mut PgError) -> Result<(), String> {
+    let mut fresh = empty_error();
+    let mut pos = 0;
+    loop {
+        if pos >= body.len() {
+            return Err(String::from("protocol error: truncated error response"));
+        }
+        let code_byte = body[pos] as i32;
+        pos += 1;
+        if code_byte == 0 {
+            break;
+        }
+        let (value, next) = read_cstr(&*body, pos);
+        if next < 0 {
+            return Err(String::from("protocol error: truncated error response"));
+        }
+        pos = next;
+        let mut code = String::from("");
+        code.push(code_byte as char);
+        push_string_col(&mut fresh.field_codes, code.clone());
+        push_string_col(&mut fresh.field_values, value.clone());
+        if code == "S" || code == "V" {
+            if fresh.severity.is_empty() || code == "V" {
+                fresh.severity = value.clone();
+            }
+        } else if code == "C" {
+            fresh.code = value.clone();
+        } else if code == "M" {
+            fresh.message = value.clone();
+        } else if code == "D" {
+            fresh.detail = value.clone();
+        } else if code == "H" {
+            fresh.hint = value.clone();
+        } else if code == "P" || code == "p" {
+            fresh.position = value.clone();
+        } else if code == "s" {
+            fresh.schema = value.clone();
+        } else if code == "t" {
+            fresh.table = value.clone();
+        } else if code == "c" {
+            fresh.column = value.clone();
+        } else if code == "n" {
+            fresh.constraint = value.clone();
+        } else if code == "F" {
+            fresh.file = value.clone();
+        } else if code == "L" {
+            fresh.line = value.clone();
+        } else if code == "R" {
+            fresh.routine = value.clone();
+        }
+    }
+    err.severity = fresh.severity.clone();
+    err.code = fresh.code.clone();
+    err.message = fresh.message.clone();
+    err.detail = fresh.detail.clone();
+    err.hint = fresh.hint.clone();
+    err.position = fresh.position.clone();
+    err.schema = fresh.schema.clone();
+    err.table = fresh.table.clone();
+    err.column = fresh.column.clone();
+    err.constraint = fresh.constraint.clone();
+    err.file = fresh.file.clone();
+    err.line = fresh.line.clone();
+    err.routine = fresh.routine.clone();
+    let mut codes: Vec<String> = Vec::new();
+    let mut ci = 0;
+    while ci < fresh.field_codes.len() {
+        codes.push(fresh.field_codes[ci].clone());
+        ci += 1;
+    }
+    err.field_codes = codes;
+    err.field_values = fresh.field_values;
+    return Ok(());
+}
+
+// Reset `result` and fill its columns from a RowDescription
+// body: field count, then per field name, table OID, column
+// attribute number, type OID, type length, type modifier,
+// format code.
+pub fn parse_row_description(body: &[u8], result: &mut ResultSet) -> Result<(), String> {
+    if body.len() < 2 {
+        return Err(String::from("protocol error: truncated row description"));
+    }
+    let nfields = i16be(&*body, 0);
+    if nfields < 0 {
+        return Err(String::from("protocol error: bad field count"));
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut oids: Vec<i32> = Vec::new();
+    let mut pos = 2;
+    let mut i = 0;
+    while i < nfields {
+        let (name, next) = read_cstr(&*body, pos);
+        if next < 0 || next + 18 > body.len() {
+            return Err(String::from("protocol error: truncated row description"));
+        }
+        pos = next;
+        // table OID (4) + attribute number (2), then type OID.
+        let oid = i32be(&*body, pos + 6);
+        pos += 18;
+        names.push(name);
+        oids.push(oid);
+        i += 1;
+    }
+    let texts: Vec<String> = Vec::new();
+    let kinds: Vec<i32> = Vec::new();
+    let ints: Vec<i64> = Vec::new();
+    let floats: Vec<f64> = Vec::new();
+    let bools: Vec<i32> = Vec::new();
+    result.col_names = names;
+    result.col_type_oids = oids;
+    result.cell_texts = texts;
+    result.cell_kinds = kinds;
+    result.cell_ints = ints;
+    result.cell_floats = floats;
+    result.cell_bools = bools;
+    result.nrows = 0;
+    result.command_tag = String::from("");
+    result.rows_affected = -1i64;
+    return Ok(());
+}
+
+fn reset_result(result: &mut ResultSet) {
+    let names: Vec<String> = Vec::new();
+    let oids: Vec<i32> = Vec::new();
+    let texts: Vec<String> = Vec::new();
+    let kinds: Vec<i32> = Vec::new();
+    let ints: Vec<i64> = Vec::new();
+    let floats: Vec<f64> = Vec::new();
+    let bools: Vec<i32> = Vec::new();
+    result.col_names = names;
+    result.col_type_oids = oids;
+    result.cell_texts = texts;
+    result.cell_kinds = kinds;
+    result.cell_ints = ints;
+    result.cell_floats = floats;
+    result.cell_bools = bools;
+    result.nrows = 0;
+    result.command_tag = String::from("");
+    result.rows_affected = -1i64;
+}
+
+// Append one DataRow body to `result`, decoding each cell by
+// its column type OID. A cell whose text does not parse as
+// its column type is kept as text (kind KIND_TEXT) rather
+// than failing the whole query; the raw text is always kept.
+pub fn parse_data_row(body: &[u8], result: &mut ResultSet) -> Result<(), String> {
+    if body.len() < 2 {
+        return Err(String::from("protocol error: truncated data row"));
+    }
+    let nfields = i16be(&*body, 0);
+    if nfields != result.col_names.len() {
+        return Err(String::from("protocol error: data row field count mismatch"));
+    }
+    let mut pos = 2;
+    let mut i = 0;
+    while i < nfields {
+        if pos + 4 > body.len() {
+            return Err(String::from("protocol error: truncated data row"));
+        }
+        let len = i32be(&*body, pos);
+        pos += 4;
+        if len == -1 {
+            push_string_col(&mut result.cell_texts, String::from(""));
+            push_i32_col(&mut result.cell_kinds, KIND_NULL);
+            push_i64_col(&mut result.cell_ints, 0i64);
+            push_f64_col(&mut result.cell_floats, 0.0);
+            push_i32_col(&mut result.cell_bools, 0);
+        } else {
+            if len < 0 || pos + len > body.len() {
+                return Err(String::from("protocol error: truncated data row"));
+            }
+            let text = bytes_to_string(&*body, pos, len);
+            pos += len;
+            let kind = oid_kind(result.col_type_oids[i]);
+            let mut stored_kind = KIND_TEXT;
+            let mut int_value: i64 = 0;
+            let mut float_value = 0.0;
+            let mut bool_value = 0;
+            if kind == KIND_INT {
+                match parse_int(&text) {
+                    Ok(v) => {
+                        stored_kind = KIND_INT;
+                        int_value = v;
+                        float_value = v as f64;
+                    },
+                    Err(_) => {},
+                }
+            } else if kind == KIND_FLOAT {
+                match parse_float(&text) {
+                    Ok(v) => {
+                        stored_kind = KIND_FLOAT;
+                        float_value = v;
+                    },
+                    Err(_) => {},
+                }
+            } else if kind == KIND_BOOL {
+                match parse_bool(&text) {
+                    Ok(v) => {
+                        stored_kind = KIND_BOOL;
+                        if v {
+                            bool_value = 1;
+                        }
+                    },
+                    Err(_) => {},
+                }
+            }
+            push_string_col(&mut result.cell_texts, text);
+            push_i32_col(&mut result.cell_kinds, stored_kind);
+            push_i64_col(&mut result.cell_ints, int_value);
+            push_f64_col(&mut result.cell_floats, float_value);
+            push_i32_col(&mut result.cell_bools, bool_value);
+        }
+        i += 1;
+    }
+    result.nrows += 1;
+    return Ok(());
+}
+
+// Rows affected from a CommandComplete tag: the last
+// space-separated token when it is a number ("INSERT 0 3",
+// "UPDATE 5", "SELECT 2"), else -1 ("CREATE TABLE").
+pub fn parse_command_tag(tag: &str) -> i64 {
+    let mut start = tag.len();
+    while start > 0 && tag[start - 1] != ' ' {
+        start -= 1;
+    }
+    let mut tail = String::from("");
+    let mut i = start;
+    while i < tag.len() {
+        tail.push(tag[i]);
+        i += 1;
+    }
+    match parse_int(&tail) {
+        Ok(v) => return v,
+        Err(_) => return -1i64,
+    }
+}
+
+// ---------- result accessors ----------
+
+pub fn result_rows(result: &ResultSet) -> i32 {
+    return result.nrows;
+}
+
+pub fn result_cols(result: &ResultSet) -> i32 {
+    return result.col_names.len();
+}
+
+pub fn col_name(result: &ResultSet, col: i32) -> String {
+    if col < 0 || col >= result.col_names.len() {
+        return String::from("");
+    }
+    return result.col_names[col].clone();
+}
+
+pub fn col_type_oid(result: &ResultSet, col: i32) -> i32 {
+    if col < 0 || col >= result.col_type_oids.len() {
+        return 0;
+    }
+    return result.col_type_oids[col];
+}
+
+fn cell_index(result: &ResultSet, row: i32, col: i32) -> i32 {
+    if row < 0 || row >= result.nrows {
+        return -1;
+    }
+    if col < 0 || col >= result.col_names.len() {
+        return -1;
+    }
+    return row * result.col_names.len() + col;
+}
+
+pub fn is_null(result: &ResultSet, row: i32, col: i32) -> bool {
+    let idx = cell_index(&*result, row, col);
+    if idx < 0 {
+        return true;
+    }
+    return result.cell_kinds[idx] == KIND_NULL;
+}
+
+// Raw text-format value; "" for NULL or out of range (check
+// `is_null` to tell NULL from an empty string).
+pub fn get_text(result: &ResultSet, row: i32, col: i32) -> String {
+    let idx = cell_index(&*result, row, col);
+    if idx < 0 {
+        return String::from("");
+    }
+    return result.cell_texts[idx].clone();
+}
+
+pub fn get_int(result: &ResultSet, row: i32, col: i32) -> Result<i64, String> {
+    let idx = cell_index(&*result, row, col);
+    if idx < 0 {
+        return Err(String::from("cell out of range"));
+    }
+    if result.cell_kinds[idx] == KIND_NULL {
+        return Err(String::from("cell is null"));
+    }
+    if result.cell_kinds[idx] == KIND_INT {
+        return Ok(result.cell_ints[idx]);
+    }
+    let text = result.cell_texts[idx].clone();
+    return parse_int(&text);
+}
+
+pub fn get_float(result: &ResultSet, row: i32, col: i32) -> Result<f64, String> {
+    let idx = cell_index(&*result, row, col);
+    if idx < 0 {
+        return Err(String::from("cell out of range"));
+    }
+    if result.cell_kinds[idx] == KIND_NULL {
+        return Err(String::from("cell is null"));
+    }
+    if result.cell_kinds[idx] == KIND_FLOAT || result.cell_kinds[idx] == KIND_INT {
+        return Ok(result.cell_floats[idx]);
+    }
+    let text = result.cell_texts[idx].clone();
+    return parse_float(&text);
+}
+
+pub fn get_bool(result: &ResultSet, row: i32, col: i32) -> Result<bool, String> {
+    let idx = cell_index(&*result, row, col);
+    if idx < 0 {
+        return Err(String::from("cell out of range"));
+    }
+    if result.cell_kinds[idx] == KIND_NULL {
+        return Err(String::from("cell is null"));
+    }
+    if result.cell_kinds[idx] == KIND_BOOL {
+        return Ok(result.cell_bools[idx] != 0);
+    }
+    let text = result.cell_texts[idx].clone();
+    return parse_bool(&text);
+}
+
+// ---------- MD5 (RFC 1321) ----------
+// `packages/crypto` has no MD5; PostgreSQL MD5 password auth
+// needs it. Ferra integers are 64-bit slots, so every 32-bit
+// operation is masked with MASK32 (the crypto package's
+// convention). MD5 is used only because the server asked for
+// it; it is not used for anything else here.
+
+fn md5_k() -> Vec<u32> {
+    let mut k: Vec<u32> = Vec::new();
+    k.push(3614090360u32);
+    k.push(3905402710u32);
+    k.push(606105819u32);
+    k.push(3250441966u32);
+    k.push(4118548399u32);
+    k.push(1200080426u32);
+    k.push(2821735955u32);
+    k.push(4249261313u32);
+    k.push(1770035416u32);
+    k.push(2336552879u32);
+    k.push(4294925233u32);
+    k.push(2304563134u32);
+    k.push(1804603682u32);
+    k.push(4254626195u32);
+    k.push(2792965006u32);
+    k.push(1236535329u32);
+    k.push(4129170786u32);
+    k.push(3225465664u32);
+    k.push(643717713u32);
+    k.push(3921069994u32);
+    k.push(3593408605u32);
+    k.push(38016083u32);
+    k.push(3634488961u32);
+    k.push(3889429448u32);
+    k.push(568446438u32);
+    k.push(3275163606u32);
+    k.push(4107603335u32);
+    k.push(1163531501u32);
+    k.push(2850285829u32);
+    k.push(4243563512u32);
+    k.push(1735328473u32);
+    k.push(2368359562u32);
+    k.push(4294588738u32);
+    k.push(2272392833u32);
+    k.push(1839030562u32);
+    k.push(4259657740u32);
+    k.push(2763975236u32);
+    k.push(1272893353u32);
+    k.push(4139469664u32);
+    k.push(3200236656u32);
+    k.push(681279174u32);
+    k.push(3936430074u32);
+    k.push(3572445317u32);
+    k.push(76029189u32);
+    k.push(3654602809u32);
+    k.push(3873151461u32);
+    k.push(530742520u32);
+    k.push(3299628645u32);
+    k.push(4096336452u32);
+    k.push(1126891415u32);
+    k.push(2878612391u32);
+    k.push(4237533241u32);
+    k.push(1700485571u32);
+    k.push(2399980690u32);
+    k.push(4293915773u32);
+    k.push(2240044497u32);
+    k.push(1873313359u32);
+    k.push(4264355552u32);
+    k.push(2734768916u32);
+    k.push(1309151649u32);
+    k.push(4149444226u32);
+    k.push(3174756917u32);
+    k.push(718787259u32);
+    k.push(3951481745u32);
+    return k;
+}
+
+fn md5_s() -> Vec<i32> {
+    let mut s: Vec<i32> = Vec::new();
+    let mut round = 0;
+    while round < 4 {
+        let mut a = 7;
+        let mut b = 12;
+        let mut c = 17;
+        let mut d = 22;
+        if round == 1 {
+            a = 5;
+            b = 9;
+            c = 14;
+            d = 20;
+        } else if round == 2 {
+            a = 4;
+            b = 11;
+            c = 16;
+            d = 23;
+        } else if round == 3 {
+            a = 6;
+            b = 10;
+            c = 15;
+            d = 21;
+        }
+        let mut i = 0;
+        while i < 4 {
+            s.push(a);
+            s.push(b);
+            s.push(c);
+            s.push(d);
+            i += 1;
+        }
+        round += 1;
+    }
+    return s;
+}
+
+fn rotl32(x: u32, n: i32) -> u32 {
+    return ((x << n) | (x >> (32 - n))) & MASK32;
+}
+
+pub fn md5(data: &[u8]) -> Vec<u8> {
+    let k = md5_k();
+    let s = md5_s();
+    // Padding: 0x80, zeros to 56 mod 64, 64-bit little-endian
+    // bit length.
+    let mut msg: Vec<u8> = Vec::new();
+    push_bytes(&mut msg, &*data);
+    let bit_len: i64 = (data.len() as i64) * 8i64;
+    msg.push(128);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    let mut i = 0;
+    while i < 8 {
+        msg.push(((bit_len >> (8 * i)) & 255i64) as u8);
+        i += 1;
+    }
+    let mut a0: u32 = 1732584193u32;
+    let mut b0: u32 = 4023233417u32;
+    let mut c0: u32 = 2562383102u32;
+    let mut d0: u32 = 271733878u32;
+    let mut chunk = 0;
+    while chunk < msg.len() {
+        let mut m: Vec<u32> = Vec::new();
+        let mut j = 0;
+        while j < 16 {
+            let p = chunk + j * 4;
+            let word = (msg[p] as u32) | ((msg[p + 1] as u32) << 8) | ((msg[p + 2] as u32) << 16) | ((msg[p + 3] as u32) << 24);
+            m.push(word & MASK32);
+            j += 1;
+        }
+        let mut a = a0;
+        let mut b = b0;
+        let mut c = c0;
+        let mut d = d0;
+        let mut step = 0;
+        while step < 64 {
+            let mut f: u32 = 0;
+            let mut g = 0;
+            if step < 16 {
+                f = (b & c) | ((b ^ MASK32) & d);
+                g = step;
+            } else if step < 32 {
+                f = (d & b) | ((d ^ MASK32) & c);
+                g = (5 * step + 1) % 16;
+            } else if step < 48 {
+                f = b ^ c ^ d;
+                g = (3 * step + 5) % 16;
+            } else {
+                f = c ^ (b | (d ^ MASK32));
+                g = (7 * step) % 16;
+            }
+            f = (f + a + k[step] + m[g]) & MASK32;
+            a = d;
+            d = c;
+            c = b;
+            b = (b + rotl32(f, s[step])) & MASK32;
+            step += 1;
+        }
+        a0 = (a0 + a) & MASK32;
+        b0 = (b0 + b) & MASK32;
+        c0 = (c0 + c) & MASK32;
+        d0 = (d0 + d) & MASK32;
+        chunk += 64;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut words: Vec<u32> = Vec::new();
+    words.push(a0);
+    words.push(b0);
+    words.push(c0);
+    words.push(d0);
+    let mut w = 0;
+    while w < 4 {
+        let mut byte = 0;
+        while byte < 4 {
+            out.push(((words[w] >> (8 * byte)) & 255u32) as u8);
+            byte += 1;
+        }
+        w += 1;
+    }
+    return out;
+}
+
+pub fn md5_hex(data: &[u8]) -> String {
+    let digest = md5(data);
+    return crypto::to_hex(&digest);
+}
+
+// The MD5 password response:
+// "md5" + md5hex(md5hex(password + user) + salt), where the
+// inner hex is ASCII and the salt is the 4 raw bytes from
+// AuthenticationMD5Password.
+pub fn md5_password_response(
+    user: &str,
+    password: &str,
+    salt: &[u8],
+) -> Result<String, String> {
+    if salt.len() != 4 {
+        return Err(String::from("md5 salt must be 4 bytes"));
+    }
+    let mut inner_input: Vec<u8> = Vec::new();
+    push_str_bytes(&mut inner_input, password);
+    push_str_bytes(&mut inner_input, user);
+    let inner_hex = md5_hex(&inner_input);
+    let mut outer_input: Vec<u8> = Vec::new();
+    push_str_bytes(&mut outer_input, &inner_hex);
+    push_bytes(&mut outer_input, salt);
+    return Ok(String::from("md5") + md5_hex(&outer_input));
+}
+
+// ---------- SCRAM-SHA-256 (RFC 5802 / 7677) ----------
+// No channel binding (gs2 header "n,,"): this client has no
+// TLS, so SCRAM-SHA-256-PLUS is never offered or accepted.
+// PostgreSQL ignores the user name in client-first, so an
+// empty n= is sent, as libpq does. The password is used as
+// its raw UTF-8 bytes; SASLprep normalisation is not
+// implemented (identity for ordinary ASCII passwords).
+
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: i32) -> Vec<u8> {
+    // One 32-byte block is all SCRAM needs (dkLen = hash len).
+    let mut first: Vec<u8> = Vec::new();
+    push_bytes(&mut first, salt);
+    push_i32be(&mut first, 1);
+    let mut u = crypto::hmac_sha256(&*password, &first);
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < u.len() {
+        out.push(u[i]);
+        i += 1;
+    }
+    let mut round = 1;
+    while round < iterations {
+        let next = crypto::hmac_sha256(&*password, &u);
+        u = next;
+        let mut j = 0;
+        while j < out.len() {
+            out[j] = out[j] ^ u[j];
+            j += 1;
+        }
+        round += 1;
+    }
+    return out;
+}
+
+fn xor_bytes(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        out.push(a[i] ^ b[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// Full client-first message for a caller-supplied nonce
+// (base64 text). The live path generates the nonce from
+// crypto::random_bytes; taking it as a parameter keeps this
+// fixture-testable against the RFC 7677 example.
+pub fn scram_client_first(client_nonce: &str) -> String {
+    return format!("n,,n=,r={}", client_nonce);
+}
+
+pub fn scram_client_first_bare(client_nonce: &str) -> String {
+    return format!("n=,r={}", client_nonce);
+}
+
+// Value of attribute `name` in a comma-separated SCRAM
+// message, or "" when absent. Values may contain '=' (base64
+// padding) but not ','.
+fn scram_attr(message: &str, name: &str) -> String {
+    let parts = message.split(",");
+    let mut i = 0;
+    while i < parts.len() {
+        let part = parts[i].clone();
+        if part.len() >= 2 && part[1] == '=' {
+            let mut key = String::from("");
+            key.push(part[0]);
+            if key == name {
+                let mut value = String::from("");
+                let mut j = 2;
+                while j < part.len() {
+                    value.push(part[j]);
+                    j += 1;
+                }
+                return value;
+            }
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+fn starts_with_text(s: &str, prefix: &str) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if s[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Given the password, our client-first-bare and the server's
+// server-first message, build the client-final message.
+// Returns (client_final, expected_server_signature_base64);
+// pass the signature to `scram_verify_server_final`.
+pub fn scram_client_final(
+    password: &str,
+    client_first_bare: &str,
+    client_nonce: &str,
+    server_first: &str,
+) -> Result<(String, String), String> {
+    if !scram_attr(server_first, "m").is_empty() {
+        return Err(String::from("scram: mandatory extension not supported"));
+    }
+    let server_nonce = scram_attr(server_first, "r");
+    let salt_b64 = scram_attr(server_first, "s");
+    let iter_text = scram_attr(server_first, "i");
+    if server_nonce.is_empty() || salt_b64.is_empty() || iter_text.is_empty() {
+        return Err(String::from("scram: malformed server-first message"));
+    }
+    if !starts_with_text(&server_nonce, client_nonce) || server_nonce.len() <= client_nonce.len() {
+        return Err(String::from("scram: server nonce does not extend client nonce"));
+    }
+    let iterations = match parse_int(&iter_text) {
+        Ok(v) => v,
+        Err(_) => return Err(String::from("scram: bad iteration count")),
+    };
+    if iterations < 1i64 || iterations > 1000000i64 {
+        return Err(String::from("scram: iteration count out of range"));
+    }
+    let salt = match crypto::base64_decode(&salt_b64) {
+        Ok(v) => v,
+        Err(_) => return Err(String::from("scram: bad salt")),
+    };
+    let password_bytes = str_bytes(password);
+    let salted = pbkdf2_hmac_sha256(&password_bytes, &salt, iterations as i32);
+    let client_key = crypto::hmac_sha256(&salted, &str_bytes("Client Key"));
+    let stored_key = crypto::sha256(&client_key);
+    let server_key = crypto::hmac_sha256(&salted, &str_bytes("Server Key"));
+    // "biws" is base64("n,,").
+    let client_final_bare = format!("c=biws,r={}", server_nonce);
+    let auth_message = format!(
+        "{},{},{}",
+        client_first_bare,
+        server_first,
+        client_final_bare,
+    );
+    let auth_bytes = str_bytes(&auth_message);
+    let client_signature = crypto::hmac_sha256(&stored_key, &auth_bytes);
+    let proof = xor_bytes(&client_key, &client_signature);
+    let server_signature = crypto::hmac_sha256(&server_key, &auth_bytes);
+    let expected_sig = crypto::base64_encode(&server_signature);
+    let client_final = format!(
+        "{},p={}",
+        client_final_bare,
+        crypto::base64_encode(&proof),
+    );
+    return Ok((client_final, expected_sig));
+}
+
+fn ct_equal_text(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0;
+    let mut i = 0;
+    while i < a.len() {
+        diff = diff | ((a[i] as i32) ^ (b[i] as i32));
+        i += 1;
+    }
+    return diff == 0;
+}
+
+// Verify AuthenticationSASLFinal: either v=<server signature>
+// matching `expected_server_sig`, or e=<error>.
+pub fn scram_verify_server_final(
+    server_final: &str,
+    expected_server_sig: &str,
+) -> Result<(), String> {
+    let error = scram_attr(server_final, "e");
+    if !error.is_empty() {
+        return Err(format!("scram: server error {}", error));
+    }
+    let verifier = scram_attr(server_final, "v");
+    if verifier.is_empty() {
+        return Err(String::from("scram: malformed server-final message"));
+    }
+    if !ct_equal_text(&verifier, expected_server_sig) {
+        return Err(String::from("scram: server signature mismatch"));
+    }
+    return Ok(());
+}
+
+// ---------- transport ----------
+
+fn validate_config(cfg: &Config) -> Result<(), String> {
+    if cfg.host.is_empty() {
+        return Err(String::from("pg: host is empty"));
+    }
+    if cfg.port < 1 || cfg.port > 65535 {
+        return Err(String::from("pg: port out of range"));
+    }
+    if cfg.user.is_empty() {
+        return Err(String::from("pg: user is empty"));
+    }
+    let user = cfg.user.clone();
+    let database = cfg.database.clone();
+    let application_name = cfg.application_name.clone();
+    let password = cfg.password.clone();
+    if has_nul(&user) || has_nul(&database) || has_nul(&application_name) || has_nul(&password) {
+        return Err(String::from("pg: config value contains NUL"));
+    }
+    if cfg.timeout_ms < 0 {
+        return Err(String::from("pg: timeout is negative"));
+    }
+    return Ok(());
+}
+
+// Resolve cfg.host to "ip:port" / "[ip]:port" strings the
+// caller can pass to `std::net::TcpStream::connect`, in
+// order. Literal IPs and "localhost" need no lookup; other
+// names go through packages/dns (/etc/hosts, then DNS),
+// because `std::net` connect is literal-only.
+//
+// Connecting is deliberately the caller's step, the same
+// shape as packages/tls: `TcpStream` cannot be a `Result`
+// payload in Ferra codegen, and a struct cannot either, so
+// there is no `connect(cfg) -> Result<Client, String>`.
+// The full sequence is:
+//
+//   let addrs = pg::resolve_addresses(&cfg)?;
+//   let stream = std::net::TcpStream::connect(&addrs[0])?;
+//   let mut client = pg::new_client(stream);
+//   pg::startup(&mut client, &cfg, &mut err)?;
+pub fn resolve_addresses(cfg: &Config) -> Result<Vec<String>, String> {
+    validate_config(cfg)?;
+    let mut ips: Vec<String> = Vec::new();
+    if cfg.host == "localhost" {
+        ips.push(String::from("127.0.0.1"));
+    } else {
+        let host = cfg.host.clone();
+        ips = dns::lookup_host(&host)?;
+    }
+    if ips.len() == 0 {
+        return Err(String::from("unknown host"));
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < ips.len() {
+        let ip = ips[i].clone();
+        out.push(dns::join_host_port(&ip, cfg.port));
+        i += 1;
+    }
+    return Ok(out);
+}
+
+// Ask the server to cancel the query running on the backend
+// identified by (pid, key) from an earlier startup. Opens its
+// own short-lived connection; the server sends no reply, and
+// there is no guarantee the cancel takes effect.
+// The address is taken by value: a stream connected through a
+// borrowed local address is treated by the borrow checker as
+// borrowing that address for its whole life.
+fn cancel_to(addr: String, msg: &Vec<u8>) -> Result<(), String> {
+    let mut stream = std::net::TcpStream::connect(&addr)?;
+    stream.set_write_timeout(5000)?;
+    stream.write_all(msg)?;
+    return Ok(());
+}
+
+pub fn send_cancel(
+    host: &str,
+    port: i32,
+    backend_pid: i32,
+    backend_key: i32,
+) -> Result<(), String> {
+    let cfg = new_config(host, port, "cancel", "", "");
+    let addrs = resolve_addresses(&cfg)?;
+    let msg = build_cancel(backend_pid, backend_key);
+    let mut last_err = String::from("cannot connect");
+    let mut i = 0;
+    while i < addrs.len() {
+        let addr = addrs[i].clone();
+        match cancel_to(addr, &msg) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e;
+            },
+        }
+        i += 1;
+    }
+    return Err(last_err);
+}
+
+fn write_msg(client: &mut Client, msg: &Vec<u8>) -> Result<(), String> {
+    if client.closed != 0 {
+        return Err(String::from("pg: connection is closed"));
+    }
+    match client.stream.write_all(msg) {
+        Ok(()) => return Ok(()),
+        Err(e) => {
+            client.closed = 1;
+            return Err(e);
+        },
+    }
+}
+
+// Ensure at least `need` unread bytes are buffered.
+fn fill(client: &mut Client, need: i32) -> Result<(), String> {
+    while client.buf.len() - client.pos < need {
+        if client.pos > 0 {
+            let mut rest: Vec<u8> = Vec::new();
+            let mut i = client.pos;
+            while i < client.buf.len() {
+                rest.push(client.buf[i]);
+                i += 1;
+            }
+            client.buf = rest;
+            client.pos = 0;
+        }
+        match client.stream.read_up_to(16384) {
+            Ok(chunk) => {
+                if chunk.len() == 0 {
+                    client.closed = 1;
+                    return Err(String::from("pg: connection closed by server"));
+                }
+                let mut i = 0;
+                while i < chunk.len() {
+                    push_u8(&mut client.buf, chunk[i] as i32);
+                    i += 1;
+                }
+            },
+            Err(e) => {
+                client.closed = 1;
+                return Err(e);
+            },
+        }
+    }
+    return Ok(());
+}
+
+// Read one backend message: (type byte, body without the
+// type byte and length).
+fn read_message(client: &mut Client) -> Result<(i32, Vec<u8>), String> {
+    fill(&mut *client, 5)?;
+    let type_byte = client.buf[client.pos] as i32;
+    let mut header: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 4 {
+        header.push(client.buf[client.pos + 1 + i]);
+        i += 1;
+    }
+    let length = i32be(&header, 0);
+    if length < 4 || length - 4 > MAX_MESSAGE {
+        client.closed = 1;
+        return Err(String::from("protocol error: bad message length"));
+    }
+    fill(&mut *client, 1 + length)?;
+    let mut body: Vec<u8> = Vec::new();
+    let mut j = 0;
+    while j < length - 4 {
+        body.push(client.buf[client.pos + 5 + j]);
+        j += 1;
+    }
+    client.pos += 1 + length;
+    if client.pos == client.buf.len() {
+        let empty: Vec<u8> = Vec::new();
+        client.buf = empty;
+        client.pos = 0;
+    }
+    return Ok((type_byte, body));
+}
+
+// Handle messages that may arrive at any time. Returns true
+// when the message was consumed here.
+fn handle_async(client: &mut Client, type_byte: i32, body: &[u8]) -> bool {
+    if type_byte == 83 {
+        // ParameterStatus 'S': name, value.
+        let (name, next) = read_cstr(&*body, 0);
+        if next < 0 {
+            return true;
+        }
+        let (value, next2) = read_cstr(&*body, next);
+        if next2 < 0 {
+            return true;
+        }
+        let mut i = 0;
+        while i < client.server_names.len() {
+            if client.server_names[i] == name {
+                client.server_values[i] = value.clone();
+                return true;
+            }
+            i += 1;
+        }
+        push_string_col(&mut client.server_names, name);
+        push_string_col(&mut client.server_values, value);
+        return true;
+    }
+    if type_byte == 78 {
+        // NoticeResponse 'N'.
+        let mut notice = empty_error();
+        match parse_error_body(&*body, &mut notice) {
+            Ok(()) => {
+                client.last_notice = format_error(&notice);
+            },
+            Err(_) => {},
+        }
+        return true;
+    }
+    if type_byte == 65 {
+        // NotificationResponse 'A': pid, channel, payload.
+        if body.len() >= 4 {
+            let (channel, next) = read_cstr(&*body, 4);
+            if next >= 0 {
+                let (payload, next2) = read_cstr(&*body, next);
+                if next2 >= 0 {
+                    client.last_notice = format!("NOTIFY {}: {}", channel, payload);
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+// ---------- startup / authentication ----------
+
+// Send the StartupMessage and run authentication until
+// ReadyForQuery. Supported auth: trust (AuthenticationOk),
+// cleartext, MD5, and SCRAM-SHA-256 (no channel binding).
+// Anything else is an error naming the method. On a server
+// ErrorResponse, `err` is filled and the formatted error is
+// returned; the connection is then dead.
+pub fn startup(
+    client: &mut Client,
+    cfg: &Config,
+    err: &mut PgError,
+) -> Result<(), String> {
+    validate_config(cfg)?;
+    if cfg.timeout_ms > 0 {
+        client.stream.set_read_timeout(cfg.timeout_ms)?;
+        client.stream.set_write_timeout(cfg.timeout_ms)?;
+    }
+    let msg = build_startup(cfg);
+    write_msg(&mut *client, &msg)?;
+    let mut client_nonce = String::from("");
+    let mut client_first_bare = String::from("");
+    let mut expected_server_sig = String::from("");
+    let mut scram_started = 0;
+    loop {
+        let (type_byte, body) = read_message(&mut *client)?;
+        if handle_async(&mut *client, type_byte, &body) {
+            continue;
+        }
+        if type_byte == 82 {
+            // Authentication 'R'.
+            if body.len() < 4 {
+                client.closed = 1;
+                return Err(String::from("protocol error: truncated auth message"));
+            }
+            let method = i32be(&body, 0);
+            if method == 0 {
+                continue;
+            } else if method == 3 {
+                let password = cfg.password.clone();
+                let reply = build_password_message(&password);
+                write_msg(&mut *client, &reply)?;
+            } else if method == 5 {
+                if body.len() < 8 {
+                    client.closed = 1;
+                    return Err(String::from("protocol error: truncated md5 auth"));
+                }
+                let mut salt: Vec<u8> = Vec::new();
+                let mut i = 0;
+                while i < 4 {
+                    salt.push(body[4 + i]);
+                    i += 1;
+                }
+                let user = cfg.user.clone();
+                let password = cfg.password.clone();
+                let response = md5_password_response(&user, &password, &salt)?;
+                let reply = build_password_message(&response);
+                write_msg(&mut *client, &reply)?;
+            } else if method == 10 {
+                // AuthenticationSASL: NUL-terminated mechanism
+                // names, ended by an empty string.
+                let mut offered_scram = 0;
+                let mut pos = 4;
+                loop {
+                    let (mech, next) = read_cstr(&body, pos);
+                    if next < 0 {
+                        client.closed = 1;
+                        return Err(String::from("protocol error: truncated sasl mechanisms"));
+                    }
+                    pos = next;
+                    if mech.is_empty() {
+                        break;
+                    }
+                    if mech == "SCRAM-SHA-256" {
+                        offered_scram = 1;
+                    }
+                }
+                if offered_scram == 0 {
+                    client.closed = 1;
+                    return Err(
+                        String::from(
+                            "pg: server does not offer SCRAM-SHA-256 (channel-binding-only SASL is not supported)",
+                        ),
+                    );
+                }
+                let nonce_bytes = crypto::random_bytes(18)?;
+                client_nonce = crypto::base64_encode(&nonce_bytes);
+                client_first_bare = scram_client_first_bare(&client_nonce);
+                let initial = scram_client_first(&client_nonce);
+                let reply = build_sasl_initial("SCRAM-SHA-256", &initial);
+                write_msg(&mut *client, &reply)?;
+                scram_started = 1;
+            } else if method == 11 {
+                // AuthenticationSASLContinue: server-first.
+                if scram_started == 0 {
+                    client.closed = 1;
+                    return Err(String::from("protocol error: unexpected sasl continue"));
+                }
+                let server_first = bytes_to_string(&body, 4, body.len() - 4);
+                let password = cfg.password.clone();
+                let (client_final, server_sig) = scram_client_final(
+                    &password,
+                    &client_first_bare,
+                    &client_nonce,
+                    &server_first,
+                )?;
+                expected_server_sig = server_sig;
+                let reply = build_sasl_response(&client_final);
+                write_msg(&mut *client, &reply)?;
+            } else if method == 12 {
+                // AuthenticationSASLFinal: server-final.
+                let server_final = bytes_to_string(&body, 4, body.len() - 4);
+                match scram_verify_server_final(&server_final, &expected_server_sig) {
+                    Ok(()) => {},
+                    Err(e) => {
+                        client.closed = 1;
+                        return Err(e);
+                    },
+                }
+            } else {
+                client.closed = 1;
+                return Err(
+                    format!(
+                        "pg: unsupported authentication method {}",
+                        method,
+                    ),
+                );
+            }
+        } else if type_byte == 75 {
+            // BackendKeyData 'K'.
+            if body.len() < 8 {
+                client.closed = 1;
+                return Err(String::from("protocol error: truncated backend key data"));
+            }
+            client.backend_pid = i32be(&body, 0);
+            client.backend_key = i32be(&body, 4);
+        } else if type_byte == 69 {
+            // ErrorResponse 'E': during startup the server
+            // closes the connection after this.
+            parse_error_body(&body, &mut *err)?;
+            client.closed = 1;
+            return Err(format_error(&*err));
+        } else if type_byte == 90 {
+            // ReadyForQuery 'Z'.
+            if body.len() >= 1 {
+                let mut status = String::from("");
+                status.push((body[0] as i32) as char);
+                client.txn_status = status;
+            }
+            return Ok(());
+        } else {
+            client.closed = 1;
+            return Err(
+                format!(
+                    "protocol error: unexpected message {} during startup",
+                    type_byte,
+                ),
+            );
+        }
+    }
+}
+
+// Send Terminate and close. Safe to call more than once; the
+// socket also closes when the Client is dropped.
+pub fn close(client: &mut Client) {
+    if client.closed != 0 {
+        return;
+    }
+    let msg = build_terminate();
+    match client.stream.write_all(&msg) {
+        Ok(()) => {},
+        Err(_) => {},
+    }
+    match client.stream.shutdown(2) {
+        Ok(()) => {},
+        Err(_) => {},
+    }
+    client.closed = 1;
+}
+
+// ---------- queries ----------
+
+// Read backend messages until ReadyForQuery, filling
+// `result`. A server error fills `err`, is drained to
+// ReadyForQuery (so the connection stays usable), and is
+// returned as the formatted error string.
+fn collect_result(
+    client: &mut Client,
+    result: &mut ResultSet,
+    err: &mut PgError,
+) -> Result<(), String> {
+    let mut saw_error = 0;
+    loop {
+        let (type_byte, body) = read_message(&mut *client)?;
+        if handle_async(&mut *client, type_byte, &body) {
+            continue;
+        }
+        if type_byte == 84 {
+            // RowDescription 'T'. In a multi-statement simple
+            // query each new description replaces the previous
+            // result set: only the last one is kept.
+            parse_row_description(&body, &mut *result)?;
+        } else if type_byte == 68 {
+            // DataRow 'D'.
+            parse_data_row(&body, &mut *result)?;
+        } else if type_byte == 67 {
+            // CommandComplete 'C'.
+            let (tag, next) = read_cstr(&body, 0);
+            if next < 0 {
+                client.closed = 1;
+                return Err(String::from("protocol error: truncated command complete"));
+            }
+            result.rows_affected = parse_command_tag(&tag);
+            result.command_tag = tag;
+        } else if type_byte == 69 {
+            // ErrorResponse 'E'.
+            parse_error_body(&body, &mut *err)?;
+            saw_error = 1;
+        } else if type_byte == 90 {
+            // ReadyForQuery 'Z'.
+            if body.len() >= 1 {
+                let mut status = String::from("");
+                status.push((body[0] as i32) as char);
+                client.txn_status = status;
+            }
+            if saw_error != 0 {
+                return Err(format_error(&*err));
+            }
+            return Ok(());
+        } else if type_byte == 49 || type_byte == 50 || type_byte == 51 || type_byte == 110 || type_byte == 115 || type_byte == 73 {
+            // ParseComplete '1', BindComplete '2',
+            // CloseComplete '3', NoData 'n',
+            // PortalSuspended 's', EmptyQueryResponse 'I'.
+            continue;
+        } else {
+            client.closed = 1;
+            return Err(
+                format!(
+                    "protocol error: unexpected message {} during query",
+                    type_byte,
+                ),
+            );
+        }
+    }
+}
+
+// Simple query protocol: one Query message, results in text
+// format. `sql` may contain several statements; only the
+// last result set and command tag are kept.
+pub fn query(
+    client: &mut Client,
+    sql: &str,
+    result: &mut ResultSet,
+    err: &mut PgError,
+) -> Result<(), String> {
+    if has_nul(sql) {
+        return Err(String::from("pg: sql contains NUL"));
+    }
+    reset_result(&mut *result);
+    let msg = build_simple_query(sql);
+    write_msg(&mut *client, &msg)?;
+    return collect_result(&mut *client, &mut *result, &mut *err);
+}
+
+// Extended protocol with parameters ($1, $2, ...): Parse +
+// Bind + Describe(portal) + Execute + Sync on the unnamed
+// statement/portal, all in one write. Parameters and results
+// use text format. One statement only (the server rejects
+// multi-statement strings here).
+pub fn query_params(
+    client: &mut Client,
+    sql: &str,
+    params: &Params,
+    result: &mut ResultSet,
+    err: &mut PgError,
+) -> Result<(), String> {
+    if has_nul(sql) {
+        return Err(String::from("pg: sql contains NUL"));
+    }
+    if params.texts.len() > 65535 {
+        return Err(String::from("pg: too many parameters"));
+    }
+    let mut i = 0;
+    while i < params.texts.len() {
+        let text = params.texts[i].clone();
+        if has_nul(&text) {
+            return Err(String::from("pg: parameter contains NUL"));
+        }
+        i += 1;
+    }
+    reset_result(&mut *result);
+    let mut msg: Vec<u8> = Vec::new();
+    push_bytes(&mut msg, &build_parse(sql, &*params));
+    push_bytes(&mut msg, &build_bind(&*params));
+    push_bytes(&mut msg, &build_describe(80));
+    push_bytes(&mut msg, &build_execute());
+    push_bytes(&mut msg, &build_sync());
+    write_msg(&mut *client, &msg)?;
+    return collect_result(&mut *client, &mut *result, &mut *err);
+}
+
+// ---------- tests ----------
+// Protocol fixture tests: exact frontend bytes, hand-built
+// backend bodies, and published auth vectors. No live server
+// is needed (none was available on the development host; see
+// README.md for what that leaves unverified).
+
+fn fixture_row_description() -> Vec<u8> {
+    // Columns: id int8, score float8, active bool, name text.
+    let mut body: Vec<u8> = Vec::new();
+    push_i16be(&mut body, 4);
+    let mut names: Vec<String> = Vec::new();
+    names.push(String::from("id"));
+    names.push(String::from("score"));
+    names.push(String::from("active"));
+    names.push(String::from("name"));
+    let mut oids: Vec<i32> = Vec::new();
+    oids.push(20);
+    oids.push(701);
+    oids.push(16);
+    oids.push(25);
+    let mut i = 0;
+    while i < 4 {
+        push_cstr(&mut body, &names[i].clone());
+        push_i32be(&mut body, 16384);
+        push_i16be(&mut body, i + 1);
+        push_i32be(&mut body, oids[i]);
+        push_i16be(&mut body, -1);
+        push_i32be(&mut body, -1);
+        push_i16be(&mut body, 0);
+        i += 1;
+    }
+    return body;
+}
+
+fn fixture_data_row() -> Vec<u8> {
+    // 42, 1.5, t, NULL
+    let mut body: Vec<u8> = Vec::new();
+    push_i16be(&mut body, 4);
+    push_i32be(&mut body, 2);
+    push_str_bytes(&mut body, "42");
+    push_i32be(&mut body, 3);
+    push_str_bytes(&mut body, "1.5");
+    push_i32be(&mut body, 1);
+    push_str_bytes(&mut body, "t");
+    push_i32be(&mut body, -1);
+    return body;
+}
+
+#[test]
+fn startup_message_bytes() {
+    let cfg = new_config("127.0.0.1", 5432, "alice", "secret", "app");
+    let msg = build_startup(&cfg);
+    assert_eq!(msg.len(), 80);
+    assert_eq!(msg[0] as i32, 0);
+    assert_eq!(msg[3] as i32, 80);
+    // Protocol 3.0 = 196608 = 00 03 00 00.
+    assert_eq!(msg[4] as i32, 0);
+    assert_eq!(msg[5] as i32, 3);
+    assert_eq!(msg[6] as i32, 0);
+    assert_eq!(msg[7] as i32, 0);
+    assert_eq!(msg[msg.len() - 1] as i32, 0);
+    let text = bytes_to_string(&msg, 8, msg.len() - 8);
+    assert!(text.contains("user"));
+    assert!(text.contains("alice"));
+    assert!(text.contains("database"));
+    assert!(text.contains("client_encoding"));
+    assert!(text.contains("UTF8"));
+}
+
+#[test]
+fn startup_omits_empty_database() {
+    let cfg = new_config("127.0.0.1", 5432, "alice", "", "");
+    let msg = build_startup(&cfg);
+    let text = bytes_to_string(&msg, 8, msg.len() - 8);
+    assert!(!text.contains("database"));
+}
+
+#[test]
+fn simple_query_bytes() {
+    let msg = build_simple_query("select 1");
+    assert_eq!(msg.len(), 14);
+    assert_eq!(msg[0] as i32, 81);
+    assert_eq!(msg[4] as i32, 13);
+    assert_eq!(bytes_to_string(&msg, 5, 8), "select 1");
+    assert_eq!(msg[13] as i32, 0);
+}
+
+#[test]
+fn cancel_and_terminate_bytes() {
+    let msg = build_cancel(1234, 5678);
+    assert_eq!(msg.len(), 16);
+    assert_eq!(i32be(&msg, 0), 16);
+    assert_eq!(i32be(&msg, 4), 80877102);
+    assert_eq!(i32be(&msg, 8), 1234);
+    assert_eq!(i32be(&msg, 12), 5678);
+    let term = build_terminate();
+    assert_eq!(term.len(), 5);
+    assert_eq!(term[0] as i32, 88);
+    assert_eq!(i32be(&term, 1), 4);
+    let sync = build_sync();
+    assert_eq!(sync[0] as i32, 83);
+    assert_eq!(sync.len(), 5);
+}
+
+#[test]
+fn extended_protocol_bytes() {
+    let mut params = new_params();
+    params_push_int(&mut params, 42i64);
+    params_push_text(&mut params, "hi");
+    params_push_null(&mut params);
+    assert_eq!(params_len(&params), 3);
+    let parse = build_parse("select $1, $2, $3", &params);
+    assert_eq!(parse[0] as i32, 80);
+    assert_eq!(i32be(&parse, 1), parse.len() - 1);
+    assert_eq!(parse[5] as i32, 0);
+    // Trailing parameter type OIDs: 20, 25, 0.
+    assert_eq!(i32be(&parse, parse.len() - 12), 20);
+    assert_eq!(i32be(&parse, parse.len() - 8), 25);
+    assert_eq!(i32be(&parse, parse.len() - 4), 0);
+    let bind = build_bind(&params);
+    assert_eq!(bind[0] as i32, 66);
+    assert_eq!(i32be(&bind, 1), bind.len() - 1);
+    let text = bytes_to_string(&bind, 5, bind.len() - 5);
+    assert!(text.contains("42"));
+    assert!(text.contains("hi"));
+    // Result format codes end the message: count 1, code 0.
+    assert_eq!(i16be(&bind, bind.len() - 4), 1);
+    assert_eq!(i16be(&bind, bind.len() - 2), 0);
+    let describe = build_describe(80);
+    assert_eq!(describe[0] as i32, 68);
+    assert_eq!(describe[5] as i32, 80);
+    assert_eq!(describe[6] as i32, 0);
+    let execute = build_execute();
+    assert_eq!(execute[0] as i32, 69);
+    assert_eq!(execute.len(), 10);
+}
+
+#[test]
+fn password_and_sasl_message_bytes() {
+    let pw = build_password_message("secret");
+    assert_eq!(pw[0] as i32, 112);
+    assert_eq!(bytes_to_string(&pw, 5, 6), "secret");
+    assert_eq!(pw[pw.len() - 1] as i32, 0);
+    let initial = build_sasl_initial("SCRAM-SHA-256", "n,,n=,r=abc");
+    assert_eq!(initial[0] as i32, 112);
+    let text = bytes_to_string(&initial, 5, initial.len() - 5);
+    assert!(text.contains("SCRAM-SHA-256"));
+    assert!(text.contains("n,,n=,r=abc"));
+    let response = build_sasl_response("c=biws,r=xyz,p=proof");
+    assert_eq!(bytes_to_string(&response, 5, response.len() - 5), "c=biws,r=xyz,p=proof");
+}
+
+#[test]
+fn row_description_and_typed_row() {
+    let mut result = empty_result();
+    match parse_row_description(&fixture_row_description(), &mut result) {
+        Ok(()) => {},
+        Err(e) => panic!("row description failed: {}", e),
+    }
+    assert_eq!(result_cols(&result), 4);
+    assert_eq!(col_name(&result, 0), "id");
+    assert_eq!(col_name(&result, 3), "name");
+    assert_eq!(col_type_oid(&result, 0), 20);
+    assert_eq!(type_name(col_type_oid(&result, 1)), "float8");
+    match parse_data_row(&fixture_data_row(), &mut result) {
+        Ok(()) => {},
+        Err(e) => panic!("data row failed: {}", e),
+    }
+    assert_eq!(result_rows(&result), 1);
+    assert!(!is_null(&result, 0, 0));
+    assert!(is_null(&result, 0, 3));
+    assert_eq!(get_text(&result, 0, 0), "42");
+    match get_int(&result, 0, 0) {
+        Ok(v) => assert_eq!(v, 42i64),
+        Err(e) => panic!("get_int failed: {}", e),
+    }
+    match get_float(&result, 0, 1) {
+        Ok(v) => assert_eq!(v, 1.5),
+        Err(e) => panic!("get_float failed: {}", e),
+    }
+    match get_bool(&result, 0, 2) {
+        Ok(v) => assert!(v),
+        Err(e) => panic!("get_bool failed: {}", e),
+    }
+    match get_int(&result, 0, 3) {
+        Ok(_) => panic!("null cell must not decode as int"),
+        Err(e) => assert_eq!(e, "cell is null"),
+    }
+    match get_int(&result, 5, 0) {
+        Ok(_) => panic!("out-of-range cell must fail"),
+        Err(_) => {},
+    }
+}
+
+#[test]
+fn utf8_and_negative_cells() {
+    let mut result = empty_result();
+    match parse_row_description(&fixture_row_description(), &mut result) {
+        Ok(()) => {},
+        Err(e) => panic!("row description failed: {}", e),
+    }
+    let mut body: Vec<u8> = Vec::new();
+    push_i16be(&mut body, 4);
+    push_i32be(&mut body, 20);
+    push_str_bytes(&mut body, "-9223372036854775808");
+    push_i32be(&mut body, 8);
+    push_str_bytes(&mut body, "Infinity");
+    push_i32be(&mut body, 1);
+    push_str_bytes(&mut body, "f");
+    let name = "héllo";
+    push_i32be(&mut body, name.len());
+    push_str_bytes(&mut body, name);
+    match parse_data_row(&body, &mut result) {
+        Ok(()) => {},
+        Err(e) => panic!("data row failed: {}", e),
+    }
+    match get_int(&result, 0, 0) {
+        Ok(v) => assert_eq!(v, -9223372036854775807i64 - 1i64),
+        Err(e) => panic!("get_int failed: {}", e),
+    }
+    match get_float(&result, 0, 1) {
+        Ok(v) => assert!(v > 0.0 && v * 2.0 == v),
+        Err(e) => panic!("get_float failed: {}", e),
+    }
+    match get_bool(&result, 0, 2) {
+        Ok(v) => assert!(!v),
+        Err(e) => panic!("get_bool failed: {}", e),
+    }
+    assert_eq!(get_text(&result, 0, 3), "héllo");
+}
+
+#[test]
+fn truncated_backend_bodies_fail() {
+    let mut result = empty_result();
+    let mut short: Vec<u8> = Vec::new();
+    short.push(0);
+    match parse_row_description(&short, &mut result) {
+        Ok(()) => panic!("short row description must fail"),
+        Err(_) => {},
+    }
+    match parse_row_description(&fixture_row_description(), &mut result) {
+        Ok(()) => {},
+        Err(e) => panic!("row description failed: {}", e),
+    }
+    // DataRow claiming a 100-byte first cell that is not there.
+    let mut body: Vec<u8> = Vec::new();
+    push_i16be(&mut body, 4);
+    push_i32be(&mut body, 100);
+    push_str_bytes(&mut body, "42");
+    match parse_data_row(&body, &mut result) {
+        Ok(()) => panic!("truncated data row must fail"),
+        Err(_) => {},
+    }
+    // Wrong field count.
+    let mut body2: Vec<u8> = Vec::new();
+    push_i16be(&mut body2, 1);
+    push_i32be(&mut body2, 1);
+    push_str_bytes(&mut body2, "x");
+    match parse_data_row(&body2, &mut result) {
+        Ok(()) => panic!("field count mismatch must fail"),
+        Err(_) => {},
+    }
+}
+
+#[test]
+fn error_response_fields() {
+    let mut body: Vec<u8> = Vec::new();
+    push_u8(&mut body, 83);
+    push_cstr(&mut body, "ERROR");
+    push_u8(&mut body, 86);
+    push_cstr(&mut body, "ERROR");
+    push_u8(&mut body, 67);
+    push_cstr(&mut body, "42P01");
+    push_u8(&mut body, 77);
+    push_cstr(&mut body, "relation \"nope\" does not exist");
+    push_u8(&mut body, 80);
+    push_cstr(&mut body, "15");
+    push_u8(&mut body, 70);
+    push_cstr(&mut body, "parse_relation.c");
+    push_u8(&mut body, 76);
+    push_cstr(&mut body, "1449");
+    push_u8(&mut body, 82);
+    push_cstr(&mut body, "parserOpenTable");
+    body.push(0);
+    let mut err = empty_error();
+    match parse_error_body(&body, &mut err) {
+        Ok(()) => {},
+        Err(e) => panic!("error parse failed: {}", e),
+    }
+    assert_eq!(err.severity, "ERROR");
+    assert_eq!(err.code, "42P01");
+    assert_eq!(err.message, "relation \"nope\" does not exist");
+    assert_eq!(err.position, "15");
+    assert_eq!(err.file, "parse_relation.c");
+    assert_eq!(err.line, "1449");
+    assert_eq!(err.routine, "parserOpenTable");
+    assert_eq!(err.field_codes.len(), 8);
+    assert_eq!(err.field_codes[2], "C");
+    assert_eq!(err.field_values[2], "42P01");
+    let formatted = format_error(&err);
+    assert!(formatted.contains("42P01"));
+    assert!(formatted.contains("does not exist"));
+    // Truncated: no terminator.
+    let mut bad: Vec<u8> = Vec::new();
+    push_u8(&mut bad, 77);
+    push_cstr(&mut bad, "boom");
+    match parse_error_body(&bad, &mut err) {
+        Ok(()) => panic!("unterminated error body must fail"),
+        Err(_) => {},
+    }
+}
+
+#[test]
+fn command_tags() {
+    assert_eq!(parse_command_tag("SELECT 2"), 2i64);
+    assert_eq!(parse_command_tag("INSERT 0 3"), 3i64);
+    assert_eq!(parse_command_tag("UPDATE 5"), 5i64);
+    assert_eq!(parse_command_tag("DELETE 0"), 0i64);
+    assert_eq!(parse_command_tag("CREATE TABLE"), -1i64);
+    assert_eq!(parse_command_tag(""), -1i64);
+}
+
+#[test]
+fn scalar_parsing() {
+    match parse_int("-42") {
+        Ok(v) => assert_eq!(v, -42i64),
+        Err(e) => panic!("parse_int failed: {}", e),
+    }
+    match parse_int("9223372036854775807") {
+        Ok(v) => assert_eq!(v, 9223372036854775807i64),
+        Err(e) => panic!("parse_int failed: {}", e),
+    }
+    match parse_int("9223372036854775808") {
+        Ok(_) => panic!("overflow must fail"),
+        Err(_) => {},
+    }
+    match parse_int("12x") {
+        Ok(_) => panic!("trailing junk must fail"),
+        Err(_) => {},
+    }
+    match parse_float("-2.5e3") {
+        Ok(v) => assert_eq!(v, -2500.0),
+        Err(e) => panic!("parse_float failed: {}", e),
+    }
+    match parse_float("0.1") {
+        Ok(v) => assert!(v > 0.099 && v < 0.101),
+        Err(e) => panic!("parse_float failed: {}", e),
+    }
+    match parse_float("NaN") {
+        Ok(v) => assert!(v != v),
+        Err(e) => panic!("parse_float failed: {}", e),
+    }
+    match parse_float("1.2.3") {
+        Ok(_) => panic!("bad float must fail"),
+        Err(_) => {},
+    }
+    assert_eq!(format_float(1.5), "1.5");
+    assert_eq!(format_float(0.0 / 0.0), "NaN");
+    assert_eq!(format_float(1.0 / 0.0), "Infinity");
+    assert_eq!(format_float(-1.0 / 0.0), "-Infinity");
+    match parse_bool("true") {
+        Ok(v) => assert!(v),
+        Err(e) => panic!("parse_bool failed: {}", e),
+    }
+    match parse_bool("maybe") {
+        Ok(_) => panic!("bad bool must fail"),
+        Err(_) => {},
+    }
+}
+
+#[test]
+fn md5_vectors() {
+    assert_eq!(md5_hex(&str_bytes("")), "d41d8cd98f00b204e9800998ecf8427e");
+    assert_eq!(md5_hex(&str_bytes("abc")), "900150983cd24fb0d6963f7d28e17f72");
+    assert_eq!(
+        md5_hex(&str_bytes("The quick brown fox jumps over the lazy dog")),
+        "9e107d9d372bb6826bd81d3542a419d6",
+    );
+    let mut hundred: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 100 {
+        hundred.push(97);
+        i += 1;
+    }
+    assert_eq!(md5_hex(&hundred), "36a92cc94a9e0fa21f625f8bfb007adf");
+    let mut all_bytes: Vec<u8> = Vec::new();
+    let mut j = 0;
+    while j < 256 {
+        all_bytes.push(j as u8);
+        j += 1;
+    }
+    assert_eq!(md5_hex(&all_bytes), "e2c865db4162bed963bfaa9ef6ac18f0");
+}
+
+#[test]
+fn md5_password_auth_vector() {
+    // md5(md5("secret" + "alice") + 01 02 03 04), computed
+    // independently of this implementation.
+    let mut salt: Vec<u8> = Vec::new();
+    salt.push(1);
+    salt.push(2);
+    salt.push(3);
+    salt.push(4);
+    match md5_password_response("alice", "secret", &salt) {
+        Ok(v) => assert_eq!(v, "md598a0412b9c31436fc53776e863350083"),
+        Err(e) => panic!("md5 auth failed: {}", e),
+    }
+    let mut short_salt: Vec<u8> = Vec::new();
+    short_salt.push(1);
+    match md5_password_response("alice", "secret", &short_salt) {
+        Ok(_) => panic!("short salt must fail"),
+        Err(_) => {},
+    }
+}
+
+#[test]
+fn scram_rfc7677_vector() {
+    // RFC 7677 section 3 example: user "user", password
+    // "pencil". PostgreSQL ignores the user name and this
+    // client sends n= empty, but the computation is fed the
+    // RFC client-first-bare here to check against the
+    // published proof and server signature.
+    let client_nonce = "rOprNGfwEbeRWgbNEkqO";
+    let bare = "n=user,r=rOprNGfwEbeRWgbNEkqO";
+    let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+    let mut expected_sig = String::from("");
+    match scram_client_final("pencil", bare, client_nonce, server_first) {
+        Ok(pair) => {
+            let (client_final, sig) = pair;
+            expected_sig = sig;
+            assert_eq!(
+                client_final,
+                "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=",
+            );
+        },
+        Err(e) => panic!("scram client-final failed: {}", e),
+    }
+    assert_eq!(expected_sig, "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
+    match scram_verify_server_final(
+        "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=",
+        &expected_sig,
+    ) {
+        Ok(()) => {},
+        Err(e) => panic!("server-final verify failed: {}", e),
+    }
+    match scram_verify_server_final("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", &expected_sig) {
+        Ok(()) => panic!("wrong server signature must fail"),
+        Err(_) => {},
+    }
+    match scram_verify_server_final("e=invalid-proof", &expected_sig) {
+        Ok(()) => panic!("server error must fail"),
+        Err(_) => {},
+    }
+}
+
+#[test]
+fn scram_client_first_shape() {
+    assert_eq!(scram_client_first("abc123"), "n,,n=,r=abc123");
+    assert_eq!(scram_client_first_bare("abc123"), "n=,r=abc123");
+}
+
+#[test]
+fn scram_rejects_bad_server_first() {
+    // Server nonce does not extend the client nonce.
+    match scram_client_final(
+        "pencil",
+        "n=,r=clientnonce",
+        "clientnonce",
+        "r=othernonce,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+    ) {
+        Ok(_) => panic!("foreign server nonce must fail"),
+        Err(_) => {},
+    }
+    // Mandatory extension.
+    match scram_client_final(
+        "pencil",
+        "n=,r=clientnonce",
+        "clientnonce",
+        "m=ext,r=clientnonceserver,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+    ) {
+        Ok(_) => panic!("mandatory extension must fail"),
+        Err(_) => {},
+    }
+    // Absurd iteration count.
+    match scram_client_final(
+        "pencil",
+        "n=,r=clientnonce",
+        "clientnonce",
+        "r=clientnonceserver,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=99999999",
+    ) {
+        Ok(_) => panic!("huge iteration count must fail"),
+        Err(_) => {},
+    }
+}
+
+#[test]
+fn params_encoding() {
+    let mut params = new_params();
+    params_push_bool(&mut params, true);
+    params_push_float(&mut params, 2.5);
+    params_push_text_typed(&mut params, "2026-12-11", 1082);
+    assert_eq!(params.texts[0].clone(), "true");
+    assert_eq!(params.texts[1].clone(), "2.5");
+    assert_eq!(params.type_oids[0], 16);
+    assert_eq!(params.type_oids[1], 701);
+    assert_eq!(params.type_oids[2], 1082);
+    let bind = build_bind(&params);
+    // NULL is length -1; here there are no nulls, so the
+    // date text appears verbatim.
+    let text = bytes_to_string(&bind, 5, bind.len() - 5);
+    assert!(text.contains("2026-12-11"));
+    let mut with_null = new_params();
+    params_push_null(&mut with_null);
+    let bind_null = build_bind(&with_null);
+    // Last 8 bytes: result format count/code; before that the
+    // -1 parameter length.
+    assert_eq!(i32be(&bind_null, bind_null.len() - 8), -1);
+}
+
+#[test]
+fn config_validation() {
+    let good = new_config("127.0.0.1", 5432, "alice", "secret", "app");
+    match validate_config(&good) {
+        Ok(()) => {},
+        Err(e) => panic!("good config rejected: {}", e),
+    }
+    let bad_port = new_config("127.0.0.1", 70000, "alice", "", "");
+    match validate_config(&bad_port) {
+        Ok(()) => panic!("bad port must fail"),
+        Err(_) => {},
+    }
+    let no_user = new_config("127.0.0.1", 5432, "", "", "");
+    match validate_config(&no_user) {
+        Ok(()) => panic!("empty user must fail"),
+        Err(_) => {},
+    }
+}

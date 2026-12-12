@@ -2081,6 +2081,19 @@ fn builtin_methods(receiver_ty: &str) -> Vec<(String, String)> {
             let elem = generic_arg(receiver_ty, 0).unwrap_or_else(|| "T".to_string());
             add(&mut out, "len", "&self", "i32");
             add(&mut out, "push", &format!("&mut self, x: {elem}"), "");
+            add(&mut out, "sort", "&mut self", "");
+            add(&mut out, "map", "&self, f: fn(T) -> U", "Vec<U>");
+            add(&mut out, "filter", "&self, f: fn(T) -> bool", &format!("Vec<{elem}>"));
+            add(&mut out, "fold", "&self, init: A, f: fn(A, T) -> A", "A");
+        }
+        "BufReader" => {
+            add(&mut out, "read_line", "&mut self", "Result<String, String>");
+            add(&mut out, "read_bytes", "&mut self, n: i32", "Result<String, String>");
+        }
+        "BufWriter" => {
+            add(&mut out, "write", "&mut self, s: &str", "Result<(), String>");
+            add(&mut out, "write_line", "&mut self, s: &str", "Result<(), String>");
+            add(&mut out, "flush", "&mut self", "Result<(), String>");
         }
         "HashMap" => {
             let v = generic_arg(receiver_ty, 1).unwrap_or_else(|| "V".to_string());
@@ -2090,6 +2103,7 @@ fn builtin_methods(receiver_ty: &str) -> Vec<(String, String)> {
             add(&mut out, "contains", "key: &str", "bool");
             add(&mut out, "remove", "&mut self, key: &str", "bool");
             add(&mut out, "keys", "&self", "Vec<String>");
+            add(&mut out, "values", "&self", &format!("Vec<{v}>"));
         }
         "Sender" => {
             let t = generic_arg(receiver_ty, 0).unwrap_or_else(|| "T".to_string());
@@ -2108,7 +2122,14 @@ fn builtin_methods(receiver_ty: &str) -> Vec<(String, String)> {
             let t = generic_arg(receiver_ty, 0).unwrap_or_else(|| "T".to_string());
             add(&mut out, "join", "self", &t);
         }
-        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" | "f32" | "f64" | "bool" => {
+        "f32" | "f64" => {
+            add(&mut out, "to_string", "&self", "String");
+            for m in ["sqrt", "exp", "log", "sin", "cos", "tan", "floor", "ceil", "round", "abs"] {
+                add(&mut out, m, "&self", &base);
+            }
+            add(&mut out, "pow", &format!("&self, y: {base}"), &base);
+        }
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" | "bool" => {
             add(&mut out, "to_string", "&self", "String");
         }
         "char" => {
@@ -2461,6 +2482,54 @@ fn assoc_fn_detail(path: &str) -> Option<String> {
             "fn std::fs::read_up_to(path: &str, n: i32) -> Result<Vec<u8>, String>"
         }
         "std::time::unix_now" => "fn std::time::unix_now() -> i64",
+        "std::time::unix_now_parts" => {
+            "fn std::time::unix_now_parts() -> (i64, i32)"
+        }
+        "std::time::unix_now_millis" => {
+            "fn std::time::unix_now_millis() -> i64"
+        }
+        "std::time::monotonic_nanos" => {
+            "fn std::time::monotonic_nanos() -> i64"
+        }
+        "std::time::elapsed_nanos" => {
+            "fn std::time::elapsed_nanos(start: i64) -> i64"
+        }
+        "std::time::elapsed_millis" => {
+            "fn std::time::elapsed_millis(start: i64) -> i64"
+        }
+        "std::fs::append" => {
+            "fn std::fs::append(path: &str, content: &str) -> Result<(), String>"
+        }
+        "std::fs::append_bytes" => {
+            "fn std::fs::append_bytes(path: &str, bytes: Vec<u8>) -> Result<(), String>"
+        }
+        "std::io::read_stdin_line" => "fn std::io::read_stdin_line() -> Result<String, String>",
+        "std::io::read_stdin_bytes" => "fn std::io::read_stdin_bytes(n: i32) -> Result<String, String>",
+        "std::io::read_all" => "fn std::io::read_all() -> Result<String, String>",
+        "std::io::read_fd" => "fn std::io::read_fd(fd: i32, n: i32) -> Result<String, String>",
+        "std::io::write_fd" => "fn std::io::write_fd(fd: i32, s: &str) -> Result<(), String>",
+        "std::io::close_fd" => "fn std::io::close_fd(fd: i32) -> Result<(), String>",
+        "std::io::buf_reader_stdin" => "fn std::io::buf_reader_stdin() -> BufReader",
+        "std::io::buf_reader_file" => "fn std::io::buf_reader_file(path: &str) -> Result<BufReader, String>",
+        "std::io::buf_writer_stdout" => "fn std::io::buf_writer_stdout() -> BufWriter",
+        "std::io::buf_writer_stderr" => "fn std::io::buf_writer_stderr() -> BufWriter",
+        "std::io::buf_writer_file" => "fn std::io::buf_writer_file(path: &str) -> Result<BufWriter, String>",
+        "std::io::buf_writer_append" => "fn std::io::buf_writer_append(path: &str) -> Result<BufWriter, String>",
+        "std::process::run_capture" => "fn std::process::run_capture(path: &str, arg: &str, capture: &str) -> i32",
+        "std::process::spawn" => "fn std::process::spawn(path: &str, arg: &str) -> Result<i64, String>",
+        "std::process::wait" => "fn std::process::wait(pid: i64) -> Result<i32, String>",
+        "std::process::spawn_pipe" => "fn std::process::spawn_pipe(path: &str, arg: &str) -> Result<(i64, i32), String>",
+        "std::process::id" => "fn std::process::id() -> i64",
+        "std::process::exit" => "fn std::process::exit(code: i32) -> i32",
+        "std::path::join" => "fn std::path::join(a: &str, b: &str) -> String",
+        "std::path::parent" => "fn std::path::parent(path: &str) -> String",
+        "std::path::file_name" => "fn std::path::file_name(path: &str) -> String",
+        "std::path::stem" => "fn std::path::stem(path: &str) -> String",
+        "std::path::extension" => "fn std::path::extension(path: &str) -> String",
+        "std::path::split" => "fn std::path::split(path: &str) -> Vec<String>",
+        "std::path::is_absolute" => "fn std::path::is_absolute(path: &str) -> bool",
+        "std::math::pi" => "fn std::math::pi() -> f64",
+        "std::math::e" => "fn std::math::e() -> f64",
         _ => return None,
     };
     Some(detail.to_string())

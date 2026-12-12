@@ -1,0 +1,6 @@
+[package]
+name = "datetime"
+version = "0.1.0"
+edition = "1"
+
+[lib]

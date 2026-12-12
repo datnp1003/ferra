@@ -883,6 +883,52 @@ pub fn expand_program(prog: &Program) -> Result<Program, ExpandError> {
         }
         visibility.extend(prelude.visibility);
     }
+    // v4.7: inject the std prelude (`std::path`, float math,
+    // `Vec` sort) only when the program uses it — a `.sort()`
+    // call, or a `__ferra_path_*` / `__ferra_math_*` call the
+    // rewrite below produced from `std::path::` / `std::math::`
+    // / a float method. Idempotent like the float prelude.
+    if !items
+        .iter()
+        .any(|i| matches!(i, Item::Fn(f) if f.name == "__ferra_path_join"))
+        && items.iter().any(item_uses_std_prelude)
+    {
+        let prelude = crate::parser::parse(crate::prelude::STD_PRELUDE)
+            .map_err(|e| ExpandError {
+                message: format!(
+                    "internal error: std prelude failed to parse: {}",
+                    e.message
+                ),
+                line: 1,
+                col: 1,
+            })?;
+        for item in prelude.items {
+            items.push(item);
+        }
+        visibility.extend(prelude.visibility);
+    }
+
+    // v4.7: inject the io prelude (BufReader/BufWriter,
+    // read_all) only when used, like the std prelude.
+    if !items
+        .iter()
+        .any(|i| matches!(i, Item::Fn(f) if f.name == "__ferra_buf_flush"))
+        && items.iter().any(item_uses_io_prelude)
+    {
+        let prelude = crate::parser::parse(crate::prelude::IO_PRELUDE)
+            .map_err(|e| ExpandError {
+                message: format!(
+                    "internal error: io prelude failed to parse: {}",
+                    e.message
+                ),
+                line: 1,
+                col: 1,
+            })?;
+        for item in prelude.items {
+            items.push(item);
+        }
+        visibility.extend(prelude.visibility);
+    }
 
     Ok(Program {
         items,
@@ -1327,6 +1373,20 @@ fn rewrite_expr(
             for a in args.iter_mut() {
                 rewrite_expr(a, methods, assoc_consts);
             }
+            // v4.7: `std::path::join(...)` / `std::math::sqrt(...)`
+            // are prelude functions; rewrite to their internal
+            // names so every later pass sees an ordinary call.
+            if let Expr::Ident(name) = callee.as_mut() {
+                if let Some(rest) = name.strip_prefix("std::path::") {
+                    *name = format!("__ferra_path_{rest}");
+                } else if let Some(rest) = name.strip_prefix("std::math::") {
+                    *name = format!("__ferra_math_{rest}");
+                } else if name == "std::io::read_all" {
+                    *name = "__ferra_io_read_all".to_string();
+                } else if let Some(rest) = name.strip_prefix("std::io::buf_") {
+                    *name = format!("__ferra_buf_{rest}");
+                }
+            }
             // `recv.method(args)` -> `__method_T_method(recv, args)`,
             // unless it is a builtin (`.len()` / `.push()` / the B0b
             // `String` methods) or an unknown method (left for the
@@ -1335,7 +1395,23 @@ fn rewrite_expr(
             // receiver, as in Rust; a receiver that is already a
             // reference is not auto-dereferenced in v1.0.
             if let Expr::Field { base, name } = callee.as_mut() {
-                if !matches!(
+                // v4.7: float math methods (`x.sqrt()`, `x.pow(y)`,
+                // ...) are prelude functions, unless an inherent
+                // method of the same name exists (that wins, via
+                // the ordinary rewrite below). Trait methods with
+                // these names are rejected as builtin names.
+                if matches!(
+                    name.as_str(),
+                    "sqrt" | "pow" | "exp" | "log" | "sin" | "cos" | "tan"
+                        | "floor" | "ceil" | "round" | "abs"
+                ) && !methods.contains_key(name.as_str())
+                {
+                    let recv = std::mem::replace(base.as_mut(), Expr::Bool(false));
+                    let mut new_args = vec![recv];
+                    new_args.append(args);
+                    *callee = Box::new(Expr::Ident(format!("__ferra_math_{name}")));
+                    *args = new_args;
+                } else if !matches!(
                     name.as_str(),
                     "len"
                         | "push"
@@ -1357,6 +1433,15 @@ fn rewrite_expr(
                         | "lines"
                         | "keys"
                         | "to_string"
+                        | "values"
+                        | "sort"
+                        | "map"
+                        | "filter"
+                        | "fold"
+                        | "read_line"
+                        | "read_bytes"
+                        | "write_line"
+                        | "flush"
                 ) {
                     if let Some((mangled, kind)) = methods.get(name.as_str()) {
                         let recv = std::mem::replace(
@@ -1448,5 +1533,219 @@ fn rewrite_expr(
             rewrite_expr(start, methods, assoc_consts);
             rewrite_expr(end, methods, assoc_consts);
         }
+    }
+}
+
+// v4.7: does this item use the std prelude (a rewritten
+// `__ferra_path_*` / `__ferra_math_*` call, or a `.sort()`
+// method call)? Drives conditional prelude injection above.
+fn item_uses_std_prelude(item: &Item) -> bool {
+    match item {
+        Item::Fn(f) => stmts_use_std_prelude(&f.body),
+        Item::Const(c) => expr_uses_std_prelude(&c.value),
+        _ => false,
+    }
+}
+fn stmts_use_std_prelude(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|st| match st {
+        Stmt::Let { value, .. } => {
+            value.as_ref().is_some_and(expr_uses_std_prelude)
+        }
+        Stmt::LetTuple { value, .. } => expr_uses_std_prelude(value),
+        Stmt::Return(v, _) => v.as_ref().is_some_and(expr_uses_std_prelude),
+        Stmt::Expr(e, _, _) => expr_uses_std_prelude(e),
+        Stmt::Assign { target, value, .. } => {
+            expr_uses_std_prelude(target) || expr_uses_std_prelude(value)
+        }
+        Stmt::Break | Stmt::Continue => false,
+    })
+}
+fn expr_uses_std_prelude(e: &Expr) -> bool {
+    match e {
+        Expr::Ident(name) => {
+            name.starts_with("__ferra_path_")
+                || name.starts_with("__ferra_math_")
+        }
+        Expr::Call { callee, args } => {
+            // `.sort()` is lowered by the IR to a prelude call.
+            if let Expr::Field { name, .. } = callee.as_ref() {
+                if name == "sort" {
+                    return true;
+                }
+            }
+            expr_uses_std_prelude(callee)
+                || args.iter().any(expr_uses_std_prelude)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_uses_std_prelude(left) || expr_uses_std_prelude(right)
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Await(expr) => expr_uses_std_prelude(expr),
+        Expr::Index { base, index } => {
+            expr_uses_std_prelude(base) || expr_uses_std_prelude(index)
+        }
+        Expr::Struct { fields, .. } => {
+            fields.iter().any(|(_, fe)| expr_uses_std_prelude(fe))
+        }
+        Expr::Field { base, .. } => expr_uses_std_prelude(base),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_uses_std_prelude(cond)
+                || stmts_use_std_prelude(then_branch)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|eb| expr_uses_std_prelude(eb))
+        }
+        Expr::Block(stmts)
+        | Expr::UnsafeBlock(stmts)
+        | Expr::Loop(stmts) => stmts_use_std_prelude(stmts),
+        Expr::While { cond, body } => {
+            expr_uses_std_prelude(cond) || stmts_use_std_prelude(body)
+        }
+        Expr::For { iter, body, .. } => {
+            expr_uses_std_prelude(iter) || stmts_use_std_prelude(body)
+        }
+        Expr::Match { scrutinee, arms } => {
+            expr_uses_std_prelude(scrutinee)
+                || arms.iter().any(|a| expr_uses_std_prelude(&a.body))
+        }
+        Expr::Array(elems) | Expr::Tuple(elems) => {
+            elems.iter().any(expr_uses_std_prelude)
+        }
+        Expr::RawAddr { place, .. } => expr_uses_std_prelude(place),
+        Expr::Asm { operands, .. } => operands.iter().any(|op| match op {
+            AsmOperand::In { expr, .. } => expr_uses_std_prelude(expr),
+            AsmOperand::Out { place, .. }
+            | AsmOperand::InOut { place, .. } => {
+                expr_uses_std_prelude(place)
+            }
+            AsmOperand::Const(e) => expr_uses_std_prelude(e),
+        }),
+        Expr::Range { start, end, .. } => {
+            expr_uses_std_prelude(start) || expr_uses_std_prelude(end)
+        }
+        Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Char(_)
+        | Expr::Bool(_) => false,
+    }
+}
+
+// v4.7: io-prelude use = a rewritten `__ferra_buf_*` /
+// `__ferra_io_read_all` call, a buffered method call, or a
+// `BufReader`/`BufWriter` type mention in a signature/let.
+fn item_uses_io_prelude(item: &Item) -> bool {
+    match item {
+        Item::Fn(f) => {
+            f.params.iter().any(|pr| ty_mentions_buf(&pr.ty))
+                || f.ret.as_ref().is_some_and(ty_mentions_buf)
+                || stmts_use_io_prelude(&f.body)
+        }
+        Item::Struct(st) => st.fields.iter().any(|(_, t)| ty_mentions_buf(t)),
+        Item::Const(c) => expr_uses_io_prelude(&c.value),
+        _ => false,
+    }
+}
+fn ty_mentions_buf(t: &Type) -> bool {
+    match t {
+        Type::Named(name, args) => {
+            name == "BufReader"
+                || name == "BufWriter"
+                || args.iter().any(ty_mentions_buf)
+        }
+        Type::Ref { inner, .. }
+        | Type::RawPtr { inner, .. }
+        | Type::Array { inner, .. }
+        | Type::Slice(inner) => ty_mentions_buf(inner),
+        Type::Tuple(tys) => tys.iter().any(ty_mentions_buf),
+        _ => false,
+    }
+}
+fn stmts_use_io_prelude(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|st| match st {
+        Stmt::Let { ty, value, .. } => {
+            ty.as_ref().is_some_and(ty_mentions_buf)
+                || value.as_ref().is_some_and(expr_uses_io_prelude)
+        }
+        Stmt::LetTuple { value, .. } => expr_uses_io_prelude(value),
+        Stmt::Return(v, _) => v.as_ref().is_some_and(expr_uses_io_prelude),
+        Stmt::Expr(e, _, _) => expr_uses_io_prelude(e),
+        Stmt::Assign { target, value, .. } => {
+            expr_uses_io_prelude(target) || expr_uses_io_prelude(value)
+        }
+        Stmt::Break | Stmt::Continue => false,
+    })
+}
+fn expr_uses_io_prelude(e: &Expr) -> bool {
+    match e {
+        Expr::Ident(name) => {
+            name.starts_with("__ferra_buf_") || name == "__ferra_io_read_all"
+        }
+        Expr::Call { callee, args } => {
+            if let Expr::Field { name, .. } = callee.as_ref() {
+                if matches!(
+                    name.as_str(),
+                    "read_line" | "read_bytes" | "write_line" | "flush"
+                ) {
+                    return true;
+                }
+            }
+            expr_uses_io_prelude(callee)
+                || args.iter().any(expr_uses_io_prelude)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_uses_io_prelude(left) || expr_uses_io_prelude(right)
+        }
+        Expr::Unary { expr, .. } => expr_uses_io_prelude(expr),
+        Expr::Cast { expr, ty } => {
+            ty_mentions_buf(ty) || expr_uses_io_prelude(expr)
+        }
+        Expr::Try(expr) | Expr::Await(expr) => expr_uses_io_prelude(expr),
+        Expr::Index { base, index } => {
+            expr_uses_io_prelude(base) || expr_uses_io_prelude(index)
+        }
+        Expr::Struct { name, fields } => {
+            name == "BufReader"
+                || name == "BufWriter"
+                || fields.iter().any(|(_, fe)| expr_uses_io_prelude(fe))
+        }
+        Expr::Field { base, .. } => expr_uses_io_prelude(base),
+        Expr::If { cond, then_branch, else_branch } => {
+            expr_uses_io_prelude(cond)
+                || stmts_use_io_prelude(then_branch)
+                || else_branch.as_ref().is_some_and(|eb| expr_uses_io_prelude(eb))
+        }
+        Expr::Block(stmts) | Expr::UnsafeBlock(stmts) | Expr::Loop(stmts) => {
+            stmts_use_io_prelude(stmts)
+        }
+        Expr::While { cond, body } => {
+            expr_uses_io_prelude(cond) || stmts_use_io_prelude(body)
+        }
+        Expr::For { iter, body, .. } => {
+            expr_uses_io_prelude(iter) || stmts_use_io_prelude(body)
+        }
+        Expr::Match { scrutinee, arms } => {
+            expr_uses_io_prelude(scrutinee)
+                || arms.iter().any(|a| expr_uses_io_prelude(&a.body))
+        }
+        Expr::Array(elems) | Expr::Tuple(elems) => {
+            elems.iter().any(expr_uses_io_prelude)
+        }
+        Expr::RawAddr { place, .. } => expr_uses_io_prelude(place),
+        Expr::Asm { operands, .. } => operands.iter().any(|op| match op {
+            AsmOperand::In { expr, .. } => expr_uses_io_prelude(expr),
+            AsmOperand::Out { place, .. } | AsmOperand::InOut { place, .. } => {
+                expr_uses_io_prelude(place)
+            }
+            AsmOperand::Const(e) => expr_uses_io_prelude(e),
+        }),
+        Expr::Range { start, end, .. } => {
+            expr_uses_io_prelude(start) || expr_uses_io_prelude(end)
+        }
+        Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Char(_)
+        | Expr::Bool(_) => false,
     }
 }

@@ -1,0 +1,1 @@
+fn main() { println!("{}", smtp::build_message("a@x", "b@y", "Hi", "body")); }

@@ -1,0 +1,152 @@
+// pg-demo — exercises the pg protocol builders without a
+// live database, and (with arguments) runs a real query.
+//
+//   pg-demo
+//       Print the startup / simple-query / extended-protocol
+//       message sizes and an MD5 auth response for fixed
+//       inputs. Needs no server.
+//   pg-demo <host> <port> <user> <password> <database> [sql]
+//       Connect, authenticate, and run `sql` through the
+//       extended protocol (query_params) with one int
+//       parameter, $1 = 42 — so write it as e.g.
+//       "select $1::int8 + 1 as n". PostgreSQL rejects
+//       unused parameters in Parse, so the default SQL
+//       uses $1.
+
+fn print_result(result: &pg::ResultSet) {
+    let cols = pg::result_cols(result);
+    let mut header = String::from("");
+    let mut c = 0;
+    while c < cols {
+        if c > 0 {
+            header += " | ";
+        }
+        header = header + pg::col_name(result, c);
+        header += " (";
+        header = header + pg::type_name(pg::col_type_oid(result, c));
+        header += ")";
+        c += 1;
+    }
+    println!("{}", header);
+    let mut r = 0;
+    while r < pg::result_rows(result) {
+        let mut line = String::from("");
+        let mut col = 0;
+        while col < cols {
+            if col > 0 {
+                line += " | ";
+            }
+            if pg::is_null(result, r, col) {
+                line += "NULL";
+            } else {
+                line = line + pg::get_text(result, r, col);
+            }
+            col += 1;
+        }
+        println!("{}", line);
+        r += 1;
+    }
+    println!("tag: {} ({} rows)", result.command_tag, pg::result_rows(result));
+}
+
+fn offline_demo() {
+    let cfg = pg::new_config("127.0.0.1", 5432, "alice", "secret", "app");
+    let startup = pg::build_startup(&cfg);
+    println!("startup message: {} bytes", startup.len());
+    let query = pg::build_simple_query("select 1");
+    println!("simple query message: {} bytes", query.len());
+    let mut params = pg::new_params();
+    pg::params_push_int(&mut params, 42i64);
+    pg::params_push_text(&mut params, "hello");
+    pg::params_push_null(&mut params);
+    let parse = pg::build_parse("select $1, $2, $3", &params);
+    let bind = pg::build_bind(&params);
+    println!("extended parse message: {} bytes", parse.len());
+    println!("extended bind message: {} bytes", bind.len());
+    let mut salt: Vec<u8> = Vec::new();
+    salt.push(1);
+    salt.push(2);
+    salt.push(3);
+    salt.push(4);
+    match pg::md5_password_response("alice", "secret", &salt) {
+        Ok(response) => println!("md5 auth response: {}", response),
+        Err(e) => println!("md5 auth failed: {}", e),
+    }
+    println!("scram client-first: {}", pg::scram_client_first("demo-nonce"));
+    println!("usage: pg-demo <host> <port> <user> <password> <database> [sql-with-$1]");
+}
+
+fn live_demo(args: Vec<String>) -> i32 {
+    let host = args[1].clone();
+    let port = match pg::parse_int(&args[2].clone()) {
+        Ok(v) => v as i32,
+        Err(_) => {
+            eprintln!("bad port: {}", args[2]);
+            return 2;
+        },
+    };
+    let mut cfg = pg::new_config(&host, port, &args[3].clone(), &args[4].clone(), &args[5].clone());
+    cfg.timeout_ms = 10000;
+    let sql = if args.len() > 6 {
+        args[6].clone()
+    } else {
+        String::from(
+            "select $1::int8 + 1 as n, 'hello' as greeting, true as ok, null::text as missing",
+        )
+    };
+    let addrs = match pg::resolve_addresses(&cfg) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("resolve failed: {}", e);
+            return 1;
+        },
+    };
+    let mut stream = match std::net::TcpStream::connect(&addrs[0].clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("connect failed: {}", e);
+            return 1;
+        },
+    };
+    let mut client = pg::new_client(stream);
+    let mut err = pg::empty_error();
+    match pg::startup(&mut client, &cfg, &mut err) {
+        Ok(()) => {},
+        Err(e) => {
+            eprintln!("startup failed: {}", e);
+            return 1;
+        },
+    }
+    println!(
+        "connected: server_version={} backend_pid={} txn={}",
+        pg::server_param(&client, "server_version"),
+        client.backend_pid,
+        client.txn_status,
+    );
+    let mut params = pg::new_params();
+    pg::params_push_int(&mut params, 42i64);
+    let mut result = pg::empty_result();
+    let status = match pg::query_params(&mut client, &sql, &params, &mut result, &mut err) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("query failed: {}", e);
+            1
+        },
+    };
+    if status != 0 {
+        pg::close(&mut client);
+        return 1;
+    }
+    print_result(&result);
+    pg::close(&mut client);
+    return 0;
+}
+
+fn main() -> i32 {
+    let args = std::env::args();
+    if args.len() < 6 {
+        offline_demo();
+        return 0;
+    }
+    return live_demo(args);
+}

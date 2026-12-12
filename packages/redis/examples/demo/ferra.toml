@@ -1,0 +1,11 @@
+[package]
+name = "redis-demo"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+redis = { path = "../.." }
+
+[[bin]]
+name = "demo"
+path = "src/main.fer"

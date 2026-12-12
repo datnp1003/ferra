@@ -1,0 +1,757 @@
+// encoding — byte encodings in pure Ferra: base64 (standard and
+// URL-safe, RFC 4648), hexadecimal, and URL percent-encoding
+// (RFC 3986) plus the `application/x-www-form-urlencoded`
+// variant.
+//
+// The API is byte-oriented: encoders take `&[u8]` and return a
+// `String` (encoding bytes cannot fail, so there is no `Result`
+// to unwrap); decoders take `&str` and return
+// `Result<Vec<u8>, String>` with a message naming the problem
+// (and, where useful, the byte offset). Decoded bytes are not
+// validated as UTF-8 — pass them through `String::from_utf8`
+// when text is expected.
+//
+// Strictness policy (deliberately stricter than many decoders):
+// - base64/base64url: whitespace and line breaks are rejected
+//   (no MIME tolerance), the other alphabet's characters are
+//   rejected, padding must be canonical when present (`xx==` or
+//   `xxx=` in the final group only, total length a multiple of
+//   4), unpadded input is also accepted (length % 4 must not be
+//   1), and non-canonical trailing bits are rejected (the unused
+//   low bits of the last character must be zero, so `Zh==` is
+//   an error even though it would decode to the same byte as
+//   `Zg==`).
+// - hex: odd length and any non-hex character (including a
+//   `0x` prefix, spaces, and separators) are rejected; upper-
+//   and lowercase digits are both accepted.
+// - percent/form: a `%` must be followed by exactly two hex
+//   digits (either case); truncated or non-hex escapes are
+//   rejected. Other bytes pass through unchanged.
+//
+// String indexing in Ferra is byte-wise and `push` appends the
+// low byte, which is exactly what these codecs need: multi-byte
+// UTF-8 sequences are handled byte for byte.
+
+// ---------- shared helpers ----------
+
+// One hex digit's value (0..16), or -1 for a non-hex character.
+// Both cases are accepted.
+fn hex_value(c: char) -> i32 {
+    if c >= '0' && c <= '9' {
+        return (c as i32) - 48;
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c as i32) - 87;
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c as i32) - 55;
+    }
+    return -1;
+}
+
+// One hex digit character for a value 0..16.
+fn hex_digit(d: i32, upper: bool) -> char {
+    if d < 10 {
+        return (48 + d) as char;
+    }
+    if upper {
+        return (65 + (d - 10)) as char;
+    }
+    return (97 + (d - 10)) as char;
+}
+
+// ---------- base64 (RFC 4648) ----------
+
+const B64_STD: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+const B64_URL: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+// One base64 character's value (0..64), or -1 when the character
+// is not in the selected alphabet. `=` is never a value here;
+// padding is handled by the caller.
+fn b64_value(c: char, url_safe: bool) -> i32 {
+    if c >= 'A' && c <= 'Z' {
+        return (c as i32) - 65;
+    }
+    if c >= 'a' && c <= 'z' {
+        return (c as i32) - 97 + 26;
+    }
+    if c >= '0' && c <= '9' {
+        return (c as i32) - 48 + 52;
+    }
+    if url_safe {
+        if c == '-' {
+            return 62;
+        }
+        if c == '_' {
+            return 63;
+        }
+    } else {
+        if c == '+' {
+            return 62;
+        }
+        if c == '/' {
+            return 63;
+        }
+    }
+    return -1;
+}
+
+fn b64_encode_impl(bytes: &[u8], url_safe: bool, padded: bool) -> String {
+    let alphabet: &str = if url_safe {
+        B64_URL
+    } else {
+        B64_STD
+    };
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i] as i32;
+        let b1: i32 = if i + 1 < bytes.len() {
+            bytes[i + 1] as i32
+        } else {
+            0
+        };
+        let b2: i32 = if i + 2 < bytes.len() {
+            bytes[i + 2] as i32
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(alphabet[(n >> 18) & 63]);
+        out.push(alphabet[(n >> 12) & 63]);
+        if i + 1 < bytes.len() {
+            out.push(alphabet[(n >> 6) & 63]);
+        } else if padded {
+            out.push('=');
+        }
+        if i + 2 < bytes.len() {
+            out.push(alphabet[n & 63]);
+        } else if padded {
+            out.push('=');
+        }
+        i = i + 3;
+    }
+    return out;
+}
+
+fn b64_decode_impl(s: &str, url_safe: bool) -> Result<Vec<u8>, String> {
+    let kind: &str = if url_safe {
+        "invalid base64url"
+    } else {
+        "invalid base64"
+    };
+    let n = s.len();
+    if n == 0 {
+        let empty: Vec<u8> = Vec::new();
+        return Ok(empty);
+    }
+    // Count trailing padding. More than two `=` can never be
+    // canonical; padding anywhere else is caught below as an
+    // invalid character (it is in neither alphabet).
+    let mut pad = 0;
+    while pad < n && s[n - 1 - pad] == '=' {
+        pad = pad + 1;
+    }
+    if pad > 2 {
+        return Err(format!("{}: too much padding", kind));
+    }
+    let data_len = n - pad;
+    if pad > 0 {
+        // Padded form: total length a multiple of 4, and the
+        // final group is `xx==` (pad 2) or `xxx=` (pad 1).
+        if n % 4 != 0 {
+            return Err(format!("{}: padded length is not a multiple of 4", kind));
+        }
+        if pad == 2 && data_len % 4 != 2 {
+            return Err(format!("{}: incorrect padding", kind));
+        }
+        if pad == 1 && data_len % 4 != 3 {
+            return Err(format!("{}: incorrect padding", kind));
+        }
+    } else if n % 4 == 1 {
+        // Unpadded form: a lone trailing character cannot encode
+        // a whole byte.
+        return Err(format!("{}: invalid length", kind));
+    }
+    // Validate every data character and collect its value.
+    let mut vals: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < data_len {
+        let v = b64_value(s[i], url_safe);
+        if v < 0 {
+            return Err(format!("{}: invalid character at byte {}", kind, i));
+        }
+        vals.push(v);
+        i = i + 1;
+    }
+    // Canonical form: the unused low bits of the final character
+    // must be zero (`Zh==` and `Zm9=` are rejected).
+    let rem = data_len % 4;
+    if rem == 2 && (vals[data_len - 1] & 15) != 0 {
+        return Err(format!("{}: non-canonical trailing bits", kind));
+    }
+    if rem == 3 && (vals[data_len - 1] & 3) != 0 {
+        return Err(format!("{}: non-canonical trailing bits", kind));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut j = 0;
+    while j + 4 <= data_len {
+        let v = (vals[j] << 18) | (vals[j + 1] << 12) | (vals[j + 2] << 6) | vals[j + 3];
+        out.push(((v >> 16) & 255) as u8);
+        out.push(((v >> 8) & 255) as u8);
+        out.push((v & 255) as u8);
+        j = j + 4;
+    }
+    if rem == 2 {
+        let v = (vals[j] << 6) | vals[j + 1];
+        out.push(((v >> 4) & 255) as u8);
+    } else if rem == 3 {
+        let v = (vals[j] << 12) | (vals[j + 1] << 6) | vals[j + 2];
+        out.push(((v >> 10) & 255) as u8);
+        out.push(((v >> 2) & 255) as u8);
+    }
+    return Ok(out);
+}
+
+// Standard base64 (RFC 4648 §4, `+` and `/`) with canonical
+// `=` padding. Empty input encodes to the empty string.
+pub fn base64_encode(bytes: &[u8]) -> String {
+    return b64_encode_impl(bytes, false, true);
+}
+
+// Standard base64 without padding.
+pub fn base64_encode_unpadded(bytes: &[u8]) -> String {
+    return b64_encode_impl(bytes, false, false);
+}
+
+// Decode standard base64. Both the padded form produced by
+// `base64_encode` and the unpadded form are accepted; anything
+// else (whitespace, URL-safe characters, misplaced or excess
+// padding, a length % 4 of 1, non-canonical trailing bits) is
+// an `Err`.
+pub fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
+    return b64_decode_impl(s, false);
+}
+
+// URL-safe base64 (RFC 4648 §5, `-` and `_`) without padding —
+// the form used by JWTs and most URL tokens.
+pub fn base64url_encode(bytes: &[u8]) -> String {
+    return b64_encode_impl(bytes, true, false);
+}
+
+// URL-safe base64 with canonical `=` padding.
+pub fn base64url_encode_padded(bytes: &[u8]) -> String {
+    return b64_encode_impl(bytes, true, true);
+}
+
+// Decode URL-safe base64. Both padded and unpadded forms are
+// accepted, with the same strictness as `base64_decode`;
+// standard-alphabet `+` and `/` are rejected.
+pub fn base64url_decode(s: &str) -> Result<Vec<u8>, String> {
+    return b64_decode_impl(s, true);
+}
+
+// ---------- hexadecimal ----------
+
+fn hex_encode_impl(bytes: &[u8], upper: bool) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i] as i32;
+        out.push(hex_digit(b / 16, upper));
+        out.push(hex_digit(b % 16, upper));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Lowercase hex, two digits per byte, no prefix or separators.
+pub fn hex_encode(bytes: &[u8]) -> String {
+    return hex_encode_impl(bytes, false);
+}
+
+// Uppercase hex, two digits per byte, no prefix or separators.
+pub fn hex_encode_upper(bytes: &[u8]) -> String {
+    return hex_encode_impl(bytes, true);
+}
+
+// Decode hex. Upper- and lowercase digits are both accepted
+// (mixed case included); odd length, a `0x` prefix, spaces,
+// separators, and any other non-hex character are an `Err`.
+// Empty input decodes to empty bytes.
+pub fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 {
+        return Err(String::from("invalid hex: odd length"));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let hi = hex_value(s[i]);
+        if hi < 0 {
+            return Err(format!("invalid hex: invalid character at byte {}", i));
+        }
+        let lo = hex_value(s[i + 1]);
+        if lo < 0 {
+            return Err(
+                format!(
+                    "invalid hex: invalid character at byte {}",
+                    i + 1,
+                ),
+            );
+        }
+        out.push((hi * 16 + lo) as u8);
+        i = i + 2;
+    }
+    return Ok(out);
+}
+
+// ---------- percent-encoding (RFC 3986) and form encoding ----------
+
+// RFC 3986 unreserved characters: the only bytes
+// `percent_encode` leaves as-is.
+fn is_unreserved(b: i32) -> bool {
+    if b >= 65 && b <= 90 {
+        return true;
+    }
+    if b >= 97 && b <= 122 {
+        return true;
+    }
+    if b >= 48 && b <= 57 {
+        return true;
+    }
+    return b == 45 || b == 46 || b == 95 || b == 126;
+}
+
+// Bytes `form_encode` leaves as-is: alphanumerics plus `*`,
+// `-`, `.`, `_` (the HTML form urlencoded set). Note this
+// differs from RFC 3986: `~` is escaped and `*` is not.
+fn is_form_safe(b: i32) -> bool {
+    if b >= 65 && b <= 90 {
+        return true;
+    }
+    if b >= 97 && b <= 122 {
+        return true;
+    }
+    if b >= 48 && b <= 57 {
+        return true;
+    }
+    return b == 42 || b == 45 || b == 46 || b == 95;
+}
+
+fn percent_encode_impl(bytes: &[u8], form: bool) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i] as i32;
+        let safe: bool = if form {
+            is_form_safe(b)
+        } else {
+            is_unreserved(b)
+        };
+        if safe {
+            out.push(b as char);
+        } else if form && b == 32 {
+            out.push('+');
+        } else {
+            out.push('%');
+            out.push(hex_digit(b / 16, true));
+            out.push(hex_digit(b % 16, true));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn percent_decode_impl(s: &str, form: bool) -> Result<Vec<u8>, String> {
+    let kind: &str = if form {
+        "invalid form encoding"
+    } else {
+        "invalid percent-encoding"
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == '%' {
+            if i + 2 >= s.len() {
+                return Err(format!("{}: truncated escape at byte {}", kind, i));
+            }
+            let hi = hex_value(s[i + 1]);
+            let lo = hex_value(s[i + 2]);
+            if hi < 0 || lo < 0 {
+                return Err(format!("{}: invalid escape at byte {}", kind, i));
+            }
+            out.push((hi * 16 + lo) as u8);
+            i = i + 3;
+        } else if form && c == '+' {
+            out.push(32 as u8);
+            i = i + 1;
+        } else {
+            // Raw bytes pass through unchanged (including `+`
+            // in the non-form variant, where it is a literal
+            // plus, and any UTF-8 bytes).
+            out.push((c as i32) as u8);
+            i = i + 1;
+        }
+    }
+    return Ok(out);
+}
+
+// Percent-encode bytes for a URI component (RFC 3986): the
+// unreserved set `A-Z a-z 0-9 - . _ ~` passes through, every
+// other byte becomes `%XX` with uppercase hex. A space is
+// `%20`, never `+`.
+pub fn percent_encode(bytes: &[u8]) -> String {
+    return percent_encode_impl(bytes, false);
+}
+
+// Decode percent-encoding. `%XX` escapes (either hex case)
+// become bytes; every other byte passes through unchanged, so
+// `+` decodes to a literal plus, not a space. A `%` not
+// followed by exactly two hex digits is an `Err`.
+pub fn percent_decode(s: &str) -> Result<Vec<u8>, String> {
+    return percent_decode_impl(s, false);
+}
+
+// Encode as `application/x-www-form-urlencoded` (HTML form
+// data): alphanumerics and `* - . _` pass through, a space
+// becomes `+`, and every other byte becomes `%XX` (uppercase
+// hex) — including `~`, which RFC 3986 leaves alone.
+pub fn form_encode(bytes: &[u8]) -> String {
+    return percent_encode_impl(bytes, true);
+}
+
+// Decode `application/x-www-form-urlencoded` data: `+` becomes
+// a space, `%XX` escapes become bytes, other bytes pass
+// through. A `%` not followed by exactly two hex digits is
+// an `Err`.
+pub fn form_decode(s: &str) -> Result<Vec<u8>, String> {
+    return percent_decode_impl(s, true);
+}
+
+// ---------- tests ----------
+
+// Test helpers are ordinary private functions (Ferra has no
+// `#[cfg(test)]` yet), so they are compiled into normal builds
+// too; they are not part of the public API.
+
+fn test_bytes(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        out.push((s[i] as i32) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn test_all_bytes() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 256 {
+        out.push(i as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn test_unwrap(r: Result<Vec<u8>, String>) -> Vec<u8> {
+    match r {
+        Ok(v) => v,
+        Err(e) => panic!("unexpected decode error: {}", e),
+    }
+}
+
+fn test_is_err(r: Result<Vec<u8>, String>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn test_assert_bytes(actual: &[u8], expected: &[u8]) {
+    assert_eq!(hex_encode(actual), hex_encode(expected));
+}
+
+#[test]
+fn base64_rfc4648_vectors() {
+    // RFC 4648 §10 test vectors, padded encode + both decodes.
+    assert_eq!(base64_encode(&test_bytes("")), "");
+    assert_eq!(base64_encode(&test_bytes("f")), "Zg==");
+    assert_eq!(base64_encode(&test_bytes("fo")), "Zm8=");
+    assert_eq!(base64_encode(&test_bytes("foo")), "Zm9v");
+    assert_eq!(base64_encode(&test_bytes("foob")), "Zm9vYg==");
+    assert_eq!(base64_encode(&test_bytes("fooba")), "Zm9vYmE=");
+    assert_eq!(base64_encode(&test_bytes("foobar")), "Zm9vYmFy");
+    assert_eq!(base64_encode_unpadded(&test_bytes("f")), "Zg");
+    assert_eq!(base64_encode_unpadded(&test_bytes("fo")), "Zm8");
+    assert_eq!(base64_encode_unpadded(&test_bytes("fooba")), "Zm9vYmE");
+    test_assert_bytes(&test_unwrap(base64_decode("")), &test_bytes(""));
+    test_assert_bytes(&test_unwrap(base64_decode("Zg==")), &test_bytes("f"));
+    test_assert_bytes(&test_unwrap(base64_decode("Zg")), &test_bytes("f"));
+    test_assert_bytes(&test_unwrap(base64_decode("Zm8=")), &test_bytes("fo"));
+    test_assert_bytes(&test_unwrap(base64_decode("Zm8")), &test_bytes("fo"));
+    test_assert_bytes(&test_unwrap(base64_decode("Zm9v")), &test_bytes("foo"));
+    test_assert_bytes(&test_unwrap(base64_decode("Zm9vYg==")), &test_bytes("foob"));
+    test_assert_bytes(&test_unwrap(base64_decode("Zm9vYg")), &test_bytes("foob"));
+    test_assert_bytes(&test_unwrap(base64_decode("Zm9vYmE=")), &test_bytes("fooba"));
+    test_assert_bytes(&test_unwrap(base64_decode("Zm9vYmFy")), &test_bytes("foobar"));
+}
+
+#[test]
+fn base64url_alphabet() {
+    // 0xFB 0xFF exercises values 62 and 63, where the alphabets
+    // differ: standard `+/8=`, URL-safe `-_8`.
+    let mut data: Vec<u8> = Vec::new();
+    data.push(251 as u8);
+    data.push(255 as u8);
+    assert_eq!(base64_encode(&data), "+/8=");
+    assert_eq!(base64_encode_unpadded(&data), "+/8");
+    assert_eq!(base64url_encode(&data), "-_8");
+    assert_eq!(base64url_encode_padded(&data), "-_8=");
+    test_assert_bytes(&test_unwrap(base64url_decode("-_8")), &data);
+    test_assert_bytes(&test_unwrap(base64url_decode("-_8=")), &data);
+    test_assert_bytes(&test_unwrap(base64_decode("+/8=")), &data);
+    // Each decoder rejects the other alphabet's characters.
+    assert!(test_is_err(base64_decode("-_8")));
+    assert!(test_is_err(base64_decode("-_8=")));
+    assert!(test_is_err(base64url_decode("+/8")));
+    assert!(test_is_err(base64url_decode("+/8=")));
+    // The RFC 4648 vectors use only shared characters, so they
+    // agree in both alphabets.
+    assert_eq!(base64url_encode(&test_bytes("foobar")), "Zm9vYmFy");
+    assert_eq!(base64url_encode_padded(&test_bytes("f")), "Zg==");
+    test_assert_bytes(&test_unwrap(base64url_decode("Zm9vYmFy")), &test_bytes("foobar"));
+}
+
+#[test]
+fn base64_round_trip_all_bytes() {
+    let data = test_all_bytes();
+    test_assert_bytes(&test_unwrap(base64_decode(&base64_encode(&data))), &data);
+    test_assert_bytes(
+        &test_unwrap(base64_decode(&base64_encode_unpadded(&data))),
+        &data,
+    );
+    test_assert_bytes(&test_unwrap(base64url_decode(&base64url_encode(&data))), &data);
+    test_assert_bytes(
+        &test_unwrap(base64url_decode(&base64url_encode_padded(&data))),
+        &data,
+    );
+    // Every length 0..64 round-trips too (covers all remainders).
+    let mut n = 0;
+    while n <= 64 {
+        let mut part: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            part.push(((i * 37 + 11) % 256) as u8);
+            i = i + 1;
+        }
+        test_assert_bytes(&test_unwrap(base64_decode(&base64_encode(&part))), &part);
+        test_assert_bytes(
+            &test_unwrap(base64url_decode(&base64url_encode(&part))),
+            &part,
+        );
+        n = n + 1;
+    }
+}
+
+#[test]
+fn base64_invalid_inputs() {
+    assert!(test_is_err(base64_decode("Z")));
+    assert!(test_is_err(base64_decode("Zm9vY")));
+    assert!(test_is_err(base64_decode("=")));
+    assert!(test_is_err(base64_decode("==")));
+    assert!(test_is_err(base64_decode("====")));
+    assert!(test_is_err(base64_decode("Z===")));
+    assert!(test_is_err(base64_decode("Zg===")));
+    assert!(test_is_err(base64_decode("Zg=")));
+    assert!(test_is_err(base64_decode("Zm8==")));
+    assert!(test_is_err(base64_decode("Zm9v=")));
+    assert!(test_is_err(base64_decode("Zg==Zg==")));
+    assert!(test_is_err(base64_decode("AB=C")));
+    assert!(test_is_err(base64_decode("Z g==")));
+    assert!(test_is_err(base64_decode("Zg==\n")));
+    assert!(test_is_err(base64_decode(" Zg==")));
+    assert!(test_is_err(base64_decode("####")));
+    assert!(test_is_err(base64_decode("Zm9v!")));
+    // Non-canonical trailing bits.
+    assert!(test_is_err(base64_decode("Zh==")));
+    assert!(test_is_err(base64_decode("Zh")));
+    assert!(test_is_err(base64_decode("Zm9=")));
+    assert!(test_is_err(base64_decode("Zm9")));
+    assert!(test_is_err(base64url_decode("Zh==")));
+    assert!(test_is_err(base64url_decode("Zm9")));
+    assert!(test_is_err(base64url_decode("-_9")));
+}
+
+#[test]
+fn hex_vectors_and_case() {
+    let mut data: Vec<u8> = Vec::new();
+    data.push(0 as u8);
+    data.push(15 as u8);
+    data.push(16 as u8);
+    data.push(255 as u8);
+    assert_eq!(hex_encode(&data), "000f10ff");
+    assert_eq!(hex_encode_upper(&data), "000F10FF");
+    assert_eq!(hex_encode(&test_bytes("")), "");
+    test_assert_bytes(&test_unwrap(hex_decode("")), &test_bytes(""));
+    test_assert_bytes(&test_unwrap(hex_decode("000f10ff")), &data);
+    test_assert_bytes(&test_unwrap(hex_decode("000F10FF")), &data);
+    test_assert_bytes(&test_unwrap(hex_decode("000F10fF")), &data);
+    let dead = test_unwrap(hex_decode("deadBEEF"));
+    assert_eq!(hex_encode(&dead), "deadbeef");
+    assert_eq!(hex_encode_upper(&dead), "DEADBEEF");
+}
+
+#[test]
+fn hex_round_trip_all_bytes() {
+    let data = test_all_bytes();
+    assert_eq!(hex_encode(&data).len(), 512);
+    test_assert_bytes(&test_unwrap(hex_decode(&hex_encode(&data))), &data);
+    test_assert_bytes(&test_unwrap(hex_decode(&hex_encode_upper(&data))), &data);
+}
+
+#[test]
+fn hex_invalid_inputs() {
+    assert!(test_is_err(hex_decode("0")));
+    assert!(test_is_err(hex_decode("abc")));
+    assert!(test_is_err(hex_decode("zz")));
+    assert!(test_is_err(hex_decode("0g")));
+    assert!(test_is_err(hex_decode("g0")));
+    assert!(test_is_err(hex_decode("0x12")));
+    assert!(test_is_err(hex_decode("12 3")));
+    assert!(test_is_err(hex_decode(" 12")));
+    assert!(test_is_err(hex_decode("12\n")));
+    assert!(test_is_err(hex_decode("12:34")));
+}
+
+#[test]
+fn percent_encode_vectors() {
+    assert_eq!(percent_encode(&test_bytes("")), "");
+    assert_eq!(
+        percent_encode(&test_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZ")),
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    );
+    assert_eq!(
+        percent_encode(&test_bytes("abcdefghijklmnopqrstuvwxyz0123456789")),
+        "abcdefghijklmnopqrstuvwxyz0123456789",
+    );
+    assert_eq!(percent_encode(&test_bytes("-._~")), "-._~");
+    assert_eq!(percent_encode(&test_bytes(" ")), "%20");
+    assert_eq!(percent_encode(&test_bytes("+")), "%2B");
+    assert_eq!(percent_encode(&test_bytes("%")), "%25");
+    assert_eq!(
+        percent_encode(&test_bytes("/?#[]@!$&'()*+,;=:")),
+        "%2F%3F%23%5B%5D%40%21%24%26%27%28%29%2A%2B%2C%3B%3D%3A",
+    );
+    let mut data: Vec<u8> = Vec::new();
+    data.push(0 as u8);
+    data.push(255 as u8);
+    data.push(195 as u8);
+    data.push(169 as u8);
+    assert_eq!(percent_encode(&data), "%00%FF%C3%A9");
+}
+
+#[test]
+fn percent_decode_vectors() {
+    test_assert_bytes(&test_unwrap(percent_decode("")), &test_bytes(""));
+    test_assert_bytes(&test_unwrap(percent_decode("%41%42")), &test_bytes("AB"));
+    test_assert_bytes(&test_unwrap(percent_decode("%2f%2F")), &test_bytes("//"));
+    test_assert_bytes(&test_unwrap(percent_decode("a%20b")), &test_bytes("a b"));
+    // `+` is a literal plus here, not a space.
+    test_assert_bytes(&test_unwrap(percent_decode("a+b")), &test_bytes("a+b"));
+    test_assert_bytes(&test_unwrap(percent_decode("%2B")), &test_bytes("+"));
+    test_assert_bytes(&test_unwrap(percent_decode("%00%ff")), &test_unwrap(hex_decode("00ff")));
+    test_assert_bytes(
+        &test_unwrap(percent_decode("caf%C3%A9")),
+        &test_unwrap(hex_decode("636166c3a9")),
+    );
+    // Raw bytes pass through unchanged.
+    test_assert_bytes(&test_unwrap(percent_decode("plain-._~")), &test_bytes("plain-._~"));
+}
+
+#[test]
+fn percent_round_trip_all_bytes() {
+    let data = test_all_bytes();
+    test_assert_bytes(&test_unwrap(percent_decode(&percent_encode(&data))), &data);
+    test_assert_bytes(&test_unwrap(form_decode(&form_encode(&data))), &data);
+}
+
+#[test]
+fn percent_invalid_inputs() {
+    assert!(test_is_err(percent_decode("%")));
+    assert!(test_is_err(percent_decode("%1")));
+    assert!(test_is_err(percent_decode("a%2")));
+    assert!(test_is_err(percent_decode("100%")));
+    assert!(test_is_err(percent_decode("%zz")));
+    assert!(test_is_err(percent_decode("%1z")));
+    assert!(test_is_err(percent_decode("%z1")));
+    assert!(test_is_err(percent_decode("%%41")));
+    assert!(test_is_err(form_decode("%")));
+    assert!(test_is_err(form_decode("%xy")));
+}
+
+#[test]
+fn form_encode_decode_vectors() {
+    assert_eq!(form_encode(&test_bytes("")), "");
+    assert_eq!(form_encode(&test_bytes("a b")), "a+b");
+    assert_eq!(form_encode(&test_bytes("a+b")), "a%2Bb");
+    assert_eq!(form_encode(&test_bytes("*-._")), "*-._");
+    assert_eq!(form_encode(&test_bytes("~")), "%7E");
+    assert_eq!(form_encode(&test_bytes("hello, ferra!")), "hello%2C+ferra%21");
+    test_assert_bytes(&test_unwrap(form_decode("")), &test_bytes(""));
+    test_assert_bytes(&test_unwrap(form_decode("a+b")), &test_bytes("a b"));
+    test_assert_bytes(&test_unwrap(form_decode("a%20b")), &test_bytes("a b"));
+    test_assert_bytes(&test_unwrap(form_decode("a%2Bb")), &test_bytes("a+b"));
+    test_assert_bytes(
+        &test_unwrap(form_decode("hello%2C+ferra%21")),
+        &test_bytes("hello, ferra!"),
+    );
+}
+
+#[test]
+fn empty_inputs() {
+    let empty: Vec<u8> = Vec::new();
+    assert_eq!(base64_encode(&empty), "");
+    assert_eq!(base64_encode_unpadded(&empty), "");
+    assert_eq!(base64url_encode(&empty), "");
+    assert_eq!(base64url_encode_padded(&empty), "");
+    assert_eq!(hex_encode(&empty), "");
+    assert_eq!(hex_encode_upper(&empty), "");
+    assert_eq!(percent_encode(&empty), "");
+    assert_eq!(form_encode(&empty), "");
+    assert_eq!(test_unwrap(base64_decode("")).len(), 0);
+    assert_eq!(test_unwrap(base64url_decode("")).len(), 0);
+    assert_eq!(test_unwrap(hex_decode("")).len(), 0);
+    assert_eq!(test_unwrap(percent_decode("")).len(), 0);
+    assert_eq!(test_unwrap(form_decode("")).len(), 0);
+}
+
+#[test]
+fn error_messages_are_clear() {
+    match base64_decode("Z") {
+        Ok(_) => panic!("expected an error"),
+        Err(e) => assert!(e.find("invalid base64") >= 0 && e.find("length") >= 0),
+    }
+    match base64_decode("Zg===") {
+        Ok(_) => panic!("expected an error"),
+        Err(e) => assert!(e.find("padding") >= 0),
+    }
+    match base64url_decode("+/8=") {
+        Ok(_) => panic!("expected an error"),
+        Err(e) => assert!(e.find("invalid base64url") >= 0),
+    }
+    match hex_decode("abc") {
+        Ok(_) => panic!("expected an error"),
+        Err(e) => assert!(e.find("invalid hex") >= 0 && e.find("odd") >= 0),
+    }
+    match percent_decode("a%2") {
+        Ok(_) => panic!("expected an error"),
+        Err(e) => assert!(e.find("percent-encoding") >= 0 && e.find("truncated") >= 0),
+    }
+    match form_decode("%zz") {
+        Ok(_) => panic!("expected an error"),
+        Err(e) => assert!(e.find("form encoding") >= 0 && e.find("invalid escape") >= 0),
+    }
+}

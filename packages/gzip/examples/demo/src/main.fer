@@ -1,0 +1,84 @@
+// gzip-demo — a small program using the `gzip` package.
+//
+// With no arguments it compresses a repetitive text, prints the
+// sizes, decompresses it back and verifies the round trip:
+//
+//     ferra run
+//
+// With arguments it works on files, which is also how the
+// package is interop-tested against the system `gzip`:
+//
+//     gzip-demo compress <input> <output.gz>
+//     gzip-demo decompress <input.gz> <output>
+
+fn run_file(mode: &str, input: &str, output: &str) -> Result<(), String> {
+    let data = std::fs::read_bytes(input)?;
+    if mode == "compress" {
+        let packed = gzip::compress(&data);
+        std::fs::write_bytes(output, &packed)?;
+        println!("compressed {} -> {} bytes", data.len(), packed.len());
+        return Ok(());
+    }
+    if mode == "decompress" {
+        let plain = gzip::decompress(&data)?;
+        std::fs::write_bytes(output, &plain)?;
+        println!("decompressed {} -> {} bytes", data.len(), plain.len());
+        return Ok(());
+    }
+    return Err(String::from("usage: gzip-demo [compress|decompress <input> <output>]"));
+}
+
+fn demo() {
+    let mut text = String::from("");
+    let mut i = 0;
+    while i < 200 {
+        text.push_str("Ferra gzip: pure Ferra DEFLATE, no dependencies. ");
+        i += 1;
+    }
+    let mut data: Vec<u8> = Vec::new();
+    i = 0;
+    while i < text.len() {
+        data.push(text[i] as u8);
+        i += 1;
+    }
+    let packed = gzip::compress(&data);
+    println!("original:   {} bytes", data.len());
+    println!("compressed: {} bytes", packed.len());
+    match gzip::decompress(&packed) {
+        Ok(plain) => {
+            let mut same = plain.len() == data.len();
+            let mut j = 0;
+            while same && j < data.len() {
+                if plain[j] != data[j] {
+                    same = false;
+                }
+                j += 1;
+            }
+            if same {
+                println!("round trip: ok ({} bytes restored)", plain.len());
+            } else {
+                println!("round trip: MISMATCH");
+            }
+        }
+        Err(e) => {
+            println!("round trip: error {}", e);
+        },
+    }
+}
+
+fn main() {
+    let args = std::env::args();
+    if args.len() == 1 {
+        demo();
+        return;
+    }
+    if args.len() != 4 {
+        println!("usage: gzip-demo [compress|decompress <input> <output>]");
+        return;
+    }
+    match run_file(&args[1], &args[2], &args[3]) {
+        Ok(()) => {} Err(e) => {
+            println!("error: {}", e);
+        },
+    }
+}

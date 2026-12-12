@@ -1,0 +1,1 @@
+fn main() { match uuid::new_v7() { Ok(s) => println!("{}", s), Err(e) => println!("err {}", e) } }

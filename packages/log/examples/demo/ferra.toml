@@ -1,0 +1,13 @@
+[package]
+name = "log-demo"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+log = { path = "../.." }
+
+# Explicit bin name: the default binary would be the normalized
+# package name (`log_demo`); the example is `target/demo`.
+[[bin]]
+name = "demo"
+path = "src/main.fer"

@@ -776,6 +776,9 @@ impl Arm64Emitter {
             (".Lferra_stdin_eof", b"end of input".as_slice()),
             (".Lferra_stdin_read_err", b"cannot read stdin".as_slice()),
             (".Lferra_stdin_size_err", b"input too large".as_slice()),
+            (".Lferra_io_read_err", b"cannot read fd".as_slice()),
+            (".Lferra_io_write_err", b"cannot write fd".as_slice()),
+            (".Lferra_io_close_err", b"cannot close fd".as_slice()),
             (".Lferra_net_invalid_addr", b"invalid address".as_slice()),
             (".Lferra_net_bind_err", b"cannot bind".as_slice()),
             (".Lferra_net_connect_err", b"cannot connect".as_slice()),
@@ -1698,6 +1701,36 @@ pub fn emit_arm64_program(prog: &IrProgram) -> Result<Arm64Output, String> {
     // v4.0: `Condvar` has no ARM64 helper yet (docs/design/V4.0.md
     // §6.4): the macOS `pthread_cond_*` runtime is x86-64-only in
     // this milestone.
+    // v4.6: `std::time` has no ARM64 helpers yet (consistent
+    // with the `unix_now` gate in main.rs).
+    if prog.fns.iter().any(|f| {
+        f.instrs.iter().any(|i| match i {
+            IrInstr::Call { name, .. } => {
+                name == "ferra_unix_now" || name == "ferra_clock_nanos"
+            }
+            _ => false,
+        })
+    }) {
+        return Err(
+            "arm64: std::time is not supported on macOS aarch64".to_string(),
+        );
+    }
+    // v4.7: std::io fd APIs and std::process have no ARM64
+    // helpers yet (consistent with the main.rs gates).
+    if prog.fns.iter().any(|f| {
+        f.instrs.iter().any(|i| match i {
+            IrInstr::Call { name, .. } => {
+                name.starts_with("ferra_io_")
+                    || name.starts_with("ferra_process_")
+            }
+            _ => false,
+        })
+    }) {
+        return Err(
+            "arm64: std::io fd APIs and std::process are not supported on macOS aarch64"
+                .to_string(),
+        );
+    }
     if prog_uses_condvar(prog) {
         return Err(
             "arm64: std::sync::Condvar is not supported on macOS aarch64"
@@ -1772,8 +1805,11 @@ impl Arm64Emitter {
         self.emit_str_contains()?;
         self.emit_str_find()?;
         self.emit_path_to_cstr()?;
-        self.emit_write_to_string()?;
-        self.emit_write_bytes()?;
+        self.emit_write_to_string(false)?;
+        self.emit_write_bytes(false)?;
+        // v4.6: `std::fs::append` / `append_bytes`.
+        self.emit_write_to_string(true)?;
+        self.emit_write_bytes(true)?;
         self.emit_set_executable()?;
         self.emit_args()?;
         self.emit_read_to_string()?;
@@ -1784,6 +1820,9 @@ impl Arm64Emitter {
         self.emit_remove_dir()?;
         self.emit_read_stdin_line()?;
         self.emit_read_stdin_bytes()?;
+        // v4.7: io/process helpers are Err/-1 stubs here; the
+        // gate in emit_arm64_program rejects programs using them.
+        self.emit_io_process_stubs()?;
         self.emit_mutex_new()?;
         self.emit_mutex_lock()?;
         self.emit_mutex_unlock()?;
@@ -2916,8 +2955,19 @@ impl Arm64Emitter {
     /// (looping over partial writes). Frame slots: 0 fd, 1
     /// pathbuf, 2 content, 3 len, 4 written. Returns a
     /// `Result<(), String>` box.
-    fn emit_write_to_string(&mut self) -> Result<(), String> {
-        self.sym("ferra_write_to_string");
+    fn emit_write_to_string(&mut self, append: bool) -> Result<(), String> {
+        // v4.6: `append` emits `ferra_append_to_string`
+        // (O_APPEND 0x209 instead of O_TRUNC 0x601).
+        let (l_loop, l_done, l_open, l_write) = if append {
+            ("ats_loop", "ats_done", "ats_open_err", "ats_write_err")
+        } else {
+            ("wts_loop", "wts_done", "wts_open_err", "wts_write_err")
+        };
+        self.sym(if append {
+            "ferra_append_to_string"
+        } else {
+            "ferra_write_to_string"
+        });
         self.frame_prologue(48)?;
         self.fstore(X1, 2)?; // content
         self.enc.ldur(MemSize::X64, X10, X1, -8)?; // len
@@ -2925,18 +2975,18 @@ impl Arm64Emitter {
         self.bl_code("ferra_path_to_cstr")?;
         self.fstore(X0, 1)?; // pathbuf
         self.fload(X0, 1)?;
-        self.mov_imm(X1, 0x601); // macOS O_WRONLY|O_CREAT|O_TRUNC
+        self.mov_imm(X1, if append { 0x209 } else { 0x601 });
         self.mov_imm(X2, 420); // mode 0644
         self.call_open()?;
         self.enc.cmn_imm(true, X0, 1, false)?; // -1?
-        self.bcond_local(Cond::Eq, "wts_open_err")?;
+        self.bcond_local(Cond::Eq, l_open)?;
         self.fstore(X0, 0)?; // fd
         self.fstore(XZR, 4)?; // written = 0
-        self.local("wts_loop");
+        self.local(l_loop);
         self.fload(X10, 4)?;
         self.fload(X11, 3)?;
         self.enc.cmp_reg(true, X10, X11, Shift::Lsl, 0)?;
-        self.bcond_local(Cond::Hs, "wts_done")?; // written >= len
+        self.bcond_local(Cond::Hs, l_done)?; // written >= len
         self.fload(X0, 0)?; // fd
         self.fload(X1, 2)?; // content
         self.enc.add_reg(true, X1, X1, X10, Shift::Lsl, 0)?; // content + written
@@ -2944,12 +2994,12 @@ impl Arm64Emitter {
         self.enc.sub_reg(true, X2, X2, X10, Shift::Lsl, 0)?; // len - written
         self.bl_import("write")?;
         self.enc.cmp_imm(true, X0, 0, false)?;
-        self.bcond_local(Cond::Le, "wts_write_err")?;
+        self.bcond_local(Cond::Le, l_write)?;
         self.fload(X10, 4)?;
         self.enc.add_reg(true, X10, X10, X0, Shift::Lsl, 0)?; // written += n
         self.fstore(X10, 4)?;
-        self.b_local("wts_loop")?;
-        self.local("wts_done");
+        self.b_local(l_loop)?;
+        self.local(l_done);
         self.fload(X0, 0)?;
         self.bl_import_sxtw("close")?;
         self.fload(X0, 1)?;
@@ -2958,7 +3008,7 @@ impl Arm64Emitter {
         self.zero_reg(X1); // payload unused
         self.bl_code("ferra_enum_new")?;
         self.frame_epilogue(48)?;
-        self.local("wts_open_err");
+        self.local(l_open);
         self.fload(X0, 1)?;
         self.bl_code("ferra_free")?;
         self.lea_data(X0, ".Lferra_open_err")?;
@@ -2967,7 +3017,7 @@ impl Arm64Emitter {
         self.mov_imm(X0, 1); // tag 1 = Err
         self.bl_code("ferra_enum_new")?;
         self.frame_epilogue(48)?;
-        self.local("wts_write_err");
+        self.local(l_write);
         self.fload(X0, 0)?;
         self.bl_import_sxtw("close")?;
         self.fload(X0, 1)?;
@@ -2986,26 +3036,35 @@ impl Arm64Emitter {
     /// `len` 8-byte slots and the low byte of each slot is
     /// written, one byte per `_write`. Frame slots: 0 fd, 1
     /// pathbuf, 2 data, 3 len, 4 i.
-    fn emit_write_bytes(&mut self) -> Result<(), String> {
-        self.sym("ferra_write_bytes");
+    fn emit_write_bytes(&mut self, append: bool) -> Result<(), String> {
+        let (l_loop, l_done, l_open, l_write) = if append {
+            ("ab_loop", "ab_done", "ab_open_err", "ab_write_err")
+        } else {
+            ("wb_loop", "wb_done", "wb_open_err", "wb_write_err")
+        };
+        self.sym(if append {
+            "ferra_append_bytes"
+        } else {
+            "ferra_write_bytes"
+        });
         self.frame_prologue(48)?;
         self.fstore(X1, 2)?; // data
         self.fstore(X2, 3)?; // len
         self.bl_code("ferra_path_to_cstr")?;
         self.fstore(X0, 1)?; // pathbuf
         self.fload(X0, 1)?;
-        self.mov_imm(X1, 0x601);
+        self.mov_imm(X1, if append { 0x209 } else { 0x601 });
         self.mov_imm(X2, 420);
         self.call_open()?;
         self.enc.cmn_imm(true, X0, 1, false)?;
-        self.bcond_local(Cond::Eq, "wb_open_err")?;
+        self.bcond_local(Cond::Eq, l_open)?;
         self.fstore(X0, 0)?; // fd
         self.fstore(XZR, 4)?; // i = 0
-        self.local("wb_loop");
+        self.local(l_loop);
         self.fload(X10, 4)?;
         self.fload(X11, 3)?;
         self.enc.cmp_reg(true, X10, X11, Shift::Lsl, 0)?;
-        self.bcond_local(Cond::Hs, "wb_done")?; // i >= len
+        self.bcond_local(Cond::Hs, l_done)?; // i >= len
         self.fload(X0, 0)?; // fd
         self.fload(X1, 2)?; // data
         self.enc.lsl_imm(true, X10, X10, 3)?; // i * 8
@@ -3013,12 +3072,12 @@ impl Arm64Emitter {
         self.mov_imm(X2, 1); // count = 1
         self.bl_import("write")?;
         self.enc.cmp_imm(true, X0, 0, false)?;
-        self.bcond_local(Cond::Le, "wb_write_err")?;
+        self.bcond_local(Cond::Le, l_write)?;
         self.fload(X10, 4)?;
         self.enc.add_imm(true, X10, X10, 1, false)?; // i += 1
         self.fstore(X10, 4)?;
-        self.b_local("wb_loop")?;
-        self.local("wb_done");
+        self.b_local(l_loop)?;
+        self.local(l_done);
         self.fload(X0, 0)?;
         self.bl_import_sxtw("close")?;
         self.fload(X0, 1)?;
@@ -3027,7 +3086,7 @@ impl Arm64Emitter {
         self.zero_reg(X1);
         self.bl_code("ferra_enum_new")?;
         self.frame_epilogue(48)?;
-        self.local("wb_open_err");
+        self.local(l_open);
         self.fload(X0, 1)?;
         self.bl_code("ferra_free")?;
         self.lea_data(X0, ".Lferra_open_err")?;
@@ -3036,7 +3095,7 @@ impl Arm64Emitter {
         self.mov_imm(X0, 1);
         self.bl_code("ferra_enum_new")?;
         self.frame_epilogue(48)?;
-        self.local("wb_write_err");
+        self.local(l_write);
         self.fload(X0, 0)?;
         self.bl_import_sxtw("close")?;
         self.fload(X0, 1)?;
@@ -3265,6 +3324,27 @@ impl Arm64Emitter {
     /// `ferra_read_stdin_bytes` — `Err` on macOS.
     fn emit_read_stdin_bytes(&mut self) -> Result<(), String> {
         self.emit_err_only("ferra_read_stdin_bytes", ".Lferra_stdin_read_err")
+    }
+
+    /// v4.7: `std::io` fd / `std::process` helpers — stubs on
+    /// macOS ARM64 (programs using them are rejected above).
+    fn emit_io_process_stubs(&mut self) -> Result<(), String> {
+        self.emit_err_only("ferra_io_read_fd", ".Lferra_io_read_err")?;
+        self.emit_err_only("ferra_io_write_fd", ".Lferra_io_write_err")?;
+        self.emit_err_only("ferra_io_close_fd", ".Lferra_io_close_err")?;
+        for sym in [
+            "ferra_io_open",
+            "ferra_process_spawn",
+            "ferra_process_wait",
+            "ferra_process_id",
+            "ferra_process_exit",
+            "ferra_process_run_capture",
+        ] {
+            self.sym(sym);
+            self.mov_imm(X0, u64::MAX);
+            self.enc.ret();
+        }
+        Ok(())
     }
 }
 

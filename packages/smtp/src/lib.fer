@@ -1,0 +1,41 @@
+
+// smtp — send-mail client dialogue + message building.
+pub fn build_message(from: &str, to: &str, subject: &str, body: &str) -> String {
+    let mut out = format!("From: {}\r\nTo: {}\r\nSubject: {}\r\n\r\n", from, to, subject);
+    out.push_str(body);
+    if body.len() == 0 || (body[body.len() - 1] as i32) != 10 { out.push_str("\r\n"); }
+    out.push_str(".\r\n");
+    return out;
+}
+pub fn reply_code(line: &str) -> i32 {
+    if line.len() < 3 { return -1; }
+    return ((line[0] as i32) - 48) * 100 + ((line[1] as i32) - 48) * 10 + ((line[2] as i32) - 48);
+}
+pub fn is_final_reply(line: &str) -> bool { return line.len() >= 4 && (line[3] as i32) == 32; }
+fn read_reply(stream: &mut std::net::TcpStream) -> Result<i32, String> {
+    let chunk = (*stream).read_up_to(4096)?;
+    let mut text = String::from("");
+    let mut i = 0;
+    while i < chunk.len() { text.push(chunk[i] as char); i += 1; }
+    return Ok(reply_code(&text));
+}
+fn expect(stream: &mut std::net::TcpStream, want: i32) -> Result<(), String> {
+    let code = read_reply(&mut *stream)?;
+    if code != want { return Err(format!("smtp expected {}, got {}", want, code)); }
+    return Ok(());
+}
+pub fn send_mail(addr: &str, helo: &str, from: &str, to: &str, subject: &str, body: &str) -> Result<(), String> {
+    let mut stream = std::net::TcpStream::connect(addr)?;
+    expect(&mut stream, 220)?;
+    stream.write_all_str(&format!("EHLO {}\r\n", helo))?; expect(&mut stream, 250)?;
+    stream.write_all_str(&format!("MAIL FROM:<{}>\r\n", from))?; expect(&mut stream, 250)?;
+    stream.write_all_str(&format!("RCPT TO:<{}>\r\n", to))?; expect(&mut stream, 250)?;
+    stream.write_all_str("DATA\r\n")?; expect(&mut stream, 354)?;
+    stream.write_all_str(&build_message(from, to, subject, body))?; expect(&mut stream, 250)?;
+    stream.write_all_str("QUIT\r\n")?;
+    return Ok(());
+}
+#[test]
+fn message_shape() { assert_eq!(build_message("a@x", "b@y", "Hi", "body"), "From: a@x\r\nTo: b@y\r\nSubject: Hi\r\n\r\nbody\r\n.\r\n"); }
+#[test]
+fn codes() { assert_eq!(reply_code("250 OK"), 250); assert_eq!(reply_code("354 go"), 354); assert!(is_final_reply("250 OK")); assert!(!is_final_reply("250-OK")); }

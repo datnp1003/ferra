@@ -1,0 +1,745 @@
+// log — leveled logging in pure Ferra.
+//
+// A `Logger` has a minimum level, an optional target name, and
+// one sink: the console (stderr, via `eprintln!`, so stdout stays
+// clean for program output) or a file (appended to, one line per
+// record). Every emitted line is
+//
+//     <ISO-8601 timestamp> <LEVEL> [<target>] <message>
+//
+// with the `[<target>]` part omitted when no target is set.
+// Timestamps come from the `datetime` package:
+// `datetime::now_utc()` for the `log` family, or a caller-supplied
+// `datetime::DateTime` for the `log_at` family (which is also how
+// the tests inject fixed timestamps instead of depending on the
+// wall clock). The timestamp text is whatever
+// `datetime::format_iso8601` produces; this package does not
+// reformat it.
+//
+// Levels, most to least severe: `Error`, `Warn`, `Info`, `Debug`,
+// `Trace`. A record is emitted when its level is at least as
+// severe as the logger's minimum level, so an `Info` logger emits
+// error/warn/info and drops debug/trace. There is no `Off` level:
+// an `Error` logger is the quietest setting. Filtering happens
+// before any formatting or IO, and the `log` family returns
+// `Ok(true)` when a record was emitted and `Ok(false)` when it was
+// filtered out, so callers can tell the difference.
+//
+// File-sink append: `append_line` uses `std::fs::append`
+// (Ferra 4.6, O_APPEND semantics — created if missing, never
+// truncated, each write lands at the then-current end of
+// file), so a record costs O(line), not O(file), and a crash
+// cannot truncate prior records. One wart remains: to insert
+// a separator newline when the existing file does not end
+// with one, `append_line` still reads the existing file
+// first (there is no seek/tell or last-byte API in `std::fs`
+// yet), so the read is O(file size) even though the write is
+// not, and the file must be valid UTF-8 text for that check.
+// Appends are not locked: two writers racing can interleave
+// at record granularity (each `append` is one write loop),
+// and there is no rotation, buffering, or fsync. A missing
+// file is created. A file that exists but cannot be read is
+// an `Err`, never silently appended to blind (see
+// `append_line`).
+//
+// Timestamps require `std::time` (via `datetime`), so this
+// package compiles on Linux and macOS x86-64 only.
+//
+// Not in v0.1.0: a global/default logger, logging macros,
+// structured fields, per-target level filters, multiple sinks per
+// logger, colours, rotation, and any thread-safety guarantee
+// beyond what the sinks themselves provide (none for files).
+//
+// Language-shape notes (same constraints as `http`/`json`): the
+// minimum level is stored as an `i32` because an enum field cannot
+// be moved out of a borrowed struct; `min_level` and `parse_level`
+// therefore use out-parameters instead of returning a `Level`
+// through a `Result` (structs/enums cannot be `Result` payloads),
+// and no code here takes `&` of a struct field. `Level` is a
+// `Move` type like every Ferra enum (there is no `Copy` derive),
+// so a `Level` variable is consumed by the call it is passed to;
+// pass a fresh `Level::Info` literal per call, or reassign the
+// variable, when logging repeatedly at a parsed level.
+
+// ---------- levels ----------
+
+pub enum Level {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+// Severity rank: lower is more severe. A record is emitted when
+// `level_value(record) <= level_value(minimum)`.
+pub fn level_value(level: Level) -> i32 {
+    match level {
+        Level::Error => {
+            return 0;
+        },
+        Level::Warn => {
+            return 1;
+        },
+        Level::Info => {
+            return 2;
+        },
+        Level::Debug => {
+            return 3;
+        },
+        Level::Trace => {
+            return 4;
+        },
+    }
+}
+
+// The uppercase name used in log lines: "ERROR", "WARN", "INFO",
+// "DEBUG", or "TRACE".
+pub fn level_name(level: Level) -> String {
+    match level {
+        Level::Error => {
+            return String::from("ERROR");
+        },
+        Level::Warn => {
+            return String::from("WARN");
+        },
+        Level::Info => {
+            return String::from("INFO");
+        },
+        Level::Debug => {
+            return String::from("DEBUG");
+        },
+        Level::Trace => {
+            return String::from("TRACE");
+        },
+    }
+}
+
+// The name for a severity rank, for internal callers that have
+// already converted a `Level` with `level_value` (a `Level` can
+// only be moved once, so the emit path works in ranks).
+fn level_name_of_value(value: i32) -> String {
+    if value == 0 {
+        return String::from("ERROR");
+    }
+    if value == 1 {
+        return String::from("WARN");
+    }
+    if value == 3 {
+        return String::from("DEBUG");
+    }
+    if value == 4 {
+        return String::from("TRACE");
+    }
+    return String::from("INFO");
+}
+
+// Parse a level name ("error", "warn", "warning", "info",
+// "debug", "trace"; ASCII case-insensitive, surrounding
+// whitespace ignored) into `out`. Returns `false` for anything
+// else and leaves `out` unchanged, so a caller can seed `out`
+// with its default and ignore the result.
+pub fn parse_level(text: &str, out: &mut Level) -> bool {
+    let t = text.trim().to_lowercase();
+    if t == "error" {
+        *out = Level::Error;
+        return true;
+    }
+    if t == "warn" || t == "warning" {
+        *out = Level::Warn;
+        return true;
+    }
+    if t == "info" {
+        *out = Level::Info;
+        return true;
+    }
+    if t == "debug" {
+        *out = Level::Debug;
+        return true;
+    }
+    if t == "trace" {
+        *out = Level::Trace;
+        return true;
+    }
+    return false;
+}
+
+// ---------- logger ----------
+
+// Sink kinds, stored in `Logger.sink`. Private constants: build
+// loggers with `console_logger` / `file_logger`, not by hand.
+const SINK_CONSOLE: i32 = 0;
+
+const SINK_FILE: i32 = 1;
+
+pub struct Logger {
+    min_level: i32, // level_value() of the minimum level
+    sink: i32, // SINK_CONSOLE or SINK_FILE
+    path: String, // file-sink path; "" for the console sink
+    target: String, // optional target name; "" prints no [target]
+}
+
+// A logger writing to stderr (the console sink).
+pub fn console_logger(min_level: Level) -> Logger {
+    return Logger {
+        min_level: level_value(min_level),
+        sink: SINK_CONSOLE,
+        path: String::from(""),
+        target: String::from(""),
+    };
+}
+
+// A logger appending to the file at `path` (created if missing;
+// see the append limits at the top of this file). The file is not
+// touched until the first record passes the level filter.
+pub fn file_logger(min_level: Level, path: &str) -> Logger {
+    return Logger {
+        min_level: level_value(min_level),
+        sink: SINK_FILE,
+        path: String::from(path),
+        target: String::from(""),
+    };
+}
+
+// Change the minimum level of an existing logger.
+pub fn set_level(logger: &mut Logger, level: Level) {
+    logger.min_level = level_value(level);
+}
+
+// The logger's current minimum level, via out-parameter.
+pub fn min_level(logger: &Logger, out: &mut Level) {
+    if logger.min_level == 0 {
+        *out = Level::Error;
+    } else if logger.min_level == 1 {
+        *out = Level::Warn;
+    } else if logger.min_level == 3 {
+        *out = Level::Debug;
+    } else if logger.min_level == 4 {
+        *out = Level::Trace;
+    } else {
+        *out = Level::Info;
+    }
+}
+
+// Set (or, with "", clear) the target name printed as `[target]`
+// in every line from this logger.
+pub fn set_target(logger: &mut Logger, target: &str) {
+    logger.target = String::from(target);
+}
+
+// The logger's target name ("" when unset).
+pub fn target(logger: &Logger) -> String {
+    return logger.target.clone();
+}
+
+// True when this logger writes to a file rather than the console.
+pub fn is_file_sink(logger: &Logger) -> bool {
+    return logger.sink == SINK_FILE;
+}
+
+// The file-sink path ("" for a console logger).
+pub fn file_path(logger: &Logger) -> String {
+    return logger.path.clone();
+}
+
+// Would a record at `level` pass this logger's filter?
+pub fn is_enabled(logger: &Logger, level: Level) -> bool {
+    return level_value(level) <= logger.min_level;
+}
+
+// ---------- formatting ----------
+
+// One log line (no trailing newline) from its parts. The message
+// is inserted as-is: embedded newlines stay embedded, so a
+// multi-line message produces a multi-line record.
+pub fn format_line(level: Level, timestamp: &str, target: &str, message: &str) -> String {
+    return format_line_value(level_value(level), timestamp, target, message);
+}
+
+// `format_line` by severity rank (see `level_name_of_value`).
+fn format_line_value(value: i32, timestamp: &str, target: &str, message: &str) -> String {
+    let name = level_name_of_value(value);
+    if target.is_empty() {
+        return format!("{} {} {}", timestamp, name, message);
+    }
+    return format!("{} {} [{}] {}", timestamp, name, target, message);
+}
+
+// `format_line` with the timestamp taken from a `DateTime` via
+// `datetime::format_iso8601`.
+pub fn format_line_at(
+    level: Level,
+    at: &datetime::DateTime,
+    target: &str,
+    message: &str,
+) -> String {
+    let timestamp = datetime::format_iso8601(at);
+    return format_line(level, &timestamp, target, message);
+}
+
+// ---------- file append ----------
+
+// Append `line` plus a newline to the file at `path`, creating
+// the file if it does not exist. If the existing content does
+// not end with a newline, one is inserted first so the new record
+// starts on its own line; a `line` already ending with a newline
+// does not gain a second one.
+//
+// The append itself is one `std::fs::append` call (O_APPEND,
+// Ferra 4.6). Deciding on the separator newline still reads
+// the existing file when present (see the header note).
+// `std::fs::read_to_string` reports both "missing" and
+// "unreadable" as Err; only "cannot open file" is treated as
+// "start from empty" (and the following `append` then fails
+// honestly if the path is really unwritable, e.g. its
+// directory does not exist). Any other read error is returned
+// as-is rather than appending to a file we could not read.
+pub fn append_line(path: &str, line: &str) -> Result<(), String> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) => {
+            if e == "cannot open file" {
+                String::from("")
+            } else {
+                return Err(e);
+            }
+        },
+    };
+    let mut suffix = String::from("");
+    if !existing.is_empty() && !existing.ends_with("\n") {
+        suffix.push_str("\n");
+    }
+    suffix.push_str(line);
+    if !line.ends_with("\n") {
+        suffix.push_str("\n");
+    }
+    return std::fs::append(path, &suffix);
+}
+
+// ---------- emitting ----------
+
+// Send one already-formatted line to the logger's sink, applying
+// the level filter first. `Ok(true)` = emitted, `Ok(false)` =
+// filtered out (no IO happened).
+fn emit_value(logger: &Logger, value: i32, line: &str) -> Result<bool, String> {
+    if value > logger.min_level {
+        return Ok(false);
+    }
+    if logger.sink == SINK_CONSOLE {
+        eprintln!("{}", line);
+        return Ok(true);
+    }
+    if logger.sink == SINK_FILE {
+        let path = logger.path.clone();
+        append_line(&path, line)?;
+        return Ok(true);
+    }
+    return Err(String::from("unknown log sink"));
+}
+
+// Log `message` at `level` with an explicit timestamp. This is
+// the deterministic entry point: tests (and callers with their
+// own clock) inject `at` instead of reading the wall clock.
+pub fn log_at(
+    logger: &Logger,
+    level: Level,
+    at: &datetime::DateTime,
+    message: &str,
+) -> Result<bool, String> {
+    return log_at_value(logger, level_value(level), at, message);
+}
+
+// `log_at` by severity rank (see `level_name_of_value`).
+fn log_at_value(
+    logger: &Logger,
+    value: i32,
+    at: &datetime::DateTime,
+    message: &str,
+) -> Result<bool, String> {
+    if value > logger.min_level {
+        return Ok(false);
+    }
+    let timestamp = datetime::format_iso8601(at);
+    let target_name = logger.target.clone();
+    let line = format_line_value(value, &timestamp, &target_name, message);
+    return emit_value(logger, value, &line);
+}
+
+// Log `message` at `level`, timestamped with
+// `datetime::now_utc()`. A filtered-out record does not read the
+// clock at all.
+pub fn log(logger: &Logger, level: Level, message: &str) -> Result<bool, String> {
+    let value = level_value(level);
+    if value > logger.min_level {
+        return Ok(false);
+    }
+    let now = datetime::now_utc();
+    return log_at_value(logger, value, &now, message);
+}
+
+// Per-level conveniences over `log` (wall-clock timestamp).
+pub fn error(logger: &Logger, message: &str) -> Result<bool, String> {
+    return log(logger, Level::Error, message);
+}
+
+pub fn warn(logger: &Logger, message: &str) -> Result<bool, String> {
+    return log(logger, Level::Warn, message);
+}
+
+pub fn info(logger: &Logger, message: &str) -> Result<bool, String> {
+    return log(logger, Level::Info, message);
+}
+
+pub fn debug(logger: &Logger, message: &str) -> Result<bool, String> {
+    return log(logger, Level::Debug, message);
+}
+
+pub fn trace(logger: &Logger, message: &str) -> Result<bool, String> {
+    return log(logger, Level::Trace, message);
+}
+
+// Per-level conveniences over `log_at` (explicit timestamp).
+pub fn error_at(
+    logger: &Logger,
+    at: &datetime::DateTime,
+    message: &str,
+) -> Result<bool, String> {
+    return log_at(logger, Level::Error, at, message);
+}
+
+pub fn warn_at(
+    logger: &Logger,
+    at: &datetime::DateTime,
+    message: &str,
+) -> Result<bool, String> {
+    return log_at(logger, Level::Warn, at, message);
+}
+
+pub fn info_at(
+    logger: &Logger,
+    at: &datetime::DateTime,
+    message: &str,
+) -> Result<bool, String> {
+    return log_at(logger, Level::Info, at, message);
+}
+
+pub fn debug_at(
+    logger: &Logger,
+    at: &datetime::DateTime,
+    message: &str,
+) -> Result<bool, String> {
+    return log_at(logger, Level::Debug, at, message);
+}
+
+pub fn trace_at(
+    logger: &Logger,
+    at: &datetime::DateTime,
+    message: &str,
+) -> Result<bool, String> {
+    return log_at(logger, Level::Trace, at, message);
+}
+
+// ---------- tests ----------
+//
+// No test depends on a wall-clock value: timestamps are either
+// literal strings (`format_line`) or a fixed instant built with
+// `datetime::from_unix_epoch`, and the expected text is derived
+// from `datetime::format_iso8601` itself rather than assuming its
+// exact spelling. File tests use per-test paths under /tmp,
+// remove them before and after, and read the content back before
+// asserting so cleanup happens even when an assertion fails.
+
+// A unique temp path for one file test.
+fn temp_log_path(name: &str) -> String {
+    return format!("/tmp/ferra_log_test_{}.log", name);
+}
+
+// Remove a temp file if it exists; absence is not an error here.
+fn remove_quietly(path: &str) {
+    let _ = std::fs::remove_file(path);
+}
+
+// Read a file the test just wrote; "" if it cannot be read (the
+// assertion on the content then fails with a readable diff).
+fn read_or_empty(path: &str) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(content) => {
+            return content;
+        },
+        Err(_e) => {
+            return String::from("");
+        },
+    }
+}
+
+#[test]
+fn level_values_and_names() {
+    assert_eq!(level_value(Level::Error), 0);
+    assert_eq!(level_value(Level::Warn), 1);
+    assert_eq!(level_value(Level::Info), 2);
+    assert_eq!(level_value(Level::Debug), 3);
+    assert_eq!(level_value(Level::Trace), 4);
+    assert_eq!(level_name(Level::Error), "ERROR");
+    assert_eq!(level_name(Level::Warn), "WARN");
+    assert_eq!(level_name(Level::Info), "INFO");
+    assert_eq!(level_name(Level::Debug), "DEBUG");
+    assert_eq!(level_name(Level::Trace), "TRACE");
+}
+
+// Parse `text` into a fresh level and return its rank, or -1
+// when parsing fails. (A `Level` variable is moved by
+// `level_value`, so each parse needs its own.)
+fn parsed_value(text: &str) -> i32 {
+    let mut lvl = Level::Trace;
+    if parse_level(text, &mut lvl) {
+        return level_value(lvl);
+    }
+    return -1;
+}
+
+#[test]
+fn parse_level_accepts_names() {
+    assert_eq!(parsed_value("error"), 0);
+    assert_eq!(parsed_value(" WARN "), 1);
+    assert_eq!(parsed_value("warning"), 1);
+    assert_eq!(parsed_value("Info"), 2);
+    assert_eq!(parsed_value("debug"), 3);
+    assert_eq!(parsed_value("TRACE"), 4);
+    assert_eq!(parsed_value("verbose"), -1);
+}
+
+#[test]
+fn parse_level_rejects_and_keeps_default() {
+    let mut lvl = Level::Info;
+    assert!(!parse_level("", &mut lvl));
+    assert!(!parse_level("verbose", &mut lvl));
+    assert!(!parse_level("err", &mut lvl));
+    // The seeded default survived every failed parse.
+    assert_eq!(level_value(lvl), 2);
+}
+
+#[test]
+fn info_logger_filters_debug_and_trace() {
+    let logger = console_logger(Level::Info);
+    assert!(is_enabled(&logger, Level::Error));
+    assert!(is_enabled(&logger, Level::Warn));
+    assert!(is_enabled(&logger, Level::Info));
+    assert!(!is_enabled(&logger, Level::Debug));
+    assert!(!is_enabled(&logger, Level::Trace));
+    assert!(!is_file_sink(&logger));
+    assert_eq!(file_path(&logger), "");
+    assert_eq!(target(&logger), "");
+}
+
+#[test]
+fn error_logger_is_quietest_and_trace_logger_emits_all() {
+    let quiet = console_logger(Level::Error);
+    assert!(is_enabled(&quiet, Level::Error));
+    assert!(!is_enabled(&quiet, Level::Warn));
+    assert!(!is_enabled(&quiet, Level::Info));
+    assert!(!is_enabled(&quiet, Level::Debug));
+    assert!(!is_enabled(&quiet, Level::Trace));
+    let loud = console_logger(Level::Trace);
+    assert!(is_enabled(&loud, Level::Error));
+    assert!(is_enabled(&loud, Level::Warn));
+    assert!(is_enabled(&loud, Level::Info));
+    assert!(is_enabled(&loud, Level::Debug));
+    assert!(is_enabled(&loud, Level::Trace));
+}
+
+// The logger's minimum level as a rank (fresh out-parameter
+// each call; see `parsed_value`).
+fn current_min_value(logger: &Logger) -> i32 {
+    let mut lvl = Level::Trace;
+    min_level(logger, &mut lvl);
+    return level_value(lvl);
+}
+
+#[test]
+fn set_level_and_min_level_round_trip() {
+    let mut logger = console_logger(Level::Info);
+    assert_eq!(current_min_value(&logger), 2);
+    set_level(&mut logger, Level::Debug);
+    assert!(is_enabled(&logger, Level::Debug));
+    assert!(!is_enabled(&logger, Level::Trace));
+    assert_eq!(current_min_value(&logger), 3);
+    set_level(&mut logger, Level::Warn);
+    assert!(!is_enabled(&logger, Level::Info));
+    assert_eq!(current_min_value(&logger), 1);
+}
+
+#[test]
+fn format_line_without_target() {
+    let line = format_line(Level::Info, "2026-01-02T03:04:05Z", "", "started");
+    assert_eq!(line, "2026-01-02T03:04:05Z INFO started");
+}
+
+#[test]
+fn format_line_with_target() {
+    let line = format_line(Level::Warn, "2026-01-02T03:04:05Z", "server", "slow");
+    assert_eq!(line, "2026-01-02T03:04:05Z WARN [server] slow");
+    let multi = format_line(Level::Error, "T", "db", "first\nsecond");
+    assert_eq!(multi, "T ERROR [db] first\nsecond");
+}
+
+#[test]
+fn format_line_at_uses_datetime_timestamp() {
+    let at = datetime::from_unix_epoch(0, 0);
+    let timestamp = datetime::format_iso8601(&at);
+    assert!(!timestamp.is_empty());
+    let line = format_line_at(Level::Debug, &at, "boot", "ready");
+    let expected = format!("{} DEBUG [boot] ready", timestamp);
+    assert_eq!(line, expected);
+}
+
+#[test]
+fn filtered_file_record_creates_no_file() {
+    let path = temp_log_path("filtered");
+    remove_quietly(&path);
+    let logger = file_logger(Level::Info, &path);
+    assert!(is_file_sink(&logger));
+    assert_eq!(file_path(&logger), path);
+    let at = datetime::from_unix_epoch(0, 0);
+    let emitted = match debug_at(&logger, &at, "hidden") {
+        Ok(v) => v,
+        Err(_e) => true,
+    };
+    let content = read_or_empty(&path);
+    remove_quietly(&path);
+    assert!(!emitted);
+    assert_eq!(content, "");
+}
+
+#[test]
+fn file_sink_appends_and_preserves_existing() {
+    let path = temp_log_path("append");
+    remove_quietly(&path);
+    let _ = std::fs::write(&path, "existing line\n");
+    let mut logger = file_logger(Level::Debug, &path);
+    set_target(&mut logger, "svc");
+    assert_eq!(target(&logger), "svc");
+    let at = datetime::from_unix_epoch(0, 0);
+    let timestamp = datetime::format_iso8601(&at);
+    let first = match info_at(&logger, &at, "one") {
+        Ok(v) => v,
+        Err(_e) => false,
+    };
+    let second = match error_at(&logger, &at, "two") {
+        Ok(v) => v,
+        Err(_e) => false,
+    };
+    let filtered = match trace_at(&logger, &at, "hidden") {
+        Ok(v) => v,
+        Err(_e) => true,
+    };
+    let content = read_or_empty(&path);
+    remove_quietly(&path);
+    assert!(first);
+    assert!(second);
+    assert!(!filtered);
+    let expected = format!(
+        "existing line\n{} INFO [svc] one\n{} ERROR [svc] two\n",
+        timestamp,
+        timestamp,
+    );
+    assert_eq!(content, expected);
+}
+
+#[test]
+fn append_line_creates_separates_and_terminates() {
+    let path = temp_log_path("append_line");
+    remove_quietly(&path);
+    // Created from nothing, newline added.
+    let created = match append_line(&path, "first") {
+        Ok(()) => true,
+        Err(_e) => false,
+    };
+    // Existing content without a trailing newline gets one
+    // inserted before the next record.
+    let _ = std::fs::write(&path, "seed");
+    let separated = match append_line(&path, "second") {
+        Ok(()) => true,
+        Err(_e) => false,
+    };
+    // A line already ending in a newline gains no second one.
+    let terminated = match append_line(&path, "third\n") {
+        Ok(()) => true,
+        Err(_e) => false,
+    };
+    let content = read_or_empty(&path);
+    remove_quietly(&path);
+    assert!(created);
+    assert!(separated);
+    assert!(terminated);
+    assert_eq!(content, "seed\nsecond\nthird\n");
+}
+
+#[test]
+fn append_line_reports_errors() {
+    let missing_dir = match append_line("/tmp/ferra_log_no_such_dir/x.log", "x") {
+        Ok(()) => false,
+        Err(_e) => true,
+    };
+    assert!(missing_dir);
+    // A directory is not a writable log file.
+    let is_dir = match append_line("/tmp", "x") {
+        Ok(()) => false,
+        Err(_e) => true,
+    };
+    assert!(is_dir);
+}
+
+#[test]
+fn console_sink_filters_and_emits() {
+    let logger = console_logger(Level::Warn);
+    let at = datetime::from_unix_epoch(0, 0);
+    let filtered = match info_at(&logger, &at, "hidden") {
+        Ok(v) => v,
+        Err(_e) => true,
+    };
+    assert!(!filtered);
+    // Emitted to stderr; the test harness captures it.
+    let emitted = match error_at(&logger, &at, "console sink test") {
+        Ok(v) => v,
+        Err(_e) => false,
+    };
+    assert!(emitted);
+}
+
+#[test]
+fn log_with_wall_clock_filters_then_writes() {
+    let path = temp_log_path("wall_clock");
+    remove_quietly(&path);
+    let logger = file_logger(Level::Info, &path);
+    // Filtered: no clock read, no file created.
+    let filtered = match debug(&logger, "hidden") {
+        Ok(v) => v,
+        Err(_e) => true,
+    };
+    let before = read_or_empty(&path);
+    // Emitted with a real timestamp; only its shape is checked,
+    // never its value.
+    let emitted = match info(&logger, "hello clock") {
+        Ok(v) => v,
+        Err(_e) => false,
+    };
+    let content = read_or_empty(&path);
+    remove_quietly(&path);
+    assert!(!filtered);
+    assert_eq!(before, "");
+    assert!(emitted);
+    assert!(content.contains(" INFO hello clock\n"));
+    assert!(content.ends_with("\n"));
+}
+
+#[test]
+fn unknown_sink_is_an_error() {
+    let mut logger = console_logger(Level::Trace);
+    logger.sink = 99;
+    let at = datetime::from_unix_epoch(0, 0);
+    let failed = match log_at(&logger, Level::Error, &at, "nowhere") {
+        Ok(_v) => false,
+        Err(e) => e == "unknown log sink",
+    };
+    assert!(failed);
+}
