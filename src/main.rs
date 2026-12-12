@@ -744,11 +744,23 @@ fn ir_uses_net(prog: &ir::IrProgram) -> bool {
     })
 }
 
-/// v4.5: whether the program uses `std::process::run_capture`.
+/// v4.5/v4.7: whether the program uses `std::process`.
 fn ir_uses_process(prog: &ir::IrProgram) -> bool {
     prog.fns.iter().any(|f| {
         f.instrs.iter().any(|ins| match ins {
-            ir::IrInstr::Call { name, .. } => name == "ferra_process_run_capture",
+            ir::IrInstr::Call { name, .. } => {
+                name.starts_with("ferra_process_")
+            }
+            _ => false,
+        })
+    })
+}
+
+/// v4.7: whether the program uses the `std::io` fd APIs.
+fn ir_uses_io_fd(prog: &ir::IrProgram) -> bool {
+    prog.fns.iter().any(|f| {
+        f.instrs.iter().any(|ins| match ins {
+            ir::IrInstr::Call { name, .. } => name.starts_with("ferra_io_"),
             _ => false,
         })
     })
@@ -775,12 +787,14 @@ fn ir_uses_v32_x86_only(prog: &ir::IrProgram) -> bool {
     })
 }
 
-/// v4.2: `std::time::unix_now` exists in the Linux and macOS
-/// x86-64 emitters only (docs/design/V4.2.md §1.5).
+/// v4.2/v4.6: `std::time` exists in the Linux and macOS x86-64
+/// emitters only (docs/design/V4.2.md §1.5, V4.6.md §3).
 fn ir_uses_unix_now(prog: &ir::IrProgram) -> bool {
     prog.fns.iter().any(|f| {
         f.instrs.iter().any(|ins| match ins {
-            ir::IrInstr::Call { name, .. } => name == "ferra_unix_now",
+            ir::IrInstr::Call { name, .. } => {
+                name == "ferra_unix_now" || name == "ferra_clock_nanos"
+            }
             _ => false,
         })
     })
@@ -889,20 +903,28 @@ fn build_program(
                 .to_string(),
         );
     }
-    // v4.2: `std::time::unix_now` is Linux / macOS x86-64 only.
+    // v4.2/v4.6: `std::time` is Linux / macOS x86-64 only.
     if (flags.target.is_windows() || flags.target.is_macos_arm64())
         && ir_uses_unix_now(&ir_prog)
     {
         return Err(
-            "error: std::time::unix_now is not supported on Windows or macos-aarch64 yet"
+            "error: std::time is not supported on Windows or macos-aarch64 yet"
                 .to_string(),
         );
     }
-    // v4.5: `std::process::run_capture` is Linux x86-64 only
-    // (docs/design/V4.5.md §7).
+    // v4.5/v4.7: `std::process` is Linux x86-64 only.
     if flags.target != Target::LinuxX86_64 && ir_uses_process(&ir_prog) {
         return Err(
-            "error: std::process::run_capture is only supported on linux-x86_64 yet"
+            "error: std::process is only supported on linux-x86_64 yet"
+                .to_string(),
+        );
+    }
+    // v4.7: `std::io` fd APIs are Linux / macOS x86-64 only.
+    if (flags.target.is_windows() || flags.target.is_macos_arm64())
+        && ir_uses_io_fd(&ir_prog)
+    {
+        return Err(
+            "error: std::io fd APIs are not supported on Windows or macos-aarch64 yet"
                 .to_string(),
         );
     }
@@ -5327,6 +5349,172 @@ mod tests {
         let (stdout, stderr, code) = build_and_run_fixture("tests/time_now.fer");
         assert_eq!(code, 0, "stderr: {stderr}");
         assert_eq!(stdout, "ok\n");
+    }
+
+    #[test]
+    fn e2e_time_std() {
+        // docs/design/V4.6.md §1: wall-clock parts/millis agree
+        // with `unix_now`; monotonic elapsed across a 50 ms
+        // sleep lands in tolerance. Both emitters.
+        let (stdout, stderr, code) = build_and_run_fixture("tests/time_std.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "ok\n");
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/time_std.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "ok\n");
+    }
+
+    #[test]
+    fn e2e_field_vec_push() {
+        // DOGFOOD 15 (v4.7): pushing to a Vec field persists
+        // (owned, `&mut`, nested, growth). Both emitters.
+        for emit_asm in [false, true] {
+            let (stdout, stderr, code) = build_and_run_fixture_flags(
+                "tests/field_vec_push.fer",
+                Flags {
+                    emit_asm,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(code, 0, "stderr: {stderr}");
+            assert_eq!(stdout, "ok\n");
+        }
+    }
+
+    #[test]
+    fn e2e_branch_move() {
+        // DOGFOOD 1 (fixed v1.1, regression fixture v4.7):
+        // move in one branch, use in the other — accepted;
+        // use after the merge on a path where it moved —
+        // still an error.
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/branch_move.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "ok\n");
+        check_fails_with(
+            "fn take(s: String) {}\nfn main() { let args = std::env::args(); let s = String::from(\"hi\"); if args.len() > 1 { take(s); } println!(\"{}\", s); }",
+            "use of moved value `s`",
+        );
+    }
+
+    #[test]
+    fn e2e_result_struct() {
+        // v4.7: struct as Result/Option payload (heap fields,
+        // `?` propagation of a struct error). Both emitters.
+        for emit_asm in [false, true] {
+            let (stdout, stderr, code) = build_and_run_fixture_flags(
+                "tests/result_struct.fer",
+                Flags {
+                    emit_asm,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(code, 0, "stderr: {stderr}");
+            assert_eq!(stdout, "ok\n");
+        }
+    }
+
+    #[test]
+    fn e2e_std_path_math_sort() {
+        // v4.7: std::path, float math (methods + std::math),
+        // HashMap::values, Vec::sort. Both emitters.
+        for emit_asm in [false, true] {
+            let (stdout, stderr, code) = build_and_run_fixture_flags(
+                "tests/std_path_math_sort.fer",
+                Flags {
+                    emit_asm,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(code, 0, "stderr: {stderr}");
+            assert_eq!(stdout, "ok\n");
+        }
+    }
+
+    #[test]
+    fn e2e_std_io_process_adapters() {
+        // v4.7: std::io fd/buffered, std::process, adapters.
+        for emit_asm in [false, true] {
+            let dir = env::temp_dir().join(format!("ferra-e2e-{}-io-{emit_asm}", std::process::id()));
+            let _ = fs::create_dir_all(&dir);
+            let prog = parse_and_check("tests/std_io_process_adapters.fer").unwrap();
+            let flags = Flags { emit_asm, output: Some(dir.join("prog").to_string_lossy().into_owned()), ..Default::default() };
+            let built = build_program(&prog, "tests/std_io_process_adapters.fer", &flags).unwrap();
+            let scratch = dir.join("scratch.txt");
+            let output = run_built_args(&built.output, &[scratch.to_str().unwrap()]);
+            assert_eq!(output.status.code(), Some(0));
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), "fd-ok\nok\n");
+            assert_eq!(fs::read_to_string(&scratch).unwrap(), "hello\nworld\n");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn e2e_fs_append() {
+        // docs/design/V4.6.md §2: append preserves prior
+        // content (text + bytes), creates if missing, errors
+        // like `write`. Both emitters; the fixture takes its
+        // scratch path from argv[1].
+        for emit_asm in [false, true] {
+            let dir = env::temp_dir().join(format!(
+                "ferra-e2e-{}-fs-append-{emit_asm}",
+                std::process::id()
+            ));
+            let _ = fs::create_dir_all(&dir);
+            let prog = parse_and_check("tests/fs_append.fer").unwrap();
+            let flags = Flags {
+                emit_asm,
+                output: Some(dir.join("prog").to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            let built = build_program(&prog, "tests/fs_append.fer", &flags).unwrap();
+            let scratch = dir.join("scratch.txt");
+            let output =
+                run_built_args(&built.output, &[scratch.to_str().unwrap()]);
+            assert_eq!(output.status.code(), Some(0));
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), "ok\n");
+            assert_eq!(
+                fs::read_to_string(&scratch).unwrap(),
+                "one\ntwo\nthree\nAB\n"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn time_windows_rejected_append_windows_builds() {
+        // docs/design/V4.6.md §3: `std::time` is a compile
+        // error on Windows (consistent with the v4.2
+        // `unix_now` gate); `std::fs::append` builds there
+        // (structural only — no Windows execution on this host).
+        let prog = parse_and_check("tests/time_std.fer").unwrap();
+        let flags = Flags {
+            target: Target::WindowsX86_64,
+            ..Default::default()
+        };
+        let err = build_program(&prog, "tests/time_std.fer", &flags).unwrap_err();
+        assert!(err.contains("std::time"), "{err}");
+        let dir = env::temp_dir().join(format!(
+            "ferra-e2e-{}-fs-append-win",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let prog = parse_and_check("tests/fs_append.fer").unwrap();
+        let flags = Flags {
+            target: Target::WindowsX86_64,
+            output: Some(dir.join("prog.exe").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let built = build_program(&prog, "tests/fs_append.fer", &flags).unwrap();
+        let bytes = fs::read(&built.output).unwrap();
+        assert_eq!(&bytes[0..2], b"MZ");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

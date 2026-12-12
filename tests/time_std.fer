@@ -1,0 +1,50 @@
+// docs/design/V4.6.md §1: `std::time` — wall clock parts/millis
+// consistent with `unix_now`, monotonic instant + elapsed across
+// `std::thread::sleep`. Expected stdout: `ok`.
+fn main() {
+    let (secs, nanos) = std::time::unix_now_parts();
+    if secs <= 1700000000i64 || secs >= 4102444800i64 {
+        println!("bad secs {}", secs);
+        return;
+    }
+    if nanos < 0 || nanos > 999999999 {
+        println!("bad nanos {}", nanos);
+        return;
+    }
+    let millis = std::time::unix_now_millis();
+    let drift_ms = millis - secs * 1000i64;
+    if drift_ms < -2000i64 || drift_ms > 2000i64 {
+        println!("bad millis drift {}", drift_ms);
+        return;
+    }
+    let now_secs = std::time::unix_now();
+    if now_secs - secs < -2i64 || now_secs - secs > 2i64 {
+        println!("bad unix_now drift {}", now_secs - secs);
+        return;
+    }
+    // Monotonic: never goes backwards, and a 50 ms sleep shows
+    // up in the elapsed measurement (with generous tolerance).
+    let start = std::time::monotonic_nanos();
+    std::thread::sleep(50);
+    let elapsed = std::time::elapsed_nanos(start);
+    if elapsed < 40000000i64 || elapsed > 5000000000i64 {
+        println!("bad elapsed {}", elapsed);
+        return;
+    }
+    let elapsed_ms = std::time::elapsed_millis(start);
+    if elapsed_ms < 40i64 || elapsed_ms > 5000i64 {
+        println!("bad elapsed_ms {}", elapsed_ms);
+        return;
+    }
+    let later = std::time::monotonic_nanos();
+    if later < start {
+        println!("monotonic went backwards");
+        return;
+    }
+    // Duration arithmetic is subtraction of instants.
+    if later - start < elapsed {
+        println!("bad duration arithmetic");
+        return;
+    }
+    println!("ok");
+}

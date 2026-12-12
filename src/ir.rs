@@ -1506,6 +1506,22 @@ fn check_enum_payload(ty: &IrTy, enum_name: &str) -> Result<(), String> {
             }
             Ok(())
         }
+        // v4.7: a struct payload, same multi-slot box layout
+        // as a tuple payload (`[tag][field0][field1]...`),
+        // provided every field is itself a valid single-slot
+        // payload. This is the `Result<Struct, E>` /
+        // `Result<T, Struct>` shape `packages/pg` needed.
+        IrTy::Struct { fields, .. } => {
+            for e in fields {
+                if slot_count(e) != 1 {
+                    return err(format!(
+                        "type `{ty}` cannot be an `{enum_name}` payload in codegen v0.1; struct payload fields must fit in one 64-bit slot"
+                    ));
+                }
+                check_enum_payload(e, enum_name)?;
+            }
+            Ok(())
+        }
         _ => err(format!(
             "type `{ty}` cannot be an `{enum_name}` payload in codegen v0.1; payloads must be i32/bool/f64/String/Box/Vec/slice/&T, a user enum, or a nested Option/Result"
         )),
@@ -3097,14 +3113,15 @@ impl FnLower {
         payload_ty: &IrTy,
     ) -> Temp {
         match payload_ty {
-            IrTy::Tuple(elems) => {
+            // Tuple (v4.2) and struct (v4.7) payloads: one box
+            // slot per element/field after the tag.
+            IrTy::Tuple(_) | IrTy::Struct { .. } => {
                 let base = self.alloc_for_ty(payload_ty);
-                let offsets = field_offsets(elems);
-                for (i, _) in elems.iter().enumerate() {
+                for i in 0..slot_count(payload_ty) {
                     self.emit(IrInstr::LoadOff {
-                        dest: base + offsets[i] as u32,
+                        dest: base + i as u32,
                         base: src,
-                        offset: (8 + offsets[i] * 8) as i64,
+                        offset: (8 + i * 8) as i64,
                     });
                 }
                 base
@@ -5400,9 +5417,9 @@ impl FnLower {
                             kind: DropKind::Enum,
                         });
                         match err_ty.as_ref() {
-                            IrTy::Tuple(elems) => {
+                            IrTy::Tuple(_) | IrTy::Struct { .. } => {
                                 let payloads: Vec<Temp> = (0
-                                    ..elems.len())
+                                    ..slot_count(err_ty))
                                     .map(|i| payload + i as u32)
                                     .collect();
                                 self.emit(IrInstr::EnumNewMulti {
@@ -9418,6 +9435,61 @@ impl FnLower {
         (dest, IrTy::Vec(Box::new(IrTy::String)))
     }
 
+    /// v4.7 (DOGFOOD 4): `m.values()` — the live values in
+    /// insertion order (pairing with `keys()[i]`); `String`
+    /// values are cloned, scalars copied.
+    fn map_values(&mut self, map: Temp, val_ty: &IrTy) -> (Temp, IrTy) {
+        let dest = self.fresh_temp();
+        self.emit(IrInstr::VecNew { dest });
+        let vals = self.map_load(map, Self::MAP_VALS_OFF);
+        let live = self.map_load(map, Self::MAP_LIVE_OFF);
+        let n = self.fresh_temp();
+        self.emit(IrInstr::VecLen { dest: n, src: vals });
+        let one = self.const_val(1);
+        let i = self.const_val(0);
+        let top = self.fresh_label();
+        let done = self.fresh_label();
+        let next = self.fresh_label();
+        self.emit(IrInstr::Label(top));
+        let cond = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: cond,
+            op: IrBinOp::Lt,
+            lhs: i,
+            rhs: n,
+        });
+        self.emit(IrInstr::JumpIfNot { cond, label: done });
+        let is_live = self.map_vec_elem(live, i);
+        self.emit(IrInstr::JumpIfNot {
+            cond: is_live,
+            label: next,
+        });
+        let v = self.map_vec_elem(vals, i);
+        let elem = if *val_ty == IrTy::String {
+            let cloned = self.fresh_temp();
+            self.emit(IrInstr::StrFrom {
+                dest: cloned,
+                src: v,
+            });
+            cloned
+        } else {
+            v
+        };
+        self.emit(IrInstr::VecPush { vec: dest, elem });
+        self.emit(IrInstr::Label(next));
+        let i_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: i_next,
+            op: IrBinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy { dest: i, src: i_next });
+        self.emit(IrInstr::Jump { label: top });
+        self.emit(IrInstr::Label(done));
+        (dest, IrTy::Vec(Box::new(val_ty.clone())))
+    }
+
     /// `m.remove(key)` -> `bool`: a found entry is tombstoned
     /// (`live = 0`) and its `String` key/value are freed and their
     /// slots zeroed, so the later `Vec<String>` drop of the keys /
@@ -9738,7 +9810,22 @@ impl FnLower {
                 "is_null" | "offset" | "add" | "sub" | "read" | "write"
                     | "read_volatile" | "write_volatile"
             ) {
-                return self.lower_raw_ptr_method(base, name, args);
+                // v4.7: `BufWriter::write` is handled below.
+                let is_buf_writer = matches!(
+                    self.base_ir_ty(base)?,
+                    Some(IrTy::Struct { ref name, .. })
+                        if name == "BufWriter"
+                ) || matches!(
+                    self.base_ir_ty(base)?,
+                    Some(IrTy::Ptr(ref inner))
+                        if matches!(
+                            inner.as_ref(),
+                            IrTy::Struct { name, .. } if name == "BufWriter"
+                        )
+                );
+                if !is_buf_writer {
+                    return self.lower_raw_ptr_method(base, name, args);
+                }
             }
             if name == "into_raw" && args.is_empty() {
                 let (bt, bty) = self.lower_expr_ctx(base, UseCtx::Move)?;
@@ -10566,13 +10653,65 @@ impl FnLower {
                     IrTy::Vec(_) => {
                         let (at, _) = self.lower_expr_ctx(&args[0], UseCtx::Move)?;
                         self.emit(IrInstr::VecPush { vec: bt, elem: at });
-                        // A temporary Vec (e.g. `make_vec().push(1)`)
-                        // has no owner: free it now that the push is
-                        // done. A variable Vec keeps its owner.
-                        // Phase 7: a `Vec<String>` temporary drops
-                        // its elements too.
-                        if !matches!(base.as_ref(), Expr::Ident(_)) {
-                            self.emit_drop_value(bt, &bty);
+                        // DOGFOOD 15 (v4.7): `VecPush` updates the
+                        // header in the base temp. For a variable
+                        // that temp IS the variable, but for a
+                        // field/index/deref place it is a copy —
+                        // write the header back to the place
+                        // (without dropping: it is the same Vec),
+                        // or the push silently does not persist.
+                        match base.as_ref() {
+                            Expr::Ident(_) => {}
+                            Expr::Field { base: inner, name } => {
+                                let (loc, fty, root, _) =
+                                    self.field_loc(inner, name)?;
+                                self.store_field_value(loc, bt, &fty);
+                                if let Some(root) = root {
+                                    self.set_owned(&root, true);
+                                }
+                            }
+                            Expr::Index { .. } => {
+                                self.lower_store(base, bt)?;
+                            }
+                            Expr::Unary {
+                                op: UnOp::Deref,
+                                expr,
+                            } => {
+                                let (at2, aty) = self.lower_expr(expr)?;
+                                if matches!(aty, IrTy::Guard(_)) {
+                                    for s in 0..slot_count(&bty) {
+                                        self.emit(IrInstr::StoreOff {
+                                            base: at2,
+                                            offset: 8 - (s * 8) as i64,
+                                            src: bt + s as u32,
+                                        });
+                                    }
+                                } else {
+                                    for s in 0..slot_count(&bty) {
+                                        let addr = self.fresh_temp();
+                                        let off =
+                                            self.const_val((s * 8) as i64);
+                                        self.emit(IrInstr::Bin {
+                                            dest: addr,
+                                            op: IrBinOp::Add,
+                                            lhs: at2,
+                                            rhs: off,
+                                        });
+                                        self.emit(IrInstr::Store {
+                                            addr,
+                                            src: bt + s as u32,
+                                        });
+                                    }
+                                }
+                            }
+                            // A temporary Vec (e.g.
+                            // `make_vec().push(1)`) has no owner:
+                            // free it now that the push is done.
+                            // Phase 7: a `Vec<String>` temporary
+                            // drops its elements too.
+                            _ => {
+                                self.emit_drop_value(bt, &bty);
+                            }
                         }
                         let t = self.fresh_temp();
                         self.emit(IrInstr::Const { dest: t, val: 0 });
@@ -10644,6 +10783,452 @@ impl FnLower {
                     }
                 };
                 return Ok(self.map_keys(map));
+            }
+            // v4.7 (DOGFOOD 4): `HashMap::values()`.
+            if name == "values" && args.is_empty() {
+                let (bt, bty) = self.lower_expr(base)?;
+                let (map, val_ty) = match &bty {
+                    IrTy::Map(v) => (bt, (**v).clone()),
+                    IrTy::Ptr(inner) => match inner.as_ref() {
+                        IrTy::Map(v) => {
+                            (self.load_vec_ptr(bt), (**v).clone())
+                        }
+                        _ => {
+                            return err(format!(
+                                "type `{bty}` has no method `values()` in codegen v0.1"
+                            ))
+                        }
+                    },
+                    _ => {
+                        return err(format!(
+                            "type `{bty}` has no method `values()` in codegen v0.1"
+                        ))
+                    }
+                };
+                return Ok(self.map_values(map, &val_ty));
+            }
+            // v4.7: `v.sort()` — call the prelude merge sort
+            // with `&mut Vec<T>` (the address of the Vec place;
+            // the header never moves, elements are permuted in
+            // the existing buffer). A temporary Vec is dropped
+            // after sorting.
+            if name == "sort" && args.is_empty() {
+                let (bt, bty) = self.lower_expr(base)?;
+                let elem = match &bty {
+                    IrTy::Vec(elem) => (**elem).clone(),
+                    IrTy::Ptr(inner) => match inner.as_ref() {
+                        IrTy::Vec(elem) => (**elem).clone(),
+                        _ => {
+                            return err(format!(
+                                "type `{bty}` has no method `sort()` in codegen v0.1"
+                            ))
+                        }
+                    },
+                    _ => {
+                        return err(format!(
+                            "type `{bty}` has no method `sort()` in codegen v0.1"
+                        ))
+                    }
+                };
+                let helper = match elem {
+                    IrTy::Int => "__ferra_sort_i32",
+                    IrTy::Float => "__ferra_sort_f64",
+                    IrTy::String => "__ferra_sort_string",
+                    IrTy::Bool => "__ferra_sort_bool",
+                    _ => {
+                        return err(format!(
+                            "`sort()` is not supported for element type `{elem}`"
+                        ))
+                    }
+                };
+                // Address of the Vec place.
+                let (addr, drop_after) = match base.as_ref() {
+                    Expr::Ident(var) => {
+                        match self.lookup_var(var) {
+                            Some(slot)
+                                if matches!(slot.ty, IrTy::Vec(_)) =>
+                            {
+                                let dest = self.fresh_temp();
+                                self.emit(IrInstr::AddrOf {
+                                    dest,
+                                    src: slot.temp,
+                                });
+                                (dest, None)
+                            }
+                            // `&mut Vec<T>` parameter: bt is
+                            // already the place address.
+                            _ => (bt, None),
+                        }
+                    }
+                    Expr::Field { base: inner, name: fname } => {
+                        let (loc, fty, root, _) =
+                            self.field_loc(inner, fname)?;
+                        match loc {
+                            FieldLoc::Slot(t) => {
+                                let dest = self.fresh_temp();
+                                self.emit(IrInstr::AddrOf {
+                                    dest,
+                                    src: t,
+                                });
+                                (dest, None)
+                            }
+                            FieldLoc::Ptr { ptr, off } => {
+                                let dest = self.fresh_temp();
+                                let off_t = self.const_val(off);
+                                self.emit(IrInstr::Bin {
+                                    dest,
+                                    op: IrBinOp::Add,
+                                    lhs: ptr,
+                                    rhs: off_t,
+                                });
+                                let _ = (fty, root);
+                                (dest, None)
+                            }
+                        }
+                    }
+                    Expr::Unary {
+                        op: UnOp::Deref,
+                        expr,
+                    } => {
+                        let (pt, pty) = self.lower_expr(expr)?;
+                        if matches!(pty, IrTy::Guard(_)) {
+                            // Guard value sits at offset 8
+                            // (see Vec push write-back).
+                            let dest = self.fresh_temp();
+                            let off_t = self.const_val(8);
+                            self.emit(IrInstr::Bin {
+                                dest,
+                                op: IrBinOp::Sub,
+                                lhs: pt,
+                                rhs: off_t,
+                            });
+                            (dest, None)
+                        } else {
+                            (pt, None)
+                        }
+                    }
+                    _ => {
+                        // Temporary (or index place): sort a
+                        // holder copy; the header does not
+                        // move, so the place stays valid.
+                        let holder = self.fresh_temp();
+                        self.emit(IrInstr::Copy {
+                            dest: holder,
+                            src: bt,
+                        });
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::AddrOf {
+                            dest,
+                            src: holder,
+                        });
+                        let drop_ty = if matches!(
+                            base.as_ref(),
+                            Expr::Index { .. }
+                        ) {
+                            None
+                        } else {
+                            Some((holder, bty.clone()))
+                        };
+                        (dest, drop_ty)
+                    }
+                };
+                self.emit(IrInstr::Call {
+                    dest: None,
+                    name: helper.to_string(),
+                    args: vec![addr],
+                });
+                if let Some((holder, hty)) = drop_after {
+                    self.emit_drop_value(holder, &hty);
+                }
+                let t = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: t, val: 0 });
+                return Ok((t, IrTy::Unit));
+            }
+            // v4.7: BufReader/BufWriter methods — call the io
+            // prelude with `&mut` receiver place address.
+            if matches!(
+                name.as_str(),
+                "read_line" | "read_bytes" | "write" | "write_line" | "flush"
+            ) {
+                let recv_name = match self.base_ir_ty(base)? {
+                    Some(IrTy::Struct { name: n, .. }) => Some(n),
+                    Some(IrTy::Ptr(inner)) => match *inner {
+                        IrTy::Struct { name: n, .. } => Some(n),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(recv) = recv_name {
+                    if recv == "BufReader" || recv == "BufWriter" {
+                        let helper = match (recv.as_str(), name.as_str()) {
+                            ("BufReader", "read_line") => {
+                                "__ferra_buf_read_line"
+                            }
+                            ("BufReader", "read_bytes") => {
+                                "__ferra_buf_read_bytes"
+                            }
+                            ("BufWriter", "write") => "__ferra_buf_write",
+                            ("BufWriter", "write_line") => {
+                                "__ferra_buf_write_line"
+                            }
+                            ("BufWriter", "flush") => "__ferra_buf_flush",
+                            _ => {
+                                return err(format!(
+                                    "type `{recv}` has no method `{name}()` in codegen"
+                                ))
+                            }
+                        };
+                        let (bt, bty) = self.lower_expr(base)?;
+                        let addr = match base.as_ref() {
+                            Expr::Ident(var) => {
+                                match self.lookup_var(var) {
+                                    Some(slot)
+                                        if matches!(
+                                            slot.ty,
+                                            IrTy::Struct { .. }
+                                        ) =>
+                                    {
+                                        let dest = self.fresh_temp();
+                                        self.emit(IrInstr::AddrOf {
+                                            dest,
+                                            src: slot.temp,
+                                        });
+                                        dest
+                                    }
+                                    _ => bt,
+                                }
+                            }
+                            Expr::Field {
+                                base: inner,
+                                name: fname,
+                            } => {
+                                let (loc, _, _, _) =
+                                    self.field_loc(inner, fname)?;
+                                match loc {
+                                    FieldLoc::Slot(t) => {
+                                        let dest = self.fresh_temp();
+                                        self.emit(IrInstr::AddrOf {
+                                            dest,
+                                            src: t,
+                                        });
+                                        dest
+                                    }
+                                    FieldLoc::Ptr { ptr, off } => {
+                                        let dest = self.fresh_temp();
+                                        let off_t = self.const_val(off);
+                                        self.emit(IrInstr::Bin {
+                                            dest,
+                                            op: IrBinOp::Add,
+                                            lhs: ptr,
+                                            rhs: off_t,
+                                        });
+                                        dest
+                                    }
+                                }
+                            }
+                            Expr::Unary {
+                                op: UnOp::Deref,
+                                expr,
+                            } => {
+                                let (pt, _) = self.lower_expr(expr)?;
+                                pt
+                            }
+                            _ => {
+                                // Temporary struct: mutate a
+                                // holder copy (first slot only
+                                // is copied by lower_expr, so
+                                // this only works for places;
+                                // typecheck requires a mutable
+                                // place, so temporaries are
+                                // already rejected there).
+                                let _ = bty;
+                                bt
+                            }
+                        };
+                        let mut call_args = vec![addr];
+                        for a in args {
+                            let (at, _) = self.lower_expr(a)?;
+                            call_args.push(at);
+                        }
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Call {
+                            dest: Some(dest),
+                            name: helper.to_string(),
+                            args: call_args,
+                        });
+                        let ok_ty = if recv == "BufReader" {
+                            IrTy::String
+                        } else {
+                            IrTy::Unit
+                        };
+                        return Ok((
+                            dest,
+                            IrTy::Result(
+                                Box::new(ok_ty),
+                                Box::new(IrTy::String),
+                            ),
+                        ));
+                    }
+                }
+            }
+            // v4.7: iterator adapters map/filter/fold with a
+            // bare function name. Source Vec is borrowed;
+            // String elements are cloned into the function.
+            if matches!(name.as_str(), "map" | "filter" | "fold") {
+                let (bt, bty) = self.lower_expr(base)?;
+                let (vec, elem) = match &bty {
+                    IrTy::Vec(e) => (bt, (**e).clone()),
+                    IrTy::Ptr(inner) => match inner.as_ref() {
+                        IrTy::Vec(e) => {
+                            (self.load_vec_ptr(bt), (**e).clone())
+                        }
+                        _ => {
+                            return err(format!(
+                                "type `{bty}` has no method `{name}()` in codegen"
+                            ))
+                        }
+                    },
+                    _ => {
+                        return err(format!(
+                            "type `{bty}` has no method `{name}()` in codegen"
+                        ))
+                    }
+                };
+                let (init, farg) = if name == "fold" {
+                    if args.len() != 2 {
+                        return err(
+                            "`fold()` takes 2 arguments".to_string(),
+                        );
+                    }
+                    let (it, ity) =
+                        self.lower_expr_ctx(&args[0], UseCtx::Move)?;
+                    (Some((it, ity)), &args[1])
+                } else {
+                    if args.len() != 1 {
+                        return err(format!(
+                            "`{name}()` takes 1 argument"
+                        ));
+                    }
+                    (None, &args[0])
+                };
+                let fname = match farg {
+                    Expr::Ident(n) => n.clone(),
+                    _ => {
+                        return err(format!(
+                            "`{name}()` expects a bare function name"
+                        ))
+                    }
+                };
+                let ret_ty = self
+                    .sigs
+                    .get(&fname)
+                    .map(|s| s.ret.clone())
+                    .ok_or_else(|| {
+                        format!("`{name}()` function `{fname}` not found")
+                    })?;
+                let n = self.fresh_temp();
+                self.emit(IrInstr::VecLen { dest: n, src: vec });
+                let one = self.const_val(1);
+                let i = self.const_val(0);
+                let top = self.fresh_label();
+                let done = self.fresh_label();
+                let next = self.fresh_label();
+                let dest = self.fresh_temp();
+                if name != "fold" {
+                    self.emit(IrInstr::VecNew { dest });
+                }
+                let acc = init.as_ref().map(|(t, _)| *t);
+                self.emit(IrInstr::Label(top));
+                let cond = self.fresh_temp();
+                self.emit(IrInstr::Bin {
+                    dest: cond,
+                    op: IrBinOp::Lt,
+                    lhs: i,
+                    rhs: n,
+                });
+                self.emit(IrInstr::JumpIfNot { cond, label: done });
+                let raw = self.map_vec_elem(vec, i);
+                let elem_arg = if elem == IrTy::String {
+                    let cloned = self.fresh_temp();
+                    self.emit(IrInstr::StrFrom {
+                        dest: cloned,
+                        src: raw,
+                    });
+                    cloned
+                } else {
+                    raw
+                };
+                if name == "map" {
+                    let mapped = self.fresh_temp();
+                    self.emit(IrInstr::Call {
+                        dest: Some(mapped),
+                        name: fname.clone(),
+                        args: vec![elem_arg],
+                    });
+                    self.emit(IrInstr::VecPush {
+                        vec: dest,
+                        elem: mapped,
+                    });
+                } else if name == "filter" {
+                    let keep = self.fresh_temp();
+                    self.emit(IrInstr::Call {
+                        dest: Some(keep),
+                        name: fname.clone(),
+                        args: vec![elem_arg],
+                    });
+                    self.emit(IrInstr::JumpIfNot {
+                        cond: keep,
+                        label: next,
+                    });
+                    let raw2 = self.map_vec_elem(vec, i);
+                    let pushed = if elem == IrTy::String {
+                        let cloned = self.fresh_temp();
+                        self.emit(IrInstr::StrFrom {
+                            dest: cloned,
+                            src: raw2,
+                        });
+                        cloned
+                    } else {
+                        raw2
+                    };
+                    self.emit(IrInstr::VecPush {
+                        vec: dest,
+                        elem: pushed,
+                    });
+                } else {
+                    let acc_t = acc.unwrap();
+                    let new_acc = self.fresh_temp();
+                    self.emit(IrInstr::Call {
+                        dest: Some(new_acc),
+                        name: fname.clone(),
+                        args: vec![acc_t, elem_arg],
+                    });
+                    self.emit(IrInstr::Copy {
+                        dest: acc_t,
+                        src: new_acc,
+                    });
+                }
+                self.emit(IrInstr::Label(next));
+                let i_next = self.fresh_temp();
+                self.emit(IrInstr::Bin {
+                    dest: i_next,
+                    op: IrBinOp::Add,
+                    lhs: i,
+                    rhs: one,
+                });
+                self.emit(IrInstr::Copy { dest: i, src: i_next });
+                self.emit(IrInstr::Jump { label: top });
+                self.emit(IrInstr::Label(done));
+                if name == "fold" {
+                    let (at, aty) = init.unwrap();
+                    return Ok((at, aty));
+                }
+                let out_elem = if name == "map" {
+                    ret_ty
+                } else {
+                    elem
+                };
+                return Ok((dest, IrTy::Vec(Box::new(out_elem))));
             }
             // B0c (G-10): `HashMap` methods. The base is a map value
             // or a `&HashMap` / `&mut HashMap` (a free function
@@ -11399,10 +11984,12 @@ impl FnLower {
                     &aty,
                     if name.as_str() == "Some" { "Option" } else { "Result" },
                 )?;
-                // A tuple payload's slot count, taken before
-                // `aty` moves into `full_ty` below.
+                // A tuple/struct payload's slot count, taken
+                // before `aty` moves into `full_ty` below.
                 let tuple_len = match &aty {
-                    IrTy::Tuple(elems) => Some(elems.len()),
+                    IrTy::Tuple(_) | IrTy::Struct { .. } => {
+                        Some(slot_count(&aty))
+                    }
                     _ => None,
                 };
                 let full_ty = match (name.as_str(), expected_enum) {
@@ -11926,15 +12513,17 @@ impl FnLower {
                 let (t, _) = self.lower_format(args)?;
                 Ok((t, IrTy::String))
             }
-            "std::fs::write" => {
+            "std::fs::write" | "std::fs::append" => {
                 // B0b: `std::fs::write(path, content)` -> the
                 // `ferra_write_to_string` helper, which returns a
+                // v4.6: `std::fs::append` is the same shape via
+                // `ferra_append_to_string` (append semantics).
                 // `Result<(), String>` box directly (`Ok` tag 0 with
                 // an unused payload, `Err` tag 1 with the message).
                 // The path and the content are only borrowed.
                 if args.len() != 2 {
                     return err(format!(
-                        "`std::fs::write` takes 2 arguments, got {}",
+                        "`{name}` takes 2 arguments, got {}",
                         args.len()
                     ));
                 }
@@ -11943,7 +12532,7 @@ impl FnLower {
                     IrTy::Str | IrTy::String => {}
                     _ => {
                         return err(format!(
-                            "`std::fs::write` expects `&str`, found `{pty}`"
+                            "`{name}` expects `&str`, found `{pty}`"
                         ))
                     }
                 }
@@ -11952,14 +12541,18 @@ impl FnLower {
                     IrTy::Str | IrTy::String => {}
                     _ => {
                         return err(format!(
-                            "`std::fs::write` expects `&str` or `String`, found `{cty}`"
+                            "`{name}` expects `&str` or `String`, found `{cty}`"
                         ))
                     }
                 }
                 let dest = self.fresh_temp();
                 self.emit(IrInstr::Call {
                     dest: Some(dest),
-                    name: "ferra_write_to_string".to_string(),
+                    name: if name == "std::fs::append" {
+                        "ferra_append_to_string".to_string()
+                    } else {
+                        "ferra_write_to_string".to_string()
+                    },
                     args: vec![pt, ct],
                 });
                 Ok((
@@ -11967,8 +12560,9 @@ impl FnLower {
                     IrTy::Result(Box::new(IrTy::Unit), Box::new(IrTy::String)),
                 ))
             }
-            "std::fs::write_bytes" => {
+            "std::fs::write_bytes" | "std::fs::append_bytes" => {
                 // B0b: `std::fs::write_bytes(path, bytes)` writes
+                // v4.6: `append_bytes` via `ferra_append_bytes`.
                 // the low byte of each element of a `Vec<u8>` (any
                 // integer element type) or a `&[u8]` slice, via
                 // `ferra_write_bytes(path, data, len)`. Returns a
@@ -11982,7 +12576,7 @@ impl FnLower {
                 // type checker.
                 if args.len() != 2 {
                     return err(format!(
-                        "`std::fs::write_bytes` takes 2 arguments, got {}",
+                        "`{name}` takes 2 arguments, got {}",
                         args.len()
                     ));
                 }
@@ -11991,7 +12585,7 @@ impl FnLower {
                     IrTy::Str | IrTy::String => {}
                     _ => {
                         return err(format!(
-                            "`std::fs::write_bytes` expects `&str`, found `{pty}`"
+                            "`{name}` expects `&str`, found `{pty}`"
                         ))
                     }
                 }
@@ -12000,7 +12594,11 @@ impl FnLower {
                 let dest = self.fresh_temp();
                 self.emit(IrInstr::Call {
                     dest: Some(dest),
-                    name: "ferra_write_bytes".to_string(),
+                    name: if name == "std::fs::append_bytes" {
+                        "ferra_append_bytes".to_string()
+                    } else {
+                        "ferra_write_bytes".to_string()
+                    },
                     args: vec![pt, data, len],
                 });
                 self.drop_net_slice_box(slice_box);
@@ -12426,6 +13024,448 @@ impl FnLower {
                     dest: Some(dest),
                     name: "ferra_unix_now".to_string(),
                     args: vec![],
+                });
+                Ok((dest, IrTy::Int))
+            }
+            // v4.6 (docs/design/V4.6.md §1): the rest of
+            // `std::time`, lowered from the one runtime helper
+            // `ferra_clock_nanos(kind)` (0 = wall clock, 1 =
+            // monotonic; total nanoseconds as `i64`).
+            "std::time::unix_now_parts" => {
+                if !args.is_empty() {
+                    return err(format!(
+                        "`std::time::unix_now_parts` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let total = self.fresh_temp();
+                let kind = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: kind, val: 0 });
+                self.emit(IrInstr::Call {
+                    dest: Some(total),
+                    name: "ferra_clock_nanos".to_string(),
+                    args: vec![kind],
+                });
+                let tuple_ty =
+                    IrTy::Tuple(vec![IrTy::Int, IrTy::Int]);
+                let base = self.alloc_for_ty(&tuple_ty);
+                let billion = self.fresh_temp();
+                self.emit(IrInstr::Const {
+                    dest: billion,
+                    val: 1_000_000_000,
+                });
+                self.emit(IrInstr::Bin {
+                    dest: base,
+                    op: IrBinOp::Div,
+                    lhs: total,
+                    rhs: billion,
+                });
+                self.emit(IrInstr::Bin {
+                    dest: base + 1,
+                    op: IrBinOp::Mod,
+                    lhs: total,
+                    rhs: billion,
+                });
+                Ok((base, tuple_ty))
+            }
+            "std::time::unix_now_millis"
+            | "std::time::monotonic_nanos" => {
+                if !args.is_empty() {
+                    return err(format!(
+                        "`{name}` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let kind = self.fresh_temp();
+                self.emit(IrInstr::Const {
+                    dest: kind,
+                    val: if name == "std::time::monotonic_nanos" {
+                        1
+                    } else {
+                        0
+                    },
+                });
+                let total = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(total),
+                    name: "ferra_clock_nanos".to_string(),
+                    args: vec![kind],
+                });
+                if name == "std::time::monotonic_nanos" {
+                    return Ok((total, IrTy::Int));
+                }
+                let million = self.fresh_temp();
+                self.emit(IrInstr::Const {
+                    dest: million,
+                    val: 1_000_000,
+                });
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Bin {
+                    dest,
+                    op: IrBinOp::Div,
+                    lhs: total,
+                    rhs: million,
+                });
+                Ok((dest, IrTy::Int))
+            }
+            "std::time::elapsed_nanos"
+            | "std::time::elapsed_millis" => {
+                if args.len() != 1 {
+                    return err(format!(
+                        "`{name}` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (start, sty) = self.lower_expr(&args[0])?;
+                if sty != IrTy::Int {
+                    return err(format!(
+                        "`{name}` expects `i64`, found `{sty}`"
+                    ));
+                }
+                let kind = self.fresh_temp();
+                self.emit(IrInstr::Const { dest: kind, val: 1 });
+                let now = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(now),
+                    name: "ferra_clock_nanos".to_string(),
+                    args: vec![kind],
+                });
+                let diff = self.fresh_temp();
+                self.emit(IrInstr::Bin {
+                    dest: diff,
+                    op: IrBinOp::Sub,
+                    lhs: now,
+                    rhs: start,
+                });
+                if name == "std::time::elapsed_nanos" {
+                    return Ok((diff, IrTy::Int));
+                }
+                let million = self.fresh_temp();
+                self.emit(IrInstr::Const {
+                    dest: million,
+                    val: 1_000_000,
+                });
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Bin {
+                    dest,
+                    op: IrBinOp::Div,
+                    lhs: diff,
+                    rhs: million,
+                });
+                Ok((dest, IrTy::Int))
+            }
+            "std::io::read_fd" => {
+                if args.len() != 2 {
+                    return err(format!(
+                        "`std::io::read_fd` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let (fd, _) = self.lower_expr(&args[0])?;
+                let (n, _) = self.lower_expr(&args[1])?;
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_io_read_fd".to_string(),
+                    args: vec![fd, n],
+                });
+                Ok((
+                    dest,
+                    IrTy::Result(
+                        Box::new(IrTy::String),
+                        Box::new(IrTy::String),
+                    ),
+                ))
+            }
+            "std::io::write_fd" => {
+                if args.len() != 2 {
+                    return err(format!(
+                        "`std::io::write_fd` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let (fd, _) = self.lower_expr(&args[0])?;
+                let (st0, sty) = self.lower_expr(&args[1])?;
+                let st = match &sty {
+                    IrTy::Str | IrTy::String => st0,
+                    IrTy::Ptr(inner)
+                        if matches!(
+                            inner.as_ref(),
+                            IrTy::Str | IrTy::String
+                        ) =>
+                    {
+                        self.load_vec_ptr(st0)
+                    }
+                    _ => {
+                        return err(format!(
+                            "`std::io::write_fd` expects `&str`, found `{sty}`"
+                        ))
+                    }
+                };
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_io_write_fd".to_string(),
+                    args: vec![fd, st],
+                });
+                Ok((
+                    dest,
+                    IrTy::Result(
+                        Box::new(IrTy::Unit),
+                        Box::new(IrTy::String),
+                    ),
+                ))
+            }
+            "std::io::close_fd" => {
+                if args.len() != 1 {
+                    return err(format!(
+                        "`std::io::close_fd` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (fd, _) = self.lower_expr(&args[0])?;
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_io_close_fd".to_string(),
+                    args: vec![fd],
+                });
+                Ok((
+                    dest,
+                    IrTy::Result(
+                        Box::new(IrTy::Unit),
+                        Box::new(IrTy::String),
+                    ),
+                ))
+            }
+            "__ferra_io_open" => {
+                if args.len() != 2 {
+                    return err(
+                        "`__ferra_io_open` takes 2 arguments".to_string(),
+                    );
+                }
+                let (pt, _) = self.lower_expr(&args[0])?;
+                let (mt, _) = self.lower_expr(&args[1])?;
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_io_open".to_string(),
+                    args: vec![pt, mt],
+                });
+                Ok((dest, IrTy::Int))
+            }
+            "std::process::spawn" | "std::process::spawn_pipe" => {
+                if args.len() != 2 {
+                    return err(format!(
+                        "`{name}` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let mut temps = Vec::new();
+                for a in args {
+                    let (t, ty) = self.lower_expr(a)?;
+                    match ty {
+                        IrTy::Str | IrTy::String => temps.push(t),
+                        _ => {
+                            return err(format!(
+                                "`{name}` expects `&str`, found `{ty}`"
+                            ))
+                        }
+                    }
+                }
+                let pipe = self.const_val(
+                    if name == "std::process::spawn_pipe" {
+                        1
+                    } else {
+                        0
+                    },
+                );
+                temps.push(pipe);
+                let packed = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(packed),
+                    name: "ferra_process_spawn".to_string(),
+                    args: temps,
+                });
+                // packed = (pid << 32) | (fd & 0xffffffff), -1 fail
+                let neg_one = self.const_val(-1);
+                let failed = self.fresh_temp();
+                self.emit(IrInstr::Bin {
+                    dest: failed,
+                    op: IrBinOp::Eq,
+                    lhs: packed,
+                    rhs: neg_one,
+                });
+                let err_label = self.fresh_label();
+                let done_label = self.fresh_label();
+                let result = self.fresh_temp();
+                self.emit(IrInstr::JumpIf {
+                    cond: failed,
+                    label: err_label,
+                });
+                let c32 = self.const_val(32);
+                let pid = self.fresh_temp();
+                self.emit(IrInstr::Bin {
+                    dest: pid,
+                    op: IrBinOp::Shr,
+                    lhs: packed,
+                    rhs: c32,
+                });
+                if name == "std::process::spawn" {
+                    self.emit(IrInstr::EnumNew {
+                        dest: result,
+                        tag: 0,
+                        payload: pid,
+                    });
+                } else {
+                    let mask = self.const_val(0xFFFF_FFFF);
+                    let fd = self.fresh_temp();
+                    self.emit(IrInstr::Bin {
+                        dest: fd,
+                        op: IrBinOp::BitAnd,
+                        lhs: packed,
+                        rhs: mask,
+                    });
+                    self.emit(IrInstr::EnumNewMulti {
+                        dest: result,
+                        tag: 0,
+                        payloads: vec![pid, fd],
+                    });
+                }
+                self.emit(IrInstr::Jump { label: done_label });
+                self.emit(IrInstr::Label(err_label));
+                let (lit, _) = self.lower_expr(&Expr::Str(
+                    "cannot spawn process".to_string(),
+                ))?;
+                let msg = self.fresh_temp();
+                self.emit(IrInstr::StrFrom {
+                    dest: msg,
+                    src: lit,
+                });
+                if name == "std::process::spawn" {
+                    self.emit(IrInstr::EnumNew {
+                        dest: result,
+                        tag: 1,
+                        payload: msg,
+                    });
+                } else {
+                    // Err box for Result<(i64,i32),String>:
+                    // [tag][msg][unused] to match multi layout.
+                    let zero = self.const_val(0);
+                    self.emit(IrInstr::EnumNewMulti {
+                        dest: result,
+                        tag: 1,
+                        payloads: vec![msg, zero],
+                    });
+                }
+                self.emit(IrInstr::Label(done_label));
+                if name == "std::process::spawn" {
+                    Ok((
+                        result,
+                        IrTy::Result(
+                            Box::new(IrTy::Int),
+                            Box::new(IrTy::String),
+                        ),
+                    ))
+                } else {
+                    Ok((
+                        result,
+                        IrTy::Result(
+                            Box::new(IrTy::Tuple(vec![
+                                IrTy::Int,
+                                IrTy::Int,
+                            ])),
+                            Box::new(IrTy::String),
+                        ),
+                    ))
+                }
+            }
+            "std::process::wait" => {
+                if args.len() != 1 {
+                    return err(format!(
+                        "`std::process::wait` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (pid, _) = self.lower_expr(&args[0])?;
+                let code = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(code),
+                    name: "ferra_process_wait".to_string(),
+                    args: vec![pid],
+                });
+                let neg_one = self.const_val(-1);
+                let failed = self.fresh_temp();
+                self.emit(IrInstr::Bin {
+                    dest: failed,
+                    op: IrBinOp::Eq,
+                    lhs: code,
+                    rhs: neg_one,
+                });
+                let err_label = self.fresh_label();
+                let done_label = self.fresh_label();
+                let result = self.fresh_temp();
+                self.emit(IrInstr::JumpIf {
+                    cond: failed,
+                    label: err_label,
+                });
+                self.emit(IrInstr::EnumNew {
+                    dest: result,
+                    tag: 0,
+                    payload: code,
+                });
+                self.emit(IrInstr::Jump { label: done_label });
+                self.emit(IrInstr::Label(err_label));
+                let (lit, _) = self.lower_expr(&Expr::Str(
+                    "cannot wait for process".to_string(),
+                ))?;
+                let msg = self.fresh_temp();
+                self.emit(IrInstr::StrFrom {
+                    dest: msg,
+                    src: lit,
+                });
+                self.emit(IrInstr::EnumNew {
+                    dest: result,
+                    tag: 1,
+                    payload: msg,
+                });
+                self.emit(IrInstr::Label(done_label));
+                Ok((
+                    result,
+                    IrTy::Result(
+                        Box::new(IrTy::Int),
+                        Box::new(IrTy::String),
+                    ),
+                ))
+            }
+            "std::process::id" => {
+                if !args.is_empty() {
+                    return err(format!(
+                        "`std::process::id` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_process_id".to_string(),
+                    args: vec![],
+                });
+                Ok((dest, IrTy::Int))
+            }
+            "std::process::exit" => {
+                if args.len() != 1 {
+                    return err(format!(
+                        "`std::process::exit` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (code, _) = self.lower_expr(&args[0])?;
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: "ferra_process_exit".to_string(),
+                    args: vec![code],
                 });
                 Ok((dest, IrTy::Int))
             }
@@ -12897,7 +13937,14 @@ impl FnLower {
                         Box::new(IrTy::Vec(Box::new(IrTy::Int))),
                         Box::new(IrTy::String),
                     )),
-                    "std::time::unix_now" => Some(IrTy::Int),
+                    "std::time::unix_now"
+                    | "std::time::unix_now_millis"
+                    | "std::time::monotonic_nanos"
+                    | "std::time::elapsed_nanos"
+                    | "std::time::elapsed_millis" => Some(IrTy::Int),
+                    "std::time::unix_now_parts" => Some(IrTy::Tuple(
+                        vec![IrTy::Int, IrTy::Int],
+                    )),
                     // `std::net` (docs/design/NET.md §1.1/§1.7).
                     "std::net::TcpListener::bind" => Some(IrTy::Result(
                         Box::new(IrTy::TcpListener),
@@ -12919,13 +13966,38 @@ impl FnLower {
                     )),
                     "std::fs::write"
                     | "std::fs::write_bytes"
+                    | "std::fs::append"
+                    | "std::fs::append_bytes"
                     | "std::fs::set_executable" => Some(IrTy::Result(
                         Box::new(IrTy::Unit),
                         Box::new(IrTy::String),
                     )),
                     "println!" | "print!" | "eprintln!" | "eprint!"
                     | "assert!" | "assert_eq!" => Some(IrTy::Unit),
-                    "std::process::run_capture" => Some(IrTy::Int),
+                    "std::process::run_capture"
+                    | "std::process::id"
+                    | "std::process::exit"
+                    | "__ferra_io_open" => Some(IrTy::Int),
+                    "std::io::read_fd" => Some(IrTy::Result(
+                        Box::new(IrTy::String),
+                        Box::new(IrTy::String),
+                    )),
+                    "std::io::write_fd" | "std::io::close_fd" => {
+                        Some(IrTy::Result(
+                            Box::new(IrTy::Unit),
+                            Box::new(IrTy::String),
+                        ))
+                    }
+                    "std::process::spawn" | "std::process::wait" => {
+                        Some(IrTy::Result(
+                            Box::new(IrTy::Int),
+                            Box::new(IrTy::String),
+                        ))
+                    }
+                    "std::process::spawn_pipe" => Some(IrTy::Result(
+                        Box::new(IrTy::Tuple(vec![IrTy::Int, IrTy::Int])),
+                        Box::new(IrTy::String),
+                    )),
                     _ => {
                         if let Some((enum_name, _)) = name.split_once("::") {
                             if self.tables.enums.contains_key(enum_name) {
@@ -13015,6 +14087,36 @@ impl FnLower {
                     "lines" | "split" | "keys" => {
                         Some(IrTy::Vec(Box::new(IrTy::String)))
                     }
+                    "values" => match self.base_ir_ty(base)? {
+                        Some(IrTy::Map(val)) => {
+                            Some(IrTy::Vec(val))
+                        }
+                        Some(IrTy::Ptr(inner)) => match *inner {
+                            IrTy::Map(val) => Some(IrTy::Vec(val)),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    "sort" => Some(IrTy::Unit),
+                    "read_line" | "read_bytes" => Some(IrTy::Result(
+                        Box::new(IrTy::String),
+                        Box::new(IrTy::String),
+                    )),
+                    "write_line" | "flush" => Some(IrTy::Result(
+                        Box::new(IrTy::Unit),
+                        Box::new(IrTy::String),
+                    )),
+                    "map" | "filter" => match self.base_ir_ty(base)? {
+                        Some(IrTy::Vec(elem)) => {
+                            Some(IrTy::Vec(elem))
+                        }
+                        Some(IrTy::Ptr(inner)) => match *inner {
+                            IrTy::Vec(elem) => Some(IrTy::Vec(elem)),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    "fold" => None,
                     "is_empty"
                     | "starts_with"
                     | "ends_with"

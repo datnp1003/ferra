@@ -1,0 +1,36 @@
+// DOGFOOD 1 (fixed in v1.1, regression fixture in v4.7): a
+// move in one branch must not poison uses in the other
+// branch. Expected stdout: `ok`.
+fn take(s: String) -> i32 {
+    return s.len();
+}
+
+fn main() {
+    let args = std::env::args();
+    let s = String::from("hi");
+    let mut n = 0;
+    if args.len() > 100 {
+        n = take(s);
+    } else {
+        n = s.len();
+    }
+    let mut m: HashMap<String, i32> = HashMap::new();
+    let mut words: Vec<String> = Vec::new();
+    let w = String::from("hi");
+    if m.contains(&w) {
+        match m.get(&w) {
+            Some(c) => {
+                m.insert(w, c + 1);
+            },
+            None => {},
+        }
+    } else {
+        m.insert(w.to_string(), 1);
+        words.push(w);
+    }
+    if n == 2 && words.len() == 1 {
+        println!("ok");
+    } else {
+        println!("bad {} {}", n, words.len());
+    }
+}

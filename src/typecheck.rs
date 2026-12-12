@@ -5070,8 +5070,8 @@ fn unify_param(
                     // v4.2: `std::time::unix_now` needs the hosted
                     // clock (`clock_gettime`); no clock exists yet
                     // in freestanding mode.
-                    "std::time::unix_now" => Some(
-                        "std::time::unix_now is not available in freestanding mode: no clock exists yet"
+                    n if n.starts_with("std::time::") => Some(
+                        "std::time is not available in freestanding mode: no clock exists yet"
                             .to_string(),
                     ),
                     "std::thread::spawn" => Some(
@@ -5112,10 +5112,20 @@ fn unify_param(
                         "std::net is not available in freestanding mode: no network stack exists yet (FerOS F6)"
                             .to_string(),
                     ),
-                    "std::process::run_capture" => Some(
+                    n if n.starts_with("std::process::") => Some(
                         "std::process is not available in freestanding mode: no processes exist yet (FerOS user processes)"
                             .to_string(),
                     ),
+                    n if n.starts_with("std::io::")
+                        || n.starts_with("__ferra_buf_")
+                        || n == "__ferra_io_read_all"
+                        || n == "__ferra_io_open" =>
+                    {
+                        Some(
+                            "std::io fd APIs are not available in freestanding mode: no file descriptors exist yet"
+                                .to_string(),
+                        )
+                    }
                     n if n.starts_with("Mutex::") => Some(
                         "std::thread / Mutex is not available in freestanding mode: no scheduler exists yet (FerOS F2)"
                             .to_string(),
@@ -5228,6 +5238,86 @@ fn unify_param(
                                 "`std::process::run_capture` expects `&str` arguments, found `{at}`"
                             ));
                         }
+                    }
+                    return Ok(Ty::Int(IntTy::I32));
+                }
+                // v4.7: std::process spawn/wait/spawn_pipe/id/exit
+                // (Linux x86-64 only; gated at build time).
+                "std::process::spawn" | "std::process::spawn_pipe" => {
+                    if args.len() != 2 {
+                        return self.err(format!(
+                            "`{name}` takes 2 arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    let str_ref = Ty::Ref {
+                        mutable: false,
+                        inner: Box::new(Ty::Str),
+                    };
+                    for a in args {
+                        let at = self.infer(a, Some(&str_ref))?;
+                        if !types_match(&at, &str_ref) && at != Ty::String {
+                            return self.err(format!(
+                                "`{name}` expects `&str` arguments, found `{at}`"
+                            ));
+                        }
+                    }
+                    if name == "std::process::spawn" {
+                        return Ok(Ty::Named(
+                            "Result".to_string(),
+                            vec![Ty::Int(IntTy::I64), Ty::String],
+                        ));
+                    }
+                    return Ok(Ty::Named(
+                        "Result".to_string(),
+                        vec![
+                            Ty::Tuple(vec![
+                                Ty::Int(IntTy::I64),
+                                Ty::Int(IntTy::I32),
+                            ]),
+                            Ty::String,
+                        ],
+                    ));
+                }
+                "std::process::wait" => {
+                    if args.len() != 1 {
+                        return self.err(format!(
+                            "`std::process::wait` takes 1 argument, got {}",
+                            args.len()
+                        ));
+                    }
+                    let at = self.infer(&args[0], Some(&Ty::Int(IntTy::I64)))?;
+                    if at != Ty::Int(IntTy::I64) {
+                        return self.err(format!(
+                            "`std::process::wait` expects `i64`, found `{at}`"
+                        ));
+                    }
+                    return Ok(Ty::Named(
+                        "Result".to_string(),
+                        vec![Ty::Int(IntTy::I32), Ty::String],
+                    ));
+                }
+                "std::process::id" => {
+                    if !args.is_empty() {
+                        return self.err(format!(
+                            "`std::process::id` takes 0 arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    return Ok(Ty::Int(IntTy::I64));
+                }
+                "std::process::exit" => {
+                    if args.len() != 1 {
+                        return self.err(format!(
+                            "`std::process::exit` takes 1 argument, got {}",
+                            args.len()
+                        ));
+                    }
+                    let at = self.infer(&args[0], Some(&Ty::Int(IntTy::I32)))?;
+                    if at != Ty::Int(IntTy::I32) {
+                        return self.err(format!(
+                            "`std::process::exit` expects `i32`, found `{at}`"
+                        ));
                     }
                     return Ok(Ty::Int(IntTy::I32));
                 }
@@ -5615,6 +5705,121 @@ fn unify_param(
                 }
                 return Ok(Ty::Int(IntTy::I64));
             }
+            // v4.6 (docs/design/V4.6.md §1): the rest of
+            // `std::time`. `unix_now_parts` returns the wall
+            // clock as `(epoch seconds, nanoseconds)` from one
+            // read; `unix_now_millis` epoch milliseconds;
+            // `monotonic_nanos` a monotonic instant value
+            // (`i64` nanoseconds, unspecified origin — duration
+            // arithmetic is subtraction); `elapsed_nanos` /
+            // `elapsed_millis` measure from such an instant.
+            // Same target gate as `unix_now` (Linux + macOS
+            // x86-64; main.rs rejects Windows / macOS ARM64,
+            // freestanding is rejected above).
+            if name == "std::time::unix_now_parts" {
+                if !args.is_empty() {
+                    return self.err(format!(
+                        "`std::time::unix_now_parts` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                return Ok(Ty::Tuple(vec![
+                    Ty::Int(IntTy::I64),
+                    Ty::Int(IntTy::I32),
+                ]));
+            }
+            if name == "std::time::unix_now_millis"
+                || name == "std::time::monotonic_nanos"
+            {
+                if !args.is_empty() {
+                    return self.err(format!(
+                        "`{name}` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                return Ok(Ty::Int(IntTy::I64));
+            }
+            if name == "std::time::elapsed_nanos"
+                || name == "std::time::elapsed_millis"
+            {
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`{name}` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let at = self.infer(&args[0], Some(&Ty::Int(IntTy::I64)))?;
+                if !types_match(&at, &Ty::Int(IntTy::I64)) {
+                    return self.err(format!(
+                        "`{name}` expects `i64`, found `{at}`"
+                    ));
+                }
+                return Ok(Ty::Int(IntTy::I64));
+            }
+            // v4.6 (docs/design/V4.6.md §2): `std::fs::append`
+            // / `append_bytes` — the `write` / `write_bytes`
+            // shapes with append semantics (create if missing,
+            // never truncate, write at end of file).
+            if name == "std::fs::append" {
+                if args.len() != 2 {
+                    return self.err(format!(
+                        "`std::fs::append` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let str_ref = Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(Ty::Str),
+                };
+                let pt = self.infer(&args[0], Some(&str_ref))?;
+                if !types_match(&pt, &str_ref) {
+                    return self.err(format!(
+                        "`std::fs::append` expects `&str` as its first argument, found `{pt}`"
+                    ));
+                }
+                let ct = self.infer(&args[1], None)?;
+                if ct != Ty::String && ct != str_ref {
+                    return self.err(format!(
+                        "`std::fs::append` expects `&str` or `String` as its second argument, found `{ct}`"
+                    ));
+                }
+                return Ok(Ty::Named(
+                    "Result".to_string(),
+                    vec![Ty::Unit, Ty::String],
+                ));
+            }
+            if name == "std::fs::append_bytes" {
+                if args.len() != 2 {
+                    return self.err(format!(
+                        "`std::fs::append_bytes` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let str_ref = Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(Ty::Str),
+                };
+                let pt = self.infer(&args[0], Some(&str_ref))?;
+                if !types_match(&pt, &str_ref) {
+                    return self.err(format!(
+                        "`std::fs::append_bytes` expects `&str` as its first argument, found `{pt}`"
+                    ));
+                }
+                let bt = self.infer(&args[1], None)?;
+                let is_bytes = match strip_refs(bt.clone()) {
+                    Ty::Vec(t) | Ty::Slice(t) => is_int(&t),
+                    _ => false,
+                };
+                if !is_bytes {
+                    return self.err(format!(
+                        "`std::fs::append_bytes` expects `Vec<u8>` or `&[u8]` as its second argument, found `{bt}`"
+                    ));
+                }
+                return Ok(Ty::Named(
+                    "Result".to_string(),
+                    vec![Ty::Unit, Ty::String],
+                ));
+            }
             // B0b: `std::fs::write(path: &str, content: &str)` /
             // `std::fs::write(path, content: String)` writes a whole
             // file (created or truncated), returning `Ok(())` or
@@ -5864,6 +6069,98 @@ fn unify_param(
                     "Result".to_string(),
                     vec![Ty::String, Ty::String],
                 ));
+            }
+            // v4.7: std::io fd APIs (Linux + macOS x86-64;
+            // gated at build time elsewhere).
+            if name == "std::io::read_fd" {
+                if args.len() != 2 {
+                    return self.err(format!(
+                        "`std::io::read_fd` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                for a in args {
+                    let at = self.infer(a, Some(&Ty::Int(IntTy::I32)))?;
+                    if at != Ty::Int(IntTy::I32) {
+                        return self.err(format!(
+                            "`std::io::read_fd` expects `i32` arguments, found `{at}`"
+                        ));
+                    }
+                }
+                return Ok(Ty::Named(
+                    "Result".to_string(),
+                    vec![Ty::String, Ty::String],
+                ));
+            }
+            if name == "std::io::write_fd" {
+                if args.len() != 2 {
+                    return self.err(format!(
+                        "`std::io::write_fd` takes 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let at = self.infer(&args[0], Some(&Ty::Int(IntTy::I32)))?;
+                if at != Ty::Int(IntTy::I32) {
+                    return self.err(format!(
+                        "`std::io::write_fd` expects `i32` fd, found `{at}`"
+                    ));
+                }
+                let str_ref = Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(Ty::Str),
+                };
+                let at = self.infer(&args[1], Some(&str_ref))?;
+                if !types_match(&at, &str_ref) && at != Ty::String {
+                    return self.err(format!(
+                        "`std::io::write_fd` expects `&str`, found `{at}`"
+                    ));
+                }
+                return Ok(Ty::Named(
+                    "Result".to_string(),
+                    vec![Ty::Unit, Ty::String],
+                ));
+            }
+            if name == "std::io::close_fd" {
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`std::io::close_fd` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let at = self.infer(&args[0], Some(&Ty::Int(IntTy::I32)))?;
+                if at != Ty::Int(IntTy::I32) {
+                    return self.err(format!(
+                        "`std::io::close_fd` expects `i32`, found `{at}`"
+                    ));
+                }
+                return Ok(Ty::Named(
+                    "Result".to_string(),
+                    vec![Ty::Unit, Ty::String],
+                ));
+            }
+            if name == "__ferra_io_open" {
+                if args.len() != 2 {
+                    return self.err(
+                        "`__ferra_io_open` takes 2 arguments".to_string(),
+                    );
+                }
+                let str_ref = Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(Ty::Str),
+                };
+                let at = self.infer(&args[0], Some(&str_ref))?;
+                if !types_match(&at, &str_ref) && at != Ty::String {
+                    return self.err(format!(
+                        "`__ferra_io_open` expects `&str`, found `{at}`"
+                    ));
+                }
+                let at = self.infer(&args[1], Some(&Ty::Int(IntTy::I32)))?;
+                if at != Ty::Int(IntTy::I32) {
+                    return self.err(format!(
+                        "`__ferra_io_open` expects `i32` mode, found `{at}`"
+                    ));
+                }
+                return Ok(Ty::Int(IntTy::I64));
             }
             // v1.3: `std::sync::mpsc::channel(cap)` creates a
             // bounded channel, returning the `(Sender<T>,
@@ -6418,7 +6715,12 @@ fn unify_param(
                 if let Ty::RawPtr { mutable, inner } = bt {
                     return self.infer_raw_ptr_method(base, name, &mutable, &inner, args);
                 }
-                if bt != Ty::Error {
+                // v4.7: `BufWriter::write` is handled below.
+                let is_buf_writer = matches!(
+                    strip_refs(bt.clone()),
+                    Ty::Named(ref n, ref a) if n == "BufWriter" && a.is_empty()
+                );
+                if bt != Ty::Error && !is_buf_writer {
                     return self.err(format!(
                         "type `{bt}` has no method `{name}()`"
                     ));
@@ -7508,6 +7810,238 @@ fn unify_param(
                     )),
                 };
             }
+            // v4.7 (DOGFOOD 4): `m.values()` — live values in
+            // insertion order, pairing with `keys()[i]`.
+            if name == "values" && args.is_empty() {
+                let bt = strip_refs(self.infer(base, None)?);
+                return match bt {
+                    Ty::Named(n, a)
+                        if n == "HashMap" && a.len() == 2 =>
+                    {
+                        Ok(Ty::Vec(Box::new(a[1].clone())))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `values()`"
+                    )),
+                };
+            }
+            // v4.7: `v.sort()` — stable merge sort in place
+            // (prelude; docs/design/V4.7.md section 5).
+            if name == "sort" && args.is_empty() {
+                let bt = self.infer(base, None)?;
+                let bt_is_mut_ref =
+                    matches!(bt, Ty::Ref { mutable: true, .. });
+                let bt_stripped = strip_refs(bt.clone());
+                return match bt_stripped {
+                    Ty::Vec(elem) => {
+                        let ok = matches!(
+                            *elem,
+                            Ty::Int(IntTy::I32)
+                                | Ty::Int(IntTy::I64)
+                                | Ty::Float(_)
+                                | Ty::String
+                                | Ty::Bool
+                        );
+                        if !ok {
+                            return self.err(format!(
+                                "`sort()` is not supported for `Vec<{elem}>` (supported: i32, i64, f32, f64, String, bool)"
+                            ));
+                        }
+                        if !bt_is_mut_ref {
+                            self.check_mutable_place(base)?;
+                        }
+                        Ok(Ty::Unit)
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt_stripped}` has no method `sort()`"
+                    )),
+                };
+            }
+            // v4.7: BufReader/BufWriter methods (prelude
+            // structs; docs/design/V4.7.md section 2).
+            if matches!(
+                name.as_str(),
+                "read_line" | "read_bytes" | "write" | "write_line" | "flush"
+            ) {
+                let bt = self.infer(base, None)?;
+                let bt_is_mut_ref =
+                    matches!(bt, Ty::Ref { mutable: true, .. });
+                let bt_stripped = strip_refs(bt.clone());
+                let recv = match &bt_stripped {
+                    Ty::Named(n, a) if a.is_empty() => n.clone(),
+                    _ => String::new(),
+                };
+                if recv == "BufReader" || recv == "BufWriter" {
+                    if !bt_is_mut_ref {
+                        self.check_mutable_place(base)?;
+                    }
+                    let result_string = Ty::Named(
+                        "Result".to_string(),
+                        vec![Ty::String, Ty::String],
+                    );
+                    let result_unit = Ty::Named(
+                        "Result".to_string(),
+                        vec![Ty::Unit, Ty::String],
+                    );
+                    return match (recv.as_str(), name.as_str()) {
+                        ("BufReader", "read_line") if args.is_empty() => {
+                            Ok(result_string)
+                        }
+                        ("BufReader", "read_bytes") if args.len() == 1 => {
+                            let at = self.infer(
+                                &args[0],
+                                Some(&Ty::Int(IntTy::I32)),
+                            )?;
+                            if at != Ty::Int(IntTy::I32) {
+                                return self.err(format!(
+                                    "`read_bytes()` expects `i32`, found `{at}`"
+                                ));
+                            }
+                            Ok(result_string)
+                        }
+                        ("BufWriter", "write" | "write_line")
+                            if args.len() == 1 =>
+                        {
+                            let str_ref = Ty::Ref {
+                                mutable: false,
+                                inner: Box::new(Ty::Str),
+                            };
+                            let at = self.infer(&args[0], Some(&str_ref))?;
+                            if !types_match(&at, &str_ref)
+                                && at != Ty::String
+                            {
+                                return self.err(format!(
+                                    "`{name}()` expects `&str`, found `{at}`"
+                                ));
+                            }
+                            Ok(result_unit)
+                        }
+                        ("BufWriter", "flush") if args.is_empty() => {
+                            Ok(result_unit)
+                        }
+                        _ => self.err(format!(
+                            "type `{bt_stripped}` has no method `{name}()` with {} argument(s)",
+                            args.len()
+                        )),
+                    };
+                }
+                if bt_stripped == Ty::Error {
+                    return Ok(Ty::Error);
+                }
+                // Not a buffered type: fall through so trait /
+                // no-method handling reports it (an inherent
+                // `write` would have been rewritten in expand).
+            }
+            // v4.7: iterator adapters map/filter/fold taking a
+            // bare function name (no closures in Ferra).
+            if matches!(name.as_str(), "map" | "filter" | "fold") {
+                let bt = strip_refs(self.infer(base, None)?);
+                let elem = match &bt {
+                    Ty::Vec(e) => (**e).clone(),
+                    Ty::Error => return Ok(Ty::Error),
+                    _ => {
+                        return self.err(format!(
+                            "type `{bt}` has no method `{name}()`"
+                        ));
+                    }
+                };
+                let supported = |t: &Ty| {
+                    matches!(
+                        t,
+                        Ty::Int(IntTy::I32)
+                            | Ty::Int(IntTy::I64)
+                            | Ty::Float(FloatTy::F64)
+                            | Ty::String
+                            | Ty::Bool
+                    )
+                };
+                if !supported(&elem) {
+                    return self.err(format!(
+                        "`{name}()` is not supported for `Vec<{elem}>` (supported element types: i32, i64, f64, String, bool)"
+                    ));
+                }
+                let (init_ty, farg) = if name == "fold" {
+                    if args.len() != 2 {
+                        return self.err(format!(
+                            "`fold()` takes 2 arguments (init, function name), got {}",
+                            args.len()
+                        ));
+                    }
+                    (Some(self.infer(&args[0], None)?), &args[1])
+                } else {
+                    if args.len() != 1 {
+                        return self.err(format!(
+                            "`{name}()` takes 1 argument (a function name), got {}",
+                            args.len()
+                        ));
+                    }
+                    (None, &args[0])
+                };
+                let fname = match farg {
+                    Expr::Ident(n) => n.clone(),
+                    _ => {
+                        return self.err(format!(
+                            "`{name}()` expects a bare function name (Ferra has no closures or function pointers yet)"
+                        ));
+                    }
+                };
+                let Some(sig) = self.fns.get(&fname).cloned() else {
+                    return self.err(format!(
+                        "`{name}()` function `{fname}` not found"
+                    ));
+                };
+                if !sig.type_params.is_empty() {
+                    return self.err(format!(
+                        "`{name}()` function `{fname}` is generic; generic adapter functions are not supported"
+                    ));
+                }
+                if name == "map" {
+                    if sig.params.len() != 1
+                        || !types_match(&sig.params[0].1, &elem)
+                    {
+                        return self.err(format!(
+                            "`map()` function `{fname}` must take one `{elem}` argument"
+                        ));
+                    }
+                    if !supported(&sig.ret) {
+                        return self.err(format!(
+                            "`map()` function `{fname}` returns `{}` (supported: i32, i64, f64, String, bool)",
+                            sig.ret
+                        ));
+                    }
+                    return Ok(Ty::Vec(Box::new(sig.ret.clone())));
+                }
+                if name == "filter" {
+                    if sig.params.len() != 1
+                        || !types_match(&sig.params[0].1, &elem)
+                        || sig.ret != Ty::Bool
+                    {
+                        return self.err(format!(
+                            "`filter()` function `{fname}` must be `fn({elem}) -> bool`"
+                        ));
+                    }
+                    return Ok(Ty::Vec(Box::new(elem)));
+                }
+                // fold
+                let acc = init_ty.unwrap();
+                if !supported(&acc) {
+                    return self.err(format!(
+                        "`fold()` accumulator type `{acc}` is not supported (supported: i32, i64, f64, String, bool)"
+                    ));
+                }
+                if sig.params.len() != 2
+                    || !types_match(&sig.params[0].1, &acc)
+                    || !types_match(&sig.params[1].1, &elem)
+                    || !types_match(&sig.ret, &acc)
+                {
+                    return self.err(format!(
+                        "`fold()` function `{fname}` must be `fn({acc}, {elem}) -> {acc}`"
+                    ));
+                }
+                return Ok(acc);
+            }
         }
         // v1.1 (real traits): a field call that is none of the
         // builtins above may be a trait method call — resolved by
@@ -7525,7 +8059,7 @@ fn unify_param(
                 _ => unreachable!(),
             };
             return self.err(
-                format!("no method `{name}` for this type; v1.0 methods come from `impl` blocks on i32, bool, String, Vec<T> and Box<T> (plus `.len()` and `.push()`, and the `String` methods `.push_str()`, `.is_empty()`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.trim()` / `.trim_start()` / `.trim_end()`, `.split()`, `.to_lowercase()`, `.to_uppercase()`, `.lines()`, `.clone()` and `.to_string()`, the `char` methods `.to_ascii_lowercase()` / `.to_ascii_uppercase()`, and the `HashMap` methods `.insert()`, `.get()`, `.contains()`, `.remove()` and `.keys()`), and method names must be unique across `impl` blocks")
+                format!("no method `{name}` for this type; v1.0 methods come from `impl` blocks on i32, bool, String, Vec<T> and Box<T> (plus `.len()` and `.push()`, and the `String` methods `.push_str()`, `.is_empty()`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.trim()` / `.trim_start()` / `.trim_end()`, `.split()`, `.to_lowercase()`, `.to_uppercase()`, `.lines()`, `.clone()` and `.to_string()`, the `char` methods `.to_ascii_lowercase()` / `.to_ascii_uppercase()`, and the `HashMap` methods `.insert()`, `.get()`, `.contains()`, `.remove()`, `.keys()` and `.values()`, `Vec::sort()`, the float math methods `.sqrt()`, `.pow()`, `.exp()`, `.log()`, `.sin()`, `.cos()`, `.tan()`, `.floor()`, `.ceil()`, `.round()` and `.abs()`), and method names must be unique across `impl` blocks")
             );
         }
         self.err("expression is not callable".to_string())

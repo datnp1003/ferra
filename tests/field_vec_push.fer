@@ -1,0 +1,48 @@
+// DOGFOOD 15 (v4.7): pushing to a Vec field of a struct must
+// persist — owned, behind `&mut`, nested, and with growth.
+// Expected stdout: `ok`.
+struct S {
+    v: Vec<i32>,
+    n: i32,
+}
+
+struct Inner {
+    v: Vec<String>,
+}
+
+struct Outer {
+    inner: Inner,
+}
+
+fn add(s: &mut S, x: i32) {
+    s.v.push(x);
+    s.n = x;
+}
+
+fn main() {
+    let mut s = S { v: Vec::new(), n: 0 };
+    add(&mut s, 7);
+    if s.v.len() != 1 || s.v[0] != 7 || s.n != 7 {
+        println!("bad1 {} {}", s.v.len(), s.n);
+        return;
+    }
+    s.v.push(9);
+    if s.v.len() != 2 || s.v[1] != 9 {
+        println!("bad2 {}", s.v.len());
+        return;
+    }
+    let empty: Vec<String> = Vec::new();
+    let mut o = Outer { inner: Inner { v: empty } };
+    o.inner.v.push(String::from("a"));
+    o.inner.v.push(String::from("b"));
+    let mut i = 0;
+    while i < 100 {
+        o.inner.v.push(String::from("x"));
+        i += 1;
+    }
+    if o.inner.v.len() != 102 || o.inner.v[1] != "b" {
+        println!("bad3 {}", o.inner.v.len());
+        return;
+    }
+    println!("ok");
+}

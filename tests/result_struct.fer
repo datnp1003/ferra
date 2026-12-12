@@ -1,0 +1,93 @@
+// v4.7: struct as `Result`/`Option` payload (the shape
+// `packages/pg` needed) — `Result<Row, PgError>`, heap
+// fields, `?` propagation of a struct error, drop in a loop.
+// Expected stdout: `ok`.
+struct Row {
+    id: i64,
+    name: String,
+    tags: Vec<String>,
+}
+
+struct PgError {
+    code: i32,
+    message: String,
+}
+
+fn query(ok: bool) -> Result<Row, PgError> {
+    if ok {
+        let mut tags: Vec<String> = Vec::new();
+        tags.push(String::from("x"));
+        return Ok(
+            Row {
+                id: 42,
+                name: String::from("ada"),
+                tags: tags,
+            },
+        );
+    }
+    return Err(
+        PgError {
+            code: 7,
+            message: String::from("boom"),
+        },
+    );
+}
+
+fn run(ok: bool) -> Result<String, PgError> {
+    let row = query(ok)?;
+    return Ok(row.name);
+}
+
+fn main() {
+    let mut i = 0;
+    while i < 1000 {
+        match query(i % 2 == 0) {
+            Ok(r) => {
+                if r.id != 42 || r.tags.len() != 1 {
+                    println!("bad ok");
+                    return;
+                }
+            },
+            Err(e) => {
+                if e.code != 7 || e.message != "boom" {
+                    println!("bad err");
+                    return;
+                }
+            },
+        }
+        i += 1;
+    }
+    match run(true) {
+        Ok(n) => {
+            if n != "ada" {
+                println!("bad name {}", n);
+                return;
+            }
+        },
+        Err(e) => {
+            println!("bad run err {}", e.message);
+            return;
+        },
+    }
+    match run(false) {
+        Ok(n) => {
+            println!("bad run ok {}", n);
+            return;
+        },
+        Err(e) => {
+            if e.code != 7 {
+                println!("bad run code {}", e.code);
+                return;
+            }
+        },
+    }
+    let o: Option<Row> = None;
+    match o {
+        Some(r) => {
+            println!("bad some {}", r.id);
+            return;
+        },
+        None => {},
+    }
+    println!("ok");
+}

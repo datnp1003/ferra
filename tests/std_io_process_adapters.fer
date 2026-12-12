@@ -1,0 +1,122 @@
+fn dbl(x: i32) -> i32 {
+    return x * 2;
+}
+
+fn is_even(x: i32) -> bool {
+    return x % 2 == 0;
+}
+
+fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn shout(s: String) -> String {
+    return s + "!";
+}
+
+fn main() {
+    let args = std::env::args();
+    let path = args[1].clone();
+    // adapters
+    let mut xs: Vec<i32> = Vec::new();
+    xs.push(1);
+    xs.push(2);
+    xs.push(3);
+    xs.push(4);
+    let ys = xs.map(dbl);
+    assert_eq!(ys.len(), 4);
+    assert_eq!(ys[0], 2);
+    assert_eq!(ys[3], 8);
+    assert_eq!(xs.len(), 4);
+    let evens = xs.filter(is_even);
+    assert_eq!(evens.len(), 2);
+    assert_eq!(evens[1], 4);
+    let total = xs.fold(0, add);
+    assert_eq!(total, 10);
+    let mut words: Vec<String> = Vec::new();
+    words.push(String::from("hi"));
+    words.push(String::from("yo"));
+    let loud = words.map(shout);
+    assert_eq!(loud[0], "hi!");
+    assert_eq!(words[0], "hi");
+    // buffered writer + reader
+    let mut w = match std::io::buf_writer_file(&path) {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    match w.write_line("hello") {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    match w.write("wor") {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    match w.write_line("ld") {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    match w.flush() {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    let mut r = match std::io::buf_reader_file(&path) {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    let l1 = match r.read_line() {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    assert_eq!(l1, "hello");
+    let l2 = match r.read_line() {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    assert_eq!(l2, "world");
+    let l3 = match r.read_line() {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    assert_eq!(l3, "");
+    // fd APIs
+    match std::io::write_fd(1, "fd-ok\n") {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    // process
+    assert!(std::process::id() > 0i64);
+    let pid = match std::process::spawn("/bin/true", "x") {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    let code = match std::process::wait(pid) {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    assert_eq!(code, 0);
+    let pid2 = match std::process::spawn("/bin/false", "x") {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    let code2 = match std::process::wait(pid2) {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    assert_eq!(code2, 1);
+    let pair = match std::process::spawn_pipe("/bin/echo", "pipe-hello") {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    let (pid3, fd) = pair;
+    let out = match std::io::read_fd(fd, 100) {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    assert_eq!(out.len(), 11);
+    assert_eq!(out[0], 112);
+    match std::io::close_fd(fd) {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    let code3 = match std::process::wait(pid3) {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    assert_eq!(code3, 0);
+    println!("ok");
+}

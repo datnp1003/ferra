@@ -211,3 +211,737 @@ pub const FLOAT_PRELUDE: &str = r#"fn __ferra_f64_to_string(x: f64) -> String {
     return sign + out;
 }
 "#;
+
+/// v4.7 std prelude (`std::path`, float math, `Vec` sort),
+/// as Ferra source. Parsed by `expand::expand_program` only
+/// when a program uses it (see `docs/design/V4.7.md`).
+pub const STD_PRELUDE: &str = r#"// v4.7 std prelude: std::path, float math (std::math and
+// f64/f32 methods), and Vec sort. Pure Ferra, no libc, so it
+// works on every target including freestanding. Injected by
+// expand only when a program uses it. See docs/design/V4.7.md.
+fn __ferra_path_substr(s: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+fn __ferra_path_trim_len(path: &str) -> i32 {
+    let mut n = path.len();
+    while n > 1 && path[n - 1] == '/' {
+        n -= 1;
+    }
+    return n;
+}
+fn __ferra_path_is_absolute(path: &str) -> bool {
+    return path.len() > 0 && path[0] == '/';
+}
+fn __ferra_path_join(a: &str, b: &str) -> String {
+    if __ferra_path_is_absolute(b) {
+        return String::from(b);
+    }
+    if a.len() == 0 {
+        return String::from(b);
+    }
+    if b.len() == 0 {
+        return String::from(a);
+    }
+    let mut n = a.len();
+    while n > 0 && a[n - 1] == '/' {
+        n -= 1;
+    }
+    if n == 0 {
+        return String::from("/") + b;
+    }
+    return __ferra_path_substr(a, 0, n) + "/" + b;
+}
+fn __ferra_path_parent(path: &str) -> String {
+    let n = __ferra_path_trim_len(path);
+    let mut i = n - 1;
+    while i >= 0 {
+        if path[i] == '/' {
+            if i == 0 {
+                if n == 1 {
+                    return String::from("");
+                }
+                return String::from("/");
+            }
+            let mut m = i;
+            while m > 1 && path[m - 1] == '/' {
+                m -= 1;
+            }
+            return __ferra_path_substr(path, 0, m);
+        }
+        i -= 1;
+    }
+    return String::from("");
+}
+fn __ferra_path_file_name(path: &str) -> String {
+    let n = __ferra_path_trim_len(path);
+    if n == 0 || (n == 1 && path[0] == '/') {
+        return String::from("");
+    }
+    let mut i = n - 1;
+    while i >= 0 {
+        if path[i] == '/' {
+            return __ferra_path_substr(path, i + 1, n);
+        }
+        i -= 1;
+    }
+    return __ferra_path_substr(path, 0, n);
+}
+fn __ferra_path_dot(name: &str) -> i32 {
+    let mut i = name.len() - 1;
+    while i > 0 {
+        if name[i] == '.' {
+            return i;
+        }
+        i -= 1;
+    }
+    return -1;
+}
+fn __ferra_path_stem(path: &str) -> String {
+    let name = __ferra_path_file_name(path);
+    let d = __ferra_path_dot(&name);
+    if d < 0 {
+        return __ferra_path_substr(&name, 0, name.len());
+    }
+    return __ferra_path_substr(&name, 0, d);
+}
+fn __ferra_path_extension(path: &str) -> String {
+    let name = __ferra_path_file_name(path);
+    let d = __ferra_path_dot(&name);
+    if d < 0 || d == name.len() - 1 {
+        return String::from("");
+    }
+    return __ferra_path_substr(&name, d + 1, name.len());
+}
+fn __ferra_path_split(path: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i <= path.len() {
+        if i == path.len() || path[i] == '/' {
+            if i > start {
+                out.push(__ferra_path_substr(path, start, i));
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return out;
+}
+fn __ferra_math_nan() -> f64 {
+    return 0.0 / 0.0;
+}
+fn __ferra_math_inf() -> f64 {
+    return 1.0 / 0.0;
+}
+fn __ferra_math_is_nan(x: f64) -> bool {
+    return x != x;
+}
+fn __ferra_math_is_inf(x: f64) -> bool {
+    return x != 0.0 && x / 2.0 == x;
+}
+fn __ferra_math_pi() -> f64 {
+    return 3.141592653589793;
+}
+fn __ferra_math_e() -> f64 {
+    return 2.718281828459045;
+}
+fn __ferra_math_abs(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x;
+    }
+    return x;
+}
+fn __ferra_math_floor(x: f64) -> f64 {
+    if __ferra_math_is_nan(x) || __ferra_math_is_inf(x) {
+        return x;
+    }
+    if __ferra_math_abs(x) >= 9007199254740992.0 {
+        return x;
+    }
+    let t = (x as i64) as f64;
+    if x >= 0.0 || t == x {
+        return t;
+    }
+    return t - 1.0;
+}
+fn __ferra_math_ceil(x: f64) -> f64 {
+    if __ferra_math_is_nan(x) || __ferra_math_is_inf(x) {
+        return x;
+    }
+    if __ferra_math_abs(x) >= 9007199254740992.0 {
+        return x;
+    }
+    let t = (x as i64) as f64;
+    if x <= 0.0 || t == x {
+        return t;
+    }
+    return t + 1.0;
+}
+fn __ferra_math_round(x: f64) -> f64 {
+    if __ferra_math_is_nan(x) || __ferra_math_is_inf(x) {
+        return x;
+    }
+    if __ferra_math_abs(x) >= 4503599627370496.0 {
+        return x;
+    }
+    let f = __ferra_math_floor(x);
+    let frac = x - f;
+    if frac < 0.5 {
+        return f;
+    }
+    if frac > 0.5 {
+        return f + 1.0;
+    }
+    if x >= 0.0 {
+        return f + 1.0;
+    }
+    return f;
+}
+fn __ferra_math_sqrt(x: f64) -> f64 {
+    if __ferra_math_is_nan(x) || x < 0.0 {
+        return __ferra_math_nan();
+    }
+    if x == 0.0 || __ferra_math_is_inf(x) {
+        return x;
+    }
+    let mut m = x;
+    let mut k = 0;
+    while m >= 4.0 {
+        m = m / 4.0;
+        k += 1;
+    }
+    while m < 1.0 {
+        m = m * 4.0;
+        k -= 1;
+    }
+    let mut y = (1.0 + m) / 2.0;
+    let mut i = 0;
+    while i < 10 {
+        y = (y + m / y) / 2.0;
+        i += 1;
+    }
+    while k > 0 {
+        y = y * 2.0;
+        k -= 1;
+    }
+    while k < 0 {
+        y = y / 2.0;
+        k += 1;
+    }
+    return y;
+}
+fn __ferra_math_exp(x: f64) -> f64 {
+    if __ferra_math_is_nan(x) {
+        return x;
+    }
+    if x > 709.782712893384 {
+        return __ferra_math_inf();
+    }
+    if x < -745.1332191019411 {
+        return 0.0;
+    }
+    let kf = __ferra_math_round(x / 0.6931471805599453);
+    let r = x - kf * 0.6931471803691238 - kf * 0.00000000019082149292705877;
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let mut i = 1;
+    while i <= 18 {
+        term = term * r / (i as f64);
+        sum = sum + term;
+        i += 1;
+    }
+    let mut k = kf as i64;
+    while k > 0 {
+        sum = sum * 2.0;
+        k -= 1;
+    }
+    while k < 0 {
+        sum = sum / 2.0;
+        k += 1;
+    }
+    return sum;
+}
+fn __ferra_math_log(x: f64) -> f64 {
+    if __ferra_math_is_nan(x) || x < 0.0 {
+        return __ferra_math_nan();
+    }
+    if x == 0.0 {
+        return 0.0 - __ferra_math_inf();
+    }
+    if __ferra_math_is_inf(x) {
+        return x;
+    }
+    let mut m = x;
+    let mut k = 0;
+    while m >= 1.4142135623730951 {
+        m = m / 2.0;
+        k += 1;
+    }
+    while m < 0.7071067811865476 {
+        m = m * 2.0;
+        k -= 1;
+    }
+    let z = (m - 1.0) / (m + 1.0);
+    let z2 = z * z;
+    let mut sum = 0.0;
+    let mut term = z;
+    let mut i = 0;
+    while i < 25 {
+        sum = sum + term / ((2 * i + 1) as f64);
+        term = term * z2;
+        i += 1;
+    }
+    return (k as f64) * 0.6931471805599453 + 2.0 * sum;
+}
+fn __ferra_math_reduce(x: f64) -> f64 {
+    let n = __ferra_math_round(x / 6.283185307179586);
+    return x - n * 6.283185307179586 - n * 0.00000000000000024492935982947064;
+}
+fn __ferra_math_sin(x: f64) -> f64 {
+    if __ferra_math_is_nan(x) || __ferra_math_is_inf(x) {
+        return __ferra_math_nan();
+    }
+    let r = __ferra_math_reduce(x);
+    let mut sum = r;
+    let mut term = r;
+    let mut i = 1;
+    while i <= 12 {
+        term = 0.0 - term * r * r / (((2 * i) * (2 * i + 1)) as f64);
+        sum = sum + term;
+        i += 1;
+    }
+    return sum;
+}
+fn __ferra_math_cos(x: f64) -> f64 {
+    if __ferra_math_is_nan(x) || __ferra_math_is_inf(x) {
+        return __ferra_math_nan();
+    }
+    let r = __ferra_math_reduce(x);
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let mut i = 1;
+    while i <= 12 {
+        term = 0.0 - term * r * r / (((2 * i - 1) * (2 * i)) as f64);
+        sum = sum + term;
+        i += 1;
+    }
+    return sum;
+}
+fn __ferra_math_tan(x: f64) -> f64 {
+    if __ferra_math_is_nan(x) || __ferra_math_is_inf(x) {
+        return __ferra_math_nan();
+    }
+    return __ferra_math_sin(x) / __ferra_math_cos(x);
+}
+fn __ferra_math_pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 {
+        return 1.0;
+    }
+    if x == 1.0 {
+        return 1.0;
+    }
+    if __ferra_math_is_nan(x) || __ferra_math_is_nan(y) {
+        return __ferra_math_nan();
+    }
+    if y == __ferra_math_floor(y) && __ferra_math_abs(y) <= 10000.0 {
+        let mut n = y as i64;
+        let mut base = x;
+        if n < 0 {
+            base = 1.0 / x;
+            n = 0i64 - n;
+        }
+        let mut result = 1.0;
+        while n > 0i64 {
+            if n % 2i64 == 1i64 {
+                result = result * base;
+            }
+            n = n / 2i64;
+            if n > 0i64 {
+                base = base * base;
+            }
+        }
+        return result;
+    }
+    if x < 0.0 {
+        return __ferra_math_nan();
+    }
+    if x == 0.0 {
+        if y > 0.0 {
+            return 0.0;
+        }
+        return __ferra_math_inf();
+    }
+    if __ferra_math_is_inf(x) {
+        if y > 0.0 {
+            return __ferra_math_inf();
+        }
+        return 0.0;
+    }
+    if __ferra_math_is_inf(y) {
+        if x > 1.0 {
+            if y > 0.0 {
+                return __ferra_math_inf();
+            }
+            return 0.0;
+        }
+        if y > 0.0 {
+            return 0.0;
+        }
+        return __ferra_math_inf();
+    }
+    return __ferra_math_exp(y * __ferra_math_log(x));
+}
+fn __ferra_math_less(a: f64, b: f64) -> bool {
+    if __ferra_math_is_nan(a) {
+        return false;
+    }
+    if __ferra_math_is_nan(b) {
+        return true;
+    }
+    return a < b;
+}
+fn __ferra_sort_i32(v: &mut Vec<i32>) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    let mut aux: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        aux.push(v[i]);
+        i += 1;
+    }
+    let mut width = 1;
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mut mid = lo + width;
+            if mid > n {
+                mid = n;
+            }
+            let mut hi = lo + 2 * width;
+            if hi > n {
+                hi = n;
+            }
+            let mut a = lo;
+            let mut b = mid;
+            let mut k = lo;
+            while k < hi {
+                if a < mid && (b >= hi || v[a] <= v[b]) {
+                    aux[k] = v[a];
+                    a += 1;
+                } else {
+                    aux[k] = v[b];
+                    b += 1;
+                }
+                k += 1;
+            }
+            lo += 2 * width;
+        }
+        i = 0;
+        while i < n {
+            v[i] = aux[i];
+            i += 1;
+        }
+        width = width * 2;
+    }
+}
+fn __ferra_sort_f64(v: &mut Vec<f64>) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    let mut aux: Vec<f64> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        aux.push(v[i]);
+        i += 1;
+    }
+    let mut width = 1;
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mut mid = lo + width;
+            if mid > n {
+                mid = n;
+            }
+            let mut hi = lo + 2 * width;
+            if hi > n {
+                hi = n;
+            }
+            let mut a = lo;
+            let mut b = mid;
+            let mut k = lo;
+            while k < hi {
+                if a < mid && (b >= hi || !__ferra_math_less(v[b], v[a])) {
+                    aux[k] = v[a];
+                    a += 1;
+                } else {
+                    aux[k] = v[b];
+                    b += 1;
+                }
+                k += 1;
+            }
+            lo += 2 * width;
+        }
+        i = 0;
+        while i < n {
+            v[i] = aux[i];
+            i += 1;
+        }
+        width = width * 2;
+    }
+}
+fn __ferra_sort_string(v: &mut Vec<String>) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    let mut aux: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        aux.push(v[i].clone());
+        i += 1;
+    }
+    let mut width = 1;
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mut mid = lo + width;
+            if mid > n {
+                mid = n;
+            }
+            let mut hi = lo + 2 * width;
+            if hi > n {
+                hi = n;
+            }
+            let mut a = lo;
+            let mut b = mid;
+            let mut k = lo;
+            while k < hi {
+                if a < mid && (b >= hi || v[a] <= v[b]) {
+                    aux[k] = v[a].clone();
+                    a += 1;
+                } else {
+                    aux[k] = v[b].clone();
+                    b += 1;
+                }
+                k += 1;
+            }
+            lo += 2 * width;
+        }
+        i = 0;
+        while i < n {
+            v[i] = aux[i].clone();
+            i += 1;
+        }
+        width = width * 2;
+    }
+}
+fn __ferra_sort_bool(v: &mut Vec<bool>) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    let mut aux: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        aux.push(v[i]);
+        i += 1;
+    }
+    let mut width = 1;
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mut mid = lo + width;
+            if mid > n {
+                mid = n;
+            }
+            let mut hi = lo + 2 * width;
+            if hi > n {
+                hi = n;
+            }
+            let mut a = lo;
+            let mut b = mid;
+            let mut k = lo;
+            while k < hi {
+                if a < mid && (b >= hi || v[b] || !v[a]) {
+                    aux[k] = v[a];
+                    a += 1;
+                } else {
+                    aux[k] = v[b];
+                    b += 1;
+                }
+                k += 1;
+            }
+            lo += 2 * width;
+        }
+        i = 0;
+        while i < n {
+            v[i] = aux[i];
+            i += 1;
+        }
+        width = width * 2;
+    }
+}
+"#;
+
+/// v4.7 `std::io` buffered reader/writer prelude.
+pub const IO_PRELUDE: &str = r#"// v4.7 std::io buffered reader/writer prelude (docs/design/V4.7.md).
+// Injected only when a program uses the buffered constructors,
+// read_all, or names BufReader/BufWriter. Fields are an
+// implementation detail; construct via std::io::buf_*.
+// Buffer capacity is 8192 bytes. There is no drop-flush (Ferra
+// has no Drop trait): call flush() explicitly.
+pub struct BufReader {
+    fd: i32,
+    buf: String,
+    pos: i32,
+    eof: bool
+}
+pub struct BufWriter {
+    fd: i32,
+    buf: String
+}
+fn __ferra_io_substr(s: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+fn __ferra_io_read_all() -> Result<String, String> {
+    let mut out = String::from("");
+    let mut done = false;
+    while !done {
+        let chunk = std::io::read_fd(0, 8192)?;
+        if chunk.len() == 0 {
+            done = true;
+        } else {
+            out.push_str(&chunk);
+        }
+    }
+    return Ok(out);
+}
+fn __ferra_buf_reader_stdin() -> BufReader {
+    return BufReader { fd: 0, buf: String::from(""), pos: 0, eof: false };
+}
+fn __ferra_buf_reader_file(path: &str) -> Result<BufReader, String> {
+    let fd = __ferra_io_open(path, 0);
+    if fd < 0i64 {
+        return Err(String::from("cannot open file"));
+    }
+    return Ok(BufReader { fd: fd as i32, buf: String::from(""), pos: 0, eof: false });
+}
+fn __ferra_buf_writer_stdout() -> BufWriter {
+    return BufWriter { fd: 1, buf: String::from("") };
+}
+fn __ferra_buf_writer_stderr() -> BufWriter {
+    return BufWriter { fd: 2, buf: String::from("") };
+}
+fn __ferra_buf_writer_file(path: &str) -> Result<BufWriter, String> {
+    let fd = __ferra_io_open(path, 1);
+    if fd < 0i64 {
+        return Err(String::from("cannot open file"));
+    }
+    return Ok(BufWriter { fd: fd as i32, buf: String::from("") });
+}
+fn __ferra_buf_writer_append(path: &str) -> Result<BufWriter, String> {
+    let fd = __ferra_io_open(path, 2);
+    if fd < 0i64 {
+        return Err(String::from("cannot open file"));
+    }
+    return Ok(BufWriter { fd: fd as i32, buf: String::from("") });
+}
+fn __ferra_buf_fill(r: &mut BufReader) -> Result<(), String> {
+    if r.pos > 0 {
+        r.buf = __ferra_io_substr(&r.buf.clone(), r.pos, r.buf.len());
+        r.pos = 0;
+    }
+    let chunk = std::io::read_fd(r.fd, 8192)?;
+    if chunk.len() == 0 {
+        r.eof = true;
+    } else {
+        r.buf.push_str(&chunk);
+    }
+    return Ok(());
+}
+fn __ferra_buf_read_line(r: &mut BufReader) -> Result<String, String> {
+    let mut done = false;
+    let mut result = String::from("");
+    while !done {
+        let mut i = r.pos;
+        let mut found = 0 - 1;
+        while i < r.buf.len() {
+            if r.buf[i] == 10 {
+                found = i;
+                i = r.buf.len();
+            } else {
+                i += 1;
+            }
+        }
+        if found >= 0 {
+            result = __ferra_io_substr(&r.buf.clone(), r.pos, found);
+            r.pos = found + 1;
+            done = true;
+        } else if r.eof {
+            result = __ferra_io_substr(&r.buf.clone(), r.pos, r.buf.len());
+            r.pos = r.buf.len();
+            done = true;
+        } else {
+            __ferra_buf_fill(&mut *r)?;
+        }
+    }
+    return Ok(result);
+}
+fn __ferra_buf_read_bytes(r: &mut BufReader, n: i32) -> Result<String, String> {
+    if n < 0 {
+        return Err(String::from("invalid read size"));
+    }
+    let mut out = String::from("");
+    let mut done = false;
+    while !done && out.len() < n {
+        let avail = r.buf.len() - r.pos;
+        if avail > 0 {
+            let want = n - out.len();
+            let take = if avail < want { avail } else { want };
+            out.push_str(&__ferra_io_substr(&r.buf.clone(), r.pos, r.pos + take));
+            r.pos += take;
+        } else if r.eof {
+            done = true;
+        } else {
+            __ferra_buf_fill(&mut *r)?;
+        }
+    }
+    return Ok(out);
+}
+fn __ferra_buf_flush(w: &mut BufWriter) -> Result<(), String> {
+    if w.buf.len() > 0 {
+        std::io::write_fd(w.fd, &w.buf)?;
+        w.buf = String::from("");
+    }
+    return Ok(());
+}
+fn __ferra_buf_write(w: &mut BufWriter, s: &str) -> Result<(), String> {
+    if w.buf.len() + s.len() > 8192 {
+        __ferra_buf_flush(&mut *w)?;
+    }
+    if s.len() >= 8192 {
+        return std::io::write_fd(w.fd, s);
+    }
+    w.buf.push_str(s);
+    return Ok(());
+}
+fn __ferra_buf_write_line(w: &mut BufWriter, s: &str) -> Result<(), String> {
+    __ferra_buf_write(&mut *w, s)?;
+    return __ferra_buf_write(&mut *w, "\n");
+}
+"#;

@@ -1,0 +1,110 @@
+struct S {
+    v: Vec<i32>,
+}
+
+fn close(a: f64, b: f64) -> bool {
+    let d = a - b;
+    return d < 0.000000000001 && d > -0.000000000001;
+}
+
+fn main() {
+    // path
+    assert_eq!(std::path::join("a/b", "c.txt"), "a/b/c.txt");
+    assert_eq!(std::path::join("a/b/", "c.txt"), "a/b/c.txt");
+    assert_eq!(std::path::join("a", "/etc/passwd"), "/etc/passwd");
+    assert_eq!(std::path::join("", "x"), "x");
+    assert_eq!(std::path::join("/", "x"), "/x");
+    assert_eq!(std::path::parent("a/b/c.txt"), "a/b");
+    assert_eq!(std::path::parent("/a"), "/");
+    assert_eq!(std::path::parent("a"), "");
+    assert_eq!(std::path::parent("/"), "");
+    assert_eq!(std::path::parent("a/b/"), "a");
+    assert_eq!(std::path::file_name("a/b/c.txt"), "c.txt");
+    assert_eq!(std::path::file_name("/"), "");
+    assert_eq!(std::path::file_name(""), "");
+    assert_eq!(std::path::stem("a/b/c.tar.gz"), "c.tar");
+    assert_eq!(std::path::extension("a/b/c.tar.gz"), "gz");
+    assert_eq!(std::path::extension("a/b/c"), "");
+    assert_eq!(std::path::stem(".hidden"), ".hidden");
+    assert_eq!(std::path::extension(".hidden"), "");
+    assert!(std::path::is_absolute("/x"));
+    assert!(!std::path::is_absolute("x/y"));
+    let parts = std::path::split("/a//b/c/");
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0], "a");
+    assert_eq!(parts[2], "c");
+    // math
+    assert!(close(2.0.sqrt(), 1.4142135623730951));
+    assert!(close(std::math::sqrt(9.0), 3.0));
+    assert!(close(1.0.exp(), std::math::e()));
+    assert!(close(std::math::e().log(), 1.0));
+    assert!(close(0.0.sin(), 0.0));
+    assert!(close(0.0.cos(), 1.0));
+    assert!(close((std::math::pi() / 2.0).sin(), 1.0));
+    assert!(close(1.0.tan(), 1.5574077246549023));
+    assert!(close(2.0.pow(10.0), 1024.0));
+    assert!(close(9.0.pow(0.5), 3.0));
+    assert!(close((-2.0).pow(3.0), -8.0));
+    assert_eq!(1.7.floor(), 1.0);
+    assert_eq!((-1.2).floor(), -2.0);
+    assert_eq!(1.2.ceil(), 2.0);
+    assert_eq!(2.5.round(), 3.0);
+    assert_eq!((-2.5).round(), -3.0);
+    assert_eq!((-3.0).abs(), 3.0);
+    let nan = (-1.0).sqrt();
+    assert!(nan != nan);
+    assert!(0.0.log() < -1000000.0);
+    // values
+    let mut m: HashMap<String, i32> = HashMap::new();
+    m.insert("a", 1);
+    m.insert("b", 2);
+    m.insert("c", 3);
+    m.remove("b");
+    m.insert("d", 4);
+    let ks = m.keys();
+    let vs = m.values();
+    assert_eq!(ks.len(), 3);
+    assert_eq!(vs.len(), 3);
+    assert_eq!(ks[0], "a");
+    assert_eq!(vs[0], 1);
+    assert_eq!(ks[1], "c");
+    assert_eq!(vs[1], 3);
+    assert_eq!(ks[2], "d");
+    assert_eq!(vs[2], 4);
+    // sort
+    let mut v: Vec<i32> = Vec::new();
+    let mut i = 100;
+    while i > 0 {
+        v.push(i);
+        i -= 1;
+    }
+    v.sort();
+    assert_eq!(v[0], 1);
+    assert_eq!(v[99], 100);
+    let mut s = S { v: Vec::new() };
+    s.v.push(3);
+    s.v.push(1);
+    s.v.sort();
+    assert_eq!(s.v[0], 1);
+    assert_eq!(s.v[1], 3);
+    let mut ss: Vec<String> = Vec::new();
+    ss.push(String::from("pear"));
+    ss.push(String::from("apple"));
+    ss.sort();
+    assert_eq!(ss[0], "apple");
+    let mut fs: Vec<f64> = Vec::new();
+    fs.push(2.5);
+    fs.push(0.0 / 0.0);
+    fs.push(-1.0);
+    fs.sort();
+    assert_eq!(fs[0], -1.0);
+    assert_eq!(fs[1], 2.5);
+    assert!(fs[2] != fs[2]);
+    let mut bs: Vec<bool> = Vec::new();
+    bs.push(true);
+    bs.push(false);
+    bs.sort();
+    assert!(!bs[0]);
+    assert!(bs[1]);
+    println!("ok");
+}

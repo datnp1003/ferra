@@ -1,0 +1,71 @@
+// docs/design/V4.6.md §2: `std::fs::append` / `append_bytes`
+// preserve prior content, create if missing, and report errors
+// like `write`. The fixture path comes from argv[1] (the test
+// harness passes a temp path). Expected stdout: `ok`.
+fn read(path: &str) -> String {
+    return match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => e,
+    };
+}
+
+fn main() {
+    let args = std::env::args();
+    let path = args[1].clone();
+    // Start from a known state, then append twice: prior
+    // content must survive both appends.
+    let _ = std::fs::write(&path, "one\n");
+    match std::fs::append(&path, "two\n") {
+        Ok(()) => {} Err(e) => {
+            println!("append failed: {}", e);
+            return;
+        },
+    }
+    let content = String::from("three\n");
+    match std::fs::append(&path, &content) {
+        Ok(()) => {} Err(e) => {
+            println!("append String failed: {}", e);
+            return;
+        },
+    }
+    if read(&path) != "one\ntwo\nthree\n" {
+        println!("bad content: {}", read(&path));
+        return;
+    }
+    // append_bytes: raw bytes land after the text.
+    let bytes = vec![65u8, 66u8, 10u8];
+    match std::fs::append_bytes(&path, &bytes) {
+        Ok(()) => {} Err(e) => {
+            println!("append_bytes failed: {}", e);
+            return;
+        },
+    }
+    if read(&path) != "one\ntwo\nthree\nAB\n" {
+        println!("bad bytes content: {}", read(&path));
+        return;
+    }
+    // Append creates a missing file.
+    let fresh = format!("{}.fresh", path);
+    let _ = std::fs::remove_file(&fresh);
+    match std::fs::append(&fresh, "new\n") {
+        Ok(()) => {} Err(e) => {
+            println!("append create failed: {}", e);
+            return;
+        },
+    }
+    if read(&fresh) != "new\n" {
+        println!("bad fresh content: {}", read(&fresh));
+        return;
+    }
+    let _ = std::fs::remove_file(&fresh);
+    // Error path: appending to a directory / missing directory
+    // is an Err, not a panic.
+    match std::fs::append("/tmp/ferra_no_such_dir_v46/x.log", "x") {
+        Ok(()) => {
+            println!("append to missing dir should fail");
+            return;
+        }
+        Err(_) => {},
+    }
+    println!("ok");
+}
