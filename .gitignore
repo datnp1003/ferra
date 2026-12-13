@@ -49,3 +49,5 @@ media-generation-*
 
 # v2.0: nested package build outputs (packages/*/target, tests/packages fixtures)
 **/target/
+/tests/field_vec_push
+/tests/time_std

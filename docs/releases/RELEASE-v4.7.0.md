@@ -1,9 +1,7 @@
 # Ferra v4.7.0 — Release Notes
 
-> **Not yet published.** Prepared locally 2026-12-11; Dat
-> pushes, tags, and creates the GitHub release himself.
-> Based on GitHub `main` `7ebc58a5` (synced locally as
-> `cacbf8c`); the next push must be based on `7ebc58a5`.
+> **Pushed to GitHub `main` `d01a32bf` on 2026-12-12.**
+> Tag and GitHub release are created by Dat himself.
 
 ## Changelog — v4.6.0 → v4.7.0
 
