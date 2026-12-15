@@ -1,0 +1,4 @@
+fn main() {
+    let v: Vec<f32x4> = vec![];
+    println!("{}", v.len());
+}

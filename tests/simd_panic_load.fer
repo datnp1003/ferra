@@ -1,0 +1,5 @@
+fn main() {
+    let data: Vec<f32> = vec![1.0, 2.0, 3.0];
+    let v = f32x4::load(&data, 0);
+    println!("{}", v.reduce_add());
+}

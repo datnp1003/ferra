@@ -180,6 +180,30 @@ impl FloatTy {
     }
 }
 
+/// v4.8 (docs/design/V4.8.md §1): the builtin SIMD vector types.
+/// Resolved as `Ty::Named(name, [])`; this table is the single
+/// source for lane count / lane type in the checker.
+pub(crate) fn simd_lane_ty(name: &str) -> Option<(usize, Ty)> {
+    match name {
+        "f32x4" => Some((4, Ty::Float(FloatTy::F32))),
+        "f64x2" => Some((2, Ty::Float(FloatTy::F64))),
+        "i32x4" => Some((4, Ty::Int(IntTy::I32))),
+        "i64x2" => Some((2, Ty::Int(IntTy::I64))),
+        _ => None,
+    }
+}
+
+/// v4.8: is this resolved type one of the SIMD vector types?
+/// Returns (type name, lane count, lane type).
+pub(crate) fn simd_of_ty(ty: &Ty) -> Option<(&str, usize, Ty)> {
+    match ty {
+        Ty::Named(name, args) if args.is_empty() => {
+            simd_lane_ty(name).map(|(lanes, lane)| (name.as_str(), lanes, lane))
+        }
+        _ => None,
+    }
+}
+
 /// A resolved Ferra type. `Named` covers user structs/enums plus the
 /// builtin generic enums `Option<T>` and `Result<T, E>`.
 #[derive(Debug, Clone, PartialEq)]
@@ -545,6 +569,8 @@ pub(crate) fn ty_is_send(
             // between threads is the point).
             "TcpListener" | "TcpStream" | "UdpSocket" => true,
             "AtomicBool" | "AtomicI32" | "AtomicUsize" => true,
+            // v4.8: SIMD vectors are plain data — `Send`.
+            "f32x4" | "f64x2" | "i32x4" | "i64x2" => true,
             "MutexGuard" => false,
             "Option" | "Result" | "HashMap" => args
                 .iter()
@@ -625,6 +651,8 @@ pub(crate) fn ty_is_sync(
             // only via its lock, an atomic's operations are
             // themselves the synchronisation).
             "AtomicBool" | "AtomicI32" | "AtomicUsize" => true,
+            // v4.8: SIMD vectors are plain data — `Sync`.
+            "f32x4" | "f64x2" | "i32x4" | "i64x2" => true,
             // `std::net` (docs/design/NET.md §1.3): socket handles are never
             // `Sync` — a `&TcpStream` cannot be shared between
             // threads (references never cross, §2.3).
@@ -778,6 +806,13 @@ pub fn is_copy(ty: &Ty) -> bool {
         Ty::Named(name, _) if name == "Mutex" => true,
         // v4.0: `Condvar` is a `Copy` handle like `Mutex` (§6.1).
         Ty::Named(name, _) if name == "Condvar" => true,
+        // v4.8: SIMD vectors are `Copy` plain data (two slots,
+        // no ownership — docs/design/V4.8.md §1).
+        Ty::Named(name, _)
+            if matches!(name.as_str(), "f32x4" | "f64x2" | "i32x4" | "i64x2") =>
+        {
+            true
+        }
         // v3.2: the atomics are `Copy` handles like `Mutex<T>`
         // (docs/design/V3.2.md §1.2).
         Ty::Named(name, _)
@@ -1312,6 +1347,23 @@ impl Checker {
                 };
                 return self.err_at(
                     format!("duplicate definition of `{}`", self.disp(name)),
+                    line,
+                );
+            }
+            // v4.8: the SIMD vector names are builtin types; a
+            // user struct/enum may not shadow them.
+            if matches!(item, Item::Struct(_) | Item::Enum(_))
+                && simd_lane_ty(name).is_some()
+            {
+                let line = match item {
+                    Item::Struct(s) => s.line,
+                    Item::Enum(e) => e.line,
+                    _ => 1,
+                };
+                return self.err_at(
+                    format!(
+                        "`{name}` is a builtin SIMD vector type and cannot be redefined"
+                    ),
                     line,
                 );
             }
@@ -2108,6 +2160,18 @@ impl Checker {
             None => None,
         };
         let vt = self.infer(&c.value, ann.as_ref())?;
+        // v4.8: const initializers are literal-only; a SIMD
+        // vector const has no literal form in v4.8.
+        if simd_of_ty(&vt).is_some() {
+            return Err(TypeError::new(
+                format!(
+                    "const `{}` of SIMD vector type `{vt}` is not supported in v4.8; construct the vector with `splat`/`new` at the use site",
+                    c.name
+                ),
+                c.line,
+                1,
+            ));
+        }
         if let Some(a) = &ann {
             if !types_match(&vt, a) {
                 return Err(TypeError::new(
@@ -2134,14 +2198,37 @@ impl Checker {
                 mutable: *mutable,
                 inner: Box::new(self.resolve_type(inner)?),
             }),
-            Type::RawPtr { mutable, inner } => Ok(Ty::RawPtr {
-                mutable: *mutable,
-                inner: Box::new(self.resolve_type(inner)?),
-            }),
-            Type::Array { inner, size } => Ok(Ty::Array(
-                Box::new(self.resolve_type(inner)?),
-                *size,
-            )),
+            Type::RawPtr { mutable, inner } => {
+                let inner = self.resolve_type(inner)?;
+                // v4.8: a raw pointer to a two-slot vector has no
+                // defined load/store width in v4.8 (V4.8.md §0).
+                if simd_of_ty(&inner).is_some() {
+                    return Err(TypeError::new(
+                        format!(
+                            "raw pointers to SIMD vector type `{inner}` are not supported in v4.8"
+                        ),
+                        1, 1,
+                    ));
+                }
+                Ok(Ty::RawPtr {
+                    mutable: *mutable,
+                    inner: Box::new(inner),
+                })
+            }
+            Type::Array { inner, size } => {
+                let inner = self.resolve_type(inner)?;
+                // v4.8: array elements are single-slot; a vector
+                // element is two slots (V4.8.md §0).
+                if simd_of_ty(&inner).is_some() {
+                    return Err(TypeError::new(
+                        format!(
+                            "arrays of SIMD vector type `{inner}` are not supported in v4.8; use a struct with vector fields or load/store a lane slice"
+                        ),
+                        1, 1,
+                    ));
+                }
+                Ok(Ty::Array(Box::new(inner), *size))
+            }
             Type::Slice(inner) => Ok(Ty::Slice(Box::new(self.resolve_type(inner)?))),
             Type::Tuple(tys) => {
                 let mut out = Vec::with_capacity(tys.len());
@@ -2220,6 +2307,16 @@ impl Checker {
                     }
                     return Ok(Ty::Float(ft));
                 }
+                // v4.8: builtin SIMD vector types (V4.8.md §1).
+                if simd_lane_ty(name).is_some() {
+                    if !args.is_empty() {
+                        return Err(TypeError::new(
+                            format!("type `{name}` does not take generic arguments"),
+                            1, 1,
+                        ));
+                    }
+                    return Ok(Ty::Named(name.clone(), vec![]));
+                }
                 match name.as_str() {
                     "bool" | "char" | "str" | "String" => {
                         if !args.is_empty() {
@@ -2242,7 +2339,16 @@ impl Checker {
                                 1, 1,
                             ));
                         }
-                        Ok(Ty::Vec(Box::new(self.resolve_type(&args[0])?)))
+                        let inner = self.resolve_type(&args[0])?;
+                        if simd_of_ty(&inner).is_some() {
+                            return Err(TypeError::new(
+                                format!(
+                                    "`Vec<{inner}>` is not supported in v4.8: Vec elements are single-slot and a SIMD vector is two slots; store lanes in a `Vec` of the lane type and use `load`/`store`"
+                                ),
+                                1, 1,
+                            ));
+                        }
+                        Ok(Ty::Vec(Box::new(inner)))
                     }
                     "Box" => {
                         if args.len() != 1 {
@@ -2251,7 +2357,16 @@ impl Checker {
                                 1, 1,
                             ));
                         }
-                        Ok(Ty::Box(Box::new(self.resolve_type(&args[0])?)))
+                        let inner = self.resolve_type(&args[0])?;
+                        if simd_of_ty(&inner).is_some() {
+                            return Err(TypeError::new(
+                                format!(
+                                    "`Box<{inner}>` is not supported in v4.8: Box holds a single-slot value and a SIMD vector is two slots"
+                                ),
+                                1, 1,
+                            ));
+                        }
+                        Ok(Ty::Box(Box::new(inner)))
                     }
                     "Option" => {
                         if args.len() != 1 {
@@ -2263,10 +2378,16 @@ impl Checker {
                                 1, 1,
                             ));
                         }
-                        Ok(Ty::Named(
-                            "Option".to_string(),
-                            vec![self.resolve_type(&args[0])?],
-                        ))
+                        let inner = self.resolve_type(&args[0])?;
+                        if simd_of_ty(&inner).is_some() {
+                            return Err(TypeError::new(
+                                format!(
+                                    "`Option<{inner}>` is not supported in v4.8: Option payloads are single-slot and a SIMD vector is two slots"
+                                ),
+                                1, 1,
+                            ));
+                        }
+                        Ok(Ty::Named("Option".to_string(), vec![inner]))
                     }
                     "Result" => {
                         if args.len() != 2 {
@@ -2278,13 +2399,19 @@ impl Checker {
                                 1, 1,
                             ));
                         }
-                        Ok(Ty::Named(
-                            "Result".to_string(),
-                            vec![
-                                self.resolve_type(&args[0])?,
-                                self.resolve_type(&args[1])?,
-                            ],
-                        ))
+                        let ok = self.resolve_type(&args[0])?;
+                        let err = self.resolve_type(&args[1])?;
+                        for inner in [&ok, &err] {
+                            if simd_of_ty(inner).is_some() {
+                                return Err(TypeError::new(
+                                    format!(
+                                        "`Result` with SIMD vector type `{inner}` is not supported in v4.8: Result payloads are single-slot and a SIMD vector is two slots"
+                                    ),
+                                    1, 1,
+                                ));
+                            }
+                        }
+                        Ok(Ty::Named("Result".to_string(), vec![ok, err]))
                     }
                     // B0c (G-10): `HashMap<String, V>` — a
                     // string-keyed map (see SPEC §8). Keys are
@@ -3086,6 +3213,27 @@ impl Checker {
                 {
                     return Ok(());
                 }
+                // v4.8: `+= -= *= /=` on SIMD vectors (V4.8.md
+                // §2); `%=` is not defined, like floats.
+                if simd_of_ty(&tt).is_some() {
+                    if op == AssignOp::ModAssign {
+                        return self.err(format!(
+                            "cannot apply `%=` to values of type `{tt}`; `%` is not defined for SIMD vectors"
+                        ));
+                    }
+                    if !types_match(&vt, &tt) {
+                        let sym = match op {
+                            AssignOp::AddAssign => "+=",
+                            AssignOp::SubAssign => "-=",
+                            AssignOp::MulAssign => "*=",
+                            _ => "/=",
+                        };
+                        return self.err(format!(
+                            "cannot apply `{sym}` to values of types `{tt}` and `{vt}`; SIMD operands must have the same vector type"
+                        ));
+                    }
+                    return Ok(());
+                }
                 // v1.1 (floats): `%=` is not defined for floats,
                 // like `%` (see `infer_binary`).
                 if op == AssignOp::ModAssign && matches!(tt, Ty::Float(_)) {
@@ -3327,7 +3475,8 @@ impl Checker {
                         _ => None,
                     };
                     let t = self.infer(expr, exp)?;
-                    if !is_numeric(&t) && t != Ty::Error {
+                    // v4.8: `-v` negates every lane (V4.8.md §2).
+                    if !is_numeric(&t) && simd_of_ty(&t).is_none() && t != Ty::Error {
                         return self.err(format!("cannot negate a value of type `{t}`"));
                     }
                     Ok(t)
@@ -3336,6 +3485,10 @@ impl Checker {
                     let t = self.infer(expr, None)?;
                     if t == Ty::Bool || is_int(&t) || t == Ty::Error {
                         Ok(t)
+                    } else if simd_of_ty(&t).is_some() {
+                        self.err(format!(
+                            "`!` is not defined for SIMD vector type `{t}`; use `^` with an all-ones mask or `select`"
+                        ))
                     } else {
                         self.err(format!("cannot apply `!` to a value of type `{t}`"))
                     }
@@ -4102,9 +4255,80 @@ impl Checker {
         right: &Expr,
     ) -> Result<Ty, TypeError> {
         use BinOp::*;
+        // v4.8 (docs/design/V4.8.md §2/§3): SIMD vector operators.
+        // Peek at the left type first only when it could be a
+        // vector: inferring it here and again in the arms below
+        // would double-record LSP info, so this branch handles
+        // every operator for a vector left operand itself.
+        let lt0 = {
+            let lt = self.infer(left, None)?;
+            if let Some((vname, _, _)) = simd_of_ty(&lt) {
+                let vname = vname.to_string();
+                match op {
+                    Add | Sub | Mul | Div | BitAnd | BitOr | BitXor => {
+                        let rt = self.infer(right, Some(&lt))?;
+                        if !types_match(&lt, &rt) {
+                            let sym = match op {
+                                Add => "+",
+                                Sub => "-",
+                                Mul => "*",
+                                Div => "/",
+                                BitAnd => "&",
+                                BitOr => "|",
+                                _ => "^",
+                            };
+                            return self.err(format!(
+                                "cannot apply `{sym}` to values of types `{lt}` and `{rt}`; SIMD operands must have the same vector type (broadcast a scalar with `{vname}::splat(x)`)"
+                            ));
+                        }
+                        return Ok(lt);
+                    }
+                    Eq | NotEq | Lt | LtEq | Gt | GtEq => {
+                        let _ = self.infer(right, Some(&lt))?;
+                        let sym = match op {
+                            Eq => "==",
+                            NotEq => "!=",
+                            Lt => "<",
+                            LtEq => "<=",
+                            Gt => ">",
+                            _ => ">=",
+                        };
+                        let method = match op {
+                            Eq => "cmp_eq",
+                            NotEq => "cmp_ne",
+                            Lt => "cmp_lt",
+                            LtEq => "cmp_le",
+                            Gt => "cmp_gt",
+                            _ => "cmp_ge",
+                        };
+                        return self.err(format!(
+                            "`{sym}` is not defined for SIMD vector type `{lt}`; use `a.{method}(b)` for a lane-wise mask, then `.any()` / `.all()`"
+                        ));
+                    }
+                    _ => {
+                        let _ = self.infer(right, None)?;
+                        let sym = match op {
+                            Mod => "%",
+                            Shl => "<<",
+                            Shr => ">>",
+                            And => "&&",
+                            _ => "||",
+                        };
+                        return self.err(format!(
+                            "cannot apply `{sym}` to values of type `{lt}`; SIMD vectors support `+ - * / & | ^` and the `cmp_*` methods"
+                        ));
+                    }
+                }
+            }
+            // Not a vector: fall through to the scalar arms,
+            // reusing this single inference of the left operand
+            // (inferring it again per arm would be exponential
+            // on left-nested expressions).
+            lt
+        };
         match op {
             And | Or => {
-                let lt = self.infer(left, Some(&Ty::Bool))?;
+                let lt = lt0.clone();
                 let rt = self.infer(right, Some(&Ty::Bool))?;
                 if (lt != Ty::Bool && lt != Ty::Error && lt != Ty::Never)
                     || (rt != Ty::Bool && rt != Ty::Error && rt != Ty::Never)
@@ -4117,7 +4341,7 @@ impl Checker {
                 Ok(Ty::Bool)
             }
             Eq | NotEq => {
-                let lt = self.infer(left, None)?;
+                let lt = lt0.clone();
                 let rt = self.infer(right, Some(&lt))?;
                 // B0b: `String` and `&str` compare by contents in
                 // either order (previously `String == &str` and
@@ -4138,7 +4362,7 @@ impl Checker {
                 Ok(Ty::Bool)
             }
             Lt | LtEq | Gt | GtEq => {
-                let lt = self.infer(left, None)?;
+                let lt = lt0.clone();
                 let rt = self.infer(right, Some(&lt))?;
                 // v1.1 (DOGFOOD item 2): `String`/`&str` order
                 // lexicographically (byte-wise), in either
@@ -4173,7 +4397,7 @@ impl Checker {
                 Ok(Ty::Bool)
             }
             Add | Sub | Mul | Div | Mod => {
-                let lt = self.infer(left, None)?;
+                let lt = lt0.clone();
                 // B0b: `+` concatenates strings: `String`/`&str` in
                 // any combination, borrowing both operands, and
                 // returns a fresh `String`. Only `+` is a string
@@ -4236,7 +4460,7 @@ impl Checker {
                 Ok(lt)
             }
             BitAnd | BitOr | BitXor => {
-                let lt = self.infer(left, None)?;
+                let lt = lt0.clone();
                 let rt = self.infer(right, Some(&lt))?;
                 if !types_match(&lt, &rt) || (!is_int(&lt) && lt != Ty::Error) {
                     let sym = match op {
@@ -4251,7 +4475,7 @@ impl Checker {
                 Ok(lt)
             }
             Shl | Shr => {
-                let lt = self.infer(left, None)?;
+                let lt = lt0.clone();
                 let rt = self.infer(right, None)?;
                 if !is_int(&lt) || !is_int(&rt) {
                     if lt != Ty::Error && rt != Ty::Error {
@@ -5035,6 +5259,235 @@ fn unify_param(
         }
     }
 
+
+    /// v4.8 (docs/design/V4.8.md §4/§5): check a `load`/`store`
+    /// data argument: `&[lane]` / `&Vec<lane>` for load,
+    /// `&mut [lane]` / `&mut Vec<lane>` for store.
+    fn check_simd_data_arg(
+        &mut self,
+        arg: &Expr,
+        lane: &Ty,
+        mutable: bool,
+        what: &str,
+    ) -> Result<(), TypeError> {
+        let at = self.infer(arg, None)?;
+        let ok = match &at {
+            Ty::Ref { mutable: m, inner } => {
+                (!mutable || *m)
+                    && match inner.as_ref() {
+                        Ty::Slice(e) | Ty::Vec(e) => **e == *lane,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        };
+        if !ok {
+            let want = if mutable {
+                format!("`&mut [{lane}]` or `&mut Vec<{lane}>`")
+            } else {
+                format!("`&[{lane}]` or `&Vec<{lane}>`")
+            };
+            return self.err(format!(
+                "`{what}` expects {want} as its data argument, found `{at}`"
+            ));
+        }
+        Ok(())
+    }
+
+    /// v4.8: `f32x4::splat(x)` / `::new(lanes...)` /
+    /// `::load(data, offset)` (V4.8.md §4/§5). Returns `Ok(None)`
+    /// when `name` is not a SIMD associated function.
+    fn infer_simd_assoc(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Option<Ty>, TypeError> {
+        let Some((vname, method)) = name.split_once("::") else {
+            return Ok(None);
+        };
+        let Some((lanes, lane)) = simd_lane_ty(vname) else {
+            return Ok(None);
+        };
+        if method.contains("::") {
+            return Ok(None);
+        }
+        let vty = Ty::Named(vname.to_string(), vec![]);
+        match method {
+            "splat" => {
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`{name}` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let at = self.infer(&args[0], Some(&lane))?;
+                if !types_match(&at, &lane) {
+                    return self.err(format!(
+                        "`{name}` expects a `{lane}` lane value, found `{at}`"
+                    ));
+                }
+                Ok(Some(vty))
+            }
+            "new" => {
+                if args.len() != lanes {
+                    return self.err(format!(
+                        "`{name}` takes {lanes} lane arguments, got {}",
+                        args.len()
+                    ));
+                }
+                for a in args {
+                    let at = self.infer(a, Some(&lane))?;
+                    if !types_match(&at, &lane) {
+                        return self.err(format!(
+                            "`{name}` expects `{lane}` lane values, found `{at}`"
+                        ));
+                    }
+                }
+                Ok(Some(vty))
+            }
+            "load" => {
+                if args.len() != 2 {
+                    return self.err(format!(
+                        "`{name}` takes 2 arguments (data, offset), got {}",
+                        args.len()
+                    ));
+                }
+                self.check_simd_data_arg(&args[0], &lane, false, name)?;
+                let ot = self.infer(&args[1], Some(&Ty::Int(IntTy::I32)))?;
+                if !is_int(&ot) {
+                    return self.err(format!(
+                        "`{name}` expects an integer element offset, found `{ot}`"
+                    ));
+                }
+                Ok(Some(vty))
+            }
+            _ => self.err(format!(
+                "type `{vname}` has no associated function `{method}`; SIMD vectors provide `splat`, `new` and `load`"
+            )),
+        }
+    }
+
+    /// v4.8: vector methods (V4.8.md §3/§4/§5). Called only when
+    /// the receiver type is a SIMD vector; returns `Ok(None)` for
+    /// a method name that is not a vector method (the caller then
+    /// reports the usual no-method error).
+    fn infer_simd_method(
+        &mut self,
+        vty: &Ty,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Option<Ty>, TypeError> {
+        let Some((vname, _lanes, lane)) = simd_of_ty(vty) else {
+            return Ok(None);
+        };
+        let vname = vname.to_string();
+        match name {
+            "extract" => {
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`extract` takes 1 argument (lane index), got {}",
+                        args.len()
+                    ));
+                }
+                let it = self.infer(&args[0], Some(&Ty::Int(IntTy::I32)))?;
+                if !is_int(&it) {
+                    return self.err(format!(
+                        "`extract` expects an integer lane index, found `{it}`"
+                    ));
+                }
+                Ok(Some(lane))
+            }
+            "insert" => {
+                if args.len() != 2 {
+                    return self.err(format!(
+                        "`insert` takes 2 arguments (lane index, value), got {}",
+                        args.len()
+                    ));
+                }
+                let it = self.infer(&args[0], Some(&Ty::Int(IntTy::I32)))?;
+                if !is_int(&it) {
+                    return self.err(format!(
+                        "`insert` expects an integer lane index, found `{it}`"
+                    ));
+                }
+                let at = self.infer(&args[1], Some(&lane))?;
+                if !types_match(&at, &lane) {
+                    return self.err(format!(
+                        "`insert` on `{vname}` expects a `{lane}` lane value, found `{at}`"
+                    ));
+                }
+                Ok(Some(vty.clone()))
+            }
+            "reduce_add" => {
+                if !args.is_empty() {
+                    return self.err(format!(
+                        "`reduce_add` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                Ok(Some(lane))
+            }
+            "any" | "all" => {
+                if !args.is_empty() {
+                    return self.err(format!(
+                        "`{name}` takes 0 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                Ok(Some(Ty::Bool))
+            }
+            "cmp_eq" | "cmp_ne" | "cmp_lt" | "cmp_le" | "cmp_gt" | "cmp_ge" => {
+                if args.len() != 1 {
+                    return self.err(format!(
+                        "`{name}` takes 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let at = self.infer(&args[0], Some(vty))?;
+                if !types_match(&at, vty) {
+                    return self.err(format!(
+                        "`{name}` on `{vname}` expects a `{vname}` argument, found `{at}`"
+                    ));
+                }
+                Ok(Some(vty.clone()))
+            }
+            "select" => {
+                if args.len() != 2 {
+                    return self.err(format!(
+                        "`select` takes 2 arguments (then, else), got {}",
+                        args.len()
+                    ));
+                }
+                for a in args {
+                    let at = self.infer(a, Some(vty))?;
+                    if !types_match(&at, vty) {
+                        return self.err(format!(
+                            "`select` on `{vname}` expects `{vname}` arguments, found `{at}`"
+                        ));
+                    }
+                }
+                Ok(Some(vty.clone()))
+            }
+            "store" => {
+                if args.len() != 2 {
+                    return self.err(format!(
+                        "`store` takes 2 arguments (data, offset), got {}",
+                        args.len()
+                    ));
+                }
+                self.check_simd_data_arg(&args[0], &lane, true, "store")?;
+                let ot = self.infer(&args[1], Some(&Ty::Int(IntTy::I32)))?;
+                if !is_int(&ot) {
+                    return self.err(format!(
+                        "`store` expects an integer element offset, found `{ot}`"
+                    ));
+                }
+                Ok(Some(Ty::Unit))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn infer_call(
         &mut self,
         callee: &Expr,
@@ -5138,6 +5591,10 @@ fn unify_param(
             }
         }
         if let Expr::Ident(name) = callee {
+            // v4.8: SIMD associated functions `f32x4::splat` etc.
+            if let Some(ty) = self.infer_simd_assoc(name, args)? {
+                return Ok(ty);
+            }
             match name.as_str() {
                 // v1.1 (DOGFOOD item 5): `eprintln!` / `eprint!`
                 // print to stderr, like `println!` / `print!` do to
@@ -6705,6 +7162,25 @@ fn unify_param(
         // Anything else with a field callee is still rejected below.
         // Phase 5b adds `.push(x)` on `Vec<T>`.
         if let Expr::Field { base, name } = callee {
+            // v4.8: SIMD vector methods. Only fires when the
+            // receiver is a vector, so `HashMap::insert`, atomic
+            // `store`, etc. keep their existing arms below.
+            if matches!(
+                name.as_str(),
+                "extract" | "insert" | "reduce_add" | "cmp_eq" | "cmp_ne" | "cmp_lt"
+                    | "cmp_le" | "cmp_gt" | "cmp_ge" | "any" | "all" | "select" | "store"
+            ) {
+                let bt = self.infer(base, None)?;
+                let recv = strip_refs(bt.clone());
+                if simd_of_ty(&recv).is_some() {
+                    if let Some(ty) = self.infer_simd_method(&recv, name, args)? {
+                        return Ok(ty);
+                    }
+                    return self.err(format!(
+                        "type `{recv}` has no method `{name}()`; SIMD vectors provide `extract`, `insert`, `reduce_add`, `cmp_eq`, `cmp_ne`, `cmp_lt`, `cmp_le`, `cmp_gt`, `cmp_ge`, `any`, `all`, `select` and `store`"
+                    ));
+                }
+            }
             // v3.1.0 (§2.3, §4): methods on a raw-pointer receiver.
             if matches!(
                 name.as_str(),

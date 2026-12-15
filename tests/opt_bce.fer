@@ -1,0 +1,60 @@
+// v4.9 stage 3 (docs/design/V4.9.md): bounds-check
+// elimination under a dominating length guard must keep
+// results identical for Vec, slice, array, and SIMD
+// load/store loops.
+fn main() {
+    let mut a: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 100 {
+        a.push(i);
+        i += 1;
+    }
+    let mut sum: i64 = 0;
+    let mut j = 0;
+    while j < a.len() {
+        sum += a[j];
+        j += 1;
+    }
+    println!("{}", sum);
+    let s: &[i64] = &a[10..20];
+    let mut ssum: i64 = 0;
+    let mut k = 0;
+    while k < s.len() {
+        ssum += s[k];
+        k += 1;
+    }
+    println!("{}", ssum);
+    let arr: [i64; 5] = [10, 20, 30, 40, 50];
+    let mut asum: i64 = 0;
+    let mut m = 0;
+    while m < 5 {
+        asum += arr[m];
+        m += 1;
+    }
+    println!("{}", asum);
+    let mut f: Vec<f32> = Vec::new();
+    let mut n: i64 = 0;
+    while n < 64 {
+        f.push(n as f32);
+        n += 1;
+    }
+    let mut acc = f32x4::splat(0.0);
+    let mut o = 0;
+    while o + 4 <= f.len() {
+        acc = acc + f32x4::load(&f, o);
+        o += 4;
+    }
+    println!("{}", acc.reduce_add());
+    let mut g: Vec<f32> = Vec::new();
+    let mut q: i64 = 0;
+    while q < 16 {
+        g.push(0.0);
+        q += 1;
+    }
+    let mut w = 0;
+    while w + 4 <= g.len() {
+        f32x4::splat(2.0).store(&mut g, w);
+        w += 4;
+    }
+    println!("{} {}", g[0], g[15]);
+}

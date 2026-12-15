@@ -1,0 +1,6 @@
+fn main() {
+    let a = f32x4::splat(1.0);
+    let b = f64x2::splat(1.0);
+    let c = a + b;
+    println!("{}", c.extract(0));
+}

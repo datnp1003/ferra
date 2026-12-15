@@ -1,0 +1,63 @@
+// v4.9 stage 0 regression: multi-slot values (SIMD vector,
+// struct, tuple) stored and loaded through `&mut` / `&`
+// references must move every slot, not just the first.
+// The Rust compiler used to emit a single-slot store/load
+// here (printing `16 0` for the first case); the
+// Ferra-written compiler was already correct (`32 8`).
+struct Point {
+    x: i64,
+    y: i64,
+    z: i64,
+}
+
+fn set_vec(rp: &mut i32x4) {
+    *rp = i32x4::splat(8);
+}
+
+fn set_point(rp: &mut Point) {
+    *rp = Point { x: 1, y: 2, z: 3 };
+}
+
+fn read_point(rp: &Point) -> i64 {
+    return rp.x * 100 + rp.y * 10 + rp.z;
+}
+
+fn read_vec(rp: &i32x4) -> i32 {
+    let v = *rp;
+    return v.reduce_add();
+}
+
+fn main() {
+    // Vector through &mut: both slots must land.
+    let mut v = i32x4::new(1, 2, 3, 4);
+    set_vec(&mut v);
+    println!("{} {}", v.reduce_add(), v.extract(0));
+    println!("{}", read_vec(&v));
+
+    // Vector compound assignment through &mut (place load +
+    // store): every lane updates.
+    let mut w = f64x2::new(1.5, 2.5);
+    let rw = &mut w;
+    *rw += f64x2::new(10.0, 20.0);
+    println!("{} {}", w.extract(0), w.extract(1));
+
+    // Struct through &mut: all three fields land.
+    let mut p = Point { x: 9, y: 9, z: 9 };
+    set_point(&mut p);
+    println!("{} {} {}", p.x, p.y, p.z);
+
+    // Struct load through &: all fields read back.
+    println!("{}", read_point(&p));
+
+    // Tuple through &mut.
+    let mut t = (10, 20, 30);
+    let rt = &mut t;
+    *rt = (1, 2, 3);
+    println!("{} {} {}", t.0, t.1, t.2);
+
+    // Tuple load through &.
+    let t2 = (4, 5, 6);
+    let r2 = &t2;
+    let u = *r2;
+    println!("{} {} {}", u.0, u.1, u.2);
+}

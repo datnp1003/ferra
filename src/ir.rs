@@ -151,6 +151,12 @@ pub enum IrTy {
     /// docs/design/V4.0.md §6/§8.4). `Copy` like a `Mutex` handle;
     /// dropping it never frees the box.
     Condvar,
+    /// v4.8: a builtin SIMD vector (`f32x4`/`f64x2`/`i32x4`/
+    /// `i64x2`) — two consecutive 64-bit slots, 16 bytes, lane 0
+    /// at the lowest address (the second slot), so the pair is
+    /// exactly an SSE register image (docs/design/V4.8.md §1).
+    /// `Copy`, never dropped.
+    Simd(SimdKind),
     /// v4.0: a `dyn Trait` trait object — a single 64-bit slot
     /// holding a pointer to a heap box `[vtable:8][data:8]`
     /// (docs/design/V4.0.md §2/§8.2). The string is the trait's
@@ -199,6 +205,95 @@ pub enum IrTy {
     },
 }
 
+/// v4.8 (docs/design/V4.8.md §1/§6): the four builtin 128-bit
+/// SIMD vector kinds. Flat enum on purpose: stage 2 mirrors this
+/// in the Ferra-written compiler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimdKind {
+    F32x4,
+    F64x2,
+    I32x4,
+    I64x2,
+}
+
+impl SimdKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            SimdKind::F32x4 => "f32x4",
+            SimdKind::F64x2 => "f64x2",
+            SimdKind::I32x4 => "i32x4",
+            SimdKind::I64x2 => "i64x2",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<SimdKind> {
+        match name {
+            "f32x4" => Some(SimdKind::F32x4),
+            "f64x2" => Some(SimdKind::F64x2),
+            "i32x4" => Some(SimdKind::I32x4),
+            "i64x2" => Some(SimdKind::I64x2),
+            _ => None,
+        }
+    }
+
+    pub fn lanes(&self) -> usize {
+        match self {
+            SimdKind::F32x4 | SimdKind::I32x4 => 4,
+            SimdKind::F64x2 | SimdKind::I64x2 => 2,
+        }
+    }
+
+    /// Lane byte width (4 for f32/i32 lanes, 8 for f64/i64).
+    pub fn lane_bytes(&self) -> usize {
+        match self {
+            SimdKind::F32x4 | SimdKind::I32x4 => 4,
+            SimdKind::F64x2 | SimdKind::I64x2 => 8,
+        }
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, SimdKind::F32x4 | SimdKind::F64x2)
+    }
+
+    /// The scalar lane type in the IR.
+    pub fn lane_ir_ty(&self) -> IrTy {
+        if self.is_float() {
+            IrTy::Float
+        } else {
+            IrTy::Int
+        }
+    }
+}
+
+/// v4.8 (docs/design/V4.8.md §6): one SIMD operation. Operand
+/// meaning by op is documented on `IrInstr::Simd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimdOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Neg,
+    BitAnd,
+    BitOr,
+    BitXor,
+    CmpEq,
+    CmpNe,
+    CmpLt,
+    CmpLe,
+    CmpGt,
+    CmpGe,
+    Splat,
+    Extract,
+    Insert,
+    ReduceAdd,
+    Any,
+    All,
+    Select,
+    Load,
+    Store,
+}
+
 impl fmt::Display for IrTy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -231,6 +326,7 @@ impl fmt::Display for IrTy {
             IrTy::TcpStream => write!(f, "TcpStream"),
             IrTy::UdpSocket => write!(f, "UdpSocket"),
             IrTy::Condvar => write!(f, "Condvar"),
+            IrTy::Simd(kind) => write!(f, "{}", kind.name()),
             IrTy::Unit => write!(f, "()"),
             IrTy::Option(inner) => write!(f, "Option<{inner}>"),
             IrTy::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
@@ -262,6 +358,8 @@ pub fn slot_count(ty: &IrTy) -> usize {
         IrTy::Array(elem, n) => slot_count(elem) * n,
         IrTy::Struct { fields, .. } => fields.iter().map(slot_count).sum(),
         IrTy::Tuple(elems) => elems.iter().map(slot_count).sum(),
+        // v4.8: a SIMD vector is two slots (16 bytes).
+        IrTy::Simd(_) => 2,
         _ => 1,
     }
 }
@@ -340,6 +438,7 @@ pub fn ir_ty_byte_size(ty: &IrTy) -> usize {
         IrTy::Array(elem, n) => ir_ty_byte_size(elem) * n,
         IrTy::Struct { fields, .. } => fields.iter().map(ir_ty_byte_size).sum(),
         IrTy::Tuple(elems) => elems.iter().map(ir_ty_byte_size).sum(),
+        IrTy::Simd(_) => 16,
         _ => 8,
     }
 }
@@ -700,6 +799,25 @@ pub enum IrInstr {
         val: Temp,
         size: u8,
     },
+    /// v4.8 (docs/design/V4.8.md §6): one SIMD operation on
+    /// two-slot vector temps. Operand meaning by `op`:
+    /// binary/`cmp_*`: dest = a op b (vectors); `Neg`: dest = -a;
+    /// `Splat`: dest = broadcast scalar a; `Extract`: dest
+    /// (scalar) = lane b of a; `Insert`: dest = a with lane b
+    /// replaced by scalar c; `ReduceAdd`/`Any`/`All`: dest
+    /// (scalar) from a; `Select`: dest = a ? b : c; `Load`: dest
+    /// = lanes gathered from data pointer a at element offset b;
+    /// `Store`: lanes of a scattered to data pointer b at element
+    /// offset c (dest unused). Unused operands are 0. Bounds for
+    /// extract/insert/load/store are checked in lowering.
+    Simd {
+        dest: Temp,
+        op: SimdOp,
+        kind: SimdKind,
+        a: Temp,
+        b: Temp,
+        c: Temp,
+    },
     /// v3.1.0: an inline-asm block (see docs/design/V3.1.md §5). The emitters
     /// substitute `{n}` placeholders with the operand registers
     /// (direct emitter: whitelist encoder; `--emit-asm`:
@@ -916,6 +1034,18 @@ impl fmt::Display for IrInstr {
             IrInstr::VolatileStore { src, val, size } => {
                 write!(f, "volatile_store t{src} = t{val} (size {size})")
             }
+            IrInstr::Simd {
+                dest,
+                op,
+                kind,
+                a,
+                b,
+                c,
+            } => write!(
+                f,
+                "t{dest} = simd {op:?} {} t{a} t{b} t{c}",
+                kind.name()
+            ),
             IrInstr::Asm {
                 template,
                 operands,
@@ -1545,6 +1675,15 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
             // v1.1 (floats): f32 and f64 share `IrTy::Float`
             // (f64 bits in one slot); see the `IrTy::Float` doc.
             "f32" | "f64" => Ok(IrTy::Float),
+            // v4.8: builtin SIMD vectors (docs/design/V4.8.md §1).
+            "f32x4" | "f64x2" | "i32x4" | "i64x2" => {
+                if !args.is_empty() {
+                    return err(format!(
+                        "type `{name}` does not take generic arguments"
+                    ));
+                }
+                Ok(IrTy::Simd(SimdKind::from_name(name).unwrap()))
+            }
             // Phase 5a: `Box<i32>` / `Box<bool>` only. Anything else
             // (a `Box<String>`, a nested `Box<Box<_>>`, a `Box` of a
             // reference) cannot be dropped correctly yet.
@@ -1663,7 +1802,7 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                 }
                 let inner = resolve_ty(&args[0], tables)?;
                 match inner {
-                    IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Array(_, _) => {
+                    IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Array(_, _) | IrTy::Simd(_) => {
                         err(format!(
                             "type `JoinHandle<{inner}>` is {NOT_SUPPORTED} (only single-slot values can cross a thread boundary)"
                         ))
@@ -1683,7 +1822,7 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                 }
                 let inner = resolve_ty(&args[0], tables)?;
                 match inner {
-                    IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Array(_, _) => {
+                    IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Array(_, _) | IrTy::Simd(_) => {
                         err(format!(
                             "type `Future<{inner}>` is {NOT_SUPPORTED} (only single-slot values can be an async result)"
                         ))
@@ -1705,7 +1844,7 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                 }
                 let inner = resolve_ty(&args[0], tables)?;
                 match inner {
-                    IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Array(_, _) => {
+                    IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Array(_, _) | IrTy::Simd(_) => {
                         err(format!(
                             "type `{name}<{inner}>` is not supported in v1.3: only single-slot values can be sent through a channel"
                         ))
@@ -2174,6 +2313,7 @@ fn ir_ty_to_ast(ty: &IrTy) -> Type {
         IrTy::TcpStream => Type::Named("TcpStream".to_string(), vec![]),
         IrTy::UdpSocket => Type::Named("UdpSocket".to_string(), vec![]),
         IrTy::Condvar => Type::Named("Condvar".to_string(), vec![]),
+        IrTy::Simd(kind) => Type::Named(kind.name().to_string(), vec![]),
         IrTy::AtomicBool => Type::Named("AtomicBool".to_string(), vec![]),
         IrTy::AtomicI32 => Type::Named("AtomicI32".to_string(), vec![]),
         IrTy::AtomicUsize => Type::Named("AtomicUsize".to_string(), vec![]),
@@ -2751,6 +2891,27 @@ impl FnLower {
         }
     }
 
+    /// v4.9 stage 0: load every slot of a value of type `ty`
+    /// through the pointer in `ptr` into fresh temps (the
+    /// inverse of `emit_store_value_through`). A multi-slot
+    /// pointee (struct / tuple / SIMD vector) behind a
+    /// reference lives in descending stack slots, so slot `i`
+    /// is at byte offset `-8*i` from the base pointer. The
+    /// deref paths used to load/store a single slot here,
+    /// silently corrupting the other half of the value; the
+    /// Ferra-written compiler already moved all slots.
+    fn emit_load_value_through(&mut self, ptr: Temp, ty: &IrTy) -> Temp {
+        let dest = self.alloc_for_ty(ty);
+        for i in 0..slot_count(ty) {
+            self.emit(IrInstr::LoadOff {
+                dest: dest + i as u32,
+                base: ptr,
+                offset: -((i * 8) as i64),
+            });
+        }
+        dest
+    }
+
     /// B0a: emit a `Return` for a value in `src` of type `ty`:
     /// struct/tuple values are stored through the hidden
     /// out-pointer and return with no value in `%rax`; every other
@@ -2759,7 +2920,7 @@ impl FnLower {
     /// `drop_scopes_above` at the call sites).
     fn emit_return(&mut self, src: Option<(Temp, IrTy)>) {
         match src {
-            Some((t, ty)) if matches!(ty, IrTy::Struct { .. } | IrTy::Tuple(_)) => {
+            Some((t, ty)) if matches!(ty, IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Simd(_)) => {
                 let ptr = self.cur_ret_ptr.expect(
                     "internal error: struct/tuple return without an out-pointer",
                 );
@@ -3229,7 +3390,7 @@ impl FnLower {
                     }
                 }
             }
-            IrTy::Struct { .. } | IrTy::Tuple(_) => {
+            IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Simd(_) => {
                 for i in 0..slot_count(ty) {
                     let (d, s) = (dest + i as u32, src + i as u32);
                     if d != s {
@@ -3349,7 +3510,7 @@ impl FnLower {
         // passed by the caller as an extra last argument; its temp
         // is allocated here so `emit_return` can store through it.
         let mut ret_ptr_temp = None;
-        if matches!(sig.ret, IrTy::Struct { .. } | IrTy::Tuple(_)) {
+        if matches!(sig.ret, IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Simd(_)) {
             ret_ptr_temp = Some(self.fresh_temp());
             self.cur_ret_ptr = ret_ptr_temp;
         }
@@ -3358,7 +3519,7 @@ impl FnLower {
             // B0a: a struct/tuple parameter occupies one temp per
             // slot; the incoming argument is a pointer to the
             // caller's slots (see the B0a ABI note in docs/self-hosting/BOOTSTRAP.md).
-            let t = if matches!(pty, IrTy::Struct { .. } | IrTy::Tuple(_)) {
+            let t = if matches!(pty, IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Simd(_)) {
                 self.fresh_temps(slot_count(pty))
             } else {
                 self.fresh_temp()
@@ -3374,7 +3535,7 @@ impl FnLower {
         // The pointer arrives in the parameter's base slot; save it
         // in a fresh temp first, then load every field through it.
         for (i, (_, pty)) in sig.params.iter().enumerate() {
-            if matches!(pty, IrTy::Struct { .. } | IrTy::Tuple(_)) {
+            if matches!(pty, IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Simd(_)) {
                 let base = param_temps[i];
                 let ptr = self.fresh_temp();
                 self.emit(IrInstr::Copy { dest: ptr, src: base });
@@ -3416,7 +3577,7 @@ impl FnLower {
                     // Emit a defensive zero return so codegen always
                     // has a defined value in %rax.
                     self.drop_scopes_above(0, None);
-                    if matches!(sig.ret, IrTy::Struct { .. } | IrTy::Tuple(_)) {
+                    if matches!(sig.ret, IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Simd(_)) {
                         self.emit_return(None);
                     } else {
                         let t = self.fresh_temp();
@@ -4073,6 +4234,36 @@ impl FnLower {
                             }
                         }
                         let (tt, tty) = self.lower_place_load(target)?;
+                        // v4.8: compound assignment on SIMD vectors.
+                        if let IrTy::Simd(kind) = tty {
+                            let simd_op = match op {
+                                AssignOp::AddAssign => SimdOp::Add,
+                                AssignOp::SubAssign => SimdOp::Sub,
+                                AssignOp::MulAssign => SimdOp::Mul,
+                                AssignOp::DivAssign => SimdOp::Div,
+                                _ => {
+                                    return err(format!(
+                                        "compound assignment `{op:?}` is not supported on `{tty}`"
+                                    ))
+                                }
+                            };
+                            let (vt, vty) = self.lower_expr(value)?;
+                            if vty != tty {
+                                return err(format!(
+                                    "compound assignment on `{tty}` with `{vty}` is {NOT_SUPPORTED}; SIMD operands must have the same vector type"
+                                ));
+                            }
+                            let dest = self.alloc_for_ty(&tty);
+                            self.emit(IrInstr::Simd {
+                                dest,
+                                op: simd_op,
+                                kind,
+                                a: tt,
+                                b: vt,
+                                c: 0,
+                            });
+                            return self.lower_store(target, dest);
+                        }
                         // v1.1 (floats): `+= -= *= /=` on f64 use
                         // the float ops; `%=` on floats is rejected
                         // by the type checker.
@@ -4391,6 +4582,17 @@ impl FnLower {
                 {
                     return self.store_through_raw(at, src, inner, *size);
                 }
+                // v4.9 stage 0: storing a multi-slot value
+                // (struct / tuple / SIMD vector) through a
+                // reference writes every slot at descending
+                // offsets, mirroring the Ferra-written
+                // compiler. (The old code emitted one `Store`,
+                // corrupting the remaining slots.)
+                if let IrTy::Ptr(inner) = &aty {
+                    let inner = (**inner).clone();
+                    self.emit_store_value_through(at, src, &inner);
+                    return Ok(());
+                }
                 self.emit(IrInstr::Store { addr: at, src });
                 Ok(())
             }
@@ -4483,7 +4685,14 @@ impl FnLower {
             } => {
                 let (at, aty) = self.lower_expr(expr)?;
                 match aty {
-                    IrTy::Ptr(inner) | IrTy::Box(inner) => {
+                    // v4.9 stage 0: a multi-slot pointee loads
+                    // slot by slot (see
+                    // `emit_load_value_through`).
+                    IrTy::Ptr(inner) => {
+                        let dest = self.emit_load_value_through(at, &inner);
+                        Ok((dest, *inner))
+                    }
+                    IrTy::Box(inner) => {
                         let dest = self.fresh_temp();
                         self.emit(IrInstr::Load { dest, addr: at });
                         Ok((dest, *inner))
@@ -4780,6 +4989,19 @@ impl FnLower {
                         });
                         return Ok((dest, IrTy::Float));
                     }
+                    // v4.8: `-v` negates every lane.
+                    if let IrTy::Simd(kind) = ty {
+                        let dest = self.alloc_for_ty(&ty);
+                        self.emit(IrInstr::Simd {
+                            dest,
+                            op: SimdOp::Neg,
+                            kind,
+                            a: t,
+                            b: 0,
+                            c: 0,
+                        });
+                        return Ok((dest, ty));
+                    }
                     if ty != IrTy::Int {
                         return err(format!("cannot negate a value of type `{ty}`"));
                     }
@@ -4828,7 +5050,16 @@ impl FnLower {
                         IrTy::Ptr(inner) if *inner == IrTy::Str => {
                             Ok((t, IrTy::Str))
                         }
-                        IrTy::Ptr(inner) | IrTy::Box(inner) => {
+                        // v4.9 stage 0: a multi-slot pointee
+                        // (struct / tuple / SIMD vector) loads
+                        // slot by slot at descending offsets,
+                        // like the parameter copy-in.
+                        IrTy::Ptr(inner) => {
+                            let dest =
+                                self.emit_load_value_through(t, &inner);
+                            Ok((dest, *inner))
+                        }
+                        IrTy::Box(inner) => {
                             let dest = self.fresh_temp();
                             self.emit(IrInstr::Load { dest, addr: t });
                             Ok((dest, *inner))
@@ -6318,6 +6549,38 @@ impl FnLower {
         }
         let (lt, lty) = self.lower_expr(left)?;
         let (rt, rty) = self.lower_expr(right)?;
+        // v4.8 (docs/design/V4.8.md §2): SIMD lane-wise operators.
+        if let IrTy::Simd(kind) = lty {
+            if rty != lty {
+                return err(format!(
+                    "operator `{op:?}` on `{lty}` and `{rty}` is {NOT_SUPPORTED}; SIMD operands must have the same vector type"
+                ));
+            }
+            let simd_op = match op {
+                BinOp::Add => SimdOp::Add,
+                BinOp::Sub => SimdOp::Sub,
+                BinOp::Mul => SimdOp::Mul,
+                BinOp::Div => SimdOp::Div,
+                BinOp::BitAnd => SimdOp::BitAnd,
+                BinOp::BitOr => SimdOp::BitOr,
+                BinOp::BitXor => SimdOp::BitXor,
+                _ => {
+                    return err(format!(
+                        "operator `{op:?}` on `{lty}` is {NOT_SUPPORTED}; SIMD vectors support `+ - * / & | ^` and the `cmp_*` methods"
+                    ))
+                }
+            };
+            let dest = self.alloc_for_ty(&lty);
+            self.emit(IrInstr::Simd {
+                dest,
+                op: simd_op,
+                kind,
+                a: lt,
+                b: rt,
+                c: 0,
+            });
+            return Ok((dest, lty));
+        }
         // v1.1 (DOGFOOD item 2): `String`/`&str` ordering — compare
         // lexicographically with `ferra_str_cmp` (-1/0/1), then
         // compare that result against 0. Either side may be `String`
@@ -6430,6 +6693,7 @@ impl FnLower {
                 | IrTy::Struct { .. }
                 | IrTy::Tuple(_)
                 | IrTy::Enum { .. }
+                | IrTy::Simd(_)
         ) || matches!(
             rty,
             IrTy::Array(..)
@@ -6441,6 +6705,7 @@ impl FnLower {
                 | IrTy::Struct { .. }
                 | IrTy::Tuple(_)
                 | IrTy::Enum { .. }
+                | IrTy::Simd(_)
         ) {
             return err(format!(
                 "equality on `{lty}` is {NOT_SUPPORTED} in codegen v0.1; compare the fields (`p.x`, `t.0`) or the elements (`arr[i]`, `v[i]`) or the dereferenced values (`*a == *b`) instead"
@@ -6797,7 +7062,7 @@ impl FnLower {
         if matches!(sty, IrTy::Enum { .. }) {
             return self.lower_match_user_enum(st, &sty, scrutinee, arms, ctx);
         }
-        if matches!(sty, IrTy::Struct { .. } | IrTy::Tuple(_)) {
+        if matches!(sty, IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Simd(_)) {
             return self.lower_match_composite(st, &sty, scrutinee, arms, ctx);
         }
         if sty != IrTy::Int && sty != IrTy::Bool {
@@ -7700,6 +7965,10 @@ impl FnLower {
         let elem_tys: Vec<IrTy> = match sty {
             IrTy::Struct { fields, .. } => fields.clone(),
             IrTy::Tuple(elems) => elems.clone(),
+            // v4.8: a SIMD scrutinee only supports binding /
+            // wildcard patterns (tuple patterns are rejected
+            // below); its two slots are the "elements" here.
+            IrTy::Simd(_) => vec![IrTy::Int, IrTy::Int],
             _ => unreachable!(),
         };
         let offsets = field_offsets(&elem_tys);
@@ -7900,7 +8169,7 @@ impl FnLower {
     /// (the address of the value's base slot), everything else by
     /// its single temp (see the B0a ABI note in docs/self-hosting/BOOTSTRAP.md).
     fn call_arg_temp(&mut self, t: Temp, ty: &IrTy) -> Temp {
-        if matches!(ty, IrTy::Struct { .. } | IrTy::Tuple(_)) {
+        if matches!(ty, IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Simd(_)) {
             let addr = self.fresh_temp();
             self.emit(IrInstr::AddrOf { dest: addr, src: t });
             addr
@@ -7930,7 +8199,7 @@ impl FnLower {
                 });
                 None
             }
-            IrTy::Struct { .. } | IrTy::Tuple(_) => {
+            IrTy::Struct { .. } | IrTy::Tuple(_) | IrTy::Simd(_) => {
                 let dest = self.alloc_for_ty(ret);
                 let addr = self.fresh_temp();
                 self.emit(IrInstr::AddrOf { dest: addr, src: dest });
@@ -9795,11 +10064,446 @@ impl FnLower {
         }
     }
 
+
+    // ---------- v4.8: SIMD lowering (docs/design/V4.8.md) ----------
+
+    /// Emit a panic block (print `index out of bounds`, exit 101;
+    /// freestanding: `ferra_panic_halt`) and jump to it when the
+    /// bool temp `ok` is false. Falls through when `ok` is true.
+    fn emit_index_panic_if_not(&mut self, ok: Temp) {
+        let panic_label = self.fresh_label();
+        let done_label = self.fresh_label();
+        self.emit(IrInstr::JumpIfNot {
+            cond: ok,
+            label: panic_label,
+        });
+        self.emit(IrInstr::Jump { label: done_label });
+        self.emit(IrInstr::Label(panic_label));
+        if self.freestanding {
+            let label = self.intern_str("index out of bounds");
+            let msg = self.fresh_temp();
+            self.emit(IrInstr::StrConst { dest: msg, label });
+            let len = self.const_val("index out of bounds".len() as i64);
+            self.emit(IrInstr::Call {
+                dest: None,
+                name: "ferra_panic_halt".to_string(),
+                args: vec![msg, len],
+            });
+        } else {
+            let label = self.intern_str("index out of bounds");
+            self.emit(IrInstr::PrintLit {
+                label,
+                stderr: true,
+            });
+            self.emit(IrInstr::PrintNewline { stderr: true });
+            self.emit(IrInstr::Exit { code: 101 });
+        }
+        self.emit(IrInstr::Label(done_label));
+    }
+
+    /// Bounds-check a lane index temp: `0 <= index < lanes`.
+    fn emit_lane_bounds_check(&mut self, index: Temp, lanes: usize) {
+        let zero = self.const_val(0);
+        let ge = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: ge,
+            op: IrBinOp::Ge,
+            lhs: index,
+            rhs: zero,
+        });
+        self.emit_index_panic_if_not(ge);
+        let lanes_t = self.const_val(lanes as i64);
+        let lt = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: lt,
+            op: IrBinOp::Lt,
+            lhs: index,
+            rhs: lanes_t,
+        });
+        self.emit_index_panic_if_not(lt);
+    }
+
+    /// Bounds-check a load/store element offset:
+    /// `0 <= offset` and `offset + lanes <= len` (checked as
+    /// `len - offset >= lanes` after `offset <= len`, so a huge
+    /// offset cannot wrap past the check).
+    fn emit_simd_range_check(&mut self, offset: Temp, len: Temp, lanes: usize) {
+        let zero = self.const_val(0);
+        let ge = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: ge,
+            op: IrBinOp::Ge,
+            lhs: offset,
+            rhs: zero,
+        });
+        self.emit_index_panic_if_not(ge);
+        let le = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: le,
+            op: IrBinOp::Le,
+            lhs: offset,
+            rhs: len,
+        });
+        self.emit_index_panic_if_not(le);
+        let remaining = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: remaining,
+            op: IrBinOp::Sub,
+            lhs: len,
+            rhs: offset,
+        });
+        let lanes_t = self.const_val(lanes as i64);
+        let enough = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: enough,
+            op: IrBinOp::Ge,
+            lhs: remaining,
+            rhs: lanes_t,
+        });
+        self.emit_index_panic_if_not(enough);
+    }
+
+    /// Lower a SIMD `load`/`store` data argument to
+    /// (data pointer temp, length temp). Accepts the shapes the
+    /// type checker accepts: `&[lane]` (a slice box), `&Vec<lane>`
+    /// / `&mut Vec<lane>` (pointer to the Vec slot — the expected
+    /// type is set so `&v` / `&mut v` lower to that pointer with
+    /// no slice-box allocation).
+    fn lower_simd_data(
+        &mut self,
+        arg: &Expr,
+        kind: SimdKind,
+    ) -> Result<(Temp, Temp), String> {
+        let lane_ty = kind.lane_ir_ty();
+        let expected = IrTy::Ptr(Box::new(IrTy::Vec(Box::new(lane_ty.clone()))));
+        let (t, ty) = self.with_expected(Some(expected), |s| s.lower_expr(arg))?;
+        match &ty {
+            IrTy::Slice(elem) if **elem == lane_ty => {
+                let data = self.fresh_temp();
+                self.emit(IrInstr::SliceData { dest: data, src: t });
+                let len = self.fresh_temp();
+                self.emit(IrInstr::SliceLen { dest: len, src: t });
+                Ok((data, len))
+            }
+            IrTy::Ptr(inner) => match inner.as_ref() {
+                IrTy::Vec(elem) if **elem == lane_ty => {
+                    let vec = self.load_vec_ptr(t);
+                    let data = self.fresh_temp();
+                    self.emit(IrInstr::VecData { dest: data, src: vec });
+                    let len = self.fresh_temp();
+                    self.emit(IrInstr::VecLen { dest: len, src: vec });
+                    Ok((data, len))
+                }
+                _ => err(format!(
+                    "SIMD load/store data argument has type `{ty}` in codegen; expected `&[{}]` or `&Vec<{}>`",
+                    kind.name(),
+                    kind.name()
+                )),
+            },
+            _ => err(format!(
+                "SIMD load/store data argument has type `{ty}` in codegen; expected a slice or Vec reference"
+            )),
+        }
+    }
+
+    /// v4.8: `f32x4::splat` / `::new` / `::load` lowering.
+    /// Returns `Ok(None)` when `name` is not a SIMD associated
+    /// function.
+    fn lower_simd_assoc(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Option<(Temp, IrTy)>, String> {
+        let Some((vname, method)) = name.split_once("::") else {
+            return Ok(None);
+        };
+        let Some(kind) = SimdKind::from_name(vname) else {
+            return Ok(None);
+        };
+        if method.contains("::") {
+            return Ok(None);
+        }
+        let vty = IrTy::Simd(kind);
+        match method {
+            "splat" => {
+                if args.len() != 1 {
+                    return err(format!("`{name}` takes 1 argument, got {}", args.len()));
+                }
+                let (at, _) = self.lower_expr(&args[0])?;
+                let dest = self.alloc_for_ty(&vty);
+                self.emit(IrInstr::Simd {
+                    dest,
+                    op: SimdOp::Splat,
+                    kind,
+                    a: at,
+                    b: 0,
+                    c: 0,
+                });
+                Ok(Some((dest, vty)))
+            }
+            "new" => {
+                if args.len() != kind.lanes() {
+                    return err(format!(
+                        "`{name}` takes {} lane arguments, got {}",
+                        kind.lanes(),
+                        args.len()
+                    ));
+                }
+                // Splat lane 0, then insert the rest (constant
+                // indices — no bounds check needed, but the
+                // insert path is shared; emit the check-free
+                // form by using known-good constant temps).
+                let (first, _) = self.lower_expr(&args[0])?;
+                let mut cur = self.alloc_for_ty(&vty);
+                self.emit(IrInstr::Simd {
+                    dest: cur,
+                    op: SimdOp::Splat,
+                    kind,
+                    a: first,
+                    b: 0,
+                    c: 0,
+                });
+                for (i, arg) in args.iter().enumerate().skip(1) {
+                    let (at, _) = self.lower_expr(arg)?;
+                    let idx = self.const_val(i as i64);
+                    let dest = self.alloc_for_ty(&vty);
+                    self.emit(IrInstr::Simd {
+                        dest,
+                        op: SimdOp::Insert,
+                        kind,
+                        a: cur,
+                        b: idx,
+                        c: at,
+                    });
+                    cur = dest;
+                }
+                Ok(Some((cur, vty)))
+            }
+            "load" => {
+                if args.len() != 2 {
+                    return err(format!(
+                        "`{name}` takes 2 arguments (data, offset), got {}",
+                        args.len()
+                    ));
+                }
+                let (data, len) = self.lower_simd_data(&args[0], kind)?;
+                let (offset, _) = self.lower_expr(&args[1])?;
+                self.emit_simd_range_check(offset, len, kind.lanes());
+                let dest = self.alloc_for_ty(&vty);
+                self.emit(IrInstr::Simd {
+                    dest,
+                    op: SimdOp::Load,
+                    kind,
+                    a: data,
+                    b: offset,
+                    c: 0,
+                });
+                Ok(Some((dest, vty)))
+            }
+            _ => err(format!(
+                "type `{vname}` has no associated function `{method}` in codegen; SIMD vectors provide `splat`, `new` and `load`"
+            )),
+        }
+    }
+
+    /// v4.8: SIMD vector method lowering. The receiver base has
+    /// already been identified as a vector by `base_ir_ty`.
+    fn lower_simd_method(
+        &mut self,
+        base: &Expr,
+        kind: SimdKind,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<(Temp, IrTy), String> {
+        let vty = IrTy::Simd(kind);
+        let (bt, bty) = self.lower_expr(base)?;
+        // A `&f32x4` receiver: load both slots through the pointer.
+        let bt = match &bty {
+            IrTy::Simd(_) => bt,
+            IrTy::Ptr(inner) if **inner == vty => {
+                let dest = self.alloc_for_ty(&vty);
+                for i in 0..2 {
+                    self.emit(IrInstr::LoadOff {
+                        dest: dest + i,
+                        base: bt,
+                        offset: -((i * 8) as i64),
+                    });
+                }
+                dest
+            }
+            _ => {
+                return err(format!(
+                    "type `{bty}` has no method `{name}()` in codegen"
+                ))
+            }
+        };
+        match name {
+            "extract" => {
+                if args.len() != 1 {
+                    return err(format!("`extract` takes 1 argument, got {}", args.len()));
+                }
+                let (idx, _) = self.lower_expr(&args[0])?;
+                self.emit_lane_bounds_check(idx, kind.lanes());
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Simd {
+                    dest,
+                    op: SimdOp::Extract,
+                    kind,
+                    a: bt,
+                    b: idx,
+                    c: 0,
+                });
+                Ok((dest, kind.lane_ir_ty()))
+            }
+            "insert" => {
+                if args.len() != 2 {
+                    return err(format!("`insert` takes 2 arguments, got {}", args.len()));
+                }
+                let (idx, _) = self.lower_expr(&args[0])?;
+                let (val, _) = self.lower_expr(&args[1])?;
+                self.emit_lane_bounds_check(idx, kind.lanes());
+                let dest = self.alloc_for_ty(&vty);
+                self.emit(IrInstr::Simd {
+                    dest,
+                    op: SimdOp::Insert,
+                    kind,
+                    a: bt,
+                    b: idx,
+                    c: val,
+                });
+                Ok((dest, vty))
+            }
+            "reduce_add" | "any" | "all" => {
+                if !args.is_empty() {
+                    return err(format!("`{name}` takes 0 arguments, got {}", args.len()));
+                }
+                let op = match name {
+                    "reduce_add" => SimdOp::ReduceAdd,
+                    "any" => SimdOp::Any,
+                    _ => SimdOp::All,
+                };
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::Simd {
+                    dest,
+                    op,
+                    kind,
+                    a: bt,
+                    b: 0,
+                    c: 0,
+                });
+                let ty = if name == "reduce_add" {
+                    kind.lane_ir_ty()
+                } else {
+                    IrTy::Bool
+                };
+                Ok((dest, ty))
+            }
+            "cmp_eq" | "cmp_ne" | "cmp_lt" | "cmp_le" | "cmp_gt" | "cmp_ge" => {
+                if args.len() != 1 {
+                    return err(format!("`{name}` takes 1 argument, got {}", args.len()));
+                }
+                let (at, aty) = self.lower_expr(&args[0])?;
+                if aty != vty {
+                    return err(format!(
+                        "`{name}` on `{}` with `{aty}` is {NOT_SUPPORTED}",
+                        kind.name()
+                    ));
+                }
+                let op = match name {
+                    "cmp_eq" => SimdOp::CmpEq,
+                    "cmp_ne" => SimdOp::CmpNe,
+                    "cmp_lt" => SimdOp::CmpLt,
+                    "cmp_le" => SimdOp::CmpLe,
+                    "cmp_gt" => SimdOp::CmpGt,
+                    _ => SimdOp::CmpGe,
+                };
+                let dest = self.alloc_for_ty(&vty);
+                self.emit(IrInstr::Simd {
+                    dest,
+                    op,
+                    kind,
+                    a: bt,
+                    b: at,
+                    c: 0,
+                });
+                Ok((dest, vty))
+            }
+            "select" => {
+                if args.len() != 2 {
+                    return err(format!("`select` takes 2 arguments, got {}", args.len()));
+                }
+                let (tt, tty) = self.lower_expr(&args[0])?;
+                let (et, ety) = self.lower_expr(&args[1])?;
+                if tty != vty || ety != vty {
+                    return err(format!(
+                        "`select` on `{}` expects `{}` arguments, found `{tty}` and `{ety}`",
+                        kind.name(),
+                        kind.name()
+                    ));
+                }
+                let dest = self.alloc_for_ty(&vty);
+                self.emit(IrInstr::Simd {
+                    dest,
+                    op: SimdOp::Select,
+                    kind,
+                    a: bt,
+                    b: tt,
+                    c: et,
+                });
+                Ok((dest, vty))
+            }
+            "store" => {
+                if args.len() != 2 {
+                    return err(format!(
+                        "`store` takes 2 arguments (data, offset), got {}",
+                        args.len()
+                    ));
+                }
+                let (data, len) = self.lower_simd_data(&args[0], kind)?;
+                let (offset, _) = self.lower_expr(&args[1])?;
+                self.emit_simd_range_check(offset, len, kind.lanes());
+                self.emit(IrInstr::Simd {
+                    dest: 0,
+                    op: SimdOp::Store,
+                    kind,
+                    a: bt,
+                    b: data,
+                    c: offset,
+                });
+                let dest = self.const_val(0);
+                Ok((dest, IrTy::Unit))
+            }
+            _ => err(format!(
+                "type `{}` has no method `{name}()` in codegen",
+                kind.name()
+            )),
+        }
+    }
+
     fn lower_call(
         &mut self,
         callee: &Expr,
         args: &[Expr],
     ) -> Result<(Temp, IrTy), String> {
+        // v4.8: SIMD associated functions and vector methods.
+        if let Expr::Ident(name) = callee {
+            if let Some(r) = self.lower_simd_assoc(name, args)? {
+                return Ok(r);
+            }
+        }
+        if let Expr::Field { base, name } = callee {
+            let base_kind = match self.base_ir_ty(base)? {
+                Some(IrTy::Simd(kind)) => Some(kind),
+                Some(IrTy::Ptr(inner)) => match inner.as_ref() {
+                    IrTy::Simd(kind) => Some(*kind),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(kind) = base_kind {
+                return self.lower_simd_method(base, kind, name, args);
+            }
+        }
         // Phase 5b: `.len()` is supported on arrays, strings, Vecs
         // and slices. The base is only borrowed, so a heap value is
         // not moved. `.push(x)` mutates a Vec in place.
@@ -13999,6 +14703,15 @@ impl FnLower {
                         Box::new(IrTy::String),
                     )),
                     _ => {
+                        // v4.8: SIMD associated functions return
+                        // the vector type.
+                        if let Some((vname, method)) = name.split_once("::") {
+                            if let Some(kind) = SimdKind::from_name(vname) {
+                                if matches!(method, "splat" | "new" | "load") {
+                                    return Ok(Some(IrTy::Simd(kind)));
+                                }
+                            }
+                        }
                         if let Some((enum_name, _)) = name.split_once("::") {
                             if self.tables.enums.contains_key(enum_name) {
                                 return Ok(Some(self.enum_ty(enum_name)?));
@@ -14048,6 +14761,33 @@ impl FnLower {
                 }
             }
             Expr::Field { base, name } => {
+                // v4.8: SIMD vector method return types (so
+                // chains like `a.cmp_eq(b).all()` resolve).
+                {
+                    let bt = self.base_ir_ty(base)?;
+                    let kind = match &bt {
+                        Some(IrTy::Simd(k)) => Some(*k),
+                        Some(IrTy::Ptr(inner)) => match inner.as_ref() {
+                            IrTy::Simd(k) => Some(*k),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        return Ok(match name.as_str() {
+                            "extract" | "reduce_add" => {
+                                Some(kind.lane_ir_ty())
+                            }
+                            "any" | "all" => Some(IrTy::Bool),
+                            "store" => Some(IrTy::Unit),
+                            "insert" | "select" | "cmp_eq" | "cmp_ne"
+                            | "cmp_lt" | "cmp_le" | "cmp_gt" | "cmp_ge" => {
+                                Some(IrTy::Simd(kind))
+                            }
+                            _ => None,
+                        });
+                    }
+                }
                 match name.as_str() {
                     // v3.1.0: raw-pointer methods.
                     "is_null" => Some(IrTy::Bool),
@@ -14680,7 +15420,8 @@ impl FnLower {
                         | IrTy::Condvar
                         | IrTy::TcpListener
                         | IrTy::TcpStream
-                        | IrTy::UdpSocket => {
+                        | IrTy::UdpSocket
+                        | IrTy::Simd(_) => {
                             return err(format!(
                                 "cannot print a value of type `{ty}` with `{{}}` in codegen v0.1 (print its fields (`p.x`, `t.0`) instead)"
                             ))
@@ -15356,8 +16097,18 @@ mod tests {
         .unwrap();
         let main = &ir.fns[0];
         assert!(main.instrs.iter().any(|i| matches!(i, IrInstr::AddrOf { .. })));
-        assert!(main.instrs.iter().any(|i| matches!(i, IrInstr::Load { .. })));
-        assert!(main.instrs.iter().any(|i| matches!(i, IrInstr::Store { .. })));
+        // v4.9 stage 0: deref load/store through a reference
+        // move every slot via LoadOff/StoreOff (offset 0 for a
+        // single-slot pointee), so multi-slot values are not
+        // truncated to their first slot.
+        assert!(main
+            .instrs
+            .iter()
+            .any(|i| matches!(i, IrInstr::LoadOff { offset: 0, .. })));
+        assert!(main
+            .instrs
+            .iter()
+            .any(|i| matches!(i, IrInstr::StoreOff { offset: 0, .. })));
     }
 
     #[test]

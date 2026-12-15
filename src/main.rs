@@ -22,6 +22,7 @@ mod lockfile;
 mod lsp;
 mod manifest;
 mod modules;
+mod opt;
 mod registry;
 mod resolve;
 mod parser;
@@ -714,8 +715,11 @@ fn compile_to_asm_opts(
     file: &str,
     freestanding: bool,
 ) -> Result<(ir::IrProgram, String), String> {
-    let ir_prog = ir::lower_with_opts(prog, ir::LowerOpts { freestanding })
+    let mut ir_prog = ir::lower_with_opts(prog, ir::LowerOpts { freestanding })
         .map_err(|e| codegen_error(file, &e))?;
+    // v4.9: IR optimisation (docs/design/V4.9.md), mirrored
+    // by `ir_optimise` in the Ferra-written compiler.
+    opt::optimise(&mut ir_prog);
     let asm = if freestanding {
         codegen::emit_freestanding(
             &ir_prog,
@@ -876,6 +880,17 @@ fn ir_uses_v32_x86_only(prog: &ir::IrProgram) -> bool {
     })
 }
 
+/// v4.8: SIMD vector types are x86-64 SSE2 only
+/// (docs/design/V4.8.md §7); NEON is deferred, so a program
+/// using them must not cross-compile to macOS ARM64.
+fn ir_uses_simd(prog: &ir::IrProgram) -> bool {
+    prog.fns.iter().any(|f| {
+        f.instrs
+            .iter()
+            .any(|ins| matches!(ins, ir::IrInstr::Simd { .. }))
+    })
+}
+
 /// v4.2/v4.6: `std::time` exists in the Linux and macOS x86-64
 /// emitters only (docs/design/V4.2.md §1.5, V4.6.md §3).
 fn ir_uses_unix_now(prog: &ir::IrProgram) -> bool {
@@ -978,8 +993,11 @@ fn build_program(
     } else {
         None
     };
-    let ir_prog = ir::lower_with_opts(prog, ir::LowerOpts { freestanding })
+    let mut ir_prog = ir::lower_with_opts(prog, ir::LowerOpts { freestanding })
         .map_err(|e| codegen_error(file, &e))?;
+    // v4.9: IR optimisation (docs/design/V4.9.md), mirrored
+    // by `ir_optimise` in the Ferra-written compiler.
+    opt::optimise(&mut ir_prog);
     // `std::net` (docs/design/NET.md §1) is Linux-only in v1: a program
     // that uses it must not cross-compile to Windows or macOS.
     if flags.target.is_windows() && ir_uses_net(&ir_prog) {
@@ -1001,6 +1019,12 @@ fn build_program(
     // v3.2: atomics / sleep / yield / select exist in the x86-64
     // emitters only — a program using them must not cross-compile
     // to macOS ARM64 (docs/design/V3.2.md §1.4/§2.2/§4.2).
+    if flags.target.is_macos_arm64() && ir_uses_simd(&ir_prog) {
+        return Err(
+            "error: SIMD vector types (f32x4/f64x2/i32x4/i64x2) are not supported on macos-aarch64 yet (NEON support is deferred)"
+                .to_string(),
+        );
+    }
     if flags.target.is_macos_arm64() && ir_uses_v32_x86_only(&ir_prog) {
         return Err(
             "error: atomics, std::thread::sleep / yield_now and std::sync::mpsc::select are not supported on macos-aarch64 yet"
@@ -4328,6 +4352,169 @@ mod tests {
             "3.75\n6.5\n6\n3.5\n0.1\n2.5\n100\n0.0001\n1e-5\n10000000000000000\n1e+17\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n3\n-3\n42.5\n0.10000000149011612\n0.1\n-1.5\n-0\nNaN\ntrue\nfalse\ninf\n-inf\npi=3.14159\n2.5\n2.5\n7.5\n12.56636\n0.6666666666666666\n0.3333333333333333\n3\n12.5\n1.5\n2\n9.5\n7.25\n3.14159\n3\n10\n4.5\n7\n3\n2.5\n-0\n1e-9\n"
         );
         assert_eq!(stderr, "err 1.5\n");
+    }
+
+    #[test]
+    fn e2e_simd_basic() {
+        // v4.8 SIMD (docs/design/V4.8.md): lane-wise arithmetic
+        // on f32x4/f64x2/i32x4/i64x2 vs scalar expected values,
+        // splat/new/extract/insert/reduce_add, cmp masks +
+        // any/all/select, load/store, parameter/return, struct
+        // field, compound assignment. Both emitters.
+        let expected = "11 22 33 44\n9 18 27 36\n10 40 90 160\n10 10 10 10\n-1 -2 -3 -4\n110\n14\n0.5 9 1\n12.5\n7.5 -3.75\n3.75\n2.6666666666666665 -0.2\n-1.5 2.5\n5 -12 21 -32\n-18\n33 -33 3 -3\n-2147483648 2147483647 1 0\n8 8 15 0\n6\n2\n70000000000 -30000000000\n40000000000\n-9223372036854775808 14\n10000000007 -10000000003\ntrue false\n100 100 200 200\ntrue\nfalse\ntrue\nfalse\ntrue\ntrue false\n0\ntrue\ntrue\ntrue\nfalse true\n5\n26\n10\n10 12 14 16\n5 6 7 8\n140\n10 21 31 41 51\n0.25 0.75\n-15 18\n10 0.75\n12 7\n0.10000000149011612\n";
+        let (stdout, stderr, code) = build_and_run_fixture("tests/simd_basic.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/simd_basic.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+    }
+
+    #[test]
+    fn e2e_deref_multislot() {
+        // v4.9 stage 0: multi-slot values (SIMD vector,
+        // struct, tuple) stored/loaded through references move
+        // every slot in both emitters. The Rust lowering used
+        // to move one slot (first line printed `16 0`); the
+        // Ferra-written compiler was already correct.
+        let expected = "32 8\n32\n11.5 22.5\n1 2 3\n123\n1 2 3\n4 5 6\n";
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/deref_multislot.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/deref_multislot.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+    }
+
+    #[test]
+    fn e2e_opt_basic() {
+        // v4.9 stage 1: the IR optimiser (constant folding,
+        // copy propagation, algebraic simplification, DCE,
+        // unreachable elimination) preserves observable
+        // behaviour in both emitters.
+        let expected = "7\n7\n0\n14 2\n1024\nyes\n90\ndone\n";
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/opt_basic.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/opt_basic.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+    }
+
+    #[test]
+    fn e2e_opt_inline() {
+        // v4.9 stage 2: IR inlining preserves semantics
+        // (early returns, struct ABI, heap drops, recursion
+        // and mutual recursion not inlined into themselves).
+        let expected = "42\n0 50 100\n11 12\n5\n55\ntrue true\n4950\n";
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/opt_inline.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/opt_inline.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+    }
+
+    #[test]
+    fn e2e_opt_bce() {
+        // v4.9 stage 3: bounds-check elimination under a
+        // dominating length guard (Vec/slice/array/SIMD).
+        let expected = "4950\n145\n150\n2016\n2 2\n";
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/opt_bce.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/opt_bce.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+    }
+
+    #[test]
+    fn e2e_opt_bce_panic_still_panics() {
+        // a[j + 1] under a j < len guard is not proven safe:
+        // the check stays and the program panics with 101.
+        let (_stdout, _stderr, code) =
+            build_and_run_fixture("tests/opt_bce_panic.fer");
+        assert_eq!(code, 101);
+    }
+
+    #[test]
+    fn simd_negative_fixtures() {
+        // v4.8: mismatched vector types, `==` on vectors, wrong
+        // `new` arity, and `Vec<f32x4>` are compile errors with
+        // SIMD-specific messages.
+        for (file, needle) in [
+            ("tests/simd_neg_mismatch.fer", "same vector type"),
+            ("tests/simd_neg_eq.fer", "cmp_eq"),
+            ("tests/simd_neg_lane.fer", "takes 4 lane arguments"),
+            ("tests/simd_neg_vec.fer", "Vec<f32x4>"),
+        ] {
+            let err = parse_and_check(file).unwrap_err();
+            assert!(err.contains(needle), "{file}: {err}");
+        }
+    }
+
+    #[test]
+    fn simd_panic_fixtures() {
+        // v4.8: out-of-range extract/load and a zero integer
+        // divisor lane panic with exit 101, like scalar indexing
+        // and division.
+        for (file, needle) in [
+            ("tests/simd_panic_extract.fer", "index out of bounds"),
+            ("tests/simd_panic_load.fer", "index out of bounds"),
+            ("tests/simd_panic_divzero.fer", "attempt to divide by zero"),
+        ] {
+            let (_stdout, stderr, code) = build_and_run_fixture(file);
+            assert_eq!(code, 101, "{file} stderr: {stderr}");
+            assert!(stderr.contains(needle), "{file}: {stderr}");
+        }
+    }
+
+    #[test]
+    fn simd_macos_arm64_gate() {
+        // v4.8: SIMD on macos-aarch64 is a clear compile error
+        // (NEON deferred), never wrong code (V4.8.md §7).
+        let prog = parse_and_check("tests/simd_basic.fer").unwrap();
+        let flags = Flags {
+            target: Target::MacOSAarch64,
+            ..Default::default()
+        };
+        let err = build_program(&prog, "tests/simd_basic.fer", &flags).unwrap_err();
+        assert!(err.contains("macos-aarch64"), "{err}");
+        assert!(err.contains("NEON"), "{err}");
     }
 
     #[test]

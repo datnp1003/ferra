@@ -1,0 +1,68 @@
+// v4.9 stage 2 (docs/design/V4.9.md): IR inlining of small
+// functions must preserve semantics — early returns, struct
+// parameters/returns (by-pointer ABI), heap parameters and
+// their drops, and recursion (never inlined into itself).
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn add(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+fn clamp(v: i64) -> i64 {
+    if v < 0 {
+        return 0;
+    }
+    if v > 100 {
+        return 100;
+    }
+    return v;
+}
+
+fn shift(p: Point, d: i64) -> Point {
+    return Point { x: p.x + d, y: p.y + d };
+}
+
+fn shout(s: String) -> i64 {
+    return s.len() as i64;
+}
+
+fn fib(n: i32) -> i32 {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn is_even(n: i64) -> bool {
+    if n == 0 {
+        return true;
+    }
+    return is_odd(n - 1);
+}
+
+fn is_odd(n: i64) -> bool {
+    if n == 0 {
+        return false;
+    }
+    return is_even(n - 1);
+}
+
+fn main() {
+    println!("{}", add(20, 22));
+    println!("{} {} {}", clamp(-5), clamp(50), clamp(500));
+    let p = shift(Point { x: 1, y: 2 }, 10);
+    println!("{} {}", p.x, p.y);
+    println!("{}", shout(String::from("hello")));
+    println!("{}", fib(10));
+    println!("{} {}", is_even(10), is_odd(7));
+    let mut total: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 100 {
+        total = add(total, i);
+        i += 1;
+    }
+    println!("{}", total);
+}

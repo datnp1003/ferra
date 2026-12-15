@@ -1298,6 +1298,10 @@ fn is_builtin_type_name(name: &str) -> bool {
             | "Sender"
             | "Receiver"
             | "Range"
+            | "f32x4"
+            | "f64x2"
+            | "i32x4"
+            | "i64x2"
             | "Self"
             | "__Self"
     )

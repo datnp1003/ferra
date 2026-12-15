@@ -1,0 +1,4 @@
+fn main() {
+    let a = i32x4::splat(7);
+    println!("{}", a.extract(4));
+}

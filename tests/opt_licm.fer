@@ -1,0 +1,71 @@
+// v4.9 stage 4 (docs/design/V4.9.md): loop-invariant code
+// motion and copy-back elimination must keep results
+// identical, including a SIMD accumulator (dest equal to an
+// operand), insert in a loop, a loop whose body mutates
+// through a reference (invariants must not be hoisted past
+// it), and a continue tail.
+fn bump(x: &mut i64) {
+    *x += 1;
+}
+
+fn main() {
+    let mut a: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 100 {
+        a.push(i);
+        i += 1;
+    }
+    // Invariant length/data + accumulator copy-back.
+    let mut sum: i64 = 0;
+    let mut j = 0;
+    while j < a.len() {
+        sum += a[j] * 2;
+        j += 1;
+    }
+    println!("{}", sum);
+    // SIMD accumulator: acc += load * splat.
+    let mut f: Vec<f32> = Vec::new();
+    let mut n: i64 = 0;
+    while n < 64 {
+        f.push(n as f32);
+        n += 1;
+    }
+    let mut acc = f32x4::splat(0.0);
+    let mut o = 0;
+    while o + 4 <= f.len() {
+        acc += f32x4::load(&f, o) * f32x4::splat(2.0);
+        o += 4;
+    }
+    println!("{}", acc.reduce_add());
+    // Insert in a loop, assigned back to the same vector.
+    let mut v = i32x4::splat(0);
+    let mut k: i32 = 0;
+    while k < 4 {
+        v = v.insert(k, k * 10);
+        k += 1;
+    }
+    println!("{} {}", v.extract(0), v.extract(3));
+    // Mutation through a reference inside the loop: the
+    // value read each iteration must stay fresh.
+    let mut counter: i64 = 0;
+    let mut total: i64 = 0;
+    let mut m = 0;
+    while m < 10 {
+        total += counter;
+        bump(&mut counter);
+        m += 1;
+    }
+    println!("{} {}", total, counter);
+    // Continue tail: the increment after the continue edge
+    // is still loop body.
+    let mut csum: i64 = 0;
+    let mut q: i64 = 0;
+    while q < 20 {
+        q += 1;
+        if q % 2 == 0 {
+            continue;
+        }
+        csum += q;
+    }
+    println!("{}", csum);
+}

@@ -1,0 +1,51 @@
+// v4.9 stage 5 (docs/design/V4.9.md): loop rotation and
+// panic-block layout must keep results identical — nested
+// loops, continue (condition re-runs), break, a
+// zero-iteration loop, and a guarded SIMD load whose panic
+// block is laid out cold.
+fn main() {
+    // Nested loops with continue and break.
+    let mut total: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 10 {
+        i += 1;
+        if i == 3 {
+            continue;
+        }
+        let mut j: i64 = 0;
+        while j < 10 {
+            j += 1;
+            if j == 4 {
+                break;
+            }
+            total += i * j;
+        }
+    }
+    println!("{}", total);
+    // Zero iterations: body never runs, cond still evaluated.
+    let mut z: i64 = 0;
+    while z > 0 {
+        z -= 1;
+    }
+    println!("{}", z);
+    // Continue re-tests the condition each time.
+    let mut csum: i64 = 0;
+    let mut q: i64 = 0;
+    while q < 20 {
+        q += 1;
+        if q % 2 == 0 {
+            continue;
+        }
+        csum += q;
+    }
+    println!("{}", csum);
+    // SIMD load range check (panic block laid out cold).
+    let mut f: Vec<f32> = Vec::new();
+    let mut n: i64 = 0;
+    while n < 8 {
+        f.push(n as f32);
+        n += 1;
+    }
+    let v = f32x4::load(&f, 4);
+    println!("{}", v.reduce_add());
+}
