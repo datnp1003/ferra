@@ -294,3 +294,7 @@ Playbooks for releases, new versions and re-bootstrapping are in
 | [`docs/design/`](docs/design/) | Per-version design docs, platform ports, FerOS |
 | [`docs/self-hosting/`](docs/self-hosting/) | Bootstrap assessment and port records |
 | [`docs/releases/`](docs/releases/) | Release notes |
+
+## License
+
+Ferra is available under the [MIT License](LICENSE).

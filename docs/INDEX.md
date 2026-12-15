@@ -6,6 +6,7 @@ For current project status, start with `.agents/plan.md`.
 ## Reference
 
 - `README.md` — overview, install, quick start
+- `LICENSE` — MIT License
 - `docs/SPEC.md` — language specification (current: v4.9.0)
 - `docs/COMPATIBILITY.md` — compatibility, versioning, editions and deprecation policy from v4.9.0 onward
 - `docs/ROADMAP.md` — development roadmap v3.2.0 → complete (v3.3–v4.5 milestones, open-bug register, definition of done)
