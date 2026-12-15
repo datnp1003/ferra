@@ -802,6 +802,597 @@ pub fn codegen_emit_bin(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32
     x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
 }
 
+
+// ---------- v4.8: SIMD (docs/design/V4.8.md section 6) ----------
+//
+// SSE2 emission mirroring `emit_simd` in `src/elf.rs`. A
+// vector value occupies two consecutive stack slots; lanes
+// start at the second slot (temps grow downward), lane 0 at
+// the lowest address, so the 16 bytes at `slot_disp(base +
+// 1)` are the SSE register image.
+
+// Stack displacement of lane `i` of the vector whose base
+// temp is `base`.
+pub fn codegen_simd_lane_disp(base: i32, kind: i32, i: i32) -> i32 {
+    return x86_slot_disp(base + 1) + i * ir_simd_lane_bytes(kind);
+}
+
+// `movups [rbp+disp], %xmmN` (load) / `movups %xmmN,
+// [rbp+disp]` (store) for a whole 16-byte vector value:
+// 0F 10 / 0F 11 with a disp8/disp32 rbp operand.
+pub fn codegen_simd_movups(code: &mut Vec<i32>, load: i32, xmm: i32, base: i32) {
+    x86_b(&mut *code, 15);
+    if load == 1 {
+        x86_b(&mut *code, 16);
+    } else {
+        x86_b(&mut *code, 17);
+    }
+    let disp = x86_slot_disp(base + 1);
+    if disp >= -128 && disp < 128 {
+        x86_b(&mut *code, x86_modrm(1, xmm, X86_RBP));
+        x86_b(&mut *code, disp);
+    } else {
+        x86_b(&mut *code, x86_modrm(2, xmm, X86_RBP));
+        x86_u32(&mut *code, disp);
+    }
+}
+
+// One SSE register-register instruction: optional prefix
+// (-1 = none), `0F opcode`, modrm(3, dst, src).
+pub fn codegen_sse_rr(code: &mut Vec<i32>, prefix: i32, opcode: i32, dst: i32, src: i32) {
+    if prefix >= 0 {
+        x86_b(&mut *code, prefix);
+    }
+    x86_b(&mut *code, 15);
+    x86_b(&mut *code, opcode);
+    x86_b(&mut *code, x86_modrm(3, dst, src));
+}
+
+// `codegen_sse_rr` with an imm8 (shuffles, predicates).
+pub fn codegen_sse_rri(code: &mut Vec<i32>, prefix: i32, opcode: i32, dst: i32, src: i32, imm: i32) {
+    codegen_sse_rr(&mut *code, prefix, opcode, dst, src);
+    x86_b(&mut *code, imm);
+}
+
+// 32-bit store of `%eax`/`%ecx` to `[rbp+disp]` (no REX.W).
+pub fn codegen_mov_eax_rbp(code: &mut Vec<i32>, reg: i32, disp: i32) {
+    x86_b(&mut *code, 137);
+    if disp >= -128 && disp < 128 {
+        x86_b(&mut *code, x86_modrm(1, reg, X86_RBP));
+        x86_b(&mut *code, disp);
+    } else {
+        x86_b(&mut *code, x86_modrm(2, reg, X86_RBP));
+        x86_u32(&mut *code, disp);
+    }
+}
+
+// 32-bit load of `[rbp+disp]` into `%eax`/`%ecx`
+// (zero-extends).
+pub fn codegen_mov_rbp_eax(code: &mut Vec<i32>, reg: i32, disp: i32) {
+    x86_b(&mut *code, 139);
+    if disp >= -128 && disp < 128 {
+        x86_b(&mut *code, x86_modrm(1, reg, X86_RBP));
+        x86_b(&mut *code, disp);
+    } else {
+        x86_b(&mut *code, x86_modrm(2, reg, X86_RBP));
+        x86_u32(&mut *code, disp);
+    }
+}
+
+// `cmpq $0, [rbp+disp]` / `cmpl $0, [rbp+disp]`, then jump
+// to the divide-by-zero panic when equal.
+pub fn codegen_simd_divzero_check(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, disp: i32, wide: i32) {
+    if wide == 1 {
+        x86_b(&mut *code, 72);
+    }
+    x86_b(&mut *code, 131);
+    if disp >= -128 && disp < 128 {
+        x86_b(&mut *code, x86_modrm(1, 7, X86_RBP));
+        x86_b(&mut *code, disp);
+    } else {
+        x86_b(&mut *code, x86_modrm(2, 7, X86_RBP));
+        x86_u32(&mut *code, disp);
+    }
+    x86_b(&mut *code, 0);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_divzero");
+}
+
+// Packed-arithmetic prefix for (op, kind): -1 = none, else
+// the 66 prefix byte. Only called for the combinations the
+// packed path handles (float arith, integer add/sub).
+pub fn codegen_simd_arith_prefix(op: i32, kind: i32) -> i32 {
+    let _ = op;
+    if kind == IR_SIMD_KIND_F32X4 {
+        return -1;
+    }
+    return 102;
+}
+
+// Packed-arithmetic opcode for (op, kind).
+pub fn codegen_simd_arith_opcode(op: i32, kind: i32) -> i32 {
+    if kind == IR_SIMD_KIND_I32X4 {
+        if op == IR_SIMD_OP_ADD {
+            return 254;
+        }
+        return 250;
+    }
+    if kind == IR_SIMD_KIND_I64X2 {
+        if op == IR_SIMD_OP_ADD {
+            return 212;
+        }
+        return 251;
+    }
+    if op == IR_SIMD_OP_ADD {
+        return 88;
+    }
+    if op == IR_SIMD_OP_SUB {
+        return 92;
+    }
+    if op == IR_SIMD_OP_MUL {
+        return 89;
+    }
+    return 94;
+}
+
+// Emit one `IR_SIMD` instruction (mirrors `emit_simd` in
+// `src/elf.rs`): `op` / `kind` are the IR_SIMD_OP_* /
+// IR_SIMD_KIND_* codes, `a` / `b` / `c` the operand temps.
+pub fn codegen_emit_simd(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, dest: i32, op: i32, kind: i32, a: i32, b: i32, c: i32) {
+    let is_float = ir_simd_is_float(kind);
+    // Packed arithmetic: float + - * /, integer + -.
+    if (op == IR_SIMD_OP_ADD || op == IR_SIMD_OP_SUB || op == IR_SIMD_OP_MUL || op == IR_SIMD_OP_DIV) && (is_float || op == IR_SIMD_OP_ADD || op == IR_SIMD_OP_SUB) {
+        let prefix = codegen_simd_arith_prefix(op, kind);
+        let opcode = codegen_simd_arith_opcode(op, kind);
+        codegen_simd_movups(&mut *code, 1, 0, a);
+        codegen_simd_movups(&mut *code, 1, 1, b);
+        codegen_sse_rr(&mut *code, prefix, opcode, 0, 1);
+        codegen_simd_movups(&mut *code, 0, 0, dest);
+        return;
+    }
+    if op == IR_SIMD_OP_MUL && kind == IR_SIMD_KIND_I32X4 {
+        // pmulld is SSE4.1; SSE2 pmuludq decomposition: even
+        // lanes directly, odd lanes via pshufd, recombine
+        // low dwords with punpckldq.
+        codegen_simd_movups(&mut *code, 1, 0, a);
+        codegen_simd_movups(&mut *code, 1, 1, b);
+        codegen_sse_rr(&mut *code, 102, 40, 2, 0);
+        codegen_sse_rri(&mut *code, 102, 112, 2, 2, 49);
+        codegen_sse_rr(&mut *code, 102, 40, 3, 1);
+        codegen_sse_rri(&mut *code, 102, 112, 3, 3, 49);
+        codegen_sse_rr(&mut *code, 102, 244, 0, 1);
+        codegen_sse_rr(&mut *code, 102, 244, 2, 3);
+        codegen_sse_rri(&mut *code, 102, 112, 0, 0, 8);
+        codegen_sse_rri(&mut *code, 102, 112, 2, 2, 8);
+        codegen_sse_rr(&mut *code, 102, 98, 0, 2);
+        codegen_simd_movups(&mut *code, 0, 0, dest);
+        return;
+    }
+    if op == IR_SIMD_OP_MUL {
+        // i64x2: no SSE2 lane multiply; scalarize.
+        let mut i = 0;
+        while i < 2 {
+            x86_mem_rbp(&mut *code, 139, -1, X86_RAX, codegen_simd_lane_disp(a, kind, i));
+            x86_mem_rbp(&mut *code, 15, 175, X86_RAX, codegen_simd_lane_disp(b, kind, i));
+            x86_mem_rbp(&mut *code, 137, -1, X86_RAX, codegen_simd_lane_disp(dest, kind, i));
+            i += 1;
+        }
+        return;
+    }
+    if op == IR_SIMD_OP_DIV {
+        // Integer lane divide: scalarized idiv per lane,
+        // zero divisor panics like scalar `/`.
+        let lanes = ir_simd_lanes(kind);
+        let mut i = 0;
+        while i < lanes {
+            let bd = codegen_simd_lane_disp(b, kind, i);
+            let mut wide = 0;
+            if kind == IR_SIMD_KIND_I64X2 {
+                wide = 1;
+            }
+            codegen_simd_divzero_check(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, bd, wide);
+            if kind == IR_SIMD_KIND_I32X4 {
+                // Divide in 64 bits and truncate: i32::MIN /
+                // -1 wraps instead of trapping. movslq is
+                // REX.W 63 /r; x86_mem_rbp emits the REX.
+                x86_mem_rbp(&mut *code, 99, -1, X86_RAX, codegen_simd_lane_disp(a, kind, i));
+                x86_mem_rbp(&mut *code, 99, -1, X86_RCX, bd);
+                let bs = vec![72, 153];
+                x86_raw(&mut *code, &bs);
+                let bs2 = vec![72, 247, 249];
+                x86_raw(&mut *code, &bs2);
+                codegen_mov_eax_rbp(&mut *code, X86_RAX, codegen_simd_lane_disp(dest, kind, i));
+            } else {
+                x86_mem_rbp(&mut *code, 139, -1, X86_RAX, codegen_simd_lane_disp(a, kind, i));
+                x86_mem_rbp(&mut *code, 139, -1, X86_RCX, bd);
+                // rcx == -1: result is -rax (wrapping, incl.
+                // i64::MIN / -1); else idiv.
+                let bs = vec![72, 131, 249, 255, 117, 5, 72, 247, 216, 235, 5, 72, 153, 72, 247, 249];
+                x86_raw(&mut *code, &bs);
+                x86_mem_rbp(&mut *code, 137, -1, X86_RAX, codegen_simd_lane_disp(dest, kind, i));
+            }
+            i += 1;
+        }
+        return;
+    }
+    if op == IR_SIMD_OP_BITAND || op == IR_SIMD_OP_BITOR || op == IR_SIMD_OP_BITXOR {
+        let mut opcode = 239;
+        if op == IR_SIMD_OP_BITAND {
+            opcode = 219;
+        }
+        if op == IR_SIMD_OP_BITOR {
+            opcode = 235;
+        }
+        codegen_simd_movups(&mut *code, 1, 0, a);
+        codegen_simd_movups(&mut *code, 1, 1, b);
+        codegen_sse_rr(&mut *code, 102, opcode, 0, 1);
+        codegen_simd_movups(&mut *code, 0, 0, dest);
+        return;
+    }
+    if op == IR_SIMD_OP_NEG {
+        if is_float {
+            // Flip sign bits (xorps/xorpd with mask).
+            codegen_simd_movups(&mut *code, 1, 0, a);
+            if kind == IR_SIMD_KIND_F32X4 {
+                x86_mov_imm64_reg(&mut *code, X86_RAX, (1 << 63) | (1 << 31));
+            } else {
+                x86_mov_imm64_reg(&mut *code, X86_RAX, 1 << 63);
+            }
+            let bs = vec![102, 72, 15, 110, 200];
+            x86_raw(&mut *code, &bs);
+            codegen_sse_rr(&mut *code, 102, 108, 1, 1);
+            let mut prefix = 102;
+            if kind == IR_SIMD_KIND_F32X4 {
+                prefix = -1;
+            }
+            codegen_sse_rr(&mut *code, prefix, 87, 0, 1);
+            codegen_simd_movups(&mut *code, 0, 0, dest);
+            return;
+        }
+        codegen_sse_rr(&mut *code, 102, 239, 0, 0);
+        codegen_simd_movups(&mut *code, 1, 1, a);
+        let opcode = codegen_simd_arith_opcode(IR_SIMD_OP_SUB, kind);
+        codegen_sse_rr(&mut *code, 102, opcode, 0, 1);
+        codegen_simd_movups(&mut *code, 0, 0, dest);
+        return;
+    }
+    if op == IR_SIMD_OP_CMP_EQ || op == IR_SIMD_OP_CMP_NE || op == IR_SIMD_OP_CMP_LT || op == IR_SIMD_OP_CMP_LE || op == IR_SIMD_OP_CMP_GT || op == IR_SIMD_OP_CMP_GE {
+        if is_float {
+            // cmpps/cmppd predicate; gt/ge swap operands so
+            // only eq/ne/lt/le predicates are needed
+            // (NaN-correct in every case).
+            let mut swap = 0;
+            let mut imm = 2;
+            if op == IR_SIMD_OP_CMP_EQ {
+                imm = 0;
+            }
+            if op == IR_SIMD_OP_CMP_LT {
+                imm = 1;
+            }
+            if op == IR_SIMD_OP_CMP_NE {
+                imm = 4;
+            }
+            if op == IR_SIMD_OP_CMP_GT {
+                swap = 1;
+                imm = 1;
+            }
+            if op == IR_SIMD_OP_CMP_GE {
+                swap = 1;
+                imm = 2;
+            }
+            let mut lhs = a;
+            let mut rhs = b;
+            if swap == 1 {
+                lhs = b;
+                rhs = a;
+            }
+            codegen_simd_movups(&mut *code, 1, 0, lhs);
+            codegen_simd_movups(&mut *code, 1, 1, rhs);
+            let mut prefix = 102;
+            if kind == IR_SIMD_KIND_F32X4 {
+                prefix = -1;
+            }
+            codegen_sse_rri(&mut *code, prefix, 194, 0, 1, imm);
+            codegen_simd_movups(&mut *code, 0, 0, dest);
+            return;
+        }
+        if kind == IR_SIMD_KIND_I32X4 {
+            // pcmpeqd / pcmpgtd; lt swaps, ne/le/ge invert.
+            let mut swap = 0;
+            let mut opcode = 102;
+            let mut invert = 0;
+            if op == IR_SIMD_OP_CMP_EQ {
+                opcode = 118;
+            }
+            if op == IR_SIMD_OP_CMP_NE {
+                opcode = 118;
+                invert = 1;
+            }
+            if op == IR_SIMD_OP_CMP_LT {
+                swap = 1;
+            }
+            if op == IR_SIMD_OP_CMP_LE {
+                invert = 1;
+            }
+            if op == IR_SIMD_OP_CMP_GE {
+                swap = 1;
+                invert = 1;
+            }
+            let mut lhs = a;
+            let mut rhs = b;
+            if swap == 1 {
+                lhs = b;
+                rhs = a;
+            }
+            codegen_simd_movups(&mut *code, 1, 0, lhs);
+            codegen_simd_movups(&mut *code, 1, 1, rhs);
+            codegen_sse_rr(&mut *code, 102, opcode, 0, 1);
+            if invert == 1 {
+                codegen_sse_rr(&mut *code, 102, 118, 1, 1);
+                codegen_sse_rr(&mut *code, 102, 239, 0, 1);
+            }
+            codegen_simd_movups(&mut *code, 0, 0, dest);
+            return;
+        }
+        // i64x2: pcmpgtq is SSE4.2; scalarize.
+        let mut setcc = 157;
+        if op == IR_SIMD_OP_CMP_EQ {
+            setcc = 148;
+        }
+        if op == IR_SIMD_OP_CMP_NE {
+            setcc = 149;
+        }
+        if op == IR_SIMD_OP_CMP_LT {
+            setcc = 156;
+        }
+        if op == IR_SIMD_OP_CMP_LE {
+            setcc = 158;
+        }
+        if op == IR_SIMD_OP_CMP_GT {
+            setcc = 159;
+        }
+        let mut i = 0;
+        while i < 2 {
+            x86_mem_rbp(&mut *code, 139, -1, X86_RAX, codegen_simd_lane_disp(a, kind, i));
+            x86_mem_rbp(&mut *code, 59, -1, X86_RAX, codegen_simd_lane_disp(b, kind, i));
+            let bs = vec![15, setcc, 192, 72, 15, 182, 192, 72, 247, 216];
+            x86_raw(&mut *code, &bs);
+            x86_mem_rbp(&mut *code, 137, -1, X86_RAX, codegen_simd_lane_disp(dest, kind, i));
+            i += 1;
+        }
+        return;
+    }
+    if op == IR_SIMD_OP_SPLAT {
+        if kind == IR_SIMD_KIND_F32X4 {
+            x86_movsd_slot_to_xmm(&mut *code, 0, a);
+            let bs = vec![242, 15, 90, 192];
+            x86_raw(&mut *code, &bs);
+            codegen_sse_rri(&mut *code, -1, 198, 0, 0, 0);
+        } else if kind == IR_SIMD_KIND_F64X2 {
+            x86_movsd_slot_to_xmm(&mut *code, 0, a);
+            codegen_sse_rr(&mut *code, 102, 20, 0, 0);
+        } else if kind == IR_SIMD_KIND_I32X4 {
+            x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+            let bs = vec![102, 15, 110, 192];
+            x86_raw(&mut *code, &bs);
+            codegen_sse_rri(&mut *code, 102, 112, 0, 0, 0);
+        } else {
+            x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+            let bs = vec![102, 72, 15, 110, 192];
+            x86_raw(&mut *code, &bs);
+            codegen_sse_rr(&mut *code, 102, 108, 0, 0);
+        }
+        codegen_simd_movups(&mut *code, 0, 0, dest);
+        return;
+    }
+    if op == IR_SIMD_OP_EXTRACT {
+        // rax = &lane[index] (bounds checked in lowering).
+        x86_mem_rbp(&mut *code, 141, -1, X86_RAX, x86_slot_disp(a + 1));
+        x86_mov_slot_to_reg(&mut *code, b, X86_RCX);
+        if ir_simd_lane_bytes(kind) == 4 {
+            let bs = vec![72, 141, 4, 136];
+            x86_raw(&mut *code, &bs);
+        } else {
+            let bs = vec![72, 141, 4, 200];
+            x86_raw(&mut *code, &bs);
+        }
+        if kind == IR_SIMD_KIND_F32X4 {
+            let bs = vec![243, 15, 16, 0, 243, 15, 90, 192];
+            x86_raw(&mut *code, &bs);
+            x86_movsd_xmm_to_slot(&mut *code, 0, dest);
+        } else if kind == IR_SIMD_KIND_I32X4 {
+            let bs = vec![72, 99, 0];
+            x86_raw(&mut *code, &bs);
+            x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        } else {
+            x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RAX, 0);
+            x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        }
+        return;
+    }
+    if op == IR_SIMD_OP_INSERT {
+        codegen_simd_movups(&mut *code, 1, 0, a);
+        codegen_simd_movups(&mut *code, 0, 0, dest);
+        x86_mem_rbp(&mut *code, 141, -1, X86_RAX, x86_slot_disp(dest + 1));
+        x86_mov_slot_to_reg(&mut *code, b, X86_RCX);
+        if ir_simd_lane_bytes(kind) == 4 {
+            let bs = vec![72, 141, 4, 136];
+            x86_raw(&mut *code, &bs);
+        } else {
+            let bs = vec![72, 141, 4, 200];
+            x86_raw(&mut *code, &bs);
+        }
+        if kind == IR_SIMD_KIND_F32X4 {
+            x86_movsd_slot_to_xmm(&mut *code, 0, c);
+            let bs = vec![242, 15, 90, 192, 243, 15, 17, 0];
+            x86_raw(&mut *code, &bs);
+        } else if kind == IR_SIMD_KIND_I32X4 {
+            x86_mov_slot_to_reg(&mut *code, c, X86_RCX);
+            let bs = vec![137, 8];
+            x86_raw(&mut *code, &bs);
+        } else {
+            x86_mov_slot_to_reg(&mut *code, c, X86_RCX);
+            x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RAX, 0);
+        }
+        return;
+    }
+    if op == IR_SIMD_OP_REDUCE_ADD {
+        codegen_simd_movups(&mut *code, 1, 0, a);
+        if kind == IR_SIMD_KIND_F32X4 {
+            codegen_sse_rr(&mut *code, -1, 40, 1, 0);
+            codegen_sse_rri(&mut *code, -1, 198, 1, 1, 78);
+            codegen_sse_rr(&mut *code, -1, 88, 0, 1);
+            codegen_sse_rr(&mut *code, -1, 40, 1, 0);
+            codegen_sse_rri(&mut *code, -1, 198, 1, 1, 177);
+            codegen_sse_rr(&mut *code, -1, 88, 0, 1);
+            let bs = vec![243, 15, 90, 192];
+            x86_raw(&mut *code, &bs);
+            x86_movsd_xmm_to_slot(&mut *code, 0, dest);
+        } else if kind == IR_SIMD_KIND_F64X2 {
+            codegen_sse_rr(&mut *code, 102, 40, 1, 0);
+            codegen_sse_rr(&mut *code, 102, 21, 1, 1);
+            let bs = vec![242, 15, 88, 193];
+            x86_raw(&mut *code, &bs);
+            x86_movsd_xmm_to_slot(&mut *code, 0, dest);
+        } else if kind == IR_SIMD_KIND_I32X4 {
+            codegen_sse_rri(&mut *code, 102, 112, 1, 0, 78);
+            codegen_sse_rr(&mut *code, 102, 254, 0, 1);
+            codegen_sse_rri(&mut *code, 102, 112, 1, 0, 177);
+            codegen_sse_rr(&mut *code, 102, 254, 0, 1);
+            let bs = vec![102, 15, 126, 192, 72, 99, 192];
+            x86_raw(&mut *code, &bs);
+            x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        } else {
+            codegen_sse_rr(&mut *code, 102, 40, 1, 0);
+            codegen_sse_rr(&mut *code, 102, 109, 1, 1);
+            codegen_sse_rr(&mut *code, 102, 212, 0, 1);
+            let bs = vec![102, 72, 15, 126, 192];
+            x86_raw(&mut *code, &bs);
+            x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        }
+        return;
+    }
+    if op == IR_SIMD_OP_ANY || op == IR_SIMD_OP_ALL {
+        codegen_simd_movups(&mut *code, 1, 0, a);
+        if kind == IR_SIMD_KIND_F32X4 {
+            let bs = vec![15, 80, 192];
+            x86_raw(&mut *code, &bs);
+        } else if kind == IR_SIMD_KIND_F64X2 {
+            let bs = vec![102, 15, 80, 192];
+            x86_raw(&mut *code, &bs);
+        } else {
+            let bs = vec![102, 15, 215, 192];
+            x86_raw(&mut *code, &bs);
+        }
+        let mut mask = 65535;
+        if kind == IR_SIMD_KIND_F32X4 {
+            mask = 15;
+        }
+        if kind == IR_SIMD_KIND_F64X2 {
+            mask = 3;
+        }
+        // cmp $imm, %eax (3D imm32); sete/setne %al.
+        x86_b(&mut *code, 61);
+        if op == IR_SIMD_OP_ALL {
+            x86_u32(&mut *code, mask);
+        } else {
+            x86_u32(&mut *code, 0);
+        }
+        let mut setcc = 149;
+        if op == IR_SIMD_OP_ALL {
+            setcc = 148;
+        }
+        let bs = vec![15, setcc, 192, 72, 15, 182, 192];
+        x86_raw(&mut *code, &bs);
+        x86_mov_reg_to_slot(&mut *code, X86_RAX, dest);
+        return;
+    }
+    if op == IR_SIMD_OP_SELECT {
+        codegen_simd_movups(&mut *code, 1, 0, b);
+        codegen_simd_movups(&mut *code, 1, 1, a);
+        codegen_sse_rr(&mut *code, 102, 219, 0, 1);
+        codegen_simd_movups(&mut *code, 1, 2, c);
+        codegen_sse_rr(&mut *code, 102, 223, 1, 2);
+        codegen_sse_rr(&mut *code, 102, 235, 0, 1);
+        codegen_simd_movups(&mut *code, 0, 0, dest);
+        return;
+    }
+    if op == IR_SIMD_OP_LOAD {
+        // Gather lanes from 8-byte element slots
+        // (docs/design/V4.8.md section 5): rax = data +
+        // offset*8.
+        x86_mov_slot_to_reg(&mut *code, a, X86_RAX);
+        x86_mov_slot_to_reg(&mut *code, b, X86_RCX);
+        let bs = vec![72, 141, 4, 200];
+        x86_raw(&mut *code, &bs);
+        let lanes = ir_simd_lanes(kind);
+        let mut i = 0;
+        while i < lanes {
+            let disp = codegen_simd_lane_disp(dest, kind, i);
+            if kind == IR_SIMD_KIND_F32X4 {
+                // movsd i*8(%rax), %xmm0; cvtsd2ss; movss
+                // %xmm0, disp(%rbp)
+                let bs2 = vec![242, 15, 16, 64, i * 8, 242, 15, 90, 192, 243, 15, 17];
+                x86_raw(&mut *code, &bs2);
+                if disp >= -128 && disp < 128 {
+                    x86_b(&mut *code, x86_modrm(1, 0, X86_RBP));
+                    x86_b(&mut *code, disp);
+                } else {
+                    x86_b(&mut *code, x86_modrm(2, 0, X86_RBP));
+                    x86_u32(&mut *code, disp);
+                }
+            } else if kind == IR_SIMD_KIND_I32X4 {
+                let bs2 = vec![139, 72, i * 8];
+                x86_raw(&mut *code, &bs2);
+                codegen_mov_eax_rbp(&mut *code, X86_RCX, disp);
+            } else {
+                let bs2 = vec![72, 139, 72, i * 8];
+                x86_raw(&mut *code, &bs2);
+                x86_mem_rbp(&mut *code, 137, -1, X86_RCX, disp);
+            }
+            i += 1;
+        }
+        return;
+    }
+    if op == IR_SIMD_OP_STORE {
+        // Scatter lanes to 8-byte element slots.
+        x86_mov_slot_to_reg(&mut *code, b, X86_RAX);
+        x86_mov_slot_to_reg(&mut *code, c, X86_RCX);
+        let bs = vec![72, 141, 4, 200];
+        x86_raw(&mut *code, &bs);
+        let lanes = ir_simd_lanes(kind);
+        let mut i = 0;
+        while i < lanes {
+            let disp = codegen_simd_lane_disp(a, kind, i);
+            if kind == IR_SIMD_KIND_F32X4 {
+                // movss disp(%rbp), %xmm0; cvtss2sd; movsd
+                // %xmm0, i*8(%rax)
+                let bs2 = vec![243, 15, 16];
+                x86_raw(&mut *code, &bs2);
+                if disp >= -128 && disp < 128 {
+                    x86_b(&mut *code, x86_modrm(1, 0, X86_RBP));
+                    x86_b(&mut *code, disp);
+                } else {
+                    x86_b(&mut *code, x86_modrm(2, 0, X86_RBP));
+                    x86_u32(&mut *code, disp);
+                }
+                let bs3 = vec![243, 15, 90, 192, 242, 15, 17, 64, i * 8];
+                x86_raw(&mut *code, &bs3);
+            } else if kind == IR_SIMD_KIND_I32X4 {
+                codegen_mov_rbp_eax(&mut *code, X86_RCX, disp);
+                // movslq %ecx, %rcx: sign-extend the lane.
+                let bs2 = vec![72, 99, 201, 72, 137, 72, i * 8];
+                x86_raw(&mut *code, &bs2);
+            } else {
+                x86_mem_rbp(&mut *code, 139, -1, X86_RCX, disp);
+                let bs2 = vec![72, 137, 72, i * 8];
+                x86_raw(&mut *code, &bs2);
+            }
+            i += 1;
+        }
+        return;
+    }
+}
+
 // ---------- one instruction ----------
 
 // Emit one IR instruction row. `f` is the function index
@@ -864,6 +1455,13 @@ pub fn codegen_emit_instr(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk
     }
     if kind == IR_BIN {
         codegen_emit_bin(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, dest, a, b, c);
+        return;
+    }
+    // v4.8: SIMD. Row layout: a = op, b = kind, c / d /
+    // lst = operand temps a / b / c (see `ir_ir.fer`).
+    if kind == IR_SIMD {
+        let simd_c = ir_ins_lst(ins, row);
+        codegen_emit_simd(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, dest, a, b, c, d, simd_c);
         return;
     }
     if kind == IR_UN {
@@ -1458,7 +2056,7 @@ pub fn codegen_emit_impl(prog: &IrProgram, feros: i32, heap_bytes: i32) -> Codeg
     let mut ri = 0;
     while ri < ir_ins_count(&ins) {
         let k = ir_ins_kind(&ins, ri);
-        if k < 0 || k > IR_DYNCALL {
+        if k < 0 || k > IR_SIMD {
             let msg = format!("unsupported IR instruction kind {}", k);
             return codegen_result_err(msg, "".to_string(), 0, 1);
         }
@@ -1663,7 +2261,7 @@ pub fn codegen_emit_freestanding(prog: &IrProgram, text_base: i32, multiboot: i3
     let mut ri = 0;
     while ri < ir_ins_count(&ins) {
         let k = ir_ins_kind(&ins, ri);
-        if k < 0 || k > IR_DYNCALL {
+        if k < 0 || k > IR_SIMD {
             let msg = format!("unsupported IR instruction kind {}", k);
             return codegen_result_err(msg, "".to_string(), 0, 1);
         }

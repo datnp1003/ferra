@@ -1,7 +1,7 @@
 # Ferra — Project Plan
 
 Living plan for the Ferra programming language. All docs in English.
-Updated: 2026-12-11. Current version: **4.7.0** (SPEC v4.7.0; prepared locally, not yet pushed/tagged/released; latest published v4.5.0).
+Updated: 2026-12-15. Current version: **4.9.0** (SPEC v4.9.0; compiler optimisation in both compilers, prepared locally, not yet pushed/tagged/released).
 v3.1.0 was released 2026-12-10 (freestanding mode, raw pointers,
 inline asm, `volatile`); v3.2.0 adds concurrency complete
 (atomics, `sleep`/`yield_now`, scoped threads, channel
@@ -16,6 +16,73 @@ A memory-safe, no-GC programming language compiling straight to machine code
 (Linux x86-64 ELF, no LLVM, no `as`/`ld`). Rust-like syntax, ownership +
 simplified borrow checker, no null, no raw pointers in safe code.
 Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
+
+## Verified state (2026-12-15)
+
+- **v4.9.0 compiler optimisation implemented in both
+  compilers + verified locally (2026-12-15, Dat approved;
+  not yet pushed/tagged/released):** stages 0–6, each
+  committed locally and re-bootstrapped byte-identical —
+  multi-slot deref fix (`37e1d75`), IR optimiser
+  fold/copy/alg/DCE/unreachable (`b97af39`), inlining
+  (`745dce6`), bounds-check elimination under proof
+  (`0144ff9`), LICM + copy-back elimination (`236256f`),
+  loop rotation + panic-block layout (`1cde074`), PGO
+  design with implementation explicitly deferred
+  (`85e472f`), version bump after verification. Design +
+  per-stage measured results: `docs/design/V4.9.md` §10;
+  port record: `docs/self-hosting/PORT-V4.9.md`; SPEC
+  §4.4 data-layout guidance. Bench medians vs baseline:
+  simd scalar 767→391 ms, `f32x4` 549→360 ms, opt_kernel
+  779→337 ms, checksums identical. Measured at 4.9.0:
+  unit 558/558, integration dns 2 / http 9 / json 2 /
+  lsp 17 / regex 2 / registry 7 / tls 23 / ui 9 passed
+  (`--test-threads=1`); crypto 10/12 in the final run
+  (`crypto_basic`/`_asm` OOM on the shared host; 12/12
+  measured at stages 3 and 4 the same day); fib 55, wc
+  4 13 75; bootstrap stage2 == stage3 byte-identical
+  6,780,624 bytes SHA-256 `781d2728…`, `ferra 4.9.0`.
+  Deferred, recorded in V4.9.md: full register allocator,
+  codegen peepholes (compare/branch fusion, small-constant
+  materialisation), PGO implementation, AVX2/NEON/
+  auto-vectorization. Compiler binary grew
+  5,982,616 → 6,780,624 bytes; self-build wall time noisy
+  on shared host (54–79 s).
+
+
+- **v4.8.0 SIMD implemented in both compilers + verified
+  locally (2026-12-15, Dat approved; not yet
+  pushed/tagged/released):** stage 1 Rust compiler, stage 2
+  ported to `ferra-src-clean` (typecheck/IR/lowering/direct
+  SSE2 codegen/LSP, `driver.fer` version 4.8.0; port record:
+  `docs/self-hosting/PORT-V4.8.md`). builtin Copy vector types
+  `f32x4`/`f64x2`/`i32x4`/`i64x2` (16 bytes, 2 IR slots, SSE2
+  baseline, both emitters), lane-wise `+ - * / & | ^` + unary
+  `-` + compound assignment, `cmp_*` mask methods +
+  `any`/`all`/`select`, `splat`/`new`/`extract`/`insert`/
+  `reduce_add`, bounds-checked `load`/`store` (gather/scatter
+  over 8-byte element slots). Integer divide scalarized with
+  div-by-zero panic; `i32x4` multiply via `pmuludq` (no
+  SSE4.1); `i64x2` multiply/compare scalarized. AVX2/256-bit,
+  NEON (compile error on macos-aarch64) and auto-vectorization
+  deferred. Design: `docs/design/V4.8.md`; SPEC §4.3.
+  Measured: unit 553/553 (4 new SIMD tests), integration dns 2 /
+  http 9 / json 2 / lsp 17 / regex 2 / registry 7 / tls 23 /
+  ui 9 passed, crypto 10/12 (`crypto_basic`/`_asm` OOM on this
+  host, pre-existing at clean HEAD), fib 55, wc 4 13 75,
+  dot-product bench scalar median 766 ms vs `f32x4` 551 ms
+  (~1.4x, identical checksum). Stage 2 measured: bootstrap
+  stage2 == stage3 byte-identical (`cmp`), 5,982,616 bytes,
+  SHA-256 `ca15999e…`; fib 55 + wc 4 13 75 under stage3;
+  `tests/simd_basic.fer` output identical under Rust (direct
+  + `--emit-asm`) and stage3; negative fixtures rejected and
+  panic fixtures exit 101 under stage3; LSP completion/hover/
+  signature help verified under stage3. Divergence found:
+  Rust `*rp = vector` through `&mut` moves one slot only
+  (pre-existing multi-slot deref bug); the Ferra port moves
+  all slots — Rust fix is a follow-up decision. Ferra
+  compiler stays direct-ELF only (no `--emit-asm`, no
+  macOS/Windows target).
 
 ## Verified state (2026-12-11)
 

@@ -1,0 +1,48 @@
+// v4.8 benchmark (docs/design/V4.8.md §9): dot product over
+// Vec<f32>, scalar loop vs f32x4 load/mul/add + reduce_add.
+// Same data, both checksums printed. Timing via
+// std::time::unix_now_millis around each phase.
+fn main() {
+    let n = 262144;
+    let reps = 200;
+    let mut a: Vec<f32> = vec![];
+    let mut b: Vec<f32> = vec![];
+    let mut i = 0;
+    while i < n {
+        a.push((i % 7) as f32 * 0.5);
+        b.push((i % 5) as f32 * 0.25);
+        i += 1;
+    }
+
+    let t0 = std::time::unix_now_millis();
+    let mut scalar_total = 0.0;
+    let mut r = 0;
+    while r < reps {
+        let mut acc: f32 = 0.0;
+        let mut j = 0;
+        while j < n {
+            acc += a[j] * b[j];
+            j += 1;
+        }
+        scalar_total += acc as f64;
+        r += 1;
+    }
+    let t1 = std::time::unix_now_millis();
+    println!("scalar checksum {} ms {}", scalar_total, t1 - t0);
+
+    let t2 = std::time::unix_now_millis();
+    let mut simd_total = 0.0;
+    let mut r2 = 0;
+    while r2 < reps {
+        let mut acc = f32x4::splat(0.0);
+        let mut j = 0;
+        while j < n {
+            acc += f32x4::load(&a, j) * f32x4::load(&b, j);
+            j += 4;
+        }
+        simd_total += acc.reduce_add() as f64;
+        r2 += 1;
+    }
+    let t3 = std::time::unix_now_millis();
+    println!("simd checksum {} ms {}", simd_total, t3 - t2);
+}

@@ -595,6 +595,11 @@ pub fn ir_ty_from_tc(info: &ProgramInfo, irt: &mut Vec<i32>, irch: &mut Vec<i32>
             if name == "Condvar" {
                 return ir_ty_condvar(&mut *irt);
             }
+            // v4.8: builtin SIMD vector types.
+            let simd_kind_tc = ir_simd_kind_from_name(&name);
+            if simd_kind_tc >= 0 {
+                return ir_ty_simd(&mut *irt, simd_kind_tc);
+            }
             // A concrete struct / enum with no arguments.
             if tc_info_is_struct(info, &name) {
                 let fields = tc_info_struct_fields(info, &name);
@@ -885,6 +890,16 @@ pub fn ir_ast_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut 
         if name == "String" {
             return ir_ty_string(&mut *irt);
         }
+        // v4.8: builtin SIMD vectors (docs/design/V4.8.md
+        // section 1); no generic arguments.
+        let simd_kind_ast = ir_simd_kind_from_name(&name);
+        if simd_kind_ast >= 0 {
+            if llen != 0 {
+                ir_err(&mut *st, &mut *errs, format!("type `{}` does not take generic arguments", name));
+                return -1;
+            }
+            return ir_ty_simd(&mut *irt, simd_kind_ast);
+        }
         if name == "Vec" {
             if llen != 1 {
                 ir_err(&mut *st, &mut *errs, "type 'Vec' without an element type is not supported in codegen v0.1".to_string());
@@ -897,7 +912,7 @@ pub fn ir_ast_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut 
             }
             // `Vec<Vec<_>>` / `Vec<Box<_>>` are rejected.
             let ik = ir_ty_kind(&*irt, inner);
-            if ik == IR_TY_VEC || ik == IR_TY_BOX || ik == IR_TY_STRUCT || ik == IR_TY_ENUM || ik == IR_TY_TUPLE || ik == IR_TY_MAP {
+            if ik == IR_TY_VEC || ik == IR_TY_BOX || ik == IR_TY_STRUCT || ik == IR_TY_ENUM || ik == IR_TY_TUPLE || ik == IR_TY_MAP || ik == IR_TY_SIMD {
                 let inner_s = ir_ty_to_string(&*irt, &*irch, &*iss, inner);
                 ir_err(&mut *st, &mut *errs, format!("type 'Vec<{}>' is not supported in codegen v0.1 (Phase 7 supports 'Vec<i32>', 'Vec<bool>' and 'Vec<String>' only)", inner_s));
                 return -1;
@@ -1024,7 +1039,7 @@ pub fn ir_ast_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut 
                 return -1;
             }
             let ik = ir_ty_kind(&*irt, inner);
-            if ik == IR_TY_STRUCT || ik == IR_TY_TUPLE || ik == IR_TY_ARRAY || ik == IR_TY_ENUM || ik == IR_TY_PTR {
+            if ik == IR_TY_STRUCT || ik == IR_TY_TUPLE || ik == IR_TY_ARRAY || ik == IR_TY_ENUM || ik == IR_TY_PTR || ik == IR_TY_SIMD {
                 let inner_s = ir_ty_to_string(&*irt, &*irch, &*iss, inner);
                 if name == "JoinHandle" {
                     ir_err(&mut *st, &mut *errs, format!("type 'JoinHandle<{}>' is not supported in codegen v0.1 (only single-slot values can cross a thread boundary)", inner_s));
@@ -1787,7 +1802,7 @@ pub fn ir_drop_scopes_above(st: &mut Vec<i32>, ins: &mut Vec<i32>, ich: &mut Vec
 // the hidden out-pointer (mirrors `emit_return`).
 pub fn ir_emit_return(st: &mut Vec<i32>, ins: &mut Vec<i32>, src: i32, ty: i32, irt: &Vec<i32>, irch: &Vec<i32>) {
     let k = ir_ty_kind(irt, ty);
-    if src >= 0 && (k == IR_TY_STRUCT || k == IR_TY_TUPLE) {
+    if src >= 0 && (k == IR_TY_STRUCT || k == IR_TY_TUPLE || k == IR_TY_SIMD) {
         let ptr = st[IR_ST_RET_PTR];
         let n = ir_ty_slot_count(irt, irch, ty);
         let mut i = 0;
@@ -1821,7 +1836,7 @@ pub fn ir_emit_return(st: &mut Vec<i32>, ins: &mut Vec<i32>, src: i32, ty: i32, 
 // passed by pointer (mirrors `call_arg_temp`).
 pub fn ir_call_arg_temp(st: &mut Vec<i32>, ins: &mut Vec<i32>, t: i32, ty: i32, irt: &Vec<i32>, irch: &Vec<i32>) -> i32 {
     let k = ir_ty_kind(irt, ty);
-    if k == IR_TY_STRUCT || k == IR_TY_TUPLE {
+    if k == IR_TY_STRUCT || k == IR_TY_TUPLE || k == IR_TY_SIMD {
         let addr = ir_fresh_temp(&mut *st);
         ir_emit(&mut *ins, IR_ADDROF, addr, t, -1, -1, -1);
         return addr;
@@ -1843,7 +1858,7 @@ pub fn ir_emit_call_with_ret(st: &mut Vec<i32>, ins: &mut Vec<i32>, ich: &mut Ve
         ir_emit_call(&mut *ins, &mut *ich, &mut *cnames, -1, name, args);
         return -1;
     }
-    if k == IR_TY_STRUCT || k == IR_TY_TUPLE {
+    if k == IR_TY_STRUCT || k == IR_TY_TUPLE || k == IR_TY_SIMD {
         let dest = ir_alloc_for_ty(&mut *st, irt, irch, ret_ty);
         let addr = ir_fresh_temp(&mut *st);
         ir_emit(&mut *ins, IR_ADDROF, addr, dest, -1, -1, -1);
@@ -2118,7 +2133,7 @@ pub fn ir_lower_fn(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mu
     // A struct/tuple return uses a hidden out-pointer,
     // allocated first (temp 0 when present).
     let rk = ir_ty_kind(&*irt, ret_ty);
-    if rk == IR_TY_STRUCT || rk == IR_TY_TUPLE {
+    if rk == IR_TY_STRUCT || rk == IR_TY_TUPLE || rk == IR_TY_SIMD {
         let rp = ir_fresh_temp(&mut *st);
         st[IR_ST_RET_PTR] = rp;
         fmeta[base + 1] = rp + 0;
@@ -2148,7 +2163,7 @@ pub fn ir_lower_fn(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mu
     while pj * 2 < params_len {
         let pty = fch[params_start + pj * 2 + 1];
         let pk = ir_ty_kind(&*irt, pty);
-        if pk == IR_TY_STRUCT || pk == IR_TY_TUPLE {
+        if pk == IR_TY_STRUCT || pk == IR_TY_TUPLE || pk == IR_TY_SIMD {
             let base_t = fch[ptemps_start + pj];
             let ptr = ir_fresh_temp(&mut *st);
             ir_emit_copy(&mut *ins, ptr, base_t);
@@ -2190,7 +2205,7 @@ pub fn ir_lower_fn(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mu
             ir_emit_return(&mut *st, &mut *ins, -1, ret_ty, &*irt, &*irch);
         } else {
             ir_drop_scopes_above(&mut *st, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *cnames, &*vars, &*scopes, 0, -1);
-            if rk == IR_TY_STRUCT || rk == IR_TY_TUPLE {
+            if rk == IR_TY_STRUCT || rk == IR_TY_TUPLE || rk == IR_TY_SIMD {
                 ir_emit_return(&mut *st, &mut *ins, -1, ret_ty, &*irt, &*irch);
             } else {
                 let t = ir_fresh_temp(&mut *st);
@@ -2522,6 +2537,44 @@ pub fn ir_lower_stmt(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
             return;
         }
         tty = st[IR_ST_EXPR_TY];
+        // v4.8: compound assignment on SIMD vectors
+        // (mirrors `src/ir.rs`).
+        if ir_ty_kind(&*irt, tty) == IR_TY_SIMD {
+            let simd_kind_ca = ir_ty_a(&*irt, tty);
+            let mut simd_op_ca = -1;
+            if op == AST_ASSIGN_ADD {
+                simd_op_ca = IR_SIMD_OP_ADD;
+            }
+            if op == AST_ASSIGN_SUB {
+                simd_op_ca = IR_SIMD_OP_SUB;
+            }
+            if op == AST_ASSIGN_MUL {
+                simd_op_ca = IR_SIMD_OP_MUL;
+            }
+            if op == AST_ASSIGN_DIV {
+                simd_op_ca = IR_SIMD_OP_DIV;
+            }
+            if simd_op_ca < 0 {
+                let ts_ca = ir_ty_to_string(&*irt, &*irch, &*iss, tty);
+                ir_err(&mut *st, &mut *errs, format!("compound assignment is not supported on `{}`", ts_ca));
+                return;
+            }
+            let vt_ca = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, value);
+            if st[IR_ST_ERR] == 1 {
+                return;
+            }
+            let vty_ca = st[IR_ST_EXPR_TY];
+            if !ir_ty_eq(&*irt, &*irch, vty_ca, tty) {
+                let ts_ca = ir_ty_to_string(&*irt, &*irch, &*iss, tty);
+                let vs_ca = ir_ty_to_string(&*irt, &*irch, &*iss, vty_ca);
+                ir_err(&mut *st, &mut *errs, format!("compound assignment on `{}` with `{}` is not supported in codegen v0.1; SIMD operands must have the same vector type", ts_ca, vs_ca));
+                return;
+            }
+            let dest_ca = ir_alloc_for_ty(&mut *st, &*irt, &*irch, tty);
+            ir_emit_simd(&mut *ins, dest_ca, simd_op_ca, simd_kind_ca, tt, vt_ca, 0);
+            ir_lower_store(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, target, dest_ca);
+            return;
+        }
         // v1.1 (floats): `+= -= *= /=` on f64 lowers to
         // FAdd/FSub/FMul/FDiv (mirrors `src/ir.rs`); `%=` on
         // floats is a type error (the type checker rejects
@@ -3047,6 +3100,14 @@ pub fn ir_lower_expr(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
                 st[IR_ST_EXPR_TY] = ir_ty_float(&mut *irt);
                 return dest;
             }
+            // v4.8: `-v` negates every lane.
+            if ir_ty_kind(&*irt, ty) == IR_TY_SIMD {
+                let simd_kind_neg = ir_ty_a(&*irt, ty);
+                let dest_neg = ir_alloc_for_ty(&mut *st, &*irt, &*irch, ty);
+                ir_emit_simd(&mut *ins, dest_neg, IR_SIMD_OP_NEG, simd_kind_neg, t, 0, 0);
+                st[IR_ST_EXPR_TY] = ty;
+                return dest_neg;
+            }
             if ir_ty_kind(&*irt, ty) != IR_TY_INT {
                 let ts = ir_ty_to_string(&*irt, &*irch, &*iss, ty);
                 ir_err(&mut *st, &mut *errs, format!("cannot negate a value of type `{}`", ts));
@@ -3091,8 +3152,17 @@ pub fn ir_lower_expr(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
                     st[IR_ST_EXPR_TY] = ir_ty_str(&mut *irt);
                     return t;
                 }
-                let dest = ir_fresh_temp(&mut *st);
-                ir_emit(&mut *ins, IR_LOAD, dest, t, -1, -1, -1);
+                // v4.8: a multi-slot pointee (struct / tuple /
+                // SIMD vector) loads slot by slot at
+                // descending offsets, like the parameter
+                // copy-in.
+                let dest = ir_alloc_for_ty(&mut *st, &*irt, &*irch, inner_ty);
+                let nslots_deref = ir_ty_slot_count(&*irt, &*irch, inner_ty);
+                let mut si_deref = 0;
+                while si_deref < nslots_deref {
+                    ir_emit(&mut *ins, IR_LOADOFF, dest + si_deref, t, 0 - si_deref * 8, -1, -1);
+                    si_deref += 1;
+                }
                 st[IR_ST_EXPR_TY] = inner_ty;
                 return dest;
             }
@@ -3645,6 +3715,49 @@ pub fn ir_lower_binary(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs:
         return -1;
     }
     let rty = st[IR_ST_EXPR_TY];
+    // v4.8 (docs/design/V4.8.md section 2): SIMD lane-wise
+    // operators. Both operands must have the same vector
+    // type; comparisons go through the `cmp_*` methods.
+    if ir_ty_kind(&*irt, lty) == IR_TY_SIMD {
+        let simd_kind_bin = ir_ty_a(&*irt, lty);
+        if !ir_ty_eq(&*irt, &*irch, rty, lty) {
+            let ls_bin = ir_ty_to_string(&*irt, &*irch, &*iss, lty);
+            let rs_bin = ir_ty_to_string(&*irt, &*irch, &*iss, rty);
+            ir_err(&mut *st, &mut *errs, format!("operator on `{}` and `{}` is not supported in codegen v0.1; SIMD operands must have the same vector type", ls_bin, rs_bin));
+            return -1;
+        }
+        let mut simd_op_bin = -1;
+        if op == AST_BIN_ADD {
+            simd_op_bin = IR_SIMD_OP_ADD;
+        }
+        if op == AST_BIN_SUB {
+            simd_op_bin = IR_SIMD_OP_SUB;
+        }
+        if op == AST_BIN_MUL {
+            simd_op_bin = IR_SIMD_OP_MUL;
+        }
+        if op == AST_BIN_DIV {
+            simd_op_bin = IR_SIMD_OP_DIV;
+        }
+        if op == AST_BIN_BITAND {
+            simd_op_bin = IR_SIMD_OP_BITAND;
+        }
+        if op == AST_BIN_BITOR {
+            simd_op_bin = IR_SIMD_OP_BITOR;
+        }
+        if op == AST_BIN_BITXOR {
+            simd_op_bin = IR_SIMD_OP_BITXOR;
+        }
+        if simd_op_bin < 0 {
+            let ls_bin = ir_ty_to_string(&*irt, &*irch, &*iss, lty);
+            ir_err(&mut *st, &mut *errs, format!("operator on `{}` is not supported in codegen v0.1; SIMD vectors support `+ - * / & | ^` and the `cmp_*` methods", ls_bin));
+            return -1;
+        }
+        let dest_bin = ir_alloc_for_ty(&mut *st, &*irt, &*irch, lty);
+        ir_emit_simd(&mut *ins, dest_bin, simd_op_bin, simd_kind_bin, lt, rt, 0);
+        st[IR_ST_EXPR_TY] = lty;
+        return dest_bin;
+    }
     // String concatenation.
     if op == AST_BIN_ADD {
         let lk2 = ir_ty_kind(&*irt, lty);
@@ -3663,7 +3776,7 @@ pub fn ir_lower_binary(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs:
     if op == AST_BIN_EQ || op == AST_BIN_NOTEQ {
         let lk2 = ir_ty_kind(&*irt, lty);
         let rk2 = ir_ty_kind(&*irt, rty);
-        let bad = lk2 == IR_TY_ARRAY || lk2 == IR_TY_BOX || lk2 == IR_TY_VEC || lk2 == IR_TY_SLICE || lk2 == IR_TY_OPTION || lk2 == IR_TY_RESULT || lk2 == IR_TY_STRUCT || lk2 == IR_TY_TUPLE || lk2 == IR_TY_ENUM || rk2 == IR_TY_ARRAY || rk2 == IR_TY_BOX || rk2 == IR_TY_VEC || rk2 == IR_TY_SLICE || rk2 == IR_TY_OPTION || rk2 == IR_TY_RESULT || rk2 == IR_TY_STRUCT || rk2 == IR_TY_TUPLE || rk2 == IR_TY_ENUM;
+        let bad = lk2 == IR_TY_ARRAY || lk2 == IR_TY_BOX || lk2 == IR_TY_VEC || lk2 == IR_TY_SLICE || lk2 == IR_TY_OPTION || lk2 == IR_TY_RESULT || lk2 == IR_TY_STRUCT || lk2 == IR_TY_TUPLE || lk2 == IR_TY_ENUM || lk2 == IR_TY_SIMD || rk2 == IR_TY_ARRAY || rk2 == IR_TY_BOX || rk2 == IR_TY_VEC || rk2 == IR_TY_SLICE || rk2 == IR_TY_OPTION || rk2 == IR_TY_RESULT || rk2 == IR_TY_STRUCT || rk2 == IR_TY_TUPLE || rk2 == IR_TY_ENUM || rk2 == IR_TY_SIMD;
         if bad {
             let ls = ir_ty_to_string(&*irt, &*irch, &*iss, lty);
             ir_err(&mut *st, &mut *errs, format!("equality on `{}` is not supported in codegen v0.1; compare the fields (`p.x`, `t.0`) or the elements (`arr[i]`, `v[i]`) or the dereferenced values (`*a == *b`) instead", ls));
@@ -4285,6 +4398,19 @@ pub fn ir_lower_store(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: 
                 ir_store_through_raw(&mut *st, &mut *ins, &*irt, &*irch, at, src, inner_ty, size);
                 return;
             }
+            // v4.8: storing a multi-slot value (struct /
+            // tuple / SIMD vector) through a reference
+            // writes every slot at descending offsets.
+            if ir_ty_kind(&*irt, ty2) == IR_TY_PTR {
+                let inner_ty_st = ir_ty_a(&*irt, ty2);
+                let nslots_st = ir_ty_slot_count(&*irt, &*irch, inner_ty_st);
+                let mut si_st = 0;
+                while si_st < nslots_st {
+                    ir_emit(&mut *ins, IR_STOREOFF, -1, at, 0 - si_st * 8, src + si_st, -1);
+                    si_st += 1;
+                }
+                return;
+            }
             ir_emit(&mut *ins, IR_STORE, -1, at, src, -1, -1);
             return;
         }
@@ -4378,8 +4504,13 @@ pub fn ir_lower_place_load(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, e
             let tk2 = ir_ty_kind(&*irt, ty);
             if tk2 == IR_TY_PTR {
                 let inner_ty = ir_ty_a(&*irt, ty);
-                let dest = ir_fresh_temp(&mut *st);
-                ir_emit(&mut *ins, IR_LOAD, dest, at, -1, -1, -1);
+                let dest = ir_alloc_for_ty(&mut *st, &*irt, &*irch, inner_ty);
+                let nslots_pl = ir_ty_slot_count(&*irt, &*irch, inner_ty);
+                let mut si_pl = 0;
+                while si_pl < nslots_pl {
+                    ir_emit(&mut *ins, IR_LOADOFF, dest + si_pl, at, 0 - si_pl * 8, -1, -1);
+                    si_pl += 1;
+                }
                 st[IR_ST_EXPR_TY] = inner_ty;
                 return dest;
             }
@@ -6539,6 +6670,20 @@ pub fn ir_call_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
     let ck = ast_kind(&p.nodes, callee);
     if ck == AST_EXPR_IDENT {
         let name = program_node_text(p, callee);
+        // v4.8: SIMD associated functions return the vector
+        // type (mirrors Rust `call_ir_ty`).
+        let simd_parts_ct = ir_split_path(&name);
+        if simd_parts_ct.len() == 2 {
+            let simd_vname_ct = format!("{}", simd_parts_ct[0]);
+            let simd_kind_ct = ir_simd_kind_from_name(&simd_vname_ct);
+            if simd_kind_ct >= 0 {
+                let simd_m_ct = format!("{}", simd_parts_ct[1]);
+                if simd_m_ct == "splat" || simd_m_ct == "new" || simd_m_ct == "load" {
+                    return ir_ty_simd(&mut *irt, simd_kind_ct);
+                }
+                return -1;
+            }
+        }
         if name == "String::from" || name == "format!" {
             return ir_ty_string(&mut *irt);
         }
@@ -6791,6 +6936,32 @@ pub fn ir_call_ir_ty(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
     if ck == AST_EXPR_FIELD {
         let base = ast_a(&p.nodes, callee);
         let mname = program_node_text(p, callee);
+        // v4.8: SIMD vector method return types (so chains
+        // like `a.cmp_eq(b).all()` resolve; mirrors Rust
+        // `call_ir_ty`).
+        let simd_bt_ct = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, base);
+        if simd_bt_ct >= 0 {
+            let mut simd_inner_ct = simd_bt_ct;
+            if ir_ty_kind(&*irt, simd_bt_ct) == IR_TY_PTR {
+                simd_inner_ct = ir_ty_a(&*irt, simd_bt_ct);
+            }
+            if ir_ty_kind(&*irt, simd_inner_ct) == IR_TY_SIMD {
+                let simd_kind_mct = ir_ty_a(&*irt, simd_inner_ct);
+                if mname == "extract" || mname == "reduce_add" {
+                    return ir_simd_lane_ir_ty(&mut *irt, simd_kind_mct);
+                }
+                if mname == "any" || mname == "all" {
+                    return ir_ty_bool(&mut *irt);
+                }
+                if mname == "store" {
+                    return ir_ty_unit(&mut *irt);
+                }
+                if mname == "insert" || mname == "select" || mname == "cmp_eq" || mname == "cmp_ne" || mname == "cmp_lt" || mname == "cmp_le" || mname == "cmp_gt" || mname == "cmp_ge" {
+                    return ir_ty_simd(&mut *irt, simd_kind_mct);
+                }
+                return -1;
+            }
+        }
         // v3.1.0: raw-pointer methods (mirrors Rust
         // `call_ir_ty`).
         if mname == "is_null" {
@@ -8087,7 +8258,7 @@ pub fn ir_lower_assert_eq(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, er
     let rty = st[IR_ST_EXPR_TY];
     let lk = ir_ty_kind(&*irt, lty);
     let rk = ir_ty_kind(&*irt, rty);
-    let bad = lk == IR_TY_ARRAY || lk == IR_TY_BOX || lk == IR_TY_VEC || lk == IR_TY_SLICE || lk == IR_TY_OPTION || lk == IR_TY_RESULT || lk == IR_TY_STRUCT || lk == IR_TY_TUPLE || lk == IR_TY_ENUM || rk == IR_TY_ARRAY || rk == IR_TY_BOX || rk == IR_TY_VEC || rk == IR_TY_SLICE || rk == IR_TY_OPTION || rk == IR_TY_RESULT || rk == IR_TY_STRUCT || rk == IR_TY_TUPLE || rk == IR_TY_ENUM;
+    let bad = lk == IR_TY_ARRAY || lk == IR_TY_BOX || lk == IR_TY_VEC || lk == IR_TY_SLICE || lk == IR_TY_OPTION || lk == IR_TY_RESULT || lk == IR_TY_STRUCT || lk == IR_TY_TUPLE || lk == IR_TY_ENUM || lk == IR_TY_SIMD || rk == IR_TY_ARRAY || rk == IR_TY_BOX || rk == IR_TY_VEC || rk == IR_TY_SLICE || rk == IR_TY_OPTION || rk == IR_TY_RESULT || rk == IR_TY_STRUCT || rk == IR_TY_TUPLE || rk == IR_TY_ENUM || rk == IR_TY_SIMD;
     if bad {
         let ls = ir_ty_to_string(&*irt, &*irch, &*iss, lty);
         ir_err(&mut *st, &mut *errs, format!("equality on `{}` is not supported in codegen v0.1; compare the fields (`p.x`, `t.0`) or the elements (`arr[i]`, `v[i]`) or the dereferenced values (`*a == *b`) instead", ls));
@@ -8156,6 +8327,415 @@ pub fn ir_lower_assert_eq(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, er
     ir_emit(&mut *ins, IR_LABEL, -1, ok, -1, -1, -1);
 }
 
+
+// ---------- v4.8: SIMD lowering (docs/design/V4.8.md) ----------
+
+// Emit one `IR_SIMD` row: dest, op and kind codes, then the
+// three operand temps (the third rides in the row's `lst`
+// slot; see `ir_ir.fer`).
+pub fn ir_emit_simd(ins: &mut Vec<i32>, dest: i32, op: i32, kind: i32, a: i32, b: i32, c: i32) {
+    ir_ins_push(&mut *ins, IR_SIMD, dest, op, kind, a, b, c, 0);
+}
+
+// The scalar lane IrTy of a vector kind (`Float` for the
+// float vectors, `Int` for the integer vectors).
+pub fn ir_simd_lane_ir_ty(irt: &mut Vec<i32>, kind: i32) -> i32 {
+    if ir_simd_is_float(kind) {
+        return ir_ty_float(&mut *irt);
+    }
+    return ir_ty_int(&mut *irt);
+}
+
+// Emit a panic block (print `index out of bounds`, exit 101;
+// freestanding: `ferra_panic_halt`) and jump to it when the
+// bool temp `ok` is false. Falls through when `ok` is true
+// (mirrors Rust `emit_index_panic_if_not`).
+pub fn ir_emit_index_panic_if_not(st: &mut Vec<i32>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, cnames: &mut Vec<String>, strs: &mut Vec<String>, ok: i32) {
+    let panic_label = ir_fresh_label(&mut *st);
+    let done_label = ir_fresh_label(&mut *st);
+    ir_emit(&mut *ins, IR_JUMPIFNOT, -1, panic_label, ok, -1, -1);
+    ir_emit(&mut *ins, IR_JUMP, -1, done_label, -1, -1, -1);
+    ir_emit(&mut *ins, IR_LABEL, -1, panic_label, -1, -1, -1);
+    if st[IR_ST_FREESTANDING] == 1 {
+        let label = ir_intern(&mut *strs, "index out of bounds");
+        let msg = ir_fresh_temp(&mut *st);
+        ir_emit(&mut *ins, IR_STRCONST, msg, label, -1, -1, -1);
+        let len = ir_const_val(&mut *st, &mut *ins, 19);
+        let mut call_args: Vec<i32> = Vec::new();
+        call_args.push(msg);
+        call_args.push(len);
+        ir_emit_call(&mut *ins, &mut *ich, &mut *cnames, -1, "ferra_panic_halt", &call_args);
+    } else {
+        let label = ir_intern(&mut *strs, "index out of bounds");
+        ir_emit(&mut *ins, IR_PRINTLIT, -1, label, 1, -1, -1);
+        ir_emit(&mut *ins, IR_PRINTNEWLINE, -1, 1, -1, -1, -1);
+        ir_emit(&mut *ins, IR_EXIT, -1, 101, -1, -1, -1);
+    }
+    ir_emit(&mut *ins, IR_LABEL, -1, done_label, -1, -1, -1);
+}
+
+// Bounds-check a lane index temp: `0 <= index < lanes`
+// (mirrors Rust `emit_lane_bounds_check`).
+pub fn ir_emit_lane_bounds_check(st: &mut Vec<i32>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, cnames: &mut Vec<String>, strs: &mut Vec<String>, index: i32, lanes: i32) {
+    let zero = ir_const_val(&mut *st, &mut *ins, 0);
+    let ge = ir_fresh_temp(&mut *st);
+    ir_emit(&mut *ins, IR_BIN, ge, IR_BIN_GE, index, zero, -1);
+    ir_emit_index_panic_if_not(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &mut *strs, ge);
+    let lanes_t = ir_const_val(&mut *st, &mut *ins, lanes);
+    let lt = ir_fresh_temp(&mut *st);
+    ir_emit(&mut *ins, IR_BIN, lt, IR_BIN_LT, index, lanes_t, -1);
+    ir_emit_index_panic_if_not(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &mut *strs, lt);
+}
+
+// Bounds-check a load/store element offset: `0 <= offset`
+// and `offset + lanes <= len` (checked as
+// `len - offset >= lanes` after `offset <= len`, so a huge
+// offset cannot wrap past the check; mirrors Rust
+// `emit_simd_range_check`).
+pub fn ir_emit_simd_range_check(st: &mut Vec<i32>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, cnames: &mut Vec<String>, strs: &mut Vec<String>, offset: i32, len: i32, lanes: i32) {
+    let zero = ir_const_val(&mut *st, &mut *ins, 0);
+    let ge = ir_fresh_temp(&mut *st);
+    ir_emit(&mut *ins, IR_BIN, ge, IR_BIN_GE, offset, zero, -1);
+    ir_emit_index_panic_if_not(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &mut *strs, ge);
+    let le = ir_fresh_temp(&mut *st);
+    ir_emit(&mut *ins, IR_BIN, le, IR_BIN_LE, offset, len, -1);
+    ir_emit_index_panic_if_not(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &mut *strs, le);
+    let remaining = ir_fresh_temp(&mut *st);
+    ir_emit(&mut *ins, IR_BIN, remaining, IR_BIN_SUB, len, offset, -1);
+    let lanes_t = ir_const_val(&mut *st, &mut *ins, lanes);
+    let enough = ir_fresh_temp(&mut *st);
+    ir_emit(&mut *ins, IR_BIN, enough, IR_BIN_GE, remaining, lanes_t, -1);
+    ir_emit_index_panic_if_not(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &mut *strs, enough);
+}
+
+// Lower a SIMD `load`/`store` data argument, pushing the
+// (data pointer, length) temps onto `out`. Accepts the
+// shapes the type checker accepts: `&[lane]` (a slice box)
+// and `&Vec<lane>` / `&mut Vec<lane>` (pointer to the Vec
+// slot -- the expected type is set so `&v` / `&mut v` lower
+// to that pointer with no slice-box allocation). Mirrors
+// Rust `lower_simd_data`.
+pub fn ir_lower_simd_data(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, arg: i32, kind: i32, out: &mut Vec<i32>) {
+    let lane_ty = ir_simd_lane_ir_ty(&mut *irt, kind);
+    let vec_ty = ir_ty_vec(&mut *irt, lane_ty);
+    let expected = ir_ty_ptr(&mut *irt, vec_ty);
+    let t = ir_with_expected(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg, IR_CTX_READ, expected);
+    if st[IR_ST_ERR] == 1 {
+        return;
+    }
+    let ty = st[IR_ST_EXPR_TY];
+    let tk = ir_ty_kind(&*irt, ty);
+    if tk == IR_TY_SLICE {
+        let elem = ir_ty_a(&*irt, ty);
+        if ir_ty_eq(&*irt, &*irch, elem, lane_ty) {
+            let data = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_SLICEDATA, data, t, -1, -1, -1);
+            let len = ir_fresh_temp(&mut *st);
+            ir_emit(&mut *ins, IR_SLICELEN, len, t, -1, -1, -1);
+            out.push(data);
+            out.push(len);
+            return;
+        }
+    }
+    if tk == IR_TY_PTR {
+        let inner = ir_ty_a(&*irt, ty);
+        if ir_ty_kind(&*irt, inner) == IR_TY_VEC {
+            let elem = ir_ty_a(&*irt, inner);
+            if ir_ty_eq(&*irt, &*irch, elem, lane_ty) {
+                let vec = ir_fresh_temp(&mut *st);
+                ir_emit(&mut *ins, IR_LOAD, vec, t, -1, -1, -1);
+                let data = ir_fresh_temp(&mut *st);
+                ir_emit(&mut *ins, IR_VECDATA, data, vec, -1, -1, -1);
+                let len = ir_fresh_temp(&mut *st);
+                ir_emit(&mut *ins, IR_VECLEN, len, vec, -1, -1, -1);
+                out.push(data);
+                out.push(len);
+                return;
+            }
+        }
+        let ts = ir_ty_to_string(&*irt, &*irch, &*iss, ty);
+        let vname = ir_simd_kind_name(kind);
+        ir_err(&mut *st, &mut *errs, format!("SIMD load/store data argument has type `{}` in codegen; expected `&[{}]` or `&Vec<{}>`", ts, vname, vname));
+        return;
+    }
+    let ts = ir_ty_to_string(&*irt, &*irch, &*iss, ty);
+    ir_err(&mut *st, &mut *errs, format!("SIMD load/store data argument has type `{}` in codegen; expected a slice or Vec reference", ts));
+}
+
+// v4.8: `f32x4::splat` / `::new` / `::load` lowering.
+// Returns -2 when `name` is not a SIMD associated function
+// (mirrors Rust `lower_simd_assoc` returning `None`).
+pub fn ir_lower_simd_assoc(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, name: &str, lst: i32, llen: i32) -> i32 {
+    let parts = ir_split_path(name);
+    if parts.len() != 2 {
+        return -2;
+    }
+    let vname = format!("{}", parts[0]);
+    let kind = ir_simd_kind_from_name(&vname);
+    if kind < 0 {
+        return -2;
+    }
+    let method = format!("{}", parts[1]);
+    let vty = ir_ty_simd(&mut *irt, kind);
+    if method == "splat" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes 1 argument, got {}", name, llen));
+            return -1;
+        }
+        let arg0 = p.children[lst + 0];
+        let at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg0);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let dest = ir_alloc_for_ty(&mut *st, &*irt, &*irch, vty);
+        ir_emit_simd(&mut *ins, dest, IR_SIMD_OP_SPLAT, kind, at, 0, 0);
+        st[IR_ST_EXPR_TY] = vty;
+        return dest;
+    }
+    if method == "new" {
+        let lanes = ir_simd_lanes(kind);
+        if llen != lanes {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes {} lane arguments, got {}", name, lanes, llen));
+            return -1;
+        }
+        // Splat lane 0, then insert the rest with constant
+        // indices (no bounds check needed).
+        let arg0 = p.children[lst + 0];
+        let first = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg0);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let mut cur = ir_alloc_for_ty(&mut *st, &*irt, &*irch, vty);
+        ir_emit_simd(&mut *ins, cur, IR_SIMD_OP_SPLAT, kind, first, 0, 0);
+        let mut i = 1;
+        while i < llen {
+            let argi = p.children[lst + i];
+            let at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, argi);
+            if st[IR_ST_ERR] == 1 {
+                return -1;
+            }
+            let idx = ir_const_val(&mut *st, &mut *ins, i);
+            let dest = ir_alloc_for_ty(&mut *st, &*irt, &*irch, vty);
+            ir_emit_simd(&mut *ins, dest, IR_SIMD_OP_INSERT, kind, cur, idx, at);
+            cur = dest;
+            i += 1;
+        }
+        st[IR_ST_EXPR_TY] = vty;
+        return cur;
+    }
+    if method == "load" {
+        if llen != 2 {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes 2 arguments (data, offset), got {}", name, llen));
+            return -1;
+        }
+        let arg0 = p.children[lst + 0];
+        let mut out: Vec<i32> = Vec::new();
+        ir_lower_simd_data(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg0, kind, &mut out);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let arg1 = p.children[lst + 1];
+        let offset = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg1);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        ir_emit_simd_range_check(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &mut *strs, offset, out[1], ir_simd_lanes(kind));
+        let dest = ir_alloc_for_ty(&mut *st, &*irt, &*irch, vty);
+        ir_emit_simd(&mut *ins, dest, IR_SIMD_OP_LOAD, kind, out[0], offset, 0);
+        st[IR_ST_EXPR_TY] = vty;
+        return dest;
+    }
+    ir_err(&mut *st, &mut *errs, format!("type `{}` has no associated function `{}` in codegen; SIMD vectors provide `splat`, `new` and `load`", vname, method));
+    return -1;
+}
+
+// v4.8: SIMD vector method lowering. The receiver base has
+// already been identified as a vector by `ir_base_ir_ty`
+// (mirrors Rust `lower_simd_method`).
+pub fn ir_lower_simd_method(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, base: i32, kind: i32, name: &str, lst: i32, llen: i32) -> i32 {
+    let vty = ir_ty_simd(&mut *irt, kind);
+    let bt0 = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base);
+    if st[IR_ST_ERR] == 1 {
+        return -1;
+    }
+    let bty = st[IR_ST_EXPR_TY];
+    let bk = ir_ty_kind(&*irt, bty);
+    let mut bt = bt0;
+    let mut recv_ok = 0;
+    if bk == IR_TY_SIMD {
+        if ir_ty_eq(&*irt, &*irch, bty, vty) {
+            recv_ok = 1;
+        }
+    }
+    if bk == IR_TY_PTR {
+        let inner = ir_ty_a(&*irt, bty);
+        if ir_ty_eq(&*irt, &*irch, inner, vty) {
+            // A `&f32x4` receiver: load both slots through
+            // the pointer.
+            let dest = ir_alloc_for_ty(&mut *st, &*irt, &*irch, vty);
+            ir_emit(&mut *ins, IR_LOADOFF, dest, bt0, 0, -1, -1);
+            ir_emit(&mut *ins, IR_LOADOFF, dest + 1, bt0, -8, -1, -1);
+            bt = dest;
+            recv_ok = 1;
+        }
+    }
+    if recv_ok == 0 {
+        let bs = ir_ty_to_string(&*irt, &*irch, &*iss, bty);
+        ir_err(&mut *st, &mut *errs, format!("type `{}` has no method `{}()` in codegen", bs, name));
+        return -1;
+    }
+    if name == "extract" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, format!("`extract` takes 1 argument, got {}", llen));
+            return -1;
+        }
+        let arg0 = p.children[lst + 0];
+        let idx = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg0);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        ir_emit_lane_bounds_check(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &mut *strs, idx, ir_simd_lanes(kind));
+        let dest = ir_fresh_temp(&mut *st);
+        ir_emit_simd(&mut *ins, dest, IR_SIMD_OP_EXTRACT, kind, bt, idx, 0);
+        st[IR_ST_EXPR_TY] = ir_simd_lane_ir_ty(&mut *irt, kind);
+        return dest;
+    }
+    if name == "insert" {
+        if llen != 2 {
+            ir_err(&mut *st, &mut *errs, format!("`insert` takes 2 arguments, got {}", llen));
+            return -1;
+        }
+        let arg0 = p.children[lst + 0];
+        let idx = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg0);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let arg1 = p.children[lst + 1];
+        let val = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg1);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        ir_emit_lane_bounds_check(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &mut *strs, idx, ir_simd_lanes(kind));
+        let dest = ir_alloc_for_ty(&mut *st, &*irt, &*irch, vty);
+        ir_emit_simd(&mut *ins, dest, IR_SIMD_OP_INSERT, kind, bt, idx, val);
+        st[IR_ST_EXPR_TY] = vty;
+        return dest;
+    }
+    if name == "reduce_add" || name == "any" || name == "all" {
+        if llen != 0 {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes 0 arguments, got {}", name, llen));
+            return -1;
+        }
+        let mut op = IR_SIMD_OP_ALL;
+        if name == "reduce_add" {
+            op = IR_SIMD_OP_REDUCE_ADD;
+        }
+        if name == "any" {
+            op = IR_SIMD_OP_ANY;
+        }
+        let dest = ir_fresh_temp(&mut *st);
+        ir_emit_simd(&mut *ins, dest, op, kind, bt, 0, 0);
+        if name == "reduce_add" {
+            st[IR_ST_EXPR_TY] = ir_simd_lane_ir_ty(&mut *irt, kind);
+        } else {
+            st[IR_ST_EXPR_TY] = ir_ty_bool(&mut *irt);
+        }
+        return dest;
+    }
+    if name == "cmp_eq" || name == "cmp_ne" || name == "cmp_lt" || name == "cmp_le" || name == "cmp_gt" || name == "cmp_ge" {
+        if llen != 1 {
+            ir_err(&mut *st, &mut *errs, format!("`{}` takes 1 argument, got {}", name, llen));
+            return -1;
+        }
+        let arg0 = p.children[lst + 0];
+        let at = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg0);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let aty = st[IR_ST_EXPR_TY];
+        if !ir_ty_eq(&*irt, &*irch, aty, vty) {
+            let vname = ir_simd_kind_name(kind);
+            let ats = ir_ty_to_string(&*irt, &*irch, &*iss, aty);
+            ir_err(&mut *st, &mut *errs, format!("`{}` on `{}` with `{}` is not supported in codegen v0.1", name, vname, ats));
+            return -1;
+        }
+        let mut op = IR_SIMD_OP_CMP_GE;
+        if name == "cmp_eq" {
+            op = IR_SIMD_OP_CMP_EQ;
+        }
+        if name == "cmp_ne" {
+            op = IR_SIMD_OP_CMP_NE;
+        }
+        if name == "cmp_lt" {
+            op = IR_SIMD_OP_CMP_LT;
+        }
+        if name == "cmp_le" {
+            op = IR_SIMD_OP_CMP_LE;
+        }
+        if name == "cmp_gt" {
+            op = IR_SIMD_OP_CMP_GT;
+        }
+        let dest = ir_alloc_for_ty(&mut *st, &*irt, &*irch, vty);
+        ir_emit_simd(&mut *ins, dest, op, kind, bt, at, 0);
+        st[IR_ST_EXPR_TY] = vty;
+        return dest;
+    }
+    if name == "select" {
+        if llen != 2 {
+            ir_err(&mut *st, &mut *errs, format!("`select` takes 2 arguments, got {}", llen));
+            return -1;
+        }
+        let arg0 = p.children[lst + 0];
+        let tt = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg0);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let tty = st[IR_ST_EXPR_TY];
+        let arg1 = p.children[lst + 1];
+        let et = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg1);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let ety = st[IR_ST_EXPR_TY];
+        if !ir_ty_eq(&*irt, &*irch, tty, vty) || !ir_ty_eq(&*irt, &*irch, ety, vty) {
+            let vname = ir_simd_kind_name(kind);
+            let tts = ir_ty_to_string(&*irt, &*irch, &*iss, tty);
+            let ets = ir_ty_to_string(&*irt, &*irch, &*iss, ety);
+            ir_err(&mut *st, &mut *errs, format!("`select` on `{}` expects `{}` arguments, found `{}` and `{}`", vname, vname, tts, ets));
+            return -1;
+        }
+        let dest = ir_alloc_for_ty(&mut *st, &*irt, &*irch, vty);
+        ir_emit_simd(&mut *ins, dest, IR_SIMD_OP_SELECT, kind, bt, tt, et);
+        st[IR_ST_EXPR_TY] = vty;
+        return dest;
+    }
+    if name == "store" {
+        if llen != 2 {
+            ir_err(&mut *st, &mut *errs, format!("`store` takes 2 arguments (data, offset), got {}", llen));
+            return -1;
+        }
+        let arg0 = p.children[lst + 0];
+        let mut out: Vec<i32> = Vec::new();
+        ir_lower_simd_data(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg0, kind, &mut out);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        let arg1 = p.children[lst + 1];
+        let offset = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, arg1);
+        if st[IR_ST_ERR] == 1 {
+            return -1;
+        }
+        ir_emit_simd_range_check(&mut *st, &mut *ins, &mut *ich, &mut *cnames, &mut *strs, offset, out[1], ir_simd_lanes(kind));
+        ir_emit_simd(&mut *ins, 0, IR_SIMD_OP_STORE, kind, bt, out[0], offset);
+        let dest = ir_const_val(&mut *st, &mut *ins, 0);
+        st[IR_ST_EXPR_TY] = ir_ty_unit(&mut *irt);
+        return dest;
+    }
+    let vname = ir_simd_kind_name(kind);
+    ir_err(&mut *st, &mut *errs, format!("type `{}` has no method `{}()` in codegen", vname, name));
+    return -1;
+}
+
 pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mut Vec<String>, ins: &mut Vec<i32>, ich: &mut Vec<i32>, irt: &mut Vec<i32>, irch: &mut Vec<i32>, iss: &mut Vec<String>, strs: &mut Vec<String>, cnames: &mut Vec<String>, vars: &mut Vec<i32>, vnames: &mut Vec<String>, scopes: &mut Vec<i32>, loops: &mut Vec<i32>, fmeta: &mut Vec<i32>, fch: &mut Vec<i32>, fnames: &mut Vec<String>, fstrs: &mut Vec<String>, groots: &Vec<i32>, gnames: &Vec<String>, mqueue: &mut Vec<i32>, mch: &mut Vec<i32>, mnames: &mut Vec<String>, sname: &Vec<String>, sty: &Vec<i32>, e: i32) -> i32 {
     let callee = ast_a(&p.nodes, e);
     let lst = ast_lst(&p.nodes, e);
@@ -8164,6 +8744,19 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
     if ck == AST_EXPR_FIELD {
         let base = ast_a(&p.nodes, callee);
         let name = program_node_text(p, callee);
+        // v4.8: SIMD vector methods (the receiver type
+        // decides, mirroring Rust `lower_call`).
+        let simd_bt_lc = ir_base_ir_ty(p, info, &mut *st, &mut *errs, &mut *irt, &mut *irch, &mut *iss, &*vars, &*vnames, &*fmeta, &*fch, &*fnames, &*fstrs, groots, gnames, sname, sty, base);
+        if simd_bt_lc >= 0 {
+            let mut simd_inner_lc = simd_bt_lc;
+            if ir_ty_kind(&*irt, simd_bt_lc) == IR_TY_PTR {
+                simd_inner_lc = ir_ty_a(&*irt, simd_bt_lc);
+            }
+            if ir_ty_kind(&*irt, simd_inner_lc) == IR_TY_SIMD {
+                let simd_kind_lc = ir_ty_a(&*irt, simd_inner_lc);
+                return ir_lower_simd_method(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base, simd_kind_lc, &name, lst, llen);
+            }
+        }
         if name == "read_line" || name == "read_bytes" || name == "write_line" || name == "flush" {
             return ir_lower_buf_method(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base, &name, lst, llen);
         }
@@ -8836,6 +9429,12 @@ pub fn ir_lower_call(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
         return -1;
     }
     let name = program_node_text(p, callee);
+    // v4.8: SIMD associated functions (`f32x4::splat` etc.);
+    // -2 means "not a SIMD associated function".
+    let simd_assoc_r = ir_lower_simd_assoc(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, &name, lst, llen);
+    if simd_assoc_r != -2 {
+        return simd_assoc_r;
+    }
     if name == "println!" {
         ir_lower_print(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, lst, llen, 0, 0);
         if st[IR_ST_ERR] == 1 {
@@ -10274,7 +10873,7 @@ pub fn ir_lower_match(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: 
     if sk == IR_TY_ENUM {
         return ir_lower_match_user_enum(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, stemp, sty_ty, scrut, lst, llen, ctx);
     }
-    if sk == IR_TY_STRUCT || sk == IR_TY_TUPLE {
+    if sk == IR_TY_STRUCT || sk == IR_TY_TUPLE || sk == IR_TY_SIMD {
         return ir_lower_match_composite(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, stemp, sty_ty, scrut, lst, llen, ctx);
     }
     if sk != IR_TY_INT && sk != IR_TY_BOOL {

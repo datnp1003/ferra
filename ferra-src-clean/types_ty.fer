@@ -103,6 +103,42 @@ pub const TY_USIZE: i32 = 9;
 pub const TY_F32: i32 = 0;
 pub const TY_F64: i32 = 1;
 
+// v4.8 (docs/design/V4.8.md §1): the builtin SIMD vector
+// types, resolved as `Ty::Named(name, [])` (mirrors
+// `simd_lane_ty` / `simd_of_ty` in `src/typecheck.rs`).
+// These are the single source for lane count / lane type
+// in the checker; -1 / "" means "not a SIMD vector".
+pub fn ty_simd_lanes(name: &str) -> i32 {
+    if name == "f32x4" || name == "i32x4" {
+        return 4;
+    }
+    if name == "f64x2" || name == "i64x2" {
+        return 2;
+    }
+    return -1;
+}
+
+// Lane type name ("f32"/"f64"/"i32"/"i64"), or "".
+pub fn ty_simd_lane_name(name: &str) -> String {
+    if name == "f32x4" {
+        return "f32".to_string();
+    }
+    if name == "f64x2" {
+        return "f64".to_string();
+    }
+    if name == "i32x4" {
+        return "i32".to_string();
+    }
+    if name == "i64x2" {
+        return "i64".to_string();
+    }
+    return String::from("");
+}
+
+pub fn ty_is_simd_name(name: &str) -> bool {
+    return ty_simd_lanes(name) > 0;
+}
+
 // ---------- string table (interning) ----------
 
 // Intern `s` in the shared string table: return the index of an
@@ -764,6 +800,11 @@ pub fn ty_is_copy(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -> 
         if name == "AtomicBool" || name == "AtomicI32" || name == "AtomicUsize" {
             return true;
         }
+        // v4.8: SIMD vectors are `Copy` plain data (two
+        // slots, no ownership — docs/design/V4.8.md §1).
+        if ty_is_simd_name(&name) {
+            return true;
+        }
         return false;
     }
     if k == TY_RANGE {
@@ -919,6 +960,46 @@ pub fn ty_strip_refs(tys: &Vec<i32>, t: i32) -> i32 {
         }
     }
     return cur;
+}
+
+// v4.8: is this resolved type a SIMD vector type?
+// Returns the type name, or "" (mirrors `simd_of_ty`).
+pub fn ty_simd_name(tys: &Vec<i32>, ss: &Vec<String>, t: i32) -> String {
+    if ty_kind(tys, t) != TY_NAMED {
+        return String::from("");
+    }
+    if ty_nargs(tys, t) != 0 {
+        return String::from("");
+    }
+    let name = format!("{}", ss[ty_a(tys, t)]);
+    if ty_is_simd_name(&name) {
+        return name;
+    }
+    return String::from("");
+}
+
+pub fn ty_is_simd(tys: &Vec<i32>, ss: &Vec<String>, t: i32) -> bool {
+    return ty_simd_name(tys, ss, t) != "";
+}
+
+// v4.8: the lane type of a SIMD vector type as a fresh Ty
+// index, or -1 when `t` is not a vector. Appends to the
+// arena (callers own it).
+pub fn ty_simd_lane_ty(tys: &mut Vec<i32>, ss: &Vec<String>, t: i32) -> i32 {
+    let name = ty_simd_name(&*tys, ss, t);
+    if name == "f32x4" {
+        return ty_float(&mut *tys, TY_F32);
+    }
+    if name == "f64x2" {
+        return ty_float(&mut *tys, TY_F64);
+    }
+    if name == "i32x4" {
+        return ty_int(&mut *tys, TY_I32);
+    }
+    if name == "i64x2" {
+        return ty_int(&mut *tys, TY_I64);
+    }
+    return -1;
 }
 
 // ---------- substitution ----------

@@ -136,6 +136,170 @@ pub const IR_TY_UDP_SOCKET: i32 = 28;
 pub const IR_TY_CONDVAR: i32 = 29;
 pub const IR_TY_DYN: i32 = 30;
 pub const IR_TY_FUTURE: i32 = 31;
+// v4.8 (docs/design/V4.8.md §1/§6): a builtin SIMD vector —
+// two consecutive 64-bit slots (16 bytes, lane 0 at the
+// lowest address, i.e. the second slot). Slot `a` holds the
+// SimdKind code (IR_SIMD_KIND_* below), mirroring
+// `IrTy::Simd(SimdKind)` in `src/ir.rs`. `Copy`, never
+// dropped.
+pub const IR_TY_SIMD: i32 = 32;
+
+// ---------- SimdKind codes (mirror `SimdKind`) ----------
+
+pub const IR_SIMD_KIND_F32X4: i32 = 0;
+pub const IR_SIMD_KIND_F64X2: i32 = 1;
+pub const IR_SIMD_KIND_I32X4: i32 = 2;
+pub const IR_SIMD_KIND_I64X2: i32 = 3;
+
+// ---------- SimdOp codes (mirror `SimdOp`, same order) ----------
+
+pub const IR_SIMD_OP_ADD: i32 = 0;
+pub const IR_SIMD_OP_SUB: i32 = 1;
+pub const IR_SIMD_OP_MUL: i32 = 2;
+pub const IR_SIMD_OP_DIV: i32 = 3;
+pub const IR_SIMD_OP_NEG: i32 = 4;
+pub const IR_SIMD_OP_BITAND: i32 = 5;
+pub const IR_SIMD_OP_BITOR: i32 = 6;
+pub const IR_SIMD_OP_BITXOR: i32 = 7;
+pub const IR_SIMD_OP_CMP_EQ: i32 = 8;
+pub const IR_SIMD_OP_CMP_NE: i32 = 9;
+pub const IR_SIMD_OP_CMP_LT: i32 = 10;
+pub const IR_SIMD_OP_CMP_LE: i32 = 11;
+pub const IR_SIMD_OP_CMP_GT: i32 = 12;
+pub const IR_SIMD_OP_CMP_GE: i32 = 13;
+pub const IR_SIMD_OP_SPLAT: i32 = 14;
+pub const IR_SIMD_OP_EXTRACT: i32 = 15;
+pub const IR_SIMD_OP_INSERT: i32 = 16;
+pub const IR_SIMD_OP_REDUCE_ADD: i32 = 17;
+pub const IR_SIMD_OP_ANY: i32 = 18;
+pub const IR_SIMD_OP_ALL: i32 = 19;
+pub const IR_SIMD_OP_SELECT: i32 = 20;
+pub const IR_SIMD_OP_LOAD: i32 = 21;
+pub const IR_SIMD_OP_STORE: i32 = 22;
+
+// The SimdKind code for a builtin vector type name, or -1.
+pub fn ir_simd_kind_from_name(name: &str) -> i32 {
+    if name == "f32x4" {
+        return IR_SIMD_KIND_F32X4;
+    }
+    if name == "f64x2" {
+        return IR_SIMD_KIND_F64X2;
+    }
+    if name == "i32x4" {
+        return IR_SIMD_KIND_I32X4;
+    }
+    if name == "i64x2" {
+        return IR_SIMD_KIND_I64X2;
+    }
+    return -1;
+}
+
+pub fn ir_simd_kind_name(kind: i32) -> String {
+    if kind == IR_SIMD_KIND_F32X4 {
+        return "f32x4".to_string();
+    }
+    if kind == IR_SIMD_KIND_F64X2 {
+        return "f64x2".to_string();
+    }
+    if kind == IR_SIMD_KIND_I32X4 {
+        return "i32x4".to_string();
+    }
+    return "i64x2".to_string();
+}
+
+pub fn ir_simd_lanes(kind: i32) -> i32 {
+    if kind == IR_SIMD_KIND_F32X4 || kind == IR_SIMD_KIND_I32X4 {
+        return 4;
+    }
+    return 2;
+}
+
+// Lane byte width (4 for f32/i32 lanes, 8 for f64/i64).
+pub fn ir_simd_lane_bytes(kind: i32) -> i32 {
+    if kind == IR_SIMD_KIND_F32X4 || kind == IR_SIMD_KIND_I32X4 {
+        return 4;
+    }
+    return 8;
+}
+
+pub fn ir_simd_is_float(kind: i32) -> bool {
+    return kind == IR_SIMD_KIND_F32X4 || kind == IR_SIMD_KIND_F64X2;
+}
+
+// Debug name of a SimdOp code (mirrors Rust `{:?}` on
+// `SimdOp`, used by the IR printer).
+pub fn ir_simd_op_name(op: i32) -> String {
+    if op == IR_SIMD_OP_ADD {
+        return "Add".to_string();
+    }
+    if op == IR_SIMD_OP_SUB {
+        return "Sub".to_string();
+    }
+    if op == IR_SIMD_OP_MUL {
+        return "Mul".to_string();
+    }
+    if op == IR_SIMD_OP_DIV {
+        return "Div".to_string();
+    }
+    if op == IR_SIMD_OP_NEG {
+        return "Neg".to_string();
+    }
+    if op == IR_SIMD_OP_BITAND {
+        return "BitAnd".to_string();
+    }
+    if op == IR_SIMD_OP_BITOR {
+        return "BitOr".to_string();
+    }
+    if op == IR_SIMD_OP_BITXOR {
+        return "BitXor".to_string();
+    }
+    if op == IR_SIMD_OP_CMP_EQ {
+        return "CmpEq".to_string();
+    }
+    if op == IR_SIMD_OP_CMP_NE {
+        return "CmpNe".to_string();
+    }
+    if op == IR_SIMD_OP_CMP_LT {
+        return "CmpLt".to_string();
+    }
+    if op == IR_SIMD_OP_CMP_LE {
+        return "CmpLe".to_string();
+    }
+    if op == IR_SIMD_OP_CMP_GT {
+        return "CmpGt".to_string();
+    }
+    if op == IR_SIMD_OP_CMP_GE {
+        return "CmpGe".to_string();
+    }
+    if op == IR_SIMD_OP_SPLAT {
+        return "Splat".to_string();
+    }
+    if op == IR_SIMD_OP_EXTRACT {
+        return "Extract".to_string();
+    }
+    if op == IR_SIMD_OP_INSERT {
+        return "Insert".to_string();
+    }
+    if op == IR_SIMD_OP_REDUCE_ADD {
+        return "ReduceAdd".to_string();
+    }
+    if op == IR_SIMD_OP_ANY {
+        return "Any".to_string();
+    }
+    if op == IR_SIMD_OP_ALL {
+        return "All".to_string();
+    }
+    if op == IR_SIMD_OP_SELECT {
+        return "Select".to_string();
+    }
+    if op == IR_SIMD_OP_LOAD {
+        return "Load".to_string();
+    }
+    if op == IR_SIMD_OP_STORE {
+        return "Store".to_string();
+    }
+    return format!("?simdop{}", op);
+}
 
 // ---------- IrBinOp codes ----------
 
@@ -361,6 +525,22 @@ pub const IR_ASM: i32 = 49;
 // and `dest` is -1 for a `()` return.
 pub const IR_VTABLEADDR: i32 = 50;
 pub const IR_DYNCALL: i32 = 51;
+// v4.8: one SIMD operation (docs/design/V4.8.md §6),
+// mirroring `IrInstr::Simd { dest, op, kind, a, b, c }`.
+// Row layout: a = SimdOp code, b = SimdKind code,
+// c = operand a temp, d = operand b temp, lst = operand c
+// temp (a plain temp here, not a child-list start),
+// llen = 0. Operand meaning by op: binary/cmp_*: dest
+// (2 slots) = a op b; Neg: dest = -a; Splat: dest =
+// broadcast scalar a; Extract: dest (scalar) = lane b of
+// a; Insert: dest = a with lane b replaced by scalar c;
+// ReduceAdd/Any/All: dest (scalar) from a; Select: dest =
+// a ? b : c; Load: dest = lanes gathered from data
+// pointer a at element offset b; Store: lanes of a
+// scattered to data pointer b at element offset c (dest
+// unused, 0). Unused operands are 0. Bounds for
+// extract/insert/load/store are checked in lowering.
+pub const IR_SIMD: i32 = 52;
 
 // ---------- IrFn meta ----------
 //
@@ -506,6 +686,11 @@ pub fn ir_ty_udp_socket(irt: &mut Vec<i32>) -> i32 {
 // all slots -1.
 pub fn ir_ty_condvar(irt: &mut Vec<i32>) -> i32 {
     return ir_ty_new(&mut *irt, IR_TY_CONDVAR, -1, -1, -1, -1);
+}
+
+// v4.8: a SIMD vector type — slot `a` is the SimdKind code.
+pub fn ir_ty_simd(irt: &mut Vec<i32>, kind: i32) -> i32 {
+    return ir_ty_new(&mut *irt, IR_TY_SIMD, kind, -1, -1, -1);
 }
 
 // v4.0: `dyn Trait` — the trait name is interned in `iss`
@@ -685,6 +870,10 @@ pub fn ir_ty_byte_size(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> i32 {
     if k == IR_TY_UNIT {
         return 0;
     }
+    // v4.8: a SIMD vector is 16 bytes.
+    if k == IR_TY_SIMD {
+        return 16;
+    }
     if k == IR_TY_ARRAY {
         let elem = ir_ty_a(irt, t);
         let n = ir_ty_b(irt, t);
@@ -708,6 +897,10 @@ pub fn ir_ty_byte_size(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> i32 {
 // structs and tuples flatten; enums are a single heap pointer.
 pub fn ir_ty_slot_count(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> i32 {
     let k = ir_ty_kind(irt, t);
+    // v4.8: a SIMD vector is two slots (16 bytes).
+    if k == IR_TY_SIMD {
+        return 2;
+    }
     if k == IR_TY_ARRAY {
         let elem = ir_ty_a(irt, t);
         let n = ir_ty_b(irt, t);
@@ -835,6 +1028,11 @@ pub fn ir_ty_eq(irt: &Vec<i32>, irch: &Vec<i32>, a: i32, b: i32) -> bool {
     }
     if ka == IR_TY_PTR || ka == IR_TY_BOX || ka == IR_TY_VEC || ka == IR_TY_MAP || ka == IR_TY_SLICE || ka == IR_TY_OPTION || ka == IR_TY_MUTEX || ka == IR_TY_GUARD || ka == IR_TY_HANDLE || ka == IR_TY_SENDER || ka == IR_TY_RECEIVER || ka == IR_TY_FUTURE {
         return ir_ty_eq(irt, irch, ir_ty_a(irt, a), ir_ty_a(irt, b));
+    }
+    // v4.8: two SIMD types are equal when their kind codes
+    // (slot `a`) match.
+    if ka == IR_TY_SIMD {
+        return ir_ty_a(irt, a) == ir_ty_a(irt, b);
     }
     // v4.0: two `dyn Trait` types are equal when they name
     // the same trait (slot `a` is the interned trait name,
@@ -1024,6 +1222,14 @@ pub fn ir_ty_to_string(irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, t: i3
     // v4.0: `Condvar`, `dyn Trait`, `Future<T>`.
     if k == IR_TY_CONDVAR {
         return "Condvar".to_string();
+    }
+    // v4.8: SIMD vector mangle is its type name.
+    if k == IR_TY_SIMD {
+        return ir_simd_kind_name(ir_ty_a(irt, t));
+    }
+    // v4.8: SIMD vector type name.
+    if k == IR_TY_SIMD {
+        return ir_simd_kind_name(ir_ty_a(irt, t));
     }
     if k == IR_TY_DYN {
         let nm = ir_ty_name(irt, iss, t);
@@ -1700,6 +1906,13 @@ pub fn ir_instr_to_string(ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<Strin
         // table; `b` is the operand count (Rust prints the
         // template and options, which are not in scope here).
         return format!("asm! str{} ({} operands)", a, b);
+    }
+    // v4.8: SIMD (Rust `IrInstr::Simd` Display).
+    if kind == IR_SIMD {
+        let op_s = ir_simd_op_name(a);
+        let kind_s = ir_simd_kind_name(b);
+        let cc = ir_ins_lst(ins, i);
+        return format!("t{} = simd {} {} t{} t{} t{}", dest, op_s, kind_s, c, d, cc);
     }
     if kind == IR_PRINT {
         let mut fd = "stdout".to_string();

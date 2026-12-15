@@ -1,4 +1,6 @@
-# Ferra Language Specification — v4.7.0
+# Ferra Language Specification — v4.9.0
+> v4.9.0 (2026-12-15, not yet released): compiler optimisation — no language changes. One IR optimiser mirrored in both compilers (`src/opt.rs`, `ferra-src-clean/ir_opt.fer`): constant folding/propagation, copy propagation, algebraic simplification, dead-code/unreachable elimination, jump threading; IR inlining of small functions; bounds-check elimination only under proof; LICM + copy-back elimination (stack-slot traffic); loop rotation + panic-block layout; PGO designed and explicitly deferred, as are a full register allocator and codegen peepholes. Also fixes the Rust multi-slot deref load/store truncation. Data-layout guidance in §4.4. See docs/design/V4.9.md and docs/self-hosting/PORT-V4.9.md.
+> v4.8.0 (2026-12-15, not yet released): explicit SIMD vector types `f32x4` / `f64x2` / `i32x4` / `i64x2` (§4.3) — 128-bit SSE2 baseline on x86-64, lane-wise operators, `cmp_*` mask methods with `any`/`all`/`select`, `splat`/`new`/`extract`/`insert`/`reduce_add`, bounds-checked `load`/`store`; AVX2, NEON (compile error on macos-aarch64) and auto-vectorization deferred. Implemented in both compilers (stage 1 Rust, stage 2 Ferra-written compiler port, re-bootstrapped byte-identical; the Ferra-written compiler is direct-ELF only, so `--emit-asm` and the macOS ARM64 error are Rust-compiler surfaces). See docs/design/V4.8.md and docs/self-hosting/PORT-V4.8.md.
 > v4.7.0 (2026-12-11, not yet released): language fixes — Vec-field push persists (DOGFOOD 15), branch-move regression fixture (DOGFOOD 1, fixed v1.1), struct `Option`/`Result` payloads — plus stdlib: `std::path`, float math (methods + `std::math`), `HashMap::values()`, `Vec::sort()`, `std::io` fd APIs + buffered reader/writer, full `std::process` (spawn/wait/spawn_pipe/id/exit, Linux only), iterator adapters `map`/`filter`/`fold` via bare fn names (no closures, no `collect()`). See §8, docs/design/V4.7.md, docs/self-hosting/PORT-V4.7.md, docs/releases/RELEASE-v4.7.0.md.
 > Name confirmed on 2026-12-08: **Ferra** (from *ferrum* = iron, evoking Rust without colliding). Rejected alternative: ByteLang (BL).
 > Goal: a compiler that compiles **straight to x86-64 machine code, as a Linux ELF executable**, and is **memory-safe like Rust** — no GC, no null, no use-after-free, no data race in safe code.
@@ -100,6 +102,7 @@ enum Shape {
 |---|---|
 | Integers | `i8 i16 i32 i64`, `u8 u16 u32 u64`, `isize usize` |
 | Floats | `f32 f64` |
+| SIMD vectors | `f32x4 f64x2 i32x4 i64x2` (v4.8, §4.3) |
 | Other | `bool`, `char`, `()` (unit) |
 | Strings | `str` (borrowed, `&str`), `String` (owned, heap) |
 | Collections | `[T; N]` (array, stack), `[T]` (slice, `&[T]`), `Vec<T>` (heap, std) |
@@ -113,7 +116,7 @@ enum Shape {
 - Type inference: `let x = 5;` => `i32` by default, `let y = 5u64;` when needed.
 - No `null` / `nil`. A value that may be absent is `Option<T>`.
 - No implicit conversion between integers and floats. Explicit conversion with `as`.
-- `Copy` types: integers, floats, `bool`, `char`, `&T`, `*const T` / `*mut T` (v3.1.0). Assignment copies, it does not move.
+- `Copy` types: integers, floats, `bool`, `char`, `&T`, `*const T` / `*mut T` (v3.1.0), SIMD vectors (v4.8, §4.3). Assignment copies, it does not move.
 - Every other type is `Move` by default.
 
 ### 4.2. Raw pointers (`*const T`, `*mut T`) — v3.1.0
@@ -171,6 +174,91 @@ enum Shape {
 - Printing: `println!`, `eprintln!`, `format!`, `panic!` and `.to_string()` on floats print the shortest decimal that parses back to the same f64, so `3.14159` prints as `3.14159` and `0.1` as `0.1`. Fixed notation is used for exponents from -4 to 16, scientific notation otherwise (`0.00001` prints as `1e-5`, `100000000000000000.0` as `1e+17`). `NaN` prints as `NaN`, infinities as `inf` / `-inf`, and `-0.0` as `-0`.
 - Known limitation: the printer is a Ferra prelude function (`__ferra_f64_to_string`, injected into every program), not Grisu/Ryu — values that genuinely need all 17 significant digits can be off by a few units in the last 1-2 digits (a few ulps; e.g. `123456789.0 * 987654321.0` prints `1.2193263111263524e+17` instead of `...3527e+17`) and may not parse back to the same f64. Values with a shorter decimal representation print exactly.
 - Floats work in `Vec<f64>` / `Vec<f32>`, `[f64; N]`, `&[f64]`, `HashMap<String, f64>`, `Option<f64>` / `Result<f64, E>`, struct/tuple/enum fields, and generic functions. `Box<f64>` is not supported yet.
+
+### 4.3. SIMD vectors (`f32x4`, `f64x2`, `i32x4`, `i64x2`) — v4.8
+
+Explicit 128-bit SIMD vector types (design: docs/design/V4.8.md).
+`f32x4` is 4 lanes of `f32`, `f64x2` is 2 lanes of `f64`, `i32x4`
+is 4 lanes of `i32`, `i64x2` is 2 lanes of `i64`. A vector is a
+16-byte `Copy` value (two stack slots, lane 0 first), `Send` and
+`Sync`. Vectors may be locals, parameters, return values, and
+struct/tuple fields. They may **not** be elements of `Vec<T>`,
+`Box<T>`, `Option<T>`, `Result<T, E>`, `HashMap`, `Mutex<T>`,
+channels, arrays, or raw pointers, and may not cross a thread
+boundary — those containers are single-slot, and the compiler
+rejects a vector there with a clear error. User `impl` blocks on
+vector types are not supported; write free functions. Printing a
+vector with `{}` is an error; print its lanes via `extract`.
+
+- **Operators** (both operands the same vector type; no scalar
+  broadcast — use `splat`): `+ - * /` lane-wise, unary `-v`,
+  bitwise `& | ^` lane-wise (mask algebra for float vectors),
+  and compound assignment `+= -= *= /=`. Float arithmetic is
+  IEEE (`x / 0.0` lanes are ±inf/NaN, no panic). Integer
+  arithmetic wraps per lane; a zero integer divisor lane panics
+  (`attempt to divide by zero`, exit 101) like scalar `/`, and
+  `MIN / -1` wraps. `%`, `<<`, `>>`, `&&`, `||`, `!v` are compile
+  errors. `== != < <= > >=` on vectors are compile errors — use
+  the comparison methods.
+- **Comparisons** return a mask vector of the same type (all-ones
+  lane where the comparison holds, all-zero otherwise; float
+  NaN lanes compare false except `cmp_ne`):
+  `v.cmp_eq(w)`, `v.cmp_ne(w)`, `v.cmp_lt(w)`, `v.cmp_le(w)`,
+  `v.cmp_gt(w)`, `v.cmp_ge(w)`. `mask.any() -> bool` (some lane
+  set), `mask.all() -> bool` (every lane set), and
+  `mask.select(a, b)` (lane-wise `mask ? a : b`).
+- **Construction and lanes**: `f32x4::splat(x: f32)`,
+  `f32x4::new(a, b, c, d)` (lane 0 first; arity follows the lane
+  count), `v.extract(i) -> lane`, `v.insert(i, x) -> vector`
+  (returns a new vector; `v` is unchanged), `v.reduce_add() ->
+  lane`. `extract`/`insert` take a runtime index and panic
+  (`index out of bounds`, exit 101) when it is out of range.
+  Lane types are exact (`f32x4` lanes are `f32`, etc.); an `f32`
+  lane is stored at true single precision inside the vector and
+  widened back on `extract`. Float `reduce_add` association is
+  not lane order (a shuffle tree), so rounding may differ from a
+  scalar left-to-right sum.
+- **Load/store**: `f32x4::load(data: &[f32], offset: i32)` and
+  `v.store(data: &mut [f32], offset: i32)`; `&Vec<lane>` /
+  `&mut Vec<lane>` are also accepted. `offset` is an element
+  offset, bounds-checked like indexing (panic unless
+  `0 <= offset` and `offset + lanes <= data.len()`). Ferra
+  slice/Vec elements occupy one 8-byte slot each, so load/store
+  gather/scatter lanes from their slots (converting between the
+  slot representation and the packed lane); the arithmetic
+  between them is fully vectorized.
+- **Targets**: x86-64 only (SSE2, part of the x86-64 baseline —
+  Linux, Windows, macOS Intel, freestanding, FerOS; both the
+  direct emitter and `--emit-asm`). On `macos-aarch64` a program
+  using vectors is a compile error (NEON is deferred). There is
+  no auto-vectorization and no 256-bit AVX2 type in v4.8.
+
+### 4.4. Data layout guidance — v4.9
+
+No language change; this records the layout the optimiser
+(v4.9, docs/design/V4.9.md §9) works with, so hot code can
+be written to match it:
+
+- Every value occupies 8-byte slots. Structs/tuples flatten
+  fields into consecutive slots in declaration order;
+  `Vec<T>` elements are one 8-byte slot each regardless of
+  `T` (an `f32` element is stored widened, an `i32`
+  sign-extended). There is no packed-element buffer yet, so
+  SIMD `load`/`store` (§4.3) gather/scatter lanes from
+  slots.
+- **AoS vs SoA**: multi-slot elements in a `Vec` are not
+  directly supported; the idiomatic layout is
+  struct-of-arrays — one `Vec<f32>` per field — which is
+  also the layout SIMD `load` wants (one vector per field,
+  no shuffles).
+- Iterate with a length guard the optimiser can prove,
+  e.g. `while j < a.len()` for indexing and
+  `while j + 4 <= a.len()` for `f32x4::load`, so bounds
+  checks are eliminated under proof (never weakened).
+- Keep accumulators in locals, not struct fields, and put
+  hot struct fields first (field order is layout order).
+  References to a struct field are not supported — pass the
+  struct or the field value.
 
 ## 5. Ownership & Borrowing — the Heart of the Language
 

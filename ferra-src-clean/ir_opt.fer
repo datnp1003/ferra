@@ -1,34 +1,39 @@
 // ir/opt.fer  (STRUCTURE.md §1.2, §1.4, §5 step B6)
 //
-// The IR optimiser: one pass, `IrProgram -> IrProgram`, run
-// between lowering and codegen. v1.0 scope is exactly the Rust
-// behaviour: constant folding of integer literals
-// (`1 + 2 * 3` folds to `7`); division/modulo by zero is never
-// folded, so the runtime panic still fires. Dead-code
-// elimination and register allocation are explicitly *not* in
-// v1.0 and are not added here.
+// The IR optimiser: `IrProgram -> IrProgram`, run between
+// lowering and codegen. v4.9 (docs/design/V4.9.md) replaces
+// the v1.0 constant-folding-only pass with the full staged
+// optimiser, mirroring `src/opt.rs` in the Rust compiler
+// exactly: per function, iterated to a fixed point —
+// constant folding/propagation, copy propagation, algebraic
+// simplification, dead-code elimination, unreachable-block
+// elimination, jump threading and fallthrough removal
+// (stage 1; later stages add inlining, bounds-check
+// elimination, copy-back elimination, LICM and branch
+// layout in both compilers together).
 //
-// METHOD: per function, track which temps hold a known
-// constant (`known_val` / `known_flag`, indexed by temp).
-// A `Bin` whose two operands are both known folds to a
-// `Const` — except `Div`/`Mod` by zero (left unfolded, and
-// the destination is marked unknown, so a later use still
-// computes the division at runtime and panics with exit
-// 101). A `Un` (`Neg` / `NotBool` / `NotInt`) on a known
-// constant folds the same way. A `Copy` propagates a known
-// constant. Any other definition of a temp marks it unknown.
-// The pass rewrites instruction rows in place (via
-// `ir_ins_set`) on a local copy of the arenas and assembles
-// a fresh `IrProgram`; it never mutates the input program's
-// fields (BUG-4: no `Vec::push` on a struct's `Vec` field).
+// METHOD: the pass rebuilds the `ins` arena function by
+// function (each function's rows are copied out, optimised
+// as a local `Vec<i32>` of stride-8 rows, and appended to a
+// fresh arena; `fn_meta` ins_start/ins_len are updated).
+// Call arguments / enum payloads / asm operands live in the
+// shared `ich` child list and are rewritten in place there;
+// orphaned `ich` entries from removed rows are harmless.
+// It never mutates the input program's fields (BUG-4: no
+// `Vec::push` on a struct's `Vec` field).
+//
+// CORRECTNESS (V4.9.md §2): temps are mutable slots, not
+// SSA. A fact about a temp (known constant, copy source) is
+// keyed by an epoch that increments at every label and at
+// every barrier instruction (call, store, asm, volatile,
+// drop — a drop zeroes its slot — VecPush, SIMD store), so
+// no fact crosses a merge point or a possible write through
+// a pointer. Multi-slot values occupy consecutive temps; a
+// SIMD instruction defines/uses both slots of its vector
+// operands. Side-effecting instructions are never removed.
 
 mod ir_ir;
 
-// Fold one binary operation on two known constants.
-// Returns (folded, value): `folded == 0` means "do not fold"
-// (division/modulo by zero — the runtime panic must still
-// fire; also `StrEq`/`StrNe`, which never have known
-// integer operands).
 pub fn ir_opt_const_binop(op: i32, l: i32, r: i32) -> i32 {
     if op == IR_BIN_ADD {
         return l + r;
@@ -146,7 +151,3028 @@ pub fn ir_opt_copy_str(v: &Vec<String>) -> Vec<String> {
     return out;
 }
 
-// The optimisation pass: constant folding, as above.
+// ---------- row helpers ----------
+
+pub fn opt_row_count(rows: &Vec<i32>) -> i32 {
+    return rows.len() / IR_INS_STRIDE;
+}
+
+pub fn opt_push_row(out: &mut Vec<i32>, rows: &Vec<i32>, i: i32) {
+    let base = i * IR_INS_STRIDE;
+    let mut k = 0;
+    while k < IR_INS_STRIDE {
+        out.push(rows[base + k]);
+        k += 1;
+    }
+}
+
+pub fn opt_contains(v: &Vec<i32>, x: i32) -> bool {
+    let mut i = 0;
+    while i < v.len() {
+        if v[i] == x {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn opt_zeros(n: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        out.push(0);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn opt_fingerprint(rows: &Vec<i32>) -> i64 {
+    let mut h: i64 = 146959;
+    let mut i = 0;
+    while i < rows.len() {
+        h = h * 1000003 + rows[i] as i64;
+        i += 1;
+    }
+    return h;
+}
+
+// ---------- instruction classification ----------
+// Mirrors `defs` / `uses` / `is_barrier` / `is_pure` in
+// src/opt.rs. Row layout per kind is documented in ir_ir.fer.
+
+pub fn opt_defs(rows: &Vec<i32>, i: i32, out: &mut Vec<i32>) {
+    let kind = ir_ins_kind(rows, i);
+    let dest = ir_ins_dest(rows, i);
+    if kind == IR_DROP {
+        // A drop zeroes its slot (temp in slot b).
+        out.push(ir_ins_b(rows, i));
+        return;
+    }
+    if kind == IR_VECPUSH {
+        // VecPush rewrites the Vec temp (slot a).
+        out.push(ir_ins_a(rows, i));
+        return;
+    }
+    if kind == IR_SIMD {
+        let op = ir_ins_a(rows, i);
+        if op == IR_SIMD_OP_STORE {
+            return;
+        }
+        out.push(dest);
+        if op != IR_SIMD_OP_EXTRACT && op != IR_SIMD_OP_REDUCE_ADD && op != IR_SIMD_OP_ANY && op != IR_SIMD_OP_ALL {
+            out.push(dest + 1);
+        }
+        return;
+    }
+    if kind == IR_STORE || kind == IR_STOREOFF || kind == IR_STORESIZED || kind == IR_VOLATILESTORE || kind == IR_PRINT || kind == IR_PRINTLIT || kind == IR_PRINTNEWLINE || kind == IR_JUMP || kind == IR_JUMPIF || kind == IR_JUMPIFNOT || kind == IR_LABEL || kind == IR_RETURN || kind == IR_EXIT || kind == IR_ASM {
+        return;
+    }
+    // Everything else defines dest (Call/DynCall dest is -1
+    // for a unit return).
+    if dest >= 0 {
+        out.push(dest);
+    }
+}
+
+pub fn opt_uses(rows: &Vec<i32>, ich: &Vec<i32>, i: i32, out: &mut Vec<i32>) {
+    let kind = ir_ins_kind(rows, i);
+    let a = ir_ins_a(rows, i);
+    let b = ir_ins_b(rows, i);
+    let c = ir_ins_c(rows, i);
+    let d = ir_ins_d(rows, i);
+    let lst = ir_ins_lst(rows, i);
+    let llen = ir_ins_llen(rows, i);
+    if kind == IR_COPY || kind == IR_STRFROM || kind == IR_BOXNEW || kind == IR_STRLEN || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD || kind == IR_ADDROF || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT {
+        out.push(a);
+        return;
+    }
+    if kind == IR_UN {
+        out.push(b);
+        return;
+    }
+    if kind == IR_BIN {
+        out.push(b);
+        out.push(c);
+        return;
+    }
+    if kind == IR_LOAD || kind == IR_LOADSIZED || kind == IR_VOLATILELOAD {
+        out.push(a);
+        return;
+    }
+    if kind == IR_STORE || kind == IR_STORESIZED || kind == IR_VOLATILESTORE {
+        out.push(a);
+        out.push(b);
+        return;
+    }
+    if kind == IR_LOADOFF {
+        out.push(a);
+        return;
+    }
+    if kind == IR_STOREOFF {
+        out.push(a);
+        out.push(c);
+        return;
+    }
+    if kind == IR_INDEXADDR || kind == IR_VECINDEXADDR || kind == IR_SLICEINDEXADDR || kind == IR_STRINDEX {
+        out.push(a);
+        out.push(b);
+        return;
+    }
+    if kind == IR_VECPUSH {
+        out.push(a);
+        out.push(b);
+        return;
+    }
+    if kind == IR_SLICENEW || kind == IR_SLICEOFARRAY {
+        out.push(a);
+        out.push(b);
+        out.push(c);
+        out.push(d);
+        return;
+    }
+    if kind == IR_ENUMNEW {
+        out.push(b);
+        return;
+    }
+    if kind == IR_ENUMNEWMULTI || kind == IR_CALL {
+        let mut k = 0;
+        while k < llen {
+            out.push(ich[lst + k]);
+            k += 1;
+        }
+        return;
+    }
+    if kind == IR_DYNCALL {
+        out.push(a);
+        let mut k = 0;
+        while k < llen {
+            out.push(ich[lst + k]);
+            k += 1;
+        }
+        return;
+    }
+    if kind == IR_DROP || kind == IR_PRINT {
+        out.push(b);
+        return;
+    }
+    if kind == IR_JUMPIF || kind == IR_JUMPIFNOT {
+        out.push(b);
+        return;
+    }
+    if kind == IR_RETURN {
+        if a >= 0 {
+            out.push(a);
+        }
+        return;
+    }
+    if kind == IR_ASM {
+        // Operand quads (kind, reg, temp, const) in ich;
+        // kind 3 is const (AST_ASM_CONST), no temp.
+        let mut k = 0;
+        while k < b {
+            let okind = ich[lst + k * 4];
+            if okind != 3 {
+                out.push(ich[lst + k * 4 + 2]);
+            }
+            k += 1;
+        }
+        return;
+    }
+    if kind == IR_SIMD {
+        // a = op, b = kind, c = operand a, d = operand b,
+        // lst = operand c. Vector operands read both slots;
+        // unused operands are 0 and must not count.
+        let op = a;
+        if op == IR_SIMD_OP_SPLAT {
+            out.push(c);
+            return;
+        }
+        if op == IR_SIMD_OP_LOAD {
+            out.push(c);
+            out.push(d);
+            return;
+        }
+        // All remaining ops read vector operand a.
+        out.push(c);
+        out.push(c + 1);
+        if op == IR_SIMD_OP_NEG || op == IR_SIMD_OP_REDUCE_ADD || op == IR_SIMD_OP_ANY || op == IR_SIMD_OP_ALL {
+            return;
+        }
+        if op == IR_SIMD_OP_EXTRACT {
+            out.push(d);
+            return;
+        }
+        if op == IR_SIMD_OP_INSERT {
+            out.push(d);
+            out.push(lst);
+            return;
+        }
+        if op == IR_SIMD_OP_STORE {
+            out.push(d);
+            out.push(lst);
+            return;
+        }
+        // Binary/cmp/select: vector operand b (and c).
+        out.push(d);
+        out.push(d + 1);
+        if op == IR_SIMD_OP_SELECT {
+            out.push(lst);
+            out.push(lst + 1);
+        }
+        return;
+    }
+    // CONST/FLOATCONST/STRCONST/FNADDR/VTABLEADDR/VECNEW/
+    // PRINTLIT/PRINTNEWLINE/JUMP/LABEL/EXIT: no temp uses.
+}
+
+pub fn opt_is_barrier(rows: &Vec<i32>, i: i32) -> bool {
+    let kind = ir_ins_kind(rows, i);
+    if kind == IR_CALL || kind == IR_DYNCALL || kind == IR_STORE || kind == IR_STOREOFF || kind == IR_STORESIZED || kind == IR_VOLATILESTORE || kind == IR_VOLATILELOAD || kind == IR_ASM || kind == IR_DROP || kind == IR_VECPUSH {
+        return true;
+    }
+    if kind == IR_SIMD && ir_ins_a(rows, i) == IR_SIMD_OP_STORE {
+        return true;
+    }
+    return false;
+}
+
+pub fn opt_is_pure(rows: &Vec<i32>, i: i32) -> bool {
+    let kind = ir_ins_kind(rows, i);
+    if kind == IR_BIN {
+        let op = ir_ins_a(rows, i);
+        // Integer div/mod can panic (divisor zero).
+        return op != IR_BIN_DIV && op != IR_BIN_MOD;
+    }
+    if kind == IR_SIMD {
+        let op = ir_ins_a(rows, i);
+        let skind = ir_ins_b(rows, i);
+        if op == IR_SIMD_OP_STORE {
+            return false;
+        }
+        // Integer divide can panic; float kinds are 0/1.
+        if op == IR_SIMD_OP_DIV && skind >= 2 {
+            return false;
+        }
+        return true;
+    }
+    if kind == IR_CONST || kind == IR_FLOATCONST || kind == IR_STRCONST || kind == IR_COPY || kind == IR_UN || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT || kind == IR_LOAD || kind == IR_LOADOFF || kind == IR_LOADSIZED || kind == IR_ADDROF || kind == IR_FNADDR || kind == IR_VTABLEADDR || kind == IR_STRLEN || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD {
+        return true;
+    }
+    return false;
+}
+
+// ---------- stage 1: local simplify ----------
+
+// Resolve a temp through the copy map (chain-capped).
+pub fn opt_resolve(
+    t: i32,
+    copy_src: &Vec<i32>,
+    copy_epoch: &Vec<i32>,
+    copy_ver: &Vec<i32>,
+    def_ver: &Vec<i32>,
+    epoch: i32,
+) -> i32 {
+    let mut cur = t;
+    let mut hops = 0;
+    while hops < 16 {
+        if cur < 0 || cur >= copy_src.len() {
+            return cur;
+        }
+        let src = copy_src[cur];
+        if src < 0 || src == cur || copy_epoch[cur] != epoch {
+            return cur;
+        }
+        if src >= def_ver.len() || def_ver[src] != copy_ver[cur] {
+            return cur;
+        }
+        cur = src;
+        hops += 1;
+    }
+    return cur;
+}
+
+pub fn opt_known(
+    t: i32,
+    known_val: &Vec<i32>,
+    known_epoch: &Vec<i32>,
+    epoch: i32,
+) -> (bool, i32) {
+    if t < 0 || t >= known_val.len() {
+        return (false, 0);
+    }
+    if known_epoch[t] != epoch {
+        return (false, 0);
+    }
+    return (true, known_val[t]);
+}
+
+// Basic-block-local constant/copy propagation, folding, and
+// algebraic simplification (mirrors local_simplify in
+// src/opt.rs). Streams rows into a fresh Vec; ich entries
+// (call args, enum payloads, asm in-operands) are rewritten
+// in place.
+pub fn opt_local_simplify(rows: &Vec<i32>, ich: &mut Vec<i32>, ntemps: i32) -> Vec<i32> {
+    let n = ntemps;
+    let mut known_val: Vec<i32> = opt_zeros(n);
+    let mut known_epoch: Vec<i32> = opt_zeros(n);
+    let mut copy_src: Vec<i32> = Vec::new();
+    let mut z = 0;
+    while z < n {
+        copy_src.push(-1);
+        z += 1;
+    }
+    let mut copy_epoch: Vec<i32> = opt_zeros(n);
+    let mut copy_ver: Vec<i32> = opt_zeros(n);
+    let mut def_ver: Vec<i32> = opt_zeros(n);
+    let mut epoch = 1;
+    let mut out: Vec<i32> = Vec::new();
+    let count = opt_row_count(rows);
+    let mut i = 0;
+    while i < count {
+        let kind = ir_ins_kind(rows, i);
+        let dest = ir_ins_dest(rows, i);
+        let mut a = ir_ins_a(rows, i);
+        let mut b = ir_ins_b(rows, i);
+        let mut c = ir_ins_c(rows, i);
+        let mut d = ir_ins_d(rows, i);
+        let lst = ir_ins_lst(rows, i);
+        let llen = ir_ins_llen(rows, i);
+        if kind == IR_LABEL {
+            epoch += 1;
+            ir_ins_push(&mut out, kind, dest, a, b, c, d, lst, llen);
+            i += 1;
+            continue;
+        }
+        // Copy-propagate read operands. AddrOf's source,
+        // Drop's source, VecPush's Vec temp, IndexAddr's and
+        // SliceOfArray's array base, and SIMD vector operands
+        // are never rewritten (slot identity matters).
+        if kind == IR_COPY || kind == IR_STRFROM || kind == IR_BOXNEW || kind == IR_STRLEN || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT || kind == IR_LOAD || kind == IR_LOADSIZED || kind == IR_VOLATILELOAD || kind == IR_LOADOFF {
+            a = opt_resolve(a, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+        } else if kind == IR_UN || kind == IR_PRINT || kind == IR_JUMPIF || kind == IR_JUMPIFNOT || kind == IR_ENUMNEW {
+            b = opt_resolve(b, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+        } else if kind == IR_BIN {
+            b = opt_resolve(b, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            c = opt_resolve(c, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+        } else if kind == IR_STORE || kind == IR_STORESIZED || kind == IR_VOLATILESTORE || kind == IR_VECINDEXADDR || kind == IR_SLICEINDEXADDR || kind == IR_STRINDEX {
+            a = opt_resolve(a, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            b = opt_resolve(b, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+        } else if kind == IR_STOREOFF {
+            a = opt_resolve(a, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            c = opt_resolve(c, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+        } else if kind == IR_INDEXADDR {
+            b = opt_resolve(b, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+        } else if kind == IR_VECPUSH {
+            b = opt_resolve(b, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+        } else if kind == IR_SLICENEW {
+            a = opt_resolve(a, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            b = opt_resolve(b, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            c = opt_resolve(c, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            d = opt_resolve(d, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+        } else if kind == IR_SLICEOFARRAY {
+            b = opt_resolve(b, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            c = opt_resolve(c, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            d = opt_resolve(d, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+        } else if kind == IR_RETURN {
+            if a >= 0 {
+                a = opt_resolve(a, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            }
+        } else if kind == IR_DYNCALL {
+            a = opt_resolve(a, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            let mut k = 0;
+            while k < llen {
+                ich[lst + k] = opt_resolve(
+                    ich[lst + k],
+                    &copy_src,
+                    &copy_epoch,
+                    &copy_ver,
+                    &def_ver,
+                    epoch,
+                );
+                k += 1;
+            }
+        } else if kind == IR_CALL || kind == IR_ENUMNEWMULTI {
+            let mut k = 0;
+            while k < llen {
+                ich[lst + k] = opt_resolve(
+                    ich[lst + k],
+                    &copy_src,
+                    &copy_epoch,
+                    &copy_ver,
+                    &def_ver,
+                    epoch,
+                );
+                k += 1;
+            }
+        } else if kind == IR_ASM {
+            let mut k = 0;
+            while k < b {
+                if ich[lst + k * 4] == 0 {
+                    ich[lst + k * 4 + 2] = opt_resolve(
+                        ich[lst + k * 4 + 2],
+                        &copy_src,
+                        &copy_epoch,
+                        &copy_ver,
+                        &def_ver,
+                        epoch,
+                    );
+                }
+                k += 1;
+            }
+        } else if kind == IR_SIMD {
+            // Only scalar operands (see src/opt.rs map_uses).
+            // lst holds operand c for insert/store; rewriting
+            // it needs a mutable lst, handled below via c2.
+            if a == IR_SIMD_OP_SPLAT {
+                c = opt_resolve(c, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            } else if a == IR_SIMD_OP_EXTRACT {
+                d = opt_resolve(d, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            } else if a == IR_SIMD_OP_INSERT {
+                d = opt_resolve(d, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            } else if a == IR_SIMD_OP_LOAD {
+                c = opt_resolve(c, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+                d = opt_resolve(d, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            } else if a == IR_SIMD_OP_STORE {
+                d = opt_resolve(d, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+            }
+        }
+        let mut lst2 = lst;
+        if kind == IR_SIMD && (a == IR_SIMD_OP_INSERT || a == IR_SIMD_OP_STORE) {
+            lst2 = opt_resolve(lst, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
+        }
+        // Fold / simplify. repl: 0 none, 1 remove,
+        // 2 const(dest, repl_val), 3 copy(dest, repl_val),
+        // 4 jump(repl_val).
+        let mut repl = 0;
+        let mut repl_val = 0;
+        if kind == IR_COPY {
+            if dest == a {
+                repl = 1;
+            } else {
+                let kv = opt_known(a, &known_val, &known_epoch, epoch);
+                if kv.0 {
+                    repl = 2;
+                    repl_val = kv.1;
+                }
+            }
+        } else if kind == IR_BIN {
+            let op = a;
+            let lv = opt_known(b, &known_val, &known_epoch, epoch);
+            let rv = opt_known(c, &known_val, &known_epoch, epoch);
+            let has_l = lv.0;
+            let has_r = rv.0;
+            if has_l && has_r && ir_opt_binop_foldable(op, rv.1) {
+                // Shift counts outside 0..64 do not fold.
+                if (op == IR_BIN_SHL || op == IR_BIN_SHR) && (rv.1 < 0 || rv.1 >= 64) {
+                    repl = 0;
+                } else {
+                    repl = 2;
+                    repl_val = ir_opt_const_binop(op, lv.1, rv.1);
+                }
+            }
+            if repl == 0 && op < IR_BIN_FADD && op != IR_BIN_STREQ && op != IR_BIN_STRNE && op != IR_BIN_STRCMP {
+                // Algebraic identities (wrapping integers).
+                if has_r && rv.1 == 0 && (op == IR_BIN_ADD || op == IR_BIN_SUB || op == IR_BIN_BITOR || op == IR_BIN_BITXOR || op == IR_BIN_SHL || op == IR_BIN_SHR) {
+                    repl = 3;
+                    repl_val = b;
+                } else if has_l && lv.1 == 0 && (op == IR_BIN_ADD || op == IR_BIN_BITOR || op == IR_BIN_BITXOR) {
+                    repl = 3;
+                    repl_val = c;
+                } else if has_r && rv.1 == 1 && (op == IR_BIN_MUL || op == IR_BIN_DIV) {
+                    repl = 3;
+                    repl_val = b;
+                } else if has_l && lv.1 == 1 && op == IR_BIN_MUL {
+                    repl = 3;
+                    repl_val = c;
+                } else if (has_r && rv.1 == 0 && (op == IR_BIN_MUL || op == IR_BIN_BITAND)) || (has_l && lv.1 == 0 && (op == IR_BIN_MUL || op == IR_BIN_BITAND)) {
+                    repl = 2;
+                    repl_val = 0;
+                } else if has_r && rv.1 == 0 - 1 && op == IR_BIN_BITAND {
+                    repl = 3;
+                    repl_val = b;
+                } else if has_l && lv.1 == 0 - 1 && op == IR_BIN_BITAND {
+                    repl = 3;
+                    repl_val = c;
+                } else if b == c {
+                    if op == IR_BIN_SUB || op == IR_BIN_BITXOR || op == IR_BIN_NE || op == IR_BIN_LT || op == IR_BIN_GT {
+                        repl = 2;
+                        repl_val = 0;
+                    } else if op == IR_BIN_EQ || op == IR_BIN_LE || op == IR_BIN_GE {
+                        repl = 2;
+                        repl_val = 1;
+                    } else if op == IR_BIN_BITAND || op == IR_BIN_BITOR {
+                        repl = 3;
+                        repl_val = b;
+                    }
+                }
+            }
+        } else if kind == IR_UN {
+            let kv = opt_known(b, &known_val, &known_epoch, epoch);
+            if kv.0 {
+                if a == IR_UN_NEG {
+                    repl = 2;
+                    repl_val = 0 - kv.1;
+                } else if a == IR_UN_NOTBOOL {
+                    repl = 2;
+                    if kv.1 == 0 {
+                        repl_val = 1;
+                    } else {
+                        repl_val = 0;
+                    }
+                } else if a == IR_UN_NOTINT {
+                    repl = 2;
+                    repl_val = 0 - kv.1 - 1;
+                }
+            }
+        } else if kind == IR_JUMPIF {
+            let kv = opt_known(b, &known_val, &known_epoch, epoch);
+            if kv.0 {
+                if kv.1 != 0 {
+                    repl = 4;
+                    repl_val = a;
+                } else {
+                    repl = 1;
+                }
+            }
+        } else if kind == IR_JUMPIFNOT {
+            let kv = opt_known(b, &known_val, &known_epoch, epoch);
+            if kv.0 {
+                if kv.1 == 0 {
+                    repl = 4;
+                    repl_val = a;
+                } else {
+                    repl = 1;
+                }
+            }
+        }
+        let barrier = opt_is_barrier(rows, i);
+        // Emit (or drop) and record facts.
+        let mut out_kind = kind;
+        let mut out_a = a;
+        let mut out_b = b;
+        let mut out_c = c;
+        let mut out_d = d;
+        let mut out_lst = lst2;
+        let mut out_llen = llen;
+        if repl == 2 {
+            out_kind = IR_CONST;
+            out_a = repl_val;
+            out_b = -1;
+            out_c = -1;
+            out_d = -1;
+            out_lst = -1;
+            out_llen = 0;
+        } else if repl == 3 {
+            out_kind = IR_COPY;
+            out_a = repl_val;
+            out_b = -1;
+            out_c = -1;
+            out_d = -1;
+            out_lst = -1;
+            out_llen = 0;
+        } else if repl == 4 {
+            out_kind = IR_JUMP;
+            out_a = repl_val;
+            out_b = -1;
+            out_c = -1;
+            out_d = -1;
+            out_lst = -1;
+            out_llen = 0;
+        }
+        if repl != 1 {
+            ir_ins_push(&mut out, out_kind, dest, out_a, out_b, out_c, out_d, out_lst, out_llen);
+        }
+        // Invalidate dest facts, then record new ones from
+        // the emitted row.
+        let mut ds: Vec<i32> = Vec::new();
+        if repl == 1 {
+            opt_defs(rows, i, &mut ds);
+        } else {
+            let last = opt_row_count(&out) - 1;
+            opt_defs(&out, last, &mut ds);
+        }
+        let mut di = 0;
+        while di < ds.len() {
+            let dd = ds[di];
+            if dd >= 0 && dd < n {
+                def_ver[dd] += 1;
+                known_epoch[dd] = 0;
+                copy_src[dd] = -1;
+            }
+            di += 1;
+        }
+        if repl != 1 {
+            if out_kind == IR_CONST && dest >= 0 && dest < n {
+                known_val[dest] = out_a;
+                known_epoch[dest] = epoch;
+            } else if out_kind == IR_COPY && dest >= 0 && dest < n && out_a >= 0 && out_a < n {
+                copy_src[dest] = out_a;
+                copy_epoch[dest] = epoch;
+                copy_ver[dest] = def_ver[out_a];
+                let kv = opt_known(out_a, &known_val, &known_epoch, epoch);
+                if kv.0 {
+                    known_val[dest] = kv.1;
+                    known_epoch[dest] = epoch;
+                }
+            }
+        }
+        if barrier {
+            epoch += 1;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ---------- unreachable / jump threading / DCE ----------
+
+pub fn opt_label_pos(rows: &Vec<i32>, label: i32) -> i32 {
+    let count = opt_row_count(rows);
+    let mut i = 0;
+    while i < count {
+        if ir_ins_kind(rows, i) == IR_LABEL && ir_ins_a(rows, i) == label {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn opt_remove_unreachable(rows: &Vec<i32>) -> Vec<i32> {
+    let count = opt_row_count(rows);
+    if count == 0 {
+        return ir_opt_copy_i32(rows);
+    }
+    let mut reach: Vec<i32> = opt_zeros(count);
+    let mut stack: Vec<i32> = Vec::new();
+    stack.push(0);
+    let mut sp = 1;
+    while sp > 0 {
+        sp -= 1;
+        let i = stack[sp];
+        if i < 0 || i >= count || reach[i] == 1 {
+            continue;
+        }
+        reach[i] = 1;
+        let kind = ir_ins_kind(rows, i);
+        if kind == IR_JUMP {
+            let t = opt_label_pos(rows, ir_ins_a(rows, i));
+            if sp < stack.len() {
+                stack[sp] = t;
+            } else {
+                stack.push(t);
+            }
+            sp += 1;
+        } else if kind == IR_JUMPIF || kind == IR_JUMPIFNOT {
+            let t = opt_label_pos(rows, ir_ins_a(rows, i));
+            if sp < stack.len() {
+                stack[sp] = t;
+            } else {
+                stack.push(t);
+            }
+            sp += 1;
+            if sp < stack.len() {
+                stack[sp] = i + 1;
+            } else {
+                stack.push(i + 1);
+            }
+            sp += 1;
+        } else if kind == IR_RETURN || kind == IR_EXIT {
+            // No successor.
+        } else {
+            if sp < stack.len() {
+                stack[sp] = i + 1;
+            } else {
+                stack.push(i + 1);
+            }
+            sp += 1;
+        }
+    }
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < count {
+        if reach[i] == 1 {
+            opt_push_row(&mut out, rows, i);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn opt_thread_jumps(rows_in: &Vec<i32>) -> Vec<i32> {
+    let mut rows: Vec<i32> = ir_opt_copy_i32(rows_in);
+    let mut round = 0;
+    while round < 4 {
+        let mut changed = 0;
+        let count = opt_row_count(&rows);
+        let mut i = 0;
+        while i < count {
+            let kind = ir_ins_kind(&rows, i);
+            if kind == IR_JUMP || kind == IR_JUMPIF || kind == IR_JUMPIFNOT {
+                let target = ir_ins_a(&rows, i);
+                let mut cur = target;
+                let mut hops = 0;
+                while hops < 16 {
+                    let pos = opt_label_pos(&rows, cur);
+                    if pos < 0 {
+                        break;
+                    }
+                    let mut j = pos + 1;
+                    while j < count && ir_ins_kind(&rows, j) == IR_LABEL {
+                        j += 1;
+                    }
+                    if j < count && ir_ins_kind(&rows, j) == IR_JUMP && ir_ins_a(&rows, j) != cur {
+                        cur = ir_ins_a(&rows, j);
+                        hops += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if cur != target {
+                    ir_ins_set(&mut rows, i, 2, cur);
+                    changed = 1;
+                }
+            }
+            i += 1;
+        }
+        // Remove fallthrough jumps and untargeted labels.
+        let mut targeted: Vec<i32> = Vec::new();
+        let mut t = 0;
+        while t < count {
+            let k2 = ir_ins_kind(&rows, t);
+            if k2 == IR_JUMP || k2 == IR_JUMPIF || k2 == IR_JUMPIFNOT {
+                targeted.push(ir_ins_a(&rows, t));
+            }
+            t += 1;
+        }
+        let mut out: Vec<i32> = Vec::new();
+        let mut i2 = 0;
+        while i2 < count {
+            let kind = ir_ins_kind(&rows, i2);
+            let mut remove = false;
+            if kind == IR_JUMP || kind == IR_JUMPIF || kind == IR_JUMPIFNOT {
+                let target = ir_ins_a(&rows, i2);
+                let mut j = i2 + 1;
+                while j < count && ir_ins_kind(&rows, j) == IR_LABEL {
+                    if ir_ins_a(&rows, j) == target {
+                        remove = true;
+                    }
+                    j += 1;
+                }
+            } else if kind == IR_LABEL {
+                if !opt_contains(&targeted, ir_ins_a(&rows, i2)) {
+                    remove = true;
+                }
+            }
+            if remove {
+                changed = 1;
+            } else {
+                opt_push_row(&mut out, &rows, i2);
+            }
+            i2 += 1;
+        }
+        rows = out;
+        if changed == 0 {
+            break;
+        }
+        round += 1;
+    }
+    return rows;
+}
+
+// Indirect slot uses for DCE (mirrors mark_indirect_uses in
+// src/opt.rs): array elements behind IndexAddr/SliceOfArray
+// and slots behind an AddrOf pointer count as used.
+pub fn opt_mark_range(use_count: &mut Vec<i32>, lo: i32, hi: i32) {
+    let mut t = lo;
+    while t < hi {
+        if t >= 0 && t < use_count.len() {
+            use_count[t] += 1;
+        }
+        t += 1;
+    }
+}
+
+pub fn opt_mark_indirect(rows: &Vec<i32>, ich: &Vec<i32>, use_count: &mut Vec<i32>) {
+    let count = opt_row_count(rows);
+    let n = use_count.len();
+    let mut max_def_before: Vec<i32> = opt_zeros(count);
+    let mut cur_max = 0;
+    let mut i = 0;
+    while i < count {
+        max_def_before[i] = cur_max;
+        let mut ds: Vec<i32> = Vec::new();
+        opt_defs(rows, i, &mut ds);
+        let mut di = 0;
+        while di < ds.len() {
+            if ds[di] > cur_max {
+                cur_max = ds[di];
+            }
+            di += 1;
+        }
+        i += 1;
+    }
+    // Pointer provenance: addr_root[t] is the AddrOf dest
+    // temp t derives from (itself or through copies), or -1.
+    // extent/escape are indexed by that root. One scan plus
+    // a copy-edge fixpoint keeps this linear (mirrors
+    // mark_indirect_uses in src/opt.rs).
+    let mut addr_root: Vec<i32> = Vec::new();
+    let mut extent: Vec<i32> = Vec::new();
+    let mut escape: Vec<i32> = opt_zeros(n);
+    let mut z = 0;
+    while z < n {
+        addr_root.push(-1);
+        extent.push(1);
+        z += 1;
+    }
+    // AddrOf sites as parallel lists (row, dest, src).
+    let mut ao_row: Vec<i32> = Vec::new();
+    let mut ao_dest: Vec<i32> = Vec::new();
+    let mut ao_src: Vec<i32> = Vec::new();
+    let mut r = 0;
+    while r < count {
+        let kind = ir_ins_kind(rows, r);
+        if kind == IR_INDEXADDR {
+            let base = ir_ins_a(rows, r);
+            opt_mark_range(&mut *use_count, base, base + ir_ins_c(rows, r));
+        } else if kind == IR_SLICEOFARRAY {
+            opt_mark_range(&mut *use_count, ir_ins_a(rows, r), max_def_before[r] + 1);
+        } else if kind == IR_ADDROF {
+            let dest = ir_ins_dest(rows, r);
+            if dest >= 0 && dest < n {
+                addr_root[dest] = dest;
+            }
+            ao_row.push(r);
+            ao_dest.push(dest);
+            ao_src.push(ir_ins_a(rows, r));
+        }
+        r += 1;
+    }
+    if ao_row.len() == 0 {
+        return;
+    }
+    let mut grew = true;
+    while grew {
+        grew = false;
+        let mut j = 0;
+        while j < count {
+            if ir_ins_kind(rows, j) == IR_COPY {
+                let s = ir_ins_a(rows, j);
+                let d = ir_ins_dest(rows, j);
+                if s >= 0 && s < n && d >= 0 && d < n && addr_root[s] >= 0 && addr_root[d] != addr_root[s] {
+                    addr_root[d] = addr_root[s];
+                    grew = true;
+                }
+            }
+            j += 1;
+        }
+    }
+    let mut j2 = 0;
+    while j2 < count {
+        let k2 = ir_ins_kind(rows, j2);
+        if k2 == IR_LOADOFF || k2 == IR_STOREOFF {
+            let base = ir_ins_a(rows, j2);
+            if base >= 0 && base < n && addr_root[base] >= 0 {
+                let root = addr_root[base];
+                let off = ir_ins_b(rows, j2);
+                if off < 0 {
+                    if off % 8 != 0 {
+                        escape[root] = 1;
+                    } else {
+                        let e = (0 - off) / 8 + 1;
+                        if e > extent[root] {
+                            extent[root] = e;
+                        }
+                    }
+                }
+            }
+        } else if k2 == IR_COPY {
+            // Pointer copies are tracked above.
+        } else {
+            // Uses that only read the pointee's first slot do
+            // not escape.
+            let mut first_slot = -1;
+            if k2 == IR_LOAD || k2 == IR_STORE || k2 == IR_VECLEN || k2 == IR_VECDATA || k2 == IR_SLICELEN || k2 == IR_SLICEDATA || k2 == IR_STRLEN {
+                first_slot = ir_ins_a(rows, j2);
+            }
+            if k2 == IR_SIMD && ir_ins_a(rows, j2) == IR_SIMD_OP_LOAD {
+                first_slot = ir_ins_c(rows, j2);
+            }
+            if k2 == IR_SIMD && ir_ins_a(rows, j2) == IR_SIMD_OP_STORE {
+                first_slot = ir_ins_d(rows, j2);
+            }
+            let mut us: Vec<i32> = Vec::new();
+            opt_uses(rows, ich, j2, &mut us);
+            let mut ui = 0;
+            while ui < us.len() {
+                let t = us[ui];
+                if t != first_slot && t >= 0 && t < n && addr_root[t] >= 0 {
+                    escape[addr_root[t]] = 1;
+                }
+                ui += 1;
+            }
+        }
+        j2 += 1;
+    }
+    let mut a2 = 0;
+    while a2 < ao_row.len() {
+        let dest = ao_dest[a2];
+        let src = ao_src[a2];
+        if dest >= 0 && dest < n && escape[dest] == 1 {
+            opt_mark_range(&mut *use_count, src, max_def_before[ao_row[a2]] + 1);
+        } else if dest >= 0 && dest < n {
+            opt_mark_range(&mut *use_count, src, src + extent[dest]);
+        } else {
+            opt_mark_range(&mut *use_count, src, src + 1);
+        }
+        a2 += 1;
+    }
+}
+
+pub fn opt_dead_code(rows_in: &Vec<i32>, ich: &Vec<i32>, ntemps: i32) -> Vec<i32> {
+    let mut rows: Vec<i32> = ir_opt_copy_i32(rows_in);
+    let mut again = true;
+    while again {
+        again = false;
+        let count = opt_row_count(&rows);
+        let mut use_count: Vec<i32> = opt_zeros(ntemps);
+        let mut i = 0;
+        while i < count {
+            let mut us: Vec<i32> = Vec::new();
+            opt_uses(&rows, ich, i, &mut us);
+            let mut ui = 0;
+            while ui < us.len() {
+                let t = us[ui];
+                if t >= 0 && t < ntemps {
+                    use_count[t] += 1;
+                }
+                ui += 1;
+            }
+            i += 1;
+        }
+        opt_mark_indirect(&rows, ich, &mut use_count);
+        let mut out: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < count {
+            let mut remove = false;
+            if opt_is_pure(&rows, j) {
+                let mut ds: Vec<i32> = Vec::new();
+                opt_defs(&rows, j, &mut ds);
+                if ds.len() > 0 {
+                    remove = true;
+                    let mut di = 0;
+                    while di < ds.len() {
+                        let dd = ds[di];
+                        if dd >= 0 && dd < ntemps && use_count[dd] > 0 {
+                            remove = false;
+                        }
+                        di += 1;
+                    }
+                }
+            }
+            if remove {
+                again = true;
+            } else {
+                opt_push_row(&mut out, &rows, j);
+            }
+            j += 1;
+        }
+        rows = out;
+    }
+    return rows;
+}
+
+pub fn opt_optimise_fn(
+    rows_in: &Vec<i32>,
+    ich: &mut Vec<i32>,
+    ntemps_holder: &mut Vec<i32>,
+) -> Vec<i32> {
+    let mut rows: Vec<i32> = ir_opt_copy_i32(rows_in);
+    let mut round = 0;
+    while round < 8 {
+        let before = opt_fingerprint(&rows);
+        rows = opt_local_simplify(&rows, &mut *ich, ntemps_holder[0]);
+        rows = opt_bounds_check_elim(&rows, &mut *ntemps_holder);
+        rows = opt_licm(&rows, &*ich, ntemps_holder[0]);
+        rows = opt_copy_back_elim(&rows, &*ich, ntemps_holder[0]);
+        rows = opt_remove_unreachable(&rows);
+        rows = opt_thread_jumps(&rows);
+        rows = opt_dead_code(&rows, &*ich, ntemps_holder[0]);
+        if opt_fingerprint(&rows) == before {
+            break;
+        }
+        round += 1;
+    }
+    return rows;
+}
+
+// ---------- stage 3: bounds-check elimination ----------
+// Mirrors bounds_check_elim in src/opt.rs (V4.9.md §6):
+// only under a dominating length guard plus an induction
+// proof that the index is non-negative, with no barrier,
+// redefinition, or jump-in between guard and use.
+
+pub fn opt_find_def(rows: &Vec<i32>, temp: i32, before: i32, max_back: i32) -> i32 {
+    let mut i = before;
+    let mut steps = 0;
+    while i > 0 && steps < max_back {
+        i -= 1;
+        steps += 1;
+        let mut ds: Vec<i32> = Vec::new();
+        opt_defs(rows, i, &mut ds);
+        let mut di = 0;
+        while di < ds.len() {
+            if ds[di] == temp {
+                return i;
+            }
+            di += 1;
+        }
+    }
+    return -1;
+}
+
+// (known, value): temp's definitions before `before` are
+// all the same constant (last definition wins; a copy from
+// another temp or any other definition disqualifies).
+pub fn opt_const_value(rows: &Vec<i32>, temp: i32, before: i32) -> (bool, i32) {
+    let mut known = false;
+    let mut value = 0;
+    let mut i = 0;
+    while i < before {
+        let mut ds: Vec<i32> = Vec::new();
+        opt_defs(rows, i, &mut ds);
+        let mut di = 0;
+        let mut is_def = false;
+        while di < ds.len() {
+            if ds[di] == temp {
+                is_def = true;
+            }
+            di += 1;
+        }
+        if is_def {
+            let kind = ir_ins_kind(rows, i);
+            if kind == IR_CONST {
+                known = true;
+                value = ir_ins_a(rows, i);
+            } else if kind == IR_COPY && ir_ins_a(rows, i) == temp {
+                // Self-copy keeps the value.
+            } else {
+                known = false;
+            }
+        }
+        i += 1;
+    }
+    return (known, value);
+}
+
+pub fn opt_index_nonneg(rows: &Vec<i32>, idx: i32, guard_pos: i32) -> bool {
+    let count = opt_row_count(rows);
+    let mut i = 0;
+    while i < count {
+        if ir_ins_kind(rows, i) == IR_ADDROF && ir_ins_a(rows, i) == idx {
+            return false;
+        }
+        i += 1;
+    }
+    // Loop header label just before the guard.
+    let mut hpos = -1;
+    let mut hlabel = -1;
+    let mut h = guard_pos;
+    while h > 0 && guard_pos - h < 8 {
+        h -= 1;
+        if ir_ins_kind(rows, h) == IR_LABEL {
+            hpos = h;
+            hlabel = ir_ins_a(rows, h);
+            h = 0;
+        }
+    }
+    if hpos >= 0 {
+        let mut back = -1;
+        let mut j = count - 1;
+        while j > guard_pos {
+            if ir_ins_kind(rows, j) == IR_JUMP && ir_ins_a(rows, j) == hlabel {
+                back = j;
+                j = guard_pos;
+            } else {
+                j -= 1;
+            }
+        }
+        if back >= 0 {
+            let d = opt_find_def(rows, idx, hpos, hpos);
+            if d < 0 {
+                return false;
+            }
+            let dk = ir_ins_kind(rows, d);
+            let mut init_ok = false;
+            if dk == IR_CONST {
+                init_ok = ir_ins_a(rows, d) >= 0;
+            } else if dk == IR_COPY {
+                let cv = opt_const_value(rows, ir_ins_a(rows, d), d);
+                init_ok = cv.0 && cv.1 >= 0;
+            }
+            if !init_ok {
+                return false;
+            }
+            let mut r = hpos;
+            while r <= back {
+                let mut ds: Vec<i32> = Vec::new();
+                opt_defs(rows, r, &mut ds);
+                let mut di = 0;
+                let mut is_def = false;
+                while di < ds.len() {
+                    if ds[di] == idx {
+                        is_def = true;
+                    }
+                    di += 1;
+                }
+                if is_def {
+                    let mut inc_ok = false;
+                    let kind = ir_ins_kind(rows, r);
+                    if kind == IR_BIN && ir_ins_dest(
+                        rows,
+                        r,
+                    ) == idx && ir_ins_a(rows, r) == IR_BIN_ADD && ir_ins_b(rows, r) == idx {
+                        let cv = opt_const_value(rows, ir_ins_c(rows, r), r);
+                        inc_ok = cv.0 && cv.1 > 0;
+                    } else if kind == IR_COPY && ir_ins_dest(rows, r) == idx {
+                        let d2 = opt_find_def(rows, ir_ins_a(rows, r), r, 4);
+                        if d2 >= 0 && ir_ins_kind(
+                            rows,
+                            d2,
+                        ) == IR_BIN && ir_ins_a(rows, d2) == IR_BIN_ADD && ir_ins_b(rows, d2) == idx {
+                            let cv = opt_const_value(rows, ir_ins_c(rows, d2), d2);
+                            inc_ok = cv.0 && cv.1 > 0;
+                        }
+                    }
+                    if !inc_ok {
+                        return false;
+                    }
+                }
+                r += 1;
+            }
+            return true;
+        }
+    }
+    let cv = opt_const_value(rows, idx, guard_pos);
+    return cv.0 && cv.1 >= 0;
+}
+
+pub fn opt_resolve_vec_temp(rows: &Vec<i32>, temp_in: i32, before: i32) -> i32 {
+    let mut temp = temp_in;
+    let mut hops = 0;
+    while hops < 4 {
+        hops += 1;
+        let d = opt_find_def(rows, temp, before, 40);
+        if d < 0 {
+            return temp;
+        }
+        let kind = ir_ins_kind(rows, d);
+        if kind == IR_COPY {
+            temp = ir_ins_a(rows, d);
+        } else if kind == IR_LOAD {
+            let ad = opt_find_def(rows, ir_ins_a(rows, d), d, 8);
+            if ad >= 0 && ir_ins_kind(rows, ad) == IR_ADDROF {
+                temp = ir_ins_a(rows, ad);
+            } else {
+                return temp;
+            }
+        } else {
+            return temp;
+        }
+    }
+    return temp;
+}
+
+// Bound source as (kind, value): 0 none, 1 VecLen(src),
+// 2 SliceLen(src), 3 Const(len).
+pub fn opt_bound_source(rows: &Vec<i32>, bound_in: i32, before_in: i32) -> (i32, i32) {
+    let mut bound = bound_in;
+    let mut before = before_in;
+    let mut hops = 0;
+    while hops < 4 {
+        hops += 1;
+        let d = opt_find_def(rows, bound, before, 24);
+        if d < 0 {
+            return (0, 0);
+        }
+        let kind = ir_ins_kind(rows, d);
+        if kind == IR_VECLEN {
+            return (1, opt_resolve_vec_temp(rows, ir_ins_a(rows, d), d));
+        }
+        if kind == IR_SLICELEN {
+            return (2, opt_resolve_vec_temp(rows, ir_ins_a(rows, d), d));
+        }
+        if kind == IR_CONST {
+            return (3, ir_ins_a(rows, d));
+        }
+        if kind == IR_COPY {
+            bound = ir_ins_a(rows, d);
+            before = d;
+        } else {
+            return (0, 0);
+        }
+    }
+    return (0, 0);
+}
+
+// Recognise the three-check SIMD range sequence before row
+// j; on success appends positions to remove and returns
+// true. Mirrors simd_check_sequence in src/opt.rs.
+pub fn opt_simd_check_sequence(
+    rows: &Vec<i32>,
+    j: i32,
+    offset: i32,
+    lanes: i32,
+    bound_kind: i32,
+    bound_src: i32,
+    remove: &mut Vec<i32>,
+) -> bool {
+    let op = ir_ins_a(rows, j);
+    let mut data_temp = -1;
+    if op == IR_SIMD_OP_LOAD {
+        data_temp = ir_ins_c(rows, j);
+    } else if op == IR_SIMD_OP_STORE {
+        data_temp = ir_ins_d(rows, j);
+    } else {
+        return false;
+    }
+    let data_def = opt_find_def(rows, data_temp, j, 40);
+    if data_def < 0 {
+        return false;
+    }
+    let dk = ir_ins_kind(rows, data_def);
+    let mut data_kind = 0;
+    let mut data_src = -1;
+    if dk == IR_VECDATA {
+        data_kind = 1;
+        data_src = opt_resolve_vec_temp(rows, ir_ins_a(rows, data_def), data_def);
+    } else if dk == IR_SLICEDATA {
+        data_kind = 2;
+        data_src = opt_resolve_vec_temp(rows, ir_ins_a(rows, data_def), data_def);
+    } else {
+        return false;
+    }
+    if data_kind != bound_kind || data_src != bound_src {
+        return false;
+    }
+    // Walk backwards; p is the position just after the
+    // piece being matched. Pieces are collected in `found`
+    // and only committed to `remove` on full success.
+    let mut found: Vec<i32> = Vec::new();
+    let mut p = j;
+    let mut stage = 0;
+    let mut len_temp = -1;
+    while stage < 3 {
+        // Label Lok
+        if p < 1 || ir_ins_kind(rows, p - 1) != IR_LABEL {
+            return false;
+        }
+        let lok = p - 1;
+        let lok_label = ir_ins_a(rows, lok);
+        found.push(lok);
+        // Panic block: Label, PrintLit, PrintNewline, Exit
+        if lok < 4 {
+            return false;
+        }
+        if ir_ins_kind(rows, lok - 1) != IR_EXIT || ir_ins_a(rows, lok - 1) != 101 {
+            return false;
+        }
+        if ir_ins_kind(rows, lok - 2) != IR_PRINTNEWLINE {
+            return false;
+        }
+        if ir_ins_kind(rows, lok - 3) != IR_PRINTLIT {
+            return false;
+        }
+        if ir_ins_kind(rows, lok - 4) != IR_LABEL {
+            return false;
+        }
+        found.push(lok - 4);
+        found.push(lok - 3);
+        found.push(lok - 2);
+        found.push(lok - 1);
+        p = lok - 4;
+        // Jump Lok, JumpIfNot Lp, Bin cond
+        if p < 3 {
+            return false;
+        }
+        if ir_ins_kind(rows, p - 1) != IR_JUMP || ir_ins_a(rows, p - 1) != lok_label {
+            return false;
+        }
+        found.push(p - 1);
+        if ir_ins_kind(rows, p - 2) != IR_JUMPIFNOT {
+            return false;
+        }
+        found.push(p - 2);
+        let cond = ir_ins_b(rows, p - 2);
+        if ir_ins_kind(rows, p - 3) != IR_BIN || ir_ins_dest(rows, p - 3) != cond {
+            return false;
+        }
+        found.push(p - 3);
+        let bin_op = ir_ins_a(rows, p - 3);
+        let lhs = ir_ins_b(rows, p - 3);
+        let rhs = ir_ins_c(rows, p - 3);
+        p -= 3;
+        if stage == 0 {
+            // Ge(remaining, lanes); Sub remaining = len - offset
+            if bin_op != IR_BIN_GE {
+                return false;
+            }
+            let cv = opt_const_value(rows, rhs, p);
+            if !cv.0 || cv.1 != lanes {
+                return false;
+            }
+            if p > 0 && ir_ins_kind(rows, p - 1) == IR_CONST && ir_ins_dest(rows, p - 1) == rhs {
+                found.push(p - 1);
+                p -= 1;
+            }
+            if p < 1 || ir_ins_kind(
+                rows,
+                p - 1,
+            ) != IR_BIN || ir_ins_dest(
+                rows,
+                p - 1,
+            ) != lhs || ir_ins_a(rows, p - 1) != IR_BIN_SUB || ir_ins_c(rows, p - 1) != offset {
+                return false;
+            }
+            len_temp = ir_ins_b(rows, p - 1);
+            found.push(p - 1);
+            p -= 1;
+        } else if stage == 1 {
+            // Le(offset, len)
+            if bin_op != IR_BIN_LE || lhs != offset || rhs != len_temp {
+                return false;
+            }
+        } else {
+            // Ge(offset, 0)
+            if bin_op != IR_BIN_GE || lhs != offset {
+                return false;
+            }
+            let cv = opt_const_value(rows, rhs, p);
+            if !cv.0 || cv.1 != 0 {
+                return false;
+            }
+            if p > 0 && ir_ins_kind(rows, p - 1) == IR_CONST && ir_ins_dest(rows, p - 1) == rhs {
+                found.push(p - 1);
+                p -= 1;
+            }
+        }
+        stage += 1;
+    }
+    // Length temp is the length of the same source.
+    let len_def = opt_find_def(rows, len_temp, j, 60);
+    if len_def < 0 {
+        return false;
+    }
+    let lk = ir_ins_kind(rows, len_def);
+    let mut len_ok = false;
+    if lk == IR_VECLEN && data_kind == 1 {
+        len_ok = opt_resolve_vec_temp(rows, ir_ins_a(rows, len_def), len_def) == data_src;
+    }
+    if lk == IR_SLICELEN && data_kind == 2 {
+        len_ok = opt_resolve_vec_temp(rows, ir_ins_a(rows, len_def), len_def) == data_src;
+    }
+    if !len_ok {
+        return false;
+    }
+    let mut i = 0;
+    while i < found.len() {
+        remove.push(found[i]);
+        i += 1;
+    }
+    return true;
+}
+
+pub fn opt_bounds_check_elim(rows_in: &Vec<i32>, ntemps_holder: &mut Vec<i32>) -> Vec<i32> {
+    let rows: Vec<i32> = ir_opt_copy_i32(rows_in);
+    let count = opt_row_count(&rows);
+    // Label positions as parallel lists.
+    let mut lab_ids: Vec<i32> = Vec::new();
+    let mut lab_pos: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < count {
+        if ir_ins_kind(&rows, i) == IR_LABEL {
+            lab_ids.push(ir_ins_a(&rows, i));
+            lab_pos.push(i);
+        }
+        i += 1;
+    }
+    // Transforms: parallel lists + replacement row arena.
+    let mut t_pos: Vec<i32> = Vec::new();
+    let mut t_rep_start: Vec<i32> = Vec::new();
+    let mut t_rep_len: Vec<i32> = Vec::new();
+    let mut rep_rows: Vec<i32> = Vec::new();
+    let mut next_temp = ntemps_holder[0];
+    let mut guard_pos = 0;
+    while guard_pos < count {
+        if ir_ins_kind(&rows, guard_pos) == IR_JUMPIFNOT {
+            let cond = ir_ins_b(&rows, guard_pos);
+            let skip_label = ir_ins_a(&rows, guard_pos);
+            let cond_def = opt_find_def(&rows, cond, guard_pos, 8);
+            if cond_def >= 0 && ir_ins_kind(&rows, cond_def) == IR_BIN {
+                let op = ir_ins_a(&rows, cond_def);
+                let idx = ir_ins_b(&rows, cond_def);
+                let bound = ir_ins_c(&rows, cond_def);
+                let mut skip_pos = -1;
+                let mut li = 0;
+                while li < lab_ids.len() {
+                    if lab_ids[li] == skip_label {
+                        skip_pos = lab_pos[li];
+                    }
+                    li += 1;
+                }
+                if (op == IR_BIN_LT || op == IR_BIN_LE) && skip_pos > guard_pos {
+                    let mut simd_offset = -1;
+                    let mut simd_k = 0;
+                    let mut bound_kind = 0;
+                    let mut bound_src = 0;
+                    if op == IR_BIN_LE {
+                        let d = opt_find_def(&rows, idx, cond_def, 8);
+                        if d >= 0 && ir_ins_kind(
+                            &rows,
+                            d,
+                        ) == IR_BIN && ir_ins_a(&rows, d) == IR_BIN_ADD {
+                            let cv = opt_const_value(&rows, ir_ins_c(&rows, d), d);
+                            if cv.0 && cv.1 > 0 {
+                                simd_offset = ir_ins_b(&rows, d);
+                                simd_k = cv.1;
+                                let bs = opt_bound_source(&rows, bound, cond_def);
+                                bound_kind = bs.0;
+                                bound_src = bs.1;
+                            }
+                        }
+                    } else {
+                        let bs = opt_bound_source(&rows, bound, cond_def);
+                        bound_kind = bs.0;
+                        bound_src = bs.1;
+                    }
+                    let mut index_temp = idx;
+                    if simd_offset >= 0 {
+                        index_temp = simd_offset;
+                    }
+                    if bound_kind != 0 && opt_index_nonneg(&rows, index_temp, guard_pos) {
+                        let mut j = guard_pos + 1;
+                        let mut region_ok = true;
+                        while j < skip_pos && region_ok {
+                            // Validity between guard and j.
+                            let mut valid = true;
+                            let mut k = guard_pos + 1;
+                            while k < j && valid {
+                                if opt_is_barrier(&rows, k) {
+                                    valid = false;
+                                }
+                                let mut ds: Vec<i32> = Vec::new();
+                                opt_defs(&rows, k, &mut ds);
+                                let mut di = 0;
+                                while di < ds.len() {
+                                    if ds[di] == index_temp || ds[di] == bound {
+                                        valid = false;
+                                    }
+                                    di += 1;
+                                }
+                                if ir_ins_kind(&rows, k) == IR_LABEL {
+                                    let lab = ir_ins_a(&rows, k);
+                                    let mut p2 = 0;
+                                    while p2 < count {
+                                        let pk = ir_ins_kind(&rows, p2);
+                                        if (pk == IR_JUMP || pk == IR_JUMPIF || pk == IR_JUMPIFNOT) && ir_ins_a(
+                                            &rows,
+                                            p2,
+                                        ) == lab && (p2 < guard_pos || p2 > j) {
+                                            valid = false;
+                                        }
+                                        p2 += 1;
+                                    }
+                                }
+                                k += 1;
+                            }
+                            if !valid {
+                                region_ok = false;
+                            } else {
+                                let kind = ir_ins_kind(&rows, j);
+                                if simd_offset < 0 && kind == IR_VECINDEXADDR && bound_kind == 1 && ir_ins_a(
+                                    &rows,
+                                    j,
+                                ) == bound_src && ir_ins_b(&rows, j) == idx {
+                                    let dest = ir_ins_dest(&rows, j);
+                                    let data_t = next_temp;
+                                    let three_t = next_temp + 1;
+                                    let off_t = next_temp + 2;
+                                    next_temp += 3;
+                                    t_pos.push(j);
+                                    t_rep_start.push(opt_row_count(&rep_rows));
+                                    t_rep_len.push(4);
+                                    ir_ins_push(
+                                        &mut rep_rows,
+                                        IR_VECDATA,
+                                        data_t,
+                                        bound_src,
+                                        -1,
+                                        -1,
+                                        -1,
+                                        -1,
+                                        0,
+                                    );
+                                    ir_ins_push(
+                                        &mut rep_rows,
+                                        IR_CONST,
+                                        three_t,
+                                        3,
+                                        -1,
+                                        -1,
+                                        -1,
+                                        -1,
+                                        0,
+                                    );
+                                    ir_ins_push(
+                                        &mut rep_rows,
+                                        IR_BIN,
+                                        off_t,
+                                        IR_BIN_SHL,
+                                        idx,
+                                        three_t,
+                                        -1,
+                                        -1,
+                                        0,
+                                    );
+                                    ir_ins_push(
+                                        &mut rep_rows,
+                                        IR_BIN,
+                                        dest,
+                                        IR_BIN_ADD,
+                                        data_t,
+                                        off_t,
+                                        -1,
+                                        -1,
+                                        0,
+                                    );
+                                } else if simd_offset < 0 && kind == IR_SLICEINDEXADDR && bound_kind == 2 && ir_ins_a(
+                                    &rows,
+                                    j,
+                                ) == bound_src && ir_ins_b(&rows, j) == idx {
+                                    let dest = ir_ins_dest(&rows, j);
+                                    let data_t = next_temp;
+                                    let three_t = next_temp + 1;
+                                    let off_t = next_temp + 2;
+                                    next_temp += 3;
+                                    t_pos.push(j);
+                                    t_rep_start.push(opt_row_count(&rep_rows));
+                                    t_rep_len.push(4);
+                                    ir_ins_push(
+                                        &mut rep_rows,
+                                        IR_SLICEDATA,
+                                        data_t,
+                                        bound_src,
+                                        -1,
+                                        -1,
+                                        -1,
+                                        -1,
+                                        0,
+                                    );
+                                    ir_ins_push(
+                                        &mut rep_rows,
+                                        IR_CONST,
+                                        three_t,
+                                        3,
+                                        -1,
+                                        -1,
+                                        -1,
+                                        -1,
+                                        0,
+                                    );
+                                    ir_ins_push(
+                                        &mut rep_rows,
+                                        IR_BIN,
+                                        off_t,
+                                        IR_BIN_SHL,
+                                        idx,
+                                        three_t,
+                                        -1,
+                                        -1,
+                                        0,
+                                    );
+                                    ir_ins_push(
+                                        &mut rep_rows,
+                                        IR_BIN,
+                                        dest,
+                                        IR_BIN_ADD,
+                                        data_t,
+                                        off_t,
+                                        -1,
+                                        -1,
+                                        0,
+                                    );
+                                } else if simd_offset < 0 && kind == IR_INDEXADDR && bound_kind == 3 && ir_ins_b(
+                                    &rows,
+                                    j,
+                                ) == idx && bound_src == ir_ins_c(&rows, j) {
+                                    let dest = ir_ins_dest(&rows, j);
+                                    let base = ir_ins_a(&rows, j);
+                                    let addr_t = next_temp;
+                                    let three_t = next_temp + 1;
+                                    let off_t = next_temp + 2;
+                                    next_temp += 3;
+                                    t_pos.push(j);
+                                    t_rep_start.push(opt_row_count(&rep_rows));
+                                    t_rep_len.push(4);
+                                    ir_ins_push(
+                                        &mut rep_rows,
+                                        IR_ADDROF,
+                                        addr_t,
+                                        base,
+                                        -1,
+                                        -1,
+                                        -1,
+                                        -1,
+                                        0,
+                                    );
+                                    ir_ins_push(
+                                        &mut rep_rows,
+                                        IR_CONST,
+                                        three_t,
+                                        3,
+                                        -1,
+                                        -1,
+                                        -1,
+                                        -1,
+                                        0,
+                                    );
+                                    ir_ins_push(
+                                        &mut rep_rows,
+                                        IR_BIN,
+                                        off_t,
+                                        IR_BIN_SHL,
+                                        idx,
+                                        three_t,
+                                        -1,
+                                        -1,
+                                        0,
+                                    );
+                                    ir_ins_push(
+                                        &mut rep_rows,
+                                        IR_BIN,
+                                        dest,
+                                        IR_BIN_SUB,
+                                        addr_t,
+                                        off_t,
+                                        -1,
+                                        -1,
+                                        0,
+                                    );
+                                } else if simd_offset >= 0 && kind == IR_SIMD && (ir_ins_a(
+                                    &rows,
+                                    j,
+                                ) == IR_SIMD_OP_LOAD || ir_ins_a(&rows, j) == IR_SIMD_OP_STORE) {
+                                    let lanes = ir_simd_lanes(ir_ins_b(&rows, j));
+                                    let mut off_temp = -1;
+                                    if ir_ins_a(&rows, j) == IR_SIMD_OP_LOAD {
+                                        off_temp = ir_ins_d(&rows, j);
+                                    } else {
+                                        off_temp = ir_ins_lst(&rows, j);
+                                    }
+                                    if off_temp == simd_offset && simd_k >= lanes {
+                                        let mut remove: Vec<i32> = Vec::new();
+                                        if opt_simd_check_sequence(
+                                            &rows,
+                                            j,
+                                            simd_offset,
+                                            lanes,
+                                            bound_kind,
+                                            bound_src,
+                                            &mut remove,
+                                        ) {
+                                            let mut ri = 0;
+                                            while ri < remove.len() {
+                                                t_pos.push(remove[ri]);
+                                                t_rep_start.push(opt_row_count(&rep_rows));
+                                                t_rep_len.push(0);
+                                                ri += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        guard_pos += 1;
+    }
+    if t_pos.len() == 0 {
+        return ir_opt_copy_i32(&rows);
+    }
+    ntemps_holder[0] = next_temp;
+    // Rebuild: mark replaced positions, emit replacements.
+    let mut out: Vec<i32> = Vec::new();
+    let mut r = 0;
+    while r < count {
+        let mut ti = -1;
+        let mut t = 0;
+        while t < t_pos.len() {
+            if t_pos[t] == r && ti < 0 {
+                ti = t;
+            }
+            t += 1;
+        }
+        if ti >= 0 {
+            let mut k = 0;
+            while k < t_rep_len[ti] {
+                opt_push_row(&mut out, &rep_rows, t_rep_start[ti] + k);
+                k += 1;
+            }
+        } else {
+            opt_push_row(&mut out, &rows, r);
+        }
+        r += 1;
+    }
+    return out;
+}
+
+// ---------- stage 4: LICM + copy-back elimination ----------
+// Mirrors licm/copy_back_elim in src/opt.rs (V4.9.md §7).
+
+pub fn opt_copy_back_elim(rows_in: &Vec<i32>, ich: &Vec<i32>, ntemps: i32) -> Vec<i32> {
+    let mut rows: Vec<i32> = ir_opt_copy_i32(rows_in);
+    let count = opt_row_count(&rows);
+    let mut use_count: Vec<i32> = opt_zeros(ntemps);
+    let mut i = 0;
+    while i < count {
+        let mut us: Vec<i32> = Vec::new();
+        opt_uses(&rows, ich, i, &mut us);
+        let mut ui = 0;
+        while ui < us.len() {
+            if us[ui] >= 0 && us[ui] < ntemps {
+                use_count[us[ui]] += 1;
+            }
+            ui += 1;
+        }
+        i += 1;
+    }
+    let mut remove: Vec<i32> = opt_zeros(count);
+    let mut any = false;
+    let mut r = 0;
+    while r < count {
+        if ir_ins_kind(&rows, r) == IR_COPY && ir_ins_dest(&rows, r) != ir_ins_a(&rows, r) {
+            let v = ir_ins_dest(&rows, r);
+            let t = ir_ins_a(&rows, r);
+            let mut two_slot = false;
+            if r + 1 < count && remove[r + 1] == 0 && ir_ins_kind(
+                &rows,
+                r + 1,
+            ) == IR_COPY && ir_ins_dest(&rows, r + 1) == v + 1 && ir_ins_a(&rows, r + 1) == t + 1 {
+                two_slot = true;
+            }
+            let mut t_uses = 0;
+            if t >= 0 && t < ntemps {
+                t_uses = use_count[t];
+            }
+            let mut t1_uses = 0;
+            if t + 1 >= 0 && t + 1 < ntemps {
+                t1_uses = use_count[t + 1];
+            }
+            if t_uses == 1 && (!two_slot || t1_uses == 1) {
+                let d = opt_find_def(&rows, t, r, 6);
+                if d >= 0 && remove[d] == 0 {
+                    let mut ok = true;
+                    let mut k = d + 1;
+                    while k < r && ok {
+                        if remove[k] == 0 {
+                            let kk = ir_ins_kind(&rows, k);
+                            if opt_is_barrier(
+                                &rows,
+                                k,
+                            ) || kk == IR_LABEL || kk == IR_JUMP || kk == IR_JUMPIF || kk == IR_JUMPIFNOT {
+                                ok = false;
+                            }
+                            let mut us: Vec<i32> = Vec::new();
+                            opt_uses(&rows, ich, k, &mut us);
+                            let mut ui = 0;
+                            while ui < us.len() {
+                                if us[ui] == v {
+                                    ok = false;
+                                }
+                                ui += 1;
+                            }
+                            let mut ds: Vec<i32> = Vec::new();
+                            opt_defs(&rows, k, &mut ds);
+                            let mut di = 0;
+                            while di < ds.len() {
+                                if ds[di] == v || ds[di] == t || ds[di] == t + 1 {
+                                    ok = false;
+                                }
+                                di += 1;
+                            }
+                        }
+                        k += 1;
+                    }
+                    if ok {
+                        let dk = ir_ins_kind(&rows, d);
+                        let mut renameable = false;
+                        if !two_slot && ir_ins_dest(&rows, d) == t {
+                            if dk == IR_CONST || dk == IR_FLOATCONST || dk == IR_COPY || dk == IR_BIN || dk == IR_UN || dk == IR_LOAD || dk == IR_LOADOFF || dk == IR_INTTOFLOAT || dk == IR_FLOATTOINT || dk == IR_FLOATTOFLOAT || dk == IR_VECLEN || dk == IR_VECDATA || dk == IR_SLICELEN || dk == IR_SLICEDATA || dk == IR_STRLEN || dk == IR_INDEXADDR || dk == IR_VECINDEXADDR || dk == IR_SLICEINDEXADDR || dk == IR_ENUMTAG || dk == IR_ENUMPAYLOAD || dk == IR_STRINDEX {
+                                renameable = true;
+                            }
+                            if (dk == IR_CALL || dk == IR_DYNCALL) && ir_ins_dest(&rows, d) == t {
+                                renameable = true;
+                            }
+                        }
+                        if two_slot && dk == IR_SIMD && ir_ins_dest(
+                            &rows,
+                            d,
+                        ) == t {
+                            // Exclude Store and the single-slot
+                            // results. Packed ops load operands
+                            // into xmm registers before storing
+                            // dest, so dest may equal an operand
+                            // base exactly (accumulator pattern)
+                            // but must never partially overlap
+                            // one. Insert reads its index/value
+                            // after storing dest, so those must
+                            // be fully disjoint.
+                            let sop = ir_ins_a(&rows, d);
+                            let oa = ir_ins_c(&rows, d);
+                            let ob = ir_ins_d(&rows, d);
+                            let oc = ir_ins_lst(&rows, d);
+                            let mut overlap_ok = true;
+                            if v != oa && (v == oa + 1 || v + 1 == oa) {
+                                overlap_ok = false;
+                            }
+                            if v != ob && (v == ob + 1 || v + 1 == ob) {
+                                overlap_ok = false;
+                            }
+                            if v != oc && (v == oc + 1 || v + 1 == oc) {
+                                overlap_ok = false;
+                            }
+                            if sop == IR_SIMD_OP_INSERT && (v == ob || v == ob + 1 || v == oc || v == oc + 1 || v + 1 == ob || v + 1 == ob + 1 || v + 1 == oc || v + 1 == oc + 1) {
+                                overlap_ok = false;
+                            }
+                            if sop != IR_SIMD_OP_STORE && sop != IR_SIMD_OP_EXTRACT && sop != IR_SIMD_OP_REDUCE_ADD && sop != IR_SIMD_OP_ANY && sop != IR_SIMD_OP_ALL && overlap_ok {
+                                renameable = true;
+                            }
+                        }
+                        if renameable {
+                            // Rewrite dest slot of row d to v.
+                            rows[d * IR_INS_STRIDE + 1] = v;
+                            remove[r] = 1;
+                            if two_slot {
+                                remove[r + 1] = 1;
+                            }
+                            any = true;
+                        }
+                    }
+                }
+            }
+        }
+        r += 1;
+    }
+    if !any {
+        return ir_opt_copy_i32(&rows);
+    }
+    let mut out: Vec<i32> = Vec::new();
+    let mut r2 = 0;
+    while r2 < count {
+        if remove[r2] == 0 {
+            opt_push_row(&mut out, &rows, r2);
+        }
+        r2 += 1;
+    }
+    return out;
+}
+
+pub fn opt_licm(rows_in: &Vec<i32>, ich: &Vec<i32>, ntemps: i32) -> Vec<i32> {
+    let mut rows: Vec<i32> = ir_opt_copy_i32(rows_in);
+    let count = opt_row_count(&rows);
+    // Label positions.
+    let mut lab_ids: Vec<i32> = Vec::new();
+    let mut lab_pos: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < count {
+        if ir_ins_kind(&rows, i) == IR_LABEL {
+            lab_ids.push(ir_ins_a(&rows, i));
+            lab_pos.push(i);
+        }
+        i += 1;
+    }
+    // Loops as parallel lists (header, end, label); end is
+    // extended to the exit label below.
+    let mut lp_header: Vec<i32> = Vec::new();
+    let mut lp_end: Vec<i32> = Vec::new();
+    let mut lp_label: Vec<i32> = Vec::new();
+    let mut j = 0;
+    while j < count {
+        if ir_ins_kind(&rows, j) == IR_JUMP {
+            let lab = ir_ins_a(&rows, j);
+            let mut h = -1;
+            let mut li = 0;
+            while li < lab_ids.len() {
+                if lab_ids[li] == lab {
+                    h = lab_pos[li];
+                }
+                li += 1;
+            }
+            if h >= 0 && h < j {
+                let mut found = -1;
+                let mut q = 0;
+                while q < lp_header.len() {
+                    if lp_header[q] == h {
+                        found = q;
+                    }
+                    q += 1;
+                }
+                if found >= 0 {
+                    if j > lp_end[found] {
+                        lp_end[found] = j;
+                    }
+                } else {
+                    lp_header.push(h);
+                    lp_end.push(j);
+                    lp_label.push(lab);
+                }
+            }
+        }
+        j += 1;
+    }
+    if lp_header.len() == 0 {
+        return ir_opt_copy_i32(&rows);
+    }
+    let mut q2 = 0;
+    while q2 < lp_header.len() {
+        let header = lp_header[q2];
+        let back = lp_end[q2];
+        let mut end = back + 1;
+        let mut s = header;
+        while s < header + 8 && s < count {
+            if ir_ins_kind(&rows, s) == IR_JUMPIFNOT {
+                let lab = ir_ins_a(&rows, s);
+                let mut li = 0;
+                while li < lab_ids.len() {
+                    if lab_ids[li] == lab && lab_pos[li] > back {
+                        end = lab_pos[li];
+                    }
+                    li += 1;
+                }
+            }
+            s += 1;
+        }
+        lp_end[q2] = end;
+        q2 += 1;
+    }
+    // Temps whose address is taken: a barrier in the loop
+    // can write their slots, so reading them is not
+    // loop-invariant then. A multi-slot value's fields live
+    // in the temps after its base, and AddrOf names only
+    // the base, so mark a window after it.
+    let mut addr_taken: Vec<i32> = opt_zeros(ntemps);
+    let mut at = 0;
+    while at < count {
+        if ir_ins_kind(&rows, at) == IR_ADDROF {
+            let src = ir_ins_a(&rows, at);
+            let mut aw = 0;
+            while aw < 32 {
+                if src + aw >= 0 && src + aw < ntemps {
+                    addr_taken[src + aw] = 1;
+                }
+                aw += 1;
+            }
+        }
+        at += 1;
+    }
+    // Def counts + use extremes per temp.
+    let mut def_count: Vec<i32> = opt_zeros(ntemps);
+    let mut use_min: Vec<i32> = Vec::new();
+    let mut use_max: Vec<i32> = Vec::new();
+    let mut z = 0;
+    while z < ntemps {
+        use_min.push(count + 1);
+        use_max.push(-1);
+        z += 1;
+    }
+    let mut r = 0;
+    while r < count {
+        let mut ds: Vec<i32> = Vec::new();
+        opt_defs(&rows, r, &mut ds);
+        let mut di = 0;
+        while di < ds.len() {
+            if ds[di] >= 0 && ds[di] < ntemps {
+                def_count[ds[di]] += 1;
+            }
+            di += 1;
+        }
+        let mut us: Vec<i32> = Vec::new();
+        opt_uses(&rows, ich, r, &mut us);
+        let mut ui = 0;
+        while ui < us.len() {
+            let t = us[ui];
+            if t >= 0 && t < ntemps {
+                if r < use_min[t] {
+                    use_min[t] = r;
+                }
+                if r > use_max[t] {
+                    use_max[t] = r;
+                }
+            }
+            ui += 1;
+        }
+        r += 1;
+    }
+    // Process loops in decreasing header order (insertion
+    // sort of indices).
+    let mut order: Vec<i32> = Vec::new();
+    let mut o = 0;
+    while o < lp_header.len() {
+        order.push(o);
+        o += 1;
+    }
+    let mut a = 1;
+    while a < order.len() {
+        let mut b = a;
+        while b > 0 && lp_header[order[b]] > lp_header[order[b - 1]] {
+            let tmp = order[b];
+            order[b] = order[b - 1];
+            order[b - 1] = tmp;
+            b -= 1;
+        }
+        a += 1;
+    }
+    let mut oi = 0;
+    while oi < order.len() {
+        let lp = order[oi];
+        let header = lp_header[lp];
+        let back = lp_end[lp];
+        let hlabel = lp_label[lp];
+        oi += 1;
+        if header == 0 {
+            continue;
+        }
+        let mut entered = false;
+        let mut e = 0;
+        while e < header {
+            let ek = ir_ins_kind(&rows, e);
+            if (ek == IR_JUMP || ek == IR_JUMPIF || ek == IR_JUMPIFNOT) && ir_ins_a(
+                &rows,
+                e,
+            ) == hlabel {
+                entered = true;
+            }
+            e += 1;
+        }
+        if entered {
+            continue;
+        }
+        // No jump from outside the region into a label
+        // inside it (that would bypass the preheader and
+        // the hoisted definitions).
+        let mut jump_in = false;
+        let mut jp = 0;
+        while jp < count {
+            if jp < header || jp >= back {
+                let jk = ir_ins_kind(&rows, jp);
+                if jk == IR_JUMP || jk == IR_JUMPIF || jk == IR_JUMPIFNOT {
+                    let jlab = ir_ins_a(&rows, jp);
+                    let mut rl = header;
+                    while rl < back {
+                        if ir_ins_kind(&rows, rl) == IR_LABEL && ir_ins_a(
+                            &rows,
+                            rl,
+                        ) == jlab {
+                            jump_in = true;
+                        }
+                        rl += 1;
+                    }
+                }
+            }
+            jp += 1;
+        }
+        if jump_in {
+            continue;
+        }
+        let cur_count = opt_row_count(&rows);
+        if back > cur_count {
+            continue;
+        }
+        let mut defined: Vec<i32> = opt_zeros(ntemps);
+        let mut has_barrier = false;
+        let mut s2 = header;
+        while s2 < back {
+            if opt_is_barrier(&rows, s2) {
+                has_barrier = true;
+            }
+            let mut ds: Vec<i32> = Vec::new();
+            opt_defs(&rows, s2, &mut ds);
+            let mut di = 0;
+            while di < ds.len() {
+                if ds[di] >= 0 && ds[di] < ntemps {
+                    defined[ds[di]] = 1;
+                }
+                di += 1;
+            }
+            s2 += 1;
+        }
+        let mut hoist: Vec<i32> = Vec::new();
+        let mut hoisted_dests: Vec<i32> = Vec::new();
+        let mut grew = true;
+        while grew {
+            grew = false;
+            let mut i2 = header + 1;
+            while i2 < back {
+                let mut already = false;
+                let mut hi = 0;
+                while hi < hoist.len() {
+                    if hoist[hi] == i2 {
+                        already = true;
+                    }
+                    hi += 1;
+                }
+                if !already {
+                    let mut ds: Vec<i32> = Vec::new();
+                    opt_defs(&rows, i2, &mut ds);
+                    if ds.len() == 1 {
+                        let dest = ds[0];
+                        if dest >= 0 && dest < ntemps && def_count[dest] == 1 && use_min[dest] > i2 && use_max[dest] < back {
+                            let mut us: Vec<i32> = Vec::new();
+                            opt_uses(&rows, ich, i2, &mut us);
+                            let mut invariant = true;
+                            let mut ui = 0;
+                            while ui < us.len() {
+                                let t = us[ui];
+                                if has_barrier && t >= 0 && t < ntemps && addr_taken[t] == 1 {
+                                    let mut is_hoisted2 = false;
+                                    let mut hd2 = 0;
+                                    while hd2 < hoisted_dests.len() {
+                                        if hoisted_dests[hd2] == t {
+                                            is_hoisted2 = true;
+                                        }
+                                        hd2 += 1;
+                                    }
+                                    if !is_hoisted2 {
+                                        invariant = false;
+                                    }
+                                }
+                                if t >= 0 && t < ntemps && defined[t] == 1 {
+                                    let mut is_hoisted = false;
+                                    let mut hd = 0;
+                                    while hd < hoisted_dests.len() {
+                                        if hoisted_dests[hd] == t {
+                                            is_hoisted = true;
+                                        }
+                                        hd += 1;
+                                    }
+                                    if !is_hoisted {
+                                        invariant = false;
+                                    }
+                                }
+                                ui += 1;
+                            }
+                            // Definition must dominate uses:
+                            // straight-line loop prefix only.
+                            let mut jump_if_nots = 0;
+                            let mut dominates = true;
+                            let mut pk = header + 1;
+                            while pk < i2 {
+                                let pkk = ir_ins_kind(&rows, pk);
+                                if pkk == IR_JUMPIFNOT {
+                                    jump_if_nots += 1;
+                                    if jump_if_nots > 1 {
+                                        dominates = false;
+                                    }
+                                } else if pkk == IR_LABEL || pkk == IR_JUMP || pkk == IR_JUMPIF {
+                                    dominates = false;
+                                }
+                                pk += 1;
+                            }
+                            if !dominates {
+                                invariant = false;
+                            }
+                            let kind = ir_ins_kind(&rows, i2);
+                            let mut kind_ok = false;
+                            if kind == IR_CONST || kind == IR_FLOATCONST {
+                                kind_ok = true;
+                            } else if kind == IR_BIN {
+                                let op = ir_ins_a(&rows, i2);
+                                if op != IR_BIN_DIV && op != IR_BIN_MOD && op != IR_BIN_FDIV && op != IR_BIN_STREQ && op != IR_BIN_STRNE && op != IR_BIN_STRCMP {
+                                    kind_ok = true;
+                                }
+                            } else if kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_STRLEN {
+                                kind_ok = !has_barrier;
+                            }
+                            if invariant && kind_ok {
+                                hoist.push(i2);
+                                hoisted_dests.push(dest);
+                                grew = true;
+                            }
+                        }
+                    }
+                }
+                i2 += 1;
+            }
+        }
+        if hoist.len() > 0 {
+            // Rebuild: rows[..header] + hoisted (in original
+            // order) + rows[header..] without hoisted.
+            let mut out: Vec<i32> = Vec::new();
+            let mut p = 0;
+            while p < header {
+                opt_push_row(&mut out, &rows, p);
+                p += 1;
+            }
+            let mut s3 = header + 1;
+            while s3 < back {
+                let mut is_hoist = false;
+                let mut hi = 0;
+                while hi < hoist.len() {
+                    if hoist[hi] == s3 {
+                        is_hoist = true;
+                    }
+                    hi += 1;
+                }
+                if is_hoist {
+                    opt_push_row(&mut out, &rows, s3);
+                }
+                s3 += 1;
+            }
+            let mut p2 = header;
+            while p2 < cur_count {
+                let mut is_hoist = false;
+                let mut hi = 0;
+                while hi < hoist.len() {
+                    if hoist[hi] == p2 {
+                        is_hoist = true;
+                    }
+                    hi += 1;
+                }
+                if !is_hoist {
+                    opt_push_row(&mut out, &rows, p2);
+                }
+                p2 += 1;
+            }
+            rows = out;
+        }
+    }
+    return rows;
+}
+
+// ---------- stage 2: inlining ----------
+// Mirrors inline_round in src/opt.rs (V4.9.md §5): small
+// callees (<=32 rows, <=64 with a single call site), not
+// main/kernel_main or synthesized async/dyn functions, no
+// Asm/Exit, caller/callee in different call-graph SCCs.
+// Callee temps offset above the caller's ntemps, arguments
+// copied into mapped param temps, labels remapped fresh,
+// Return becomes copy-to-dest + jump to an end label.
+// Budget: 4 rounds, caller grows <=1024 rows per round.
+
+pub fn opt_fn_index(fn_names: &Vec<String>, name: &str) -> i32 {
+    let mut i = 0;
+    while i < fn_names.len() {
+        if fn_names[i] == name {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Kosaraju SCC ids over a flat adjacency list
+// (adj_start[f]..adj_start[f+1] into adj_to).
+pub fn opt_scc(nfns: i32, adj_start: &Vec<i32>, adj_to: &Vec<i32>) -> Vec<i32> {
+    // Reverse adjacency.
+    let mut rdeg: Vec<i32> = opt_zeros(nfns);
+    let mut e = 0;
+    while e < adj_to.len() {
+        rdeg[adj_to[e]] += 1;
+        e += 1;
+    }
+    let mut rstart: Vec<i32> = Vec::new();
+    let mut acc = 0;
+    let mut f = 0;
+    while f < nfns {
+        rstart.push(acc);
+        acc += rdeg[f];
+        f += 1;
+    }
+    rstart.push(acc);
+    let mut rto: Vec<i32> = opt_zeros(adj_to.len());
+    let mut rfill: Vec<i32> = ir_opt_copy_i32(&rstart);
+    let mut u = 0;
+    while u < nfns {
+        let mut ei = adj_start[u];
+        while ei < adj_start[u + 1] {
+            let v = adj_to[ei];
+            rto[rfill[v]] = u;
+            rfill[v] += 1;
+            ei += 1;
+        }
+        u += 1;
+    }
+    // First pass: finishing order (iterative DFS).
+    let mut visited: Vec<i32> = opt_zeros(nfns);
+    let mut order: Vec<i32> = Vec::new();
+    let mut start = 0;
+    while start < nfns {
+        if visited[start] == 0 {
+            visited[start] = 1;
+            let mut stack_v: Vec<i32> = Vec::new();
+            let mut stack_e: Vec<i32> = Vec::new();
+            stack_v.push(start);
+            stack_e.push(adj_start[start]);
+            let mut sp = 1;
+            while sp > 0 {
+                let v = stack_v[sp - 1];
+                let ei = stack_e[sp - 1];
+                if ei < adj_start[v + 1] {
+                    stack_e[sp - 1] = ei + 1;
+                    let to = adj_to[ei];
+                    if visited[to] == 0 {
+                        visited[to] = 1;
+                        if sp < stack_v.len() {
+                            stack_v[sp] = to;
+                            stack_e[sp] = adj_start[to];
+                        } else {
+                            stack_v.push(to);
+                            stack_e.push(adj_start[to]);
+                        }
+                        sp += 1;
+                    }
+                } else {
+                    order.push(v);
+                    sp -= 1;
+                }
+            }
+        }
+        start += 1;
+    }
+    // Second pass on the reverse graph.
+    let mut comp: Vec<i32> = Vec::new();
+    let mut z = 0;
+    while z < nfns {
+        comp.push(-1);
+        z += 1;
+    }
+    let mut cid = 0;
+    let mut oi = order.len() - 1;
+    while oi >= 0 {
+        let s = order[oi];
+        if comp[s] < 0 {
+            comp[s] = cid;
+            let mut stack: Vec<i32> = Vec::new();
+            stack.push(s);
+            let mut sp = 1;
+            while sp > 0 {
+                sp -= 1;
+                let v = stack[sp];
+                let mut ei = rstart[v];
+                while ei < rstart[v + 1] {
+                    let to = rto[ei];
+                    if comp[to] < 0 {
+                        comp[to] = cid;
+                        if sp < stack.len() {
+                            stack[sp] = to;
+                        } else {
+                            stack.push(to);
+                        }
+                        sp += 1;
+                    }
+                    ei += 1;
+                }
+            }
+            cid += 1;
+        }
+        oi -= 1;
+    }
+    return comp;
+}
+
+pub fn opt_inline_eligible(
+    fn_names: &Vec<String>,
+    fn_meta: &Vec<i32>,
+    ins: &Vec<i32>,
+    f: i32,
+    sites: i32,
+) -> bool {
+    let name = &fn_names[f];
+    if name == "main" || name == "kernel_main" {
+        return false;
+    }
+    if name.starts_with("__async") || name.starts_with("__dyn_drop") {
+        return false;
+    }
+    let base = f * IR_FN_STRIDE;
+    let ins_len = fn_meta[base + 3];
+    let mut limit = 12;
+    if sites <= 1 {
+        limit = 48;
+    }
+    if ins_len > limit || ins_len == 0 {
+        return false;
+    }
+    let ins_start = fn_meta[base + 2];
+    let mut r = 0;
+    while r < ins_len {
+        let kind = ir_ins_kind(ins, ins_start + r);
+        if kind == IR_ASM || kind == IR_EXIT {
+            return false;
+        }
+        r += 1;
+    }
+    return true;
+}
+
+// Remap one callee row's temps by `base` and its label (if
+// any) through the label map, appending remapped ich
+// entries for call args / enum payloads. Writes the new
+// row into `out`.
+pub fn opt_remap_row(
+    ins: &Vec<i32>,
+    row: i32,
+    ich: &mut Vec<i32>,
+    base: i32,
+    lab_old: &mut Vec<i32>,
+    lab_new: &mut Vec<i32>,
+    label_holder: &mut Vec<i32>,
+    out: &mut Vec<i32>,
+) {
+    let kind = ir_ins_kind(ins, row);
+    let mut dest = ir_ins_dest(ins, row);
+    let mut a = ir_ins_a(ins, row);
+    let mut b = ir_ins_b(ins, row);
+    let mut c = ir_ins_c(ins, row);
+    let mut d = ir_ins_d(ins, row);
+    let mut lst = ir_ins_lst(ins, row);
+    let llen = ir_ins_llen(ins, row);
+    if dest >= 0 {
+        dest += base;
+    }
+    if kind == IR_COPY || kind == IR_STRFROM || kind == IR_BOXNEW || kind == IR_STRLEN || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD || kind == IR_ADDROF || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT || kind == IR_LOAD || kind == IR_LOADSIZED || kind == IR_VOLATILELOAD || kind == IR_LOADOFF {
+        a += base;
+    } else if kind == IR_UN || kind == IR_PRINT || kind == IR_ENUMNEW || kind == IR_DROP {
+        b += base;
+    } else if kind == IR_BIN {
+        b += base;
+        c += base;
+    } else if kind == IR_STORE || kind == IR_STORESIZED || kind == IR_VOLATILESTORE || kind == IR_INDEXADDR || kind == IR_VECPUSH || kind == IR_VECINDEXADDR || kind == IR_SLICEINDEXADDR || kind == IR_STRINDEX {
+        a += base;
+        b += base;
+    } else if kind == IR_STOREOFF {
+        a += base;
+        c += base;
+    } else if kind == IR_SLICENEW || kind == IR_SLICEOFARRAY {
+        a += base;
+        b += base;
+        c += base;
+        d += base;
+    } else if kind == IR_RETURN {
+        if a >= 0 {
+            a += base;
+        }
+    } else if kind == IR_DYNCALL {
+        a += base;
+        let new_lst = ich.len();
+        let mut k = 0;
+        while k < llen {
+            ich.push(ich[lst + k] + base);
+            k += 1;
+        }
+        lst = new_lst;
+    } else if kind == IR_CALL || kind == IR_ENUMNEWMULTI {
+        let new_lst = ich.len();
+        let mut k = 0;
+        while k < llen {
+            ich.push(ich[lst + k] + base);
+            k += 1;
+        }
+        lst = new_lst;
+    } else if kind == IR_SIMD {
+        // a = op, b = kind, c/d/lst = operands a/b/c.
+        if a == IR_SIMD_OP_SPLAT {
+            c += base;
+        } else if a == IR_SIMD_OP_LOAD {
+            c += base;
+            d += base;
+        } else if a == IR_SIMD_OP_NEG || a == IR_SIMD_OP_REDUCE_ADD || a == IR_SIMD_OP_ANY || a == IR_SIMD_OP_ALL {
+            c += base;
+        } else if a == IR_SIMD_OP_EXTRACT {
+            c += base;
+            d += base;
+        } else if a == IR_SIMD_OP_INSERT || a == IR_SIMD_OP_STORE {
+            c += base;
+            d += base;
+            lst += base;
+        } else if a == IR_SIMD_OP_SELECT {
+            c += base;
+            d += base;
+            lst += base;
+        } else {
+            c += base;
+            d += base;
+        }
+    }
+    if kind == IR_JUMP || kind == IR_JUMPIF || kind == IR_JUMPIFNOT {
+        if kind != IR_JUMP {
+            b += base;
+        }
+        a = opt_remap_label(a, &mut *lab_old, &mut *lab_new, &mut *label_holder);
+    } else if kind == IR_LABEL {
+        a = opt_remap_label(a, &mut *lab_old, &mut *lab_new, &mut *label_holder);
+    }
+    ir_ins_push(&mut *out, kind, dest, a, b, c, d, lst, llen);
+}
+
+pub fn opt_remap_label(
+    label: i32,
+    lab_old: &mut Vec<i32>,
+    lab_new: &mut Vec<i32>,
+    label_holder: &mut Vec<i32>,
+) -> i32 {
+    let mut i = 0;
+    while i < lab_old.len() {
+        if lab_old[i] == label {
+            return lab_new[i];
+        }
+        i += 1;
+    }
+    let fresh = label_holder[0];
+    label_holder[0] = fresh + 1;
+    lab_old.push(label);
+    lab_new.push(fresh);
+    return fresh;
+}
+
+// One inlining round: rebuilds ins into new_ins (fn_meta
+// updated in place), returns true if anything inlined.
+// Callee bodies are read from the original `ins` snapshot.
+pub fn opt_inline_round(
+    fn_names: &Vec<String>,
+    fn_meta: &mut Vec<i32>,
+    fnch: &Vec<i32>,
+    ins: &Vec<i32>,
+    ich: &mut Vec<i32>,
+    call_names: &Vec<String>,
+    new_ins: &mut Vec<i32>,
+    label_holder: &mut Vec<i32>,
+    changed_flags: &mut Vec<i32>,
+) -> bool {
+    let nfns = fn_names.len();
+    // Snapshot of fn_meta: callee bodies are read from the
+    // original `ins` arena, so their start/len/ntemps must
+    // come from the round-start meta, not the meta being
+    // updated as callers are rebuilt.
+    let meta_snap: Vec<i32> = ir_opt_copy_i32(&*fn_meta);
+    // Call graph edges (deduped per caller) + site counts.
+    let mut sites: Vec<i32> = opt_zeros(nfns);
+    let mut deg: Vec<i32> = opt_zeros(nfns);
+    let mut edge_to: Vec<i32> = Vec::new();
+    let mut edge_from: Vec<i32> = Vec::new();
+    let mut f = 0;
+    while f < nfns {
+        let base = f * IR_FN_STRIDE;
+        let ins_start = fn_meta[base + 2];
+        let ins_len = fn_meta[base + 3];
+        let mut r = 0;
+        while r < ins_len {
+            let row = ins_start + r;
+            if ir_ins_kind(ins, row) == IR_CALL {
+                let callee = opt_fn_index(fn_names, &call_names[ir_ins_a(ins, row)]);
+                if callee >= 0 {
+                    sites[callee] += 1;
+                    let mut seen = false;
+                    let mut e = 0;
+                    while e < edge_to.len() {
+                        if edge_from[e] == f && edge_to[e] == callee {
+                            seen = true;
+                        }
+                        e += 1;
+                    }
+                    if !seen {
+                        edge_from.push(f);
+                        edge_to.push(callee);
+                        deg[f] += 1;
+                    }
+                }
+            }
+            r += 1;
+        }
+        f += 1;
+    }
+    // Flat adjacency grouped by caller.
+    let mut adj_start: Vec<i32> = Vec::new();
+    let mut acc = 0;
+    let mut f2 = 0;
+    while f2 < nfns {
+        adj_start.push(acc);
+        acc += deg[f2];
+        f2 += 1;
+    }
+    adj_start.push(acc);
+    let mut adj_to: Vec<i32> = opt_zeros(edge_to.len());
+    let mut fill: Vec<i32> = ir_opt_copy_i32(&adj_start);
+    let mut e2 = 0;
+    while e2 < edge_to.len() {
+        let from = edge_from[e2];
+        adj_to[fill[from]] = edge_to[e2];
+        fill[from] += 1;
+        e2 += 1;
+    }
+    let comp = opt_scc(nfns, &adj_start, &adj_to);
+    let mut eligible: Vec<i32> = opt_zeros(nfns);
+    let mut f3 = 0;
+    while f3 < nfns {
+        if opt_inline_eligible(fn_names, &*fn_meta, ins, f3, sites[f3]) {
+            eligible[f3] = 1;
+        }
+        f3 += 1;
+    }
+    let mut any = false;
+    let mut caller = 0;
+    while caller < nfns {
+        let cbase = caller * IR_FN_STRIDE;
+        let ins_start = meta_snap[cbase + 2];
+        let ins_len = meta_snap[cbase + 3];
+        let mut cur_ntemps = meta_snap[cbase + 4];
+        let mut budget = 192;
+        let mut out_rows: Vec<i32> = Vec::new();
+        let mut r = 0;
+        while r < ins_len {
+            let row = ins_start + r;
+            let mut inlined = false;
+            if ir_ins_kind(ins, row) == IR_CALL {
+                let callee = opt_fn_index(fn_names, &call_names[ir_ins_a(ins, row)]);
+                if callee >= 0 && comp[caller] != comp[callee] && eligible[callee] == 1 {
+                    let kbase = callee * IR_FN_STRIDE;
+                    let k_start = meta_snap[kbase + 2];
+                    let k_len = meta_snap[kbase + 3];
+                    let k_ntemps = meta_snap[kbase + 4];
+                    let k_ret_ptr = meta_snap[kbase + 1];
+                    let ptemps_start = meta_snap[kbase + 7];
+                    let ptemps_len = meta_snap[kbase + 8];
+                    let mut expected = ptemps_len;
+                    if k_ret_ptr >= 0 {
+                        expected += 1;
+                    }
+                    let llen = ir_ins_llen(ins, row);
+                    if llen == expected && k_len <= budget {
+                        budget -= k_len;
+                        any = true;
+                        changed_flags[caller] = 1;
+                        inlined = true;
+                        let base = cur_ntemps;
+                        cur_ntemps += k_ntemps;
+                        let end_label = label_holder[0];
+                        label_holder[0] = end_label + 1;
+                        let lst = ir_ins_lst(ins, row);
+                        let mut pi = 0;
+                        while pi < ptemps_len {
+                            ir_ins_push(
+                                &mut out_rows,
+                                IR_COPY,
+                                fnch[ptemps_start + pi] + base,
+                                ich[lst + pi],
+                                -1,
+                                -1,
+                                -1,
+                                -1,
+                                0,
+                            );
+                            pi += 1;
+                        }
+                        if k_ret_ptr >= 0 {
+                            ir_ins_push(
+                                &mut out_rows,
+                                IR_COPY,
+                                k_ret_ptr + base,
+                                ich[lst + ptemps_len],
+                                -1,
+                                -1,
+                                -1,
+                                -1,
+                                0,
+                            );
+                        }
+                        let dest = ir_ins_dest(ins, row);
+                        let mut lab_old: Vec<i32> = Vec::new();
+                        let mut lab_new: Vec<i32> = Vec::new();
+                        let mut kr = 0;
+                        while kr < k_len {
+                            let krow = k_start + kr;
+                            if ir_ins_kind(ins, krow) == IR_RETURN {
+                                let src = ir_ins_a(ins, krow);
+                                if dest >= 0 && src >= 0 {
+                                    ir_ins_push(
+                                        &mut out_rows,
+                                        IR_COPY,
+                                        dest,
+                                        src + base,
+                                        -1,
+                                        -1,
+                                        -1,
+                                        -1,
+                                        0,
+                                    );
+                                }
+                                ir_ins_push(
+                                    &mut out_rows,
+                                    IR_JUMP,
+                                    -1,
+                                    end_label,
+                                    -1,
+                                    -1,
+                                    -1,
+                                    -1,
+                                    0,
+                                );
+                            } else {
+                                opt_remap_row(
+                                    ins,
+                                    krow,
+                                    &mut *ich,
+                                    base,
+                                    &mut lab_old,
+                                    &mut lab_new,
+                                    &mut *label_holder,
+                                    &mut out_rows,
+                                );
+                            }
+                            kr += 1;
+                        }
+                        ir_ins_push(&mut out_rows, IR_LABEL, -1, end_label, -1, -1, -1, -1, 0);
+                    }
+                }
+            }
+            if !inlined {
+                opt_push_row(&mut out_rows, ins, row);
+            }
+            r += 1;
+        }
+        fn_meta[cbase + 2] = opt_row_count(&*new_ins);
+        fn_meta[cbase + 3] = opt_row_count(&out_rows);
+        fn_meta[cbase + 4] = cur_ntemps;
+        let mut k = 0;
+        while k < out_rows.len() {
+            new_ins.push(out_rows[k]);
+            k += 1;
+        }
+        caller += 1;
+    }
+    return any;
+}
+
+// Optimise every function, rebuilding ins.
+// ---------- stage 5: loop rotation + panic layout ----------
+// Mirrors panic_layout / rotate_loops in src/opt.rs
+// (V4.9.md §8). Runs last, after inlining: rotation
+// removes the unconditional back-edge jump that BCE/LICM
+// recognise loops by.
+
+pub fn opt_panic_layout(rows_in: &Vec<i32>) -> Vec<i32> {
+    let mut rows: Vec<i32> = ir_opt_copy_i32(rows_in);
+    let mut again = true;
+    while again {
+        again = false;
+        let count = opt_row_count(&rows);
+        if count >= 5 {
+            let last_kind = ir_ins_kind(&rows, count - 1);
+            if last_kind == IR_RETURN || last_kind == IR_EXIT || last_kind == IR_JUMP {
+                let mut i = 0;
+                while i + 4 < count && !again {
+                    let k0 = ir_ins_kind(&rows, i);
+                    if (k0 == IR_JUMPIF || k0 == IR_JUMPIFNOT) && ir_ins_kind(
+                        &rows,
+                        i + 1,
+                    ) == IR_JUMP && ir_ins_kind(&rows, i + 2) == IR_LABEL && ir_ins_a(
+                        &rows,
+                        i + 2,
+                    ) == ir_ins_a(&rows, i) {
+                        let lok = ir_ins_a(&rows, i + 1);
+                        let mut k = i + 3;
+                        let mut ok = true;
+                        while k < count && k <= i + 10 && ir_ins_kind(
+                            &rows,
+                            k,
+                        ) != IR_EXIT {
+                            let kk = ir_ins_kind(&rows, k);
+                            if kk == IR_LABEL || kk == IR_JUMP || kk == IR_JUMPIF || kk == IR_JUMPIFNOT || kk == IR_RETURN {
+                                ok = false;
+                            }
+                            k += 1;
+                        }
+                        if ok && k < count && ir_ins_kind(
+                            &rows,
+                            k,
+                        ) == IR_EXIT && k + 1 < count && ir_ins_kind(
+                            &rows,
+                            k + 1,
+                        ) == IR_LABEL && ir_ins_a(&rows, k + 1) == lok {
+                            // Rebuild without the Jump Lok and
+                            // the panic block; panic block goes
+                            // to the end of the function.
+                            let mut out: Vec<i32> = Vec::new();
+                            let mut r = 0;
+                            while r < count {
+                                if r <= i || r > k {
+                                    opt_push_row(&mut out, &rows, r);
+                                }
+                                r += 1;
+                            }
+                            let mut r2 = i + 2;
+                            while r2 <= k {
+                                opt_push_row(&mut out, &rows, r2);
+                                r2 += 1;
+                            }
+                            rows = out;
+                            again = true;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    return rows;
+}
+
+pub fn opt_cond_pure(rows: &Vec<i32>, i: i32) -> bool {
+    let kind = ir_ins_kind(rows, i);
+    if kind == IR_CONST || kind == IR_FLOATCONST || kind == IR_COPY || kind == IR_UN || kind == IR_LOAD || kind == IR_LOADOFF || kind == IR_ADDROF || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_STRLEN || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT {
+        return true;
+    }
+    if kind == IR_BIN {
+        let op = ir_ins_a(rows, i);
+        return op != IR_BIN_DIV && op != IR_BIN_MOD && op != IR_BIN_STREQ && op != IR_BIN_STRNE && op != IR_BIN_STRCMP;
+    }
+    return false;
+}
+
+pub fn opt_rotate_loops(rows_in: &Vec<i32>, label_holder: &mut Vec<i32>) -> Vec<i32> {
+    let mut rows: Vec<i32> = ir_opt_copy_i32(rows_in);
+    let mut again = true;
+    while again {
+        again = false;
+        let count = opt_row_count(&rows);
+        let mut i = 0;
+        while i < count && !again {
+            if ir_ins_kind(&rows, i) == IR_LABEL {
+                let lhead = ir_ins_a(&rows, i);
+                let mut j = i + 1;
+                while j < count && j <= i + 6 && opt_cond_pure(&rows, j) {
+                    j += 1;
+                }
+                if j > i + 1 && j < count && ir_ins_kind(
+                    &rows,
+                    j,
+                ) == IR_JUMPIFNOT {
+                    let cond = ir_ins_b(&rows, j);
+                    let lend = ir_ins_a(&rows, j);
+                    // Find the Lend label position.
+                    let mut e = -1;
+                    let mut q = j + 1;
+                    while q < count {
+                        if ir_ins_kind(&rows, q) == IR_LABEL && ir_ins_a(
+                            &rows,
+                            q,
+                        ) == lend {
+                            e = q;
+                            q = count;
+                        } else {
+                            q += 1;
+                        }
+                    }
+                    if e > j + 2 && ir_ins_kind(
+                        &rows,
+                        e - 1,
+                    ) == IR_JUMP && ir_ins_a(&rows, e - 1) == lhead {
+                        let lbody = label_holder[0];
+                        label_holder[0] = lbody + 1;
+                        let lcond = label_holder[0];
+                        label_holder[0] = lcond + 1;
+                        let mut out: Vec<i32> = Vec::new();
+                        let mut r = 0;
+                        while r <= j {
+                            opt_push_row(&mut out, &rows, r);
+                            r += 1;
+                        }
+                        ir_ins_push(&mut out, IR_LABEL, -1, lbody, -1, -1, -1, -1, 0);
+                        let mut r2 = j + 1;
+                        while r2 < e - 1 {
+                            if ir_ins_kind(&rows, r2) == IR_JUMP && ir_ins_a(
+                                &rows,
+                                r2,
+                            ) == lhead {
+                                // continue: re-test the cond.
+                                ir_ins_push(
+                                    &mut out,
+                                    IR_JUMP,
+                                    -1,
+                                    lcond,
+                                    -1,
+                                    -1,
+                                    -1,
+                                    -1,
+                                    0,
+                                );
+                            } else {
+                                opt_push_row(&mut out, &rows, r2);
+                            }
+                            r2 += 1;
+                        }
+                        ir_ins_push(&mut out, IR_LABEL, -1, lcond, -1, -1, -1, -1, 0);
+                        let mut r3 = i + 1;
+                        while r3 < j {
+                            opt_push_row(&mut out, &rows, r3);
+                            r3 += 1;
+                        }
+                        ir_ins_push(&mut out, IR_JUMPIF, -1, lbody, cond, -1, -1, -1, 0);
+                        let mut r4 = e;
+                        while r4 < count {
+                            opt_push_row(&mut out, &rows, r4);
+                            r4 += 1;
+                        }
+                        rows = out;
+                        again = true;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    return rows;
+}
+
+pub fn opt_layout_all(
+    fn_names: &Vec<String>,
+    fn_meta: &mut Vec<i32>,
+    ins: &Vec<i32>,
+    label_holder: &mut Vec<i32>,
+) -> Vec<i32> {
+    let mut new_ins: Vec<i32> = Vec::new();
+    let mut f = 0;
+    while f < fn_names.len() {
+        let base = f * IR_FN_STRIDE;
+        let ins_start = fn_meta[base + 2];
+        let ins_len = fn_meta[base + 3];
+        let mut rows: Vec<i32> = Vec::new();
+        let mut r = 0;
+        while r < ins_len {
+            opt_push_row(&mut rows, ins, ins_start + r);
+            r += 1;
+        }
+        rows = opt_panic_layout(&rows);
+        rows = opt_rotate_loops(&rows, &mut *label_holder);
+        fn_meta[base + 2] = opt_row_count(&new_ins);
+        fn_meta[base + 3] = opt_row_count(&rows);
+        let mut k = 0;
+        while k < rows.len() {
+            new_ins.push(rows[k]);
+            k += 1;
+        }
+        f += 1;
+    }
+    return new_ins;
+}
+
+pub fn opt_optimise_all(
+    fn_names: &Vec<String>,
+    fn_meta: &mut Vec<i32>,
+    ins: &Vec<i32>,
+    ich: &mut Vec<i32>,
+    flags: &Vec<i32>,
+) -> Vec<i32> {
+    let mut new_ins: Vec<i32> = Vec::new();
+    let mut f = 0;
+    while f < fn_names.len() {
+        let base = f * IR_FN_STRIDE;
+        let ins_start = fn_meta[base + 2];
+        let ins_len = fn_meta[base + 3];
+        let ntemps = fn_meta[base + 4];
+        let mut rows: Vec<i32> = Vec::new();
+        let mut r = 0;
+        while r < ins_len {
+            opt_push_row(&mut rows, ins, ins_start + r);
+            r += 1;
+        }
+        let mut opt_rows: Vec<i32> = rows;
+        if flags.len() == 0 || flags[f] == 1 {
+            let mut holder: Vec<i32> = Vec::new();
+            holder.push(ntemps);
+            opt_rows = opt_optimise_fn(&opt_rows, &mut *ich, &mut holder);
+            fn_meta[base + 4] = holder[0];
+        }
+        fn_meta[base + 2] = opt_row_count(&new_ins);
+        fn_meta[base + 3] = opt_row_count(&opt_rows);
+        let mut k = 0;
+        while k < opt_rows.len() {
+            new_ins.push(opt_rows[k]);
+            k += 1;
+        }
+        f += 1;
+    }
+    return new_ins;
+}
+
+// The optimisation pass: per-function optimisation, then
+// inlining rounds interleaved with per-function
+// optimisation (mirrors optimise in src/opt.rs).
 pub fn ir_optimise(prog: &IrProgram) -> IrProgram {
     let mut fn_names: Vec<String> = ir_opt_copy_str(&prog.fn_names);
     let mut fn_meta: Vec<i32> = ir_opt_copy_i32(&prog.fn_meta);
@@ -160,167 +3186,72 @@ pub fn ir_optimise(prog: &IrProgram) -> IrProgram {
     let mut iss: Vec<String> = ir_opt_copy_str(&prog.iss);
     let mut strs: Vec<String> = ir_opt_copy_str(&prog.strs);
     let mut asm_strs: Vec<String> = ir_opt_copy_str(&prog.asm_strs);
-    // v4.0: the `dyn Trait` vtables are carried through
-    // unchanged (the optimiser only folds constants; the
-    // vtable functions are ordinary functions in `fn_names`).
     let mut dyn_vt_traits: Vec<String> = ir_opt_copy_str(&prog.dyn_vt_traits);
     let mut dyn_vt_mangles: Vec<String> = ir_opt_copy_str(&prog.dyn_vt_mangles);
     let mut dyn_vt_kinds: Vec<i32> = ir_opt_copy_i32(&prog.dyn_vt_kinds);
     let mut dyn_vt_fns: Vec<String> = ir_opt_copy_str(&prog.dyn_vt_fns);
     let mut dyn_vt_fns_meta: Vec<i32> = ir_opt_copy_i32(&prog.dyn_vt_fns_meta);
 
-    let mut f = 0;
-    while f < fn_names.len() {
-        let base = f * IR_FN_STRIDE;
-        let ins_start = fn_meta[base + 2];
-        let ins_len = fn_meta[base + 3];
-        let ntemps = fn_meta[base + 4];
-        let mut known_val: Vec<i32> = Vec::new();
-        let mut known_flag: Vec<i32> = Vec::new();
-        let mut t = 0;
-        while t < ntemps {
-            known_val.push(0);
-            known_flag.push(0);
-            t += 1;
-        }
-        let mut j = 0;
-        while j < ins_len {
-            let row = ins_start + j;
-            let kind = ir_ins_kind(&ins, row);
-            let dest = ir_ins_dest(&ins, row);
-            // B7 FIX (B6 bug, found by end-to-end codegen
-            // testing in B7 — minimal repro:
-            // `for i in 1..6 { println!("{}", i); }` printed
-            // `1, 2, 2, 2, ...` forever from the Ferra-built
-            // binary, while the Rust-built binary prints
-            // `1..5`). The single forward pass below tracked
-            // a temp as a known constant from its
-            // initialisation and never invalidated it across
-            // a jump target: the loop variable `t2` stayed
-            // "known = 1" (from `t2 = t0`, `t0 = 1`) inside
-            // the loop, so `t2 = t2 + 1` folded to the
-            // constant `2` and `t2 < 6` folded to constant
-            // `1` — the loop could never advance or exit.
-            // A label is a merge point: control can arrive
-            // there from a back edge (or another branch)
-            // carrying a different value for any temp, so
-            // every known constant is forgotten at every
-            // label and at every jump (a jump's fall-through
-            // successor is only reachable via a label,
-            // which clears anyway; clearing at the jump too
-            // keeps the invariant local to this loop). This
-            // is deliberately conservative: straight-line
-            // folding (`1 + 2 * 3` -> `7`) is unaffected,
-            // and observable behaviour is unchanged — the
-            // Rust compiler does not fold across a
-            // back-edge either.
-            //
-            // v3.1.0: the same forgetting applies at every
-            // instruction that can write through a pointer.
-            // A raw-pointer store (`*p = v`, a field/index
-            // store, a volatile store) writes to a slot the
-            // tracker cannot name — the store's address temp
-            // is not the variable's temp — so a temp whose
-            // address escaped keeps a stale "known" value
-            // across it (`*p = 10` then `x + 1` folded to
-            // `6` when `x` was `5`). An `asm!` block writes
-            // its `out` / `inout` operands the same way
-            // (the status byte of a serial-port poll folded
-            // to `0`, so the poll loop never exited). A call
-            // can write through any pointer it receives, so
-            // it forgets everything too. The Rust compiler
-            // has no folding pass at all, so this is purely
-            // a Ferra-optimizer soundness rule.
-            if kind == IR_LABEL || kind == IR_JUMP || kind == IR_JUMPIF || kind == IR_JUMPIFNOT || kind == IR_ASM || kind == IR_STORE || kind == IR_STORESIZED || kind == IR_STOREOFF || kind == IR_VOLATILESTORE || kind == IR_CALL {
-                let mut u = 0;
-                while u < ntemps {
-                    known_flag[u] = 0;
-                    u += 1;
-                }
+    let no_flags: Vec<i32> = Vec::new();
+    ins = opt_optimise_all(&fn_names, &mut fn_meta, &ins, &mut ich, &no_flags);
+    // Fresh label ids must not collide with existing ones.
+    let mut next_label = 0;
+    let total = opt_row_count(&ins);
+    let mut r = 0;
+    while r < total {
+        let kind = ir_ins_kind(&ins, r);
+        if kind == IR_JUMP || kind == IR_JUMPIF || kind == IR_JUMPIFNOT || kind == IR_LABEL {
+            if ir_ins_a(&ins, r) >= next_label {
+                next_label = ir_ins_a(&ins, r) + 1;
             }
-            if kind == IR_CONST {
-                if dest >= 0 && dest < ntemps {
-                    known_val[dest] = ir_ins_a(&ins, row);
-                    known_flag[dest] = 1;
-                }
-            } else if kind == IR_COPY {
-                let src = ir_ins_a(&ins, row);
-                if dest >= 0 && dest < ntemps {
-                    if src >= 0 && src < ntemps && known_flag[src] == 1 {
-                        known_val[dest] = known_val[src];
-                        known_flag[dest] = 1;
-                    } else {
-                        known_flag[dest] = 0;
-                    }
-                }
-            } else if kind == IR_BIN {
-                let op = ir_ins_a(&ins, row);
-                let lhs = ir_ins_b(&ins, row);
-                let rhs = ir_ins_c(&ins, row);
-                let mut folded = 0;
-                let mut val = 0;
-                if lhs >= 0 && lhs < ntemps && rhs >= 0 && rhs < ntemps && known_flag[lhs] == 1 && known_flag[rhs] == 1 {
-                    if ir_opt_binop_foldable(op, known_val[rhs]) {
-                        val = ir_opt_const_binop(op, known_val[lhs], known_val[rhs]);
-                        folded = 1;
-                    }
-                }
-                if folded == 1 {
-                    ir_ins_set(&mut ins, row, 0, IR_CONST);
-                    ir_ins_set(&mut ins, row, 2, val);
-                    ir_ins_set(&mut ins, row, 3, -1);
-                    ir_ins_set(&mut ins, row, 4, -1);
-                    if dest >= 0 && dest < ntemps {
-                        known_val[dest] = val;
-                        known_flag[dest] = 1;
-                    }
-                } else if dest >= 0 && dest < ntemps {
-                    known_flag[dest] = 0;
-                }
-            } else if kind == IR_UN {
-                let op = ir_ins_a(&ins, row);
-                let src = ir_ins_b(&ins, row);
-                let mut folded = 0;
-                let mut val = 0;
-                if src >= 0 && src < ntemps && known_flag[src] == 1 {
-                    if op == IR_UN_NEG {
-                        val = 0 - known_val[src];
-                        folded = 1;
-                    } else if op == IR_UN_NOTBOOL {
-                        if known_val[src] == 0 {
-                            val = 1;
-                        } else {
-                            val = 0;
-                        }
-                        folded = 1;
-                    } else if op == IR_UN_NOTINT {
-                        val = 0 - known_val[src] - 1;
-                        folded = 1;
-                    }
-                }
-                if folded == 1 {
-                    ir_ins_set(&mut ins, row, 0, IR_CONST);
-                    ir_ins_set(&mut ins, row, 2, val);
-                    ir_ins_set(&mut ins, row, 3, -1);
-                    if dest >= 0 && dest < ntemps {
-                        known_val[dest] = val;
-                        known_flag[dest] = 1;
-                    }
-                } else if dest >= 0 && dest < ntemps {
-                    known_flag[dest] = 0;
-                }
-            } else {
-                // Any other instruction that defines a temp
-                // makes it unknown. (Drop/Print/Store/VecPush
-                // carry their temp in slot b or a with dest -1;
-                // they define nothing.)
-                if dest >= 0 && dest < ntemps {
-                    known_flag[dest] = 0;
-                }
-            }
-            j += 1;
         }
-        f += 1;
+        r += 1;
     }
-    return ir_program_new(fn_names, fn_meta, fnch, fn_strs, ins, ich, call_names, irt, irch, iss, strs, asm_strs, dyn_vt_traits, dyn_vt_mangles, dyn_vt_kinds, dyn_vt_fns, dyn_vt_fns_meta);
+    let mut label_holder: Vec<i32> = Vec::new();
+    label_holder.push(next_label);
+    let mut round = 0;
+    while round < 3 {
+        let mut new_ins: Vec<i32> = Vec::new();
+        let mut changed_flags: Vec<i32> = opt_zeros(fn_names.len());
+        let changed = opt_inline_round(
+            &fn_names,
+            &mut fn_meta,
+            &fnch,
+            &ins,
+            &mut ich,
+            &call_names,
+            &mut new_ins,
+            &mut label_holder,
+            &mut changed_flags,
+        );
+        ins = new_ins;
+        if !changed {
+            break;
+        }
+        ins = opt_optimise_all(&fn_names, &mut fn_meta, &ins, &mut ich, &changed_flags);
+        round += 1;
+    }
+    // Stage 5 layout runs last (mirrors optimise in
+    // src/opt.rs): rotation removes the unconditional
+    // back-edge jump that BCE/LICM recognise loops by.
+    ins = opt_layout_all(&fn_names, &mut fn_meta, &ins, &mut label_holder);
+    return ir_program_new(
+        fn_names,
+        fn_meta,
+        fnch,
+        fn_strs,
+        ins,
+        ich,
+        call_names,
+        irt,
+        irch,
+        iss,
+        strs,
+        asm_strs,
+        dyn_vt_traits,
+        dyn_vt_mangles,
+        dyn_vt_kinds,
+        dyn_vt_fns,
+        dyn_vt_fns_meta,
+    );
 }

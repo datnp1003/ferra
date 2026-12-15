@@ -32,6 +32,8 @@ For current project status, start with `.agents/plan.md`.
 - `docs/design/V4.5.md` — v4.5.0: unit tests — `#[test]`, `ferra test` discovery/harness/reporting, `assert!`/`assert_eq!`, normal-build exclusion, `std::process::run_capture` (implemented in both compilers + verified 2026-12-11)
 - `docs/design/V4.6.md` — v4.7.0: `std::time` completed (wall-clock parts/millis, monotonic instant + elapsed) + `std::fs::append`/`append_bytes` (implemented in both compilers + verified 2026-12-11)
 - `docs/design/V4.7.md` — v4.7.0: DOGFOOD 15/1 fixes, struct `Result` payloads, `std::path`, float math, HashMap `values()`, `Vec::sort`, iterator adapters (bare fn names), `std::io` buffered reader/writer, `std::process` spawn/wait/pipes (design frozen 2026-12-11, Dat's decision)
+- `docs/design/V4.8.md` — v4.8.0: explicit SIMD vector types (`f32x4`/`f64x2`/`i32x4`/`i64x2`, SSE2 baseline, cmp masks, load/store; AVX2/NEON/auto-vectorization deferred) — implemented in both compilers + verified 2026-12-15; see docs/self-hosting/PORT-V4.8.md
+- `docs/design/V4.9.md` — v4.9.0: compiler optimisation (IR pass, inlining, bounds-check elimination, LICM + copy-back, loop rotation + panic layout, PGO design deferred) — implemented in both compilers + verified 2026-12-15; see docs/self-hosting/PORT-V4.9.md
 - `docs/design/NET.md` — `std::net` (TCP/UDP sockets) + HTTP library (`packages/http/`) and example server (`packages/hello-server/`)
 - `docs/design/LSP-FMT.md` — v2.0: formatter + language server, plus implementation notes
 - `docs/design/WINDOWS-MACOS.md` — Windows (PE32+) and macOS (Mach-O x86-64 + ARM64) targets: design + implementation record; macOS verified structurally only
@@ -56,6 +58,8 @@ For current project status, start with `.agents/plan.md`.
 - `docs/self-hosting/PORT-V4.5.md` — porting v4.5.0 (unit tests) to the Ferra-written compiler (re-bootstrap stage-2 vs stage-3 byte-identical 5,557,145 bytes; e2e harness 175/175; LSP harness 144/144)
 - `docs/self-hosting/PORT-V4.6.md` — porting v4.7.0 (`std::time` + `std::fs` append) to the Ferra-written compiler (re-bootstrap stage-2 vs stage-3 byte-identical; datetime 38/38, log 16/16)
 - `docs/self-hosting/PORT-V4.3.1.md` — porting v4.3.1 (`[features]`, optional deps, `#[cfg(feature)]`) to the Ferra-written compiler (fixpoint resolver, cfg side-table; re-bootstrap stage-2 vs stage-3 byte-identical 5,401,152 bytes; e2e harness 150/150; LSP harness 137/137)
+- `docs/self-hosting/PORT-V4.8.md` — porting v4.8.0 SIMD to the Ferra-written compiler (flat-arena IR_SIMD packing, direct SSE2 emission, LSP completion/hover/signature help; re-bootstrap stage-2 vs stage-3 byte-identical 5,982,616 bytes; Rust one-slot deref-store divergence recorded)
+- `docs/self-hosting/PORT-V4.9.md` — v4.9.0 compiler optimisation in both compilers (stages 0–6: deref fix, IR optimiser, inlining, bounds-check elimination, LICM + copy-back, loop rotation + panic layout, PGO deferred; re-bootstrap stage-2 vs stage-3 byte-identical 6,780,624 bytes; bench scalar 767→391 ms, f32x4 549→360 ms, opt_kernel 779→337 ms)
 - `ferra-src/STRUCTURE.md` — canonical compiler structure
 - `ferra-src/STAGE1.md` — bootstrap profiling, RAM / freelist notes
 - `ferra-src-clean/REBUILD.md` — clean-rebuild audit

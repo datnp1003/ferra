@@ -615,6 +615,38 @@ pub fn analysis_builtin_methods(recv_ty: &str, names: &mut Vec<String>, details:
         analysis_builtin_add(&mut *names, &mut *details, &base, "join", "self", &tt);
         return;
     }
+    // v4.8: SIMD vector methods (docs/design/V4.8.md
+    // sections 3-5).
+    if base == "f32x4" || base == "f64x2" || base == "i32x4" || base == "i64x2" {
+        let mut lane = String::from("i64");
+        if base == "f32x4" {
+            lane = String::from("f32");
+        }
+        if base == "f64x2" {
+            lane = String::from("f64");
+        }
+        if base == "i32x4" {
+            lane = String::from("i32");
+        }
+        analysis_builtin_add(&mut *names, &mut *details, &base, "extract", "&self, index: i32", &lane);
+        let p_insert = format!("&self, index: i32, value: {}", lane);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "insert", &p_insert, &base);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "reduce_add", "&self", &lane);
+        let p_cmp = format!("&self, other: {}", base);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "cmp_eq", &p_cmp, &base);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "cmp_ne", &p_cmp, &base);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "cmp_lt", &p_cmp, &base);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "cmp_le", &p_cmp, &base);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "cmp_gt", &p_cmp, &base);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "cmp_ge", &p_cmp, &base);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "any", "&self", "bool");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "all", "&self", "bool");
+        let p_select = format!("&self, then: {}, else: {}", base, base);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "select", &p_select, &base);
+        let p_store = format!("&self, data: &mut Vec<{}>, offset: i32", lane);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "store", &p_store, "");
+        return;
+    }
     if base == "i8" || base == "i16" || base == "i32" || base == "i64" || base == "u8" || base == "u16" || base == "u32" || base == "u64" || base == "isize" || base == "usize" || base == "f32" || base == "f64" || base == "bool" {
         analysis_builtin_add(&mut *names, &mut *details, &base, "to_string", "&self", "String");
         return;
@@ -3623,7 +3655,7 @@ fn analysis_is_builtin_type(name: &str) -> bool {
     if name == "String" || name == "str" || name == "Vec" || name == "HashMap" || name == "Option" || name == "Result" || name == "Box" || name == "Mutex" || name == "Sender" || name == "Receiver" || name == "JoinHandle" || name == "Condvar" || name == "MutexGuard" || name == "TcpListener" || name == "TcpStream" || name == "UdpSocket" {
         return true;
     }
-    if name == "i8" || name == "i16" || name == "i32" || name == "i64" || name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "isize" || name == "usize" || name == "f32" || name == "f64" || name == "bool" || name == "char" {
+    if name == "i8" || name == "i16" || name == "i32" || name == "i64" || name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "isize" || name == "usize" || name == "f32" || name == "f64" || name == "bool" || name == "char" || name == "f32x4" || name == "f64x2" || name == "i32x4" || name == "i64x2" {
         return true;
     }
     return false;
@@ -3925,6 +3957,43 @@ fn analysis_assoc_fn_detail(path: &str) -> String {
     }
     if path == "Mutex::new" {
         return String::from("fn Mutex::new(value: T) -> Mutex<T>");
+    }
+    // v4.8: SIMD associated functions.
+    if path == "f32x4::splat" {
+        return String::from("fn f32x4::splat(x: f32) -> f32x4");
+    }
+    if path == "f32x4::new" {
+        return String::from("fn f32x4::new(a: f32, b: f32, c: f32, d: f32) -> f32x4");
+    }
+    if path == "f32x4::load" {
+        return String::from("fn f32x4::load(data: &[f32], offset: i32) -> f32x4");
+    }
+    if path == "f64x2::splat" {
+        return String::from("fn f64x2::splat(x: f64) -> f64x2");
+    }
+    if path == "f64x2::new" {
+        return String::from("fn f64x2::new(a: f64, b: f64) -> f64x2");
+    }
+    if path == "f64x2::load" {
+        return String::from("fn f64x2::load(data: &[f64], offset: i32) -> f64x2");
+    }
+    if path == "i32x4::splat" {
+        return String::from("fn i32x4::splat(x: i32) -> i32x4");
+    }
+    if path == "i32x4::new" {
+        return String::from("fn i32x4::new(a: i32, b: i32, c: i32, d: i32) -> i32x4");
+    }
+    if path == "i32x4::load" {
+        return String::from("fn i32x4::load(data: &[i32], offset: i32) -> i32x4");
+    }
+    if path == "i64x2::splat" {
+        return String::from("fn i64x2::splat(x: i64) -> i64x2");
+    }
+    if path == "i64x2::new" {
+        return String::from("fn i64x2::new(a: i64, b: i64) -> i64x2");
+    }
+    if path == "i64x2::load" {
+        return String::from("fn i64x2::load(data: &[i64], offset: i32) -> i64x2");
     }
     if path == "Condvar::new" || path == "std::sync::Condvar::new" {
         return String::from("fn Condvar::new() -> Condvar");

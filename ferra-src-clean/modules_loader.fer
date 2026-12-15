@@ -1709,7 +1709,7 @@ fn rw_clear_err(rw: &mut Vec<i32>, rwm: &mut Vec<String>) {
 // Builtin type names the rewriter never touches (Rust
 // `is_builtin_type_name`).
 pub fn rw_is_builtin_type(name: &str) -> bool {
-    return name == "i8" || name == "i16" || name == "i32" || name == "i64" || name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "isize" || name == "usize" || name == "f32" || name == "f64" || name == "bool" || name == "char" || name == "str" || name == "String" || name == "Vec" || name == "Box" || name == "Option" || name == "Result" || name == "HashMap" || name == "Mutex" || name == "MutexGuard" || name == "JoinHandle" || name == "Sender" || name == "Receiver" || name == "Range" || name == "Self" || name == "__Self";
+    return name == "i8" || name == "i16" || name == "i32" || name == "i64" || name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "isize" || name == "usize" || name == "f32" || name == "f64" || name == "bool" || name == "char" || name == "str" || name == "String" || name == "Vec" || name == "Box" || name == "Option" || name == "Result" || name == "HashMap" || name == "Mutex" || name == "MutexGuard" || name == "JoinHandle" || name == "Sender" || name == "Receiver" || name == "Range" || name == "f32x4" || name == "f64x2" || name == "i32x4" || name == "i64x2" || name == "Self" || name == "__Self";
 }
 
 // Split a `::` path into segments (`"a::b::c"` ->
