@@ -12,7 +12,7 @@ Download the script, read it, then run it:
 
 ```sh
 curl -fsSL -o install.sh \
-  https://raw.githubusercontent.com/datnp1003/ferra/main/tooling/install.sh
+  https://raw.githubusercontent.com/ferra-lang/ferra/main/tooling/install.sh
 sh install.sh
 ```
 
@@ -41,9 +41,9 @@ script prints the line to add (for example
    release binary yet — see below).
 2. Resolves the version: `--version <tag>` (a leading `v` is optional),
    or the latest release via the GitHub API
-   (`api.github.com/repos/datnp1003/ferra/releases/latest`).
+   (`api.github.com/repos/ferra-lang/ferra/releases/latest`).
 3. Downloads one file from the release:
-   `https://github.com/datnp1003/ferra/releases/download/<tag>/ferra-<version>-<platform>`
+   `https://github.com/ferra-lang/ferra/releases/download/<tag>/ferra-<version>-<platform>`
    (`.exe` on Windows).
 4. Checks the download is a real executable (ELF magic on Linux/macOS,
    `MZ` on Windows) — an HTML error page is rejected, never installed.

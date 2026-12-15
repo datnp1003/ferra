@@ -74,14 +74,14 @@ release into `~/.local/bin` and verifies its SHA-256:
 
 ```sh
 curl -fsSL -o install.sh \
-  https://raw.githubusercontent.com/datnp1003/ferra/main/tooling/install.sh
+  https://raw.githubusercontent.com/ferra-lang/ferra/main/tooling/install.sh
 sh install.sh
 ```
 
 Or by hand:
 
 1. Download the release binary from the GitHub releases page:
-   `https://github.com/datnp1003/ferra/releases` (latest: v4.5.0,
+   `https://github.com/ferra-lang/ferra/releases` (latest: v4.5.0,
    see §9).
 2. Put it on your `PATH`, for example `~/.local/bin/ferra` or
    `/usr/local/bin/ferra`, and make it executable (`chmod +x`).
@@ -102,7 +102,7 @@ No other dependencies: the default codegen path emits machine code
 + ELF directly and spawns no external tools.
 
 ```sh
-git clone https://github.com/datnp1003/ferra
+git clone https://github.com/ferra-lang/ferra
 cd ferra
 cargo build --release
 ```
@@ -351,7 +351,7 @@ was not needed and was not done.
 
 ## 9. Releases
 
-Published on https://github.com/datnp1003/ferra/releases:
+Published on https://github.com/ferra-lang/ferra/releases:
 
 | Release | Published |
 |---|---|
@@ -392,7 +392,7 @@ the benchmark pack. Next, from `docs/ROADMAP.md` and
 
 ## 11. Where do I ask questions or report problems?
 
-- Repository: https://github.com/datnp1003/ferra
+- Repository: https://github.com/ferra-lang/ferra
 - Language specification: `docs/SPEC.md`
 - Living project status: `.agents/plan.md`
 - Known limitations actually hit while writing real tools:

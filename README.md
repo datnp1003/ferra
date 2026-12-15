@@ -5,11 +5,11 @@
 **A memory-safe systems language that compiles straight to native machine code.**
 
 ![version](https://img.shields.io/badge/version-4.7.0-orange)
-![targets](https://img.shields.io/badge/targets-x86--64%20%7C%20ARM64-blue)
+![targets](https://img.shields.io/badge/targets-x86--64%20%7C%20ARM64%20%7C%20FerOS-blue)
 ![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![self-hosted](https://img.shields.io/badge/self--hosted-yes-success)
 
-[Install](#install) · [Quick start](#quick-start) · [Features](#language-features) · [Documentation](docs/INDEX.md) · [Specification](docs/SPEC.md)
+[Install](#install) · [Quick start](#quick-start) · [FerOS](#feros) · [Features](#language-features) · [Documentation](docs/INDEX.md) · [Specification](docs/SPEC.md)
 
 </div>
 
@@ -48,6 +48,10 @@ fn main() {
 - **Down to bare metal.** Freestanding mode, raw pointers, inline asm and
   `volatile` for kernel code; `--boot multiboot2` images load under
   QEMU/GRUB.
+- **Builds an OS, and runs on it.** [FerOS](https://github.com/ferra-lang/feros)
+  is written in Ferra; `--target feros-x86_64` emits FerOS user
+  programs, and the compiler itself runs on FerOS and compiles
+  programs on-device.
 
 ## Platform support
 
@@ -58,6 +62,7 @@ fn main() {
 | `macos-x86_64` | Mach-O | Structural verification only |
 | `macos-aarch64` | Mach-O | Structural verification only |
 | `freestanding-x86_64` | ELF64, Multiboot2 | No OS underneath; boot under QEMU |
+| `feros-x86_64` | ELF64 (FerOS user program) | Runs in ring 3 on FerOS under QEMU |
 
 Project status and roadmap: [`.agents/plan.md`](.agents/plan.md).
 
@@ -67,7 +72,7 @@ Project status and roadmap: [`.agents/plan.md`](.agents/plan.md).
 
 ```sh
 curl -fsSL -o install.sh \
-  https://raw.githubusercontent.com/datnp1003/ferra/main/tooling/install.sh
+  https://raw.githubusercontent.com/ferra-lang/ferra/main/tooling/install.sh
 sh install.sh                     # latest release → ~/.local/bin
 sh install.sh --version v4.7.0    # a specific release
 ```
@@ -82,7 +87,7 @@ Windows installer (`install.ps1`) are described in
 Requires a stable Rust toolchain.
 
 ```sh
-git clone https://github.com/datnp1003/ferra
+git clone https://github.com/ferra-lang/ferra
 cd ferra
 cargo build --release
 ./target/release/ferra --version  # ferra 4.7.0
@@ -174,11 +179,11 @@ display-server protocol: [`docs/design/V4.3.md`](docs/design/V4.3.md).
 | Control flow | `if`/`else` expressions, `loop`/`while`/`for`, exhaustive `match`, `?` operator |
 | Abstraction | generic functions, structs and methods (monomorphized); traits with bounds, default bodies, associated types/constants and generic methods; `dyn Trait` objects and `impl Trait` returns; `impl` on structs and enums |
 | Concurrency | `std::thread::spawn`/`join`/`sleep`/`scope`, `Mutex<T>` (futex, `try_lock`), `Condvar`, atomics, `Send`/`Sync`; bounded and unbounded mpsc channels with `try_send`/`try_recv`/`select`; `async fn`/`.await` |
-| Networking | `std::net`: `TcpListener`, `TcpStream`, `UdpSocket`, IPv6, DNS, timeouts, non-blocking mode, `shutdown`/`try_clone`; packages `http` (keep-alive, chunked, router, static files), `dns`, `json`, `regex` |
+| Networking | `std::net`: `TcpListener`, `TcpStream`, `UdpSocket`, IPv6, DNS, timeouts, non-blocking mode, `shutdown`/`try_clone`; packages `http` (keep-alive, chunked, router, static files), `websocket`, `dns`, `json`, `regex`, `pg` (PostgreSQL), `redis`, `smtp` |
 | Low level | `unsafe`, raw pointers (`*const T`/`*mut T`), `asm!`, `volatile`, freestanding mode (v3.1.0) |
 | Crypto | `packages/crypto/`: SHA-2/SHA-3/SHAKE, HMAC/HKDF, AES-GCM, ChaCha20-Poly1305, X25519, P-256/P-384/P-521, RSA, ML-KEM-768, ML-DSA-65, hybrid X25519+ML-KEM combiner (v4.4.0); TLS 1.3 client and server in `packages/tls/`, interop-tested against `curl` and OpenSSL (hybrid negotiation not yet) |
 | GUI | `packages/ui/`: software framebuffer, PNG decoding, themes, widgets, layout, desktop shell; FerOS/QEMU presentation not yet available |
-| Modules and std | `mod`/`pub`, `std::env::args`, `std::fs` (read, write, append, directories), `std::time` (wall clock with nanoseconds, monotonic clock; Linux/macOS x86-64) (v4.7.0) |
+| Modules and std | `mod`/`pub`, `std::env::args`, `std::fs` (read, write, append, directories), `std::time` (wall clock with nanoseconds, monotonic clock; Linux/macOS x86-64), `std::path`, `std::math` (float math, no libc), `std::io` (`BufReader`/`BufWriter`, fds), `std::process` (spawn/wait/pipe; Linux x86-64), `Vec::sort`, `map`/`filter`/`fold` (v4.7.0) |
 | Packages | `ferra.toml` manifests, path/registry/git dependencies, workspaces, `ferra.lock`, incremental builds, `[features]` with optional dependencies (`dep:<name>`) and `#[cfg(feature = "...")]` gating (v4.3.1) |
 | Testing | `#[test]` functions, `assert!`/`assert_eq!`, `ferra test` with filters and per-test process isolation (v4.5.0) |
 
@@ -197,6 +202,26 @@ list of shipped and missing features is in [`docs/FAQ.md`](docs/FAQ.md).
 | [`editors/vscode/`](editors/vscode/) | VS Code extension: syntax highlighting, snippets, LSP client, Format/Run/Check commands. |
 
 Design and limits: [`docs/design/LSP-FMT.md`](docs/design/LSP-FMT.md).
+
+## FerOS
+
+[FerOS](https://github.com/ferra-lang/feros) is a server-first x86-64
+operating system written in Ferra freestanding mode. Ferra targets it
+directly:
+
+```sh
+ferra build hello.fer --target feros-x86_64             # FerOS user program
+ferra build tool.fer --target feros-x86_64 --feros-heap 48   # heap in MiB (1..56)
+```
+
+The output uses the FerOS `int 0x80` syscall ABI with the hosted
+runtime (`println!`, args, heap types, `std::fs`, `read_dir`).
+The Ferra-written compiler is ported to the target too: `/bin/ferra`
+runs on FerOS, compiles single-file programs and rebuilt FerOS's own
+`top` package from source, all gated under QEMU.
+Not yet: `std::net`, thread spawn and `async` on this target, and
+compiling the compiler itself or the kernel on FerOS (memory limits).
+Design: [`docs/design/FEROS-TARGET.md`](docs/design/FEROS-TARGET.md).
 
 ## How it works
 
@@ -217,7 +242,8 @@ ferra-src-clean/   Ferra-written compiler (current self-hosting lineage)
 ferra-src/         Ferra-written compiler, first lineage, kept for bootstrap fixtures
 tests/             End-to-end .fer programs, formatter goldens, borrow-error cases, LSP sessions, package fixtures
 examples/          CLI tools written in Ferra: wc, grep, wordfreq, srep, sortuniq
-packages/          Libraries (http, json, regex, dns, crypto, tls, ui) and demos (hello-server, tls-server, ui-demo, wc, …)
+packages/          Libraries (http, json, regex, dns, crypto, tls, ui, pg, redis, smtp, websocket, datetime, log,
+                   encoding, gzip, csv, xml, uuid) and demos (hello-server, tls-server, ui-demo, wc, …)
 editors/vscode/    VS Code extension
 tooling/           Installers (install.sh, install.ps1)
 bench/             Benchmark runner and recorded results

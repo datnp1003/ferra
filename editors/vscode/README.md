@@ -1,6 +1,6 @@
 # Ferra for VS Code
 
-Language support for [Ferra](https://github.com/datnp1003/ferra) — a memory-safe,
+Language support for [Ferra](https://github.com/ferra-lang/ferra) — a memory-safe,
 compiled programming language. Version 3.2.0, matching Ferra 3.2.0.
 
 ## What it provides

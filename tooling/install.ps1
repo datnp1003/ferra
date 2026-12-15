@@ -43,7 +43,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$Repo = "datnp1003/ferra"
+$Repo = "ferra-lang/ferra"
 $DownloadBase = if ($env:FERRA_DOWNLOAD_BASE) { $env:FERRA_DOWNLOAD_BASE } else { "https://github.com/$Repo/releases/download" }
 $ApiBase = if ($env:FERRA_API_BASE) { $env:FERRA_API_BASE } else { "https://api.github.com/repos/$Repo" }
 

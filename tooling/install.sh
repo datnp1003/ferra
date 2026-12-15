@@ -36,15 +36,15 @@
 #
 # Test hooks (not for normal use):
 #   FERRA_DOWNLOAD_BASE   base URL for release downloads
-#                         (default: https://github.com/datnp1003/ferra/releases/download)
+#                         (default: https://github.com/ferra-lang/ferra/releases/download)
 #   FERRA_API_BASE        base URL for the GitHub API
-#                         (default: https://api.github.com/repos/datnp1003/ferra)
+#                         (default: https://api.github.com/repos/ferra-lang/ferra)
 #   GITHUB_TOKEN          sent as a Bearer token to the GitHub API
 #                         (needed while the repo is not public)
 
 set -eu
 
-REPO="datnp1003/ferra"
+REPO="ferra-lang/ferra"
 DOWNLOAD_BASE="${FERRA_DOWNLOAD_BASE:-https://github.com/$REPO/releases/download}"
 API_BASE="${FERRA_API_BASE:-https://api.github.com/repos/$REPO}"
 
