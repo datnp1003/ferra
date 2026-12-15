@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Verify release gates
+        run: |
+          test "$(./target/release/ferra --version)" = "ferra ${GITHUB_REF_NAME#v}"
+          test "$(./target/release/ferra run tests/fib.fer)" = "55"
+          test "$(./target/release/ferra run examples/wc.fer -- examples/wc_input.txt)" = "4 13 75"
+
+      - name: Package
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          asset="ferra-${version}-linux-x86_64"
+          cp target/release/ferra "$asset"
+          sha256sum "$asset" > checksums.txt
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="docs/releases/RELEASE-${GITHUB_REF_NAME}.md"
+          gh release create "$GITHUB_REF_NAME" \
+            "ferra-${GITHUB_REF_NAME#v}-linux-x86_64" checksums.txt \
+            --verify-tag \
+            --latest \
+            --title "Ferra ${GITHUB_REF_NAME}" \
+            --notes-file "$notes"

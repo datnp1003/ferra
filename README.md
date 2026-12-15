@@ -28,8 +28,7 @@ operating systems, freestanding x86-64 environments and
 
 > **Project status:** Ferra is an experimental language and toolchain. Its
 > capabilities are substantial and continuously tested, but language and ABI
-> stability are not yet guaranteed. Versions 4.8 and 4.9 are implemented and
-> verified in the repository but have not yet been published as releases.
+> stability are not yet guaranteed.
 
 ```rust
 fn fib(n: i32) -> i32 {
