@@ -639,6 +639,85 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   + runtime, Mach-O arm64 writer + target plumbing + structural
   tests — see the verified-state entry above). Execution on a
   real Mac is Dat's manual step (docs/design/WINDOWS-MACOS.md §7.7).
+- Compiler-on-FerOS Stage 1 done 2026-12-14 (Dat approved):
+  `--target feros-x86_64` in the Rust compiler direct emitter
+  only (`docs/design/FEROS-TARGET.md`). ELF64 ET_EXEC at
+  0x2000000, PT_NOTE heap request 16 MiB, 256 KiB own stack,
+  argv from the FerOS argv page, Linux-numbered runtime
+  syscalls translated by a `ferra_feros_syscall` trampoline to
+  FerOS `int 0x80` numbers (read/write/open/close/mmap-bump/
+  nanosleep/clock/stat/unlink/mkdir/chmod/getrandom/futex-yield;
+  unmapped = -ENOSYS). Compile-time gates: `std::net`, thread
+  spawn/async, `read_dir`, `current_dir` rejected;
+  `std::process` stays Linux-only; `--emit-asm` and `ferra run`
+  rejected for the target. QEMU gate in the FerOS repo
+  (`tests/qemu/feros-target.sh`): hello (31,296 B) prints
+  `hello, ferra`, fib (31,496 B) prints 55, cat (32,520 B)
+  prints `/home/stage1.txt` and writes `/tmp/stage1-out.txt`
+  via `std::fs::write` — 8/8 passed, evidence
+  `feros/build/screenshots/stage1-serial.log`. Extra runtime
+  probe on FerOS also passed: Vec 10,000 pushes, String,
+  HashMap get 42, `std::thread::sleep(50)`, `unix_now()`.
+  Tests measured 2026-12-14: unit 546/546 (incl. 4 new FerOS
+  tests); integration dns 2, http 9, json 2, lsp 17, regex 2,
+  registry 7, tls 23, ui 9 passed; crypto 10/12 with
+  `crypto_basic`/`crypto_basic_asm` OOM-killed — reproduced at
+  clean HEAD 6d8dd1a, environment limit, not this change.
+  Release build also OOM-killed on this host (stale release
+  binary predates the target); debug build used for the gate.
+  NOT done this stage: Ferra-written compiler port (it reports
+  `feros-x86_64` as unknown target; source untouched, bootstrap
+  claims unaffected) and `--emit-asm` FerOS path — next stage.
+  The compiler itself still does not run on FerOS.
+- Compiler-on-FerOS Stage 3 done 2026-12-14 (Dat approved;
+  Stage 2 was FerFS large files in the FerOS repo): the
+  `feros-x86_64` target ported into the Ferra-written compiler
+  (`driver.fer` plumbing, `feros` flag threaded through
+  codegen/runtime, trampoline + `elf_write_feros`), bootstrap
+  stage2 == stage3 byte-identical (5,849,528 B, sha256
+  5bd069ca…). Both compilers gained `read_dir` (SYS_LIST),
+  `current_dir` ("/"), `run_capture` failure stub and
+  `--feros-heap <MiB>` (1..56, default 16). `/bin/ferra` for
+  FerOS built by stage-1 with `--feros-heap 48`: 5,852,344 B.
+  QEMU gate in the FerOS repo (`tests/qemu/stage3-compiler.sh`,
+  minimal kernel, 512 MiB, TCG): 5 host + 19/19 guest checks;
+  on-device compile of stage3.fer 30.0 s (fib=55 + file IO +
+  read_dir/current_dir, output run on FerOS), wordfreq.fer
+  39.2 s (`3 the`); evidence
+  `feros/build/screenshots/stage3-serial.log`. Measured
+  2026-12-14: unit 547/547, e2e 175/175, LSP harness 144/144,
+  lsp_sessions 17/17; fib 55 / threads_spawn 5050 /
+  threads_mutex 4000 / channels 1000+110 under stage2. NOT
+  done: `--emit-asm` FerOS path, `std::net`/thread spawn on
+  FerOS, compiler self-compile on FerOS (~913 MiB host RSS
+  for the check vs 56 MiB heap cap).
+- Compiler-on-FerOS Stage 4 done 2026-12-15 (Dat approved
+  2026-12-14; stretch): a real FerOS package (`/bin/top`,
+  source 24,800 B) rebuilt unchanged on FerOS by
+  `/bin/ferra` (5,847,728 B, heap 48 MiB), installed as
+  `/bin/top`, behaviour verified; FerOS `mkimage` raised
+  to the Stage 2 FerFS limits and assembled a
+  20,000-sector image embedding the compiler, which
+  booted with the rebuilt top. Compiler fixes: `int imm8`
+  in the direct-emitter `asm!` whitelist (both compilers),
+  AST-based std::io prelude trigger in the Ferra-written
+  compiler (was interned-string scan; top.fer 127 items
+  in both, was 143), FerOS stack reservation
+  256 KiB -> 2 MiB (codegen recursion overflowed it and
+  corrupted allocator state — spurious on-device OOM),
+  driver emits only the requested target. QEMU gate in
+  the FerOS repo (`tests/qemu/stage4-rebuild.sh`): 9 host
+  + 25/25 + 7/7 guest checks; on-device top rebuild
+  87.2 s in the passing run (45.9/46.6 s earlier runs),
+  mkimage 22.8 s; evidence
+  `feros/build/screenshots/stage4-*.log`. Measured
+  2026-12-15: unit 549/549, bootstrap stage2 == stage3
+  byte-identical (5,844,912 B), fib 55, wc 4 13 75,
+  stage3 gate re-run 19/19, FerOS selfbuild gate 20/20.
+  NOT done: compiler self-compile / kernel rebuild on
+  FerOS (900.6 MiB host RSS check, 1,702.7 MiB self-build
+  vs 56 MiB heap cap; feasibility assessed in FerOS
+  `docs/SELFBUILD.md`).
 
 ## Roadmap
 

@@ -407,3 +407,81 @@ pub fn elf_write_freestanding(code: &Vec<i32>, rodata: &Vec<i32>, data: &Vec<i32
     let _ = text_base;
     return out;
 }
+
+// ---------- FerOS ELF (compiler-on-FerOS Stage 3) ----------
+
+// FerOS ELF64: header + PT_LOAD (R+W+X at X86_FEROS_BASE,
+// `p_memsz` extends X86_FEROS_STACK_SIZE past the file
+// for the program stack) + PT_NOTE requesting
+// `heap_bytes` of heap above the image top, then `.text`
+// + `.rodata` at X86_FEROS_TEXT_OFF. The note sits
+// between the program headers and `.text`.
+// Mirrors `write_elf_feros` in `src/elf.rs`
+// (docs/design/FEROS-TARGET.md §2).
+pub fn elf_write_feros(text: &Vec<i32>, rodata: &Vec<i32>, heap_bytes: i32) -> Vec<i32> {
+    let total = X86_FEROS_TEXT_OFF + text.len() + rodata.len();
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < total {
+        out.push(0);
+        i += 1;
+    }
+    out[0] = 127;
+    out[1] = 69;
+    out[2] = 76;
+    out[3] = 70;
+    out[4] = 2;
+    out[5] = 1;
+    out[6] = 1;
+    elf_put_u16(&mut out, 16, 2);
+    elf_put_u16(&mut out, 18, 62);
+    elf_put_u32(&mut out, 20, 1);
+    elf_put_u64(&mut out, 24, X86_FEROS_BASE + X86_FEROS_TEXT_OFF);
+    elf_put_u64(&mut out, 32, 64);
+    elf_put_u64(&mut out, 40, 0);
+    elf_put_u32(&mut out, 48, 0);
+    elf_put_u16(&mut out, 52, 64);
+    elf_put_u16(&mut out, 54, 56);
+    elf_put_u16(&mut out, 56, 2);
+    // Program header 0 at offset 64: PT_LOAD.
+    elf_put_u32(&mut out, 64, 1);
+    elf_put_u32(&mut out, 68, 7);
+    elf_put_u64(&mut out, 72, 0);
+    elf_put_u64(&mut out, 80, X86_FEROS_BASE);
+    elf_put_u64(&mut out, 88, X86_FEROS_BASE);
+    elf_put_u64(&mut out, 96, total);
+    elf_put_u64(&mut out, 104, total + X86_FEROS_STACK_SIZE);
+    elf_put_u64(&mut out, 112, 4096);
+    // Program header 1 at offset 120: PT_NOTE.
+    elf_put_u32(&mut out, 120, 4);
+    elf_put_u32(&mut out, 124, 4);
+    elf_put_u64(&mut out, 128, 176);
+    elf_put_u64(&mut out, 136, X86_FEROS_BASE + 176);
+    elf_put_u64(&mut out, 144, X86_FEROS_BASE + 176);
+    elf_put_u64(&mut out, 152, 28);
+    elf_put_u64(&mut out, 160, 28);
+    elf_put_u64(&mut out, 168, 4);
+    // The note itself at offset 176: namesz 6 ("FerOS\0"),
+    // descsz 8 (one u64), type 1 (requested heap size).
+    elf_put_u32(&mut out, 176, 6);
+    elf_put_u32(&mut out, 180, 8);
+    elf_put_u32(&mut out, 184, 1);
+    out[188] = 70;
+    out[189] = 101;
+    out[190] = 114;
+    out[191] = 79;
+    out[192] = 83;
+    out[193] = 0;
+    elf_put_u64(&mut out, 196, heap_bytes);
+    let mut j = 0;
+    while j < text.len() {
+        out[X86_FEROS_TEXT_OFF + j] = text[j];
+        j += 1;
+    }
+    let mut k = 0;
+    while k < rodata.len() {
+        out[X86_FEROS_TEXT_OFF + text.len() + k] = rodata[k];
+        k += 1;
+    }
+    return out;
+}

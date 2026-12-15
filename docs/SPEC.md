@@ -786,6 +786,28 @@ JUnit/JSON output.
   dual-build and the disassembly audit are the gates run on
   this host. See §8.2 and docs/design/V3.1.md.
 
+- Sixth target (2026-12-14, Stages 1 and 3 of
+  compiler-on-FerOS): **FerOS x86-64, ELF64 user program**
+  (`--target feros-x86_64`; default output bare `<stem>`).
+  One `PT_LOAD` (RWE) at `0x2000000` with a 256 KiB stack
+  reservation in `p_memsz`, a `PT_NOTE` requesting a heap
+  above the image (16 MiB default, `--feros-heap <MiB>`
+  up to the loader's 56 MiB cap), generated `_start`
+  (stack switch, heap init, argc/argv from the FerOS argv
+  page), and the hosted runtime with every OS primitive
+  translated to the FerOS `int 0x80` syscall ABI by one
+  trampoline. `println!`, args, heap types, `std::fs`
+  read/write, `read_dir` (over `SYS_LIST`) and
+  `current_dir` (always `"/"`) work;
+  `std::process::run_capture` is a failure stub;
+  `std::net` and thread spawn/`async` are compile errors,
+  as are `--emit-asm` and `ferra run` for this target.
+  Both compilers implement the target; since Stage 3 the
+  Ferra-written compiler itself runs on FerOS and compiles
+  programs on-device (gate: FerOS repo
+  `tests/qemu/stage3-compiler.sh`). See
+  docs/design/FEROS-TARGET.md.
+
 ## 10. MVP Roadmap
 
 **v0.1 — "it runs" (2-3 weeks at a steady pace):**

@@ -95,6 +95,20 @@ pub const X86_CC_JLE: i32 = 142;
 pub const X86_BASE: i32 = 4194304;
 pub const X86_TEXT_OFF: i32 = 128;
 
+// FerOS target layout (docs/design/FEROS-TARGET.md §2,
+// mirrors the FEROS_* constants in `src/elf.rs`): load
+// base 0x2000000, `.text` at file offset 0x100 (ELF header
+// + two program headers + the 28-byte PT_NOTE), 2 MiB
+// stack reserved past `p_filesz` (was 256 KiB until
+// Stage 4: compiler codegen recursion overflowed it on
+// FerOS and corrupted the allocator state in the writable
+// `.rodata` tail below the stack — see FEROS_STACK_SIZE
+// in src/elf.rs), argv page at 0x6000000.
+pub const X86_FEROS_BASE: i32 = 33554432;
+pub const X86_FEROS_TEXT_OFF: i32 = 256;
+pub const X86_FEROS_STACK_SIZE: i32 = 2097152;
+pub const X86_FEROS_ARGV_ADDR: i32 = 100663296;
+
 // ---------- fixup kinds ----------
 
 pub const X86_FX_CODE: i32 = 0;
@@ -275,6 +289,30 @@ pub fn x86_put_u64_at(code: &mut Vec<i32>, pos: i32, v: i32) {
 pub fn x86_syscall(code: &mut Vec<i32>) {
     x86_b(&mut *code, 15);
     x86_b(&mut *code, 5);
+}
+
+// Issue the Linux syscall whose number/arguments the
+// caller set up. On the FerOS target (`feros == 1`) there
+// is no `syscall` instruction path: call the
+// `ferra_feros_syscall` translation trampoline instead,
+// which maps the Linux number to the FerOS `int 0x80` ABI
+// (docs/design/FEROS-TARGET.md §3) and preserves every
+// register except rax/rcx/r11, exactly like the Linux
+// instruction. Mirrors `Emitter::syscall` in `src/elf.rs`.
+pub fn x86_syscall_target(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, feros: i32) {
+    if feros == 1 {
+        x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_feros_syscall");
+    } else {
+        x86_syscall(&mut *code);
+    }
+}
+
+// FerOS only: raw `int 0x80` with the FerOS syscall number
+// already in rax and args in rdi/rsi/rdx. The kernel
+// preserves every register except rax.
+pub fn x86_int80(code: &mut Vec<i32>) {
+    x86_b(&mut *code, 205);
+    x86_b(&mut *code, 128);
 }
 
 pub fn x86_ret(code: &mut Vec<i32>) {

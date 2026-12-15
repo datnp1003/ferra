@@ -1022,6 +1022,21 @@ pub fn asm_encode_line(out: &mut Vec<i32>, lnum: &mut Vec<i32>, loff: &mut Vec<i
         asm_b(&mut *out, 204);
         return 1;
     }
+    // `int imm8` (CD ib): the FerOS user-space prelude
+    // issues every syscall as `int 128`, so a FerOS
+    // package source must assemble in the direct
+    // emitter for the on-device compiler (Stage 4).
+    if m == "int" {
+        if asm_check_nops(ops, 1, &mut *err) == 0 {
+            return 0;
+        }
+        if asm_op_kind(ops, 0) != ASMOP_IMM || asm_op_a(ops, 0) < 0 || asm_op_a(ops, 0) > 255 {
+            err.push(String::from("instruction 'int' needs an immediate operand between 0 and 255"));
+            return 0;
+        }
+        asm_bytes(&mut *out, 205, asm_op_a(ops, 0));
+        return 1;
+    }
     if m == "hlt" {
         if asm_check_nops(ops, 0, &mut *err) == 0 {
             return 0;

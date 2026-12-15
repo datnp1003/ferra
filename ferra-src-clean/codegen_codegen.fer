@@ -150,7 +150,7 @@ pub fn codegen_data_add(names: &mut Vec<String>, offs: &mut Vec<i32>, rodata: &V
 // messages, then the `dyn Trait` vtables, then the writable
 // `ferra_argc` / `ferra_argv` quads. Mirrors `build_rodata`
 // in `src/elf.rs`.
-pub fn codegen_build_rodata(prog: &IrProgram, strs: &Vec<String>, rodata: &mut Vec<i32>, data_names: &mut Vec<String>, data_off: &mut Vec<i32>) {
+pub fn codegen_build_rodata(prog: &IrProgram, strs: &Vec<String>, rodata: &mut Vec<i32>, data_names: &mut Vec<String>, data_off: &mut Vec<i32>, feros: i32) {
     let mut i = 0;
     while i < strs.len() {
         let s = format!("{}", strs[i]);
@@ -481,6 +481,25 @@ pub fn codegen_build_rodata(prog: &IrProgram, strs: &Vec<String>, rodata: &mut V
         rodata.push(0);
         z += 1;
     }
+    if feros == 1 {
+        // FerOS heap bump pointer/end (initialised by
+        // `_start` from the image end + stack reservation),
+        // then `ferra_image_end`: the first byte past the
+        // file image, from which `_start` derives the stack
+        // top and heap bounds (docs/design/FEROS-TARGET.md
+        // §2). Mirrors `build_rodata` in `src/elf.rs`.
+        data_names.push("ferra_feros_heap_cur".to_string());
+        data_off.push(argc_off + 56);
+        data_names.push("ferra_feros_heap_end".to_string());
+        data_off.push(argc_off + 64);
+        let mut z2 = 0;
+        while z2 < 16 {
+            rodata.push(0);
+            z2 += 1;
+        }
+        data_names.push("ferra_image_end".to_string());
+        data_off.push(rodata.len());
+    }
 }
 
 // Build `.rodata` for a freestanding program: length-prefixed
@@ -788,7 +807,7 @@ pub fn codegen_emit_bin(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32
 // Emit one IR instruction row. `f` is the function index
 // (labels are per-function). `strs` is the program's
 // string table (for `PrintLit` lengths).
-pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, asm_strs: &Vec<String>, irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, f: i32, row: i32, cerr: &mut Vec<String>) {
+pub fn codegen_emit_instr(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, asm_strs: &Vec<String>, irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, f: i32, row: i32, cerr: &mut Vec<String>) {
     let kind = ir_ins_kind(ins, row);
     let dest = ir_ins_dest(ins, row);
     let a = ir_ins_a(ins, row);
@@ -1193,7 +1212,7 @@ pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i
         x86_mov_imm32_reg(&mut *code, X86_RDI, fd);
         x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RSI, &label);
         x86_mov_imm32_reg(&mut *code, X86_RDX, len);
-        x86_syscall(&mut *code);
+        x86_syscall_target(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, feros);
         return;
     }
     if kind == IR_PRINTNEWLINE {
@@ -1205,7 +1224,7 @@ pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i
         x86_mov_imm32_reg(&mut *code, X86_RDI, fd);
         x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RSI, ".Lferra_nl");
         x86_mov_imm32_reg(&mut *code, X86_RDX, 1);
-        x86_syscall(&mut *code);
+        x86_syscall_target(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, feros);
         return;
     }
     if kind == IR_JUMP {
@@ -1242,7 +1261,7 @@ pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i
     if kind == IR_EXIT {
         x86_mov_imm32_reg(&mut *code, X86_RAX, 231);
         x86_mov_imm32_reg(&mut *code, X86_RDI, a);
-        x86_syscall(&mut *code);
+        x86_syscall_target(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, feros);
         return;
     }
     // Unknown instruction kind: cannot happen for IR the
@@ -1263,7 +1282,7 @@ pub fn codegen_emit_instr(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i
 // 16(%rbp), 24(%rbp), ...), the hidden out-pointer for a
 // struct/tuple return (extra last argument, after all
 // declared parameters — B0a ABI), then every instruction.
-pub fn codegen_emit_fn(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, asm_strs: &Vec<String>, irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, fn_names: &Vec<String>, fn_meta: &Vec<i32>, fnch: &Vec<i32>, f: i32, cerr: &mut Vec<String>) {
+pub fn codegen_emit_fn(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, asm_strs: &Vec<String>, irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, fn_names: &Vec<String>, fn_meta: &Vec<i32>, fnch: &Vec<i32>, f: i32, cerr: &mut Vec<String>) {
     let name = format!("{}", fn_names[f]);
     let base = f * IR_FN_STRIDE;
     let ret_ptr = fn_meta[base + 1];
@@ -1310,7 +1329,7 @@ pub fn codegen_emit_fn(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>
     let mut j = 0;
     while j < ins_len {
         let row = ins_start + j;
-        codegen_emit_instr(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *labf, &mut *labi, &mut *labo, &*ins, &*ich, &*call_names, &*strs, &*asm_strs, &*irt, &*irch, &*iss, f, row, &mut *cerr);
+        codegen_emit_instr(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *labf, &mut *labi, &mut *labo, &*ins, &*ich, &*call_names, &*strs, &*asm_strs, &*irt, &*irch, &*iss, f, row, &mut *cerr);
         j += 1;
     }
 }
@@ -1369,6 +1388,18 @@ pub fn codegen_emit_dyn_vtables_init(prog: &IrProgram, code: &mut Vec<i32>, fp: 
 }
 
 pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
+    return codegen_emit_impl(prog, 0, 0);
+}
+
+// FerOS target (`--target feros-x86_64`, compiler-on-FerOS
+// Stage 3): emit a FerOS user ELF with `heap_bytes` as the
+// PT_NOTE heap request. Mirrors `emit_feros` in
+// `src/elf.rs` (docs/design/FEROS-TARGET.md).
+pub fn codegen_emit_feros(prog: &IrProgram, heap_bytes: i32) -> CodegenResult {
+    return codegen_emit_impl(prog, 1, heap_bytes);
+}
+
+pub fn codegen_emit_impl(prog: &IrProgram, feros: i32, heap_bytes: i32) -> CodegenResult {
     let fn_names: Vec<String> = ir_opt_copy_str(&prog.fn_names);
     let fn_meta: Vec<i32> = ir_opt_copy_i32(&prog.fn_meta);
     let fnch: Vec<i32> = ir_opt_copy_i32(&prog.fnch);
@@ -1399,6 +1430,29 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
     if has_main == 0 {
         return codegen_result_err("internal error: unresolved code symbol `main` (no such function — is `main` missing?)".to_string(), "".to_string(), 0, 1);
     }
+    if feros == 1 {
+        // FerOS gates (docs/design/FEROS-TARGET.md §5,
+        // mirrors `build_program` in `src/main.rs`):
+        // `std::net`, thread spawn (also covers
+        // thread-backed `async`) and `std::process` beyond
+        // the `run_capture` stub are compile errors.
+        // `read_dir` (SYS_LIST) and `current_dir` (always
+        // "/") work since Stage 3.
+        let mut gi = 0;
+        while gi < call_names.len() {
+            let cn = format!("{}", call_names[gi]);
+            if cn.starts_with("ferra_net_") || cn == "ferra_utf8_validate" || cn == "ferra_string_from_utf8" {
+                return codegen_result_err("std::net is not supported on FerOS yet".to_string(), "".to_string(), 0, 1);
+            }
+            if cn == "ferra_thread_spawn" {
+                return codegen_result_err("std::thread::spawn (and async fn, which is thread-backed) is not supported on feros-x86_64 yet (see docs/design/FEROS-TARGET.md)".to_string(), "".to_string(), 0, 1);
+            }
+            if cn.starts_with("ferra_process_") && cn != "ferra_process_run_capture" {
+                return codegen_result_err("std::process is only supported on linux-x86_64 yet".to_string(), "".to_string(), 0, 1);
+            }
+            gi += 1;
+        }
+    }
     // Validate instruction kinds up front, so an unknown
     // kind is a located rejection, never a silent skip.
     let mut ri = 0;
@@ -1426,16 +1480,51 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
     let mut rodata: Vec<i32> = Vec::new();
     let mut data_names: Vec<String> = Vec::new();
     let mut data_off: Vec<i32> = Vec::new();
-    // _start: save argc/argv for `std::env::args()`,
-    // call main, exit with its return value. At `_start`
-    // (%rsp) is argc and 8(%rsp) is argv[0].
     x86_sym_add(&mut sn, &mut so, &code, "_start");
-    let bs = vec![72, 139, 4, 36];
-    x86_raw(&mut code, &bs);
-    x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_argc");
-    let bs2 = vec![72, 141, 68, 36, 8];
-    x86_raw(&mut code, &bs2);
-    x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_argv");
+    if feros == 1 {
+        // FerOS entry (docs/design/FEROS-TARGET.md §2):
+        // the kernel stack is only 8 KiB, so switch rsp
+        // to the 2 MiB stack reserved past p_filesz,
+        // initialise the heap bump pointer/end in the
+        // loader-mapped region above the image top, copy
+        // argc/argv from the argv page at 0x6000000, call
+        // main, exit with its return value. No SIGPIPE
+        // setup: FerOS has no signals. Mirrors the FerOS
+        // `_start` in `src/elf.rs`.
+        x86_lea_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_image_end");
+        let fs1 = vec![72, 5];
+        x86_raw(&mut code, &fs1);
+        x86_u32(&mut code, X86_FEROS_STACK_SIZE);
+        let fs2 = vec![72, 137, 196];
+        x86_raw(&mut code, &fs2);
+        let fs3 = vec![72, 131, 228, 240];
+        x86_raw(&mut code, &fs3);
+        let fs4 = vec![72, 5];
+        x86_raw(&mut code, &fs4);
+        x86_u32(&mut code, 4095);
+        let fs5 = vec![72, 37, 0, 240, 255, 255];
+        x86_raw(&mut code, &fs5);
+        x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_feros_heap_cur");
+        let fs6 = vec![72, 5];
+        x86_raw(&mut code, &fs6);
+        x86_u32(&mut code, heap_bytes - 4096);
+        x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_feros_heap_end");
+        x86_mov_imm64_reg(&mut code, X86_RAX, X86_FEROS_ARGV_ADDR);
+        x86_mem_base(&mut code, 139, -1, X86_RCX, X86_RAX, 0);
+        x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RCX, "ferra_argc");
+        x86_mem_base(&mut code, 141, -1, X86_RCX, X86_RAX, 8);
+        x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RCX, "ferra_argv");
+    } else {
+        // _start: save argc/argv for `std::env::args()`,
+        // call main, exit with its return value. At
+        // `_start` (%rsp) is argc and 8(%rsp) is argv[0].
+        let bs = vec![72, 139, 4, 36];
+        x86_raw(&mut code, &bs);
+        x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_argc");
+        let bs2 = vec![72, 141, 68, 36, 8];
+        x86_raw(&mut code, &bs2);
+        x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_argv");
+    }
     // v4.0: fill the `dyn Trait` vtables before any user
     // code can coerce a value (§8.2).
     if ir_program_dyn_vt_count(prog) > 0 {
@@ -1444,24 +1533,24 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
     x86_call_sym(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, "main");
     x86_rr(&mut code, 137, -1, X86_RAX, X86_RDI);
     x86_mov_imm32_reg(&mut code, X86_RAX, 231);
-    x86_syscall(&mut code);
+    x86_syscall_target(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, feros);
     let mut cerr: Vec<String> = Vec::new();
     let mut f = 0;
     while f < fn_names.len() {
-        codegen_emit_fn(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &asm_strs, &irt, &irch, &iss, &fn_names, &fn_meta, &fnch, f, &mut cerr);
+        codegen_emit_fn(feros, &mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &asm_strs, &irt, &irch, &iss, &fn_names, &fn_meta, &fnch, f, &mut cerr);
         f += 1;
     }
     if cerr.len() > 0 {
         return codegen_result_err(cerr[0].clone(), "".to_string(), 0, 1);
     }
-    runtime_emit(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut ln, &mut lo);
+    runtime_emit(feros, &mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut ln, &mut lo);
     // v4.0: the `dyn Trait` vtable initializer (only when
     // the program has vtables — it is called from `_start`
     // before `main`).
     if ir_program_dyn_vt_count(prog) > 0 {
         codegen_emit_dyn_vtables_init(prog, &mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so);
     }
-    codegen_build_rodata(prog, &strs, &mut rodata, &mut data_names, &mut data_off);
+    codegen_build_rodata(prog, &strs, &mut rodata, &mut data_names, &mut data_off, feros);
     // Align `.rodata` to 16 bytes (mirrors the Rust emitter):
     // its tail holds the writable quads including
     // `ferra_alloc_lock`, and an unaligned lock word crossing
@@ -1469,7 +1558,10 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
     while code.len() % 16 != 0 {
         code.push(204);
     }
-    let text_vaddr = X86_BASE + X86_TEXT_OFF;
+    let mut text_vaddr = X86_BASE + X86_TEXT_OFF;
+    if feros == 1 {
+        text_vaddr = X86_FEROS_BASE + X86_FEROS_TEXT_OFF;
+    }
     let data_vaddr = text_vaddr + code.len();
     let bad = x86_patch_fixups(&mut code, &fp, &fk, &fnm, &ff, &fl, &sn, &so, &labf, &labi, &labo, &ln, &lo, &data_names, &data_off, text_vaddr, data_vaddr);
     if bad > 0 {
@@ -1488,7 +1580,10 @@ pub fn codegen_emit(prog: &IrProgram) -> CodegenResult {
         }
         return codegen_result_err(msg, "".to_string(), 0, 1);
     }
-    let image = elf_write(&code, &rodata);
+    let mut image = elf_write(&code, &rodata);
+    if feros == 1 {
+        image = elf_write_feros(&code, &rodata, heap_bytes);
+    }
     // Keep the copied-but-unused arenas referenced so a
     // reader can see the whole program was materialised.
     let _check = irt.len() + irch.len() + iss.len() + fn_strs.len();
@@ -1618,12 +1713,12 @@ pub fn codegen_emit_freestanding(prog: &IrProgram, text_base: i32, multiboot: i3
         x86_movabs_sym(&mut code, &mut abs_pos, &mut abs_name, X86_RSP, "__ferra_stack_top");
         x86_b(&mut code, 252);
         x86_call_sym(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, "main");
-        runtime_halt(&mut code);
+        runtime_halt(0, &mut code);
     }
     let mut cerr: Vec<String> = Vec::new();
     let mut f = 0;
     while f < fn_names.len() {
-        codegen_emit_fn(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &asm_strs, &irt, &irch, &iss, &fn_names, &fn_meta, &fnch, f, &mut cerr);
+        codegen_emit_fn(0, &mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &asm_strs, &irt, &irch, &iss, &fn_names, &fn_meta, &fnch, f, &mut cerr);
         f += 1;
     }
     if cerr.len() > 0 {

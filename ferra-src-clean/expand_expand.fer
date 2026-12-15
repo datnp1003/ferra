@@ -113,11 +113,46 @@ fn expand_uses_std_prelude(ss: &Vec<String>) -> bool {
     return false;
 }
 
-fn expand_uses_io_prelude(ss: &Vec<String>) -> bool {
+// Mirrors `item_uses_io_prelude` in src/expand.rs: the io
+// prelude is injected only for a real buffered-io use — a
+// `BufReader`/`BufWriter` type or struct literal, a
+// `__ferra_buf_*` / `__ferra_io_read_all` identifier (the
+// rewritten `std::io::buf_*` / `read_all` calls), or a method
+// call `.read_line()` / `.read_bytes()` / `.write_line()` /
+// `.flush()`. Scanning the interned strings instead (the old
+// port) injected the prelude into any program that merely
+// defined or mentioned a function named `read_line` — every
+// FerOS user program, via tools/prelude.fer — which the Rust
+// compiler does not do (127 vs 143 items for top.fer) and
+// which made on-device typechecking of those programs crawl.
+fn expand_uses_io_prelude(nd: &Vec<i32>, ss: &Vec<String>) -> bool {
+    let n = ast_node_count(nd);
     let mut i = 0;
-    while i < ss.len() {
-        if ss[i] == "BufReader" || ss[i] == "BufWriter" || ss[i] == "read_line" || ss[i] == "read_bytes" || ss[i] == "write_line" || ss[i] == "flush" || ss[i].starts_with("__ferra_buf_") || ss[i] == "__ferra_io_read_all" {
-            return true;
+    while i < n {
+        let kind = ast_kind(nd, i);
+        let t = ast_text(nd, i);
+        if t >= 0 && t < ss.len() {
+            if kind == AST_TYPE_NAMED || kind == AST_EXPR_STRUCT {
+                if ss[t] == "BufReader" || ss[t] == "BufWriter" {
+                    return true;
+                }
+            }
+            if kind == AST_EXPR_IDENT {
+                if ss[t].starts_with("__ferra_buf_") || ss[t] == "__ferra_io_read_all" {
+                    return true;
+                }
+            }
+            if kind == AST_EXPR_CALL {
+                let callee = ast_a(nd, i);
+                if callee >= 0 && callee < n && ast_kind(nd, callee) == AST_EXPR_FIELD {
+                    let ft = ast_text(nd, callee);
+                    if ft >= 0 && ft < ss.len() {
+                        if ss[ft] == "read_line" || ss[ft] == "read_bytes" || ss[ft] == "write_line" || ss[ft] == "flush" {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
         i += 1;
     }
@@ -3332,7 +3367,7 @@ pub fn expand_program(p: &Program) -> Program {
         }
     }
     // v4.7: inject the io prelude only when used.
-    if es[0] == 1 && !expand_str_in(&fn_names, "__ferra_buf_flush") && expand_uses_io_prelude(&strs2) {
+    if es[0] == 1 && !expand_str_in(&fn_names, "__ferra_buf_flush") && expand_uses_io_prelude(&nodes2, &strs2) {
         let psrc = expand_io_prelude_src();
         let pr = parse_source(psrc, String::from("<prelude>"));
         if !pr.ok {

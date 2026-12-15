@@ -36,6 +36,7 @@ For current project status, start with `.agents/plan.md`.
 - `docs/design/LSP-FMT.md` — v2.0: formatter + language server, plus implementation notes
 - `docs/design/WINDOWS-MACOS.md` — Windows (PE32+) and macOS (Mach-O x86-64 + ARM64) targets: design + implementation record; macOS verified structurally only
 - `docs/design/RAM-OPT.md` — slab/arena allocator design + measured numbers (213 MB)
+- `docs/design/FEROS-TARGET.md` — FerOS user-program target (`--target feros-x86_64`, Stages 1+3 of compiler-on-FerOS, 2026-12-14): ELF64 at 0x2000000, `int 0x80` translation trampoline, bump heap, QEMU gate in the FerOS repo; both compilers since Stage 3 (compiler runs on FerOS, `--feros-heap`); `--emit-asm` port not done
 - `docs/design/FEROS.md` — FerOS, the OS to be written in Ferra. Design only, nothing implemented
 
 ## Self-hosting (`docs/self-hosting/`)

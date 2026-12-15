@@ -173,6 +173,16 @@ pub fn driver_help() -> String {
     s.push_str("        is rejected — use the Rust compiler for custom\n");
     s.push_str("        linker scripts. --boot multiboot2 emits a\n");
     s.push_str("        Multiboot2 header at the start of .text.\n");
+    s.push_str("    ferra build <file.fer> --target feros-x86_64 [--feros-heap <MiB>]\n");
+    s.push_str("        Cross-compile to a FerOS user program: ELF64 at\n");
+    s.push_str("        0x2000000 using the FerOS int 0x80 syscall ABI\n");
+    s.push_str("        (docs/design/FEROS-TARGET.md). println!, args,\n");
+    s.push_str("        heap types, std::fs (incl. read_dir), current_dir\n");
+    s.push_str("        (always \"/\": FerOS has no per-process cwd) work;\n");
+    s.push_str("        std::net and threads/async are compile errors.\n");
+    s.push_str("        --feros-heap <MiB> sets the PT_NOTE heap request\n");
+    s.push_str("        (default 16, max 56). `ferra run` cannot execute\n");
+    s.push_str("        the result on this host — run it on FerOS.\n");
     s.push_str("    ferra run <file.fer> [--dump-ir] [--dump-ast] [--output <path>] [-- <args...>]\n");
     s.push_str("        Build the program and print the path of the built binary.\n");
     s.push_str("        The driver does NOT execute it: Ferra has no process\n");
@@ -322,8 +332,12 @@ pub fn driver_help() -> String {
     s.push_str("                             package (serial-hello main, linker.ld,\n");
     s.push_str("                             freestanding = true); cannot combine\n");
     s.push_str("                             with --lib\n");
-    s.push_str("    --target <triple>        Build target: linux-x86_64 (default) or\n");
-    s.push_str("                             freestanding-x86_64 (also --target=<triple>).\n");
+    s.push_str("    --target <triple>        Build target: linux-x86_64 (default),\n");
+    s.push_str("                             freestanding-x86_64 or feros-x86_64\n");
+    s.push_str("                             (also --target=<triple>).\n");
+    s.push_str("    --feros-heap <MiB>       FerOS only: PT_NOTE heap request in\n");
+    s.push_str("                             MiB, 1-56 (default 16; also\n");
+    s.push_str("                             --feros-heap=<MiB>)\n");
     s.push_str("                             Other targets are not supported by this\n");
     s.push_str("                             compiler build.\n");
     s.push_str("    --boot <method>          Freestanding only: multiboot2 or none\n");
@@ -2331,7 +2345,7 @@ fn driver_checked_failed(err: String) -> DriverChecked {
 // `multiboot`, `entry` ("" = default) and `heap_start`
 // (-1 = default) come from the resolved freestanding
 // options — see `driver_freestanding_opts`).
-pub fn driver_build_program(prog: &Program, info: &ProgramInfo, out_path: &str, freestanding: i32, multiboot: i32, entry: &str, heap_start: i32) -> (bool, String) {
+pub fn driver_build_program(prog: &Program, info: &ProgramInfo, out_path: &str, freestanding: i32, multiboot: i32, entry: &str, heap_start: i32, feros: i32, feros_heap_mib: i32) -> (bool, String) {
     let mut lr = ir_lower(prog, info);
     if freestanding == 1 {
         lr = ir_lower_freestanding(prog, info, 1);
@@ -2342,10 +2356,24 @@ pub fn driver_build_program(prog: &Program, info: &ProgramInfo, out_path: &str, 
         }
         return (false, format!("error: codegen: {}", lr.err_message));
     }
+    if feros_heap_mib >= 0 && feros == 0 {
+        return (false, String::from("error: --feros-heap is only supported for --target feros-x86_64"));
+    }
     let opt = ir_optimise(&lr.prog);
-    let mut cg = codegen_emit(&opt);
+    // Emit only the requested target (mirrors Rust
+    // `build_program`): the old shape ran the Linux emitter
+    // first and overwrote its result, which wasted a full
+    // codegen pass of allocations — enough to OOM the
+    // on-device compiler (48 MiB heap) building top.fer.
+    let empty_bytes: Vec<i32> = Vec::new();
+    let mut cg = codegen_result_ok(empty_bytes);
     if freestanding == 1 {
         cg = codegen_emit_freestanding(&opt, 1048576, multiboot, 16777216, 65536, entry, heap_start);
+    } else if feros == 1 {
+        let heap_mib = if feros_heap_mib >= 0 { feros_heap_mib } else { 16 };
+        cg = codegen_emit_feros(&opt, heap_mib * 1048576);
+    } else {
+        cg = codegen_emit(&opt);
     }
     if !cg.ok {
         if cg.err_line > 0 {
@@ -2414,17 +2442,42 @@ pub fn driver_warn_kernel_main(prog: &Program, freestanding: i32) {
 }
 
 // Validate a `--target` value. The Ferra driver emits
-// Linux x86-64 and freestanding x86-64 only; the other Rust
-// targets are a clear error, and an unknown name reports
-// Rust's `Target::parse` message. Returns (ok, err).
+// Linux x86-64, freestanding x86-64 and FerOS x86-64
+// (Stage 3); the other Rust targets are a clear error,
+// and an unknown name reports Rust's `Target::parse`
+// message. Returns (ok, err).
 pub fn driver_parse_target(t: &str) -> (bool, String) {
-    if t == "linux-x86_64" || t == "freestanding-x86_64" {
+    if t == "linux-x86_64" || t == "freestanding-x86_64" || t == "feros-x86_64" {
         return (true, String::from(""));
     }
     if t == "windows-x86_64" || t == "macos-x86_64" || t == "macos-aarch64" {
-        return (false, format!("error: target '{}' is not supported by this compiler (supported targets: linux-x86_64, freestanding-x86_64)", t));
+        return (false, format!("error: target '{}' is not supported by this compiler (supported targets: linux-x86_64, freestanding-x86_64, feros-x86_64)", t));
     }
-    return (false, format!("error: unknown target '{}' (valid targets: linux-x86_64, windows-x86_64, macos-x86_64, macos-aarch64, freestanding-x86_64)", t));
+    return (false, format!("error: unknown target '{}' (valid targets: linux-x86_64, windows-x86_64, macos-x86_64, macos-aarch64, freestanding-x86_64, feros-x86_64)", t));
+}
+
+// Parse a `--feros-heap <MiB>` value: whole MiB, 1..=56
+// (the FerOS loader's PT_NOTE cap). Returns the MiB, or
+// -1 when invalid. Mirrors `parse_feros_heap` in
+// `src/main.rs`.
+pub fn driver_parse_feros_heap(v: &str) -> i32 {
+    if v.len() == 0 || v.len() > 2 {
+        return -1;
+    }
+    let mut n = 0;
+    let mut i = 0;
+    while i < v.len() {
+        let c = v[i];
+        if c < '0' || c > '9' {
+            return -1;
+        }
+        n = n * 10 + (c as i32 - 48);
+        i += 1;
+    }
+    if n < 1 || n > 56 {
+        return -1;
+    }
+    return n;
 }
 
 // The effective target for a package (docs/design/V3.1.md §1.1):
@@ -2724,7 +2777,7 @@ fn driver_run_target_tests(prog: &Program, target_name: &str, harness_path: &str
             println!("{}", diag_render(e));
             return 2;
         }
-        let b = driver_build_program(&harness, &info, harness_path, 0, 0, "", -1);
+        let b = driver_build_program(&harness, &info, harness_path, 0, 0, "", -1, 0, -1);
         if !b.0 {
             println!("{}", b.1);
             return 2;
@@ -3022,10 +3075,11 @@ fn driver_run_note(built_first: &str, prog_args: &Vec<String>) {
     println!("note: the Ferra driver cannot execute the built program (Ferra v1.0 has no process spawning); run it from the shell: {}{}", sugg, argstr);
 }
 
-fn driver_run_one_package_g(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, manifest: &Manifest, lockfile_dir: &str, graph: &ResolveGraph, target: &str, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32) -> i32 {
+fn driver_run_one_package_g(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, manifest: &Manifest, lockfile_dir: &str, graph: &ResolveGraph, target: &str, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32, feros_heap_mib: i32) -> i32 {
     let selected_norm = manifest_normalized_name(manifest);
     let sel_name = manifest_name(manifest);
     let freestanding = if target == "freestanding-x86_64" { 1 } else { 0 };
+    let feros = if target == "feros-x86_64" { 1 } else { 0 };
     let for_check = 0;
     let mut spec_names: Vec<String> = Vec::new();
     let mut spec_roots: Vec<String> = Vec::new();
@@ -3192,7 +3246,7 @@ fn driver_run_one_package_g(action: &str, dump_ast: i32, dump_ir: i32, bin: &str
                 opts_done = 1;
             }
             let out_path = resolve_join(&target_dir, &sname);
-            let b = driver_build_program(&checked.prog, &checked.info, &out_path, freestanding, multiboot, &entry, heap_start);
+            let b = driver_build_program(&checked.prog, &checked.info, &out_path, freestanding, multiboot, &entry, heap_start, feros, feros_heap_mib);
             if !b.0 {
                 println!("{}", b.1);
                 return 1;
@@ -3238,19 +3292,19 @@ fn driver_run_one_package_g(action: &str, dump_ast: i32, dump_ir: i32, bin: &str
 // Build / run / check one package: resolve (and lock) first,
 // then run with the resolved graph. Mirrors Rust
 // `run_one_package` with `graph: None`.
-fn driver_run_one_package(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, manifest: &Manifest, lockfile_dir: &str, locked: i32, target: &str, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32, ferra_home: &str, offline: i32, registry_override: &str, has_registry_override: i32, root_features: &str, no_default: i32, all_features: i32) -> i32 {
+fn driver_run_one_package(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, manifest: &Manifest, lockfile_dir: &str, locked: i32, target: &str, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32, ferra_home: &str, offline: i32, registry_override: &str, has_registry_override: i32, root_features: &str, no_default: i32, all_features: i32, feros_heap_mib: i32) -> i32 {
     let mpath = manifest_path(manifest);
     let res = driver_resolve_and_lock(&mpath, lockfile_dir, locked, ferra_home, offline, registry_override, has_registry_override, root_features, no_default, all_features);
     if !res.ok {
         println!("{}", res.err);
         return 1;
     }
-    return driver_run_one_package_g(action, dump_ast, dump_ir, bin, has_bin, prog_args, manifest, lockfile_dir, &res.graph, target, boot, has_boot, linker_script, has_linker_script);
+    return driver_run_one_package_g(action, dump_ast, dump_ir, bin, has_bin, prog_args, manifest, lockfile_dir, &res.graph, target, boot, has_boot, linker_script, has_linker_script, feros_heap_mib);
 }
 
 // Build / run / check a whole workspace (`--workspace`).
 // Mirrors Rust `run_workspace`.
-fn driver_run_workspace(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, member_dirs: &Vec<String>, lockfile_dir: &str, locked: i32, target: &str, target_explicit: i32, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32, ferra_home: &str, offline: i32, registry_override: &str, has_registry_override: i32, root_features: &str, no_default: i32, all_features: i32) -> i32 {
+fn driver_run_workspace(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, prog_args: &Vec<String>, member_dirs: &Vec<String>, lockfile_dir: &str, locked: i32, target: &str, target_explicit: i32, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32, ferra_home: &str, offline: i32, registry_override: &str, has_registry_override: i32, root_features: &str, no_default: i32, all_features: i32, feros_heap_mib: i32) -> i32 {
     if action == "run" {
         println!("error: 'ferra run --workspace' is not supported; pass -p <package> to run one member");
         return 2;
@@ -3282,6 +3336,10 @@ fn driver_run_workspace(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, ha
             println!("error: cannot run a freestanding-x86_64 binary on this host; boot it under QEMU or load it with your bootloader (see docs/design/V3.1.md §9)");
             return 2;
         }
+        if action == "run" && eff_target == "feros-x86_64" {
+            println!("error: cannot run a feros-x86_64 binary on this host; build it with `ferra build` and run it on FerOS");
+            return 2;
+        }
         // A pure library member has nothing to build; it is
         // checked as part of its dependents (and, for `check
         // --workspace`, standalone below). (`manifest_bin_targets`
@@ -3292,7 +3350,7 @@ fn driver_run_workspace(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, ha
             mi += 1;
             continue;
         }
-        let code = driver_run_one_package_g(action, dump_ast, dump_ir, bin, has_bin, prog_args, &m, lockfile_dir, &res.graph, &eff_target, boot, has_boot, linker_script, has_linker_script);
+        let code = driver_run_one_package_g(action, dump_ast, dump_ir, bin, has_bin, prog_args, &m, lockfile_dir, &res.graph, &eff_target, boot, has_boot, linker_script, has_linker_script, feros_heap_mib);
         if code != 0 {
             return code;
         }
@@ -3303,7 +3361,7 @@ fn driver_run_workspace(action: &str, dump_ast: i32, dump_ir: i32, bin: &str, ha
 
 // Project-mode `build` / `run` / `check` (§6.2). Mirrors Rust
 // `run_project`.
-fn driver_run_project(action: &str, manifest_path: &str, has_manifest_path: i32, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, package: &str, has_package: i32, workspace: i32, locked: i32, has_output: i32, prog_args: &Vec<String>, target: &str, target_explicit: i32, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32, ferra_home: &str, offline: i32, registry_override: &str, has_registry_override: i32, root_features: &str, no_default: i32, all_features: i32) -> i32 {
+fn driver_run_project(action: &str, manifest_path: &str, has_manifest_path: i32, dump_ast: i32, dump_ir: i32, bin: &str, has_bin: i32, package: &str, has_package: i32, workspace: i32, locked: i32, has_output: i32, prog_args: &Vec<String>, target: &str, target_explicit: i32, boot: &str, has_boot: i32, linker_script: &str, has_linker_script: i32, ferra_home: &str, offline: i32, registry_override: &str, has_registry_override: i32, root_features: &str, no_default: i32, all_features: i32, feros_heap_mib: i32) -> i32 {
     if all_features == 1 && no_default == 1 {
         println!("error: --all-features and --no-default-features cannot be combined");
         return 2;
@@ -3330,7 +3388,7 @@ fn driver_run_project(action: &str, manifest_path: &str, has_manifest_path: i32,
         // and target/ into the cwd instead of the workspace
         // root. `&sel.member_dirs` (a Vec field) is fine.
         let ws_lockfile_dir = format!("{}", sel.lockfile_dir);
-        return driver_run_workspace(action, dump_ast, dump_ir, bin, has_bin, prog_args, &sel.member_dirs, &ws_lockfile_dir, locked, target, target_explicit, boot, has_boot, linker_script, has_linker_script, ferra_home, offline, registry_override, has_registry_override, root_features, no_default, all_features);
+        return driver_run_workspace(action, dump_ast, dump_ir, bin, has_bin, prog_args, &sel.member_dirs, &ws_lockfile_dir, locked, target, target_explicit, boot, has_boot, linker_script, has_linker_script, ferra_home, offline, registry_override, has_registry_override, root_features, no_default, all_features, feros_heap_mib);
     }
     let lockfile_dir = format!("{}", sel.lockfile_dir);
     let sel_path = format!("{}", sel.manifest_path);
@@ -3352,7 +3410,11 @@ fn driver_run_project(action: &str, manifest_path: &str, has_manifest_path: i32,
         println!("error: cannot run a freestanding-x86_64 binary on this host; boot it under QEMU or load it with your bootloader (see docs/design/V3.1.md §9)");
         return 2;
     }
-    return driver_run_one_package(action, dump_ast, dump_ir, bin, has_bin, prog_args, &m, &lockfile_dir, locked, &eff_target, boot, has_boot, linker_script, has_linker_script, ferra_home, offline, registry_override, has_registry_override, root_features, no_default, all_features);
+    if action == "run" && eff_target == "feros-x86_64" {
+        println!("error: cannot run a feros-x86_64 binary on this host; build it with `ferra build` and run it on FerOS");
+        return 2;
+    }
+    return driver_run_one_package(action, dump_ast, dump_ir, bin, has_bin, prog_args, &m, &lockfile_dir, locked, &eff_target, boot, has_boot, linker_script, has_linker_script, ferra_home, offline, registry_override, has_registry_override, root_features, no_default, all_features, feros_heap_mib);
 }
 
 // ---------- the driver ----------
@@ -3692,6 +3754,7 @@ pub fn driver_run(args: Vec<String>) -> i32 {
     let mut has_boot = 0;
     let mut linker_script = String::from("");
     let mut has_linker_script = 0;
+    let mut feros_heap_mib = -1;
     let mut positionals: Vec<String> = Vec::new();
     let mut i = rest_start;
     while i < flag_end {
@@ -3854,6 +3917,27 @@ pub fn driver_run(args: Vec<String>) -> i32 {
         } else if f.starts_with("--linker-script=") {
             linker_script = driver_tail(&f, 16);
             has_linker_script = 1;
+        } else if f == "--feros-heap" {
+            if i + 1 >= flag_end {
+                println!("error: --feros-heap needs a value (MiB)");
+                return 2;
+            }
+            i += 1;
+            let hv = format!("{}", args[i]);
+            let parsed_heap = driver_parse_feros_heap(&hv);
+            if parsed_heap < 0 {
+                println!("error: --feros-heap expects a whole number of MiB between 1 and 56, got '{}'", hv);
+                return 2;
+            }
+            feros_heap_mib = parsed_heap;
+        } else if f.starts_with("--feros-heap=") {
+            let hv = driver_tail(&f, 13);
+            let parsed_heap = driver_parse_feros_heap(&hv);
+            if parsed_heap < 0 {
+                println!("error: --feros-heap expects a whole number of MiB between 1 and 56, got '{}'", hv);
+                return 2;
+            }
+            feros_heap_mib = parsed_heap;
         } else if f == "--emit-asm" {
             println!("error: unknown flag: --emit-asm (removed: direct ELF is the only backend; use --dump-ir to inspect codegen)");
             return 2;
@@ -3890,7 +3974,7 @@ pub fn driver_run(args: Vec<String>) -> i32 {
             return 2;
         }
         let ferra_home = registry_ferra_home_with(&ferra_home_flag, has_ferra_home_flag);
-        return driver_run_project(&cmd, &manifest_path, has_manifest_path, dump_ast, dump_ir, &bin, has_bin, &package, has_package, workspace, locked, has_output, &prog_args, &target, target_explicit, &boot, has_boot, &linker_script, has_linker_script, &ferra_home, offline, &registry_override, has_registry_override, &features_csv, no_default, all_features);
+        return driver_run_project(&cmd, &manifest_path, has_manifest_path, dump_ast, dump_ir, &bin, has_bin, &package, has_package, workspace, locked, has_output, &prog_args, &target, target_explicit, &boot, has_boot, &linker_script, has_linker_script, &ferra_home, offline, &registry_override, has_registry_override, &features_csv, no_default, all_features, feros_heap_mib);
     }
     let file = format!("{}", args[2]);
     if has_manifest_path == 1 || has_package == 1 || workspace == 1 || locked == 1 || has_bin == 1 || offline == 1 || has_registry_override == 1 || has_ferra_home_flag == 1 || no_default == 1 || all_features == 1 {
@@ -3918,6 +4002,10 @@ pub fn driver_run(args: Vec<String>) -> i32 {
     // v3.1.0: a freestanding binary has no OS to run under.
     if cmd == "run" && target == "freestanding-x86_64" {
         println!("error: cannot run a freestanding-x86_64 binary on this host; boot it under QEMU or load it with your bootloader (see docs/design/V3.1.md §9)");
+        return 2;
+    }
+    if cmd == "run" && target == "feros-x86_64" {
+        println!("error: cannot run a feros-x86_64 binary on this host; build it with `ferra build` and run it on FerOS");
         return 2;
     }
     // --dump-tokens prints after lexing, before the pipeline.
@@ -4032,10 +4120,22 @@ pub fn driver_run(args: Vec<String>) -> i32 {
         let text = ir_print(&opt2);
         println!("{}", text);
     }
+    let feros = if target == "feros-x86_64" { 1 } else { 0 };
+    if feros_heap_mib >= 0 && feros == 0 {
+        println!("error: --feros-heap is only supported for --target feros-x86_64");
+        return 1;
+    }
     let opt = ir_optimise(&lr2.prog);
-    let mut cg = codegen_emit(&opt);
+    // Emit only the requested target (see driver_build_program).
+    let empty_bytes: Vec<i32> = Vec::new();
+    let mut cg = codegen_result_ok(empty_bytes);
     if freestanding == 1 {
         cg = codegen_emit_freestanding(&opt, 1048576, opts.multiboot, 16777216, 65536, &entry, opts.heap_start);
+    } else if feros == 1 {
+        let heap_mib = if feros_heap_mib >= 0 { feros_heap_mib } else { 16 };
+        cg = codegen_emit_feros(&opt, heap_mib * 1048576);
+    } else {
+        cg = codegen_emit(&opt);
     }
     if !cg.ok {
         driver_print_codegen_error(format!("{}", cg.err_message), format!("{}", cg.err_file), cg.err_line, cg.err_col);
