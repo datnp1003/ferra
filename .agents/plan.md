@@ -19,6 +19,45 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
 ## Verified state (2026-12-15)
 
+- **Static package index implemented in both compilers +
+  verified locally (2026-12-15, Dat approved, ecosystem wave 1
+  package 1/4; not pushed):** new separate index repo
+  (`workspace/work/ferra-ecosystem/registry`, own git repo,
+  Dat creates `ferra-lang/registry` on GitHub later):
+  `index/<name>.json` per package (name, description,
+  versions[{version, git, tag, checksum}]), entries for all
+  19 core library packages in `packages/` (demos + `diamond`
+  fixture excluded; checksums computed over current trees,
+  URLs point at future `ferra-lang/<name>` repos — not
+  fetchable until Dat creates/tags them and checksums are
+  recomputed over the split trees), `tools/validate_index.py`
+  (schema, duplicate names, semver, URL/tag/checksum form;
+  `--strict` rejects local URLs) + 14 validator tests,
+  README + CONTRIBUTING (PR flow, name policy), LICENSE
+  placeholder (Dat to choose; CC0/MIT suggested). Ferra-side:
+  `ferra add <name> [--index <dir>] [--version <req>]` in both
+  compilers (bare add = `<ferra-home>/registry-index` clone;
+  `--version` alone still = v3.4 local registry), resolving
+  through the index and writing a pinned git dependency —
+  package-manager layer only, no language/manifest change, no
+  version bump. Design: `docs/design/STATIC-INDEX.md`.
+  Measured: validator `--strict` OK 19 packages/19 versions,
+  validator tests 14/14; unit 560/560, integration dns 2 /
+  http 9 / json 2 / lsp 17 / regex 2 / registry 8 / tls 23 /
+  ui 9 passed (`--test-threads=1`), crypto 10/12
+  (`crypto_basic`/`_asm` OOM on shared host, pre-existing);
+  `test_registry.fer` 12/12; gate fixture (local index +
+  local git package → `ferra add --index` → hello build/run,
+  lockfile checksum == indexed checksum) under both
+  compilers; fib 55; re-bootstrap stage2 == stage3
+  byte-identical 6,818,896 bytes SHA-256 `afb79b37…`.
+  Limits: no fetch-time checksum enforcement (printed by
+  `add`, recorded in `ferra.lock`), no remote index fetching
+  (local clone + `git pull`), no yank/pre-release/subdir
+  packages in index v1, Ferra-written compiler adds index
+  entries unverified (no git spawning, same divergence as
+  `--git`).
+
 - **v4.9.0 compiler optimisation implemented in both
   compilers, verified and released (2026-12-15):** stages 0–6, each
   committed locally and re-bootstrapped byte-identical —

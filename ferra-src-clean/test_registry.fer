@@ -241,6 +241,45 @@ fn main() -> i32 {
     ok11 = ok11 && registry_registry_cache_dir("/srv/home", "shout", "0.1.0") == "/srv/home/cache/registry/shout/0.1.0";
     if report(ok11, "ferra-home-with") { passed += 1; } else { failed += 1; }
 
+    // 12. static-index: parse index/<name>.json, sort, pick
+    // (docs/design/STATIC-INDEX.md; mirrors Rust
+    // static_index_parse_and_pick /
+    // static_index_rejects_malformed_entries).
+    let index_dir = format!("{}/index-clone", base);
+    t_mkdir(&format!("{}/index", index_dir));
+    t_write(&format!("{}/index/shout.json", index_dir), "{\"name\": \"shout\", \"description\": \"Shouts.\", \"versions\": [{\"version\": \"0.2.0\", \"git\": \"https://example.com/shout.git\", \"tag\": \"v0.2.0\", \"checksum\": \"bbbbbbbbbbbbbbbb\"}, {\"version\": \"0.1.0\", \"git\": \"https://example.com/shout.git\", \"tag\": \"v0.1.0\", \"checksum\": \"aaaaaaaaaaaaaaaa\"}, {\"version\": \"0.2.5\", \"git\": \"https://example.com/shout.git\", \"tag\": \"v0.2.5\", \"checksum\": \"cccccccccccccccc\"}]}");
+    let sidx = registry_read_static_index(&index_dir, "shout");
+    let mut ok12 = registry_static_ok(&sidx) && registry_static_count(&sidx) == 3;
+    ok12 = ok12 && registry_static_version_text(&sidx, 0) == "0.1.0";
+    let pick_any = registry_pick_static_version(&sidx, "", 0);
+    ok12 = ok12 && pick_any >= 0 && registry_static_version_text(&sidx, pick_any) == "0.2.5";
+    let pick_req = registry_pick_static_version(&sidx, "^0.1.0", 1);
+    ok12 = ok12 && pick_req >= 0 && registry_static_version_text(&sidx, pick_req) == "0.1.0";
+    ok12 = ok12 && registry_static_tag(&sidx, pick_req) == "v0.1.0";
+    ok12 = ok12 && registry_static_git(&sidx, pick_req) == "https://example.com/shout.git";
+    ok12 = ok12 && registry_static_checksum(&sidx, pick_req) == "aaaaaaaaaaaaaaaa";
+    ok12 = ok12 && registry_pick_static_version(&sidx, "^0.3.0", 1) == -1;
+    // Missing package: empty index, not an error.
+    let missing = registry_read_static_index(&index_dir, "nope");
+    ok12 = ok12 && registry_static_ok(&missing) && registry_static_count(&missing) == 0;
+    // Malformed entries are errors.
+    t_write(&format!("{}/index/bad.json", index_dir), "{\"name\": \"other\", \"versions\": [{\"version\": \"0.1.0\", \"git\": \"g\", \"tag\": \"v0.1.0\", \"checksum\": \"aaaaaaaaaaaaaaaa\"}]}");
+    let bad1 = registry_read_static_index(&index_dir, "bad");
+    ok12 = ok12 && !registry_static_ok(&bad1);
+    t_write(&format!("{}/index/bad.json", index_dir), "{\"name\": \"bad\", \"versions\": [{\"version\": \"0.1.0\", \"git\": \"g\", \"tag\": \"v0.1.0\", \"checksum\": \"XYZ\"}]}");
+    let bad2 = registry_read_static_index(&index_dir, "bad");
+    ok12 = ok12 && !registry_static_ok(&bad2);
+    t_write(&format!("{}/index/bad.json", index_dir), "{nope");
+    let bad3 = registry_read_static_index(&index_dir, "bad");
+    ok12 = ok12 && !registry_static_ok(&bad3);
+    // URL specs are rejected with clone guidance.
+    let url_spec = registry_index_dir("https://github.com/ferra-lang/registry");
+    ok12 = ok12 && !url_spec.0;
+    let file_spec = registry_index_dir("file:///srv/index");
+    ok12 = ok12 && file_spec.0 && file_spec.1 == "/srv/index";
+    ok12 = ok12 && registry_default_index("/srv/home") == "/srv/home/registry-index";
+    if report(ok12, "static-index") { passed += 1; } else { failed += 1; }
+
     println!("registry tests: {} passed, {} failed", passed, failed);
     if failed > 0 {
         return 1;

@@ -35,6 +35,7 @@
 // fields never pushed to (accumulate in locals instead).
 
 mod manifest_manifest;
+mod json_json;
 
 // ---------- small helpers ----------
 
@@ -484,6 +485,285 @@ pub fn registry_pick_version(idx: &RegistryIndex, req_text: &str, has_req: i32) 
     let mut i = 0;
     while i < registry_index_count(idx) {
         let v = registry_index_version(idx, i);
+        let mut ok = true;
+        if has_req == 1 && req_ok {
+            if !manifest_req_satisfies(&req, &v) {
+                ok = false;
+            }
+        }
+        if ok {
+            if best < 0 || manifest_version_cmp(&v, &best_v) > 0 {
+                best = i;
+                best_v = v;
+            }
+        }
+        i += 1;
+    }
+    return best;
+}
+
+// ---------- static package index ----------
+//
+// docs/design/STATIC-INDEX.md: a git repository with one JSON
+// file per package (`index/<name>.json`) mapping versions to
+// git URLs, tags and checksums. `ferra add <name>` resolves
+// through a local clone and writes a pinned git dependency.
+// Mirrors `read_static_index` / `pick_static_version` in
+// src/registry.rs.
+
+// `<ferra-home>/registry-index` — the default static-index
+// clone (STATIC-INDEX.md §3).
+pub fn registry_default_index(home: &str) -> String {
+    return registry_join(home, "registry-index");
+}
+
+// Resolve a static-index spec to a local directory: a plain
+// path, or a `file://` URL with the prefix stripped.
+// `http(s)://` specs are an error (clone the index first).
+// Returns (ok, dir, err).
+pub fn registry_index_dir(spec: &str) -> (bool, String, String) {
+    if spec.starts_with("file://") {
+        return (true, registry_substr_from(spec, 7), String::from(""));
+    }
+    if spec.starts_with("http://") || spec.starts_with("https://") {
+        return (false, String::from(""), format!("error: static index '{}' is a URL; clone the index repository and pass its local path with --index", spec));
+    }
+    return (true, format!("{}", spec), String::from(""));
+}
+
+// One package's static-index entry: parallel vectors of
+// versions (major/minor/patch), git URLs, tags and checksums,
+// sorted by version ascending.
+pub struct StaticIndex {
+    ok: bool,
+    err: String,
+    major: Vec<i32>,
+    minor: Vec<i32>,
+    patch: Vec<i32>,
+    gits: Vec<String>,
+    tags: Vec<String>,
+    checksums: Vec<String>,
+}
+
+fn registry_static_failed(err: String) -> StaticIndex {
+    let e_i1: Vec<i32> = Vec::new();
+    let e_i2: Vec<i32> = Vec::new();
+    let e_i3: Vec<i32> = Vec::new();
+    let e_s1: Vec<String> = Vec::new();
+    let e_s2: Vec<String> = Vec::new();
+    let e_s3: Vec<String> = Vec::new();
+    return StaticIndex { ok: false, err: err, major: e_i1, minor: e_i2, patch: e_i3, gits: e_s1, tags: e_s2, checksums: e_s3 };
+}
+
+pub fn registry_static_ok(idx: &StaticIndex) -> bool {
+    return idx.ok;
+}
+
+pub fn registry_static_err(idx: &StaticIndex) -> String {
+    return format!("{}", idx.err);
+}
+
+pub fn registry_static_count(idx: &StaticIndex) -> i32 {
+    return idx.major.len();
+}
+
+pub fn registry_static_version_text(idx: &StaticIndex, i: i32) -> String {
+    let v = manifest_version_new(idx.major[i], idx.minor[i], idx.patch[i]);
+    return manifest_version_to_string(&v);
+}
+
+pub fn registry_static_git(idx: &StaticIndex, i: i32) -> String {
+    return format!("{}", idx.gits[i]);
+}
+
+pub fn registry_static_tag(idx: &StaticIndex, i: i32) -> String {
+    return format!("{}", idx.tags[i]);
+}
+
+pub fn registry_static_checksum(idx: &StaticIndex, i: i32) -> String {
+    return format!("{}", idx.checksums[i]);
+}
+
+// A string field of a JSON object node; "" when absent, not a
+// string, or empty (the caller reports the missing field).
+fn registry_static_field(doc: &JsonDoc, node: i32, key: &str) -> String {
+    let v = json_get(doc, node, key);
+    if v < 0 || json_kind(doc, v) != JSON_STR {
+        return String::from("");
+    }
+    return json_str(doc, v);
+}
+
+// True when `s` is 16 lowercase hex characters (the package
+// checksum form, STATIC-INDEX.md §2).
+fn registry_static_checksum_ok(s: &str) -> bool {
+    if s.len() != 16 {
+        return false;
+    }
+    let mut i = 0;
+    while i < s.len() {
+        let n = s[i] as i32;
+        let digit = n >= 48 && n <= 57;
+        let lower = n >= 97 && n <= 102;
+        if !digit && !lower {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Read the static-index entry for a package
+// (`<index>/index/<name>.json`). A missing file means the
+// package is not in the index (an empty index, not an error).
+// Malformed entries are errors naming the file and field.
+pub fn registry_read_static_index(index: &str, name: &str) -> StaticIndex {
+    let index_sub = registry_join(index, "index");
+    let file = format!("{}.json", name);
+    let path = registry_join(&index_sub, &file);
+    if !registry_file_exists(&path) {
+        let e_i1: Vec<i32> = Vec::new();
+        let e_i2: Vec<i32> = Vec::new();
+        let e_i3: Vec<i32> = Vec::new();
+        let e_s1: Vec<String> = Vec::new();
+        let e_s2: Vec<String> = Vec::new();
+        let e_s3: Vec<String> = Vec::new();
+        return StaticIndex { ok: true, err: String::from(""), major: e_i1, minor: e_i2, patch: e_i3, gits: e_s1, tags: e_s2, checksums: e_s3 };
+    }
+    let mut text = String::from("");
+    match std::fs::read_to_string(&path) {
+        Ok(c) => {
+            text = format!("{}", c);
+        },
+        Err(_e) => {
+            return registry_static_failed(format!("error: cannot read static index {}: cannot read file", path));
+        },
+    }
+    let doc = json_parse(&text);
+    if !doc.ok {
+        return registry_static_failed(format!("error: invalid static index {}: {}", path, doc.err));
+    }
+    let entry_name = registry_static_field(&doc, doc.root, "name");
+    if entry_name == "" {
+        return registry_static_failed(format!("error: invalid static index {}: missing string field 'name'", path));
+    }
+    if entry_name != name {
+        return registry_static_failed(format!("error: invalid static index {}: entry is for package '{}', not '{}'", path, entry_name, name));
+    }
+    let versions = json_get(&doc, doc.root, "versions");
+    if versions < 0 || json_kind(&doc, versions) != JSON_ARR {
+        return registry_static_failed(format!("error: invalid static index {}: missing array field 'versions'", path));
+    }
+    if json_arr_len(&doc, versions) == 0 {
+        return registry_static_failed(format!("error: invalid static index {}: 'versions' is empty", path));
+    }
+    let mut major: Vec<i32> = Vec::new();
+    let mut minor: Vec<i32> = Vec::new();
+    let mut patch: Vec<i32> = Vec::new();
+    let mut gits: Vec<String> = Vec::new();
+    let mut tags: Vec<String> = Vec::new();
+    let mut checksums: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < json_arr_len(&doc, versions) {
+        let entry = json_arr_at(&doc, versions, i);
+        let version_text = registry_static_field(&doc, entry, "version");
+        if version_text == "" {
+            return registry_static_failed(format!("error: invalid static index {}: versions[{}] missing string field 'version'", path, i));
+        }
+        let pv = manifest_version_try_parse(&version_text);
+        if !pv.0 {
+            return registry_static_failed(format!("error: invalid static index {}: versions[{}] version '{}' is not semver", path, i, version_text));
+        }
+        let v = pv.1;
+        let mut dup = false;
+        let mut j = 0;
+        while j < major.len() {
+            if major[j] == v.major && minor[j] == v.minor && patch[j] == v.patch {
+                dup = true;
+            }
+            j += 1;
+        }
+        if dup {
+            return registry_static_failed(format!("error: invalid static index {}: duplicate version {}", path, version_text));
+        }
+        let git = registry_static_field(&doc, entry, "git");
+        if git == "" {
+            return registry_static_failed(format!("error: invalid static index {}: versions[{}] missing string field 'git'", path, i));
+        }
+        let tag = registry_static_field(&doc, entry, "tag");
+        if tag == "" {
+            return registry_static_failed(format!("error: invalid static index {}: versions[{}] missing string field 'tag'", path, i));
+        }
+        let checksum = registry_static_field(&doc, entry, "checksum");
+        if checksum == "" {
+            return registry_static_failed(format!("error: invalid static index {}: versions[{}] missing string field 'checksum'", path, i));
+        }
+        if !registry_static_checksum_ok(&checksum) {
+            return registry_static_failed(format!("error: invalid static index {}: versions[{}] checksum '{}' must be 16 lowercase hex characters", path, i, checksum));
+        }
+        major.push(v.major);
+        minor.push(v.minor);
+        patch.push(v.patch);
+        gits.push(format!("{}", git));
+        tags.push(format!("{}", tag));
+        checksums.push(format!("{}", checksum));
+        i += 1;
+    }
+    // Insertion sort by version ascending (parallel vectors).
+    let mut a = 1;
+    while a < major.len() {
+        let kmaj = major[a];
+        let kmin = minor[a];
+        let kpat = patch[a];
+        let kgit = format!("{}", gits[a]);
+        let ktag = format!("{}", tags[a]);
+        let ksum = format!("{}", checksums[a]);
+        let kv = manifest_version_new(kmaj, kmin, kpat);
+        let mut j = a - 1;
+        while j >= 0 {
+            let cv = manifest_version_new(major[j], minor[j], patch[j]);
+            if manifest_version_cmp(&cv, &kv) <= 0 {
+                break;
+            }
+            major[j + 1] = major[j];
+            minor[j + 1] = minor[j];
+            patch[j + 1] = patch[j];
+            gits[j + 1] = format!("{}", gits[j]);
+            tags[j + 1] = format!("{}", tags[j]);
+            checksums[j + 1] = format!("{}", checksums[j]);
+            j -= 1;
+        }
+        major[j + 1] = kmaj;
+        minor[j + 1] = kmin;
+        patch[j + 1] = kpat;
+        gits[j + 1] = format!("{}", kgit);
+        tags[j + 1] = format!("{}", ktag);
+        checksums[j + 1] = format!("{}", ksum);
+        a += 1;
+    }
+    return StaticIndex { ok: true, err: String::from(""), major: major, minor: minor, patch: patch, gits: gits, tags: tags, checksums: checksums };
+}
+
+// The highest static-index version satisfying the requirement
+// (`req_text`, or any version when `has_req` is 0). Returns
+// the entry index, or -1 when nothing matches.
+pub fn registry_pick_static_version(idx: &StaticIndex, req_text: &str, has_req: i32) -> i32 {
+    let mut best = -1;
+    let mut best_v = manifest_version_new(0, 0, 0);
+    let mut req = manifest_req_zero();
+    let mut req_ok = false;
+    if has_req == 1 {
+        let pr = manifest_req_try_parse(req_text);
+        if pr.0 {
+            req = pr.1;
+            req_ok = true;
+        } else {
+            return -1;
+        }
+    }
+    let mut i = 0;
+    while i < registry_static_count(idx) {
+        let v = manifest_version_new(idx.major[i], idx.minor[i], idx.patch[i]);
         let mut ok = true;
         if has_req == 1 && req_ok {
             if !manifest_req_satisfies(&req, &v) {

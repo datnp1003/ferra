@@ -7,7 +7,15 @@
 // a clear error until a remote fetch exists. Git dependencies
 // are cloned with the `git` CLI into the cache. No Rust crates:
 // the checksum is FNV-1a 64-bit (docs/design/V3.4.md §4).
+//
+// The static package index (docs/design/STATIC-INDEX.md) is the
+// public counterpart: a git repository with one JSON file per
+// package (`index/<name>.json`) mapping versions to git URLs,
+// tags and checksums. `ferra add <name>` resolves through a local
+// clone of that index and writes a pinned git dependency; the
+// git-dependency machinery below does the fetching.
 
+use crate::json;
 use crate::manifest::{parse_manifest_file, Manifest, Version, VersionReq};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -181,6 +189,145 @@ pub fn pick_version<'a>(
     entries: &'a [IndexEntry],
     req: Option<&VersionReq>,
 ) -> Option<&'a IndexEntry> {
+    entries
+        .iter()
+        .filter(|e| match req {
+            Some(r) => r.satisfies(&e.version),
+            None => true,
+        })
+        .max_by(|a, b| a.version.cmp(&b.version))
+}
+
+/// `<ferra-home>/registry-index` — the default static-index
+/// clone `ferra add <name>` resolves through
+/// (docs/design/STATIC-INDEX.md §3).
+pub fn default_index(home: &Path) -> PathBuf {
+    home.join("registry-index")
+}
+
+/// Resolve a static-index spec to a local directory: a plain
+/// path, or a `file://` URL with the prefix stripped. The index
+/// is a git clone on disk; `http(s)://` specs are an error
+/// (clone the index repository first).
+pub fn index_dir(spec: &str) -> Result<PathBuf, String> {
+    if let Some(rest) = spec.strip_prefix("file://") {
+        return Ok(PathBuf::from(rest));
+    }
+    if spec.starts_with("http://") || spec.starts_with("https://") {
+        return Err(format!(
+            "error: static index '{spec}' is a URL; clone the index repository and pass its local path with --index"
+        ));
+    }
+    Ok(PathBuf::from(spec))
+}
+
+/// One version of a package in the static index
+/// (docs/design/STATIC-INDEX.md §2).
+#[derive(Debug, Clone)]
+pub struct StaticIndexVersion {
+    pub version: Version,
+    pub git: String,
+    pub tag: String,
+    pub checksum: String,
+}
+
+/// Read the static-index entry for a package
+/// (`<index>/index/<name>.json`). A missing file means the
+/// package is not in the index (empty list, not an error — the
+/// caller reports "not found"). Malformed entries are errors
+/// naming the file and the offending field; the index's own
+/// validator (`tools/validate_index.py` in the index repo) is
+/// stricter, this reader only checks what resolution relies on.
+pub fn read_static_index(
+    index: &Path,
+    name: &str,
+) -> Result<Vec<StaticIndexVersion>, String> {
+    let path = index.join("index").join(format!("{name}.json"));
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "error: cannot read static index {}: {e}",
+                path.display()
+            ))
+        }
+    };
+    parse_static_index(&text, &path, name)
+}
+
+/// Parse one static-index JSON document (split from
+/// `read_static_index` so tests need no files).
+pub fn parse_static_index(
+    text: &str,
+    path: &Path,
+    name: &str,
+) -> Result<Vec<StaticIndexVersion>, String> {
+    let bad = |what: String| -> String {
+        format!("error: invalid static index {}: {what}", path.display())
+    };
+    let doc = json::parse(text).map_err(|e| bad(e))?;
+    match doc.get("name").and_then(|v| v.as_str()) {
+        Some(n) if n == name => {}
+        Some(n) => {
+            return Err(bad(format!(
+                "entry is for package '{n}', not '{name}'"
+            )))
+        }
+        None => return Err(bad("missing string field 'name'".to_string())),
+    }
+    let versions = doc
+        .get("versions")
+        .and_then(|v| v.as_arr())
+        .ok_or_else(|| bad("missing array field 'versions'".to_string()))?;
+    if versions.is_empty() {
+        return Err(bad("'versions' is empty".to_string()));
+    }
+    let mut out: Vec<StaticIndexVersion> = Vec::new();
+    for (i, entry) in versions.iter().enumerate() {
+        let field = |key: &str| -> Result<String, String> {
+            entry
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .ok_or_else(|| {
+                    bad(format!("versions[{i}] missing string field '{key}'"))
+                })
+        };
+        let version_text = field("version")?;
+        let version = Version::parse(&version_text, path, 1)
+            .map_err(|_| bad(format!("versions[{i}] version '{version_text}' is not semver")))?;
+        if out.iter().any(|e: &StaticIndexVersion| e.version == version) {
+            return Err(bad(format!("duplicate version {version}")));
+        }
+        let checksum = field("checksum")?;
+        if checksum.len() != 16
+            || !checksum
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(bad(format!(
+                "versions[{i}] checksum '{checksum}' must be 16 lowercase hex characters"
+            )));
+        }
+        out.push(StaticIndexVersion {
+            version,
+            git: field("git")?,
+            tag: field("tag")?,
+            checksum,
+        });
+    }
+    out.sort_by(|a, b| a.version.cmp(&b.version));
+    Ok(out)
+}
+
+/// The highest static-index version satisfying `req` (or any
+/// version when `req` is `None`). `None` when nothing matches.
+pub fn pick_static_version<'a>(
+    entries: &'a [StaticIndexVersion],
+    req: Option<&VersionReq>,
+) -> Option<&'a StaticIndexVersion> {
     entries
         .iter()
         .filter(|e| match req {
@@ -770,6 +917,74 @@ mod tests {
         assert!(err.contains("remote registry"), "{err}");
         assert_eq!(registry_dir("file:///srv/reg").unwrap(), PathBuf::from("/srv/reg"));
         assert_eq!(registry_dir("/srv/reg").unwrap(), PathBuf::from("/srv/reg"));
+    }
+
+    #[test]
+    fn static_index_parse_and_pick() {
+        // docs/design/STATIC-INDEX.md §2: parse, sort, pick the
+        // highest version satisfying the requirement.
+        let text = r#"{
+          "name": "shout",
+          "description": "Shouts.",
+          "versions": [
+            {"version": "0.2.0", "git": "https://example.com/shout.git",
+             "tag": "v0.2.0", "checksum": "bbbbbbbbbbbbbbbb"},
+            {"version": "0.1.0", "git": "https://example.com/shout.git",
+             "tag": "v0.1.0", "checksum": "aaaaaaaaaaaaaaaa"},
+            {"version": "0.2.5", "git": "https://example.com/shout.git",
+             "tag": "v0.2.5", "checksum": "cccccccccccccccc"}
+          ]
+        }"#;
+        let entries =
+            parse_static_index(text, Path::new("index/shout.json"), "shout").unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].version, Version::new(0, 1, 0));
+        assert_eq!(pick_static_version(&entries, None).unwrap().version,
+                   Version::new(0, 2, 5));
+        let req = VersionReq::parse("^0.1.0", "shout", Path::new("f"), 1).unwrap();
+        let picked = pick_static_version(&entries, Some(&req)).unwrap();
+        assert_eq!(picked.version, Version::new(0, 1, 0));
+        assert_eq!(picked.tag, "v0.1.0");
+        assert_eq!(picked.git, "https://example.com/shout.git");
+        let req2 = VersionReq::parse("^0.3.0", "shout", Path::new("f"), 1).unwrap();
+        assert!(pick_static_version(&entries, Some(&req2)).is_none());
+    }
+
+    #[test]
+    fn static_index_rejects_malformed_entries() {
+        let path = Path::new("index/shout.json");
+        // Wrong package name.
+        let err = parse_static_index(
+            r#"{"name": "other", "versions": [{"version": "0.1.0", "git": "g", "tag": "v0.1.0", "checksum": "aaaaaaaaaaaaaaaa"}]}"#,
+            path, "shout").unwrap_err();
+        assert!(err.contains("not 'shout'"), "{err}");
+        // Missing versions.
+        let err = parse_static_index(r#"{"name": "shout"}"#, path, "shout")
+            .unwrap_err();
+        assert!(err.contains("'versions'"), "{err}");
+        // Duplicate version.
+        let err = parse_static_index(
+            r#"{"name": "shout", "versions": [
+              {"version": "0.1.0", "git": "g", "tag": "v0.1.0", "checksum": "aaaaaaaaaaaaaaaa"},
+              {"version": "0.1.0", "git": "g", "tag": "v0.1.0", "checksum": "bbbbbbbbbbbbbbbb"}]}"#,
+            path, "shout").unwrap_err();
+        assert!(err.contains("duplicate version"), "{err}");
+        // Bad checksum form.
+        let err = parse_static_index(
+            r#"{"name": "shout", "versions": [{"version": "0.1.0", "git": "g", "tag": "v0.1.0", "checksum": "XYZ"}]}"#,
+            path, "shout").unwrap_err();
+        assert!(err.contains("16 lowercase hex"), "{err}");
+        // Not JSON at all.
+        assert!(parse_static_index("{nope", path, "shout").is_err());
+        // A missing index file is an empty list, not an error.
+        let base = tmp("static-missing");
+        let _ = fs::remove_dir_all(&base);
+        assert!(read_static_index(&base, "shout").unwrap().is_empty());
+        // URL specs are rejected with clone guidance.
+        let err = index_dir("https://github.com/ferra-lang/registry").unwrap_err();
+        assert!(err.contains("clone the index repository"), "{err}");
+        assert_eq!(index_dir("file:///srv/index").unwrap(),
+                   PathBuf::from("/srv/index"));
     }
 
     #[test]

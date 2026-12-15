@@ -131,6 +131,13 @@ fn print_help() {
     println!("        Add a git dependency (cloned into the cache at");
     println!("        build time). Verifies the URL + ref with");
     println!("        `git ls-remote` before editing.");
+    println!("    ferra add <name> [--index <dir>] [--version <req>]");
+    println!("        Add a package from the static package index: a");
+    println!("        local clone of the index repository (default:");
+    println!("        <ferra-home>/registry-index) mapping names and");
+    println!("        versions to git URLs, tags and checksums.");
+    println!("        Writes a pinned git dependency. See");
+    println!("        docs/design/STATIC-INDEX.md.");
     println!("    ferra publish [--registry <path>] [--token <token>] [--dry-run]");
     println!("        Publish the current package to a local registry");
     println!("        (default: <ferra-home>/registry). Published");
@@ -2760,9 +2767,12 @@ fn validate_add_features(
 }
 
 fn cmd_add(args: &[String]) -> ExitCode {
-    // Parse: `add <name> (--path <dir> | --version <req> |
-    // --git <url>) [--version <req>] [--registry <url>]
-    // [--rev <sha> | --tag <t> | --branch <b>] [--offline]`.
+    // Parse: `add <name> [--path <dir> | --version <req> |
+    // --git <url> | --index <dir>] [--version <req>]
+    // [--registry <url>] [--rev <sha> | --tag <t> |
+    // --branch <b>] [--offline]`. A bare `add <name>` resolves
+    // through the static index at <ferra-home>/registry-index
+    // (docs/design/STATIC-INDEX.md §3).
     let mut name: Option<String> = None;
     let mut path: Option<String> = None;
     let mut git: Option<String> = None;
@@ -2770,6 +2780,7 @@ fn cmd_add(args: &[String]) -> ExitCode {
     let mut tag: Option<String> = None;
     let mut branch: Option<String> = None;
     let mut registry: Option<String> = None;
+    let mut index: Option<String> = None;
     let mut version: Option<String> = None;
     let mut offline = false;
     // v4.3.1 (docs/design/V4.3.1.md §7): feature keys for the new
@@ -2820,6 +2831,10 @@ fn cmd_add(args: &[String]) -> ExitCode {
             other if other.starts_with("--version=") => {
                 version = Some(other["--version=".len()..].to_string());
             }
+            "--index" => take_value!(index, "--index"),
+            other if other.starts_with("--index=") => {
+                index = Some(other["--index=".len()..].to_string());
+            }
             "--offline" => offline = true,
             "--features" => {
                 i += 1;
@@ -2861,30 +2876,24 @@ fn cmd_add(args: &[String]) -> ExitCode {
         i += 1;
     }
     let Some(name) = name else {
-        eprintln!("error: usage: ferra add <name> --path <dir> [--version <req>] | ferra add <name> --version <req> [--registry <url>] | ferra add <name> --git <url> [--rev <sha> | --tag <t> | --branch <b>] [--version <req>]");
+        eprintln!("error: usage: ferra add <name> [--index <dir>] [--version <req>] | ferra add <name> --path <dir> [--version <req>] | ferra add <name> --version <req> [--registry <url>] | ferra add <name> --git <url> [--rev <sha> | --tag <t> | --branch <b>] [--version <req>]");
         return ExitCode::from(2);
     };
-    // Exactly one source kind: `path` / `git` / bare `version`
-    // (registry). A `version` requirement may accompany `path`
-    // or `git`; `--registry` needs `--version`.
-    if path.is_some() && git.is_some() {
-        eprintln!("error: 'ferra add' takes exactly one source: --path, --version (registry), or --git");
-        return ExitCode::from(2);
-    }
-    if path.is_some() && registry.is_some() {
-        eprintln!("error: 'ferra add' takes exactly one source: --path, --version (registry), or --git");
-        return ExitCode::from(2);
-    }
-    if git.is_some() && registry.is_some() {
-        eprintln!("error: 'ferra add' takes exactly one source: --path, --version (registry), or --git");
+    // Exactly one source kind: `path` / `git` / `index` (static
+    // index) / bare `version` (local registry). A `version`
+    // requirement may accompany `path`, `git` or `index`;
+    // `--registry` needs `--version`. No source at all means the
+    // static index at its default location.
+    let sources = [path.is_some(), git.is_some(), registry.is_some(), index.is_some()]
+        .iter()
+        .filter(|b| **b)
+        .count();
+    if sources > 1 {
+        eprintln!("error: 'ferra add' takes exactly one source: --path, --version (registry), --git, or --index (static index)");
         return ExitCode::from(2);
     }
     if registry.is_some() && version.is_none() {
         eprintln!("error: --registry needs --version");
-        return ExitCode::from(2);
-    }
-    if path.is_none() && git.is_none() && version.is_none() {
-        eprintln!("error: 'ferra add' needs one of --path, --version (registry), or --git");
         return ExitCode::from(2);
     }
     let refs = [rev.is_some(), tag.is_some(), branch.is_some()]
@@ -2997,6 +3006,97 @@ fn cmd_add(args: &[String]) -> ExitCode {
         // checkout is not fetched by `ferra add`).
         let suffix = add_feature_suffix(&add_features, add_no_default, add_optional);
         entry = format!("{name} = {{ {}{suffix} }}", parts.join(", "));
+        let text = match read_manifest_for_add(&manifest_path, &name) {
+            Ok(t) => t,
+            Err(code) => return code,
+        };
+        return finish_add(&manifest_path, &name, &entry, text, None, None);
+    }
+    // Static-index dependency (docs/design/STATIC-INDEX.md §3):
+    // `--index <dir>`, or a bare `ferra add <name>` resolving
+    // through the default index clone. Writes a pinned git
+    // dependency; the build fetches it with the git machinery.
+    if index.is_some() || (path.is_none() && git.is_none() && version.is_none()) {
+        let index_dir = match &index {
+            Some(spec) => match registry::index_dir(spec) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            },
+            None => registry::default_index(&registry::ferra_home()),
+        };
+        let entries = match registry::read_static_index(&index_dir, &name) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        if entries.is_empty() {
+            if index.is_some() {
+                eprintln!(
+                    "error: package '{name}' not found in static index '{}'",
+                    index_dir.display()
+                );
+            } else {
+                eprintln!(
+                    "error: package '{name}' not found in static index '{}'; clone the index repository there (git clone https://github.com/ferra-lang/registry {}), pass --index <dir>, or use --path / --version (registry) / --git",
+                    index_dir.display(),
+                    index_dir.display()
+                );
+            }
+            return ExitCode::from(1);
+        }
+        let req = version.as_ref().map(|v| {
+            manifest::VersionReq::parse(v, &name, &manifest_path, 1).unwrap()
+        });
+        let Some(found) = registry::pick_static_version(&entries, req.as_ref())
+        else {
+            eprintln!(
+                "error: package '{name}' {} not found in static index '{}'",
+                req.as_ref().map(|r| r.text.as_str()).unwrap_or(""),
+                index_dir.display()
+            );
+            return ExitCode::from(1);
+        };
+        // Verify the indexed repository + tag before editing,
+        // like `ferra add --git` (unless --offline).
+        if !offline {
+            match registry::git_ls_remote_ok(&found.git, Some(&found.tag)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!(
+                        "error: static index entry for '{name}' {} points at '{}' tag '{}', which was not found (git ls-remote failed)",
+                        found.version, found.git, found.tag
+                    );
+                    return ExitCode::from(1);
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            eprintln!(
+                "note: --offline: static index entry for '{name}' {} added without remote verification; 'ferra build' will verify it",
+                found.version
+            );
+        }
+        let suffix = add_feature_suffix(&add_features, add_no_default, add_optional);
+        entry = format!(
+            "{name} = {{ git = \"{}\", tag = \"{}\", version = \"^{}\"{suffix} }}",
+            found.git, found.tag, found.version
+        );
+        println!(
+            "note: static index dependency '{name}' resolves to {} ({} tag {}, checksum {}) in '{}'",
+            found.version,
+            found.git,
+            found.tag,
+            found.checksum,
+            index_dir.display()
+        );
         let text = match read_manifest_for_add(&manifest_path, &name) {
             Ok(t) => t,
             Err(code) => return code,
@@ -3573,7 +3673,6 @@ fn fmt_display_path(path: &Path) -> String {
 }
 
 fn main() -> ExitCode {
-    #[cfg(unix)]
     reset_sigpipe();
     let args: Vec<String> = env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str());

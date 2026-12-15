@@ -42,6 +42,7 @@ For current project status, start with `.agents/plan.md`.
 - `docs/design/RAM-OPT.md` — slab/arena allocator design + measured numbers (213 MB)
 - `docs/design/FEROS-TARGET.md` — FerOS user-program target (`--target feros-x86_64`, Stages 1+3 of compiler-on-FerOS, 2026-12-14): ELF64 at 0x2000000, `int 0x80` translation trampoline, bump heap, QEMU gate in the FerOS repo; both compilers since Stage 3 (compiler runs on FerOS, `--feros-heap`); `--emit-asm` port not done
 - `docs/design/FEROS.md` — FerOS, the OS to be written in Ferra. Design only, nothing implemented
+- `docs/design/STATIC-INDEX.md` — static package index (ecosystem wave 1, 2026-12-15): `index/<name>.json` in the separate `ferra-lang/registry` repo mapping versions to git URL/tag/checksum; `ferra add <name> [--index <dir>]` in both compilers writes a pinned git dependency; core entries await per-package repos; no fetch-time checksum enforcement yet
 
 ## Self-hosting (`docs/self-hosting/`)
 

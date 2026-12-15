@@ -453,3 +453,179 @@ fn fmt_check_new_files() {
         );
     }
 }
+
+#[test]
+fn static_index_add_and_build() {
+    // docs/design/STATIC-INDEX.md: `ferra add <name> --index
+    // <dir>` resolves through a local static-index clone and
+    // writes a pinned git dependency; a bare `ferra add <name>`
+    // uses <ferra-home>/registry-index.
+    let dir = temp_dir("static-index");
+    let repo = dir.join("whisper");
+    run(
+        Command::new(ferra_bin())
+            .arg("new")
+            .arg("whisper")
+            .arg("--lib")
+            .current_dir(&dir),
+        "ferra new whisper --lib",
+    );
+    fs::write(
+        repo.join("src/lib.fer"),
+        "pub fn say() -> String {\n    String::from(\"whispered\")\n}\n",
+    )
+    .unwrap();
+    // Real package checksum via publish --dry-run.
+    let dry = run(
+        Command::new(ferra_bin())
+            .arg("publish")
+            .arg("--dry-run")
+            .arg("--manifest-path")
+            .arg(repo.join("ferra.toml")),
+        "ferra publish --dry-run (checksum)",
+    );
+    let dry_stdout = String::from_utf8_lossy(&dry.stdout).into_owned();
+    let checksum = dry_stdout
+        .split("(checksum ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .unwrap_or_else(|| panic!("no checksum in dry-run output: {dry_stdout}"))
+        .to_string();
+    assert_eq!(checksum.len(), 16, "checksum: {checksum}");
+    let git = |args: &[&str]| {
+        run(
+            Command::new("git").args(args).current_dir(&repo),
+            &format!("git {args:?}"),
+        )
+    };
+    git(&["init", "-q", "."]);
+    git(&["add", "-A"]);
+    git(&[
+        "-c",
+        "user.email=test@ferra.dev",
+        "-c",
+        "user.name=ferra-test",
+        "commit",
+        "-qm",
+        "init",
+    ]);
+    git(&["tag", "v0.1.0"]);
+
+    // The static index fixture: index/whisper.json.
+    let index = dir.join("index-clone");
+    fs::create_dir_all(index.join("index")).unwrap();
+    fs::write(
+        index.join("index/whisper.json"),
+        format!(
+            "{{\n  \"name\": \"whisper\",\n  \"description\": \"Whispers.\",\n  \"versions\": [\n    {{\"version\": \"0.1.0\", \"git\": \"{}\", \"tag\": \"v0.1.0\", \"checksum\": \"{checksum}\"}}\n  ]\n}}\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+
+    let home = dir.join("home");
+    let app = dir.join("app");
+    run(
+        Command::new(ferra_bin())
+            .arg("new")
+            .arg("app")
+            .current_dir(&dir),
+        "ferra new app",
+    );
+    fs::write(
+        app.join("src/main.fer"),
+        "fn main() {\n    println!(\"{}\", whisper::say());\n}\n",
+    )
+    .unwrap();
+
+    // Unknown package: clear error, manifest untouched.
+    let failed = run_expect_fail(
+        Command::new(ferra_bin())
+            .arg("add")
+            .arg("nope")
+            .arg("--index")
+            .arg(&index)
+            .current_dir(&app),
+        "ferra add nope --index",
+    );
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("not found in static index"),
+        "unknown-package error: {}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+
+    // Resolve + add via the index, then build and run.
+    let added = run(
+        Command::new(ferra_bin())
+            .arg("add")
+            .arg("whisper")
+            .arg("--index")
+            .arg(&index)
+            .current_dir(&app),
+        "ferra add whisper --index",
+    );
+    let added_stdout = String::from_utf8_lossy(&added.stdout).into_owned();
+    assert!(
+        added_stdout.contains("static index dependency 'whisper' resolves to 0.1.0")
+            && added_stdout.contains(&checksum),
+        "add output: {added_stdout}"
+    );
+    let manifest = fs::read_to_string(app.join("ferra.toml")).unwrap();
+    assert!(
+        manifest.contains("whisper = { git = \"")
+            && manifest.contains("tag = \"v0.1.0\"")
+            && manifest.contains("version = \"^0.1.0\""),
+        "manifest after index add:\n{manifest}"
+    );
+    run(
+        Command::new(ferra_bin())
+            .arg("build")
+            .arg("--ferra-home")
+            .arg(&home)
+            .current_dir(&app),
+        "ferra build (static-index dep)",
+    );
+    let out = Command::new(app.join("target/app"))
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run built app: {e}"));
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "whispered\n");
+    // The lockfile records the git source and the tree checksum,
+    // which matches the indexed checksum.
+    let lock = fs::read_to_string(app.join("ferra.lock")).unwrap();
+    assert!(
+        lock.contains("git+") && lock.contains(&checksum),
+        "lockfile should record git source + indexed checksum:\n{lock}"
+    );
+
+    // Bare `ferra add <name>` uses <ferra-home>/registry-index
+    // (FERRA_HOME selects the home for the Rust compiler).
+    let app2 = dir.join("app2");
+    run(
+        Command::new(ferra_bin())
+            .arg("new")
+            .arg("app2")
+            .current_dir(&dir),
+        "ferra new app2",
+    );
+    fs::create_dir_all(home.join("registry-index/index")).unwrap();
+    fs::copy(
+        index.join("index/whisper.json"),
+        home.join("registry-index/index/whisper.json"),
+    )
+    .unwrap();
+    run(
+        Command::new(ferra_bin())
+            .arg("add")
+            .arg("whisper")
+            .env("FERRA_HOME", &home)
+            .current_dir(&app2),
+        "ferra add whisper (bare, default index)",
+    );
+    let manifest2 = fs::read_to_string(app2.join("ferra.toml")).unwrap();
+    assert!(
+        manifest2.contains("whisper = { git = \""),
+        "manifest after bare add:\n{manifest2}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
