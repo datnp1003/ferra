@@ -566,7 +566,7 @@ fn tc_ty_is_send_d(tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>
     if k == TY_NAMED {
         let name = ty_named_name(&*tys, &*ss, t);
         let n = ty_nargs(&*tys, t);
-        if name == "Mutex" || name == "JoinHandle" || name == "Sender" || name == "Receiver" || name == "Option" || name == "Result" || name == "HashMap" || name == "AtomicBool" || name == "AtomicI32" || name == "AtomicUsize" || name == "TcpListener" || name == "TcpStream" || name == "UdpSocket" || name == "Future" || name == "Condvar" {
+        if name == "Mutex" || name == "JoinHandle" || name == "Sender" || name == "Receiver" || name == "Option" || name == "Result" || name == "HashMap" || name == "AtomicBool" || name == "AtomicI32" || name == "AtomicUsize" || name == "TcpListener" || name == "TcpStream" || name == "UdpSocket" || name == "Future" || name == "Condvar" || ty_is_simd_name(&name) {
             let mut i = 0;
             while i < n {
                 let a = ty_arg(&*tys, &*tych, t, i);
@@ -701,6 +701,10 @@ fn tc_ty_is_sync_d(tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>
         // `Sync` comes only via its lock, an atomic's
         // operations are themselves the synchronisation).
         if name == "AtomicBool" || name == "AtomicI32" || name == "AtomicUsize" {
+            return true;
+        }
+        // v4.8: SIMD vectors are plain data — `Sync`.
+        if ty_is_simd_name(&name) {
             return true;
         }
         // `std::net` (docs/design/NET.md §1.3): socket
@@ -1751,6 +1755,14 @@ fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
         }
+        // v4.8: a raw pointer to a two-slot vector has no
+        // defined load/store width in v4.8 (V4.8.md §0).
+        if ty_is_simd(&*tys, &*ss, inner) {
+            let inner_s = ty_to_string(&*tys, &*tych, &*ss, inner);
+            let msg = format!("raw pointers to SIMD vector type `{}` are not supported in v4.8", inner_s);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
         let m = ast_ch(&p.nodes, ty_node);
         return ty_rawptr(&mut *tys, m, inner);
     }
@@ -1758,6 +1770,14 @@ fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         let inner_node = ast_a(&p.nodes, ty_node);
         let inner = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, inner_node);
         if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        // v4.8: array elements are single-slot; a vector
+        // element is two slots (V4.8.md §0).
+        if ty_is_simd(&*tys, &*ss, inner) {
+            let inner_s = ty_to_string(&*tys, &*tych, &*ss, inner);
+            let msg = format!("arrays of SIMD vector type `{}` are not supported in v4.8; use a struct with vector fields or load/store a lane slice", inner_s);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
             return tc_err_ty(&*ck);
         }
         let size = ast_i0(&p.nodes, ty_node);
@@ -1861,6 +1881,15 @@ fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         }
         return ty_float(&mut *tys, float_code);
     }
+    // v4.8: builtin SIMD vector types (V4.8.md §1).
+    if ty_is_simd_name(&name) {
+        if llen > 0 {
+            let msg = format!("type `{}` does not take generic arguments", name);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ty_named0(&mut *tys, &mut *ss, &name);
+    }
     if name == "bool" || name == "char" || name == "str" || name == "String" {
         if llen > 0 {
             let msg = format!("type `{}` does not take generic arguments", name);
@@ -1889,6 +1918,17 @@ fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
         }
+        // v4.8: Vec/Box elements are single-slot; a SIMD
+        // vector is two slots (V4.8.md §0).
+        if ty_is_simd(&*tys, &*ss, arg) {
+            let arg_s = ty_to_string(&*tys, &*tych, &*ss, arg);
+            let mut msg = format!("`Box<{}>` is not supported in v4.8: Box holds a single-slot value and a SIMD vector is two slots", arg_s);
+            if name == "Vec" {
+                msg = format!("`Vec<{}>` is not supported in v4.8: Vec elements are single-slot and a SIMD vector is two slots; store lanes in a `Vec` of the lane type and use `load`/`store`", arg_s);
+            }
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
+            return tc_err_ty(&*ck);
+        }
         if name == "Vec" {
             return ty_vec(&mut *tys, arg);
         }
@@ -1903,6 +1943,13 @@ fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         let arg_node = p.children[lst];
         let arg = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, arg_node);
         if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        // v4.8: Option payloads are single-slot.
+        if ty_is_simd(&*tys, &*ss, arg) {
+            let arg_s = ty_to_string(&*tys, &*tych, &*ss, arg);
+            let msg = format!("`Option<{}>` is not supported in v4.8: Option payloads are single-slot and a SIMD vector is two slots", arg_s);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
             return tc_err_ty(&*ck);
         }
         let mut args: Vec<i32> = Vec::new();
@@ -1923,6 +1970,17 @@ fn tc_resolve_type(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         let a1_node = p.children[lst + 1];
         let a1 = tc_resolve_type(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, ch, defs, tnames, a1_node);
         if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        // v4.8: Result payloads are single-slot.
+        if ty_is_simd(&*tys, &*ss, a0) || ty_is_simd(&*tys, &*ss, a1) {
+            let mut bad = a0;
+            if !ty_is_simd(&*tys, &*ss, a0) {
+                bad = a1;
+            }
+            let bad_s = ty_to_string(&*tys, &*tych, &*ss, bad);
+            let msg = format!("`Result` with SIMD vector type `{}` is not supported in v4.8: Result payloads are single-slot and a SIMD vector is two slots", bad_s);
+            tc_fail(&mut *ck, &mut *em, p, ty_node, msg);
             return tc_err_ty(&*ck);
         }
         let mut args: Vec<i32> = Vec::new();
@@ -2828,6 +2886,13 @@ fn tc_check_program(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &
             tc_fail(&mut *ck, &mut *em, p, item, msg);
             return false;
         }
+        // v4.8: the SIMD vector names are builtin types; a
+        // user struct/enum may not shadow them.
+        if (kind == AST_ITEM_STRUCT || kind == AST_ITEM_ENUM) && ty_is_simd_name(&name) {
+            let msg = format!("`{}` is a builtin SIMD vector type and cannot be redefined", name);
+            tc_fail(&mut *ck, &mut *em, p, item, msg);
+            return false;
+        }
         item_names.push(name_ss);
         if kind == AST_ITEM_STRUCT || kind == AST_ITEM_ENUM {
             tnames.push(name_ss);
@@ -3062,6 +3127,14 @@ fn tc_register_const(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: 
     let value = ast_a(&p.nodes, item);
     let vt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, value, ann);
     if !tc_ok(&*ck) {
+        return false;
+    }
+    // v4.8: const initializers are literal-only; a SIMD
+    // vector const has no literal form in v4.8.
+    if ty_is_simd(&*tys, &*ss, vt) {
+        let vt_s = ty_to_string(&*tys, &*tych, &*ss, vt);
+        let msg = format!("const `{}` of SIMD vector type `{}` is not supported in v4.8; construct the vector with `splat`/`new` at the use site", tc_disp(p, &name), vt_s);
+        tc_fail(&mut *ck, &mut *em, p, item, msg);
         return false;
     }
     if ann >= 0 {
@@ -3729,6 +3802,25 @@ fn tc_check_assign(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
             return;
         }
     }
+    // v4.8: `+= -= *= /=` on SIMD vectors (V4.8.md §2);
+    // `%=` is not defined, like floats.
+    if ty_is_simd(&*tys, &*ss, tt) {
+        if op == AST_ASSIGN_MOD {
+            let tt_s = ty_to_string(&*tys, &*tych, &*ss, tt);
+            let msg = format!("cannot apply `%=` to values of type `{}`; `%` is not defined for SIMD vectors", tt_s);
+            tc_fail(&mut *ck, &mut *em, p, stmt, msg);
+            return;
+        }
+        if !ty_match(&*tys, &*tych, vt, tt) {
+            let sym = ast_assignop_name(op);
+            let tt_s = ty_to_string(&*tys, &*tych, &*ss, tt);
+            let vt_s = ty_to_string(&*tys, &*tych, &*ss, vt);
+            let msg = format!("cannot apply `{}` to values of types `{}` and `{}`; SIMD operands must have the same vector type", sym, tt_s, vt_s);
+            tc_fail(&mut *ck, &mut *em, p, stmt, msg);
+            return;
+        }
+        return;
+    }
     // v1.1 (floats): `%=` is not defined for floats, like `%`
     // (see `tc_infer_binary`).
     if op == AST_ASSIGN_MOD && ty_kind(&*tys, tt) == TY_FLOAT {
@@ -4160,12 +4252,74 @@ fn tc_infer_ident(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mu
 // ---------- binary operators ----------
 
 fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, op: i32, left: i32, right: i32, node: i32) -> i32 {
-    if op == AST_BIN_AND || op == AST_BIN_OR {
-        let bool_ty = ty_bool(&mut *tys);
-        let lt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, left, bool_ty);
+    // v4.8 (docs/design/V4.8.md §2/§3): SIMD vector
+    // operators. Infer the left operand once here; a vector
+    // left operand is handled entirely by this branch, and
+    // the scalar arms below reuse `lt0` (inferring the left
+    // operand again per arm would be exponential on
+    // left-nested expressions and would double-record
+    // locals).
+    let lt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, left, -1);
+    if !tc_ok(&*ck) {
+        return tc_err_ty(&*ck);
+    }
+    let vname = ty_simd_name(&*tys, &*ss, lt0);
+    if vname != "" {
+        if op == AST_BIN_ADD || op == AST_BIN_SUB || op == AST_BIN_MUL || op == AST_BIN_DIV || op == AST_BIN_BITAND || op == AST_BIN_BITOR || op == AST_BIN_BITXOR {
+            let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, lt0);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, lt0, rt) {
+                let sym = ast_binop_name(op);
+                let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt0);
+                let rt_s = ty_to_string(&*tys, &*tych, &*ss, rt);
+                let msg = format!("cannot apply `{}` to values of types `{}` and `{}`; SIMD operands must have the same vector type (broadcast a scalar with `{}::splat(x)`)", sym, lt_s, rt_s, vname);
+                tc_fail(&mut *ck, &mut *em, p, node, msg);
+                return tc_err_ty(&*ck);
+            }
+            return lt0;
+        }
+        if op == AST_BIN_EQ || op == AST_BIN_NOTEQ || op == AST_BIN_LT || op == AST_BIN_LTEQ || op == AST_BIN_GT || op == AST_BIN_GTEQ {
+            let _rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, lt0);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let sym = ast_binop_name(op);
+            let mut method = "cmp_ge".to_string();
+            if op == AST_BIN_EQ {
+                method = "cmp_eq".to_string();
+            }
+            if op == AST_BIN_NOTEQ {
+                method = "cmp_ne".to_string();
+            }
+            if op == AST_BIN_LT {
+                method = "cmp_lt".to_string();
+            }
+            if op == AST_BIN_LTEQ {
+                method = "cmp_le".to_string();
+            }
+            if op == AST_BIN_GT {
+                method = "cmp_gt".to_string();
+            }
+            let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt0);
+            let msg = format!("`{}` is not defined for SIMD vector type `{}`; use `a.{}(b)` for a lane-wise mask, then `.any()` / `.all()`", sym, lt_s, method);
+            tc_fail(&mut *ck, &mut *em, p, node, msg);
+            return tc_err_ty(&*ck);
+        }
+        let _rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, -1);
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
         }
+        let sym = ast_binop_name(op);
+        let lt_s = ty_to_string(&*tys, &*tych, &*ss, lt0);
+        let msg = format!("cannot apply `{}` to values of type `{}`; SIMD vectors support `+ - * / & | ^` and the `cmp_*` methods", sym, lt_s);
+        tc_fail(&mut *ck, &mut *em, p, node, msg);
+        return tc_err_ty(&*ck);
+    }
+    if op == AST_BIN_AND || op == AST_BIN_OR {
+        let bool_ty = ty_bool(&mut *tys);
+        let lt = lt0;
         let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, bool_ty);
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
@@ -4183,10 +4337,7 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         return bool_ty;
     }
     if op == AST_BIN_EQ || op == AST_BIN_NOTEQ {
-        let lt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, left, -1);
-        if !tc_ok(&*ck) {
-            return tc_err_ty(&*ck);
-        }
+        let lt = lt0;
         let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, lt);
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
@@ -4205,10 +4356,7 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         return ty_bool(&mut *tys);
     }
     if op == AST_BIN_LT || op == AST_BIN_LTEQ || op == AST_BIN_GT || op == AST_BIN_GTEQ {
-        let lt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, left, -1);
-        if !tc_ok(&*ck) {
-            return tc_err_ty(&*ck);
-        }
+        let lt = lt0;
         let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, lt);
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
@@ -4235,10 +4383,7 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         return ty_bool(&mut *tys);
     }
     if op == AST_BIN_ADD || op == AST_BIN_SUB || op == AST_BIN_MUL || op == AST_BIN_DIV || op == AST_BIN_MOD {
-        let lt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, left, -1);
-        if !tc_ok(&*ck) {
-            return tc_err_ty(&*ck);
-        }
+        let lt = lt0;
         if op == AST_BIN_ADD {
             let s_inner = ty_str(&mut *tys);
             let str_ref = ty_ref(&mut *tys, 0, s_inner);
@@ -4292,10 +4437,7 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         return lt;
     }
     if op == AST_BIN_BITAND || op == AST_BIN_BITOR || op == AST_BIN_BITXOR {
-        let lt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, left, -1);
-        if !tc_ok(&*ck) {
-            return tc_err_ty(&*ck);
-        }
+        let lt = lt0;
         let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, lt);
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
@@ -4311,10 +4453,7 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
         return lt;
     }
     // Shl / Shr.
-    let lt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, left, -1);
-    if !tc_ok(&*ck) {
-        return tc_err_ty(&*ck);
-    }
+    let lt = lt0;
     let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, right, -1);
     if !tc_ok(&*ck) {
         return tc_err_ty(&*ck);
@@ -4787,7 +4926,8 @@ pub fn tc_infer(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut 
             if !tc_ok(&*ck) {
                 return tc_err_ty(&*ck);
             }
-            if !ty_is_numeric(&*tys, t) && ty_kind(&*tys, t) != TY_ERROR {
+            // v4.8: `-v` negates every lane (V4.8.md §2).
+            if !ty_is_numeric(&*tys, t) && !ty_is_simd(&*tys, &*ss, t) && ty_kind(&*tys, t) != TY_ERROR {
                 let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
                 let msg = format!("cannot negate a value of type `{}`", t_s);
                 tc_fail(&mut *ck, &mut *em, p, expr, msg);
@@ -4803,6 +4943,12 @@ pub fn tc_infer(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut 
         let tk = ty_kind(&*tys, t);
         if tk == TY_BOOL || tk == TY_INT || tk == TY_ERROR {
             return t;
+        }
+        if ty_is_simd(&*tys, &*ss, t) {
+            let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
+            let msg = format!("`!` is not defined for SIMD vector type `{}`; use `^` with an all-ones mask or `select`", t_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
         }
         let t_s = ty_to_string(&*tys, &*tych, &*ss, t);
         let msg = format!("cannot apply `!` to a value of type `{}`", t_s);
@@ -6853,6 +6999,264 @@ fn tc_adapter_ty_ok(tys: &Vec<i32>, t: i32) -> bool {
     return false;
 }
 
+// ---------- v4.8: SIMD associated functions / methods ----------
+// (docs/design/V4.8.md §3-§5; mirrors `check_simd_data_arg`,
+// `infer_simd_assoc` and `infer_simd_method` in
+// `src/typecheck.rs`.)
+
+// Check a `load`/`store` data argument: `&[lane]` /
+// `&Vec<lane>` for load, `&mut [lane]` / `&mut Vec<lane>`
+// for store. Returns false (with the error recorded) when
+// the argument does not fit.
+fn tc_check_simd_data_arg(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, arg: i32, lane: i32, mutable: i32, what: &str) -> bool {
+    let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, arg, -1);
+    if !tc_ok(&*ck) {
+        return false;
+    }
+    let mut ok = false;
+    if ty_kind(&*tys, at) == TY_REF {
+        if mutable == 0 || ty_b(&*tys, at) == 1 {
+            let inner = ty_a(&*tys, at);
+            let ik = ty_kind(&*tys, inner);
+            if ik == TY_SLICE || ik == TY_VEC {
+                if ty_eq(&*tys, &*tych, ty_a(&*tys, inner), lane) {
+                    ok = true;
+                }
+            }
+        }
+    }
+    if !ok {
+        let lane_s = ty_to_string(&*tys, &*tych, &*ss, lane);
+        let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+        let mut want = format!("`&[{}]` or `&Vec<{}>`", lane_s, lane_s);
+        if mutable == 1 {
+            want = format!("`&mut [{}]` or `&mut Vec<{}>`", lane_s, lane_s);
+        }
+        let msg = format!("`{}` expects {} as its data argument, found `{}`", what, want, at_s);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return false;
+    }
+    return true;
+}
+
+// `f32x4::splat(x)` / `::new(lanes...)` / `::load(data,
+// offset)`. Returns the vector type, the error type on a
+// recorded error, or -2 when `name` is not a SIMD
+// associated function.
+fn tc_infer_simd_assoc(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, name: &str, lst: i32, llen: i32) -> i32 {
+    let vname = tc_first_seg(name);
+    if !ty_is_simd_name(&vname) {
+        return -2;
+    }
+    let method = tc_last_seg(name);
+    let joined = format!("{}::{}", vname, method);
+    if joined != name {
+        return -2;
+    }
+    let lanes = ty_simd_lanes(&vname);
+    let vty = ty_named0(&mut *tys, &mut *ss, &vname);
+    let lane = ty_simd_lane_ty(&mut *tys, &*ss, vty);
+    let lane_s = ty_to_string(&*tys, &*tych, &*ss, lane);
+    if method == "splat" {
+        if llen != 1 {
+            let msg = format!("`{}` takes 1 argument, got {}", name, llen);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], lane);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_match(&*tys, &*tych, at, lane) {
+            let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+            let msg = format!("`{}` expects a `{}` lane value, found `{}`", name, lane_s, at_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return vty;
+    }
+    if method == "new" {
+        if llen != lanes {
+            let msg = format!("`{}` takes {} lane arguments, got {}", name, lanes, llen);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        let mut i = 0;
+        while i < llen {
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], lane);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, at, lane) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`{}` expects `{}` lane values, found `{}`", name, lane_s, at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            i += 1;
+        }
+        return vty;
+    }
+    if method == "load" {
+        if llen != 2 {
+            let msg = format!("`{}` takes 2 arguments (data, offset), got {}", name, llen);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        if !tc_check_simd_data_arg(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr, p.children[lst], lane, 0, name) {
+            return tc_err_ty(&*ck);
+        }
+        let i32_ty = ty_int(&mut *tys, TY_I32);
+        let ot = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + 1], i32_ty);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_is_int(&*tys, ot) {
+            let ot_s = ty_to_string(&*tys, &*tych, &*ss, ot);
+            let msg = format!("`{}` expects an integer element offset, found `{}`", name, ot_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return vty;
+    }
+    let msg = format!("type `{}` has no associated function `{}`; SIMD vectors provide `splat`, `new` and `load`", vname, method);
+    tc_fail(&mut *ck, &mut *em, p, expr, msg);
+    return tc_err_ty(&*ck);
+}
+
+// Vector methods. Called only when the receiver type `vty`
+// is a SIMD vector and `mname` is a vector method name.
+fn tc_infer_simd_method(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, vty: i32, mname: &str, lst: i32, llen: i32) -> i32 {
+    let vname = ty_simd_name(&*tys, &*ss, vty);
+    let lane = ty_simd_lane_ty(&mut *tys, &*ss, vty);
+    let lane_s = ty_to_string(&*tys, &*tych, &*ss, lane);
+    if mname == "extract" {
+        if llen != 1 {
+            let msg = format!("`extract` takes 1 argument (lane index), got {}", llen);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        let i32_ty = ty_int(&mut *tys, TY_I32);
+        let it = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], i32_ty);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_is_int(&*tys, it) {
+            let it_s = ty_to_string(&*tys, &*tych, &*ss, it);
+            let msg = format!("`extract` expects an integer lane index, found `{}`", it_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return lane;
+    }
+    if mname == "insert" {
+        if llen != 2 {
+            let msg = format!("`insert` takes 2 arguments (lane index, value), got {}", llen);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        let i32_ty = ty_int(&mut *tys, TY_I32);
+        let it = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], i32_ty);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_is_int(&*tys, it) {
+            let it_s = ty_to_string(&*tys, &*tych, &*ss, it);
+            let msg = format!("`insert` expects an integer lane index, found `{}`", it_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + 1], lane);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_match(&*tys, &*tych, at, lane) {
+            let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+            let msg = format!("`insert` on `{}` expects a `{}` lane value, found `{}`", vname, lane_s, at_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return vty;
+    }
+    if mname == "reduce_add" {
+        if llen != 0 {
+            let msg = format!("`reduce_add` takes 0 arguments, got {}", llen);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return lane;
+    }
+    if mname == "any" || mname == "all" {
+        if llen != 0 {
+            let msg = format!("`{}` takes 0 arguments, got {}", mname, llen);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return ty_bool(&mut *tys);
+    }
+    if mname == "cmp_eq" || mname == "cmp_ne" || mname == "cmp_lt" || mname == "cmp_le" || mname == "cmp_gt" || mname == "cmp_ge" {
+        if llen != 1 {
+            let msg = format!("`{}` takes 1 argument, got {}", mname, llen);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst], vty);
+        if !tc_ok(&*ck) {
+            return tc_err_ty(&*ck);
+        }
+        if !ty_match(&*tys, &*tych, at, vty) {
+            let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+            let msg = format!("`{}` on `{}` expects a `{}` argument, found `{}`", mname, vname, vname, at_s);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        return vty;
+    }
+    if mname == "select" {
+        if llen != 2 {
+            let msg = format!("`select` takes 2 arguments (then, else), got {}", llen);
+            tc_fail(&mut *ck, &mut *em, p, expr, msg);
+            return tc_err_ty(&*ck);
+        }
+        let mut i = 0;
+        while i < llen {
+            let at = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + i], vty);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            if !ty_match(&*tys, &*tych, at, vty) {
+                let at_s = ty_to_string(&*tys, &*tych, &*ss, at);
+                let msg = format!("`select` on `{}` expects `{}` arguments, found `{}`", vname, vname, at_s);
+                tc_fail(&mut *ck, &mut *em, p, expr, msg);
+                return tc_err_ty(&*ck);
+            }
+            i += 1;
+        }
+        return vty;
+    }
+    // `store`.
+    if llen != 2 {
+        let msg = format!("`store` takes 2 arguments (data, offset), got {}", llen);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    if !tc_check_simd_data_arg(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr, p.children[lst], lane, 1, "store") {
+        return tc_err_ty(&*ck);
+    }
+    let i32_ty = ty_int(&mut *tys, TY_I32);
+    let ot = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, p.children[lst + 1], i32_ty);
+    if !tc_ok(&*ck) {
+        return tc_err_ty(&*ck);
+    }
+    if !ty_is_int(&*tys, ot) {
+        let ot_s = ty_to_string(&*tys, &*tych, &*ss, ot);
+        let msg = format!("`store` expects an integer element offset, found `{}`", ot_s);
+        tc_fail(&mut *ck, &mut *em, p, expr, msg);
+        return tc_err_ty(&*ck);
+    }
+    return ty_unit(&mut *tys);
+}
+
 fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, expr: i32, expected: i32) -> i32 {
     let callee = ast_a(&p.nodes, expr);
     let lst = ast_lst(&p.nodes, expr);
@@ -6893,6 +7297,11 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
                 tc_fail(&mut *ck, &mut *em, p, expr, fs_msg);
                 return tc_err_ty(&*ck);
             }
+        }
+        // v4.8: SIMD associated functions `f32x4::splat` etc.
+        let simd_assoc = tc_infer_simd_assoc(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr, &name, lst, llen);
+        if simd_assoc != -2 {
+            return simd_assoc;
         }
         if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" {
             if ck[TC_CK_FREESTANDING] == 1 {
@@ -8568,6 +8977,27 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
     if callee_kind == AST_EXPR_FIELD {
         let mname = program_node_text(p, callee);
         let base = ast_a(&p.nodes, callee);
+        // v4.8: SIMD vector methods. Only fires when the
+        // receiver is a vector, so `HashMap::insert`, atomic
+        // `store`, etc. keep their existing arms below.
+        if mname == "extract" || mname == "insert" || mname == "reduce_add" || mname == "cmp_eq" || mname == "cmp_ne" || mname == "cmp_lt" || mname == "cmp_le" || mname == "cmp_gt" || mname == "cmp_ge" || mname == "any" || mname == "all" || mname == "select" || mname == "store" {
+            let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            let simd_recv_ty = ty_strip_refs(&*tys, bt);
+            let simd_recv_is_simd = ty_is_simd(&*tys, &*ss, simd_recv_ty);
+            if simd_recv_is_simd {
+                return tc_infer_simd_method(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, expr, simd_recv_ty, &mname, lst, llen);
+            }
+            if ty_kind(&*tys, bt) == TY_ERROR {
+                return tc_err_ty(&*ck);
+            }
+            // Not a vector receiver: fall through. The base
+            // was inferred once above; the arms below infer
+            // it again, as they did before v4.8 for these
+            // method names (e.g. atomic `store`).
+        }
         // v3.1.0 (§2.3, §4): methods on a raw-pointer receiver.
         if mname == "is_null" || mname == "offset" || mname == "add" || mname == "sub" || mname == "read" || mname == "write" || mname == "read_volatile" || mname == "write_volatile" {
             let bt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, base, -1);

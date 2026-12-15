@@ -2672,6 +2672,15 @@ impl Emitter {
                 self.mov_slot_to_reg(*src, RAX);
                 self.store_sized_reg(RAX, RCX, *size);
             }
+            // v4.8: SIMD (docs/design/V4.8.md §6).
+            IrInstr::Simd {
+                dest,
+                op,
+                kind,
+                a,
+                b,
+                c,
+            } => self.emit_simd(*dest, *op, *kind, *a, *b, *c),
             // v3.1.0: inline asm — the whitelist encoder below.
             IrInstr::Asm {
                 template,
@@ -3182,6 +3191,489 @@ impl Emitter {
                 self.bytes(&[0x48, 0x0F, 0xB6, 0xC0]);
                 self.mov_reg_to_slot(RAX, dest);
             }
+        }
+    }
+
+    // ---------- v4.8: SIMD (docs/design/V4.8.md §6) ----------
+
+    /// Stack displacement of lane `i` of the vector whose base
+    /// temp is `base`: lanes start at the second slot (temps grow
+    /// downward), lane 0 at the lowest address.
+    fn simd_lane_disp(base: Temp, kind: SimdKind, i: usize) -> i32 {
+        Self::slot_disp(base + 1) + (i * kind.lane_bytes()) as i32
+    }
+
+    /// `movups [rbp+disp], %xmmN` (load) / `movups %xmmN,
+    /// [rbp+disp]` (store) for a whole 16-byte vector value.
+    fn simd_movups(&mut self, load: bool, xmm: u8, base: Temp) {
+        self.b(0x0F);
+        self.b(if load { 0x10 } else { 0x11 });
+        let disp = Self::slot_disp(base + 1);
+        if (-128..128).contains(&disp) {
+            self.b(modrm(1, xmm, RBP));
+            self.b(disp as u8);
+        } else {
+            self.b(modrm(2, xmm, RBP));
+            self.u32(disp as u32);
+        }
+    }
+
+    /// One SSE register-register instruction: optional prefix,
+    /// `0F opcode`, modrm(3, dst, src).
+    fn sse_rr(&mut self, prefix: Option<u8>, opcode: u8, dst: u8, src: u8) {
+        if let Some(p) = prefix {
+            self.b(p);
+        }
+        self.bytes(&[0x0F, opcode, modrm(3, dst, src)]);
+    }
+
+    /// `sse_rr` with an imm8 (shuffles, compare predicates).
+    fn sse_rri(&mut self, prefix: Option<u8>, opcode: u8, dst: u8, src: u8, imm: u8) {
+        self.sse_rr(prefix, opcode, dst, src);
+        self.b(imm);
+    }
+
+    /// 32-bit store of `%eax`/`%ecx` to `[rbp+disp]` (no REX.W).
+    fn mov_eax_rbp(&mut self, reg: u8, disp: i32) {
+        self.b(0x89);
+        if (-128..128).contains(&disp) {
+            self.b(modrm(1, reg, RBP));
+            self.b(disp as u8);
+        } else {
+            self.b(modrm(2, reg, RBP));
+            self.u32(disp as u32);
+        }
+    }
+
+    /// 32-bit load of `[rbp+disp]` into `%eax`/`%ecx` (zero-extends).
+    fn mov_rbp_eax(&mut self, reg: u8, disp: i32) {
+        self.b(0x8B);
+        if (-128..128).contains(&disp) {
+            self.b(modrm(1, reg, RBP));
+            self.b(disp as u8);
+        } else {
+            self.b(modrm(2, reg, RBP));
+            self.u32(disp as u32);
+        }
+    }
+
+    /// `cmpq $0, [rbp+disp]` / `cmpl $0, [rbp+disp]`, then jump to
+    /// the divide-by-zero panic when equal.
+    fn simd_divzero_check(&mut self, disp: i32, wide: bool) {
+        if wide {
+            self.b(0x48);
+        }
+        self.b(0x83);
+        if (-128..128).contains(&disp) {
+            self.b(modrm(1, 7, RBP));
+            self.b(disp as u8);
+        } else {
+            self.b(modrm(2, 7, RBP));
+            self.u32(disp as u32);
+        }
+        self.b(0);
+        self.jcc_code(CC_JE, "ferra_panic_divzero");
+    }
+
+    fn emit_simd(
+        &mut self,
+        dest: Temp,
+        op: SimdOp,
+        kind: SimdKind,
+        a: Temp,
+        b: Temp,
+        c: Temp,
+    ) {
+        use SimdKind::*;
+        use SimdOp::*;
+        // Packed-arithmetic opcode table (prefix, opcode).
+        let arith = |op: SimdOp, kind: SimdKind| -> (Option<u8>, u8) {
+            match (kind, op) {
+                (F32x4, Add) => (None, 0x58),
+                (F32x4, Sub) => (None, 0x5C),
+                (F32x4, Mul) => (None, 0x59),
+                (F32x4, Div) => (None, 0x5E),
+                (F64x2, Add) => (Some(0x66), 0x58),
+                (F64x2, Sub) => (Some(0x66), 0x5C),
+                (F64x2, Mul) => (Some(0x66), 0x59),
+                (F64x2, Div) => (Some(0x66), 0x5E),
+                (I32x4, Add) => (Some(0x66), 0xFE), // paddd
+                (I32x4, Sub) => (Some(0x66), 0xFA), // psubd
+                (I64x2, Add) => (Some(0x66), 0xD4), // paddq
+                (I64x2, Sub) => (Some(0x66), 0xFB), // psubq
+                _ => unreachable!("arith table"),
+            }
+        };
+        match op {
+            Add | Sub | Mul | Div
+                if kind.is_float() || matches!(op, Add | Sub) =>
+            {
+                let (prefix, opcode) = arith(op, kind);
+                self.simd_movups(true, 0, a);
+                self.simd_movups(true, 1, b);
+                self.sse_rr(prefix, opcode, 0, 1);
+                self.simd_movups(false, 0, dest);
+            }
+            Mul if kind == I32x4 => {
+                // pmulld is SSE4.1; SSE2 pmuludq decomposition:
+                // even lanes directly, odd lanes via pshufd,
+                // recombine low dwords with punpckldq.
+                self.simd_movups(true, 0, a);
+                self.simd_movups(true, 1, b);
+                self.sse_rr(Some(0x66), 0x28, 2, 0); // movapd xmm2, xmm0
+                self.sse_rri(Some(0x66), 0x70, 2, 2, 0x31); // pshufd xmm2, xmm2, 0x31
+                self.sse_rr(Some(0x66), 0x28, 3, 1); // movapd xmm3, xmm1
+                self.sse_rri(Some(0x66), 0x70, 3, 3, 0x31); // pshufd xmm3, xmm3, 0x31
+                self.sse_rr(Some(0x66), 0xF4, 0, 1); // pmuludq xmm0, xmm1
+                self.sse_rr(Some(0x66), 0xF4, 2, 3); // pmuludq xmm2, xmm3
+                // Gather the low dwords: [e0, e2] and [o1, o3].
+                self.sse_rri(Some(0x66), 0x70, 0, 0, 0x08); // pshufd xmm0, xmm0, 0x08
+                self.sse_rri(Some(0x66), 0x70, 2, 2, 0x08); // pshufd xmm2, xmm2, 0x08
+                self.sse_rr(Some(0x66), 0x62, 0, 2); // punpckldq xmm0, xmm2
+                self.simd_movups(false, 0, dest);
+            }
+            Mul => {
+                // i64x2: no SSE2 lane multiply; scalarize.
+                for i in 0..2 {
+                    self.mem_rbp(&[0x8B], RAX, Self::simd_lane_disp(a, kind, i));
+                    self.mem_rbp(&[0x0F, 0xAF], RAX, Self::simd_lane_disp(b, kind, i));
+                    self.mem_rbp(&[0x89], RAX, Self::simd_lane_disp(dest, kind, i));
+                }
+            }
+            Div => {
+                // Integer lane divide: scalarized idiv per lane,
+                // zero divisor panics like scalar `/`.
+                for i in 0..kind.lanes() {
+                    let bd = Self::simd_lane_disp(b, kind, i);
+                    self.simd_divzero_check(bd, kind == I64x2);
+                    if kind == I32x4 {
+                        // Divide in 64 bits and truncate: i32::MIN
+                        // / -1 wraps instead of trapping.
+                        self.mem_rbp(&[0x63], RAX, Self::simd_lane_disp(a, kind, i)); // movslq
+                        self.mem_rbp(&[0x63], RCX, bd); // movslq
+                        self.bytes(&[0x48, 0x99]); // cqo
+                        self.bytes(&[0x48, 0xF7, 0xF9]); // idiv %rcx
+                        self.mov_eax_rbp(RAX, Self::simd_lane_disp(dest, kind, i));
+                    } else {
+                        self.mem_rbp(&[0x8B], RAX, Self::simd_lane_disp(a, kind, i));
+                        self.mem_rbp(&[0x8B], RCX, bd);
+                        // rcx == -1: result is -rax (wrapping,
+                        // incl. i64::MIN / -1); else idiv.
+                        self.bytes(&[0x48, 0x83, 0xF9, 0xFF]); // cmp $-1, %rcx
+                        self.bytes(&[0x75, 0x05]); // jne +5
+                        self.bytes(&[0x48, 0xF7, 0xD8]); // neg %rax
+                        self.bytes(&[0xEB, 0x05]); // jmp +5
+                        self.bytes(&[0x48, 0x99]); // cqo
+                        self.bytes(&[0x48, 0xF7, 0xF9]); // idiv %rcx
+                        self.mem_rbp(&[0x89], RAX, Self::simd_lane_disp(dest, kind, i));
+                    }
+                }
+            }
+            BitAnd | BitOr | BitXor => {
+                let opcode = match op {
+                    BitAnd => 0xDB, // pand
+                    BitOr => 0xEB,  // por
+                    _ => 0xEF,      // pxor
+                };
+                self.simd_movups(true, 0, a);
+                self.simd_movups(true, 1, b);
+                self.sse_rr(Some(0x66), opcode, 0, 1);
+                self.simd_movups(false, 0, dest);
+            }
+            Neg => {
+                if kind.is_float() {
+                    // Flip sign bits (xorps/xorpd with mask).
+                    self.simd_movups(true, 0, a);
+                    let mask: u64 = if kind == F32x4 {
+                        0x8000_0000_8000_0000
+                    } else {
+                        0x8000_0000_0000_0000
+                    };
+                    self.mov_imm64_reg(RAX, mask);
+                    self.bytes(&[0x66, 0x48, 0x0F, 0x6E, 0xC8]); // movq %xmm1, %rax
+                    self.sse_rr(Some(0x66), 0x6C, 1, 1); // punpcklqdq xmm1, xmm1
+                    let prefix = if kind == F32x4 { None } else { Some(0x66) };
+                    self.sse_rr(prefix, 0x57, 0, 1); // xorps/xorpd
+                    self.simd_movups(false, 0, dest);
+                } else {
+                    self.sse_rr(Some(0x66), 0xEF, 0, 0); // pxor xmm0, xmm0
+                    self.simd_movups(true, 1, a);
+                    let (prefix, opcode) = arith(Sub, kind);
+                    self.sse_rr(prefix, opcode, 0, 1);
+                    self.simd_movups(false, 0, dest);
+                }
+            }
+            CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe => {
+                if kind.is_float() {
+                    // cmpps/cmppd predicate; gt/ge swap operands
+                    // so only eq/ne/lt/le predicates are needed
+                    // (NaN-correct in every case).
+                    let (swap, imm) = match op {
+                        CmpEq => (false, 0),
+                        CmpLt => (false, 1),
+                        CmpLe => (false, 2),
+                        CmpNe => (false, 4),
+                        CmpGt => (true, 1),
+                        _ => (true, 2), // CmpGe
+                    };
+                    let (lhs, rhs) = if swap { (b, a) } else { (a, b) };
+                    self.simd_movups(true, 0, lhs);
+                    self.simd_movups(true, 1, rhs);
+                    let prefix = if kind == F32x4 { None } else { Some(0x66) };
+                    self.sse_rri(prefix, 0xC2, 0, 1, imm);
+                    self.simd_movups(false, 0, dest);
+                } else if kind == I32x4 {
+                    // pcmpeqd / pcmpgtd; lt swaps, ne/le/ge invert.
+                    let (swap, opcode, invert) = match op {
+                        CmpEq => (false, 0x76, false),
+                        CmpNe => (false, 0x76, true),
+                        CmpGt => (false, 0x66, false),
+                        CmpLt => (true, 0x66, false),
+                        CmpLe => (false, 0x66, true),
+                        _ => (true, 0x66, true), // CmpGe
+                    };
+                    let (lhs, rhs) = if swap { (b, a) } else { (a, b) };
+                    self.simd_movups(true, 0, lhs);
+                    self.simd_movups(true, 1, rhs);
+                    self.sse_rr(Some(0x66), opcode, 0, 1);
+                    if invert {
+                        self.sse_rr(Some(0x66), 0x76, 1, 1); // pcmpeqd xmm1, xmm1 (ones)
+                        self.sse_rr(Some(0x66), 0xEF, 0, 1); // pxor
+                    }
+                    self.simd_movups(false, 0, dest);
+                } else {
+                    // i64x2: pcmpgtq is SSE4.2; scalarize.
+                    let setcc = match op {
+                        CmpEq => 0x94,
+                        CmpNe => 0x95,
+                        CmpLt => 0x9C,
+                        CmpLe => 0x9E,
+                        CmpGt => 0x9F,
+                        _ => 0x9D,
+                    };
+                    for i in 0..2 {
+                        self.mem_rbp(&[0x8B], RAX, Self::simd_lane_disp(a, kind, i));
+                        self.mem_rbp(&[0x3B], RAX, Self::simd_lane_disp(b, kind, i)); // cmp
+                        self.bytes(&[0x0F, setcc, 0xC0]); // setcc %al
+                        self.bytes(&[0x48, 0x0F, 0xB6, 0xC0]); // movzbq %al, %rax
+                        self.bytes(&[0x48, 0xF7, 0xD8]); // neg %rax (0 / -1)
+                        self.mem_rbp(&[0x89], RAX, Self::simd_lane_disp(dest, kind, i));
+                    }
+                }
+            }
+            Splat => {
+                match kind {
+                    F32x4 => {
+                        self.movsd_slot_to_xmm(0, a);
+                        self.bytes(&[0xF2, 0x0F, 0x5A, 0xC0]); // cvtsd2ss
+                        self.sse_rri(None, 0xC6, 0, 0, 0); // shufps xmm0, xmm0, 0
+                    }
+                    F64x2 => {
+                        self.movsd_slot_to_xmm(0, a);
+                        self.sse_rr(Some(0x66), 0x14, 0, 0); // unpcklpd
+                    }
+                    I32x4 => {
+                        self.mov_slot_to_reg(a, RAX);
+                        self.bytes(&[0x66, 0x0F, 0x6E, 0xC0]); // movd %xmm0, %eax
+                        self.sse_rri(Some(0x66), 0x70, 0, 0, 0); // pshufd 0
+                    }
+                    I64x2 => {
+                        self.mov_slot_to_reg(a, RAX);
+                        self.bytes(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq %xmm0, %rax
+                        self.sse_rr(Some(0x66), 0x6C, 0, 0); // punpcklqdq
+                    }
+                }
+                self.simd_movups(false, 0, dest);
+            }
+            Extract => {
+                // rax = &lane[index] (bounds checked in lowering).
+                self.mem_rbp(&[0x8D], RAX, Self::slot_disp(a + 1)); // lea
+                self.mov_slot_to_reg(b, RCX);
+                if kind.lane_bytes() == 4 {
+                    self.bytes(&[0x48, 0x8D, 0x04, 0x88]); // lea (%rax,%rcx,4), %rax
+                } else {
+                    self.bytes(&[0x48, 0x8D, 0x04, 0xC8]); // lea (%rax,%rcx,8), %rax
+                }
+                match kind {
+                    F32x4 => {
+                        self.bytes(&[0xF3, 0x0F, 0x10, 0x00]); // movss (%rax), %xmm0
+                        self.bytes(&[0xF3, 0x0F, 0x5A, 0xC0]); // cvtss2sd
+                        self.movsd_xmm_to_slot(0, dest);
+                    }
+                    I32x4 => {
+                        self.bytes(&[0x48, 0x63, 0x00]); // movslq (%rax), %rax
+                        self.mov_reg_to_slot(RAX, dest);
+                    }
+                    _ => {
+                        self.mem_base(&[0x8B], RAX, RAX, 0); // mov (%rax), %rax
+                        self.mov_reg_to_slot(RAX, dest);
+                    }
+                }
+            }
+            Insert => {
+                self.simd_movups(true, 0, a);
+                self.simd_movups(false, 0, dest);
+                self.mem_rbp(&[0x8D], RAX, Self::slot_disp(dest + 1)); // lea
+                self.mov_slot_to_reg(b, RCX);
+                if kind.lane_bytes() == 4 {
+                    self.bytes(&[0x48, 0x8D, 0x04, 0x88]);
+                } else {
+                    self.bytes(&[0x48, 0x8D, 0x04, 0xC8]);
+                }
+                match kind {
+                    F32x4 => {
+                        self.movsd_slot_to_xmm(0, c);
+                        self.bytes(&[0xF2, 0x0F, 0x5A, 0xC0]); // cvtsd2ss
+                        self.bytes(&[0xF3, 0x0F, 0x11, 0x00]); // movss %xmm0, (%rax)
+                    }
+                    I32x4 => {
+                        self.mov_slot_to_reg(c, RCX);
+                        self.bytes(&[0x89, 0x08]); // mov %ecx, (%rax)
+                    }
+                    _ => {
+                        self.mov_slot_to_reg(c, RCX);
+                        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax)
+                    }
+                }
+            }
+            ReduceAdd => {
+                self.simd_movups(true, 0, a);
+                match kind {
+                    F32x4 => {
+                        self.sse_rr(None, 0x28, 1, 0); // movaps xmm1, xmm0
+                        self.sse_rri(None, 0xC6, 1, 1, 0x4E); // shufps 0x4E
+                        self.sse_rr(None, 0x58, 0, 1); // addps
+                        self.sse_rr(None, 0x28, 1, 0);
+                        self.sse_rri(None, 0xC6, 1, 1, 0xB1); // shufps 0xB1
+                        self.sse_rr(None, 0x58, 0, 1);
+                        self.bytes(&[0xF3, 0x0F, 0x5A, 0xC0]); // cvtss2sd
+                        self.movsd_xmm_to_slot(0, dest);
+                    }
+                    F64x2 => {
+                        self.sse_rr(Some(0x66), 0x28, 1, 0); // movapd
+                        self.sse_rr(Some(0x66), 0x15, 1, 1); // unpckhpd
+                        self.bytes(&[0xF2, 0x0F, 0x58, 0xC1]); // addsd
+                        self.movsd_xmm_to_slot(0, dest);
+                    }
+                    I32x4 => {
+                        self.sse_rri(Some(0x66), 0x70, 1, 0, 0x4E); // pshufd
+                        self.sse_rr(Some(0x66), 0xFE, 0, 1); // paddd
+                        self.sse_rri(Some(0x66), 0x70, 1, 0, 0xB1);
+                        self.sse_rr(Some(0x66), 0xFE, 0, 1);
+                        self.bytes(&[0x66, 0x0F, 0x7E, 0xC0]); // movd %eax, %xmm0
+                        self.bytes(&[0x48, 0x63, 0xC0]); // movslq %eax, %rax
+                        self.mov_reg_to_slot(RAX, dest);
+                    }
+                    I64x2 => {
+                        self.sse_rr(Some(0x66), 0x28, 1, 0); // movapd xmm1, xmm0
+                        self.sse_rr(Some(0x66), 0x6D, 1, 1); // punpckhqdq xmm1, xmm1
+                        self.sse_rr(Some(0x66), 0xD4, 0, 1); // paddq
+                        self.bytes(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq %rax, %xmm0
+                        self.mov_reg_to_slot(RAX, dest);
+                    }
+                }
+            }
+            Any | All => {
+                self.simd_movups(true, 0, a);
+                match kind {
+                    F32x4 => self.bytes(&[0x0F, 0x50, 0xC0]), // movmskps
+                    F64x2 => self.bytes(&[0x66, 0x0F, 0x50, 0xC0]), // movmskpd
+                    _ => self.bytes(&[0x66, 0x0F, 0xD7, 0xC0]), // pmovmskb
+                }
+                let mask: i32 = match kind {
+                    F32x4 => 0xF,
+                    F64x2 => 0x3,
+                    _ => 0xFFFF,
+                };
+                // cmp $imm, %eax (3D imm32); sete/setne %al.
+                self.b(0x3D);
+                self.u32(if op == All { mask as u32 } else { 0 });
+                self.bytes(&[0x0F, if op == All { 0x94 } else { 0x95 }, 0xC0]);
+                self.bytes(&[0x48, 0x0F, 0xB6, 0xC0]); // movzbq
+                self.mov_reg_to_slot(RAX, dest);
+            }
+            Select => {
+                self.simd_movups(true, 0, b); // then
+                self.simd_movups(true, 1, a); // mask
+                self.sse_rr(Some(0x66), 0xDB, 0, 1); // pand
+                self.simd_movups(true, 2, c); // else
+                self.sse_rr(Some(0x66), 0xDF, 1, 2); // pandn xmm1, xmm2
+                self.sse_rr(Some(0x66), 0xEB, 0, 1); // por
+                self.simd_movups(false, 0, dest);
+            }
+            Load => {
+                // Gather lanes from 8-byte element slots (V4.8.md
+                // §5): rax = data + offset*8.
+                self.mov_slot_to_reg(a, RAX);
+                self.mov_slot_to_reg(b, RCX);
+                self.bytes(&[0x48, 0x8D, 0x04, 0xC8]); // lea (%rax,%rcx,8), %rax
+                for i in 0..kind.lanes() {
+                    let disp = Self::simd_lane_disp(dest, kind, i);
+                    match kind {
+                        F32x4 => {
+                            // movsd i*8(%rax), %xmm0; cvtsd2ss;
+                            // movss %xmm0, disp(%rbp)
+                            self.bytes(&[0xF2, 0x0F, 0x10, 0x40, (i * 8) as u8]);
+                            self.bytes(&[0xF2, 0x0F, 0x5A, 0xC0]);
+                            self.b(0xF3);
+                            self.bytes(&[0x0F, 0x11]);
+                            if (-128..128).contains(&disp) {
+                                self.b(modrm(1, 0, RBP));
+                                self.b(disp as u8);
+                            } else {
+                                self.b(modrm(2, 0, RBP));
+                                self.u32(disp as u32);
+                            }
+                        }
+                        I32x4 => {
+                            self.bytes(&[0x8B, 0x48, (i * 8) as u8]); // mov i*8(%rax), %ecx
+                            self.mov_eax_rbp(RCX, disp);
+                        }
+                        _ => {
+                            self.bytes(&[0x48, 0x8B, 0x48, (i * 8) as u8]); // mov i*8(%rax), %rcx
+                            self.mem_rbp(&[0x89], RCX, disp);
+                        }
+                    }
+                }
+            }
+            Store => {
+                // Scatter lanes to 8-byte element slots.
+                self.mov_slot_to_reg(b, RAX);
+                self.mov_slot_to_reg(c, RCX);
+                self.bytes(&[0x48, 0x8D, 0x04, 0xC8]); // lea (%rax,%rcx,8), %rax
+                for i in 0..kind.lanes() {
+                    let disp = Self::simd_lane_disp(a, kind, i);
+                    match kind {
+                        F32x4 => {
+                            // movss disp(%rbp), %xmm0; cvtss2sd;
+                            // movsd %xmm0, i*8(%rax)
+                            self.b(0xF3);
+                            self.bytes(&[0x0F, 0x10]);
+                            if (-128..128).contains(&disp) {
+                                self.b(modrm(1, 0, RBP));
+                                self.b(disp as u8);
+                            } else {
+                                self.b(modrm(2, 0, RBP));
+                                self.u32(disp as u32);
+                            }
+                            self.bytes(&[0xF3, 0x0F, 0x5A, 0xC0]);
+                            self.bytes(&[0xF2, 0x0F, 0x11, 0x40, (i * 8) as u8]);
+                        }
+                        I32x4 => {
+                            self.mov_rbp_eax(RCX, disp);
+                            // movslq %ecx, %rcx: sign-extend lane
+                            self.bytes(&[0x48, 0x63, 0xC9]);
+                            self.bytes(&[0x48, 0x89, 0x48, (i * 8) as u8]);
+                        }
+                        _ => {
+                            self.mem_rbp(&[0x8B], RCX, disp);
+                            self.bytes(&[0x48, 0x89, 0x48, (i * 8) as u8]);
+                        }
+                    }
+                }
+            }
+            // Covered by the guarded first arm / Mul / Div arms.
+            Add | Sub | Mul | Div => unreachable!("simd arith dispatch"),
         }
     }
 

@@ -784,6 +784,377 @@ fn substitute_asm_placeholders(
     out
 }
 
+/// v4.8 (docs/design/V4.8.md §6): SIMD emission for the
+/// `--emit-asm` path — the same SSE2 sequences as `elf.rs`,
+/// as assembly text. A vector value's 16 bytes start at
+/// `slot(base + 1)` (lane 0 at the lowest address).
+fn simd_vec_slot(base: Temp) -> String {
+    slot(base + 1)
+}
+
+fn simd_lane_slot(base: Temp, kind: SimdKind, i: usize) -> String {
+    let disp = -8 * (base as i64 + 2) + (i * kind.lane_bytes()) as i64;
+    format!("{disp}(%rbp)")
+}
+
+fn emit_simd(
+    out: &mut String,
+    dest: Temp,
+    op: SimdOp,
+    kind: SimdKind,
+    a: Temp,
+    b: Temp,
+    c: Temp,
+) {
+    use SimdKind::*;
+    use SimdOp::*;
+    let load = |out: &mut String, xmm: u8, base: Temp| {
+        writeln!(out, "    movups {}, %xmm{xmm}", simd_vec_slot(base)).unwrap();
+    };
+    let store = |out: &mut String, xmm: u8, base: Temp| {
+        writeln!(out, "    movups %xmm{xmm}, {}", simd_vec_slot(base)).unwrap();
+    };
+    match op {
+        Add | Sub | Mul | Div
+            if kind.is_float() || matches!(op, Add | Sub) =>
+        {
+            let mnemonic = match (kind, op) {
+                (F32x4, Add) => "addps",
+                (F32x4, Sub) => "subps",
+                (F32x4, Mul) => "mulps",
+                (F32x4, Div) => "divps",
+                (F64x2, Add) => "addpd",
+                (F64x2, Sub) => "subpd",
+                (F64x2, Mul) => "mulpd",
+                (F64x2, Div) => "divpd",
+                (I32x4, Add) => "paddd",
+                (I32x4, Sub) => "psubd",
+                (I64x2, Add) => "paddq",
+                (I64x2, Sub) => "psubq",
+                _ => unreachable!("simd arith mnemonic"),
+            };
+            load(out, 0, a);
+            load(out, 1, b);
+            writeln!(out, "    {mnemonic} %xmm1, %xmm0").unwrap();
+            store(out, 0, dest);
+        }
+        Mul if kind == I32x4 => {
+            // SSE2 pmuludq decomposition (pmulld is SSE4.1).
+            load(out, 0, a);
+            load(out, 1, b);
+            writeln!(out, "    movapd %xmm0, %xmm2").unwrap();
+            writeln!(out, "    pshufd $0x31, %xmm2, %xmm2").unwrap();
+            writeln!(out, "    movapd %xmm1, %xmm3").unwrap();
+            writeln!(out, "    pshufd $0x31, %xmm3, %xmm3").unwrap();
+            writeln!(out, "    pmuludq %xmm1, %xmm0").unwrap();
+            writeln!(out, "    pmuludq %xmm3, %xmm2").unwrap();
+            writeln!(out, "    pshufd $0x08, %xmm0, %xmm0").unwrap();
+            writeln!(out, "    pshufd $0x08, %xmm2, %xmm2").unwrap();
+            writeln!(out, "    punpckldq %xmm2, %xmm0").unwrap();
+            store(out, 0, dest);
+        }
+        Mul => {
+            // i64x2 scalarized.
+            for i in 0..2 {
+                writeln!(out, "    mov {}, %rax", simd_lane_slot(a, kind, i)).unwrap();
+                writeln!(out, "    imul {}, %rax", simd_lane_slot(b, kind, i)).unwrap();
+                writeln!(out, "    mov %rax, {}", simd_lane_slot(dest, kind, i)).unwrap();
+            }
+        }
+        Div => {
+            for i in 0..kind.lanes() {
+                if kind == I32x4 {
+                    writeln!(out, "    cmpl $0, {}", simd_lane_slot(b, kind, i)).unwrap();
+                    writeln!(out, "    je ferra_panic_divzero").unwrap();
+                    writeln!(out, "    movslq {}, %rax", simd_lane_slot(a, kind, i)).unwrap();
+                    writeln!(out, "    movslq {}, %rcx", simd_lane_slot(b, kind, i)).unwrap();
+                    writeln!(out, "    cqo").unwrap();
+                    writeln!(out, "    idiv %rcx").unwrap();
+                    writeln!(out, "    mov %eax, {}", simd_lane_slot(dest, kind, i)).unwrap();
+                } else {
+                    writeln!(out, "    cmpq $0, {}", simd_lane_slot(b, kind, i)).unwrap();
+                    writeln!(out, "    je ferra_panic_divzero").unwrap();
+                    writeln!(out, "    mov {}, %rax", simd_lane_slot(a, kind, i)).unwrap();
+                    writeln!(out, "    mov {}, %rcx", simd_lane_slot(b, kind, i)).unwrap();
+                    writeln!(out, "    cmp $-1, %rcx").unwrap();
+                    writeln!(out, "    jne 1f").unwrap();
+                    writeln!(out, "    neg %rax").unwrap();
+                    writeln!(out, "    jmp 2f").unwrap();
+                    writeln!(out, "1:  cqo").unwrap();
+                    writeln!(out, "    idiv %rcx").unwrap();
+                    writeln!(out, "2:  mov %rax, {}", simd_lane_slot(dest, kind, i)).unwrap();
+                }
+            }
+        }
+        BitAnd | BitOr | BitXor => {
+            let mnemonic = match op {
+                BitAnd => "pand",
+                BitOr => "por",
+                _ => "pxor",
+            };
+            load(out, 0, a);
+            load(out, 1, b);
+            writeln!(out, "    {mnemonic} %xmm1, %xmm0").unwrap();
+            store(out, 0, dest);
+        }
+        Neg => {
+            if kind.is_float() {
+                load(out, 0, a);
+                let mask: u64 = if kind == F32x4 {
+                    0x8000_0000_8000_0000
+                } else {
+                    0x8000_0000_0000_0000
+                };
+                writeln!(out, "    movabs $0x{mask:x}, %rax").unwrap();
+                writeln!(out, "    movq %rax, %xmm1").unwrap();
+                writeln!(out, "    punpcklqdq %xmm1, %xmm1").unwrap();
+                let mnemonic = if kind == F32x4 { "xorps" } else { "xorpd" };
+                writeln!(out, "    {mnemonic} %xmm1, %xmm0").unwrap();
+                store(out, 0, dest);
+            } else {
+                writeln!(out, "    pxor %xmm0, %xmm0").unwrap();
+                load(out, 1, a);
+                let mnemonic = if kind == I32x4 { "psubd" } else { "psubq" };
+                writeln!(out, "    {mnemonic} %xmm1, %xmm0").unwrap();
+                store(out, 0, dest);
+            }
+        }
+        CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe => {
+            if kind.is_float() {
+                let (swap, imm) = match op {
+                    CmpEq => (false, 0),
+                    CmpLt => (false, 1),
+                    CmpLe => (false, 2),
+                    CmpNe => (false, 4),
+                    CmpGt => (true, 1),
+                    _ => (true, 2),
+                };
+                let (lhs, rhs) = if swap { (b, a) } else { (a, b) };
+                load(out, 0, lhs);
+                load(out, 1, rhs);
+                let mnemonic = if kind == F32x4 { "cmpps" } else { "cmppd" };
+                writeln!(out, "    {mnemonic} ${imm}, %xmm1, %xmm0").unwrap();
+                store(out, 0, dest);
+            } else if kind == I32x4 {
+                let (swap, mnemonic, invert) = match op {
+                    CmpEq => (false, "pcmpeqd", false),
+                    CmpNe => (false, "pcmpeqd", true),
+                    CmpGt => (false, "pcmpgtd", false),
+                    CmpLt => (true, "pcmpgtd", false),
+                    CmpLe => (false, "pcmpgtd", true),
+                    _ => (true, "pcmpgtd", true),
+                };
+                let (lhs, rhs) = if swap { (b, a) } else { (a, b) };
+                load(out, 0, lhs);
+                load(out, 1, rhs);
+                writeln!(out, "    {mnemonic} %xmm1, %xmm0").unwrap();
+                if invert {
+                    writeln!(out, "    pcmpeqd %xmm1, %xmm1").unwrap();
+                    writeln!(out, "    pxor %xmm1, %xmm0").unwrap();
+                }
+                store(out, 0, dest);
+            } else {
+                let setcc = match op {
+                    CmpEq => "sete",
+                    CmpNe => "setne",
+                    CmpLt => "setl",
+                    CmpLe => "setle",
+                    CmpGt => "setg",
+                    _ => "setge",
+                };
+                for i in 0..2 {
+                    writeln!(out, "    mov {}, %rax", simd_lane_slot(a, kind, i)).unwrap();
+                    writeln!(out, "    cmp {}, %rax", simd_lane_slot(b, kind, i)).unwrap();
+                    writeln!(out, "    {setcc} %al").unwrap();
+                    writeln!(out, "    movzbq %al, %rax").unwrap();
+                    writeln!(out, "    neg %rax").unwrap();
+                    writeln!(out, "    mov %rax, {}", simd_lane_slot(dest, kind, i)).unwrap();
+                }
+            }
+        }
+        Splat => {
+            match kind {
+                F32x4 => {
+                    writeln!(out, "    movsd {}, %xmm0", slot(a)).unwrap();
+                    writeln!(out, "    cvtsd2ss %xmm0, %xmm0").unwrap();
+                    writeln!(out, "    shufps $0, %xmm0, %xmm0").unwrap();
+                }
+                F64x2 => {
+                    writeln!(out, "    movsd {}, %xmm0", slot(a)).unwrap();
+                    writeln!(out, "    unpcklpd %xmm0, %xmm0").unwrap();
+                }
+                I32x4 => {
+                    writeln!(out, "    mov {}, %rax", slot(a)).unwrap();
+                    writeln!(out, "    movd %eax, %xmm0").unwrap();
+                    writeln!(out, "    pshufd $0, %xmm0, %xmm0").unwrap();
+                }
+                I64x2 => {
+                    writeln!(out, "    mov {}, %rax", slot(a)).unwrap();
+                    writeln!(out, "    movq %rax, %xmm0").unwrap();
+                    writeln!(out, "    punpcklqdq %xmm0, %xmm0").unwrap();
+                }
+            }
+            store(out, 0, dest);
+        }
+        Extract => {
+            writeln!(out, "    lea {}, %rax", simd_vec_slot(a)).unwrap();
+            writeln!(out, "    mov {}, %rcx", slot(b)).unwrap();
+            writeln!(out, "    lea (%rax,%rcx,{}), %rax", kind.lane_bytes()).unwrap();
+            match kind {
+                F32x4 => {
+                    writeln!(out, "    movss (%rax), %xmm0").unwrap();
+                    writeln!(out, "    cvtss2sd %xmm0, %xmm0").unwrap();
+                    writeln!(out, "    movsd %xmm0, {}", slot(dest)).unwrap();
+                }
+                I32x4 => {
+                    writeln!(out, "    movslq (%rax), %rax").unwrap();
+                    writeln!(out, "    mov %rax, {}", slot(dest)).unwrap();
+                }
+                _ => {
+                    writeln!(out, "    mov (%rax), %rax").unwrap();
+                    writeln!(out, "    mov %rax, {}", slot(dest)).unwrap();
+                }
+            }
+        }
+        Insert => {
+            load(out, 0, a);
+            store(out, 0, dest);
+            writeln!(out, "    lea {}, %rax", simd_vec_slot(dest)).unwrap();
+            writeln!(out, "    mov {}, %rcx", slot(b)).unwrap();
+            writeln!(out, "    lea (%rax,%rcx,{}), %rax", kind.lane_bytes()).unwrap();
+            match kind {
+                F32x4 => {
+                    writeln!(out, "    movsd {}, %xmm0", slot(c)).unwrap();
+                    writeln!(out, "    cvtsd2ss %xmm0, %xmm0").unwrap();
+                    writeln!(out, "    movss %xmm0, (%rax)").unwrap();
+                }
+                I32x4 => {
+                    writeln!(out, "    mov {}, %rcx", slot(c)).unwrap();
+                    writeln!(out, "    mov %ecx, (%rax)").unwrap();
+                }
+                _ => {
+                    writeln!(out, "    mov {}, %rcx", slot(c)).unwrap();
+                    writeln!(out, "    mov %rcx, (%rax)").unwrap();
+                }
+            }
+        }
+        ReduceAdd => {
+            load(out, 0, a);
+            match kind {
+                F32x4 => {
+                    writeln!(out, "    movaps %xmm0, %xmm1").unwrap();
+                    writeln!(out, "    shufps $0x4e, %xmm1, %xmm1").unwrap();
+                    writeln!(out, "    addps %xmm1, %xmm0").unwrap();
+                    writeln!(out, "    movaps %xmm0, %xmm1").unwrap();
+                    writeln!(out, "    shufps $0xb1, %xmm1, %xmm1").unwrap();
+                    writeln!(out, "    addps %xmm1, %xmm0").unwrap();
+                    writeln!(out, "    cvtss2sd %xmm0, %xmm0").unwrap();
+                    writeln!(out, "    movsd %xmm0, {}", slot(dest)).unwrap();
+                }
+                F64x2 => {
+                    writeln!(out, "    movapd %xmm0, %xmm1").unwrap();
+                    writeln!(out, "    unpckhpd %xmm1, %xmm1").unwrap();
+                    writeln!(out, "    addsd %xmm1, %xmm0").unwrap();
+                    writeln!(out, "    movsd %xmm0, {}", slot(dest)).unwrap();
+                }
+                I32x4 => {
+                    writeln!(out, "    pshufd $0x4e, %xmm0, %xmm1").unwrap();
+                    writeln!(out, "    paddd %xmm1, %xmm0").unwrap();
+                    writeln!(out, "    pshufd $0xb1, %xmm0, %xmm1").unwrap();
+                    writeln!(out, "    paddd %xmm1, %xmm0").unwrap();
+                    writeln!(out, "    movd %xmm0, %eax").unwrap();
+                    writeln!(out, "    movslq %eax, %rax").unwrap();
+                    writeln!(out, "    mov %rax, {}", slot(dest)).unwrap();
+                }
+                I64x2 => {
+                    writeln!(out, "    movapd %xmm0, %xmm1").unwrap();
+                    writeln!(out, "    punpckhqdq %xmm1, %xmm1").unwrap();
+                    writeln!(out, "    paddq %xmm1, %xmm0").unwrap();
+                    writeln!(out, "    movq %xmm0, %rax").unwrap();
+                    writeln!(out, "    mov %rax, {}", slot(dest)).unwrap();
+                }
+            }
+        }
+        Any | All => {
+            load(out, 0, a);
+            match kind {
+                F32x4 => writeln!(out, "    movmskps %xmm0, %eax").unwrap(),
+                F64x2 => writeln!(out, "    movmskpd %xmm0, %eax").unwrap(),
+                _ => writeln!(out, "    pmovmskb %xmm0, %eax").unwrap(),
+            }
+            let mask = match kind {
+                F32x4 => 0xF,
+                F64x2 => 0x3,
+                _ => 0xFFFF,
+            };
+            if op == All {
+                writeln!(out, "    cmp ${mask}, %eax").unwrap();
+                writeln!(out, "    sete %al").unwrap();
+            } else {
+                writeln!(out, "    cmp $0, %eax").unwrap();
+                writeln!(out, "    setne %al").unwrap();
+            }
+            writeln!(out, "    movzbq %al, %rax").unwrap();
+            writeln!(out, "    mov %rax, {}", slot(dest)).unwrap();
+        }
+        Select => {
+            load(out, 0, b);
+            load(out, 1, a);
+            writeln!(out, "    pand %xmm1, %xmm0").unwrap();
+            load(out, 2, c);
+            writeln!(out, "    pandn %xmm2, %xmm1").unwrap();
+            writeln!(out, "    por %xmm1, %xmm0").unwrap();
+            store(out, 0, dest);
+        }
+        Load => {
+            writeln!(out, "    mov {}, %rax", slot(a)).unwrap();
+            writeln!(out, "    mov {}, %rcx", slot(b)).unwrap();
+            writeln!(out, "    lea (%rax,%rcx,8), %rax").unwrap();
+            for i in 0..kind.lanes() {
+                match kind {
+                    F32x4 => {
+                        writeln!(out, "    movsd {}(%rax), %xmm0", i * 8).unwrap();
+                        writeln!(out, "    cvtsd2ss %xmm0, %xmm0").unwrap();
+                        writeln!(out, "    movss %xmm0, {}", simd_lane_slot(dest, kind, i)).unwrap();
+                    }
+                    I32x4 => {
+                        writeln!(out, "    mov {}(%rax), %ecx", i * 8).unwrap();
+                        writeln!(out, "    mov %ecx, {}", simd_lane_slot(dest, kind, i)).unwrap();
+                    }
+                    _ => {
+                        writeln!(out, "    mov {}(%rax), %rcx", i * 8).unwrap();
+                        writeln!(out, "    mov %rcx, {}", simd_lane_slot(dest, kind, i)).unwrap();
+                    }
+                }
+            }
+        }
+        Store => {
+            writeln!(out, "    mov {}, %rax", slot(b)).unwrap();
+            writeln!(out, "    mov {}, %rcx", slot(c)).unwrap();
+            writeln!(out, "    lea (%rax,%rcx,8), %rax").unwrap();
+            for i in 0..kind.lanes() {
+                match kind {
+                    F32x4 => {
+                        writeln!(out, "    movss {}, %xmm0", simd_lane_slot(a, kind, i)).unwrap();
+                        writeln!(out, "    cvtss2sd %xmm0, %xmm0").unwrap();
+                        writeln!(out, "    movsd %xmm0, {}(%rax)", i * 8).unwrap();
+                    }
+                    I32x4 => {
+                        writeln!(out, "    mov {}, %ecx", simd_lane_slot(a, kind, i)).unwrap();
+                        writeln!(out, "    movslq %ecx, %rcx").unwrap();
+                        writeln!(out, "    mov %rcx, {}(%rax)", i * 8).unwrap();
+                    }
+                    _ => {
+                        writeln!(out, "    mov {}, %rcx", simd_lane_slot(a, kind, i)).unwrap();
+                        writeln!(out, "    mov %rcx, {}(%rax)", i * 8).unwrap();
+                    }
+                }
+            }
+        }
+        Add | Sub | Mul | Div => unreachable!("simd arith dispatch"),
+    }
+}
+
 fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr, freestanding: bool) {
     match ins {
         IrInstr::Const { dest, val } => {
@@ -894,6 +1265,15 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr, freestanding: b
             writeln!(out, "    /* volatile */").unwrap();
             emit_sized_store(out, *size);
         }
+        // v4.8: SIMD (docs/design/V4.8.md §6).
+        IrInstr::Simd {
+            dest,
+            op,
+            kind,
+            a,
+            b,
+            c,
+        } => emit_simd(out, *dest, *op, *kind, *a, *b, *c),
         // v3.1.0: inline asm — passthrough to GNU `as` (docs/design/V3.1.md
         // §5.5): the template is Intel syntax, so it is wrapped
         // in `.intel_syntax noprefix` / `.att_syntax`.

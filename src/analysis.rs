@@ -2122,6 +2122,40 @@ fn builtin_methods(receiver_ty: &str) -> Vec<(String, String)> {
             let t = generic_arg(receiver_ty, 0).unwrap_or_else(|| "T".to_string());
             add(&mut out, "join", "self", &t);
         }
+        // v4.8: SIMD vector methods (docs/design/V4.8.md §3-§5).
+        "f32x4" | "f64x2" | "i32x4" | "i64x2" => {
+            let lane = match base.as_str() {
+                "f32x4" => "f32",
+                "f64x2" => "f64",
+                "i32x4" => "i32",
+                _ => "i64",
+            };
+            add(&mut out, "extract", "&self, index: i32", lane);
+            add(
+                &mut out,
+                "insert",
+                &format!("&self, index: i32, value: {lane}"),
+                &base,
+            );
+            add(&mut out, "reduce_add", "&self", lane);
+            for m in ["cmp_eq", "cmp_ne", "cmp_lt", "cmp_le", "cmp_gt", "cmp_ge"] {
+                add(&mut out, m, &format!("&self, other: {base}"), &base);
+            }
+            add(&mut out, "any", "&self", "bool");
+            add(&mut out, "all", "&self", "bool");
+            add(
+                &mut out,
+                "select",
+                &format!("&self, then: {base}, else: {base}"),
+                &base,
+            );
+            add(
+                &mut out,
+                "store",
+                &format!("&self, data: &mut Vec<{lane}>, offset: i32"),
+                "",
+            );
+        }
         "f32" | "f64" => {
             add(&mut out, "to_string", "&self", "String");
             for m in ["sqrt", "exp", "log", "sin", "cos", "tan", "floor", "ceil", "round", "abs"] {
@@ -2331,6 +2365,7 @@ fn is_builtin_type(name: &str) -> bool {
             | "Sender" | "Receiver" | "JoinHandle" | "Condvar" | "MutexGuard" | "TcpListener"
             | "TcpStream" | "UdpSocket" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16"
             | "u32" | "u64" | "isize" | "usize" | "f32" | "f64" | "bool" | "char"
+            | "f32x4" | "f64x2" | "i32x4" | "i64x2"
     )
 }
 
@@ -2470,6 +2505,19 @@ fn assoc_fn_detail(path: &str) -> Option<String> {
         "Box::new" => "fn Box::new(value: T) -> Box<T>",
         "Box::from_raw" => "fn Box::from_raw(ptr: *mut T) -> Box<T>",
         "Mutex::new" => "fn Mutex::new(value: T) -> Mutex<T>",
+        // v4.8: SIMD associated functions.
+        "f32x4::splat" => "fn f32x4::splat(x: f32) -> f32x4",
+        "f32x4::new" => "fn f32x4::new(a: f32, b: f32, c: f32, d: f32) -> f32x4",
+        "f32x4::load" => "fn f32x4::load(data: &[f32], offset: i32) -> f32x4",
+        "f64x2::splat" => "fn f64x2::splat(x: f64) -> f64x2",
+        "f64x2::new" => "fn f64x2::new(a: f64, b: f64) -> f64x2",
+        "f64x2::load" => "fn f64x2::load(data: &[f64], offset: i32) -> f64x2",
+        "i32x4::splat" => "fn i32x4::splat(x: i32) -> i32x4",
+        "i32x4::new" => "fn i32x4::new(a: i32, b: i32, c: i32, d: i32) -> i32x4",
+        "i32x4::load" => "fn i32x4::load(data: &[i32], offset: i32) -> i32x4",
+        "i64x2::splat" => "fn i64x2::splat(x: i64) -> i64x2",
+        "i64x2::new" => "fn i64x2::new(a: i64, b: i64) -> i64x2",
+        "i64x2::load" => "fn i64x2::load(data: &[i64], offset: i32) -> i64x2",
         "Condvar::new" | "std::sync::Condvar::new" => "fn Condvar::new() -> Condvar",
         "std::env::args" => "fn std::env::args() -> Vec<String>",
         "std::fs::read_to_string" => {

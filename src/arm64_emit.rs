@@ -1118,6 +1118,15 @@ impl Arm64Emitter {
                     "asm! is only supported for x86-64 targets in v3.1.0".to_string(),
                 );
             }
+            // v4.8: SIMD is x86-64 SSE2 only; the build gate in
+            // main.rs rejects it for macos-aarch64 before codegen
+            // (docs/design/V4.8.md §7) — this is defence in depth.
+            IrInstr::Simd { .. } => {
+                return Err(
+                    "SIMD vector types (f32x4/f64x2/i32x4/i64x2) are not supported on macos-aarch64 yet (NEON support is deferred)"
+                        .to_string(),
+                );
+            }
             IrInstr::AddrOf { dest, src } => {
                 self.slot_addr(X0, *src)?;
                 self.store_slot(X0, *dest)?;
