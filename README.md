@@ -2,23 +2,34 @@
 
 <img src="docs/assets/ferra-logo.png" alt="Ferra" width="180">
 
-**A memory-safe systems language that compiles straight to native machine code.**
+**A self-hosted, memory-safe systems programming language with a native-code toolchain.**
 
-![version](https://img.shields.io/badge/version-4.7.0-orange)
+![version](https://img.shields.io/badge/version-4.9.0-orange)
 ![targets](https://img.shields.io/badge/targets-x86--64%20%7C%20ARM64%20%7C%20FerOS-blue)
 ![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![self-hosted](https://img.shields.io/badge/self--hosted-yes-success)
 
-[Install](#install) · [Quick start](#quick-start) · [FerOS](#feros) · [Features](#language-features) · [Documentation](docs/INDEX.md) · [Specification](docs/SPEC.md)
+[Install](#install) · [Quick start](#quick-start) · [Language](#language-features) · [Tooling](#tooling) · [FerOS](#feros) · [Documentation](#documentation)
 
 </div>
 
 ---
 
-Ferra has Rust-like syntax and ownership — moves, borrows, no null, no
-garbage collector — without lifetime annotations. The compiler encodes
-machine instructions itself and writes the executable directly: no LLVM,
-no external assembler or linker, no libc.
+Ferra combines ownership-based memory safety with a compact, native-code
+toolchain. It supports moves, borrowing and null-free safe code without a
+garbage collector or explicit lifetime annotations. The compiler encodes
+machine instructions and writes executables directly, without LLVM, an
+external assembler or linker, or libc.
+
+The project includes a self-hosted compiler, package manager, formatter,
+language server, test runner and standard library. It targets conventional
+operating systems, freestanding x86-64 environments and
+[FerOS](https://github.com/ferra-lang/feros).
+
+> **Project status:** Ferra is an experimental language and toolchain. Its
+> capabilities are substantial and continuously tested, but language and ABI
+> stability are not yet guaranteed. Versions 4.8 and 4.9 are implemented and
+> verified in the repository but have not yet been published as releases.
 
 ```rust
 fn fib(n: i32) -> i32 {
@@ -35,20 +46,21 @@ fn main() {
 
 ## Highlights
 
-- **Memory safe by construction.** Ownership, moves and a borrow checker
-  with located errors; no null, no GC, no lifetime annotations.
-- **No toolchain behind it.** The compiler writes ELF64, PE32+ and Mach-O
-  itself and depends only on the Rust standard library.
-- **Self-hosted.** A Ferra-written compiler bootstraps itself; stage-2 and
-  stage-3 outputs are byte-identical.
-- **Ready for real tools.** Threads, atomics, channels, async/await,
+- **Ownership-based safety.** Moves and borrowing prevent common memory
+  errors in safe code, without null values, garbage collection or explicit
+  lifetime annotations.
+- **Direct native code generation.** The compiler writes ELF64, PE32+ and
+  Mach-O binaries itself and uses no third-party Rust crates.
+- **Reproducible self-hosting.** The compiler written in Ferra bootstraps
+  itself, with byte-identical stage-2 and stage-3 outputs.
+- **A complete development workflow.** Threads, atomics, channels, async/await,
   TCP/UDP with DNS and IPv6, TLS 1.3 and crypto written in Ferra, a
   package manager with registry/git dependencies, a formatter, a language
   server and a unit-test runner (`#[test]` + `ferra test`, v4.5).
-- **Down to bare metal.** Freestanding mode, raw pointers, inline asm and
+- **Systems-level control.** Freestanding mode, raw pointers, inline assembly and
   `volatile` for kernel code; `--boot multiboot2` images load under
   QEMU/GRUB.
-- **Builds an OS, and runs on it.** [FerOS](https://github.com/ferra-lang/feros)
+- **An operating system target.** [FerOS](https://github.com/ferra-lang/feros)
   is written in Ferra; `--target feros-x86_64` emits FerOS user
   programs, and the compiler itself runs on FerOS and compiles
   programs on-device.
@@ -74,7 +86,7 @@ Project status and roadmap: [`.agents/plan.md`](.agents/plan.md).
 curl -fsSL -o install.sh \
   https://raw.githubusercontent.com/ferra-lang/ferra/main/tooling/install.sh
 sh install.sh                     # latest release → ~/.local/bin
-sh install.sh --version v4.7.0    # a specific release
+sh install.sh --version v4.7.0    # latest published release
 ```
 
 The installer verifies the SHA-256 checksum. The release binary is a
@@ -90,7 +102,7 @@ Requires a stable Rust toolchain.
 git clone https://github.com/ferra-lang/ferra
 cd ferra
 cargo build --release
-./target/release/ferra --version  # ferra 4.7.0
+./target/release/ferra --version  # ferra 4.9.0
 ```
 
 ## Quick start
@@ -173,18 +185,19 @@ display-server protocol: [`docs/design/V4.3.md`](docs/design/V4.3.md).
 
 | Area | Supported |
 |---|---|
-| Types | `i8`–`i64`, `u8`–`u64`, `f32`/`f64`, `bool`, `char`, `String`, `&str`, `&T`/`&mut T`, arrays, slices, tuples, structs, enums |
+| Types | `i8`–`i64`, `u8`–`u64`, `f32`/`f64`, 128-bit SIMD vectors, `bool`, `char`, `String`, `&str`, `&T`/`&mut T`, arrays, slices, tuples, structs, enums |
 | Standard types | `Vec<T>`, `Box<T>`, `Option<T>`, `Result<T, E>`, `HashMap` |
 | Memory safety | ownership and moves, `Copy` for scalars and `&T`, borrow checker with located errors (use-after-move, dangling references, aliasing `&mut`) |
 | Control flow | `if`/`else` expressions, `loop`/`while`/`for`, exhaustive `match`, `?` operator |
 | Abstraction | generic functions, structs and methods (monomorphized); traits with bounds, default bodies, associated types/constants and generic methods; `dyn Trait` objects and `impl Trait` returns; `impl` on structs and enums |
 | Concurrency | `std::thread::spawn`/`join`/`sleep`/`scope`, `Mutex<T>` (futex, `try_lock`), `Condvar`, atomics, `Send`/`Sync`; bounded and unbounded mpsc channels with `try_send`/`try_recv`/`select`; `async fn`/`.await` |
 | Networking | `std::net`: `TcpListener`, `TcpStream`, `UdpSocket`, IPv6, DNS, timeouts, non-blocking mode, `shutdown`/`try_clone`; packages `http` (keep-alive, chunked, router, static files), `websocket`, `dns`, `json`, `regex`, `pg` (PostgreSQL), `redis`, `smtp` |
-| Low level | `unsafe`, raw pointers (`*const T`/`*mut T`), `asm!`, `volatile`, freestanding mode (v3.1.0) |
+| Low level | `unsafe`, raw pointers (`*const T`/`*mut T`), `asm!`, `volatile`, freestanding mode; SSE2-backed `f32x4`, `f64x2`, `i32x4` and `i64x2` vectors |
 | Crypto | `packages/crypto/`: SHA-2/SHA-3/SHAKE, HMAC/HKDF, AES-GCM, ChaCha20-Poly1305, X25519, P-256/P-384/P-521, RSA, ML-KEM-768, ML-DSA-65, hybrid X25519+ML-KEM combiner (v4.4.0); TLS 1.3 client and server in `packages/tls/`, interop-tested against `curl` and OpenSSL (hybrid negotiation not yet) |
 | GUI | `packages/ui/`: software framebuffer, PNG decoding, themes, widgets, layout, desktop shell; FerOS/QEMU presentation not yet available |
 | Modules and std | `mod`/`pub`, `std::env::args`, `std::fs` (read, write, append, directories), `std::time` (wall clock with nanoseconds, monotonic clock; Linux/macOS x86-64), `std::path`, `std::math` (float math, no libc), `std::io` (`BufReader`/`BufWriter`, fds), `std::process` (spawn/wait/pipe; Linux x86-64), `Vec::sort`, `map`/`filter`/`fold` (v4.7.0) |
 | Packages | `ferra.toml` manifests, path/registry/git dependencies, workspaces, `ferra.lock`, incremental builds, `[features]` with optional dependencies (`dep:<name>`) and `#[cfg(feature = "...")]` gating (v4.3.1) |
+| Optimisation | Constant and copy propagation, algebraic simplification, dead-code and unreachable-code elimination, jump threading, small-function inlining, proven bounds-check elimination, LICM and loop rotation (v4.9.0) |
 | Testing | `#[test]` functions, `assert!`/`assert_eq!`, `ferra test` with filters and per-test process isolation (v4.5.0) |
 
 **Not yet supported:** closures and function pointers, `Box<dyn Trait>` /
