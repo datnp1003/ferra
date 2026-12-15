@@ -85,6 +85,17 @@ fn print_help() {
     println!("        host — run it on an Apple Silicon Mac. Execution on");
     println!("        macOS is not verified (structural only; see");
     println!("        docs/design/WINDOWS-MACOS.md §7.7).");
+    println!("    ferra build <file.fer> --target feros-x86_64");
+    println!("        Cross-compile to a FerOS user program: ELF64 at");
+    println!("        0x2000000 using the FerOS int 0x80 syscall ABI");
+    println!("        (docs/design/FEROS-TARGET.md). println!, args,");
+    println!("        heap types, std::fs (incl. read_dir), current_dir");
+    println!("        (always \"/\": FerOS has no per-process cwd) work;");
+    println!("        std::net and threads/async are compile errors.");
+    println!("        --feros-heap <MiB> sets the PT_NOTE heap request");
+    println!("        (default 16, max 56). --emit-asm is not");
+    println!("        supported, and `ferra run` cannot execute the");
+    println!("        result on this host — run it on FerOS.");
     println!("    ferra run <file.fer> [--emit-asm] [--dump-ir] [--output <path>] [-- <args...>]");
     println!("        Build and run, forwarding the program's stdout/stderr and");
     println!("        exit code. Arguments after `--` are passed to the program");
@@ -353,6 +364,8 @@ enum Target {
     MacOSAarch64,
     /// v3.1.0: freestanding x86-64 — no OS underneath (docs/design/V3.1.md §1).
     FreestandingX86_64,
+    /// FerOS user program (docs/design/FEROS-TARGET.md).
+    FerOSX86_64,
 }
 
 impl Target {
@@ -363,8 +376,9 @@ impl Target {
             "macos-x86_64" => Ok(Target::MacOSX86_64),
             "macos-aarch64" => Ok(Target::MacOSAarch64),
             "freestanding-x86_64" => Ok(Target::FreestandingX86_64),
+            "feros-x86_64" => Ok(Target::FerOSX86_64),
             other => Err(format!(
-                "error: unknown target '{other}' (valid targets: linux-x86_64, windows-x86_64, macos-x86_64, macos-aarch64, freestanding-x86_64)"
+                "error: unknown target '{other}' (valid targets: linux-x86_64, windows-x86_64, macos-x86_64, macos-aarch64, freestanding-x86_64, feros-x86_64)"
             )),
         }
     }
@@ -386,6 +400,11 @@ impl Target {
         self == Target::FreestandingX86_64
     }
 
+    /// FerOS user program (docs/design/FEROS-TARGET.md).
+    fn is_feros(self) -> bool {
+        self == Target::FerOSX86_64
+    }
+
     /// The `--target` spelling (used in the manifest-mismatch error).
     fn name(self) -> &'static str {
         match self {
@@ -394,6 +413,7 @@ impl Target {
             Target::MacOSX86_64 => "macos-x86_64",
             Target::MacOSAarch64 => "macos-aarch64",
             Target::FreestandingX86_64 => "freestanding-x86_64",
+            Target::FerOSX86_64 => "feros-x86_64",
         }
     }
 }
@@ -416,6 +436,11 @@ struct Flags {
     boot: Option<String>,
     /// v3.1.0: `--linker-script <file>` (freestanding only).
     linker_script: Option<String>,
+    /// Compiler-on-FerOS Stage 3: `--feros-heap <MiB>` — the
+    /// PT_NOTE heap request for `--target feros-x86_64`
+    /// (default 16 MiB, kernel cap 56 MiB; the compiler
+    /// itself is built with a larger heap).
+    feros_heap_mib: Option<u64>,
     /// v2.0 project mode: path to a `ferra.toml` file.
     manifest_path: Option<String>,
     /// v2.0 project mode: `-p <package>` (workspace member).
@@ -500,6 +525,17 @@ fn parse_feature_list(list: &str, out: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse a `--feros-heap <MiB>` value: whole MiB, 1..=56
+/// (the FerOS loader's PT_NOTE cap, USER_HEAP_MAX).
+fn parse_feros_heap(v: &str) -> Result<u64, String> {
+    match v.parse::<u64>() {
+        Ok(n) if (1..=56).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "error: --feros-heap expects a whole number of MiB between 1 and 56, got '{v}'"
+        )),
+    }
+}
+
 fn parse_flags(args: &[String]) -> Result<Flags, String> {
     let mut flags = Flags::default();
     let mut i = 0;
@@ -544,6 +580,16 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             }
             other if other.starts_with("--linker-script=") => {
                 flags.linker_script = Some(other["--linker-script=".len()..].to_string());
+            }
+            "--feros-heap" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => flags.feros_heap_mib = Some(parse_feros_heap(v)?),
+                    None => return Err("error: --feros-heap needs a value (MiB)".to_string()),
+                }
+            }
+            other if other.starts_with("--feros-heap=") => {
+                flags.feros_heap_mib = Some(parse_feros_heap(&other["--feros-heap=".len()..])?);
             }
             "--output" => {
                 i += 1;
@@ -766,6 +812,49 @@ fn ir_uses_io_fd(prog: &ir::IrProgram) -> bool {
     })
 }
 
+/// Compiler-on-FerOS Stage 3: whether the program uses a
+/// `std::process` helper other than `run_capture`. The
+/// Ferra-written compiler calls `run_capture` for its
+/// `ferra test` harness, so that one builtin is allowed on
+/// FerOS (the runtime stub returns -1 there: `ferra test`
+/// cannot execute test binaries on FerOS yet); spawn / wait
+/// / id / exit stay Linux-only.
+fn ir_uses_process_beyond_run_capture(prog: &ir::IrProgram) -> bool {
+    prog.fns.iter().any(|f| {
+        f.instrs.iter().any(|ins| match ins {
+            ir::IrInstr::Call { name, .. } => {
+                name.starts_with("ferra_process_")
+                    && name != "ferra_process_run_capture"
+            }
+            _ => false,
+        })
+    })
+}
+
+/// FerOS Stage 1 (docs/design/FEROS-TARGET.md §5): the first
+/// runtime helper the FerOS target does not support yet, if
+/// any — thread spawn (also covers thread-backed `async`).
+/// Stage 3 removed `read_dir` (SYS_LIST) and `current_dir`
+/// (always "/") from this gate. (`std::net` and
+/// `std::process` have their own gates in `build_program`.)
+fn ir_feros_unsupported(prog: &ir::IrProgram) -> Option<&'static str> {
+    for f in &prog.fns {
+        for ins in &f.instrs {
+            if let ir::IrInstr::Call { name, .. } = ins {
+                match name.as_str() {
+                    "ferra_thread_spawn" => {
+                        return Some(
+                            "std::thread::spawn (and async fn, which is thread-backed)",
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
 /// v3.2: whether the program uses an x86-64-only runtime helper —
 /// atomics (`ferra_atomic_*`), `sleep` / `yield`
 /// (`ferra_thread_sleep` / `ferra_thread_yield`), or `select`
@@ -879,6 +968,11 @@ fn build_program(
             );
         }
     }
+    if flags.feros_heap_mib.is_some() && !flags.target.is_feros() {
+        return Err(
+            "error: --feros-heap is only supported for --target feros-x86_64".to_string(),
+        );
+    }
     let fs_opts = if freestanding {
         Some(freestanding_opts(flags)?)
     } else {
@@ -893,6 +987,16 @@ fn build_program(
     }
     if flags.target.is_macos() && ir_uses_net(&ir_prog) {
         return Err("error: std::net is not supported on macOS yet".to_string());
+    }
+    if flags.target.is_feros() && ir_uses_net(&ir_prog) {
+        return Err("error: std::net is not supported on FerOS yet".to_string());
+    }
+    if flags.target.is_feros() {
+        if let Some(what) = ir_feros_unsupported(&ir_prog) {
+            return Err(format!(
+                "error: {what} is not supported on feros-x86_64 yet (see docs/design/FEROS-TARGET.md)"
+            ));
+        }
     }
     // v3.2: atomics / sleep / yield / select exist in the x86-64
     // emitters only — a program using them must not cross-compile
@@ -913,7 +1017,15 @@ fn build_program(
         );
     }
     // v4.5/v4.7: `std::process` is Linux x86-64 only.
-    if flags.target != Target::LinuxX86_64 && ir_uses_process(&ir_prog) {
+    // Stage 3 exception: `run_capture` alone is allowed on
+    // FerOS (stub returning -1) so the compiler itself,
+    // whose `ferra test` harness calls it, builds for FerOS.
+    let process_gate = if flags.target.is_feros() {
+        ir_uses_process_beyond_run_capture(&ir_prog)
+    } else {
+        flags.target != Target::LinuxX86_64 && ir_uses_process(&ir_prog)
+    };
+    if process_gate {
         return Err(
             "error: std::process is only supported on linux-x86_64 yet"
                 .to_string(),
@@ -968,6 +1080,8 @@ fn build_program(
                 },
             )
             .map_err(|e| format!("error: codegen: {e}"))?
+        } else if flags.target.is_feros() {
+            elf::emit_feros(&ir_prog, flags.feros_heap_mib.unwrap_or(16) * 1024 * 1024).map_err(|e| format!("error: codegen: {e}"))?
         } else if flags.target.is_windows() {
             elf::emit_windows(&ir_prog).map_err(|e| format!("error: codegen: {e}"))?
         } else if flags.target.is_macos_arm64() {
@@ -995,10 +1109,10 @@ fn build_program(
         }
         return Ok(BuildResult { output });
     }
-    if flags.target.is_windows() || flags.target.is_macos() {
+    if flags.target.is_windows() || flags.target.is_macos() || flags.target.is_feros() {
         // The v0.1 assembly emitter is GNU `as` syntax for Linux
-        // only; there is no Windows or macOS assembly path.
-        // (Freestanding IS supported: v3.1.0, see below.)
+        // only; there is no Windows, macOS or FerOS assembly
+        // path yet. (Freestanding IS supported: v3.1.0, see below.)
         return Err(
             "error: --emit-asm is only supported for the linux-x86_64 and freestanding-x86_64 targets".to_string(),
         );
@@ -1648,6 +1762,10 @@ fn run_one_package(
     }
     if action == "run" && flags.target.is_macos() {
         eprintln!("error: cannot run a macos-x86_64 binary on this host; build it and run it on an Intel Mac");
+        return ExitCode::from(2);
+    }
+    if action == "run" && flags.target.is_feros() {
+        eprintln!("error: cannot run a feros-x86_64 binary on this host; build it with `ferra build` and run it on FerOS");
         return ExitCode::from(2);
     }
     let graph = match graph {
@@ -3569,6 +3687,11 @@ fn main() -> ExitCode {
             if action == "run" && flags.target.is_macos() {
                 // A macOS Mach-O binary cannot execute on this Linux host.
                 eprintln!("error: cannot run a macos-x86_64 binary on this host; build it and run it on an Intel Mac");
+                return ExitCode::from(2);
+            }
+            if action == "run" && flags.target.is_feros() {
+                // A FerOS ELF cannot execute on this Linux host.
+                eprintln!("error: cannot run a feros-x86_64 binary on this host; build it with `ferra build` and run it on FerOS");
                 return ExitCode::from(2);
             }
             let prog = match parse_and_check_features(
@@ -8136,6 +8259,229 @@ mod tests {
         assert!(Target::FreestandingX86_64.is_freestanding());
         assert!(!Target::LinuxX86_64.is_freestanding());
         assert!(Target::parse("bogus").unwrap_err().contains("freestanding-x86_64"));
+    }
+
+    // FerOS target (docs/design/FEROS-TARGET.md): structural
+    // ELF checks always run; execution is gated in the FerOS
+    // repo under QEMU (tests/qemu/feros-target.sh), never
+    // faked here.
+    fn build_feros(fer_file: &str) -> Vec<u8> {
+        let prog = parse_and_check_opts(fer_file, false).unwrap();
+        let mut flags = Flags::default();
+        flags.target = Target::FerOSX86_64;
+        static FEROS_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = FEROS_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = env::temp_dir().join(format!("ferra-feros-{}-{n}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        flags.output = Some(dir.join("prog.elf").to_string_lossy().into_owned());
+        let built = build_program(&prog, fer_file, &flags).unwrap();
+        let bytes = fs::read(&built.output).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        bytes
+    }
+
+    #[test]
+    fn feros_target_parses() {
+        assert_eq!(
+            Target::parse("feros-x86_64").unwrap(),
+            Target::FerOSX86_64
+        );
+        assert!(Target::FerOSX86_64.is_feros());
+        assert!(!Target::LinuxX86_64.is_feros());
+        assert!(Target::parse("bogus").unwrap_err().contains("feros-x86_64"));
+    }
+
+    #[test]
+    fn feros_hello_elf_layout() {
+        let bytes = build_feros("examples/hello.fer");
+        let u16le = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
+        let u32le = |o: usize| {
+            u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+        };
+        let u64le = |o: usize| {
+            u64::from_le_bytes([
+                bytes[o],
+                bytes[o + 1],
+                bytes[o + 2],
+                bytes[o + 3],
+                bytes[o + 4],
+                bytes[o + 5],
+                bytes[o + 6],
+                bytes[o + 7],
+            ])
+        };
+        assert_eq!(&bytes[0..4], b"\x7fELF");
+        assert_eq!(u16le(16), 2, "ET_EXEC");
+        assert_eq!(u16le(18), 62, "EM_X86_64");
+        assert_eq!(u64le(24), 0x200_0100, "entry at FEROS_BASE + 0x100");
+        assert_eq!(u16le(56), 2, "two program headers");
+        // PT_LOAD at 64: RWE, vaddr 0x2000000, memsz = filesz
+        // + 2 MiB stack reservation (Stage 4).
+        assert_eq!(u32le(64), 1, "PT_LOAD");
+        assert_eq!(u32le(68), 7, "R+W+X");
+        assert_eq!(u64le(80), 0x200_0000, "load base");
+        assert_eq!(u64le(96), bytes.len() as u64, "p_filesz");
+        assert_eq!(
+            u64le(104),
+            bytes.len() as u64 + 2 * 1024 * 1024,
+            "p_memsz carries the stack"
+        );
+        // PT_NOTE at 120 + the note at 176: "FerOS" type 1,
+        // 16 MiB heap request (the loader's heap-size note).
+        assert_eq!(u32le(120), 4, "PT_NOTE");
+        assert_eq!(u32le(176), 6, "note namesz");
+        assert_eq!(u32le(180), 8, "note descsz");
+        assert_eq!(u32le(184), 1, "note type");
+        assert_eq!(&bytes[188..194], b"FerOS\0");
+        assert_eq!(u64le(196), 16 * 1024 * 1024, "heap request");
+        // The trampoline is present: int 0x80 sites exist.
+        assert!(
+            bytes.windows(2).any(|w| w == [0xCD, 0x80]),
+            "FerOS ELF must contain int 0x80 sites"
+        );
+    }
+
+    #[test]
+    fn feros_fib_and_cat_build() {
+        // fib (recursion + printing) and wc (args + file read)
+        // both build for FerOS; they run in the QEMU gate.
+        assert!(!build_feros("tests/fib.fer").is_empty());
+        assert!(!build_feros("examples/wc.fer").is_empty());
+    }
+
+    #[test]
+    fn feros_unsupported_gates() {
+        // Thread spawn, std::net and --emit-asm are clear
+        // compile errors on FerOS in Stage 1.
+        for (file, needle) in [
+            ("tests/threads_spawn.fer", "std::thread::spawn"),
+            ("tests/net_tcp_bind_fail.fer", "std::net"),
+        ] {
+            let prog = parse_and_check_opts(file, false).unwrap();
+            let mut flags = Flags::default();
+            flags.target = Target::FerOSX86_64;
+            let err = build_program(&prog, file, &flags).unwrap_err();
+            assert!(err.contains(needle), "{file}: {err}");
+            assert!(err.contains("FerOS") || err.contains("feros"), "{file}: {err}");
+        }
+        let prog = parse_and_check_opts("examples/hello.fer", false).unwrap();
+        let mut flags = Flags::default();
+        flags.target = Target::FerOSX86_64;
+        flags.emit_asm = true;
+        let err = build_program(&prog, "examples/hello.fer", &flags).unwrap_err();
+        assert!(err.contains("--emit-asm"), "{err}");
+    }
+
+    #[test]
+    fn feros_stage3_stdlib_and_heap() {
+        // Stage 3: read_dir (SYS_LIST), current_dir ("/")
+        // and the run_capture stub build for FerOS — the
+        // Ferra-written compiler needs all three — while
+        // process spawn stays rejected. Execution is gated
+        // in the FerOS repo (tests/qemu/stage3-compiler.sh).
+        assert!(!build_feros("tests/fs_dirs.fer").is_empty());
+        assert!(!build_feros("tests/process_capture.fer").is_empty());
+        // --feros-heap sets the PT_NOTE heap request.
+        assert_eq!(parse_feros_heap("48").unwrap(), 48);
+        assert!(parse_feros_heap("0").is_err());
+        assert!(parse_feros_heap("57").is_err());
+        assert!(parse_feros_heap("x").is_err());
+        let prog = parse_and_check_opts("examples/hello.fer", false).unwrap();
+        let mut flags = Flags::default();
+        flags.target = Target::FerOSX86_64;
+        flags.feros_heap_mib = Some(48);
+        static HEAP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = HEAP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = env::temp_dir().join(format!("ferra-feros-heap-{}-{n}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        flags.output = Some(dir.join("prog.elf").to_string_lossy().into_owned());
+        let built = build_program(&prog, "examples/hello.fer", &flags).unwrap();
+        let bytes = fs::read(&built.output).unwrap();
+        let heap = u64::from_le_bytes(bytes[196..204].try_into().unwrap());
+        assert_eq!(heap, 48 * 1024 * 1024, "PT_NOTE heap request");
+        let _ = fs::remove_dir_all(&dir);
+        // --feros-heap without the FerOS target is an error.
+        let mut flags = Flags::default();
+        flags.feros_heap_mib = Some(48);
+        let err = build_program(&prog, "examples/hello.fer", &flags).unwrap_err();
+        assert!(err.contains("--feros-heap"), "{err}");
+    }
+
+    #[test]
+    fn io_prelude_only_for_real_buffered_io() {
+        // Stage 4: the Ferra-written compiler injected the
+        // std::io buffered prelude into any program whose
+        // interned strings contained `read_line` (every FerOS
+        // user program, via tools/prelude.fer); the Rust
+        // trigger is AST-based. Both must inject only for a
+        // real buffered-io use.
+        let dir = env::temp_dir()
+            .join(format!("ferra-io-prelude-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("t.fer");
+        let has_buf_flush = |src: &str| -> bool {
+            fs::write(&path, src).unwrap();
+            let prog =
+                parse_and_check_opts(&path.to_string_lossy(), false)
+                    .unwrap();
+            prog.items.iter().any(|it| match it {
+                ast::Item::Fn(f) => f.name == "__ferra_buf_flush",
+                _ => false,
+            })
+        };
+        assert!(!has_buf_flush(
+            "fn read_line() -> usize { 0 }\nfn main() { println!(\"{}\", read_line()); }\n"
+        ));
+        assert!(!has_buf_flush(
+            "fn main() { println!(\"read_line flush\"); }\n"
+        ));
+        assert!(has_buf_flush(
+            "fn main() { let mut r = std::io::buf_reader_stdin(); let _ = r.read_line(); }\n"
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feros_asm_int_imm8() {
+        // Stage 4: the FerOS user-space prelude issues every
+        // syscall as `asm!("int 128...")`, so `int imm8` is
+        // in the direct-emitter whitelist (CD ib) in both
+        // compilers; a FerOS package source then builds for
+        // feros-x86_64 unchanged. Out-of-range and register
+        // operands are errors, never truncated encodings.
+        let dir = env::temp_dir()
+            .join(format!("ferra-feros-int-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("t.fer");
+        let build = |src: &str| -> Result<Vec<u8>, String> {
+            fs::write(&path, src).unwrap();
+            let prog =
+                parse_and_check_opts(&path.to_string_lossy(), false)?;
+            let mut flags = Flags::default();
+            flags.target = Target::FerOSX86_64;
+            flags.output =
+                Some(dir.join("prog.elf").to_string_lossy().into_owned());
+            let built =
+                build_program(&prog, &path.to_string_lossy(), &flags)?;
+            Ok(fs::read(&built.output).unwrap())
+        };
+        let ok = "fn sys_call(nr: usize) -> i64 { let mut ret: i64 = 0; unsafe { asm!(\"int 128\\nmov {2}, rax\", in(\"rax\") nr, in(\"rdi\") 1usize, out(\"rcx\") ret); } ret }\nfn main() { let _ = sys_call(21); }\n";
+        let bytes = build(ok).unwrap();
+        assert!(
+            bytes.windows(2).any(|w| w == [0xCD, 0x80]),
+            "int 128 must encode as CD 80"
+        );
+        for bad in [
+            "fn main() { unsafe { asm!(\"int 256\"); } }\n",
+            "fn main() { unsafe { asm!(\"int rax\"); } }\n",
+        ] {
+            let err = build(bad).unwrap_err();
+            assert!(
+                err.contains("between 0 and 255"),
+                "{bad}: {err}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

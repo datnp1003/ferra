@@ -69,6 +69,11 @@ const CC_JNS: u8 = 0x89;
 /// B0b: `jle` (signed <=), used by the file-writing helpers to
 /// catch a `write` syscall returning 0 or a negative errno.
 const CC_JLE: u8 = 0x8E;
+/// FerOS trampoline (docs/design/FEROS-TARGET.md §3): signed
+/// comparisons for the syscall-number dispatch and errno checks.
+const CC_JL: u8 = 0x8C;
+const CC_JGE: u8 = 0x8D;
+const CC_JG: u8 = 0x8F;
 
 /// System V argument registers, in order.
 const ARG_REGS: [u8; 6] = [RDI, RSI, RDX, RCX, R8, R9];
@@ -113,6 +118,20 @@ pub fn emit_macos(prog: &IrProgram, ident: &str) -> Result<Vec<u8>, String> {
     e.finish_macos(prog, ident)
 }
 
+/// Emit a whole program as a FerOS user ELF64 image
+/// (docs/design/FEROS-TARGET.md). Same IR and hosted runtime
+/// as Linux; the OS primitives go through the
+/// `ferra_feros_syscall` translation trampoline.
+pub fn emit_feros(prog: &IrProgram, heap_size: u64) -> Result<Vec<u8>, String> {
+    if prog_uses_net(prog) {
+        return Err("std::net is not supported on FerOS yet".to_string());
+    }
+    let mut e = Emitter::new_for(OsTarget::FerOS);
+    e.feros_heap = heap_size;
+    e.emit_program(prog);
+    e.finish(prog)
+}
+
 /// `std::net` (docs/design/NET.md §1): does the lowered IR use the socket
 /// runtime — a `ferra_net_*` / `ferra_string_from_utf8` /
 /// `ferra_utf8_validate` call, or a `NetSocket` drop?
@@ -142,7 +161,41 @@ enum OsTarget {
     MacOS,
     /// v3.1.0: freestanding x86-64 (no OS underneath).
     Freestanding,
+    /// FerOS user program (docs/design/FEROS-TARGET.md): ELF64
+    /// at 0x2000000, `int 0x80` FerOS syscall ABI, bump heap in
+    /// the loader-mapped region above the image.
+    FerOS,
 }
+
+/// FerOS load base (kernel `USER_LOAD_BASE`): the single
+/// PT_LOAD segment starts here, page-aligned as the loader
+/// requires.
+const FEROS_BASE: u64 = 0x200_0000;
+/// File offset where `.text` starts on FerOS: ELF header (64)
+/// + two program headers (2 × 56) + the 28-byte PT_NOTE,
+/// padded to 0x100.
+const FEROS_TEXT_OFF: u64 = 0x100;
+/// Stack reserved past `p_filesz` in `p_memsz`: the kernel
+/// gives a task an 8 KiB user stack, so `_start` switches to
+/// this 2 MiB region (docs/design/FEROS-TARGET.md §2). It
+/// was 256 KiB until Stage 4: the Ferra-written compiler's
+/// codegen recursion overflowed that on FerOS, and because
+/// the stack sits directly above the image, the overflow
+/// silently corrupted the writable `.rodata` tail
+/// (allocator state) instead of faulting — building
+/// top.fer on-device died with a spurious "out of memory"
+/// in runtime emission. 2 MiB leaves the 64 MiB load
+/// region room for a ~5.9 MB compiler image plus the
+/// 56 MiB heap cap.
+const FEROS_STACK_SIZE: u64 = 2 * 1024 * 1024;
+/// Default heap requested from the loader via the PT_NOTE
+/// (kernel cap is 56 MiB; the load region is 64 MiB).
+/// `--feros-heap <MiB>` overrides it (Stage 3: the compiler
+/// itself needs more than the default).
+const FEROS_HEAP_SIZE: u64 = 16 * 1024 * 1024;
+/// The FerOS argv page (kernel `USER_ARGV_ADDR`): u64 argc,
+/// then argc u64 pointers to NUL-terminated strings.
+const FEROS_ARGV_ADDR: u64 = 0x600_0000;
 
 /// Windows imports (fixed list, always emitted whole — see
 /// docs/design/WINDOWS-MACOS.md §4.1): (dll, function). Grouped by DLL, in
@@ -261,6 +314,9 @@ struct Emitter {
     /// object writer, the entry point, and the OS primitives in
     /// the runtime helpers; the instruction emission is shared.
     target: OsTarget,
+    /// FerOS PT_NOTE heap request in bytes (`--feros-heap`);
+    /// unused on other targets.
+    feros_heap: u64,
     code: Vec<u8>,
     /// Code symbol name -> offset in `code`.
     syms: HashMap<String, usize>,
@@ -294,6 +350,7 @@ impl Emitter {
     fn new_for(target: OsTarget) -> Self {
         Emitter {
             target,
+            feros_heap: FEROS_HEAP_SIZE,
             code: Vec::new(),
             syms: HashMap::new(),
             labels: HashMap::new(),
@@ -317,6 +374,11 @@ impl Emitter {
     /// True on the macOS target (Mach-O + libSystem runtime).
     fn is_macos(&self) -> bool {
         self.target == OsTarget::MacOS
+    }
+
+    /// True on the FerOS target (ELF + `int 0x80` runtime).
+    fn is_feros(&self) -> bool {
+        self.target == OsTarget::FerOS
     }
 
     /// True when the channel wait is a condition-variable wait
@@ -369,8 +431,26 @@ impl Emitter {
 
     // ---------- encoding helpers ----------
 
+    /// Issue the Linux syscall whose number/arguments the
+    /// caller set up. On FerOS there is no `syscall`
+    /// instruction path: call the translation trampoline
+    /// instead, which maps the Linux number to the FerOS
+    /// `int 0x80` ABI (docs/design/FEROS-TARGET.md §3) and
+    /// preserves every register except rax/rcx/r11, exactly
+    /// like the Linux instruction.
     fn syscall(&mut self) {
-        self.bytes(&[0x0F, 0x05]);
+        if self.is_feros() {
+            self.call_sym("ferra_feros_syscall");
+        } else {
+            self.bytes(&[0x0F, 0x05]);
+        }
+    }
+
+    /// FerOS only: raw `int 0x80` with the FerOS syscall
+    /// number already in rax and args in rdi/rsi/rdx. The
+    /// kernel preserves every register except rax.
+    fn int80(&mut self) {
+        self.bytes(&[0xCD, 0x80]);
     }
 
     fn ret(&mut self) {
@@ -487,9 +567,13 @@ impl Emitter {
     /// never rsp or rbp here, so no SIB is needed). `reg` is the
     /// reg field.
     fn mem_base(&mut self, opcode: &[u8], reg: u8, base: u8, disp: i32) {
-        debug_assert!(base != RSP && base != RBP);
+        debug_assert!(base != RBP);
         self.b(rex(true, reg >= 8, base >= 8));
         self.bytes(opcode);
+        // rm=100 (rsp/r12) means a SIB byte follows; the FerOS
+        // syscall trampoline loads through r12, so emit the
+        // scale=0/index=none/base=100 SIB (0x24) for it.
+        let sib = (base & 7) == 4;
         if disp == 0 && (base & 7) == 5 {
             // v1.2: mod=00 with rm=101 is RIP-relative addressing,
             // not `[r13]` — r13 (like rbp) has no no-displacement
@@ -498,11 +582,20 @@ impl Emitter {
             self.b(0);
         } else if disp == 0 {
             self.b(modrm(0, reg, base));
+            if sib {
+                self.b(0x24);
+            }
         } else if (-128..128).contains(&disp) {
             self.b(modrm(1, reg, base));
+            if sib {
+                self.b(0x24);
+            }
             self.b(disp as u8);
         } else {
             self.b(modrm(2, reg, base));
+            if sib {
+                self.b(0x24);
+            }
             self.u32(disp as u32);
         }
     }
@@ -1030,6 +1123,23 @@ impl Emitter {
         self.data.insert("ferra_arena_end".to_string(), argc_off + 40);
         self.data.insert("ferra_alloc_lock".to_string(), argc_off + 48);
         self.rodata.extend_from_slice(&[0u8; 56]);
+        if self.is_feros() {
+            // FerOS heap bump pointer/end (initialised by
+            // `_start` from the image end + stack reservation),
+            // then `ferra_image_end`: the first byte past the
+            // file image, from which `_start` derives the stack
+            // top and heap bounds (docs/design/FEROS-TARGET.md
+            // §2). These two quads are FerOS-only, so the
+            // 56-byte tail the macOS writer assumes is unchanged
+            // on every other target.
+            self.data
+                .insert("ferra_feros_heap_cur".to_string(), argc_off + 56);
+            self.data
+                .insert("ferra_feros_heap_end".to_string(), argc_off + 64);
+            self.rodata.extend_from_slice(&[0u8; 16]);
+            self.data
+                .insert("ferra_image_end".to_string(), self.rodata.len());
+        }
     }
 
     /// Resolve all fixups against the final layout and write the
@@ -1065,6 +1175,12 @@ impl Emitter {
         // sits after the runtime, never executed.
         while self.code.len() % 16 != 0 {
             self.b(0xCC);
+        }
+        if self.is_feros() {
+            let text_vaddr = FEROS_BASE + FEROS_TEXT_OFF;
+            let data_vaddr = text_vaddr + self.code.len() as u64;
+            self.resolve_fixups(text_vaddr, data_vaddr, None)?;
+            return Ok(write_elf_feros(&self.code, &self.rodata, self.feros_heap));
         }
         let text_vaddr = BASE + TEXT_OFF;
         let data_vaddr = text_vaddr + self.code.len() as u64;
@@ -1303,6 +1419,65 @@ fn write_elf(code: &[u8], rodata: &[u8]) -> Vec<u8> {
     put_u64(&mut out, 112, 0x1000); // p_align
     out[TEXT_OFF as usize..TEXT_OFF as usize + code.len()].copy_from_slice(code);
     out[TEXT_OFF as usize + code.len()..].copy_from_slice(rodata);
+    out
+}
+
+/// FerOS ELF64: header + PT_LOAD (R+W+X at FEROS_BASE,
+/// `p_memsz` extends FEROS_STACK_SIZE past the file for the
+/// program stack) + PT_NOTE "FerOS" type 1 requesting
+/// `heap_size` of heap above the image top, then .text +
+/// .rodata at FEROS_TEXT_OFF. The note sits between the
+/// program headers and .text (offset 64 + 2*56 = 176, 28
+/// bytes: namesz 6, descsz 8, type 1, "FerOS\0" padded to 8,
+/// u64 heap size) — the exact shape the FerOS loader scans
+/// for (docs/design/FEROS-TARGET.md §2).
+fn write_elf_feros(code: &[u8], rodata: &[u8], heap_size: u64) -> Vec<u8> {
+    let total = FEROS_TEXT_OFF as usize + code.len() + rodata.len();
+    let mut out = vec![0u8; total];
+    out[0] = 0x7F;
+    out[1] = b'E';
+    out[2] = b'L';
+    out[3] = b'F';
+    out[4] = 2;
+    out[5] = 1;
+    out[6] = 1;
+    put_u16(&mut out, 16, 2); // e_type: ET_EXEC
+    put_u16(&mut out, 18, 62); // e_machine: EM_X86_64
+    put_u32(&mut out, 20, 1); // e_version
+    put_u64(&mut out, 24, FEROS_BASE + FEROS_TEXT_OFF); // e_entry: _start
+    put_u64(&mut out, 32, 64); // e_phoff
+    put_u64(&mut out, 40, 0); // e_shoff: no sections
+    put_u32(&mut out, 48, 0); // e_flags
+    put_u16(&mut out, 52, 64); // e_ehsize
+    put_u16(&mut out, 54, 56); // e_phentsize
+    put_u16(&mut out, 56, 2); // e_phnum
+    // Program header 0 at offset 64: PT_LOAD.
+    put_u32(&mut out, 64, 1); // p_type: PT_LOAD
+    put_u32(&mut out, 68, 7); // p_flags: R + W + X
+    put_u64(&mut out, 72, 0); // p_offset
+    put_u64(&mut out, 80, FEROS_BASE); // p_vaddr
+    put_u64(&mut out, 88, FEROS_BASE); // p_paddr
+    put_u64(&mut out, 96, total as u64); // p_filesz
+    put_u64(&mut out, 104, total as u64 + FEROS_STACK_SIZE); // p_memsz
+    put_u64(&mut out, 112, 0x1000); // p_align
+    // Program header 1 at offset 120: PT_NOTE.
+    put_u32(&mut out, 120, 4); // p_type: PT_NOTE
+    put_u32(&mut out, 124, 4); // p_flags: R
+    put_u64(&mut out, 128, 176); // p_offset: right after the phdrs
+    put_u64(&mut out, 136, FEROS_BASE + 176); // p_vaddr
+    put_u64(&mut out, 144, FEROS_BASE + 176); // p_paddr
+    put_u64(&mut out, 152, 28); // p_filesz
+    put_u64(&mut out, 160, 28); // p_memsz
+    put_u64(&mut out, 168, 4); // p_align
+    // The note itself at offset 176.
+    put_u32(&mut out, 176, 6); // namesz: "FerOS\0"
+    put_u32(&mut out, 180, 8); // descsz: one u64
+    put_u32(&mut out, 184, 1); // type 1: requested heap size
+    out[188..194].copy_from_slice(b"FerOS\0");
+    put_u64(&mut out, 196, heap_size);
+    out[FEROS_TEXT_OFF as usize..FEROS_TEXT_OFF as usize + code.len()]
+        .copy_from_slice(code);
+    out[FEROS_TEXT_OFF as usize + code.len()..].copy_from_slice(rodata);
     out
 }
 
@@ -2251,6 +2426,51 @@ impl Emitter {
             self.emit_runtime(prog);
             return;
         }
+        if self.is_feros() {
+            // FerOS entry (docs/design/FEROS-TARGET.md §2): the
+            // kernel stack is only 8 KiB, so switch rsp to the
+            // 2 MiB stack reserved past p_filesz, initialise
+            // the heap bump pointer/end in the loader-mapped
+            // region above the image top, copy argc/argv from
+            // the argv page at 0x6000000, call main, exit with
+            // its return value. No SIGPIPE setup: FerOS has no
+            // signals.
+            self.sym("_start");
+            // rax = image_end + stack size = stack top / image
+            // top (p_vaddr + p_memsz).
+            self.lea_rip(RAX, "ferra_image_end");
+            self.bytes(&[0x48, 0x05]); // add $FEROS_STACK_SIZE, %rax
+            self.u32(FEROS_STACK_SIZE as u32);
+            self.bytes(&[0x48, 0x89, 0xC4]); // mov %rax, %rsp
+            self.bytes(&[0x48, 0x83, 0xE4, 0xF0]); // and $-16, %rsp
+            // heap_cur = align_up(image_top, 4096);
+            // heap_end = heap_cur + heap - 4096 (one
+            // page of slack for the loader's page rounding).
+            self.bytes(&[0x48, 0x05]); // add $4095, %rax
+            self.u32(4095);
+            self.bytes(&[0x48, 0x25, 0x00, 0xF0, 0xFF, 0xFF]); // and $-4096, %rax
+            self.store_rip(RAX, "ferra_feros_heap_cur");
+            self.bytes(&[0x48, 0x05]); // add $(heap - 4096), %rax
+            self.u32((self.feros_heap - 4096) as u32);
+            self.store_rip(RAX, "ferra_feros_heap_end");
+            // argc/argv from the argv page.
+            self.mov_imm64_reg(RAX, FEROS_ARGV_ADDR);
+            self.mem_base(&[0x8B], RCX, RAX, 0); // mov (%rax), %rcx (argc)
+            self.store_rip(RCX, "ferra_argc");
+            self.mem_base(&[0x8D], RCX, RAX, 8); // lea 8(%rax), %rcx (argv)
+            self.store_rip(RCX, "ferra_argv");
+            if !prog.dyn_vtables.is_empty() {
+                self.call_sym("ferra_dyn_vtables_init");
+            }
+            self.call_sym("main");
+            self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi (exit code)
+            self.call_sym("ferra_exit"); // SYS_EXIT: never returns
+            for (i, f) in prog.fns.iter().enumerate() {
+                self.emit_fn(prog, i, f);
+            }
+            self.emit_runtime(prog);
+            return;
+        }
         // _start: save argc/argv for `std::env::args()` (Phase 7),
         // call main, exit with its return value. At `_start` (%rsp)
         // is argc and 8(%rsp) is argv[0].
@@ -3035,6 +3255,11 @@ impl Emitter {
 
 impl Emitter {
     fn emit_runtime(&mut self, prog: &IrProgram) {
+        if self.is_feros() {
+            // Every `syscall()` site in the helpers below calls
+            // this trampoline on FerOS (see `Emitter::syscall`).
+            self.emit_feros_syscall();
+        }
         self.emit_alloc();
         self.emit_free();
         self.emit_realloc();
@@ -3238,6 +3463,416 @@ impl Emitter {
         self.fixup(Target::Data(symbol.to_string()));
     }
 
+    /// FerOS only: `ferra_feros_syscall` — the translation
+    /// trampoline every runtime `syscall()` site calls on this
+    /// target (docs/design/FEROS-TARGET.md §3). Entry follows
+    /// the Linux syscall convention the helpers set up: number
+    /// in rax, args in rdi/rsi/rdx/r10/r8/r9. Exit: result in
+    /// rax (negative errno on failure); every other register
+    /// is preserved except rcx/r11, exactly like the Linux
+    /// `syscall` instruction. The FerOS kernel itself
+    /// preserves everything except rax across `int 0x80`, so
+    /// the chunk/retry loops below keep their state in
+    /// r12-r15 (saved on entry) and only reload rdi/rsi/rdx
+    /// per attempt.
+    fn emit_feros_syscall(&mut self) {
+        self.sym("ferra_feros_syscall");
+        for reg in [RBX, R12, R13, R14, R15, RDI, RSI, RDX, R8, R9, R10] {
+            self.push_reg(reg);
+        }
+        self.rr(&[0x89], RDI, R12); // arg0
+        self.rr(&[0x89], RSI, R13); // arg1
+        self.rr(&[0x89], RDX, R14); // arg2
+        self.rr(&[0x89], R10, R15); // arg3 (reused as loop state)
+        // Dispatch on the Linux number in rax.
+        let dispatch: &[(u32, &'static str)] = &[
+            (0, "fsc_read"),
+            (1, "fsc_write"),
+            (2, "fsc_open"),
+            (3, "fsc_close"),
+            (9, "fsc_mmap"),
+            (11, "fsc_zero"),  // munmap: leak until exit
+            (13, "fsc_zero"),  // rt_sigaction: no signals
+            (24, "fsc_yield"), // sched_yield
+            (35, "fsc_nanosleep"),
+            (39, "fsc_getpid"),
+            (60, "fsc_exit"),
+            (79, "fsc_getcwd"), // current_dir: always "/"
+            (83, "fsc_mkdir"),
+            (84, "fsc_unlink_path"), // rmdir -> SYS_UNLINK
+            (90, "fsc_chmod"),
+            (202, "fsc_futex"),
+            (228, "fsc_clock"),
+            (231, "fsc_exit"), // exit_group
+            (262, "fsc_stat"), // newfstatat
+            (263, "fsc_unlinkat"),
+            (318, "fsc_getrandom"),
+        ];
+        for (nr, label) in dispatch {
+            if *nr <= 127 {
+                self.imm8_reg(7, RAX, *nr as u8); // cmp $nr, %rax
+            } else {
+                self.bytes(&[0x48, 0x3D]); // cmp $nr, %rax (imm32)
+                self.u32(*nr);
+            }
+            self.jcc_local(CC_JE, label);
+        }
+        self.mov_imm32_reg(RAX, (-38i32) as u32); // -ENOSYS
+        self.jmp_local("fsc_done");
+
+        // Shared tail: restore the preserved registers, return
+        // rax. Also the sleep-then-retry helper entry is
+        // inlined at each site (rdi/rsi/rdx are reloaded from
+        // r12-r14 after it, since it clobbers them).
+        self.local("fsc_done");
+        for reg in [R10, R9, R8, RDX, RSI, RDI, R15, R14, R13, R12, RBX] {
+            self.pop_reg(reg);
+        }
+        self.ret();
+        self.local("fsc_zero");
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
+        self.jmp_local("fsc_done");
+        self.local("fsc_getpid");
+        self.mov_imm32_reg(RAX, 1);
+        self.jmp_local("fsc_done");
+        // getcwd(buf, size) -> "/" (Stage 3): FerOS has no
+        // per-process cwd; relative paths resolve from the
+        // root, so "/" is the honest answer. Returns buf,
+        // like Linux. A buffer under 2 bytes is -ERANGE.
+        self.local("fsc_getcwd");
+        self.imm8_reg(7, R13, 2); // cmp $2, %r13 (size)
+        self.jcc_local(CC_JB, "fsc_erange");
+        self.bytes(&[0x41, 0xC6, 0x04, 0x24, 0x2F]); // movb $'/', (%r12)
+        self.bytes(&[0x41, 0xC6, 0x44, 0x24, 0x01, 0x00]); // movb $0, 1(%r12)
+        self.rr(&[0x89], R12, RAX); // return buf
+        self.jmp_local("fsc_done");
+        self.local("fsc_erange");
+        self.mov_imm32_reg(RAX, (-34i32) as u32); // -ERANGE
+        self.jmp_local("fsc_done");
+        self.local("fsc_exit");
+        self.rr(&[0x89], R12, RDI); // exit code
+        self.bytes(&[0x31, 0xC0]); // SYS_EXIT = 0
+        self.int80();
+        self.bytes(&[0x0F, 0x0B]); // ud2 (unreachable)
+        self.local("fsc_yield");
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi
+        self.mov_imm32_reg(RAX, 4); // SYS_YIELD
+        self.int80();
+        self.bytes(&[0x31, 0xC0]);
+        self.jmp_local("fsc_done");
+
+        // Simple one-shot mappings with EAGAIN retry (the VFS
+        // lock is try-locked in syscall context, so a busy
+        // filesystem returns -11 and the caller must retry —
+        // the same pattern the FerOS prelude uses).
+        // close(fd) -> SYS_CLOSE 9.
+        self.local("fsc_close");
+        self.rr(&[0x89], R12, RDI);
+        self.mov_imm32_reg(RAX, 9);
+        self.int80();
+        self.imm8_reg(7, RAX, (-11i8) as u8); // cmp $-11, %rax
+        self.jcc_local(CC_JE, "fsc_close_retry");
+        self.jmp_local("fsc_done");
+        self.local("fsc_close_retry");
+        self.feros_sleep10();
+        self.jmp_local("fsc_close");
+        // mkdir(path, mode) -> SYS_MKDIR 10 (mode dropped).
+        self.local("fsc_mkdir");
+        self.rr(&[0x89], R12, RDI);
+        self.mov_imm32_reg(RAX, 10);
+        self.int80();
+        self.imm8_reg(7, RAX, (-11i8) as u8);
+        self.jcc_local(CC_JE, "fsc_mkdir_retry");
+        self.jmp_local("fsc_done");
+        self.local("fsc_mkdir_retry");
+        self.feros_sleep10();
+        self.jmp_local("fsc_mkdir");
+        // chmod(path, mode) -> SYS_CHMOD 24.
+        self.local("fsc_chmod");
+        self.rr(&[0x89], R12, RDI);
+        self.rr(&[0x89], R13, RSI);
+        self.mov_imm32_reg(RAX, 24);
+        self.int80();
+        self.imm8_reg(7, RAX, (-11i8) as u8);
+        self.jcc_local(CC_JE, "fsc_chmod_retry");
+        self.jmp_local("fsc_done");
+        self.local("fsc_chmod_retry");
+        self.feros_sleep10();
+        self.jmp_local("fsc_chmod");
+        // rmdir(path) -> SYS_UNLINK 26.
+        self.local("fsc_unlink_path");
+        self.rr(&[0x89], R12, RDI);
+        self.mov_imm32_reg(RAX, 26);
+        self.int80();
+        self.imm8_reg(7, RAX, (-11i8) as u8);
+        self.jcc_local(CC_JE, "fsc_unlink_retry");
+        self.jmp_local("fsc_done");
+        self.local("fsc_unlink_retry");
+        self.feros_sleep10();
+        self.jmp_local("fsc_unlink_path");
+        // unlinkat(AT_FDCWD, path, flags) -> SYS_UNLINK 26.
+        self.local("fsc_unlinkat");
+        self.rr(&[0x89], R13, RDI); // path is arg1
+        self.mov_imm32_reg(RAX, 26);
+        self.int80();
+        self.imm8_reg(7, RAX, (-11i8) as u8);
+        self.jcc_local(CC_JE, "fsc_unlinkat_retry");
+        self.jmp_local("fsc_done");
+        self.local("fsc_unlinkat_retry");
+        self.feros_sleep10();
+        self.jmp_local("fsc_unlinkat");
+        // open(path, flags, mode) -> SYS_OPEN 8. FerOS shares
+        // the Linux values for the access mode and
+        // O_CREAT/O_TRUNC/O_APPEND; mask everything else off.
+        self.local("fsc_open");
+        self.rr(&[0x89], R12, RDI);
+        self.rr(&[0x89], R13, RSI);
+        self.bytes(&[0x48, 0x81, 0xE6]); // and $0x643, %rsi
+        self.u32(0x643);
+        self.rr(&[0x89], R14, RDX);
+        self.mov_imm32_reg(RAX, 8);
+        self.int80();
+        self.imm8_reg(7, RAX, (-11i8) as u8);
+        self.jcc_local(CC_JE, "fsc_open_retry");
+        self.jmp_local("fsc_done");
+        self.local("fsc_open_retry");
+        self.feros_sleep10();
+        self.jmp_local("fsc_open");
+
+        // read(fd, buf, len) -> SYS_READ 2, one chunk of at
+        // most 64 KiB (the kernel's user-buffer cap); a short
+        // read is valid Linux semantics and the helpers loop.
+        // EAGAIN retries; a 0 on fd 0 is the non-blocking
+        // console with no input yet, so retry after sleep to
+        // give stdin Linux blocking semantics (fd >= 3 keeps
+        // 0 = EOF).
+        self.local("fsc_read");
+        self.rr(&[0x85], R14, R14); // len == 0?
+        self.jcc_local(CC_JE, "fsc_zero");
+        self.rr(&[0x89], R12, RDI);
+        self.rr(&[0x89], R13, RSI);
+        self.rr(&[0x89], R14, RDX);
+        self.mov_imm32_reg(RCX, 65536);
+        self.rr(&[0x39], RCX, RDX); // cmp %rcx, %rdx
+        self.jcc_local(CC_JBE, "fsc_read_go"); // len <= 64 KiB
+        self.rr(&[0x89], RCX, RDX);
+        self.local("fsc_read_go");
+        self.mov_imm32_reg(RAX, 2);
+        self.int80();
+        self.imm8_reg(7, RAX, (-11i8) as u8);
+        self.jcc_local(CC_JE, "fsc_read_retry");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JNE, "fsc_done");
+        self.rr(&[0x85], R12, R12); // fd 0 and 0 bytes: wait
+        self.jcc_local(CC_JE, "fsc_read_retry");
+        self.jmp_local("fsc_done");
+        self.local("fsc_read_retry");
+        self.feros_sleep10();
+        self.jmp_local("fsc_read");
+
+        // write(fd, buf, len) -> SYS_WRITE 1, chunked to
+        // 64 KiB with partial-write and EAGAIN retry; returns
+        // the total written (or the first error).
+        self.local("fsc_write");
+        self.bytes(&[0x4D, 0x31, 0xFF]); // xor %r15, %r15 (total)
+        self.local("fsc_write_loop");
+        self.rr(&[0x85], R14, R14); // remaining == 0?
+        self.jcc_local(CC_JE, "fsc_write_total");
+        self.rr(&[0x89], R12, RDI);
+        self.rr(&[0x89], R13, RSI);
+        self.rr(&[0x89], R14, RDX);
+        self.mov_imm32_reg(RCX, 65536);
+        self.rr(&[0x39], RCX, RDX);
+        self.jcc_local(CC_JBE, "fsc_write_go");
+        self.rr(&[0x89], RCX, RDX);
+        self.local("fsc_write_go");
+        self.mov_imm32_reg(RAX, 1);
+        self.int80();
+        self.imm8_reg(7, RAX, (-11i8) as u8);
+        self.jcc_local(CC_JE, "fsc_write_retry");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JLE, "fsc_write_err"); // error or 0
+        self.rr(&[0x01], RAX, R15); // total += n
+        self.rr(&[0x01], RAX, R13); // buf += n
+        self.rr(&[0x29], RAX, R14); // remaining -= n
+        self.jmp_local("fsc_write_loop");
+        self.local("fsc_write_retry");
+        self.feros_sleep10();
+        self.jmp_local("fsc_write_loop");
+        self.local("fsc_write_err");
+        self.rr(&[0x85], R15, R15);
+        self.jcc_local(CC_JE, "fsc_done"); // nothing written: rax
+        self.local("fsc_write_total");
+        self.rr(&[0x89], R15, RAX);
+        self.jmp_local("fsc_done");
+
+        // mmap(addr, len, ...) -> bump allocation from the
+        // loader-mapped heap (anonymous mappings only; the
+        // allocator never asks for anything else).
+        self.local("fsc_mmap");
+        self.rr(&[0x89], R13, RAX); // len
+        self.bytes(&[0x48, 0x05]); // add $4095, %rax
+        self.u32(4095);
+        self.bytes(&[0x48, 0x25, 0x00, 0xF0, 0xFF, 0xFF]); // and $-4096
+        self.load_rip(RCX, "ferra_feros_heap_cur");
+        self.rr(&[0x89], RCX, R15); // old cur (return value)
+        self.rr(&[0x89], RCX, RDX);
+        self.rr(&[0x01], RAX, RDX); // new cur = cur + rounded len
+        self.rr(&[0x39], RCX, RDX); // cmp %rcx, %rdx (overflow?)
+        self.jcc_local(CC_JB, "fsc_enomem");
+        self.load_rip(RCX, "ferra_feros_heap_end");
+        self.rr(&[0x39], RCX, RDX); // cmp %rcx, %rdx
+        self.jcc_local(CC_JA, "fsc_enomem"); // new cur > end
+        self.store_rip(RDX, "ferra_feros_heap_cur");
+        self.rr(&[0x89], R15, RAX);
+        self.jmp_local("fsc_done");
+        self.local("fsc_enomem");
+        self.mov_imm32_reg(RAX, (-12i32) as u32); // -ENOMEM
+        self.jmp_local("fsc_done");
+
+        // nanosleep(timespec, rem) -> SYS_SLEEP 5 (ms).
+        self.local("fsc_nanosleep");
+        self.mem_base(&[0x8B], RAX, R12, 0); // tv_sec
+        self.bytes(&[0x48, 0x69, 0xC0]); // imul $1000, %rax, %rax
+        self.u32(1000);
+        self.rr(&[0x89], RAX, R15);
+        self.mem_base(&[0x8B], RAX, R12, 8); // tv_nsec
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
+        self.mov_imm32_reg(RCX, 1_000_000);
+        self.reg_op(&[0xF7], 6, RCX); // div %rcx
+        self.rr(&[0x01], RAX, R15); // ms = sec*1000 + nsec/1e6
+        self.rr(&[0x89], R15, RDI);
+        self.mov_imm32_reg(RAX, 5);
+        self.int80();
+        self.bytes(&[0x31, 0xC0]);
+        self.jmp_local("fsc_done");
+
+        // futex(uaddr, op, val, ...) -> yield semantics:
+        // WAIT returns 0 at once when the word changed, else
+        // yields once and returns 0 (spurious wakeup; callers
+        // loop). WAKE is a no-op. Single-threaded Stage 1.
+        self.local("fsc_futex");
+        self.imm8_reg(7, R13, 1); // op == FUTEX_WAKE?
+        self.jcc_local(CC_JE, "fsc_zero");
+        self.rr(&[0x85], R13, R13); // op == FUTEX_WAIT?
+        self.jcc_local(CC_JNE, "fsc_enosys");
+        self.mem_base(&[0x8B], RAX, R12, 0); // *uaddr
+        self.rr(&[0x39], R14, RAX); // cmp %r14, %rax
+        self.jcc_local(CC_JNE, "fsc_zero"); // changed: return 0
+        self.jmp_local("fsc_yield");
+        self.local("fsc_enosys");
+        self.mov_imm32_reg(RAX, (-38i32) as u32);
+        self.jmp_local("fsc_done");
+
+        // clock_gettime(clockid, timespec): realtime from
+        // SYS_TIME 30 (epoch seconds, nsec 0), monotonic from
+        // SYS_TICKS 21 (100 Hz).
+        self.local("fsc_clock");
+        self.rr(&[0x85], R12, R12); // CLOCK_REALTIME?
+        self.jcc_local(CC_JNE, "fsc_clock_mono");
+        self.mov_imm32_reg(RAX, 30);
+        self.int80();
+        self.mem_base(&[0x89], RAX, R13, 0); // tv_sec
+        self.mem_base(&[0xC7], 0, R13, 8); // tv_nsec = 0
+        self.u32(0);
+        self.bytes(&[0x31, 0xC0]);
+        self.jmp_local("fsc_done");
+        self.local("fsc_clock_mono");
+        self.mov_imm32_reg(RAX, 21);
+        self.int80(); // rax = ticks
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
+        self.mov_imm32_reg(RCX, 100);
+        self.reg_op(&[0xF7], 6, RCX); // div %rcx: sec, rem ticks
+        self.mem_base(&[0x89], RAX, R13, 0); // tv_sec
+        self.rr(&[0x89], RDX, RAX); // rem ticks
+        self.bytes(&[0x48, 0x69, 0xC0]); // imul $10_000_000, %rax
+        self.u32(10_000_000);
+        self.mem_base(&[0x89], RAX, R13, 8); // tv_nsec
+        self.bytes(&[0x31, 0xC0]);
+        self.jmp_local("fsc_done");
+
+        // newfstatat(AT_FDCWD, path, statbuf, flags) ->
+        // SYS_STAT 34 into a stack scratch, then fill the two
+        // Linux fields the runtime reads: st_mode at +24
+        // (S_IFDIR/S_IFREG | permission bits) and st_size at
+        // +48. The rest of the first 64 bytes is zeroed.
+        self.local("fsc_stat");
+        self.imm8_reg(5, RSP, 48); // sub $48, %rsp (scratch)
+        self.rr(&[0x89], R13, RDI); // path
+        self.rr(&[0x89], RSP, RSI); // scratch (40 bytes used)
+        self.mov_imm32_reg(RAX, 34);
+        self.int80();
+        self.imm8_reg(7, RAX, (-11i8) as u8);
+        self.jcc_local(CC_JE, "fsc_stat_retry");
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JNE, "fsc_stat_out"); // error in rax
+        // Zero statbuf[0..64).
+        self.bytes(&[0x31, 0xC9]); // xor %ecx, %ecx
+        self.local("fsc_stat_zero");
+        self.bytes(&[0x49, 0xC7, 0x04, 0x0E]); // movq $0, (%r14,%rcx)
+        self.u32(0);
+        self.imm8_reg(0, RCX, 8); // add $8, %rcx
+        self.imm8_reg(7, RCX, 64); // cmp $64, %rcx
+        self.jcc_local(CC_JB, "fsc_stat_zero");
+        // st_mode: type word at scratch+32 (2 = directory),
+        // permission bits at scratch+16.
+        self.bytes(&[0x48, 0x8B, 0x44, 0x24, 0x20]); // mov 32(%rsp), %rax
+        self.imm8_reg(7, RAX, 2);
+        self.jcc_local(CC_JE, "fsc_stat_dir");
+        self.mov_imm32_reg(RAX, 0x8000); // S_IFREG
+        self.jmp_local("fsc_stat_mode");
+        self.local("fsc_stat_dir");
+        self.mov_imm32_reg(RAX, 0x4000); // S_IFDIR
+        self.local("fsc_stat_mode");
+        self.bytes(&[0x48, 0x8B, 0x4C, 0x24, 0x10]); // mov 16(%rsp), %rcx
+        self.bytes(&[0x48, 0x81, 0xE1]); // and $0o7777, %rcx
+        self.u32(0o7777);
+        self.rr(&[0x09], RCX, RAX); // or %rcx, %rax
+        self.mem_base(&[0x89], RAX, R14, 24); // st_mode (u32 at +24)
+        self.bytes(&[0x48, 0x8B, 0x44, 0x24, 0x18]); // mov 24(%rsp), %rax (size)
+        self.mem_base(&[0x89], RAX, R14, 48); // st_size
+        self.bytes(&[0x31, 0xC0]);
+        self.local("fsc_stat_out");
+        self.imm8_reg(0, RSP, 48); // add $48, %rsp
+        self.jmp_local("fsc_done");
+        self.local("fsc_stat_retry");
+        self.imm8_reg(0, RSP, 48);
+        self.feros_sleep10();
+        self.jmp_local("fsc_stat");
+
+        // getrandom(buf, len, flags) -> SYS_GETRANDOM 37,
+        // chunked to the kernel's 1024-byte cap.
+        self.local("fsc_getrandom");
+        self.bytes(&[0x4D, 0x31, 0xFF]); // total = 0
+        self.local("fsc_gr_loop");
+        self.rr(&[0x85], R13, R13); // remaining == 0?
+        self.jcc_local(CC_JE, "fsc_write_total");
+        self.rr(&[0x89], R12, RDI);
+        self.rr(&[0x89], R13, RSI);
+        self.mov_imm32_reg(RCX, 1024);
+        self.rr(&[0x39], RCX, RSI);
+        self.jcc_local(CC_JBE, "fsc_gr_go");
+        self.rr(&[0x89], RCX, RSI);
+        self.local("fsc_gr_go");
+        self.mov_imm32_reg(RAX, 37);
+        self.int80();
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JLE, "fsc_write_err"); // shared tail
+        self.rr(&[0x01], RAX, R15);
+        self.rr(&[0x01], RAX, R12); // buf += n
+        self.rr(&[0x29], RAX, R13); // remaining -= n
+        self.jmp_local("fsc_gr_loop");
+    }
+
+    /// FerOS trampoline helper: `SYS_SLEEP` 10 ms (one tick),
+    /// clobbering rdi/rax. Callers reload their args from
+    /// r12-r14 afterwards.
+    fn feros_sleep10(&mut self) {
+        self.mov_imm32_reg(RDI, 10);
+        self.mov_imm32_reg(RAX, 5); // SYS_SLEEP
+        self.int80();
+    }
+
     /// The allocator lock: one word (`ferra_alloc_lock`, 0 =
     /// free) guarding `ferra_alloc` / `ferra_free` — the arena
     /// bump pointer, the freelist, and the `mmap`/`munmap`
@@ -3269,7 +3904,9 @@ impl Emitter {
             self.win_call("AcquireSRWLockExclusive");
             return;
         }
-        if self.is_macos() {
+        if self.is_macos() || self.is_feros() {
+            // FerOS: same spinlock (single-threaded Stage 1, so
+            // it is never contended; docs/design/FEROS-TARGET.md §3).
             self.local(spin);
             self.mov_imm32_reg(RAX, 1); // mov $1, %eax
             self.xchg_rip("ferra_alloc_lock"); // xchg %eax, lock
@@ -3321,7 +3958,7 @@ impl Emitter {
             self.pop_reg(RAX);
             return;
         }
-        if self.is_macos() {
+        if self.is_macos() || self.is_feros() {
             self.push_reg(RAX); // save return value
             self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
             self.xchg_rip("ferra_alloc_lock"); // xchg %eax, lock
@@ -9782,14 +10419,17 @@ impl Emitter {
     /// 0644); wait and return the exit code, `128 + signal`,
     /// or -1 when the capture file cannot be opened or the
     /// fork/wait fails. Exec failure in the child exits 127.
-    /// Linux x86-64 only — other targets get a `-1` stub and
-    /// `build_program` rejects the builtin there before emit.
+    /// Linux x86-64 only — other targets get a `-1` stub.
+    /// `build_program` rejects the builtin on Windows/macOS;
+    /// on FerOS (Stage 3) it is allowed through to this stub
+    /// so the compiler itself builds there (`ferra test`
+    /// cannot execute test binaries on FerOS yet).
     /// Frame slots: -8 pathbuf, -16 argbuf, -24 capbuf, -32 fd,
     /// -40 pid, -48 status, -56 result, -64 arg src, -72 cap
     /// src, argv at -96/-88/-80.
     fn emit_process_run_capture(&mut self) {
         self.sym("ferra_process_run_capture");
-        if self.is_windows() || self.is_macos() {
+        if self.is_windows() || self.is_macos() || self.is_feros() {
             self.bytes(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov $-1, %rax
             self.ret();
             return;
@@ -10527,7 +11167,8 @@ impl Emitter {
     /// d_type:u8 @ 18, d_name @ 19}`. Frame slots (from %rbp):
     /// -8 fd, -16 dentbuf, -24 pathbuf, -32 n, -40 pos,
     /// -48 entry, -56 reclen. The Vec lives in callee-saved
-    /// %rbx (like `ferra_args`). Windows/macOS: returns `Err`
+    /// %rbx (like `ferra_args`). FerOS: SYS_LIST variant
+    /// below (Stage 3). Windows/macOS: returns `Err`
     /// (on macOS the `opendir`/`readdir` libSystem calls are
     /// not in the v1 import list, see docs/design/WINDOWS-MACOS.md §4.5.1).
     fn emit_read_dir(&mut self) {
@@ -10538,6 +11179,107 @@ impl Emitter {
             self.rr(&[0x89], RAX, RSI); // Err payload
             self.mov_imm32_reg(RDI, 1); // tag 1 = Err
             self.call_sym("ferra_enum_new");
+            self.ret();
+            return;
+        }
+        if self.is_feros() {
+            // Stage 3: FerOS has no getdents64 and opening a
+            // directory is -EISDIR; SYS_LIST (11) writes the
+            // entry names one per line into a buffer. List
+            // into 64 KiB (FerFS caps a volume at 120 inodes,
+            // so this cannot truncate in practice; if it
+            // ever did, the last partial line is still
+            // returned as a name), split on '\n', and build
+            // the same Vec<String>. Frame slots mirror the
+            // Linux path: -16 buf, -24 pathbuf, -32 n,
+            // -40 pos; the Vec lives in %rbx.
+            self.b(0x55); // push %rbp
+            self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+            self.imm8_reg(5, RSP, 64); // sub $64, %rsp
+            self.push_reg(RBX); // save the Vec holder
+            self.call_sym("ferra_path_to_cstr");
+            self.mem_rbp(&[0x89], RAX, -24); // pathbuf
+            self.mov_imm32_reg(RDI, 65544); // 64 KiB + terminator slack
+            self.call_sym("ferra_alloc");
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_code(CC_JE, "ferra_panic_oom");
+            self.mem_rbp(&[0x89], RAX, -16); // buf
+            self.call_sym("ferra_vec_new");
+            self.rr(&[0x89], RAX, RBX); // vec
+            self.local("frdl_list");
+            self.mem_rbp(&[0x8B], RDI, -24); // pathbuf
+            self.mem_rbp(&[0x8B], RSI, -16); // buf
+            self.mov_imm32_reg(RDX, 65536);
+            self.mov_imm32_reg(RAX, 11); // SYS_LIST
+            self.int80();
+            self.imm8_reg(7, RAX, (-11i8) as u8); // EAGAIN: VFS busy
+            self.jcc_local(CC_JE, "frdl_retry");
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_local(CC_JS, "frdl_err");
+            self.mem_rbp(&[0x89], RAX, -32); // n
+            self.mem_rbp(&[0xC7], 0, -40);
+            self.u32(0); // pos = 0
+            self.local("frdl_line");
+            self.mem_rbp(&[0x8B], RAX, -40); // pos
+            self.mem_rbp(&[0x3B], RAX, -32); // cmp n, %rax
+            self.jcc_local(CC_JAE, "frdl_done"); // pos >= n
+            self.mem_rbp(&[0x8B], RSI, -16); // buf
+            self.rr(&[0x01], RAX, RSI); // line start = buf + pos
+            self.rr(&[0x89], RAX, RCX); // scan index = pos
+            self.local("frdl_scan");
+            self.mem_rbp(&[0x3B], RCX, -32); // cmp n, %rcx
+            self.jcc_local(CC_JAE, "frdl_line_end");
+            self.mem_rbp(&[0x8B], RDX, -16); // buf
+            self.bytes(&[0x80, 0x3C, 0x0A, 0x0A]); // cmpb $10, (%rdx,%rcx)
+            self.jcc_local(CC_JE, "frdl_line_end");
+            self.bytes(&[0x48, 0xFF, 0xC1]); // inc %rcx
+            self.jmp_local("frdl_scan");
+            self.local("frdl_line_end");
+            // NUL-terminate the line in place (the '\n', or
+            // the slack byte when the listing filled the
+            // buffer exactly), then push it as a String.
+            // %rsi (line start) survives: no calls since.
+            self.mem_rbp(&[0x8B], RDX, -16); // buf
+            self.bytes(&[0xC6, 0x04, 0x0A, 0x00]); // movb $0, (%rdx,%rcx)
+            self.push_reg(RCX); // save scan index across calls
+            self.rr(&[0x89], RSI, RDI); // name
+            self.call_sym("ferra_string_from_cstr");
+            self.rr(&[0x89], RAX, RSI); // elem
+            self.rr(&[0x89], RBX, RDI); // vec
+            self.call_sym("ferra_vec_push");
+            self.rr(&[0x89], RAX, RBX); // vec (may have moved)
+            self.pop_reg(RCX);
+            self.bytes(&[0x48, 0x8D, 0x41, 0x01]); // lea 1(%rcx), %rax
+            self.mem_rbp(&[0x89], RAX, -40); // pos = index + 1
+            self.jmp_local("frdl_line");
+            self.local("frdl_retry");
+            self.mov_imm32_reg(RDI, 10);
+            self.mov_imm32_reg(RAX, 5); // SYS_SLEEP 10 ms
+            self.int80();
+            self.jmp_local("frdl_list");
+            self.local("frdl_done");
+            self.mem_rbp(&[0x8B], RDI, -16); // free(buf)
+            self.call_sym("ferra_free");
+            self.mem_rbp(&[0x8B], RDI, -24); // free(pathbuf)
+            self.call_sym("ferra_free");
+            self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (tag 0 = Ok)
+            self.rr(&[0x89], RBX, RSI); // payload = vec
+            self.call_sym("ferra_enum_new");
+            self.pop_reg(RBX);
+            self.b(0xC9); // leave
+            self.ret();
+            self.local("frdl_err");
+            self.mem_rbp(&[0x8B], RDI, -16); // free(buf)
+            self.call_sym("ferra_free");
+            self.mem_rbp(&[0x8B], RDI, -24); // free(pathbuf)
+            self.call_sym("ferra_free");
+            self.lea_rip(RDI, ".Lferra_readdir_err");
+            self.call_sym("ferra_string_from");
+            self.rr(&[0x89], RAX, RSI); // Err payload
+            self.mov_imm32_reg(RDI, 1); // tag 1 = Err
+            self.call_sym("ferra_enum_new");
+            self.pop_reg(RBX);
+            self.b(0xC9); // leave
             self.ret();
             return;
         }
@@ -11739,6 +12481,24 @@ impl AsmEncoder {
             "int3" => {
                 check_nops(ops, 0)?;
                 self.b(0xCC);
+            }
+            // `int imm8` (CD ib): the FerOS user-space prelude
+            // issues every syscall as `int 128`, so a FerOS
+            // package source must assemble in the direct
+            // emitter for the on-device compiler (Stage 4).
+            "int" => {
+                check_nops(ops, 1)?;
+                match &ops[0] {
+                    AsmOp::Imm(v) if (0..=255).contains(v) => {
+                        self.bytes(&[0xCD, *v as u8]);
+                    }
+                    _ => {
+                        return Err(
+                            "instruction 'int' needs an immediate operand between 0 and 255"
+                                .to_string(),
+                        )
+                    }
+                }
             }
             "hlt" => {
                 check_nops(ops, 0)?;
