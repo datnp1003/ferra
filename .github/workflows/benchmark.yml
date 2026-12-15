@@ -1,0 +1,24 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release
+      - name: Run reproducible benchmark pack
+        run: ./bench/run.sh --ferra target/release/ferra --out bench/results.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ferra-benchmark-${{ github.sha }}
+          path: bench/results.json
+          if-no-files-found: error
+          retention-days: 90

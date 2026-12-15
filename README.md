@@ -9,7 +9,7 @@
 ![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![self-hosted](https://img.shields.io/badge/self--hosted-yes-success)
 
-[Install](#install) · [Quick start](#quick-start) · [Language](#language-features) · [Tooling](#tooling) · [FerOS](#feros) · [Documentation](#documentation)
+[Install](#install) · [Quick start](#quick-start) · [Language](#language-features) · [Compatibility](docs/COMPATIBILITY.md) · [Tooling](#tooling) · [FerOS](#feros) · [Documentation](#documentation)
 
 </div>
 
@@ -28,7 +28,9 @@ operating systems, freestanding x86-64 environments and
 
 > **Project status:** Ferra is an experimental language and toolchain. Its
 > capabilities are substantial and continuously tested, but language and ABI
-> stability are not yet guaranteed.
+> stability are not yet guaranteed. Starting with v4.9.0, edition 1 language
+> and standard-library compatibility is maintained across the 4.x release
+> line under the [compatibility policy](docs/COMPATIBILITY.md).
 
 ```rust
 fn fib(n: i32) -> i32 {
@@ -286,6 +288,7 @@ Playbooks for releases, new versions and re-bootstrapping are in
 |---|---|
 | [`docs/INDEX.md`](docs/INDEX.md) | Map of all documentation |
 | [`docs/SPEC.md`](docs/SPEC.md) | Language specification |
+| [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) | Stability, versioning, editions and deprecation policy |
 | [`docs/FAQ.md`](docs/FAQ.md) | Shipped / not-yet tables per area |
 | [`docs/BENCHMARK.md`](docs/BENCHMARK.md) | Measured performance and method |
 | [`docs/design/`](docs/design/) | Per-version design docs, platform ports, FerOS |

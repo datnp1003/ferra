@@ -1,7 +1,7 @@
 # Ferra — Project Plan
 
 Living plan for the Ferra programming language. All docs in English.
-Updated: 2026-12-15. Current version: **4.9.0** (SPEC v4.9.0; compiler optimisation in both compilers, prepared locally, not yet pushed/tagged/released).
+Updated: 2026-12-15. Current version: **4.9.0** (released; compiler optimisation in both compilers).
 v3.1.0 was released 2026-12-10 (freestanding mode, raw pointers,
 inline asm, `volatile`); v3.2.0 adds concurrency complete
 (atomics, `sleep`/`yield_now`, scoped threads, channel
@@ -20,8 +20,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 ## Verified state (2026-12-15)
 
 - **v4.9.0 compiler optimisation implemented in both
-  compilers + verified locally (2026-12-15, Dat approved;
-  not yet pushed/tagged/released):** stages 0–6, each
+  compilers, verified and released (2026-12-15):** stages 0–6, each
   committed locally and re-bootstrapped byte-identical —
   multi-slot deref fix (`37e1d75`), IR optimiser
   fold/copy/alg/DCE/unreachable (`b97af39`), inlining

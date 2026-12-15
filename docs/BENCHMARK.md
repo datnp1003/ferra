@@ -8,6 +8,13 @@ sample counts, machine, date, and commit recorded with every run.
 > statements.** The numbers below are only valid for the commit,
 > binary, and machine recorded here.
 
+The `Benchmark` GitHub Actions workflow runs this pack every Monday and on
+demand on a clean hosted Linux runner. Each run retains the raw
+`bench/results.json` artifact for 90 days. Hosted-runner timings are useful
+for regression signals, not absolute cross-machine comparisons; independent
+results should publish the raw JSON together with the commit and machine
+metadata already recorded by the runner.
+
 ## Latest run
 
 - **Date:** 2026-12-10 22:11 UTC (2026-12-11 05:11 +07)

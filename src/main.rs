@@ -3573,6 +3573,7 @@ fn fmt_display_path(path: &Path) -> String {
 }
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
     reset_sigpipe();
     let args: Vec<String> = env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str());

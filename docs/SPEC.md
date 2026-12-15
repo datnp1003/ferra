@@ -1,4 +1,13 @@
 # Ferra Language Specification — v4.9.0
+
+## Stability
+
+This document is the normative language reference for Ferra 4.9.0. Starting
+with this release, edition 1 syntax and semantics are backward compatible
+throughout the Ferra 4.x line. The precise guarantees, exception process and
+stability of adjacent surfaces are defined in
+[`docs/COMPATIBILITY.md`](COMPATIBILITY.md).
+
 > v4.9.0 (2026-12-15): compiler optimisation — no language changes. One IR optimiser mirrored in both compilers (`src/opt.rs`, `ferra-src-clean/ir_opt.fer`): constant folding/propagation, copy propagation, algebraic simplification, dead-code/unreachable elimination, jump threading; IR inlining of small functions; bounds-check elimination only under proof; LICM + copy-back elimination (stack-slot traffic); loop rotation + panic-block layout; PGO designed and explicitly deferred, as are a full register allocator and codegen peepholes. Also fixes the Rust multi-slot deref load/store truncation. Data-layout guidance in §4.4. See docs/design/V4.9.md and docs/self-hosting/PORT-V4.9.md.
 > v4.8.0 (2026-12-15, not yet released): explicit SIMD vector types `f32x4` / `f64x2` / `i32x4` / `i64x2` (§4.3) — 128-bit SSE2 baseline on x86-64, lane-wise operators, `cmp_*` mask methods with `any`/`all`/`select`, `splat`/`new`/`extract`/`insert`/`reduce_add`, bounds-checked `load`/`store`; AVX2, NEON (compile error on macos-aarch64) and auto-vectorization deferred. Implemented in both compilers (stage 1 Rust, stage 2 Ferra-written compiler port, re-bootstrapped byte-identical; the Ferra-written compiler is direct-ELF only, so `--emit-asm` and the macOS ARM64 error are Rust-compiler surfaces). See docs/design/V4.8.md and docs/self-hosting/PORT-V4.8.md.
 > v4.7.0 (2026-12-11, not yet released): language fixes — Vec-field push persists (DOGFOOD 15), branch-move regression fixture (DOGFOOD 1, fixed v1.1), struct `Option`/`Result` payloads — plus stdlib: `std::path`, float math (methods + `std::math`), `HashMap::values()`, `Vec::sort()`, `std::io` fd APIs + buffered reader/writer, full `std::process` (spawn/wait/spawn_pipe/id/exit, Linux only), iterator adapters `map`/`filter`/`fold` via bare fn names (no closures, no `collect()`). See §8, docs/design/V4.7.md, docs/self-hosting/PORT-V4.7.md, docs/releases/RELEASE-v4.7.0.md.
