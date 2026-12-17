@@ -1520,6 +1520,9 @@ fn inline_round(prog: &mut IrProgram, next_label: &mut LabelId) -> Vec<bool> {
             changed[caller_idx] = true;
             let base = prog.fns[caller_idx].ntemps;
             prog.fns[caller_idx].ntemps += callee.ntemps;
+            prog.fns[caller_idx]
+                .multi
+                .extend(callee.multi.iter().map(|(b, n)| (b + base, *n)));
             let end_label = *next_label;
             *next_label += 1;
             let mut labels: HashMap<LabelId, LabelId> = HashMap::new();

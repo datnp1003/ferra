@@ -29,7 +29,7 @@
 // the final layout is known.
 
 use crate::ir::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Load address of the single PT_LOAD segment.
 const BASE: u64 = 0x400000;
@@ -359,6 +359,17 @@ struct Emitter {
     /// the last `mov_reg_to_slot`; a reload of the same temp emitted at that
     /// exact position is redundant. Cleared wherever a jump target may land.
     last_store: Option<(usize, u8, Temp)>,
+    /// Register allocation for the function being emitted: per temp, the
+    /// register (RBX/R12-R15) holding it or `regalloc::NONE` (stack slot).
+    /// Empty when the function has no plan. `FERRA_NO_REGALLOC=1` disables.
+    ra: Vec<u8>,
+    no_regalloc: bool,
+    /// (register, home slot displacement) saved in the prologue of the
+    /// current function and restored before `leave`.
+    saved_regs: Vec<(u8, i32)>,
+    /// Names of IR functions that keep RBX/R12-R15 intact (every function
+    /// without inline asm); calls to them need no spill around them.
+    reg_preserving: HashSet<String>,
     /// `FERRA_NO_PEEPHOLE=1`: disable the peepholes (A/B comparison).
     no_peephole: bool,
     /// Runtime-helper-local label -> offset in `code`.
@@ -395,6 +406,10 @@ impl Emitter {
             labels: HashMap::new(),
             last_store: None,
             no_peephole: std::env::var_os("FERRA_NO_PEEPHOLE").is_some(),
+            ra: Vec::new(),
+            no_regalloc: std::env::var_os("FERRA_NO_REGALLOC").is_some(),
+            saved_regs: Vec::new(),
+            reg_preserving: HashSet::new(),
             locals: HashMap::new(),
             fixups: Vec::new(),
             rodata: Vec::new(),
@@ -865,12 +880,78 @@ impl Emitter {
         -8 * (t as i32 + 1)
     }
 
+    /// Register holding `t` in the current function, if allocated.
+    fn reg_of(&self, t: Temp) -> Option<u8> {
+        match self.ra.get(t as usize) {
+            Some(&r) if r != crate::regalloc::NONE => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Register to read `t` from: its allocated register, else
+    /// `scratch` loaded from the slot.
+    fn use_reg(&mut self, t: Temp, scratch: u8) -> u8 {
+        match self.reg_of(t) {
+            Some(r) => r,
+            None => {
+                self.mov_slot_to_reg(t, scratch);
+                scratch
+            }
+        }
+    }
+
+    /// Register to compute `t` into: its allocated register, else
+    /// `scratch` (then `mov_reg_to_slot(scratch, t)` stores it).
+    fn def_reg(&self, t: Temp, scratch: u8) -> u8 {
+        self.reg_of(t).unwrap_or(scratch)
+    }
+
+    /// Store a computed value held in `reg` into `t` unless it
+    /// was computed straight into its allocated register.
+    fn def_done(&mut self, t: Temp, reg: u8) {
+        if self.reg_of(t) != Some(reg) {
+            self.mov_reg_to_slot(reg, t);
+        }
+    }
+
+    /// `mov $val, %reg` with the shortest encoding that sets all 64 bits.
+    fn mov_const(&mut self, reg: u8, val: i64) {
+        if (0..=u32::MAX as i64).contains(&val) {
+            self.mov_imm32_reg_zext(reg, val as u32);
+        } else if (i32::MIN as i64..0).contains(&val) {
+            self.mov_imm32_reg(reg, val as i32 as u32);
+        } else {
+            self.mov_imm64_reg(reg, val as u64);
+        }
+    }
+
+    /// `op reg, <temp>` where `<temp>` is a register or its slot
+    /// (`opcode` is the `r64, r/m64` form: add/sub/and/or/xor/cmp/imul).
+    fn op_reg_temp(&mut self, opcode: &[u8], reg: u8, t: Temp) {
+        match self.reg_of(t) {
+            Some(r) => self.rr(opcode, reg, r),
+            None => self.mem_rbp(opcode, reg, Self::slot_disp(t)),
+        }
+    }
+
     fn mov_reg_to_slot(&mut self, reg: u8, t: Temp) {
+        if let Some(r) = self.reg_of(t) {
+            if r != reg {
+                self.rr(&[0x89], reg, r); // mov %reg, %r
+            }
+            return;
+        }
         self.mem_rbp(&[0x89], reg, Self::slot_disp(t));
         self.last_store = Some((self.code.len(), reg, t));
     }
 
     fn mov_slot_to_reg(&mut self, t: Temp, reg: u8) {
+        if let Some(r) = self.reg_of(t) {
+            if r != reg {
+                self.rr(&[0x89], r, reg); // mov %r, %reg
+            }
+            return;
+        }
         // Peephole: `mov %r, slot; mov slot, %r2` -> drop the reload
         // (or reg-reg move). `FERRA_NO_PEEPHOLE=1` disables, for A/B.
         if let Some((pos, r, st)) = self.last_store {
@@ -2607,7 +2688,43 @@ impl Emitter {
     fn emit_fn(&mut self, prog: &IrProgram, idx: usize, f: &IrFn) {
         // Frame: one 8-byte slot per temp, rounded up to a multiple
         // of 16 so %rsp stays 16-byte aligned at every call.
-        let frame = (f.ntemps as usize * 8).next_multiple_of(16);
+        if self.reg_preserving.is_empty() {
+            self.reg_preserving = prog
+                .fns
+                .iter()
+                .filter(|g| !g.instrs.iter().any(|i| matches!(i, IrInstr::Asm { .. })))
+                .map(|g| g.name.clone())
+                .collect();
+        }
+        let fused = if self.no_peephole {
+            vec![false; f.instrs.len()]
+        } else {
+            crate::regalloc::fused_pairs(f)
+        };
+        // Register allocation (Linux/Windows direct emitter only).
+        let plan = if self.no_regalloc
+            || !matches!(self.target, OsTarget::Linux | OsTarget::Windows)
+        {
+            None
+        } else {
+            crate::regalloc::plan(f, &fused, &|name: &str| {
+                self.reg_preserving.contains(name)
+            })
+        };
+        self.ra.clear();
+        self.saved_regs.clear();
+        let mut around: HashMap<usize, Vec<(Temp, u8)>> = HashMap::new();
+        let mut nsave = 0usize;
+        if let Some(p) = plan {
+            for (k, r) in p.used.iter().enumerate() {
+                self.saved_regs
+                    .push((*r, Self::slot_disp(f.ntemps + k as u32)));
+            }
+            nsave = p.used.len();
+            around = p.around;
+            self.ra = p.ra;
+        }
+        let frame = ((f.ntemps as usize + nsave) * 8).next_multiple_of(16);
         self.sym(&f.name);
         self.b(0x55); // push %rbp
         self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
@@ -2637,6 +2754,10 @@ impl Emitter {
             self.b(0xEC); // sub $frame, %rsp
             self.u32(frame as u32);
         }
+        // Callee-saved registers this function allocates (restored at Return).
+        for (r, disp) in self.saved_regs.clone() {
+            self.mem_rbp(&[0x89], r, disp);
+        }
         // Incoming arguments: first 6 in registers, the rest on the
         // stack at 16(%rbp), 24(%rbp), ...
         for (i, t) in f.param_temps.iter().enumerate() {
@@ -2662,61 +2783,57 @@ impl Emitter {
         }
         // Peephole: an integer comparison whose only reader is the
         // conditional jump right after it becomes `cmp; jcc` (no
-        // setcc/movzx/store/reload/test). Use counts via `opt::uses`
-        // (AddrOf sources count as uses, so address-taken temps stay).
-        let mut nuses = vec![0u32; f.ntemps as usize + 1];
-        if !self.no_peephole {
-            let mut buf = Vec::new();
-            for ins in &f.instrs {
-                buf.clear();
-                crate::opt::uses(ins, &mut buf);
-                for t in &buf {
-                    if let Some(n) = nuses.get_mut(*t as usize) {
-                        *n += 1;
-                    }
-                }
-            }
-        }
+        // setcc/movzx/store/reload/test); see `regalloc::fused_pairs`.
         let mut i = 0;
         while i < f.instrs.len() {
-            if !self.no_peephole && i + 1 < f.instrs.len() {
+            let spill = around.get(&i);
+            if let Some(list) = spill {
+                for (t, r) in list {
+                    self.mem_rbp(&[0x89], *r, Self::slot_disp(*t)); // home slot <- reg
+                }
+            }
+            if fused[i] {
                 if let (
-                    IrInstr::Bin { dest, op, lhs, rhs },
-                    IrInstr::JumpIf { cond, label } | IrInstr::JumpIfNot { cond, label },
+                    IrInstr::Bin { op, lhs, rhs, .. },
+                    IrInstr::JumpIf { label, .. } | IrInstr::JumpIfNot { label, .. },
                 ) = (&f.instrs[i], &f.instrs[i + 1])
                 {
                     let jump_if = matches!(f.instrs[i + 1], IrInstr::JumpIf { .. });
                     // jump when cond is true (jump_if) or false (!jump_if)
                     let cc = match (op, jump_if) {
-                        (IrBinOp::Eq, true) | (IrBinOp::Ne, false) => Some(CC_JE),
-                        (IrBinOp::Ne, true) | (IrBinOp::Eq, false) => Some(CC_JNE),
-                        (IrBinOp::Lt, true) | (IrBinOp::Ge, false) => Some(CC_JL),
-                        (IrBinOp::Ge, true) | (IrBinOp::Lt, false) => Some(CC_JGE),
-                        (IrBinOp::Le, true) | (IrBinOp::Gt, false) => Some(CC_JLE),
-                        (IrBinOp::Gt, true) | (IrBinOp::Le, false) => Some(CC_JG),
-                        _ => None,
+                        (IrBinOp::Eq, true) | (IrBinOp::Ne, false) => CC_JE,
+                        (IrBinOp::Ne, true) | (IrBinOp::Eq, false) => CC_JNE,
+                        (IrBinOp::Lt, true) | (IrBinOp::Ge, false) => CC_JL,
+                        (IrBinOp::Ge, true) | (IrBinOp::Lt, false) => CC_JGE,
+                        (IrBinOp::Le, true) | (IrBinOp::Gt, false) => CC_JLE,
+                        _ => CC_JG,
                     };
-                    if let Some(cc) = cc {
-                        if cond == dest && nuses[*dest as usize] == 1 {
-                            self.mov_slot_to_reg(*lhs, RAX);
-                            self.mem_rbp(&[0x3B], RAX, Self::slot_disp(*rhs)); // cmp slot, %rax
-                            self.jcc_label(cc, idx, *label);
-                            i += 2;
-                            continue;
-                        }
-                    }
+                    let l = self.use_reg(*lhs, RAX);
+                    self.op_reg_temp(&[0x3B], l, *rhs); // cmp rhs, lhs
+                    self.jcc_label(cc, idx, *label);
+                    i += 2;
+                    continue;
                 }
             }
             self.emit_instr(prog, idx, &f.instrs[i]);
+            if let Some(list) = spill {
+                for (t, r) in list {
+                    self.mem_rbp(&[0x8B], *r, Self::slot_disp(*t)); // reg <- home slot
+                }
+                self.last_store = None;
+            }
             i += 1;
         }
+        self.ra.clear();
+        self.saved_regs.clear();
     }
 
     fn emit_instr(&mut self, prog: &IrProgram, f: usize, ins: &IrInstr) {
         match ins {
             IrInstr::Const { dest, val } => {
-                self.mov_imm64_reg(RAX, *val as u64);
-                self.mov_reg_to_slot(RAX, *dest);
+                let r = self.def_reg(*dest, RAX);
+                self.mov_const(r, *val);
+                self.def_done(*dest, r);
             }
             // v1.1 (floats): the bit pattern goes straight into the
             // slot as an integer — no rodata pool needed.
@@ -2786,9 +2903,10 @@ impl Emitter {
                 }
             },
             IrInstr::Load { dest, addr } => {
-                self.mov_slot_to_reg(*addr, RAX);
-                self.mem_base(&[0x8B], RAX, RAX, 0); // mov (%rax), %rax
-                self.mov_reg_to_slot(RAX, *dest);
+                let a = self.use_reg(*addr, RAX);
+                let d = self.def_reg(*dest, RAX);
+                self.mem_base(&[0x8B], d, a, 0); // mov (%a), %d
+                self.def_done(*dest, d);
             }
             // v3.1.0: sized load through a raw pointer
             // (`*p` / `p.read()` on a narrow scalar).
@@ -2849,21 +2967,22 @@ impl Emitter {
                 }
             }
             IrInstr::Store { addr, src } => {
-                self.mov_slot_to_reg(*addr, RAX);
-                self.mov_slot_to_reg(*src, RCX);
-                self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax)
+                let a = self.use_reg(*addr, RAX);
+                let s = self.use_reg(*src, RCX);
+                self.mem_base(&[0x89], s, a, 0); // mov %s, (%a)
             }
             IrInstr::LoadOff { dest, base, offset } => {
                 // B0a: dest = *(base + offset).
-                self.mov_slot_to_reg(*base, RAX);
-                self.mem_base(&[0x8B], RAX, RAX, *offset as i32);
-                self.mov_reg_to_slot(RAX, *dest);
+                let b = self.use_reg(*base, RAX);
+                let d = self.def_reg(*dest, RAX);
+                self.mem_base(&[0x8B], d, b, *offset as i32);
+                self.def_done(*dest, d);
             }
             IrInstr::StoreOff { base, offset, src } => {
                 // B0a: *(base + offset) = src.
-                self.mov_slot_to_reg(*base, RAX);
-                self.mov_slot_to_reg(*src, RCX);
-                self.mem_base(&[0x89], RCX, RAX, *offset as i32);
+                let b = self.use_reg(*base, RAX);
+                let s = self.use_reg(*src, RCX);
+                self.mem_base(&[0x89], s, b, *offset as i32);
             }
             IrInstr::AddrOf { dest, src } => {
                 self.mem_rbp(&[0x8D], RAX, Self::slot_disp(*src));
@@ -3112,8 +3231,12 @@ impl Emitter {
                 };
                 self.mov_slot_to_reg(*src, RDI);
                 self.call_sym(helper);
-                self.mem_rbp(&[0xC7], 0, Self::slot_disp(*src)); // movq $0, slot
-                self.u32(0);
+                if let Some(r) = self.reg_of(*src) {
+                    self.mov_imm32_reg_zext(r, 0); // mov $0, %r32
+                } else {
+                    self.mem_rbp(&[0xC7], 0, Self::slot_disp(*src)); // movq $0, slot
+                    self.u32(0);
+                }
             }
             IrInstr::Call { dest, name, args } => {
                 self.emit_call(name, args);
@@ -3185,13 +3308,13 @@ impl Emitter {
                 self.jmp_label(f, *label);
             }
             IrInstr::JumpIf { cond, label } => {
-                self.mov_slot_to_reg(*cond, RAX);
-                self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+                let c = self.use_reg(*cond, RAX);
+                self.rr(&[0x85], c, c); // test %c, %c
                 self.jcc_label(CC_JNE, f, *label);
             }
             IrInstr::JumpIfNot { cond, label } => {
-                self.mov_slot_to_reg(*cond, RAX);
-                self.rr(&[0x85], RAX, RAX); // test %rax, %rax
+                let c = self.use_reg(*cond, RAX);
+                self.rr(&[0x85], c, c); // test %c, %c
                 self.jcc_label(CC_JE, f, *label);
             }
             IrInstr::Label(l) => {
@@ -3202,6 +3325,9 @@ impl Emitter {
                 match src {
                     Some(t) => self.mov_slot_to_reg(*t, RAX),
                     None => self.bytes(&[0x31, 0xC0]), // xor %eax, %eax
+                }
+                for (r, disp) in self.saved_regs.clone() {
+                    self.mem_rbp(&[0x8B], r, disp); // restore callee-saved
                 }
                 self.b(0xC9); // leave
                 self.b(0xC3); // ret
@@ -3243,19 +3369,32 @@ impl Emitter {
                     IrBinOp::BitXor => &[0x33],
                     _ => unreachable!(),
                 };
-                self.mov_slot_to_reg(lhs, RAX);
-                self.mem_rbp(opcode, RAX, Self::slot_disp(rhs));
-                self.mov_reg_to_slot(RAX, dest);
+                // Compute straight into dest's register unless rhs lives there.
+                let d = match self.reg_of(dest) {
+                    Some(r) if self.reg_of(rhs) != Some(r) => r,
+                    _ => RAX,
+                };
+                self.mov_slot_to_reg(lhs, d);
+                self.op_reg_temp(opcode, d, rhs);
+                self.def_done(dest, d);
             }
             IrBinOp::Div | IrBinOp::Mod => {
                 // Division by zero is a panic in Ferra (exit 101),
                 // not a SIGFPE: check the divisor first.
-                self.mem_rbp(&[0x83], 7, Self::slot_disp(rhs)); // cmpq $0, slot
-                self.b(0);
+                match self.reg_of(rhs) {
+                    Some(r) => self.rr(&[0x85], r, r), // test %r, %r
+                    None => {
+                        self.mem_rbp(&[0x83], 7, Self::slot_disp(rhs)); // cmpq $0, slot
+                        self.b(0);
+                    }
+                }
                 self.jcc_code(CC_JE, "ferra_panic_divzero");
                 self.mov_slot_to_reg(lhs, RAX);
                 self.bytes(&[0x48, 0x99]); // cqo
-                self.mem_rbp(&[0xF7], 7, Self::slot_disp(rhs)); // idivq slot
+                match self.reg_of(rhs) {
+                    Some(r) => self.reg_op(&[0xF7], 7, r), // idiv %r
+                    None => self.mem_rbp(&[0xF7], 7, Self::slot_disp(rhs)), // idivq slot
+                }
                 let reg = if op == IrBinOp::Div { RAX } else { RDX };
                 self.mov_reg_to_slot(reg, dest);
             }
@@ -3274,8 +3413,8 @@ impl Emitter {
                     IrBinOp::Ge => 0x9D,
                     _ => unreachable!(),
                 };
-                self.mov_slot_to_reg(lhs, RAX);
-                self.mem_rbp(&[0x3B], RAX, Self::slot_disp(rhs)); // cmp slot, %rax
+                let l = self.use_reg(lhs, RAX);
+                self.op_reg_temp(&[0x3B], l, rhs); // cmp rhs, lhs
                 self.bytes(&[0x0F, setcc, 0xC0]); // setcc %al
                 self.bytes(&[0x48, 0x0F, 0xB6, 0xC0]); // movzbq %al, %rax
                 self.mov_reg_to_slot(RAX, dest);
@@ -17482,6 +17621,7 @@ mod tests {
                     IrInstr::Return { src: Some(0) },
                 ],
                 ntemps: 1,
+                multi: vec![],
             }],
             strings: vec![],
             dyn_vtables: vec![],

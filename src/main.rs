@@ -23,6 +23,7 @@ mod lsp;
 mod manifest;
 mod modules;
 mod opt;
+mod regalloc;
 mod registry;
 mod resolve;
 mod parser;

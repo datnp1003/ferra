@@ -5219,6 +5219,7 @@ mod tests {
                     args: vec![],
                 }],
                 ntemps: 0,
+                multi: vec![],
             }],
             strings: vec![],
             dyn_vtables: vec![],

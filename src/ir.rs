@@ -1149,6 +1149,10 @@ pub struct IrFn {
     pub ret: IrTy,
     pub instrs: Vec<IrInstr>,
     pub ntemps: u32,
+    /// Register allocation (elf.rs): `(base, n)` runs of consecutive temps
+    /// reserved by `fresh_temps` (arrays, structs, tuples); they are
+    /// addressed through pointers, so the emitter keeps them in memory.
+    pub multi: Vec<(Temp, u32)>,
 }
 
 impl fmt::Display for IrFn {
@@ -2957,6 +2961,7 @@ struct FnLower {
     synth_seen: HashSet<String>,
     // Per-function state, reset by lower_fn.
     temps: u32,
+    multi: Vec<(Temp, u32)>,
     labels: u32,
     instrs: Vec<IrInstr>,
     scopes: Vec<HashMap<String, VarSlot>>,
@@ -3018,6 +3023,7 @@ impl FnLower {
             synth_queue: Vec::new(),
             synth_seen: HashSet::new(),
             temps: 0,
+            multi: Vec::new(),
             labels: 0,
             instrs: Vec::new(),
             scopes: Vec::new(),
@@ -3216,6 +3222,7 @@ impl FnLower {
     fn fresh_temps(&mut self, n: usize) -> Temp {
         let base = self.temps;
         self.temps += n as u32;
+        self.multi.push((base, n as u32));
         base
     }
 
@@ -3778,6 +3785,7 @@ impl FnLower {
             .cloned()
             .ok_or_else(|| format!("internal error: missing signature for `{}`", f.name))?;
         self.temps = 0;
+        self.multi.clear();
         self.instrs = Vec::new();
         self.scopes = vec![HashMap::new()];
         self.loops = Vec::new();
@@ -3884,6 +3892,7 @@ impl FnLower {
             ret: sig.ret,
             instrs: std::mem::take(&mut self.instrs),
             ntemps: self.temps,
+            multi: std::mem::take(&mut self.multi),
         })
     }
 
@@ -3899,6 +3908,7 @@ impl FnLower {
     /// type. `labels` is not reset (ids stay unique program-wide).
     fn synth_begin(&mut self, ret: IrTy) {
         self.temps = 0;
+        self.multi.clear();
         self.instrs = Vec::new();
         self.scopes = vec![HashMap::new()];
         self.loops = Vec::new();
@@ -3986,6 +3996,7 @@ impl FnLower {
             ret,
             instrs: std::mem::take(&mut self.instrs),
             ntemps: self.temps,
+            multi: std::mem::take(&mut self.multi),
         })
     }
 
@@ -4021,6 +4032,7 @@ impl FnLower {
             ret: IrTy::Unit,
             instrs: std::mem::take(&mut self.instrs),
             ntemps: self.temps,
+            multi: std::mem::take(&mut self.multi),
         }
     }
 
@@ -4258,6 +4270,7 @@ impl FnLower {
             ret,
             instrs: std::mem::take(&mut self.instrs),
             ntemps: self.temps,
+            multi: std::mem::take(&mut self.multi),
         })
     }
 
@@ -4304,6 +4317,7 @@ impl FnLower {
             ret: IrTy::Unit,
             instrs: std::mem::take(&mut self.instrs),
             ntemps: self.temps,
+            multi: std::mem::take(&mut self.multi),
         })
     }
 
@@ -4349,6 +4363,7 @@ impl FnLower {
             ret,
             instrs: std::mem::take(&mut self.instrs),
             ntemps: self.temps,
+            multi: std::mem::take(&mut self.multi),
         })
     }
 
@@ -4380,6 +4395,7 @@ impl FnLower {
             ret: IrTy::Unit,
             instrs: std::mem::take(&mut self.instrs),
             ntemps: self.temps,
+            multi: std::mem::take(&mut self.multi),
         })
     }
 
