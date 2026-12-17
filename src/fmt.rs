@@ -1447,10 +1447,13 @@ impl Formatter {
             return 0;
         }
         // `(` after a name or a closer: `f(x)`, `v[0](...)` — no space.
+        // v4.11: also after `fn` in a `fn(T) -> R` type (a
+        // function declaration always has a name between).
         if *ck == TokenKind::LParen {
             if matches!(
                 pk,
-                TokenKind::Ident(_)
+                TokenKind::KwFn
+                    | TokenKind::Ident(_)
                     | TokenKind::RParen
                     | TokenKind::RBracket
                     | TokenKind::RBrace

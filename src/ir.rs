@@ -203,6 +203,16 @@ pub enum IrTy {
         name: String,
         variants: Vec<Vec<IrTy>>,
     },
+    /// v4.11: a closure / function value `fn(P...) -> R` — a
+    /// single 64-bit slot holding a pointer to a heap environment
+    /// box `[code_ptr:8][drop_ptr:8][capture0:8]...`
+    /// (docs/design/V4.11.md §5). `code_ptr` is the generated
+    /// `__closure_<id>(env, params...)` (or a `__fnwrap_<name>`
+    /// wrapper for a bare function coerced to this type);
+    /// `drop_ptr` drops the move captures and frees the box.
+    /// `Move`, never `Send`/`Sync` (v4.11), dropped via
+    /// `DropKind::Closure`.
+    Fn(Vec<IrTy>, Box<IrTy>),
 }
 
 /// v4.8 (docs/design/V4.8.md §1/§6): the four builtin 128-bit
@@ -345,6 +355,15 @@ impl fmt::Display for IrTy {
                 write!(f, "({})", parts.join(", "))
             }
             IrTy::Enum { name, .. } => write!(f, "{name}"),
+            IrTy::Fn(params, ret) => {
+                let parts: Vec<String> =
+                    params.iter().map(|p| format!("{p}")).collect();
+                if **ret == IrTy::Unit {
+                    write!(f, "fn({})", parts.join(", "))
+                } else {
+                    write!(f, "fn({}) -> {ret}", parts.join(", "))
+                }
+            }
         }
     }
 }
@@ -555,6 +574,11 @@ pub enum DropKind {
     /// implemented by the emitters, which know the vtable layout).
     /// Null-safe, like the other handle drops.
     Dyn,
+    /// v4.11: a closure environment box: call the drop function
+    /// in slot 1 with the box pointer (it drops the move
+    /// captures and frees the box — docs/design/V4.11.md §5).
+    /// Null-safe, like the other handle drops.
+    Closure,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -959,6 +983,7 @@ impl fmt::Display for IrInstr {
                     DropKind::Receiver => "Receiver",
                     DropKind::NetSocket => "NetSocket",
                     DropKind::Dyn => "dyn",
+                    DropKind::Closure => "closure",
                 };
                 write!(f, "drop[{k}] t{src}")
             }
@@ -1335,6 +1360,13 @@ pub fn lower_with_opts(
         .map(|a| (a.name.clone(), a.clone()))
         .collect();
     builder.impl_trait_concrete = prog.impl_trait_concrete.clone();
+    // v4.11: the type checker's closure records travel with
+    // the program (`Program::closures`).
+    builder.closures = prog
+        .closures
+        .iter()
+        .map(|c| (c.id, c.clone()))
+        .collect();
     // Function signatures first (needed for calls). Generic
     // functions get no signature here: each call site instantiates
     // one concrete copy (see `lower_generic_call`).
@@ -1478,12 +1510,54 @@ pub fn lower_with_opts(
         }
     }
     // Drain the monomorphized copies queued while lowering (a mono
-    // function's body may queue more of them).
-    while let Some((_, f)) = builder.mono_queue.pop() {
-        let ir_fn = builder.lower_fn(&f).map_err(|m| {
-            IrError::new(m, builder.cur_line, builder.cur_col)
-        })?;
-        fns.push(ir_fn);
+    // function's body may queue more of them). v4.11: closure
+    // bodies/wrappers queue here too, interleaved — a closure
+    // body may call generic functions (queueing mono copies)
+    // and a mono body may contain closure literals.
+    loop {
+        if let Some((_, f)) = builder.mono_queue.pop() {
+            let ir_fn = builder.lower_fn(&f).map_err(|m| {
+                IrError::new(m, builder.cur_line, builder.cur_col)
+            })?;
+            fns.push(ir_fn);
+            continue;
+        }
+        if let Some(synth) = builder.synth_queue.pop() {
+            match synth {
+                SynthFn::Closure(info) => {
+                    let body = builder.synth_closure(&info).map_err(|m| {
+                        IrError::new(m, builder.cur_line, builder.cur_col)
+                    })?;
+                    fns.push(body);
+                    let drop_fn =
+                        builder.synth_closure_drop(&info).map_err(|m| {
+                            IrError::new(
+                                m,
+                                builder.cur_line,
+                                builder.cur_col,
+                            )
+                        })?;
+                    fns.push(drop_fn);
+                }
+                SynthFn::FnWrap(fname) => {
+                    let wrap = builder.synth_fnwrap(&fname).map_err(|m| {
+                        IrError::new(m, builder.cur_line, builder.cur_col)
+                    })?;
+                    fns.push(wrap);
+                    let drop_fn =
+                        builder.synth_fnwrap_drop(&fname).map_err(|m| {
+                            IrError::new(
+                                m,
+                                builder.cur_line,
+                                builder.cur_col,
+                            )
+                        })?;
+                    fns.push(drop_fn);
+                }
+            }
+            continue;
+        }
+        break;
     }
     // v4.0: synthesize the trampolines for the `async fn`s that
     // were actually called, the `std::future::sleep` body if it
@@ -1616,6 +1690,10 @@ fn check_enum_payload(ty: &IrTy, enum_name: &str) -> Result<(), String> {
         | IrTy::Result(_, _)
         | IrTy::Ptr(_)
         | IrTy::Enum { .. }
+        // v4.11: a closure value is one slot and drops via its
+        // environment drop function.
+        | IrTy::Fn(_, _)
+        | IrTy::Dyn(_)
         | IrTy::Unit => Ok(()),
         // `std::net` (docs/design/NET.md §1.6): `recv_from` returns
         // `Result<(Vec<u8>, String), String>`, so a tuple may
@@ -1665,6 +1743,18 @@ fn check_enum_payload(ty: &IrTy, enum_name: &str) -> Result<(), String> {
 fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
     match t {
         Type::Unit => Ok(IrTy::Unit),
+        // v4.11: `fn(P...) -> R` — the closure/function value
+        // type (one slot: the environment pointer). Parameter
+        // and return types are single-slot by the type checker's
+        // rule; resolution just recurses.
+        Type::Fn { params, ret } => {
+            let mut ps = Vec::with_capacity(params.len());
+            for p in params {
+                ps.push(resolve_ty(p, tables)?);
+            }
+            let r = resolve_ty(ret, tables)?;
+            Ok(IrTy::Fn(ps, Box::new(r)))
+        }
         Type::Named(name, args) => match name.as_str() {
             "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize"
             | "usize" => Ok(IrTy::Int),
@@ -1696,7 +1786,13 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                 }
                 let inner = resolve_ty(&args[0], tables)?;
                 match inner {
-                    IrTy::Int | IrTy::Bool => Ok(IrTy::Box(Box::new(inner))),
+                    // v4.11: `Box<fn(...) -> ...>` — one slot,
+                    // like `Box<i32>` (dropping the box leaks
+                    // the closure environment, the same rule
+                    // as any heap payload in a `Box`).
+                    IrTy::Int | IrTy::Bool | IrTy::Fn(_, _) => {
+                        Ok(IrTy::Box(Box::new(inner)))
+                    }
                     _ => err(format!(
                         "type `Box<{inner}>` is {NOT_SUPPORTED} (Phase 5a supports `Box<i32>` and `Box<bool>` only)"
                     )),
@@ -1716,11 +1812,36 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                 }
                 let inner = resolve_ty(&args[0], tables)?;
                 match inner {
-                    IrTy::Int | IrTy::Bool | IrTy::String | IrTy::Float => {
+                    // v4.11: `Vec<fn(...) -> ...>` — closure
+                    // values are one slot each; dropping the
+                    // Vec drops every environment
+                    // (`emit_drop_value`).
+                    IrTy::Int | IrTy::Bool | IrTy::String | IrTy::Float
+                    | IrTy::Fn(_, _) => {
+                        Ok(IrTy::Vec(Box::new(inner)))
+                    }
+                    // v4.11: `Vec<(String, V)>` (the `entries()`
+                    // result) — a tuple element is stored as one
+                    // heap box per element (`EnumNewMulti` layout
+                    // `[tag][field0][field1]...`), so the Vec
+                    // itself keeps the single-slot element layout.
+                    // Tuple fields must each fit one slot.
+                    IrTy::Tuple(ref elems)
+                        if elems.len() >= 2
+                            && elems.iter().all(|e| {
+                                matches!(
+                                    e,
+                                    IrTy::Int
+                                        | IrTy::Bool
+                                        | IrTy::String
+                                        | IrTy::Float
+                                )
+                            }) =>
+                    {
                         Ok(IrTy::Vec(Box::new(inner)))
                     }
                     _ => err(format!(
-                        "type `Vec<{inner}>` is {NOT_SUPPORTED} (Phase 7 supports `Vec<i32>`, `Vec<bool>` and `Vec<String>` only; v1.1 adds `Vec<f64>` / `Vec<f32>`)"
+                        "type `Vec<{inner}>` is {NOT_SUPPORTED} (Phase 7 supports `Vec<i32>`, `Vec<bool>` and `Vec<String>` only; v1.1 adds `Vec<f64>` / `Vec<f32>`; v4.11 adds `Vec<(String, V)>` tuple elements with single-slot fields)"
                     )),
                 }
             }
@@ -1744,7 +1865,10 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                 }
                 let value = resolve_ty(&args[1], tables)?;
                 match value {
-                    IrTy::Int | IrTy::Bool | IrTy::String | IrTy::Float => {
+                    // v4.11: closure values may be map values
+                    // (the internal `vals` Vec drops them).
+                    IrTy::Int | IrTy::Bool | IrTy::String | IrTy::Float
+                    | IrTy::Fn(_, _) => {
                         Ok(IrTy::Map(Box::new(value)))
                     }
                     _ => err(format!(
@@ -2065,6 +2189,33 @@ fn resolve_ty(t: &Type, tables: &mut TypeTables) -> Result<IrTy, String> {
                     {
                         resolve_ty(&args[0], tables)?
                     }
+                    // v4.11: `&Vec<(String, V)>` — the entries
+                    // vector behind a reference (no slice form:
+                    // slices of tuples stay unsupported).
+                    Type::Tuple(_) => {
+                        let resolved = resolve_ty(&args[0], tables)?;
+                        match &resolved {
+                            IrTy::Tuple(elems)
+                                if elems.len() >= 2
+                                    && elems.iter().all(|e| {
+                                        matches!(
+                                            e,
+                                            IrTy::Int
+                                                | IrTy::Bool
+                                                | IrTy::String
+                                                | IrTy::Float
+                                        )
+                                    }) =>
+                            {
+                                resolved
+                            }
+                            _ => {
+                                return err(format!(
+                                    "borrowing a `Vec<T>` as `&Vec<T>` (or `&mut Vec<T>`) is not supported in Phase 5b; borrow it as a slice (`&[T]`) instead"
+                                ))
+                            }
+                        }
+                    }
                     _ => {
                         return err(format!(
                             "borrowing a `Vec<T>` as `&Vec<T>` (or `&mut Vec<T>`) is not supported in Phase 5b; borrow it as a slice (`&[T]`) instead"
@@ -2337,6 +2488,11 @@ fn ir_ty_to_ast(ty: &IrTy) -> Type {
             Type::Tuple(elems.iter().map(ir_ty_to_ast).collect())
         }
         IrTy::Enum { name, .. } => Type::Named(name.clone(), vec![]),
+        // v4.11: closure/function value type round-trips.
+        IrTy::Fn(params, ret) => Type::Fn {
+            params: params.iter().map(ir_ty_to_ast).collect(),
+            ret: Box::new(ir_ty_to_ast(ret)),
+        },
     }
 }
 
@@ -2381,6 +2537,24 @@ fn unify_generic_arg(
         (Type::Slice(p), Type::Slice(a)) => Some(vec![(p, a)]),
         (Type::Tuple(pe), Type::Tuple(ae)) if pe.len() == ae.len() => {
             Some(pe.iter().zip(ae.iter()).collect())
+        }
+        // v4.11: `fn(P...) -> R` unifies component-wise, so a
+        // generic function can take a closure parameter whose
+        // signature mentions the type parameters.
+        (
+            Type::Fn {
+                params: pp,
+                ret: pr,
+            },
+            Type::Fn {
+                params: ap,
+                ret: ar,
+            },
+        ) if pp.len() == ap.len() => {
+            let mut pairs: Vec<(&Type, &Type)> =
+                pp.iter().zip(ap.iter()).collect();
+            pairs.push((pr, ar));
+            Some(pairs)
         }
         _ => None,
     };
@@ -2440,6 +2614,14 @@ fn subst_ast_ty(ty: &Type, subst: &HashMap<String, Type>) -> Type {
         // and is substituted by the first arm, via a `subst` entry
         // keyed `"T::Item"` — see `lower_generic_call`).
         Type::Dyn(_) | Type::ImplTrait(_) => ty.clone(),
+        // v4.11: closure/function value type.
+        Type::Fn { params, ret } => Type::Fn {
+            params: params
+                .iter()
+                .map(|p| subst_ast_ty(p, subst))
+                .collect(),
+            ret: Box::new(subst_ast_ty(ret, subst)),
+        },
     }
 }
 
@@ -2587,6 +2769,26 @@ fn subst_in_expr(e: &mut Expr, subst: &HashMap<String, Type>) {
         }
         Expr::Try(expr) => subst_in_expr(expr, subst),
         Expr::Await(expr) => subst_in_expr(expr, subst),
+        // v4.11: a closure literal inside a generic function.
+        // Its signature cannot mention the type parameters
+        // (type checker), but `let` annotations / casts inside
+        // the body substitute like anywhere else.
+        Expr::Closure {
+            params,
+            ret,
+            body,
+            ..
+        } => {
+            for p in params.iter_mut() {
+                if let Some(t) = &mut p.ty {
+                    *t = subst_ast_ty(t, subst);
+                }
+            }
+            if let Some(t) = ret {
+                *t = subst_ast_ty(t, subst);
+            }
+            subst_in_expr(body, subst);
+        }
         Expr::Range { start, end, .. } => {
             subst_in_expr(start, subst);
             subst_in_expr(end, subst);
@@ -2666,6 +2868,31 @@ enum FieldLoc {
     Ptr { ptr: Temp, off: i64 },
 }
 
+/// v4.11: a callable argument after lowering (iterator
+/// adapters, `sort_by`): a bare function called directly, or
+/// a closure environment called through its code pointer.
+/// `owned` marks an environment the adapter created (closure
+/// literal / call result) and must drop after the loop.
+enum Callable {
+    Bare(String),
+    Env {
+        env: Temp,
+        code: Temp,
+        owned: bool,
+    },
+}
+
+/// v4.11: a synthesized function queued while lowering user
+/// code (a closure body + its drop function, or a bare
+/// function wrapper + its drop function). Drained by
+/// `lower_with_opts` interleaved with the monomorphization
+/// queue: a closure body may call generic functions, and a
+/// monomorphized body may contain closure literals.
+enum SynthFn {
+    Closure(ClosureInfo),
+    FnWrap(String),
+}
+
 struct FnLower {
     sigs: HashMap<String, FnSig>,
     /// B0a: user-defined types (structs, generic structs, enums)
@@ -2719,6 +2946,15 @@ struct FnLower {
     /// (a program that never sleeps must carry no sleep call, so
     /// the macOS ARM64 emitter keeps accepting it).
     used_future_sleep: bool,
+    /// v4.11: the type checker's closure records by id
+    /// (`Program::closures`), consulted when a closure literal
+    /// is lowered.
+    closures: HashMap<usize, ClosureInfo>,
+    /// v4.11: synthesized closure/wrapper functions queued
+    /// while lowering, drained by `lower_with_opts`.
+    synth_queue: Vec<SynthFn>,
+    /// v4.11: synthesized names already queued.
+    synth_seen: HashSet<String>,
     // Per-function state, reset by lower_fn.
     temps: u32,
     labels: u32,
@@ -2778,6 +3014,9 @@ impl FnLower {
             dyn_vtables: Vec::new(),
             called_async: HashSet::new(),
             used_future_sleep: false,
+            closures: HashMap::new(),
+            synth_queue: Vec::new(),
+            synth_seen: HashSet::new(),
             temps: 0,
             labels: 0,
             instrs: Vec::new(),
@@ -3036,7 +3275,10 @@ impl FnLower {
             | IrTy::TcpListener | IrTy::TcpStream | IrTy::UdpSocket
             // v4.0: a live `dyn Trait` local must be dropped at
             // scope end (vtable drop + free the box).
-            | IrTy::Dyn(_) => true,
+            | IrTy::Dyn(_)
+            // v4.11: a live closure local must be dropped at
+            // scope end (environment drop function).
+            | IrTy::Fn(_, _) => true,
             IrTy::Struct { fields, .. } => fields.iter().any(Self::is_heap_ty),
             IrTy::Tuple(elems) => elems.iter().any(Self::is_heap_ty),
             IrTy::Array(elem, _) => Self::is_heap_ty(elem),
@@ -3060,6 +3302,8 @@ impl FnLower {
             IrTy::Enum { .. } => DropKind::Enum,
             // v4.0: a trait object drops via its vtable.
             IrTy::Dyn(_) => DropKind::Dyn,
+            // v4.11: a closure drops via its environment.
+            IrTy::Fn(_, _) => DropKind::Closure,
             _ => unreachable!("drop_kind called on a non-heap type"),
         }
     }
@@ -3156,6 +3400,22 @@ impl FnLower {
             // itself is never freed — see `IrTy::Mutex`). The
             // `Drop` emitter calls `ferra_mutex_unlock`, which
             // stores 0 to the lock word.
+            // v4.11: `Vec<(String, V)>` — drop every boxed
+            // tuple element (its heap fields, then the box),
+            // then the Vec header.
+            IrTy::Vec(inner)
+                if matches!(inner.as_ref(), IrTy::Tuple(_)) =>
+            {
+                let fields = match inner.as_ref() {
+                    IrTy::Tuple(f) => f.clone(),
+                    _ => unreachable!(),
+                };
+                self.drop_vec_tuple_elems(src, &fields, None);
+                self.emit(IrInstr::Drop {
+                    src,
+                    kind: DropKind::Vec,
+                });
+            }
             IrTy::Guard(_) => {
                 self.emit(IrInstr::Drop {
                     src,
@@ -3188,6 +3448,26 @@ impl FnLower {
                 self.emit(IrInstr::Drop {
                     src,
                     kind: DropKind::NetSocket,
+                });
+            }
+            // v4.11: dropping a closure calls the drop
+            // function in the environment's slot 1 with the
+            // environment pointer (it drops the move captures
+            // and frees the box). The emitter implements
+            // `DropKind::Closure` (null-safe).
+            IrTy::Fn(_, _) => {
+                self.emit(IrInstr::Drop {
+                    src,
+                    kind: DropKind::Closure,
+                });
+            }
+            // v4.11: `Vec<fn(...) -> ...>` — drop every
+            // element environment, then the Vec header.
+            IrTy::Vec(inner) if matches!(inner.as_ref(), IrTy::Fn(_, _)) => {
+                self.drop_vec_closure_elems(src);
+                self.emit(IrInstr::Drop {
+                    src,
+                    kind: DropKind::Vec,
                 });
             }
             // v4.0: dropping a trait object calls the drop
@@ -3549,7 +3829,16 @@ impl FnLower {
                 }
             }
         }
-        let tail = self.lower_block_stmts(&f.body, UseCtx::Move)?;
+        // v4.11: the return type is the expected type while
+        // lowering the body, so a tail bare function name
+        // coerces to a `fn` return type (and a tail closure
+        // literal is checked against it). `let` initializers
+        // reset the expected type to their annotation, so this
+        // only reaches tail positions.
+        let ret_expected = sig.ret.clone();
+        let tail = self.with_expected(Some(ret_expected), |s| {
+            s.lower_block_stmts(&f.body, UseCtx::Move)
+        })?;
         match tail {
             Some((t, ty)) => {
                 // B0c (G-29): a `&Vec<T>` tail value coerces to a
@@ -3743,6 +4032,549 @@ impl FnLower {
     /// owned, so `lower_fn`'s return path drops it. The function
     /// is synthesized by lowering a synthetic `FnItem` with an
     /// empty body, so the drop logic is exactly the normal one.
+    // ---------- v4.11: closures ----------
+    //
+    // A closure value is one slot: a pointer to a heap
+    // environment box `[code_ptr:8][drop_ptr:8][capture0:8]...`
+    // (docs/design/V4.11.md §5). `code_ptr` is the generated
+    // `__closure_<id>(env, params...)`; `drop_ptr` is
+    // `__closure_<id>_drop(env)`, which drops the move captures
+    // and frees the box. A bare function coerced to a `fn` type
+    // gets a `__fnwrap_<name>` wrapper (ignores the env) and a
+    // `__fnwrap_<name>_drop` that frees the empty box. Calls
+    // load `code_ptr` and use the existing `DynCall` with the
+    // env as the hidden first argument; drops use
+    // `DropKind::Closure` (`ferra_closure_drop`).
+
+    /// Queue a closure's synthesized functions for lowering
+    /// (once per closure id).
+    fn queue_closure(&mut self, info: &ClosureInfo) {
+        let name = format!("__closure_{}", info.id);
+        if self.synth_seen.insert(name) {
+            self.synth_queue
+                .push(SynthFn::Closure(info.clone()));
+        }
+    }
+
+    /// Queue a bare-function wrapper's synthesized functions
+    /// (once per function name).
+    fn queue_fnwrap(&mut self, fname: &str) {
+        let name = format!("__fnwrap_{fname}");
+        if self.synth_seen.insert(name) {
+            self.synth_queue
+                .push(SynthFn::FnWrap(fname.to_string()));
+        }
+    }
+
+    /// Allocate an environment box of `slots` slots, store the
+    /// code/drop function addresses in slots 0/1, and return
+    /// the box temp. The caller stores captures from slot 2.
+    fn build_env_box(
+        &mut self,
+        code_name: &str,
+        drop_name: &str,
+        slots: usize,
+    ) -> Temp {
+        let size = self.const_val((slots * 8) as i64);
+        let env = self.call_runtime("ferra_alloc", vec![size]);
+        let code = self.fresh_temp();
+        self.emit(IrInstr::FnAddr {
+            dest: code,
+            name: code_name.to_string(),
+        });
+        self.emit(IrInstr::StoreOff {
+            base: env,
+            offset: 0,
+            src: code,
+        });
+        let drop = self.fresh_temp();
+        self.emit(IrInstr::FnAddr {
+            dest: drop,
+            name: drop_name.to_string(),
+        });
+        self.emit(IrInstr::StoreOff {
+            base: env,
+            offset: 8,
+            src: drop,
+        });
+        env
+    }
+
+    /// Lower a closure literal: build its environment box,
+    /// moving (or copying, for `Copy` types) each capture into
+    /// it, and queue the synthesized body/drop functions. The
+    /// signature and capture list come from the type checker's
+    /// record (`Program::closures`); a missing record means the
+    /// program reached codegen without type checking.
+    fn lower_closure_literal(
+        &mut self,
+        id: usize,
+        line: usize,
+    ) -> Result<(Temp, IrTy), String> {
+        let info = self.closures.get(&id).cloned().ok_or_else(|| {
+            format!(
+                "internal error: closure at line {line} has no type-checker record (id {id}); closures must be type-checked before codegen"
+            )
+        })?;
+        self.queue_closure(&info);
+        let env = self.build_env_box(
+            &format!("__closure_{id}"),
+            &format!("__closure_{id}_drop"),
+            2 + info.captures.len(),
+        );
+        for (i, (cname, _)) in info.captures.iter().enumerate() {
+            // A capture use is a `Move` use: a heap capture
+            // moves into the environment (its scope-end drop
+            // is skipped), a `Copy` capture is copied.
+            let (t, _ty) = self.lower_expr_ctx(
+                &Expr::Ident(cname.clone()),
+                UseCtx::Move,
+            )?;
+            self.emit(IrInstr::StoreOff {
+                base: env,
+                offset: (16 + 8 * i) as i64,
+                src: t,
+            });
+        }
+        let mut params = Vec::with_capacity(info.params.len());
+        for (_, pty, _) in &info.params {
+            params.push(resolve_ty(pty, &mut self.tables)?);
+        }
+        let ret = resolve_ty(&info.ret, &mut self.tables)?;
+        Ok((env, IrTy::Fn(params, Box::new(ret))))
+    }
+
+    /// Lower a bare function name coerced to a `fn` type: an
+    /// empty environment box whose code pointer is the
+    /// `__fnwrap_<name>` wrapper. The caller has checked the
+    /// name is a function (not a local variable).
+    fn lower_fn_coercion(
+        &mut self,
+        fname: &str,
+    ) -> Result<(Temp, IrTy), String> {
+        if self.async_fns.contains_key(fname) {
+            return err(format!(
+                "`{fname}` is an `async fn` and cannot be used as a function value"
+            ));
+        }
+        let sig = self.sigs.get(fname).cloned().ok_or_else(|| {
+            format!(
+                "internal error: function `{fname}` used as a value has no signature"
+            )
+        })?;
+        self.queue_fnwrap(fname);
+        let env = self.build_env_box(
+            &format!("__fnwrap_{fname}"),
+            &format!("__fnwrap_{fname}_drop"),
+            2,
+        );
+        let params: Vec<IrTy> =
+            sig.params.iter().map(|(_, t)| t.clone()).collect();
+        Ok((env, IrTy::Fn(params, Box::new(sig.ret))))
+    }
+
+    /// Synthesize `__closure_<id>(env, params...) -> ret`: load
+    /// each capture out of the environment into a non-owning
+    /// temp (the environment owns it; the body only reads it),
+    /// then lower the body like a function body. Heap
+    /// parameters are owned and dropped on return, exactly
+    /// like a named function's.
+    fn synth_closure(
+        &mut self,
+        info: &ClosureInfo,
+    ) -> Result<IrFn, String> {
+        let name = format!("__closure_{}", info.id);
+        let mut params: Vec<(String, IrTy)> =
+            vec![("__closure_env".to_string(), IrTy::Int)];
+        for (pname, pty, _) in &info.params {
+            params.push((
+                pname.clone(),
+                resolve_ty(pty, &mut self.tables)?,
+            ));
+        }
+        let ret = resolve_ty(&info.ret, &mut self.tables)?;
+        self.cur_line = info.line;
+        self.cur_col = 1;
+        self.synth_begin(ret.clone());
+        let mut param_temps = Vec::new();
+        for (pname, pty) in &params {
+            let t = self.fresh_temp();
+            param_temps.push(t);
+            let owned = Self::is_heap_ty(pty);
+            self.declare_var(pname.clone(), t, pty.clone(), owned);
+        }
+        let env = param_temps[0];
+        for (i, (cname, cty)) in info.captures.iter().enumerate() {
+            let ty = resolve_ty(cty, &mut self.tables)?;
+            let t = self.fresh_temp();
+            self.emit(IrInstr::LoadOff {
+                dest: t,
+                base: env,
+                offset: (16 + 8 * i) as i64,
+            });
+            // Non-owning: the environment drops the capture
+            // when the closure value itself drops.
+            self.declare_var(cname.clone(), t, ty, false);
+        }
+        let tail = match &info.body {
+            Expr::Block(stmts) => {
+                let ret2 = ret.clone();
+                self.with_expected(Some(ret2), |s| {
+                    s.lower_block_stmts(stmts, UseCtx::Move)
+                })?
+            }
+            body => {
+                let ret2 = ret.clone();
+                let v = self.with_expected(Some(ret2), |s| {
+                    s.lower_expr_ctx(body, UseCtx::Move)
+                })?;
+                Some(v)
+            }
+        };
+        match tail {
+            Some((t, ty)) => {
+                let (t, ty) = self.maybe_coerce_to_dyn(t, ty, &ret)?;
+                self.drop_scopes_above(0, Some(t));
+                self.emit_return(Some((t, ty)));
+            }
+            None => {
+                self.drop_scopes_above(0, None);
+                if ret == IrTy::Unit {
+                    self.emit(IrInstr::Return { src: None });
+                } else {
+                    // Every path returns (type checker); a
+                    // defensive zero, like `lower_fn`.
+                    let t = self.fresh_temp();
+                    self.emit(IrInstr::Const { dest: t, val: 0 });
+                    self.emit(IrInstr::Return { src: Some(t) });
+                }
+            }
+        }
+        Ok(IrFn {
+            name,
+            params,
+            param_temps,
+            ret_ptr_temp: None,
+            ret,
+            instrs: std::mem::take(&mut self.instrs),
+            ntemps: self.temps,
+        })
+    }
+
+    /// Synthesize `__closure_<id>_drop(env)`: drop each move
+    /// capture in place, then free the box. `Copy` captures
+    /// need no drop. Called through `ferra_closure_drop`,
+    /// which tail-calls the drop pointer in slot 1.
+    fn synth_closure_drop(
+        &mut self,
+        info: &ClosureInfo,
+    ) -> Result<IrFn, String> {
+        let name = format!("__closure_{}_drop", info.id);
+        self.synth_begin(IrTy::Unit);
+        let env = self.fresh_temp();
+        self.declare_var(
+            "__closure_env".to_string(),
+            env,
+            IrTy::Int,
+            false,
+        );
+        for (i, (_, cty)) in info.captures.iter().enumerate() {
+            let ty = resolve_ty(cty, &mut self.tables)?;
+            if Self::is_heap_ty(&ty) {
+                let t = self.fresh_temp();
+                self.emit(IrInstr::LoadOff {
+                    dest: t,
+                    base: env,
+                    offset: (16 + 8 * i) as i64,
+                });
+                self.emit_drop_value(t, &ty);
+            }
+        }
+        self.emit(IrInstr::Call {
+            dest: None,
+            name: "ferra_free".to_string(),
+            args: vec![env],
+        });
+        self.emit(IrInstr::Return { src: None });
+        Ok(IrFn {
+            name,
+            params: vec![("__closure_env".to_string(), IrTy::Int)],
+            param_temps: vec![env],
+            ret_ptr_temp: None,
+            ret: IrTy::Unit,
+            instrs: std::mem::take(&mut self.instrs),
+            ntemps: self.temps,
+        })
+    }
+
+    /// Synthesize `__fnwrap_<name>(env, params...) -> ret`:
+    /// ignore the environment and call the named function.
+    fn synth_fnwrap(&mut self, fname: &str) -> Result<IrFn, String> {
+        let sig = self.sigs.get(fname).cloned().ok_or_else(|| {
+            format!("internal error: missing signature for `{fname}`")
+        })?;
+        let mut params: Vec<(String, IrTy)> =
+            vec![("__closure_env".to_string(), IrTy::Int)];
+        params.extend(sig.params.iter().cloned());
+        let ret = sig.ret.clone();
+        self.synth_begin(ret.clone());
+        let mut param_temps = Vec::new();
+        for (pname, pty) in &params {
+            let t = self.fresh_temp();
+            param_temps.push(t);
+            self.declare_var(pname.clone(), t, pty.clone(), false);
+        }
+        let args: Vec<Temp> = param_temps[1..].to_vec();
+        if ret == IrTy::Unit {
+            self.emit(IrInstr::Call {
+                dest: None,
+                name: fname.to_string(),
+                args,
+            });
+            self.emit(IrInstr::Return { src: None });
+        } else {
+            let dest = self.fresh_temp();
+            self.emit(IrInstr::Call {
+                dest: Some(dest),
+                name: fname.to_string(),
+                args,
+            });
+            self.emit(IrInstr::Return { src: Some(dest) });
+        }
+        Ok(IrFn {
+            name: format!("__fnwrap_{fname}"),
+            params,
+            param_temps,
+            ret_ptr_temp: None,
+            ret,
+            instrs: std::mem::take(&mut self.instrs),
+            ntemps: self.temps,
+        })
+    }
+
+    /// Synthesize `__fnwrap_<name>_drop(env)`: free the empty
+    /// environment box.
+    fn synth_fnwrap_drop(
+        &mut self,
+        fname: &str,
+    ) -> Result<IrFn, String> {
+        self.synth_begin(IrTy::Unit);
+        let env = self.fresh_temp();
+        self.declare_var(
+            "__closure_env".to_string(),
+            env,
+            IrTy::Int,
+            false,
+        );
+        self.emit(IrInstr::Call {
+            dest: None,
+            name: "ferra_free".to_string(),
+            args: vec![env],
+        });
+        self.emit(IrInstr::Return { src: None });
+        Ok(IrFn {
+            name: format!("__fnwrap_{fname}_drop"),
+            params: vec![("__closure_env".to_string(), IrTy::Int)],
+            param_temps: vec![env],
+            ret_ptr_temp: None,
+            ret: IrTy::Unit,
+            instrs: std::mem::take(&mut self.instrs),
+            ntemps: self.temps,
+        })
+    }
+
+    /// Lower the callable argument of an iterator adapter /
+    /// `sort_by` (v4.11): a bare function name (direct call,
+    /// the pre-closure form), a closure literal (a fresh
+    /// environment the caller drops after the loop), or any
+    /// other `fn`-typed expression (borrowed — a closure
+    /// variable is not moved or dropped by the adapter).
+    /// Returns the callable and its return type.
+    fn lower_callable(
+        &mut self,
+        e: &Expr,
+        ctx_name: &str,
+    ) -> Result<(Callable, IrTy), String> {
+        if let Expr::Ident(name) = e {
+            if self.lookup_var(name).is_none()
+                && self.sigs.contains_key(name)
+            {
+                let ret = self.sigs[name].ret.clone();
+                return Ok((Callable::Bare(name.clone()), ret));
+            }
+        }
+        let owned = matches!(e, Expr::Closure { .. } | Expr::Call { .. });
+        let (env, ty) = if owned {
+            self.lower_expr_ctx(e, UseCtx::Move)?
+        } else {
+            self.lower_expr(e)?
+        };
+        match ty {
+            IrTy::Fn(_, ret) => {
+                let code = self.fresh_temp();
+                self.emit(IrInstr::LoadOff {
+                    dest: code,
+                    base: env,
+                    offset: 0,
+                });
+                Ok((
+                    Callable::Env { env, code, owned },
+                    *ret,
+                ))
+            }
+            _ => err(format!(
+                "`{ctx_name}()` expects a function or closure, found `{ty}`"
+            )),
+        }
+    }
+
+    /// Emit one call through a `Callable` (adapter element,
+    /// sort comparison): a direct `Call` for a bare function,
+    /// a `DynCall` with the environment first for a closure.
+    fn emit_callable_call(
+        &mut self,
+        dest: Temp,
+        callable: &Callable,
+        args: Vec<Temp>,
+    ) {
+        match callable {
+            Callable::Bare(name) => {
+                self.emit(IrInstr::Call {
+                    dest: Some(dest),
+                    name: name.clone(),
+                    args,
+                });
+            }
+            Callable::Env { env, code, .. } => {
+                let mut all = vec![*env];
+                all.extend(args);
+                self.emit(IrInstr::DynCall {
+                    dest: Some(dest),
+                    fn_ptr: *code,
+                    args: all,
+                });
+            }
+        }
+    }
+
+    /// Drop a callable's environment when the adapter created
+    /// it (closure literal / call result); a borrowed closure
+    /// variable and a bare function own nothing here.
+    fn drop_callable(&mut self, callable: &Callable) {
+        if let Callable::Env {
+            env,
+            owned: true,
+            ..
+        } = callable
+        {
+            self.emit(IrInstr::Drop {
+                src: *env,
+                kind: DropKind::Closure,
+            });
+        }
+    }
+
+    /// v4.11: drop every element environment of a
+    /// `Vec<fn(...) -> ...>` (the header is freed by the
+    /// caller). Elements moved out by `pop` are already
+    /// removed from the length, so each live element drops
+    /// exactly once.
+    fn drop_vec_closure_elems(&mut self, vec: Temp) {
+        let n = self.fresh_temp();
+        self.emit(IrInstr::VecLen { dest: n, src: vec });
+        let one = self.const_val(1);
+        let i = self.const_val(0);
+        let top = self.fresh_label();
+        let done = self.fresh_label();
+        self.emit(IrInstr::Label(top));
+        let cond = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: cond,
+            op: IrBinOp::Lt,
+            lhs: i,
+            rhs: n,
+        });
+        self.emit(IrInstr::JumpIfNot { cond, label: done });
+        let elem = self.map_vec_elem(vec, i);
+        self.emit(IrInstr::Drop {
+            src: elem,
+            kind: DropKind::Closure,
+        });
+        let i_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: i_next,
+            op: IrBinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy { dest: i, src: i_next });
+        self.emit(IrInstr::Jump { label: top });
+        self.emit(IrInstr::Label(done));
+    }
+
+    /// Lower a call through a closure/function value
+    /// (`f(args)`, `s.f(args)`, `v[0](args)`, `(|x| x)(args)`):
+    /// load the code pointer from the environment and
+    /// `DynCall` with the env as the hidden first argument.
+    /// `owned_env` drops the environment after the call (a
+    /// closure literal / call-result callee); a closure
+    /// variable is only borrowed.
+    fn lower_fn_value_call(
+        &mut self,
+        env: Temp,
+        params: &[IrTy],
+        ret: &IrTy,
+        args: &[Expr],
+        owned_env: bool,
+    ) -> Result<(Temp, IrTy), String> {
+        if args.len() != params.len() {
+            return err(format!(
+                "closure takes {} argument(s), got {}",
+                params.len(),
+                args.len()
+            ));
+        }
+        let code = self.fresh_temp();
+        self.emit(IrInstr::LoadOff {
+            dest: code,
+            base: env,
+            offset: 0,
+        });
+        let mut call_args = vec![env];
+        for (arg, pty) in args.iter().zip(params.iter()) {
+            let (t, ty) = self.with_expected(Some(pty.clone()), |s| {
+                s.lower_expr_ctx(arg, UseCtx::Move)
+            })?;
+            let (t, ty) = self.maybe_coerce_to_dyn(t, ty, pty)?;
+            call_args.push(self.call_arg_temp(t, &ty));
+        }
+        let result = if *ret == IrTy::Unit {
+            self.emit(IrInstr::DynCall {
+                dest: None,
+                fn_ptr: code,
+                args: call_args,
+            });
+            let t = self.fresh_temp();
+            self.emit(IrInstr::Const { dest: t, val: 0 });
+            (t, IrTy::Unit)
+        } else {
+            let dest = self.fresh_temp();
+            self.emit(IrInstr::DynCall {
+                dest: Some(dest),
+                fn_ptr: code,
+                args: call_args,
+            });
+            (dest, ret.clone())
+        };
+        if owned_env {
+            self.emit(IrInstr::Drop {
+                src: env,
+                kind: DropKind::Closure,
+            });
+        }
+        Ok(result)
+    }
+
     fn synth_dyn_drop(&mut self, concrete: &Type) -> Result<IrFn, String> {
         let mangle = crate::ast::type_mangle(concrete);
         let name = format!("__dyn_drop_{mangle}");
@@ -4170,7 +5002,22 @@ impl FnLower {
             Stmt::Assign { target, op, value, .. } => {
                 match op {
                     AssignOp::Assign => {
-                        let (vt, vty) = self.lower_expr_ctx(value, UseCtx::Move)?;
+                        // v4.11: the target's type is the
+                        // expected type, so `f = some_fn;`
+                        // coerces the bare function name.
+                        let target_ty = match target.as_ref() {
+                            Expr::Ident(name) => {
+                                self.lookup_var(name).map(|s| s.ty)
+                            }
+                            Expr::Field { .. } => {
+                                self.base_ir_ty(target)?
+                            }
+                            _ => None,
+                        };
+                        let (vt, vty) = self
+                            .with_expected(target_ty, |s| {
+                                s.lower_expr_ctx(value, UseCtx::Move)
+                            })?;
                         // B0c (G-29): assigning a `&Vec<T>` value
                         // into a `&[T]` variable coerces it to a
                         // slice box first.
@@ -4224,13 +5071,15 @@ impl FnLower {
                                         "cannot apply `+=` to `String` and `{vty}` in codegen v0.1"
                                     ));
                                 }
-                                let dest = self.fresh_temp();
-                                self.emit(IrInstr::Call {
-                                    dest: Some(dest),
-                                    name: "ferra_str_concat".to_string(),
-                                    args: vec![tt, vt],
-                                });
-                                return self.lower_store(target, dest);
+                                let dest = self.call_runtime(
+                                    "ferra_str_append",
+                                    vec![tt, vt],
+                                );
+                                return self.write_back_moved(
+                                    target,
+                                    dest,
+                                    &IrTy::String,
+                                );
                             }
                         }
                         let (tt, tty) = self.lower_place_load(target)?;
@@ -4474,6 +5323,60 @@ impl FnLower {
         }
     }
 
+    /// v4.11: if `base` is a `Vec<(...)>` (or behind `&Vec`),
+    /// its boxed-tuple field types — decided from `base_ir_ty`
+    /// without lowering, so callers can special-case
+    /// `v[i].0` before the generic field path clones the tuple.
+    fn vec_tuple_fields(
+        &mut self,
+        base: &Expr,
+    ) -> Result<Option<Vec<IrTy>>, String> {
+        let Some(bt) = self.base_ir_ty(base)? else {
+            return Ok(None);
+        };
+        let bt = match bt {
+            IrTy::Ptr(inner) => *inner,
+            t => t,
+        };
+        Ok(match bt {
+            IrTy::Vec(elem) => Self::tuple_fields(&elem),
+            _ => None,
+        })
+    }
+
+    /// v4.11: lower `base[index]` where `base` is a
+    /// `Vec<(...)>`, returning the element's box temp and field
+    /// types; `None` (nothing lowered) for any other base.
+    fn lower_index_tuple_box(
+        &mut self,
+        base: &Expr,
+        index: &Expr,
+    ) -> Result<Option<(Temp, Vec<IrTy>)>, String> {
+        let Some(fields) = self.vec_tuple_fields(base)? else {
+            return Ok(None);
+        };
+        let (bt, bty) = self.lower_expr(base)?;
+        let vec = match &bty {
+            IrTy::Vec(_) => bt,
+            IrTy::Ptr(inner)
+                if matches!(inner.as_ref(), IrTy::Vec(_)) =>
+            {
+                self.load_vec_ptr(bt)
+            }
+            _ => return Ok(None),
+        };
+        let (it, _) = self.lower_expr(index)?;
+        let addr = self.fresh_temp();
+        self.emit(IrInstr::VecIndexAddr {
+            dest: addr,
+            base: vec,
+            index: it,
+        });
+        let boxed = self.fresh_temp();
+        self.emit(IrInstr::Load { dest: boxed, addr });
+        Ok(Some((boxed, fields)))
+    }
+
     /// B0a: lower a struct/tuple field access `base.name` in
     /// `ctx`. In a `Move` context with a heap field, the field
     /// moves out of its struct: the struct's other heap fields are
@@ -4487,6 +5390,46 @@ impl FnLower {
         name: &str,
         ctx: UseCtx,
     ) -> Result<(Temp, IrTy), String> {
+        // v4.11: `v[i].0` on a `Vec<(String, V)>` — load the
+        // field straight out of the element box (no tuple clone;
+        // a `String` field aliases the element on a read and is
+        // cloned on a move, like `Vec<String>` indexing).
+        if let Expr::Index { base: ib, index } = base {
+            if let Some((boxed, fields)) =
+                self.lower_index_tuple_box(ib, index)?
+            {
+                let idx: usize = name.parse().map_err(|_| {
+                    format!(
+                        "tuple field `{name}` is not a valid index; use `.0`, `.1`, ..."
+                    )
+                })?;
+                let fty = fields.get(idx).cloned().ok_or_else(|| {
+                    format!(
+                        "type `({})` has no field `{name}`",
+                        fields
+                            .iter()
+                            .map(|f| f.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })?;
+                let raw = self.fresh_temp();
+                self.emit(IrInstr::LoadOff {
+                    dest: raw,
+                    base: boxed,
+                    offset: (8 + idx * 8) as i64,
+                });
+                if ctx == UseCtx::Move && fty == IrTy::String {
+                    let cloned = self.fresh_temp();
+                    self.emit(IrInstr::StrFrom {
+                        dest: cloned,
+                        src: raw,
+                    });
+                    return Ok((cloned, fty));
+                }
+                return Ok((raw, fty));
+            }
+        }
         let (loc, fty, root, base_info) = self.field_loc(base, name)?;
         if ctx == UseCtx::Move && Self::is_heap_ty(&fty) {
             match loc {
@@ -4601,6 +5544,36 @@ impl FnLower {
             // value into a field makes the root variable an owner
             // (it may have been zero-initialised before).
             Expr::Field { base, name } => {
+                // v4.11: `v[i].0 = x` on a `Vec<(String, V)>` —
+                // store into the element box, dropping the old
+                // heap field first.
+                if let Expr::Index { base: ib, index } = base.as_ref() {
+                    if let Some((boxed, fields)) =
+                        self.lower_index_tuple_box(ib, index)?
+                    {
+                        let idx: usize = name.parse().map_err(|_| {
+                            format!("tuple field `{name}` is not a valid index; use `.0`, `.1`, ...")
+                        })?;
+                        let fty = fields.get(idx).cloned().ok_or_else(|| {
+                            format!("tuple has no field `{name}`")
+                        })?;
+                        if Self::is_heap_ty(&fty) {
+                            let old = self.fresh_temp();
+                            self.emit(IrInstr::LoadOff {
+                                dest: old,
+                                base: boxed,
+                                offset: (8 + idx * 8) as i64,
+                            });
+                            self.emit_drop_value(old, &fty);
+                        }
+                        self.emit(IrInstr::StoreOff {
+                            base: boxed,
+                            offset: (8 + idx * 8) as i64,
+                            src,
+                        });
+                        return Ok(());
+                    }
+                }
                 let (loc, fty, root, _) = self.field_loc(base, name)?;
                 self.drop_field_value(loc, &fty);
                 self.store_field_value(loc, src, &fty);
@@ -4629,20 +5602,32 @@ impl FnLower {
                     // Phase 5b: `v[i] = x` on a Vec (bounds-checked
                     // at runtime). Assigning through a slice is
                     // rejected by the type checker (`&[T]` is shared).
-                    IrTy::Vec(_) => {
+                    IrTy::Vec(elem) => {
                         let addr = self.fresh_temp();
                         self.emit(IrInstr::VecIndexAddr {
                             dest: addr,
                             base: bt,
                             index: it,
                         });
-                        self.emit(IrInstr::Store { addr, src });
+                        // v4.11: `v[i] = (k, v)` — drop the old
+                        // boxed tuple, box the new one.
+                        if let Some(fields) = Self::tuple_fields(&elem)
+                        {
+                            let old = self.fresh_temp();
+                            self.emit(IrInstr::Load { dest: old, addr });
+                            self.drop_boxed_tuple(old, &fields);
+                            let boxed = self.box_tuple_value(src, &fields);
+                            self.emit(IrInstr::Store { addr, src: boxed });
+                        } else {
+                            self.emit(IrInstr::Store { addr, src });
+                        }
                         Ok(())
                     }
                     // B0c (G-29): `self[i] = x` through a
                     // `&mut Vec<T>` receiver — load the Vec first.
                     IrTy::Ptr(inner) => match inner.as_ref() {
-                        IrTy::Vec(_) => {
+                        IrTy::Vec(elem) => {
+                            let elem = (**elem).clone();
                             let vec = self.load_vec_ptr(bt);
                             let addr = self.fresh_temp();
                             self.emit(IrInstr::VecIndexAddr {
@@ -4650,7 +5635,20 @@ impl FnLower {
                                 base: vec,
                                 index: it,
                             });
-                            self.emit(IrInstr::Store { addr, src });
+                            if let Some(fields) = Self::tuple_fields(&elem)
+                            {
+                                let old = self.fresh_temp();
+                                self.emit(IrInstr::Load { dest: old, addr });
+                                self.drop_boxed_tuple(old, &fields);
+                                let boxed =
+                                    self.box_tuple_value(src, &fields);
+                                self.emit(IrInstr::Store {
+                                    addr,
+                                    src: boxed,
+                                });
+                            } else {
+                                self.emit(IrInstr::Store { addr, src });
+                            }
                             Ok(())
                         }
                         _ => err(format!(
@@ -4741,6 +5739,16 @@ impl FnLower {
                         });
                         let dest = self.fresh_temp();
                         self.emit(IrInstr::Load { dest, addr });
+                        // v4.11: boxed tuple element — unbox a
+                        // clone, so the read owns its `String`
+                        // fields (the element keeps its own).
+                        if let Some(fields) = Self::tuple_fields(&elem)
+                        {
+                            let base = self.unbox_tuple_value(
+                                dest, &fields, true,
+                            );
+                            return Ok((base, *elem));
+                        }
                         Ok((dest, *elem))
                     }
                     IrTy::Slice(elem) => {
@@ -4767,6 +5775,14 @@ impl FnLower {
                             });
                             let dest = self.fresh_temp();
                             self.emit(IrInstr::Load { dest, addr });
+                            if let Some(fields) =
+                                Self::tuple_fields(elem)
+                            {
+                                let base = self.unbox_tuple_value(
+                                    dest, &fields, true,
+                                );
+                                return Ok((base, (**elem).clone()));
+                            }
                             Ok((dest, (**elem).clone()))
                         }
                         _ => err(format!(
@@ -4794,6 +5810,26 @@ impl FnLower {
             // B0a: `p.x` / `t.0` as a compound-assignment target
             // (`p.x += 1`): load the field's current value.
             Expr::Field { base, name } => {
+                // v4.11: `v[i].1 += 1` — load from the box.
+                if let Expr::Index { base: ib, index } = base.as_ref() {
+                    if let Some((boxed, fields)) =
+                        self.lower_index_tuple_box(ib, index)?
+                    {
+                        let idx: usize = name.parse().map_err(|_| {
+                            format!("tuple field `{name}` is not a valid index; use `.0`, `.1`, ...")
+                        })?;
+                        let fty = fields.get(idx).cloned().ok_or_else(|| {
+                            format!("tuple has no field `{name}`")
+                        })?;
+                        let t = self.fresh_temp();
+                        self.emit(IrInstr::LoadOff {
+                            dest: t,
+                            base: boxed,
+                            offset: (8 + idx * 8) as i64,
+                        });
+                        return Ok((t, fty));
+                    }
+                }
                 let (loc, fty, _, _) = self.field_loc(base, name)?;
                 let t = self.load_field_value(loc, &fty)?;
                 Ok((t, fty))
@@ -4889,6 +5925,15 @@ impl FnLower {
                         self.mark_moved(name);
                     }
                     return Ok((slot.temp, slot.ty));
+                }
+                // v4.11: a bare function name where a `fn` type
+                // is expected coerces to a closure value (an
+                // empty environment wrapping the function).
+                if matches!(self.expected, Some(IrTy::Fn(_, _)))
+                    && self.sigs.contains_key(name)
+                {
+                    let fname = name.clone();
+                    return self.lower_fn_coercion(&fname);
                 }
                 // B0a: a bare unit variant (`Color::Red` is a call;
                 // a bare `Red` is this) constructs its enum box.
@@ -5106,9 +6151,30 @@ impl FnLower {
             },
             Expr::Call { callee, args } => self.lower_call(callee, args),
             Expr::Index { base, index } => {
-                // Phase 5b: a bare slice `v[a..b]` is not a value;
-                // only `&v[a..b]` is (see `lower_ref`).
-                if matches!(index.as_ref(), Expr::Range { .. }) {
+                // v4.10: `s[a..b]` on a String/&str is an owned
+                // String copy of the byte range (bounds-checked).
+                if let Expr::Range {
+                    start,
+                    end,
+                    inclusive,
+                } = index.as_ref()
+                {
+                    let (bt, bty) = self.lower_expr(base)?;
+                    if matches!(bty, IrTy::String | IrTy::Str) {
+                        if *inclusive {
+                            return err(
+                                "inclusive slice ranges (`a..=b`) are not supported; use `a..b`"
+                                    .to_string(),
+                            );
+                        }
+                        let (st, _) = self.lower_expr(start)?;
+                        let (et, _) = self.lower_expr(end)?;
+                        let dest = self.call_runtime(
+                            "ferra_str_slice_checked",
+                            vec![bt, st, et],
+                        );
+                        return Ok((dest, IrTy::String));
+                    }
                     return err(
                         "slicing a Vec/array without `&` is not supported in Phase 5b; write `&v[a..b]`"
                             .to_string(),
@@ -5147,6 +6213,16 @@ impl FnLower {
                         });
                         let dest = self.fresh_temp();
                         self.emit(IrInstr::Load { dest, addr });
+                        // v4.11: boxed tuple element — unbox a
+                        // clone, so the read owns its `String`
+                        // fields (the element keeps its own).
+                        if let Some(fields) = Self::tuple_fields(&elem)
+                        {
+                            let base = self.unbox_tuple_value(
+                                dest, &fields, true,
+                            );
+                            return Ok((base, *elem));
+                        }
                         Ok((dest, *elem))
                     }
                     IrTy::Slice(elem) => {
@@ -5173,6 +6249,14 @@ impl FnLower {
                             });
                             let dest = self.fresh_temp();
                             self.emit(IrInstr::Load { dest, addr });
+                            if let Some(fields) =
+                                Self::tuple_fields(elem)
+                            {
+                                let base = self.unbox_tuple_value(
+                                    dest, &fields, true,
+                                );
+                                return Ok((base, (**elem).clone()));
+                            }
                             Ok((dest, (**elem).clone()))
                         }
                         _ => err(format!(
@@ -5274,10 +6358,50 @@ impl FnLower {
                     None => {
                         // Generic struct, no context: lower the
                         // fields, then infer the type arguments
-                        // from their types.
+                        // from their types. A field whose
+                        // declared type is concrete (mentions no
+                        // type parameter) still provides the
+                        // expected type (v4.11: so a bare
+                        // function name coerces to a `fn` field).
+                        let raw_fields = self
+                            .tables
+                            .generic_structs
+                            .get(name)
+                            .map(|(params, raw)| {
+                                (params.clone(), raw.clone())
+                            });
                         for (fname, fexpr) in fields {
-                            let (t, ty) =
-                                self.lower_expr_ctx(fexpr, UseCtx::Move)?;
+                            let expected = raw_fields
+                                .as_ref()
+                                .and_then(|(params, raw)| {
+                                    raw.iter()
+                                        .find(|(n, _)| n == fname)
+                                        .and_then(|(_, decl)| {
+                                            let mentions = params
+                                                .iter()
+                                                .any(|tp| {
+                                                    crate::ast::type_mentions_name(
+                                                        decl, tp,
+                                                    )
+                                                });
+                                            if mentions {
+                                                None
+                                            } else {
+                                                resolve_ty(
+                                                    decl,
+                                                    &mut self.tables,
+                                                )
+                                                .ok()
+                                            }
+                                        })
+                                });
+                            let (t, ty) = self
+                                .with_expected(expected, |s| {
+                                    s.lower_expr_ctx(
+                                        fexpr,
+                                        UseCtx::Move,
+                                    )
+                                })?;
                             lowered.push((fname.clone(), t, ty));
                         }
                         let (params, raw) = self
@@ -5522,6 +6646,11 @@ impl FnLower {
                     self.emit_copy_value(base + offsets[i] as u32, *t, ty);
                 }
                 Ok((base, IrTy::Tuple(elem_tys)))
+            }
+            // v4.11: a closure literal builds its environment
+            // box (captures moved/copied in).
+            Expr::Closure { id, line, .. } => {
+                self.lower_closure_literal(*id, *line)
             }
             Expr::Range { .. } => err(format!(
                 "a range value is {NOT_SUPPORTED}; ranges are only supported as `for` iterators"
@@ -6309,6 +7438,17 @@ impl FnLower {
                     );
                 }
                 let (bt, bty) = self.lower_expr(base)?;
+                // v4.10: `&s[a..b]` is the same owned String copy
+                // as `s[a..b]` (a &str cannot view a substring).
+                if matches!(bty, IrTy::String | IrTy::Str) {
+                    let (st, _) = self.lower_expr(start)?;
+                    let (et, _) = self.lower_expr(end)?;
+                    let dest = self.call_runtime(
+                        "ferra_str_slice_checked",
+                        vec![bt, st, et],
+                    );
+                    return Ok((dest, IrTy::String));
+                }
                 let (st, _) = self.lower_expr(start)?;
                 let (et, _) = self.lower_expr(end)?;
                 let dest = self.fresh_temp();
@@ -6350,7 +7490,54 @@ impl FnLower {
             // slot; for a field behind a pointer it is the pointer
             // plus the field offset.
             Expr::Field { base, name } => {
+                // v4.11: `&v[i].0` / `&v[i].1` on a
+                // `Vec<(String, V)>` — a `String` field borrows
+                // as its heap pointer; other fields borrow the
+                // box slot address.
+                if let Expr::Index { base: ib, index } = base.as_ref() {
+                    if let Some((boxed, fields)) =
+                        self.lower_index_tuple_box(ib, index)?
+                    {
+                        let idx: usize = name.parse().map_err(|_| {
+                            format!("tuple field `{name}` is not a valid index; use `.0`, `.1`, ...")
+                        })?;
+                        let fty = fields.get(idx).cloned().ok_or_else(|| {
+                            format!("tuple has no field `{name}`")
+                        })?;
+                        if fty == IrTy::String {
+                            let t = self.fresh_temp();
+                            self.emit(IrInstr::LoadOff {
+                                dest: t,
+                                base: boxed,
+                                offset: (8 + idx * 8) as i64,
+                            });
+                            return Ok((t, IrTy::Str));
+                        }
+                        let off_t = self.const_val((8 + idx * 8) as i64);
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::Bin {
+                            dest,
+                            op: IrBinOp::Add,
+                            lhs: boxed,
+                            rhs: off_t,
+                        });
+                        return Ok((dest, IrTy::Ptr(Box::new(fty))));
+                    }
+                }
                 let (loc, fty, _, _) = self.field_loc(base, name)?;
+                // v4.10.1: a `String` field is the exception — a
+                // `&String` / `&str` value IS the String's heap
+                // pointer (length at ptr-8; see `lower_str_base`),
+                // not the address of the slot holding it. Passing
+                // the slot address made the callee read the
+                // neighbouring slot as the length (garbage length,
+                // OOM/segfault). Load the field value and return
+                // it as a `&str`, mirroring `&local`, `&v[i]` and
+                // `&temporary` above/below.
+                if fty == IrTy::String {
+                    let t = self.load_field_value(loc, &fty)?;
+                    return Ok((t, IrTy::Str));
+                }
                 match loc {
                     FieldLoc::Slot(t) => {
                         let dest = self.fresh_temp();
@@ -6974,7 +8161,15 @@ impl FnLower {
             rhs: len_temp,
         });
         self.emit(IrInstr::JumpIfNot { cond: cmp, label: done });
-        let var_temp = self.fresh_temp();
+        // v4.11: a boxed tuple element unboxes into an owned
+        // clone per iteration (dropped at iteration end).
+        let tuple_fields = Self::tuple_fields(&elem_ty);
+        let var_temp = match &tuple_fields {
+            Some(fields) => {
+                self.alloc_for_ty(&IrTy::Tuple(fields.clone()))
+            }
+            None => self.fresh_temp(),
+        };
         let addr = self.fresh_temp();
         match &ity {
             IrTy::Array(_, n) => {
@@ -7001,17 +8196,29 @@ impl FnLower {
             }
             _ => unreachable!(),
         }
-        self.emit(IrInstr::Load {
-            dest: var_temp,
-            addr,
-        });
+        if let Some(fields) = &tuple_fields {
+            let boxed = self.fresh_temp();
+            self.emit(IrInstr::Load { dest: boxed, addr });
+            let base = self.unbox_tuple_value(boxed, fields, true);
+            self.emit_copy_value(var_temp, base, &elem_ty);
+        } else {
+            self.emit(IrInstr::Load {
+                dest: var_temp,
+                addr,
+            });
+        }
         self.loops.push(LoopCtx {
             break_label: done,
             continue_label: incr,
             depth: self.scopes.len(),
         });
         self.scopes.push(HashMap::new());
-        self.declare_var(var.to_string(), var_temp, elem_ty, false);
+        self.declare_var(
+            var.to_string(),
+            var_temp,
+            elem_ty,
+            tuple_fields.is_some(),
+        );
         // The body is a statement block: its trailing value (if any)
         // is discarded, so it is only borrowed, never moved out.
         self.lower_block_stmts(body, UseCtx::Read)?;
@@ -8254,15 +9461,423 @@ impl FnLower {
         dest
     }
 
-    /// B0b: `result = result + piece`, freeing the old `result`
-    /// buffer. `result` must hold an owned `String`.
+    /// B0b: append `piece` to the owned `String` in `result`
+    /// (v4.10: amortized `ferra_str_append`, which frees the old
+    /// buffer itself when it grows).
     fn append_str(&mut self, result: Temp, piece: Temp) {
-        let new = self.call_runtime("ferra_str_concat", vec![result, piece]);
-        self.emit_drop_value(result, &IrTy::String);
+        let new = self.call_runtime("ferra_str_append", vec![result, piece]);
         self.emit(IrInstr::Copy {
             dest: result,
             src: new,
         });
+    }
+
+    /// v4.10: write a possibly-moved heap value (`String` after
+    /// append/reserve, `Vec` after insert/reserve) back to its
+    /// place WITHOUT dropping the old value — the runtime helper
+    /// already freed it if it moved, and it may be the same
+    /// buffer. A temporary place drops the value instead.
+    fn write_back_moved(
+        &mut self,
+        base: &Expr,
+        new: Temp,
+        ty: &IrTy,
+    ) -> Result<(), String> {
+        match base {
+            Expr::Ident(name) => {
+                let slot = self.lookup_var(name).ok_or_else(|| {
+                    format!(
+                        "internal error: unknown variable `{name}` reached codegen"
+                    )
+                })?;
+                if slot.temp != new {
+                    self.emit(IrInstr::Copy {
+                        dest: slot.temp,
+                        src: new,
+                    });
+                }
+                if Self::is_heap_ty(ty) {
+                    self.set_owned(name, true);
+                }
+                Ok(())
+            }
+            Expr::Field { base: inner, name } => {
+                // v4.11: `v[i].0 += "x"` — write back into the
+                // element box (the append helper already freed
+                // the old buffer; no drop here).
+                if let Expr::Index { base: ib, index } = inner.as_ref() {
+                    if let Some((boxed, fields)) =
+                        self.lower_index_tuple_box(ib, index)?
+                    {
+                        let idx: usize = name.parse().map_err(|_| {
+                            format!("tuple field `{name}` is not a valid index; use `.0`, `.1`, ...")
+                        })?;
+                        if idx >= fields.len() {
+                            return err(format!(
+                                "tuple has no field `{name}`"
+                            ));
+                        }
+                        self.emit(IrInstr::StoreOff {
+                            base: boxed,
+                            offset: (8 + idx * 8) as i64,
+                            src: new,
+                        });
+                        return Ok(());
+                    }
+                }
+                let (loc, fty, root, _) = self.field_loc(inner, name)?;
+                self.store_field_value(loc, new, &fty);
+                if let Some(root) = root {
+                    self.set_owned(&root, true);
+                }
+                Ok(())
+            }
+            Expr::Index { .. } => self.lower_store(base, new),
+            Expr::Unary {
+                op: UnOp::Deref,
+                expr,
+            } => {
+                let (at, aty) = self.lower_expr(expr)?;
+                if matches!(aty, IrTy::Guard(_)) {
+                    self.emit(IrInstr::StoreOff {
+                        base: at,
+                        offset: 8,
+                        src: new,
+                    });
+                } else {
+                    self.emit(IrInstr::Store { addr: at, src: new });
+                }
+                Ok(())
+            }
+            _ => {
+                self.emit_drop_value(new, ty);
+                Ok(())
+            }
+        }
+    }
+
+    /// v4.10: `v.sort_by(cmp)` — stable bottom-up merge sort
+    /// generated in IR. `cmp` is a bare function name taking
+    /// `(&T, &T) -> i32`; element slot addresses are passed.
+    /// The Vec header never moves.
+    fn lower_sort_by(
+        &mut self,
+        vec: Temp,
+        callable: &Callable,
+        elem: &IrTy,
+    ) {
+        let n = self.fresh_temp();
+        self.emit(IrInstr::VecLen { dest: n, src: vec });
+        // aux: Vec with n zero slots.
+        let aux = self.fresh_temp();
+        self.emit(IrInstr::VecNew { dest: aux });
+        let zero = self.const_val(0);
+        let one = self.const_val(1);
+        let i = self.const_val(0);
+        let fill_top = self.fresh_label();
+        let fill_done = self.fresh_label();
+        self.emit(IrInstr::Label(fill_top));
+        let cond = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: cond,
+            op: IrBinOp::Lt,
+            lhs: i,
+            rhs: n,
+        });
+        self.emit(IrInstr::JumpIfNot {
+            cond,
+            label: fill_done,
+        });
+        self.emit(IrInstr::VecPush {
+            vec: aux,
+            elem: zero,
+        });
+        let i_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: i_next,
+            op: IrBinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy {
+            dest: i,
+            src: i_next,
+        });
+        self.emit(IrInstr::Jump { label: fill_top });
+        self.emit(IrInstr::Label(fill_done));
+        // width = 1; while width < n { merge passes; width *= 2 }
+        let width = self.const_val(1);
+        let w_top = self.fresh_label();
+        let w_done = self.fresh_label();
+        self.emit(IrInstr::Label(w_top));
+        let cond = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: cond,
+            op: IrBinOp::Lt,
+            lhs: width,
+            rhs: n,
+        });
+        self.emit(IrInstr::JumpIfNot {
+            cond,
+            label: w_done,
+        });
+        // lo = 0; while lo < n { mid = min(lo+width, n);
+        // hi = min(lo+2*width, n); merge vec[lo..mid)+vec[mid..hi)
+        // into aux[lo..hi); lo += 2*width }
+        let lo = self.const_val(0);
+        let lo_top = self.fresh_label();
+        let lo_done = self.fresh_label();
+        self.emit(IrInstr::Label(lo_top));
+        let cond = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: cond,
+            op: IrBinOp::Lt,
+            lhs: lo,
+            rhs: n,
+        });
+        self.emit(IrInstr::JumpIfNot {
+            cond,
+            label: lo_done,
+        });
+        let two_w = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: two_w,
+            op: IrBinOp::Add,
+            lhs: width,
+            rhs: width,
+        });
+        let mid = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: mid,
+            op: IrBinOp::Add,
+            lhs: lo,
+            rhs: width,
+        });
+        self.clamp_temp(mid, n);
+        let hi = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: hi,
+            op: IrBinOp::Add,
+            lhs: lo,
+            rhs: two_w,
+        });
+        self.clamp_temp(hi, n);
+        // a = lo, b = mid, k = lo
+        let a = self.fresh_temp();
+        self.emit(IrInstr::Copy { dest: a, src: lo });
+        let b = self.fresh_temp();
+        self.emit(IrInstr::Copy { dest: b, src: mid });
+        let k = self.fresh_temp();
+        self.emit(IrInstr::Copy { dest: k, src: lo });
+        let m_top = self.fresh_label();
+        let m_done = self.fresh_label();
+        let take_left = self.fresh_label();
+        let take_right = self.fresh_label();
+        let m_next = self.fresh_label();
+        self.emit(IrInstr::Label(m_top));
+        let cond = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: cond,
+            op: IrBinOp::Lt,
+            lhs: k,
+            rhs: hi,
+        });
+        self.emit(IrInstr::JumpIfNot {
+            cond,
+            label: m_done,
+        });
+        // if b >= hi -> left; else if a >= mid -> right;
+        // else cmp(&vec[a], &vec[b]) <= 0 -> left (stable).
+        let b_done = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: b_done,
+            op: IrBinOp::Ge,
+            lhs: b,
+            rhs: hi,
+        });
+        self.emit(IrInstr::JumpIf {
+            cond: b_done,
+            label: take_left,
+        });
+        let a_done = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: a_done,
+            op: IrBinOp::Ge,
+            lhs: a,
+            rhs: mid,
+        });
+        self.emit(IrInstr::JumpIf {
+            cond: a_done,
+            label: take_right,
+        });
+        let a_addr = self.fresh_temp();
+        self.emit(IrInstr::VecIndexAddr {
+            dest: a_addr,
+            base: vec,
+            index: a,
+        });
+        let b_addr = self.fresh_temp();
+        self.emit(IrInstr::VecIndexAddr {
+            dest: b_addr,
+            base: vec,
+            index: b,
+        });
+        // A `&String` value is the data pointer itself, not
+        // the slot address (unlike `&i32`): load it.
+        let (a_arg, b_arg) = if *elem == IrTy::String {
+            let a_val = self.fresh_temp();
+            self.emit(IrInstr::Load {
+                dest: a_val,
+                addr: a_addr,
+            });
+            let b_val = self.fresh_temp();
+            self.emit(IrInstr::Load {
+                dest: b_val,
+                addr: b_addr,
+            });
+            (a_val, b_val)
+        } else {
+            (a_addr, b_addr)
+        };
+        let cmp = self.fresh_temp();
+        self.emit_callable_call(cmp, callable, vec![a_arg, b_arg]);
+        let le = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: le,
+            op: IrBinOp::Le,
+            lhs: cmp,
+            rhs: zero,
+        });
+        self.emit(IrInstr::JumpIf {
+            cond: le,
+            label: take_left,
+        });
+        self.emit(IrInstr::Label(take_right));
+        let val = self.map_vec_elem(vec, b);
+        self.map_vec_set(aux, k, val);
+        let b_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: b_next,
+            op: IrBinOp::Add,
+            lhs: b,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy {
+            dest: b,
+            src: b_next,
+        });
+        self.emit(IrInstr::Jump { label: m_next });
+        self.emit(IrInstr::Label(take_left));
+        let val = self.map_vec_elem(vec, a);
+        self.map_vec_set(aux, k, val);
+        let a_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: a_next,
+            op: IrBinOp::Add,
+            lhs: a,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy {
+            dest: a,
+            src: a_next,
+        });
+        self.emit(IrInstr::Label(m_next));
+        let k_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: k_next,
+            op: IrBinOp::Add,
+            lhs: k,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy {
+            dest: k,
+            src: k_next,
+        });
+        self.emit(IrInstr::Jump { label: m_top });
+        self.emit(IrInstr::Label(m_done));
+        // lo += 2*width
+        let lo_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: lo_next,
+            op: IrBinOp::Add,
+            lhs: lo,
+            rhs: two_w,
+        });
+        self.emit(IrInstr::Copy {
+            dest: lo,
+            src: lo_next,
+        });
+        self.emit(IrInstr::Jump { label: lo_top });
+        self.emit(IrInstr::Label(lo_done));
+        // copy aux back into vec
+        let i2 = self.const_val(0);
+        let c_top = self.fresh_label();
+        let c_done = self.fresh_label();
+        self.emit(IrInstr::Label(c_top));
+        let cond = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: cond,
+            op: IrBinOp::Lt,
+            lhs: i2,
+            rhs: n,
+        });
+        self.emit(IrInstr::JumpIfNot {
+            cond,
+            label: c_done,
+        });
+        let val = self.map_vec_elem(aux, i2);
+        self.map_vec_set(vec, i2, val);
+        let i2_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: i2_next,
+            op: IrBinOp::Add,
+            lhs: i2,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy {
+            dest: i2,
+            src: i2_next,
+        });
+        self.emit(IrInstr::Jump { label: c_top });
+        self.emit(IrInstr::Label(c_done));
+        // width *= 2
+        let w_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: w_next,
+            op: IrBinOp::Add,
+            lhs: width,
+            rhs: width,
+        });
+        self.emit(IrInstr::Copy {
+            dest: width,
+            src: w_next,
+        });
+        self.emit(IrInstr::Jump { label: w_top });
+        self.emit(IrInstr::Label(w_done));
+        // aux holds slot copies only (elements stay owned by
+        // vec): free the header, never the elements.
+        self.emit(IrInstr::Drop {
+            src: aux,
+            kind: DropKind::Vec,
+        });
+    }
+
+    /// v4.10 helper for sort_by: `t = min(t, cap)`.
+    fn clamp_temp(&mut self, t: Temp, cap: Temp) {
+        let over = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: over,
+            op: IrBinOp::Gt,
+            lhs: t,
+            rhs: cap,
+        });
+        let done = self.fresh_label();
+        self.emit(IrInstr::JumpIfNot {
+            cond: over,
+            label: done,
+        });
+        self.emit(IrInstr::Copy { dest: t, src: cap });
+        self.emit(IrInstr::Label(done));
     }
 
     /// B0b: lower `format!(fmt, args...)` to a `String`. The format
@@ -9759,6 +11374,206 @@ impl FnLower {
         (dest, IrTy::Vec(Box::new(val_ty.clone())))
     }
 
+
+    /// v4.11: the field types of a boxed-tuple Vec element, when
+    /// `ty` is a `Vec<(...)>` element type.
+    fn tuple_fields(ty: &IrTy) -> Option<Vec<IrTy>> {
+        match ty {
+            IrTy::Tuple(fields) => Some(fields.clone()),
+            _ => None,
+        }
+    }
+
+    /// v4.11: box the tuple value at `src` (flattened slots) into
+    /// one heap allocation `[tag:8][field0][field1]...` — the
+    /// single slot a `Vec<(String, V)>` element occupies. The
+    /// fields move into the box.
+    fn box_tuple_value(&mut self, src: Temp, fields: &[IrTy]) -> Temp {
+        let offsets = field_offsets(fields);
+        let payloads: Vec<Temp> =
+            offsets.iter().map(|o| src + *o as u32).collect();
+        let dest = self.fresh_temp();
+        self.emit(IrInstr::EnumNewMulti {
+            dest,
+            tag: 0,
+            payloads,
+        });
+        dest
+    }
+
+    /// v4.11: load the tuple in the box `boxed` into fresh
+    /// flattened slots. With `clone_strings`, `String` fields are
+    /// cloned (the box keeps its own copies — an index read);
+    /// without, they move out (the caller frees the box shell).
+    fn unbox_tuple_value(
+        &mut self,
+        boxed: Temp,
+        fields: &[IrTy],
+        clone_strings: bool,
+    ) -> Temp {
+        let base = self.alloc_for_ty(&IrTy::Tuple(fields.to_vec()));
+        let offsets = field_offsets(fields);
+        for (i, fty) in fields.iter().enumerate() {
+            let raw = self.fresh_temp();
+            self.emit(IrInstr::LoadOff {
+                dest: raw,
+                base: boxed,
+                offset: (8 + offsets[i] * 8) as i64,
+            });
+            if clone_strings && *fty == IrTy::String {
+                self.emit(IrInstr::StrFrom {
+                    dest: base + offsets[i] as u32,
+                    src: raw,
+                });
+            } else {
+                self.emit(IrInstr::Copy {
+                    dest: base + offsets[i] as u32,
+                    src: raw,
+                });
+            }
+        }
+        base
+    }
+
+    /// v4.11: drop one boxed tuple element: its heap fields,
+    /// then the box itself.
+    fn drop_boxed_tuple(&mut self, boxed: Temp, fields: &[IrTy]) {
+        let offsets = field_offsets(fields);
+        for (i, fty) in fields.iter().enumerate().rev() {
+            if Self::is_heap_ty(fty) {
+                let raw = self.fresh_temp();
+                self.emit(IrInstr::LoadOff {
+                    dest: raw,
+                    base: boxed,
+                    offset: (8 + offsets[i] * 8) as i64,
+                });
+                self.emit_drop_value(raw, fty);
+            }
+        }
+        self.emit(IrInstr::Drop {
+            src: boxed,
+            kind: DropKind::Enum,
+        });
+    }
+
+    /// v4.11: drop the boxed tuple elements of `vec` from index
+    /// `from` (default 0) to its length. The Vec header and its
+    /// length are left alone (the caller truncates / frees it).
+    fn drop_vec_tuple_elems(
+        &mut self,
+        vec: Temp,
+        fields: &[IrTy],
+        from: Option<Temp>,
+    ) {
+        let n = self.fresh_temp();
+        self.emit(IrInstr::VecLen { dest: n, src: vec });
+        let one = self.const_val(1);
+        let i = match from {
+            Some(f) => {
+                let t = self.fresh_temp();
+                self.emit(IrInstr::Copy { dest: t, src: f });
+                t
+            }
+            None => self.const_val(0),
+        };
+        let top = self.fresh_label();
+        let done = self.fresh_label();
+        self.emit(IrInstr::Label(top));
+        let cond = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: cond,
+            op: IrBinOp::Lt,
+            lhs: i,
+            rhs: n,
+        });
+        self.emit(IrInstr::JumpIfNot { cond, label: done });
+        let boxed = self.map_vec_elem(vec, i);
+        self.drop_boxed_tuple(boxed, fields);
+        let i_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: i_next,
+            op: IrBinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy { dest: i, src: i_next });
+        self.emit(IrInstr::Jump { label: top });
+        self.emit(IrInstr::Label(done));
+    }
+
+    /// v4.11: `m.entries()` — the live (key, value) pairs in
+    /// insertion order (pairing with `keys()[i]` / `values()[i]`),
+    /// each cloned into a boxed tuple element of a fresh
+    /// `Vec<(String, V)>`. Tombstoned entries are skipped via
+    /// the `live` vector, exactly like `keys()` / `values()`.
+    fn map_entries(&mut self, map: Temp, val_ty: &IrTy) -> (Temp, IrTy) {
+        let dest = self.fresh_temp();
+        self.emit(IrInstr::VecNew { dest });
+        let keys = self.map_load(map, Self::MAP_KEYS_OFF);
+        let vals = self.map_load(map, Self::MAP_VALS_OFF);
+        let live = self.map_load(map, Self::MAP_LIVE_OFF);
+        let n = self.fresh_temp();
+        self.emit(IrInstr::VecLen { dest: n, src: keys });
+        let one = self.const_val(1);
+        let i = self.const_val(0);
+        let top = self.fresh_label();
+        let done = self.fresh_label();
+        let next = self.fresh_label();
+        self.emit(IrInstr::Label(top));
+        let cond = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: cond,
+            op: IrBinOp::Lt,
+            lhs: i,
+            rhs: n,
+        });
+        self.emit(IrInstr::JumpIfNot { cond, label: done });
+        let is_live = self.map_vec_elem(live, i);
+        self.emit(IrInstr::JumpIfNot {
+            cond: is_live,
+            label: next,
+        });
+        let k = self.map_vec_elem(keys, i);
+        let key = self.fresh_temp();
+        self.emit(IrInstr::StrFrom { dest: key, src: k });
+        let v = self.map_vec_elem(vals, i);
+        let val = if *val_ty == IrTy::String {
+            let cloned = self.fresh_temp();
+            self.emit(IrInstr::StrFrom {
+                dest: cloned,
+                src: v,
+            });
+            cloned
+        } else {
+            v
+        };
+        let boxed = self.fresh_temp();
+        self.emit(IrInstr::EnumNewMulti {
+            dest: boxed,
+            tag: 0,
+            payloads: vec![key, val],
+        });
+        self.emit(IrInstr::VecPush { vec: dest, elem: boxed });
+        self.emit(IrInstr::Label(next));
+        let i_next = self.fresh_temp();
+        self.emit(IrInstr::Bin {
+            dest: i_next,
+            op: IrBinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.emit(IrInstr::Copy { dest: i, src: i_next });
+        self.emit(IrInstr::Jump { label: top });
+        self.emit(IrInstr::Label(done));
+        (
+            dest,
+            IrTy::Vec(Box::new(IrTy::Tuple(vec![
+                IrTy::String,
+                val_ty.clone(),
+            ]))),
+        )
+    }
+
     /// `m.remove(key)` -> `bool`: a found entry is tombstoned
     /// (`live = 0`) and its `String` key/value are freed and their
     /// slots zeroed, so the later `Vec<String>` drop of the keys /
@@ -10485,6 +12300,63 @@ impl FnLower {
         callee: &Expr,
         args: &[Expr],
     ) -> Result<(Temp, IrTy), String> {
+        // v4.11: calling a closure/function value — a closure
+        // variable, a struct field or Vec element holding one,
+        // an immediately-called closure literal, or a call
+        // result. The environment is borrowed (only a literal /
+        // call-result environment is dropped after the call).
+        match callee {
+            Expr::Ident(name) => {
+                if let Some(slot) = self.lookup_var(name) {
+                    if let IrTy::Fn(params, ret) = slot.ty {
+                        return self.lower_fn_value_call(
+                            slot.temp, &params, &ret, args, false,
+                        );
+                    }
+                }
+            }
+            Expr::Closure { .. } => {
+                let (env, ty) =
+                    self.lower_expr_ctx(callee, UseCtx::Move)?;
+                if let IrTy::Fn(params, ret) = ty {
+                    return self.lower_fn_value_call(
+                        env, &params, &ret, args, true,
+                    );
+                }
+            }
+            Expr::Field { .. }
+            | Expr::Index { .. }
+            // v4.11: `(*b)(args)` — a boxed closure.
+            | Expr::Unary {
+                op: UnOp::Deref,
+                ..
+            } => {
+                if let Some(IrTy::Fn(params, ret)) =
+                    self.base_ir_ty(callee)?
+                {
+                    let (env, _) = self.lower_expr(callee)?;
+                    return self.lower_fn_value_call(
+                        env, &params, &ret, args, false,
+                    );
+                }
+            }
+            Expr::Call { .. }
+            | Expr::Block(_)
+            | Expr::If { .. }
+            | Expr::Match { .. } => {
+                let owned = matches!(callee, Expr::Call { .. });
+                let (env, ty) = self.lower_expr(callee)?;
+                if let IrTy::Fn(params, ret) = ty {
+                    return self.lower_fn_value_call(
+                        env, &params, &ret, args, owned,
+                    );
+                }
+                return err(format!(
+                    "value of type `{ty}` is not callable"
+                ));
+            }
+            _ => {}
+        }
         // v4.8: SIMD associated functions and vector methods.
         if let Expr::Ident(name) = callee {
             if let Some(r) = self.lower_simd_assoc(name, args)? {
@@ -11354,8 +13226,25 @@ impl FnLower {
                 }
                 let (bt, bty) = self.lower_expr(base)?;
                 match bty {
-                    IrTy::Vec(_) => {
-                        let (at, _) = self.lower_expr_ctx(&args[0], UseCtx::Move)?;
+                    IrTy::Vec(ref elem) => {
+                        let elem = (**elem).clone();
+                        // v4.11: the element type is the
+                        // expected type, so `fs.push(double)`
+                        // coerces the bare function name.
+                        let elem_expected = elem.clone();
+                        let (at, _) = self.with_expected(
+                            Some(elem_expected),
+                            |s| {
+                                s.lower_expr_ctx(&args[0], UseCtx::Move)
+                            },
+                        )?;
+                        // v4.11: box a tuple element.
+                        let at = match Self::tuple_fields(&elem) {
+                            Some(fields) => {
+                                self.box_tuple_value(at, &fields)
+                            }
+                            None => at,
+                        };
                         self.emit(IrInstr::VecPush { vec: bt, elem: at });
                         // DOGFOOD 15 (v4.7): `VecPush` updates the
                         // header in the base temp. For a variable
@@ -11428,9 +13317,19 @@ impl FnLower {
                     IrTy::Ptr(inner)
                         if matches!(inner.as_ref(), IrTy::Vec(_)) =>
                     {
+                        let elem = match inner.as_ref() {
+                            IrTy::Vec(e) => (**e).clone(),
+                            _ => unreachable!(),
+                        };
                         let vec = self.load_vec_ptr(bt);
                         let (at, _) =
                             self.lower_expr_ctx(&args[0], UseCtx::Move)?;
+                        let at = match Self::tuple_fields(&elem) {
+                            Some(fields) => {
+                                self.box_tuple_value(at, &fields)
+                            }
+                            None => at,
+                        };
                         self.emit(IrInstr::VecPush { vec, elem: at });
                         self.emit(IrInstr::Store { addr: bt, src: vec });
                         let t = self.fresh_temp();
@@ -11442,21 +13341,15 @@ impl FnLower {
                     // string, concatenate, store back (which drops
                     // the old buffer), and drop the one-byte string.
                     IrTy::String => {
+                        // v4.10: amortized append (capacity in
+                        // the allocator header); the helper frees
+                        // the old buffer itself when it grows.
                         let (at, _) = self.lower_expr(&args[0])?;
-                        let one =
-                            self.call_runtime("ferra_string_from_char", vec![at]);
-                        let new =
-                            self.call_runtime("ferra_str_concat", vec![bt, one]);
-                        self.emit_drop_value(one, &IrTy::String);
-                        if matches!(
-                            base.as_ref(),
-                            Expr::Ident(_) | Expr::Field { .. } | Expr::Index { .. }
-                        ) {
-                            self.lower_store(base, new)?;
-                        } else {
-                            self.emit_drop_value(new, &IrTy::String);
-                            self.emit_drop_value(bt, &IrTy::String);
-                        }
+                        let new = self.call_runtime(
+                            "ferra_str_append_byte",
+                            vec![bt, at],
+                        );
+                        self.write_back_moved(base, new, &IrTy::String)?;
                         let t = self.fresh_temp();
                         self.emit(IrInstr::Const { dest: t, val: 0 });
                         return Ok((t, IrTy::Unit));
@@ -11510,6 +13403,30 @@ impl FnLower {
                     }
                 };
                 return Ok(self.map_values(map, &val_ty));
+            }
+            // v4.11: `HashMap::entries()` — live (key, value)
+            // pairs as boxed tuples in a fresh `Vec<(String, V)>`.
+            if name == "entries" && args.is_empty() {
+                let (bt, bty) = self.lower_expr(base)?;
+                let (map, val_ty) = match &bty {
+                    IrTy::Map(v) => (bt, (**v).clone()),
+                    IrTy::Ptr(inner) => match inner.as_ref() {
+                        IrTy::Map(v) => {
+                            (self.load_vec_ptr(bt), (**v).clone())
+                        }
+                        _ => {
+                            return err(format!(
+                                "type `{bty}` has no method `entries()` in codegen v0.1"
+                            ))
+                        }
+                    },
+                    _ => {
+                        return err(format!(
+                            "type `{bty}` has no method `entries()` in codegen v0.1"
+                        ))
+                    }
+                };
+                return Ok(self.map_entries(map, &val_ty));
             }
             // v4.7: `v.sort()` — call the prelude merge sort
             // with `&mut Vec<T>` (the address of the Vec place;
@@ -11775,9 +13692,82 @@ impl FnLower {
                     }
                 }
             }
-            // v4.7: iterator adapters map/filter/fold with a
-            // bare function name. Source Vec is borrowed;
-            // String elements are cloned into the function.
+            // v4.11: `xs.collect()` — a fresh Vec with the
+            // same elements (String elements cloned). The
+            // adapters are eager and already return a Vec;
+            // `collect()` is the explicit-copy form.
+            if name == "collect" {
+                if !args.is_empty() {
+                    return err("`collect()` takes 0 arguments".to_string());
+                }
+                let (bt, bty) = self.lower_expr(base)?;
+                let (vec, elem) = match &bty {
+                    IrTy::Vec(e) => (bt, (**e).clone()),
+                    IrTy::Ptr(inner) => match inner.as_ref() {
+                        IrTy::Vec(e) => {
+                            (self.load_vec_ptr(bt), (**e).clone())
+                        }
+                        _ => {
+                            return err(format!(
+                                "type `{bty}` has no method `collect()` in codegen"
+                            ))
+                        }
+                    },
+                    _ => {
+                        return err(format!(
+                            "type `{bty}` has no method `collect()` in codegen"
+                        ))
+                    }
+                };
+                let n = self.fresh_temp();
+                self.emit(IrInstr::VecLen { dest: n, src: vec });
+                let one = self.const_val(1);
+                let i = self.const_val(0);
+                let top = self.fresh_label();
+                let done = self.fresh_label();
+                let dest = self.fresh_temp();
+                self.emit(IrInstr::VecNew { dest });
+                self.emit(IrInstr::Label(top));
+                let cond = self.fresh_temp();
+                self.emit(IrInstr::Bin {
+                    dest: cond,
+                    op: IrBinOp::Lt,
+                    lhs: i,
+                    rhs: n,
+                });
+                self.emit(IrInstr::JumpIfNot { cond, label: done });
+                let raw = self.map_vec_elem(vec, i);
+                let pushed = if elem == IrTy::String {
+                    let cloned = self.fresh_temp();
+                    self.emit(IrInstr::StrFrom {
+                        dest: cloned,
+                        src: raw,
+                    });
+                    cloned
+                } else {
+                    raw
+                };
+                self.emit(IrInstr::VecPush {
+                    vec: dest,
+                    elem: pushed,
+                });
+                let i_next = self.fresh_temp();
+                self.emit(IrInstr::Bin {
+                    dest: i_next,
+                    op: IrBinOp::Add,
+                    lhs: i,
+                    rhs: one,
+                });
+                self.emit(IrInstr::Copy { dest: i, src: i_next });
+                self.emit(IrInstr::Jump { label: top });
+                self.emit(IrInstr::Label(done));
+                return Ok((dest, IrTy::Vec(Box::new(elem))));
+            }
+            // v4.7: iterator adapters map/filter/fold; v4.11:
+            // the callable may be a bare function name, a
+            // closure literal, or a closure value. Source Vec
+            // is borrowed; String elements are cloned into
+            // the callable.
             if matches!(name.as_str(), "map" | "filter" | "fold") {
                 let (bt, bty) = self.lower_expr(base)?;
                 let (vec, elem) = match &bty {
@@ -11815,21 +13805,8 @@ impl FnLower {
                     }
                     (None, &args[0])
                 };
-                let fname = match farg {
-                    Expr::Ident(n) => n.clone(),
-                    _ => {
-                        return err(format!(
-                            "`{name}()` expects a bare function name"
-                        ))
-                    }
-                };
-                let ret_ty = self
-                    .sigs
-                    .get(&fname)
-                    .map(|s| s.ret.clone())
-                    .ok_or_else(|| {
-                        format!("`{name}()` function `{fname}` not found")
-                    })?;
+                let (callable, ret_ty) =
+                    self.lower_callable(farg, name)?;
                 let n = self.fresh_temp();
                 self.emit(IrInstr::VecLen { dest: n, src: vec });
                 let one = self.const_val(1);
@@ -11864,22 +13841,22 @@ impl FnLower {
                 };
                 if name == "map" {
                     let mapped = self.fresh_temp();
-                    self.emit(IrInstr::Call {
-                        dest: Some(mapped),
-                        name: fname.clone(),
-                        args: vec![elem_arg],
-                    });
+                    self.emit_callable_call(
+                        mapped,
+                        &callable,
+                        vec![elem_arg],
+                    );
                     self.emit(IrInstr::VecPush {
                         vec: dest,
                         elem: mapped,
                     });
                 } else if name == "filter" {
                     let keep = self.fresh_temp();
-                    self.emit(IrInstr::Call {
-                        dest: Some(keep),
-                        name: fname.clone(),
-                        args: vec![elem_arg],
-                    });
+                    self.emit_callable_call(
+                        keep,
+                        &callable,
+                        vec![elem_arg],
+                    );
                     self.emit(IrInstr::JumpIfNot {
                         cond: keep,
                         label: next,
@@ -11902,11 +13879,11 @@ impl FnLower {
                 } else {
                     let acc_t = acc.unwrap();
                     let new_acc = self.fresh_temp();
-                    self.emit(IrInstr::Call {
-                        dest: Some(new_acc),
-                        name: fname.clone(),
-                        args: vec![acc_t, elem_arg],
-                    });
+                    self.emit_callable_call(
+                        new_acc,
+                        &callable,
+                        vec![acc_t, elem_arg],
+                    );
                     self.emit(IrInstr::Copy {
                         dest: acc_t,
                         src: new_acc,
@@ -11923,6 +13900,9 @@ impl FnLower {
                 self.emit(IrInstr::Copy { dest: i, src: i_next });
                 self.emit(IrInstr::Jump { label: top });
                 self.emit(IrInstr::Label(done));
+                // v4.11: drop a closure-literal environment
+                // the adapter created.
+                self.drop_callable(&callable);
                 if name == "fold" {
                     let (at, aty) = init.unwrap();
                     return Ok((at, aty));
@@ -11965,7 +13945,14 @@ impl FnLower {
                             "`insert` expects a `String` or `&str` key, found `{kty}`"
                         ));
                     }
-                    let (vt, vty) = self.lower_expr_ctx(&args[1], UseCtx::Move)?;
+                    // v4.11: the value type is the expected
+                    // type, so `m.insert(k, double)` coerces
+                    // the bare function name.
+                    let val_expected = val_ty.clone();
+                    let (vt, vty) = self.with_expected(
+                        Some(val_expected),
+                        |s| s.lower_expr_ctx(&args[1], UseCtx::Move),
+                    )?;
                     if vty != val_ty {
                         return err(format!(
                             "`insert` argument has wrong type: expected `{val_ty}`, found `{vty}`"
@@ -12001,6 +13988,318 @@ impl FnLower {
                 return Ok((removed, IrTy::Bool));
                 }
             }
+            // v4.10 stdlib batch (docs/design/V4.10.md): Vec
+            // pop/insert/remove/swap_remove/truncate/clear/
+            // reserve/capacity/sort_by, String reserve/capacity/
+            // push_byte. insert/remove reach here only for Vec
+            // bases (HashMap handled above).
+            if matches!(
+                name.as_str(),
+                "pop" | "insert" | "remove" | "swap_remove"
+                    | "truncate" | "clear" | "reserve" | "capacity"
+                    | "push_byte" | "sort_by"
+            ) {
+                let (bt, bty) = self.lower_expr(base)?;
+                let is_place = matches!(
+                    base.as_ref(),
+                    Expr::Ident(_)
+                        | Expr::Field { .. }
+                        | Expr::Index { .. }
+                        | Expr::Unary {
+                            op: UnOp::Deref,
+                            ..
+                        }
+                );
+                // String capacity/reserve/push_byte.
+                if bty == IrTy::String
+                    || matches!(&bty, IrTy::Ptr(inner)
+                        if **inner == IrTy::String)
+                {
+                    match name.as_str() {
+                        "capacity" if args.is_empty() => {
+                            let dest = self.call_runtime(
+                                "ferra_str_capacity",
+                                vec![bt],
+                            );
+                            if bty == IrTy::String && !is_place {
+                                self.emit_drop_value(bt, &IrTy::String);
+                            }
+                            return Ok((dest, IrTy::Int));
+                        }
+                        "reserve" | "push_byte" if args.len() == 1 => {
+                            if bty != IrTy::String {
+                                return err(format!(
+                                    "type `{bty}` has no method `{name}()` in codegen"
+                                ));
+                            }
+                            let (at, _) = self.lower_expr(&args[0])?;
+                            let helper = if name == "reserve" {
+                                "ferra_str_reserve"
+                            } else {
+                                "ferra_str_append_byte"
+                            };
+                            let new =
+                                self.call_runtime(helper, vec![bt, at]);
+                            self.write_back_moved(
+                                base,
+                                new,
+                                &IrTy::String,
+                            )?;
+                            let t = self.fresh_temp();
+                            self.emit(IrInstr::Const { dest: t, val: 0 });
+                            return Ok((t, IrTy::Unit));
+                        }
+                        _ => {
+                            return err(format!(
+                                "type `{bty}` has no method `{name}()` in codegen"
+                            ));
+                        }
+                    }
+                }
+                // Vec base, possibly behind &mut.
+                let (vec, elem, ptr_base) = match &bty {
+                    IrTy::Vec(elem) => (bt, (**elem).clone(), None),
+                    IrTy::Ptr(inner) => match inner.as_ref() {
+                        IrTy::Vec(elem) => (
+                            self.load_vec_ptr(bt),
+                            (**elem).clone(),
+                            Some(bt),
+                        ),
+                        _ => {
+                            return err(format!(
+                                "type `{bty}` has no method `{name}()` in codegen"
+                            ));
+                        }
+                    },
+                    _ => {
+                        return err(format!(
+                            "type `{bty}` has no method `{name}()` in codegen"
+                        ));
+                    }
+                };
+                let vec_ty = IrTy::Vec(Box::new(elem.clone()));
+                let unit = |s: &mut Self| {
+                    let t = s.fresh_temp();
+                    s.emit(IrInstr::Const { dest: t, val: 0 });
+                    (t, IrTy::Unit)
+                };
+                match name.as_str() {
+                    "capacity" if args.is_empty() => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::LoadOff {
+                            dest,
+                            base: vec,
+                            offset: 8,
+                        });
+                        if ptr_base.is_none() && !is_place {
+                            self.emit_drop_value(vec, &vec_ty);
+                        }
+                        return Ok((dest, IrTy::Int));
+                    }
+                    "pop" if args.is_empty() => {
+                        let dest =
+                            self.call_runtime("ferra_vec_pop", vec![vec]);
+                        if ptr_base.is_none() && !is_place {
+                            self.emit_drop_value(vec, &vec_ty);
+                        }
+                        // v4.11: the runtime returns
+                        // `Option<box>`; reshape to the
+                        // `Option<(String, V)>` multi-slot layout
+                        // `[tag][field0][field1]`, freeing both
+                        // box shells.
+                        if let Some(fields) = Self::tuple_fields(&elem) {
+                            let tag = self.fresh_temp();
+                            self.emit(IrInstr::EnumTag {
+                                dest: tag,
+                                src: dest,
+                            });
+                            let result = self.fresh_temp();
+                            let some_label = self.fresh_label();
+                            let done_label = self.fresh_label();
+                            self.emit(IrInstr::JumpIf {
+                                cond: tag,
+                                label: some_label,
+                            });
+                            let zero_payloads: Vec<Temp> = fields
+                                .iter()
+                                .map(|_| self.const_val(0))
+                                .collect();
+                            self.emit(IrInstr::EnumNewMulti {
+                                dest: result,
+                                tag: 0,
+                                payloads: zero_payloads,
+                            });
+                            self.emit(IrInstr::Jump {
+                                label: done_label,
+                            });
+                            self.emit(IrInstr::Label(some_label));
+                            let boxed = self.fresh_temp();
+                            self.emit(IrInstr::EnumPayload {
+                                dest: boxed,
+                                src: dest,
+                            });
+                            let base = self.unbox_tuple_value(
+                                boxed, &fields, false,
+                            );
+                            let offsets = field_offsets(&fields);
+                            let payloads: Vec<Temp> = offsets
+                                .iter()
+                                .map(|o| base + *o as u32)
+                                .collect();
+                            self.emit(IrInstr::EnumNewMulti {
+                                dest: result,
+                                tag: 1,
+                                payloads,
+                            });
+                            self.emit(IrInstr::Drop {
+                                src: boxed,
+                                kind: DropKind::Enum,
+                            });
+                            self.emit(IrInstr::Label(done_label));
+                            self.emit(IrInstr::Drop {
+                                src: dest,
+                                kind: DropKind::Enum,
+                            });
+                            return Ok((
+                                result,
+                                IrTy::Option(Box::new(elem)),
+                            ));
+                        }
+                        return Ok((
+                            dest,
+                            IrTy::Option(Box::new(elem)),
+                        ));
+                    }
+                    "remove" | "swap_remove" if args.len() == 1 => {
+                        let (it, _) = self.lower_expr(&args[0])?;
+                        let helper = if name == "remove" {
+                            "ferra_vec_remove"
+                        } else {
+                            "ferra_vec_swap_remove"
+                        };
+                        let dest =
+                            self.call_runtime(helper, vec![vec, it]);
+                        if ptr_base.is_none() && !is_place {
+                            self.emit_drop_value(vec, &vec_ty);
+                        }
+                        // v4.11: unbox the removed tuple (fields
+                        // move out; free the box shell).
+                        if let Some(fields) = Self::tuple_fields(&elem) {
+                            let base = self.unbox_tuple_value(
+                                dest, &fields, false,
+                            );
+                            self.emit(IrInstr::Drop {
+                                src: dest,
+                                kind: DropKind::Enum,
+                            });
+                            return Ok((base, elem));
+                        }
+                        return Ok((dest, elem));
+                    }
+                    "truncate" | "clear" => {
+                        let nt = if name == "clear" {
+                            if !args.is_empty() {
+                                return err(
+                                    "`clear` takes 0 arguments".to_string(),
+                                );
+                            }
+                            self.const_val(0)
+                        } else {
+                            if args.len() != 1 {
+                                return err(
+                                    "`truncate` takes 1 argument"
+                                        .to_string(),
+                                );
+                            }
+                            self.lower_expr(&args[0])?.0
+                        };
+                        // v4.11: drop boxed tuple elements in
+                        // the truncated tail first (the runtime
+                        // helper only knows String elements).
+                        if let Some(fields) = Self::tuple_fields(&elem) {
+                            self.drop_vec_tuple_elems(
+                                vec,
+                                &fields,
+                                Some(nt),
+                            );
+                        }
+                        let kind = self.const_val(
+                            if elem == IrTy::String { 1 } else { 0 },
+                        );
+                        self.call_runtime(
+                            "ferra_vec_truncate",
+                            vec![vec, nt, kind],
+                        );
+                        if ptr_base.is_none() && !is_place {
+                            self.emit_drop_value(vec, &vec_ty);
+                        }
+                        return Ok(unit(self));
+                    }
+                    "insert" if args.len() == 2 => {
+                        let (it, _) = self.lower_expr(&args[0])?;
+                        let (at, _) =
+                            self.lower_expr_ctx(&args[1], UseCtx::Move)?;
+                        let at = match Self::tuple_fields(&elem) {
+                            Some(fields) => {
+                                self.box_tuple_value(at, &fields)
+                            }
+                            None => at,
+                        };
+                        let new = self.call_runtime(
+                            "ferra_vec_insert",
+                            vec![vec, it, at],
+                        );
+                        if let Some(ptr) = ptr_base {
+                            self.emit(IrInstr::Store {
+                                addr: ptr,
+                                src: new,
+                            });
+                        } else {
+                            self.write_back_moved(base, new, &vec_ty)?;
+                        }
+                        return Ok(unit(self));
+                    }
+                    "reserve" if args.len() == 1 => {
+                        let (at, _) = self.lower_expr(&args[0])?;
+                        let new = self.call_runtime(
+                            "ferra_vec_reserve",
+                            vec![vec, at],
+                        );
+                        if let Some(ptr) = ptr_base {
+                            self.emit(IrInstr::Store {
+                                addr: ptr,
+                                src: new,
+                            });
+                        } else {
+                            self.write_back_moved(base, new, &vec_ty)?;
+                        }
+                        return Ok(unit(self));
+                    }
+                    "sort_by" if args.len() == 1 => {
+                        if Self::tuple_fields(&elem).is_some() {
+                            return err(format!(
+                                "`sort_by()` is not supported for `Vec<{elem}>` (tuple elements are boxed; compare via `entries()[i].0` in a manual sort)"
+                            ));
+                        }
+                        // v4.11: bare function, closure literal,
+                        // or closure value.
+                        let (callable, _) =
+                            self.lower_callable(&args[0], "sort_by")?;
+                        self.lower_sort_by(vec, &callable, &elem);
+                        self.drop_callable(&callable);
+                        if ptr_base.is_none() && !is_place {
+                            self.emit_drop_value(vec, &vec_ty);
+                        }
+                        return Ok(unit(self));
+                    }
+                    _ => {
+                        return err(format!(
+                            "type `{bty}` has no method `{name}()` with {} argument(s) in codegen",
+                            args.len()
+                        ));
+                    }
+                }
+            }
             // B0b: `s.push_str(x)` appends `&str`/`String` `x` to a
             // `String` in place — concatenate and store back (which
             // drops the old buffer). A temporary base (not a place)
@@ -12016,17 +14315,9 @@ impl FnLower {
                 match bty {
                     IrTy::String => {
                         let (at, _) = self.lower_expr(&args[0])?;
-                        let new =
-                            self.call_runtime("ferra_str_concat", vec![bt, at]);
-                        if matches!(
-                            base.as_ref(),
-                            Expr::Ident(_) | Expr::Field { .. } | Expr::Index { .. }
-                        ) {
-                            self.lower_store(base, new)?;
-                        } else {
-                            self.emit_drop_value(new, &IrTy::String);
-                            self.emit_drop_value(bt, &IrTy::String);
-                        }
+                        let new = self
+                            .call_runtime("ferra_str_append", vec![bt, at]);
+                        self.write_back_moved(base, new, &IrTy::String)?;
                         let t = self.fresh_temp();
                         self.emit(IrInstr::Const { dest: t, val: 0 });
                         return Ok((t, IrTy::Unit));
@@ -12407,19 +14698,43 @@ impl FnLower {
                 // v1.1 adds `f64`/`f32` elements.
                 let dest = self.fresh_temp();
                 self.emit(IrInstr::VecNew { dest });
-                let mut elem_ty: Option<IrTy> = None;
+                // v4.11: the expected element type (from a
+                // `let` annotation etc.) flows into the
+                // elements, so `let fs: Vec<fn(i64) -> i64> =
+                // vec![double, |x| x + 1];` coerces/infers.
+                let mut elem_ty: Option<IrTy> = match &self.expected {
+                    Some(IrTy::Vec(e)) => Some((**e).clone()),
+                    _ => None,
+                };
                 for arg in args {
-                    let (t, ty) = self.lower_expr_ctx(arg, UseCtx::Move)?;
-                    match ty {
+                    let expected = elem_ty.clone();
+                    let (t, ty) = self.with_expected(expected, |s| {
+                        s.lower_expr_ctx(arg, UseCtx::Move)
+                    })?;
+                    match &ty {
                         IrTy::Int | IrTy::Bool | IrTy::String | IrTy::Float => {}
+                        // v4.11: closure elements.
+                        IrTy::Fn(_, _) => {}
+                        // v4.11: tuple elements, boxed per element.
+                        IrTy::Tuple(fields)
+                            if fields.len() >= 2
+                                && fields.iter().all(|f| {
+                                    matches!(
+                                        f,
+                                        IrTy::Int
+                                            | IrTy::Bool
+                                            | IrTy::String
+                                            | IrTy::Float
+                                    )
+                                }) => {}
                         _ => {
                             return err(format!(
-                                "`vec!` element type `{ty}` is {NOT_SUPPORTED} (Phase 7 supports `vec!` of `i32`/`bool`/`String` only; v1.1 adds `f64`/`f32`)"
+                                "`vec!` element type `{ty}` is {NOT_SUPPORTED} (Phase 7 supports `vec!` of `i32`/`bool`/`String` only; v1.1 adds `f64`/`f32`; v4.11 adds tuple elements with single-slot fields)"
                             ))
                         }
                     }
                     match &elem_ty {
-                        None => elem_ty = Some(ty),
+                        None => elem_ty = Some(ty.clone()),
                         Some(prev) if *prev != ty => {
                             return err(
                                 "`vec!` elements must all have the same type".to_string(),
@@ -12427,6 +14742,10 @@ impl FnLower {
                         }
                         _ => {}
                     }
+                    let t = match Self::tuple_fields(&ty) {
+                        Some(fields) => self.box_tuple_value(t, &fields),
+                        None => t,
+                    };
                     self.emit(IrInstr::VecPush { vec: dest, elem: t });
                 }
                 Ok((
@@ -12484,6 +14803,34 @@ impl FnLower {
                         "`String::from` expects `&str`, found `{ty}`"
                     )),
                 }
+            }
+            // v4.10: `String::new()` / `String::with_capacity(n)`.
+            "String::new" => {
+                if !args.is_empty() {
+                    return err("`String::new` takes 0 arguments".to_string());
+                }
+                let zero = self.const_val(0);
+                let dest = self.call_runtime(
+                    "ferra_string_with_capacity",
+                    vec![zero],
+                );
+                Ok((dest, IrTy::String))
+            }
+            "String::with_capacity" => {
+                if args.len() != 1 {
+                    return err(
+                        "`String::with_capacity` takes 1 argument".to_string(),
+                    );
+                }
+                let (t, ty) = self.lower_expr(&args[0])?;
+                if ty != IrTy::Int {
+                    return err(format!(
+                        "`String::with_capacity` expects `i32`, found `{ty}`"
+                    ));
+                }
+                let dest = self
+                    .call_runtime("ferra_string_with_capacity", vec![t]);
+                Ok((dest, IrTy::String))
             }
             // `std::net` (docs/design/NET.md §1.7): `String::from_utf8`
             // moves a `Vec<u8>` in; `ferra_string_from_utf8`
@@ -12555,10 +14902,19 @@ impl FnLower {
                 if args.len() != 1 {
                     return err("`Box::new` takes 1 argument".to_string());
                 }
-                // The argument moves into the box.
-                let (t, ty) = self.lower_expr_ctx(&args[0], UseCtx::Move)?;
+                // The argument moves into the box. v4.11: the
+                // expected inner type flows in, so
+                // `Box::new(|x| x + 1)` / `Box::new(double)`
+                // infer/coerce against `Box<fn(...) -> ...>`.
+                let inner_expected = match &self.expected {
+                    Some(IrTy::Box(t)) => Some((**t).clone()),
+                    _ => None,
+                };
+                let (t, ty) = self.with_expected(inner_expected, |s| {
+                    s.lower_expr_ctx(&args[0], UseCtx::Move)
+                })?;
                 match ty {
-                    IrTy::Int | IrTy::Bool => {
+                    IrTy::Int | IrTy::Bool | IrTy::Fn(_, _) => {
                         let dest = self.fresh_temp();
                         self.emit(IrInstr::BoxNew { dest, src: t });
                         Ok((dest, IrTy::Box(Box::new(ty))))
@@ -14580,6 +16936,19 @@ impl FnLower {
             Expr::Call { callee, args } => {
                 return self.call_ir_ty(callee, args);
             }
+            // v4.11: a closure literal's type, from the type
+            // checker's record.
+            Expr::Closure { id, .. } => match self.closures.get(id) {
+                Some(info) => {
+                    let mut params = Vec::new();
+                    for (_, pty, _) in &info.params {
+                        params.push(resolve_ty(pty, &mut self.tables)?);
+                    }
+                    let ret = resolve_ty(&info.ret, &mut self.tables)?;
+                    Some(IrTy::Fn(params, Box::new(ret)))
+                }
+                None => None,
+            },
         })
     }
 
@@ -14594,6 +16963,33 @@ impl FnLower {
         callee: &Expr,
         args: &[Expr],
     ) -> Result<Option<IrTy>, String> {
+        // v4.11: calling a closure value — the return type is
+        // the `fn` type's return type.
+        match callee {
+            Expr::Ident(name) => {
+                if let Some(slot) = self.lookup_var(name) {
+                    if let IrTy::Fn(_, ret) = slot.ty {
+                        return Ok(Some(*ret));
+                    }
+                }
+            }
+            Expr::Field { .. } | Expr::Index { .. } => {
+                if let Some(IrTy::Fn(_, ret)) =
+                    self.base_ir_ty(callee)?
+                {
+                    return Ok(Some(*ret));
+                }
+            }
+            Expr::Closure { id, .. } => {
+                if let Some(info) = self.closures.get(id).cloned() {
+                    return Ok(Some(resolve_ty(
+                        &info.ret,
+                        &mut self.tables,
+                    )?));
+                }
+            }
+            _ => {}
+        }
         Ok(match callee {
             Expr::Ident(name) => {
                 match name.as_str() {
@@ -14837,6 +17233,24 @@ impl FnLower {
                         },
                         _ => None,
                     },
+                    "entries" => match self.base_ir_ty(base)? {
+                        Some(IrTy::Map(val)) => Some(IrTy::Vec(
+                            Box::new(IrTy::Tuple(vec![
+                                IrTy::String,
+                                *val,
+                            ])),
+                        )),
+                        Some(IrTy::Ptr(inner)) => match *inner {
+                            IrTy::Map(val) => Some(IrTy::Vec(
+                                Box::new(IrTy::Tuple(vec![
+                                    IrTy::String,
+                                    *val,
+                                ])),
+                            )),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
                     "sort" => Some(IrTy::Unit),
                     "read_line" | "read_bytes" => Some(IrTy::Result(
                         Box::new(IrTy::String),
@@ -14846,7 +17260,7 @@ impl FnLower {
                         Box::new(IrTy::Unit),
                         Box::new(IrTy::String),
                     )),
-                    "map" | "filter" => match self.base_ir_ty(base)? {
+                    "map" | "filter" | "collect" => match self.base_ir_ty(base)? {
                         Some(IrTy::Vec(elem)) => {
                             Some(IrTy::Vec(elem))
                         }
@@ -14856,7 +17270,12 @@ impl FnLower {
                         },
                         _ => None,
                     },
-                    "fold" => None,
+                    // v4.11: `fold` returns the accumulator
+                    // (the init argument's type).
+                    "fold" => match args.first() {
+                        Some(init) => self.base_ir_ty(init)?,
+                        None => None,
+                    },
                     "is_empty"
                     | "starts_with"
                     | "ends_with"
@@ -14921,8 +17340,32 @@ impl FnLower {
                         Box::new(IrTy::String),
                         Box::new(IrTy::String),
                     )),
-                    "push" | "push_str" | "insert" | "remove" => {
-                        Some(IrTy::Unit)
+                    "push" | "push_str" | "insert" => Some(IrTy::Unit),
+                    "capacity" => Some(IrTy::Int),
+                    "truncate" | "clear" | "reserve" | "push_byte"
+                    | "sort_by" => Some(IrTy::Unit),
+                    "pop" => match self.base_ir_ty(base)? {
+                        Some(IrTy::Vec(elem)) => {
+                            Some(IrTy::Option(elem))
+                        }
+                        Some(IrTy::Ptr(inner)) => match *inner {
+                            IrTy::Vec(elem) => {
+                                Some(IrTy::Option(elem))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    "remove" | "swap_remove" => {
+                        match self.base_ir_ty(base)? {
+                            Some(IrTy::Vec(elem)) => Some(*elem),
+                            Some(IrTy::Ptr(inner)) => match *inner {
+                                IrTy::Vec(elem) => Some(*elem),
+                                _ => None,
+                            },
+                            // HashMap::remove -> bool.
+                            _ => Some(IrTy::Bool),
+                        }
                     }
                     "get" => {
                         // `m.get(k)` returns `Option<V>`; the map's
@@ -15083,6 +17526,11 @@ impl FnLower {
                 SelfKind::Ref => {
                     if recv_is_ref {
                         (recv_temp, recv_ty)
+                    } else if recv_ty == IrTy::String {
+                        // v4.10.1: a `&String` receiver is the
+                        // heap pointer itself, not the address of
+                        // the temp holding it (see `lower_ref`).
+                        (recv_temp, IrTy::Ptr(Box::new(recv_ty)))
                     } else {
                         let dest = self.fresh_temp();
                         self.emit(IrInstr::AddrOf {
@@ -15421,6 +17869,7 @@ impl FnLower {
                         | IrTy::TcpListener
                         | IrTy::TcpStream
                         | IrTy::UdpSocket
+                        | IrTy::Fn(_, _)
                         | IrTy::Simd(_) => {
                             return err(format!(
                                 "cannot print a value of type `{ty}` with `{{}}` in codegen v0.1 (print its fields (`p.x`, `t.0`) instead)"
