@@ -153,6 +153,7 @@ pub fn load_program_with_features_tests(
         pkg_disabled_deps: HashMap::new(),
         item_files: loader.item_files,
         item_cfgs: Vec::new(),
+        closures: Vec::new(),
     })
 }
 
@@ -1042,6 +1043,7 @@ pub fn load_project_with_overrides(
         pkg_disabled_deps,
         item_files,
         item_cfgs: Vec::new(),
+        closures: Vec::new(),
     })
 }
 
@@ -1075,6 +1077,14 @@ fn target_mentions_user_type(target: &crate::ast::Type, recs: &[ItemRec], indexe
         crate::ast::Type::Unit => false,
         // v4.0: `dyn Trait` / `impl Trait` never mention a user type.
         crate::ast::Type::Dyn(_) | crate::ast::Type::ImplTrait(_) => false,
+        // v4.11: a `fn` type mentions a user type when a
+        // parameter or the return type does.
+        crate::ast::Type::Fn { params, ret } => {
+            params
+                .iter()
+                .any(|p| target_mentions_user_type(p, recs, indexes))
+                || target_mentions_user_type(ret, recs, indexes)
+        }
     }
 }
 
@@ -1571,6 +1581,14 @@ impl<'a> RewriteCtx<'a> {
             Type::ImplTrait(name) => Ok(Type::ImplTrait(
                 self.resolve_trait_path(name).unwrap_or_else(|| name.clone()),
             )),
+            // v4.11: `fn(P...) -> R` — rewrite each component.
+            Type::Fn { params, ret } => Ok(Type::Fn {
+                params: params
+                    .iter()
+                    .map(|p| self.rewrite_type(p))
+                    .collect::<Result<_, _>>()?,
+                ret: Box::new(self.rewrite_type(ret)?),
+            }),
         }
     }
 
@@ -1848,7 +1866,12 @@ impl<'a> RewriteCtx<'a> {
                     return Ok(match self.lookup_qualified(&segs, |k| *k == ItemKind::Const) {
                         Some(ResolvedRef::Item(i)) => Expr::Ident(self.recs[i].internal.clone()),
                         Some(ResolvedRef::Variant(v)) => Expr::Ident(v),
-                        None => expr.clone(),
+                        // v4.11: a qualified function name used
+                        // as a value.
+                        None => match self.resolve_fn_path(name, 1)? {
+                            Some(resolved) => Expr::Ident(resolved),
+                            None => expr.clone(),
+                        },
                     });
                 }
                 // A bare const reference from the current package.
@@ -1856,6 +1879,12 @@ impl<'a> RewriteCtx<'a> {
                     self.lookup_bare(name, |k| *k == ItemKind::Const, 1)?
                 {
                     return Ok(Expr::Ident(self.recs[i].internal.clone()));
+                }
+                // v4.11: a bare function name used as a value
+                // (coerced to a `fn` type, or passed to an
+                // iterator adapter) mangles like a call does.
+                if let Some(resolved) = self.resolve_fn_path(name, 1)? {
+                    return Ok(Expr::Ident(resolved));
                 }
                 Ok(expr.clone())
             }
@@ -2053,6 +2082,40 @@ impl<'a> RewriteCtx<'a> {
                 end: Box::new(self.rewrite_expr(end)?),
                 inclusive: *inclusive,
             }),
+            // v4.11: a closure literal — parameter names are
+            // bound (collected into `bound_names` before
+            // rewriting), annotations rewrite like any type,
+            // and the body rewrites in the enclosing scope
+            // (captures are enclosing locals, already bound).
+            Expr::Closure {
+                id,
+                params,
+                ret,
+                body,
+                line,
+            } => {
+                let mut new_params = Vec::with_capacity(params.len());
+                for p in params {
+                    new_params.push(crate::ast::ClosureParam {
+                        name: p.name.clone(),
+                        mutable: p.mutable,
+                        ty: match &p.ty {
+                            Some(t) => Some(self.rewrite_type(t)?),
+                            None => None,
+                        },
+                    });
+                }
+                Ok(Expr::Closure {
+                    id: *id,
+                    params: new_params,
+                    ret: match ret {
+                        Some(t) => Some(self.rewrite_type(t)?),
+                        None => None,
+                    },
+                    body: Box::new(self.rewrite_expr(body)?),
+                    line: *line,
+                })
+            }
         }
     }
 
@@ -2114,6 +2177,12 @@ fn type_contains_mangled(ty: &Type) -> bool {
         // v4.0: `dyn Trait` / `impl Trait` name a trait, never a
         // user struct/enum.
         Type::Dyn(_) | Type::ImplTrait(_) => false,
+        // v4.11: a `fn` type contains a mangled type when a
+        // parameter or the return type does.
+        Type::Fn { params, ret } => {
+            params.iter().any(type_contains_mangled)
+                || type_contains_mangled(ret)
+        }
     }
 }
 
@@ -2187,6 +2256,48 @@ fn collect_bound_names_expr(expr: &Expr, out: &mut HashSet<String>) {
                 collect_bound_names_pattern(&arm.pattern, out);
                 collect_bound_names_expr(&arm.body, out);
             }
+        }
+        // v4.11: a closure literal binds its parameters; the
+        // body's own bindings count too (the flat set is an
+        // approximation, like the branches above).
+        Expr::Closure { params, body, .. } => {
+            for p in params {
+                out.insert(p.name.clone());
+            }
+            collect_bound_names_expr(body, out);
+        }
+        // v4.11: recurse into containers so a closure literal
+        // nested in a call argument / tuple / struct field is
+        // still found.
+        Expr::Call { callee, args } => {
+            collect_bound_names_expr(callee, out);
+            for a in args {
+                collect_bound_names_expr(a, out);
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_bound_names_expr(left, out);
+            collect_bound_names_expr(right, out);
+        }
+        Expr::Unary { expr, .. } => collect_bound_names_expr(expr, out),
+        Expr::Tuple(elems) | Expr::Array(elems) => {
+            for e in elems {
+                collect_bound_names_expr(e, out);
+            }
+        }
+        Expr::Struct { fields, .. } => {
+            for (_, e) in fields {
+                collect_bound_names_expr(e, out);
+            }
+        }
+        Expr::Field { base, .. } => collect_bound_names_expr(base, out),
+        Expr::Index { base, index } => {
+            collect_bound_names_expr(base, out);
+            collect_bound_names_expr(index, out);
+        }
+        Expr::Cast { expr, .. } => collect_bound_names_expr(expr, out),
+        Expr::Try(inner) | Expr::Await(inner) => {
+            collect_bound_names_expr(inner, out)
         }
         _ => {}
     }

@@ -2640,6 +2640,18 @@ fn licm(f: &mut IrFn) {
                 if !uses_inside {
                     continue;
                 }
+                // v4.10 fix (struct-literal scalars going stale
+                // in a loop): a definition whose destination is
+                // address-taken is not loop-invariant when the
+                // loop contains a barrier — the barrier (a call
+                // taking `&mut` of the struct, a store through a
+                // field pointer) writes the slot between
+                // iterations, so hoisting the initialisation to
+                // the preheader keeps the previous iteration's
+                // value. Same guard as for operands below.
+                if loop_has_barrier && addr_taken[dest as usize] {
+                    continue;
+                }
                 // The definition must dominate the uses: it
                 // sits in the straight-line prefix of the
                 // loop body (only the header cond JumpIfNot

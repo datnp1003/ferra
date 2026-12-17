@@ -303,6 +303,9 @@ fn check_program_opts(
             prog.impl_trait_concrete.insert(name.clone(), ast);
         }
     }
+    // v4.11: the type checker's closure records travel to IR
+    // lowering the same way (`Program::closures`).
+    prog.closures = info.check_info.closures.clone();
     borrowck::check(&prog, &info).map_err(|e| {
         format!("error: {} at {}:{}:{}", e.message, label, e.line, e.col)
     })?;
@@ -533,13 +536,17 @@ fn parse_feature_list(list: &str, out: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse a `--feros-heap <MiB>` value: whole MiB, 1..=56
-/// (the FerOS loader's PT_NOTE cap, USER_HEAP_MAX).
+/// Parse a `--feros-heap <MiB>` value: whole MiB, 1..=1536.
+/// Up to 56 MiB is the contiguous heap above the image
+/// (USER_HEAP_MAX); above that the FerOS loader demand-maps
+/// a big heap at 64 GiB (USER_BIGHEAP_MAX, Stage 5). The
+/// 1536 MiB cap keeps heap_bytes positive in the
+/// Ferra-written codegen's i32.
 fn parse_feros_heap(v: &str) -> Result<u64, String> {
     match v.parse::<u64>() {
-        Ok(n) if (1..=56).contains(&n) => Ok(n),
+        Ok(n) if (1..=1536).contains(&n) => Ok(n),
         _ => Err(format!(
-            "error: --feros-heap expects a whole number of MiB between 1 and 56, got '{v}'"
+            "error: --feros-heap expects a whole number of MiB between 1 and 1536, got '{v}'"
         )),
     }
 }
@@ -813,16 +820,6 @@ fn ir_uses_process(prog: &ir::IrProgram) -> bool {
     })
 }
 
-/// v4.7: whether the program uses the `std::io` fd APIs.
-fn ir_uses_io_fd(prog: &ir::IrProgram) -> bool {
-    prog.fns.iter().any(|f| {
-        f.instrs.iter().any(|ins| match ins {
-            ir::IrInstr::Call { name, .. } => name.starts_with("ferra_io_"),
-            _ => false,
-        })
-    })
-}
-
 /// Compiler-on-FerOS Stage 3: whether the program uses a
 /// `std::process` helper other than `run_capture`. The
 /// Ferra-written compiler calls `run_capture` for its
@@ -895,19 +892,6 @@ fn ir_uses_simd(prog: &ir::IrProgram) -> bool {
         f.instrs
             .iter()
             .any(|ins| matches!(ins, ir::IrInstr::Simd { .. }))
-    })
-}
-
-/// v4.2/v4.6: `std::time` exists in the Linux and macOS x86-64
-/// emitters only (docs/design/V4.2.md §1.5, V4.6.md §3).
-fn ir_uses_unix_now(prog: &ir::IrProgram) -> bool {
-    prog.fns.iter().any(|f| {
-        f.instrs.iter().any(|ins| match ins {
-            ir::IrInstr::Call { name, .. } => {
-                name == "ferra_unix_now" || name == "ferra_clock_nanos"
-            }
-            _ => false,
-        })
     })
 }
 
@@ -1038,15 +1022,10 @@ fn build_program(
                 .to_string(),
         );
     }
-    // v4.2/v4.6: `std::time` is Linux / macOS x86-64 only.
-    if (flags.target.is_windows() || flags.target.is_macos_arm64())
-        && ir_uses_unix_now(&ir_prog)
-    {
-        return Err(
-            "error: std::time is not supported on Windows or macos-aarch64 yet"
-                .to_string(),
-        );
-    }
+    // v4.11: `std::time` works on every hosted target
+    // (Linux/macOS `clock_gettime`, Windows
+    // `GetSystemTimeAsFileTime`/`QueryPerformanceCounter`);
+    // freestanding rejects it in the type checker.
     // v4.5/v4.7: `std::process` is Linux x86-64 only.
     // Stage 3 exception: `run_capture` alone is allowed on
     // FerOS (stub returning -1) so the compiler itself,
@@ -1062,15 +1041,10 @@ fn build_program(
                 .to_string(),
         );
     }
-    // v4.7: `std::io` fd APIs are Linux / macOS x86-64 only.
-    if (flags.target.is_windows() || flags.target.is_macos_arm64())
-        && ir_uses_io_fd(&ir_prog)
-    {
-        return Err(
-            "error: std::io fd APIs are not supported on Windows or macos-aarch64 yet"
-                .to_string(),
-        );
-    }
+    // v4.11: `std::io` fd APIs work on every hosted target
+    // (Windows HANDLE-backed fds, see `emit_win_fd_handle`
+    // in elf.rs); freestanding rejects them in the type
+    // checker.
     if flags.dump_ir {
         println!("{ir_prog}");
     }
@@ -1285,6 +1259,9 @@ fn build_program(
 /// reader (e.g. `ferra --help | head`) panicked with "failed
 /// printing to stdout: Broken pipe". With the default disposition
 /// the process instead dies quietly by the signal, as Unix tools do.
+#[cfg(not(unix))]
+fn reset_sigpipe() {}
+
 #[cfg(unix)]
 fn reset_sigpipe() {
     unsafe extern "C" {
@@ -4077,6 +4054,123 @@ mod tests {
     }
 
     #[test]
+    fn e2e_stdlib_batch() {
+        // v4.10: String capacity/reserve/push_byte, Vec ops,
+        // sort_by, string slicing (docs/design/V4.10.md).
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/stdlib_batch.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "0 0\ntrue\nhello world 11\nabc true\n200000 true\nhello\nworld\nhello 5\ntrue\n3 9 1 2\n9\n3\n2\npop 1\npop 2\nnone\n8 5 3 3 1\n2 true\n0\na bb ccc\n1 a\npop a\n0\n4 0 bag! true\n3\n"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_emit_asm_stdlib_batch() {
+        // v4.10 helpers exist in the asm emitter too.
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/stdlib_batch.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert!(stdout.contains("hello world 11\n"), "stdout: {stdout}");
+        assert!(stdout.contains("a bb ccc\n"), "stdout: {stdout}");
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_struct_loop_stale() {
+        // v4.10 LICM regression: struct-literal scalar fields
+        // must re-initialise every iteration.
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/struct_loop_stale.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "iter 0 pos 0 depth 0\nafter pos 22\niter 1 pos 0 depth 0\nafter pos 22\niter 2 pos 0 depth 0\nafter pos 22\n"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_ref_string_field() {
+        // v4.10.1 regression: `&struct.string_field` as a
+        // function argument must pass the String's heap pointer
+        // (a `&String`/`&str` value), not the field slot's
+        // address — the callee read the neighbouring slot as
+        // the length (garbage length, OOM/segfault).
+        let expected = "show 5 false hello\nstr 5 true\nshow 5 false hello\nstr 5 true\ntrait 105\nshow 6 false world!\nshow 3 false aaa\nshow 5 false bbbbb\nshow 7 false nested!\nshow 6 false tuple!\nmut 7\nshow 6 false local!\nages 42 7 2 9\n";
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/ref_string_field.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+        assert!(stderr.is_empty());
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/ref_string_field.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_vec_ops_out_of_bounds_panics_101() {
+        // v4.10: remove/insert/string-slice bounds panic like
+        // indexing (exit 101, "index out of bounds").
+        for (tag, src) in [
+            (
+                "vec-remove-oob",
+                "fn main() { let mut v = vec![1, 2]; println!(\"{}\", v.remove(2)); }",
+            ),
+            (
+                "vec-insert-oob",
+                "fn main() { let mut v = vec![1, 2]; v.insert(3, 9); }",
+            ),
+            (
+                "str-slice-oob",
+                "fn main() { let s = String::from(\"abc\"); println!(\"{}\", s[0..9]); }",
+            ),
+            (
+                "vec-truncate-neg",
+                "fn main() { let mut v = vec![1, 2]; v.truncate(-1); }",
+            ),
+        ] {
+            let dir = env::temp_dir()
+                .join(format!("ferra-e2e-{}-{tag}", std::process::id()));
+            let _ = fs::create_dir_all(&dir);
+            let fer = dir.join("probe.fer");
+            fs::write(&fer, src).unwrap();
+            let prog = parse_and_check(fer.to_str().unwrap()).unwrap();
+            let flags = Flags {
+                output: Some(
+                    dir.join("prog").to_string_lossy().into_owned(),
+                ),
+                ..Default::default()
+            };
+            let built =
+                build_program(&prog, fer.to_str().unwrap(), &flags).unwrap();
+            let output = run_built(&built.output);
+            assert_eq!(output.status.code(), Some(101), "{tag}");
+            assert!(
+                String::from_utf8(output.stderr)
+                    .unwrap()
+                    .contains("index out of bounds"),
+                "{tag}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn e2e_vec_out_of_bounds_panics_101() {
         let src = "fn main() { let v = vec![1, 2, 3]; println!(\"{}\", v[3]); }";
         let dir = env::temp_dir()
@@ -5866,6 +5960,66 @@ mod tests {
     }
 
     #[test]
+    fn e2e_closures() {
+        // v4.11 (docs/design/V4.11.md): capturing closures,
+        // `fn(P...) -> R` values, adapters + collect(),
+        // sort_by closure, escaping closures, bare-function
+        // coercion. Both emitters, identical output.
+        let expected = "42\n42 10\nn=x\nn=x\n42\n21\n42\n42\n10 20 30 40\n2 4\n10\n1 4\n2 8\n3 2 1\n15\n42\n42\n42\n42\n42\n42 1\n42\n101 201 2\n20 11\n42\n42\n1 2\nabb\na bb\nbad\n8\n42\n42\n42\n";
+        for emit_asm in [false, true] {
+            let (stdout, stderr, code) = build_and_run_fixture_flags(
+                "tests/closures.fer",
+                Flags {
+                    emit_asm,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(code, 0, "stderr: {stderr}");
+            assert_eq!(stdout, expected);
+        }
+        // Error cases: use-after-move capture, wrong arity,
+        // move out of a capture, assigning to a capture,
+        // uninferrable parameter, capturing a borrow,
+        // nested move capture, capturing the adapter source.
+        check_fails_with(
+            "fn main() { let s = String::from(\"hi\"); let f = |x: i64| -> i64 { s.len() as i64 + x }; println!(\"{}\", s); println!(\"{}\", f(1)); }",
+            "use of moved value `s`",
+        );
+        check_fails_with(
+            "fn main() { let f: fn(i64) -> i64 = |x| x + 1; println!(\"{}\", f(1, 2)); }",
+            "closure takes 1 argument(s), got 2",
+        );
+        check_fails_with(
+            "fn main() { let s = String::from(\"hi\"); let f = || -> String { s }; println!(\"{}\", f()); }",
+            "cannot move out of captured variable `s`",
+        );
+        check_fails_with(
+            "fn main() { let mut k: i64 = 1; let f = || -> i64 { k = 2; k }; println!(\"{}\", f()); }",
+            "cannot assign to captured variable `k`",
+        );
+        check_fails_with(
+            "fn main() { let f = |x| x + 1; println!(\"{}\", f(1)); }",
+            "cannot infer the type of closure parameter `x`",
+        );
+        check_fails_with(
+            "fn main() { let k: i64 = 5; let r: &i64 = &k; let f = || -> i64 { *r }; println!(\"{}\", f()); }",
+            "cannot capture borrowed variable `r`",
+        );
+        check_fails_with(
+            "fn main() { let s = String::from(\"hi\"); let outer = || -> fn() -> i64 { || -> i64 { s.len() as i64 } }; println!(\"{}\", outer()()); }",
+            "cannot capture `s` by value in a nested closure",
+        );
+        check_fails_with(
+            "fn main() { let mut xs: Vec<i64> = Vec::new(); xs.push(1); let ys = xs.map(|x| x + xs.len() as i64); println!(\"{}\", ys[0]); }",
+            "cannot capture `xs` in a closure passed to `map`",
+        );
+        check_fails_with(
+            "fn main() { let k: i64 = 5; let h = std::thread::spawn(|x: i64| x + k, 1); println!(\"{}\", h.join()); }",
+            "`std::thread::spawn` expects a function name",
+        );
+    }
+
+    #[test]
     fn e2e_fs_append() {
         // docs/design/V4.6.md §2: append preserves prior
         // content (text + bytes), creates if missing, errors
@@ -5898,18 +6052,66 @@ mod tests {
     }
 
     #[test]
-    fn time_windows_rejected_append_windows_builds() {
-        // docs/design/V4.6.md §3: `std::time` is a compile
-        // error on Windows (consistent with the v4.2
-        // `unix_now` gate); `std::fs::append` builds there
-        // (structural only — no Windows execution on this host).
-        let prog = parse_and_check("tests/time_std.fer").unwrap();
-        let flags = Flags {
-            target: Target::WindowsX86_64,
-            ..Default::default()
-        };
-        let err = build_program(&prog, "tests/time_std.fer", &flags).unwrap_err();
-        assert!(err.contains("std::time"), "{err}");
+    fn e2e_time_io_cross_linux() {
+        // Gaps batch part 2 (v4.11): the cross-target
+        // std::time + std::io fixture runs on Linux (direct +
+        // --emit-asm) with stdin at EOF.
+        for emit_asm in [false, true] {
+            let dir = env::temp_dir().join(format!(
+                "ferra-e2e-{}-time-io-{emit_asm}",
+                std::process::id()
+            ));
+            let _ = fs::create_dir_all(&dir);
+            let prog = parse_and_check("tests/time_io_cross.fer").unwrap();
+            let flags = Flags {
+                emit_asm,
+                output: Some(dir.join("prog").to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            let built =
+                build_program(&prog, "tests/time_io_cross.fer", &flags).unwrap();
+            let scratch = dir.join("scratch.txt");
+            let output =
+                run_built_args(&built.output, &[scratch.to_str().unwrap()]);
+            assert_eq!(output.status.code(), Some(0));
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                "fd-ok\nbuf-out\nstdin-eof\nread-all 0\nbuf-stdin 0\nok\n"
+            );
+            assert_eq!(
+                fs::read_to_string(&scratch).unwrap(),
+                "hello\nworld\nagain\n"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn time_io_windows_builds_append_windows_builds() {
+        // Gaps batch part 2 (v4.11): `std::time` + `std::io`
+        // build for Windows (structural here; execution under
+        // Wine in `win_time_io_under_wine` when available);
+        // `std::fs::append` still builds there. The fixture
+        // also builds for macos-x86_64 (structural only).
+        let (dir, exe) = build_windows_fixture("tests/time_io_cross.fer");
+        let (dlls, fns) = parse_pe_imports(&exe);
+        assert_eq!(dlls, ["kernel32.dll", "shell32.dll"]);
+        for want in [
+            "GetLastError",
+            "GetStdHandle",
+            "GetSystemTimeAsFileTime",
+            "QueryPerformanceCounter",
+            "QueryPerformanceFrequency",
+            "ReadFile",
+            "WriteFile",
+            "CreateFileA",
+            "CloseHandle",
+        ] {
+            assert!(fns.iter().any(|f| f == want), "import {want} missing: {fns:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        let (dir, _bin) = build_macos_fixture("tests/time_io_cross.fer");
+        let _ = fs::remove_dir_all(&dir);
         let dir = env::temp_dir().join(format!(
             "ferra-e2e-{}-fs-append-win",
             std::process::id()
@@ -5924,6 +6126,39 @@ mod tests {
         let built = build_program(&prog, "tests/fs_append.fer", &flags).unwrap();
         let bytes = fs::read(&built.output).unwrap();
         assert_eq!(&bytes[0..2], b"MZ");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn win_time_io_under_wine() {
+        if !wine_available() {
+            eprintln!("skipping win_time_io_under_wine: wine not installed");
+            return;
+        }
+        let (dir, exe) = build_windows_fixture("tests/time_io_cross.fer");
+        // Relative scratch path with the temp dir as cwd, so
+        // Wine resolves it inside the same directory.
+        let out = Command::new("wine")
+            .env("WINEDEBUG", "-all")
+            .current_dir(&dir)
+            .arg(&exe)
+            .arg("scratch.txt")
+            .output()
+            .expect("run the time/io .exe under wine");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "wine stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "fd-ok\nbuf-out\nstdin-eof\nread-all 0\nbuf-stdin 0\nok\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("scratch.txt")).unwrap(),
+            "hello\nworld\nagain\n"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6281,6 +6516,32 @@ mod tests {
     }
 
     #[test]
+    fn e2e_hashmap_entries() {
+        // v4.11: `HashMap::entries()` -> `Vec<(String, V)>`
+        // (boxed tuple elements): insertion order with
+        // tombstones skipped, index/field access and
+        // assignment, `for`, push/insert/pop/remove/
+        // swap_remove/truncate/clear, `vec!` of tuples,
+        // String/float values, empty map, drop stress.
+        let expected = "len 3\none 1\nthree 3\nfour 4\nsum 8\nfor one 1\nfor three 3\nfor four 4\nv 3 x 15\nv0 z 99 v2 b! 21\npop b! 21\nremove z 99 len 1\nswap y 5 len 0\npop none\ns k1 v1 k2 v2\nw 1 p\nw 0\npi 3.5\npi\nempty 0\ndone 3\n";
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/hashmap_entries.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+        assert!(stderr.is_empty());
+        let (stdout, stderr, code) = build_and_run_fixture_flags(
+            "tests/hashmap_entries.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
     fn e2e_codegen_error_has_location() {
         // B0c (G-35): `tests/codegen_error_loc.fer` passes `check`
         // but fails codegen; the build error must name the file and
@@ -6601,8 +6862,12 @@ mod tests {
             "ExitProcess",
             "ExitThread",
             "GetCommandLineW",
+            "GetLastError",
             "GetStdHandle",
+            "GetSystemTimeAsFileTime",
             "LocalFree",
+            "QueryPerformanceCounter",
+            "QueryPerformanceFrequency",
             "ReadFile",
             "ReleaseSRWLockExclusive",
             "SleepConditionVariableSRW",
@@ -6780,14 +7045,15 @@ mod tests {
         "_sched_yield", "_write",
     ];
 
-    /// The 22 libSystem imports the ARM64 emitter promises
+    /// The 23 libSystem imports the ARM64 emitter promises
     /// (docs/design/WINDOWS-MACOS.md §4.5.1 / §2.6): the x86-64
     /// list minus `_nanosleep` and `_sched_yield`, which the
     /// gated `sleep` / `yield` helpers never call on ARM64 —
     /// plus `_pthread_mutex_trylock` (v3.2, `try_lock` works on
-    /// every target).
-    const MAC64_IMPORTS_TEST: [&str; 22] = [
-        "_chmod", "_close", "_exit", "_mmap", "_munmap", "_open",
+    /// every target) and `_clock_gettime` (v4.11, `std::time`).
+    const MAC64_IMPORTS_TEST: [&str; 23] = [
+        "_chmod", "_clock_gettime", "_close", "_exit", "_mmap", "_munmap",
+        "_open",
         "_pthread_attr_destroy", "_pthread_attr_init",
         "_pthread_attr_setstacksize", "_pthread_cond_broadcast",
         "_pthread_cond_init", "_pthread_cond_signal",
@@ -7432,7 +7698,7 @@ mod tests {
         let data = m.segment("__DATA");
         assert_eq!(data.maxprot, 3, "__DATA maxprot");
         assert_eq!(data.initprot, 3, "__DATA initprot");
-        assert_eq!(data.filesize, 0x1000, "__DATA filesize");
+        assert_eq!(data.filesize, 0x2000, "__DATA filesize (5200-byte tail = 2 pages)");
         let linkedit = m.segment("__LINKEDIT");
         assert_eq!(linkedit.maxprot, 7, "__LINKEDIT maxprot");
         assert_eq!(linkedit.initprot, 1, "__LINKEDIT initprot");
@@ -7455,7 +7721,7 @@ mod tests {
         assert_eq!(got.size, 8, "__got size");
         assert_eq!(got.reserved1, 50, "__got reserved1 (indirect index)");
         let data_sect = m.section("__data");
-        assert_eq!(data_sect.size, 64, "__data size (cache word + 7 quads)");
+        assert_eq!(data_sect.size, 5208, "__data size (cache word + 5200-byte tail)");
         // LC_MAIN: entry is the first byte of __text.
         assert_eq!(m.entryoff, 0x1000, "LC_MAIN entryoff");
         assert_eq!(m.stacksize, 0, "LC_MAIN stacksize");
@@ -7486,21 +7752,21 @@ mod tests {
         assert_eq!(lazy.len(), 25, "lazy-bind entries: {lazy:?}");
         for (i, (seg, off, ord, name, _)) in lazy.iter().enumerate() {
             assert_eq!(*seg, 2, "lazy-bind segment for {name}");
-            assert_eq!(*off, 64 + (i * 8) as u64, "lazy-bind offset for {name}");
+            assert_eq!(*off, 5208 + (i * 8) as u64, "lazy-bind offset for {name}");
             assert_eq!(*ord, 1, "lazy-bind ordinal for {name}");
             assert_eq!(*name, MAC_IMPORTS[i], "lazy-bind name at {i}");
         }
         // Bind: exactly one entry — `dyld_stub_binder` (no
         // underscore) into the `__got` slot, ordinal 1.
         let bind = decode_bind_stream(m.bind_bytes());
-        assert_eq!(bind, [(2, 264, 1, "dyld_stub_binder".to_string(), 0)], "bind stream: {bind:?}");
+        assert_eq!(bind, [(2, 5408, 1, "dyld_stub_binder".to_string(), 0)], "bind stream: {bind:?}");
         // Weak bind: empty (DONE only).
         assert_eq!(m.weak_bytes(), &[0x00], "weak-bind stream");
         // Rebase: exactly the 25 lazy-pointer slots.
         let rebase = decode_rebase_stream(m.rebase_bytes());
         assert_eq!(rebase.len(), 25, "rebase entries: {rebase:?}");
         for (i, (seg, off)) in rebase.iter().enumerate() {
-            assert_eq!((*seg, *off), (2, 64 + (i * 8) as u64), "rebase slot {i}");
+            assert_eq!((*seg, *off), (2, 5208 + (i * 8) as u64), "rebase slot {i}");
         }
         // Export trie: exactly `_main`.
         let exports = decode_export_trie(m.export_bytes());
@@ -7543,14 +7809,13 @@ mod tests {
     #[test]
     fn mac_data_quads_layout() {
         // B1 regression (fixed 2026-12-10, v3.3): the writable
-        // quads are SEVEN (`ferra_argc` … `ferra_alloc_lock`,
-        // 56 bytes), not six. Before the fix the Intel Mach-O
-        // writer used a 48-byte tail, so `ferra_argc` resolved
-        // into read-only `__const` — the entry shim would fault
-        // writing argc there on a real Mac — and `__data` was 8
-        // bytes short. Pin the layout: `__data` is 64 bytes
-        // (cache word + 7 quads), the lazy pointers start at
-        // `__data` + 64, `__got` at `__data` + 64 + 25*8, and
+        // tail must be fully inside `__data`, not partly in
+        // read-only `__const` (the entry shim would fault
+        // writing argc there on a real Mac). Allocator v2
+        // (docs/design/ALLOC-V2.md) grew the tail to 5200
+        // bytes. Pin the layout: `__data` is 5208 bytes
+        // (cache word + tail), the lazy pointers start at
+        // `__data` + 5208, `__got` at `__data` + 5208 + 25*8, and
         // the entry shim's RIP-relative stores land on
         // `__data` + 8 (`ferra_argc`) and `__data` + 16
         // (`ferra_argv`) — never in `__const`.
@@ -7560,11 +7825,11 @@ mod tests {
         let la = m.section("__la_symbol_ptr");
         let got = m.section("__got");
         let konst = m.section("__const");
-        assert_eq!(data.size, 64, "__data size (cache word + 7 quads)");
-        assert_eq!(data.offset + 64, la.offset, "__la_symbol_ptr offset");
-        assert_eq!(data.addr + 64, la.addr, "__la_symbol_ptr addr");
-        assert_eq!(data.offset + 64 + 25 * 8, got.offset, "__got offset");
-        assert_eq!(data.addr + 64 + 25 * 8, got.addr, "__got addr");
+        assert_eq!(data.size, 5208, "__data size (cache word + 5200-byte tail)");
+        assert_eq!(data.offset + 5208, la.offset, "__la_symbol_ptr offset");
+        assert_eq!(data.addr + 5208, la.addr, "__la_symbol_ptr addr");
+        assert_eq!(data.offset + 5208 + 25 * 8, got.offset, "__got offset");
+        assert_eq!(data.addr + 5208 + 25 * 8, got.addr, "__got addr");
         // Entry shim (docs/design/WINDOWS-MACOS.md §4.6):
         //   0x1000: push %rbp
         //   0x1001: mov %rdi, %rax          (argc)
@@ -7600,7 +7865,7 @@ mod tests {
                 && argv_target < (konst.addr + konst.size) as i64),
             "ferra_argv must not point into __const"
         );
-        // The cache word + seven quads start zeroed.
+        // The cache word + writable tail start zeroed.
         for i in 0..8 {
             assert_eq!(
                 m.u64_at(data.offset as usize + i * 8),
@@ -7876,22 +8141,22 @@ mod tests {
         assert_eq!(text_sect.offset, 0x4000, "__text file offset");
         assert_eq!(text_sect.align, 2, "__text align (2^2 = 4 bytes)");
         let stubs = m.section("__stubs");
-        assert_eq!(stubs.size, 22 * 12, "__stubs size");
+        assert_eq!(stubs.size, 23 * 12, "__stubs size");
         assert_eq!(stubs.reserved1, 12, "__stubs reserved1 (stub size)");
-        assert_eq!(stubs.reserved2, 22, "__stubs reserved2 (stub count)");
+        assert_eq!(stubs.reserved2, 23, "__stubs reserved2 (stub count)");
         let helper = m.section("__stub_helper");
-        assert_eq!(helper.size, 24 + 22 * 12, "__stub_helper size");
+        assert_eq!(helper.size, 24 + 23 * 12, "__stub_helper size");
         let la = m.section("__la_symbol_ptr");
-        assert_eq!(la.size, 22 * 8, "__la_symbol_ptr size");
-        assert_eq!(la.reserved1, 22, "__la_symbol_ptr reserved1");
+        assert_eq!(la.size, 23 * 8, "__la_symbol_ptr size");
+        assert_eq!(la.reserved1, 23, "__la_symbol_ptr reserved1");
         let got = m.section("__got");
         assert_eq!(got.size, 8, "__got size");
-        assert_eq!(got.reserved1, 44, "__got reserved1 (indirect index)");
+        assert_eq!(got.reserved1, 46, "__got reserved1 (indirect index)");
         let data_sect = m.section("__data");
         assert_eq!(
             data_sect.size,
             8 + crate::arm64_emit::MAC64_DATA_QUADS_BYTES as u64,
-            "__data size (dyld word + 7 quads)"
+            "__data size (dyld word + writable tail)"
         );
         // LC_MAIN: entry is the first byte of __text.
         assert_eq!(m.entryoff, 0x4000, "LC_MAIN entryoff");
@@ -7922,6 +8187,22 @@ mod tests {
     }
 
     #[test]
+    fn mac64_time_io_builds() {
+        // Gaps batch part 2 (v4.11): `std::time` + `std::io`
+        // build for macos-aarch64 — structural only, no Apple
+        // Silicon runner on this host. The lazy-bind stream
+        // must name the clock/io imports the helpers call.
+        let (dir, bin) = build_macos_arm64_fixture("tests/time_io_cross.fer");
+        let m = parse_macho_arm64(&bin);
+        let lazy = decode_bind_stream(m.lazy_bytes());
+        let names: Vec<&str> = lazy.iter().map(|e| e.3.as_str()).collect();
+        for want in ["_clock_gettime", "_read", "_write", "_open", "_close"] {
+            assert!(names.contains(&want), "import {want} missing: {names:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mac64_imports_exact() {
         // The dyld-info streams must list exactly the §4.5.1
         // imports — no more, no fewer, in the emitter's order.
@@ -7929,9 +8210,9 @@ mod tests {
         let m = parse_macho_arm64(&bin);
         // Lazy bind: one block per import, in order.
         let lazy = decode_bind_stream(m.lazy_bytes());
-        assert_eq!(lazy.len(), 22, "lazy-bind entries: {lazy:?}");
+        assert_eq!(lazy.len(), 23, "lazy-bind entries: {lazy:?}");
         // `__la_symbol_ptr` starts after the 8-byte
-        // `__dyld_private` word + the seven writable quads.
+        // `__dyld_private` word + the writable tail (allocator v2).
         let la_off = 8 + crate::arm64_emit::MAC64_DATA_QUADS_BYTES as u64;
         for (i, (seg, off, ord, name, _)) in lazy.iter().enumerate() {
             assert_eq!(*seg, 2, "lazy-bind segment for {name}");
@@ -7946,7 +8227,7 @@ mod tests {
             bind,
             [(
                 2,
-                la_off + 22 * 8,
+                la_off + 23 * 8,
                 1,
                 "dyld_stub_binder".to_string(),
                 0
@@ -7957,7 +8238,7 @@ mod tests {
         assert_eq!(m.weak_bytes(), &[0x00], "weak-bind stream");
         // Rebase: exactly the 22 lazy-pointer slots.
         let rebase = decode_rebase_stream(m.rebase_bytes());
-        assert_eq!(rebase.len(), 22, "rebase entries: {rebase:?}");
+        assert_eq!(rebase.len(), 23, "rebase entries: {rebase:?}");
         for (i, (seg, off)) in rebase.iter().enumerate() {
             assert_eq!((*seg, *off), (2, la_off + (i * 8) as u64), "rebase slot {i}");
         }
@@ -7966,36 +8247,36 @@ mod tests {
         assert_eq!(exports.len(), 1, "export trie: {exports:?}");
         assert_eq!(exports[0].0, "_main");
         assert_eq!(exports[0].1, 0, "export flags (KIND_REGULAR)");
-        // Symtab: 1 defined + 22 undefined.
+        // Symtab: 1 defined + 23 undefined + dyld_stub_binder.
         let syms = m.symtab();
-        assert_eq!(syms.len(), 24, "symtab entries: {syms:?}");
+        assert_eq!(syms.len(), 25, "symtab entries: {syms:?}");
         assert_eq!(m.iextdefsym, 0, "iextdefsym");
         assert_eq!(m.nextdefsym, 1, "nextdefsym");
         assert_eq!(m.iundefsym, 1, "iundefsym");
-        assert_eq!(m.nundefsym, 23, "nundefsym");
+        assert_eq!(m.nundefsym, 24, "nundefsym");
         let (name, n_type, n_sect, n_desc, n_value) = &syms[0];
         assert_eq!(name, "_main");
         assert_eq!(*n_type, 0x0F, "_main n_type (N_SECT|N_EXT)");
         assert_eq!(*n_sect, 1, "_main n_sect (__text)");
         assert_eq!(*n_desc, 0, "_main n_desc");
         assert_eq!(*n_value, exports[0].2, "_main address matches the export trie");
-        for (i, (name, n_type, n_sect, n_desc, n_value)) in syms[1..23].iter().enumerate() {
+        for (i, (name, n_type, n_sect, n_desc, n_value)) in syms[1..24].iter().enumerate() {
             assert_eq!(*name, MAC64_IMPORTS_TEST[i], "undefined symbol {i}");
             assert_eq!(*n_type, 0x01, "{name} n_type (N_UNDF|N_EXT)");
             assert_eq!(*n_sect, 0, "{name} n_sect");
             assert_eq!(*n_desc, (1 << 8) | 0x01, "{name} n_desc (ordinal 1, UNDEFINED_LAZY)");
             assert_eq!(*n_value, 0, "{name} n_value");
         }
-        let (name, n_type, _, n_desc, _) = &syms[23];
+        let (name, n_type, _, n_desc, _) = &syms[24];
         assert_eq!(name, "dyld_stub_binder");
         assert_eq!(*n_type, 0x01, "dyld_stub_binder n_type");
         assert_eq!(*n_desc, (1 << 8) | 0x00, "dyld_stub_binder n_desc (ordinal 1, UNDEFINED_NON_LAZY)");
         // Indirect symbol table: stubs, then lazy pointers, then __got.
-        let mut want: Vec<u32> = (1..=22).collect();
-        want.extend(1..=22);
-        want.push(23);
+        let mut want: Vec<u32> = (1..=23).collect();
+        want.extend(1..=23);
+        want.push(24);
         assert_eq!(m.indirect(), want, "indirect symbol table");
-        assert_eq!(m.nindirect, 45, "nindirect");
+        assert_eq!(m.nindirect, 47, "nindirect");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8061,7 +8342,7 @@ mod tests {
         // block-start offset is the value its stub-helper entry
         // must load.
         let lazy = decode_bind_stream(m.lazy_bytes());
-        assert_eq!(lazy.len(), 22, "lazy-bind entries");
+        assert_eq!(lazy.len(), 23, "lazy-bind entries");
         for i in 0..22 {
             // Stub: `adrp x16, slot@page` / `ldr x16, [x16,
             // #pageoff]` / `br x16`; the ADRP page offset +
@@ -8671,7 +8952,8 @@ mod tests {
         // --feros-heap sets the PT_NOTE heap request.
         assert_eq!(parse_feros_heap("48").unwrap(), 48);
         assert!(parse_feros_heap("0").is_err());
-        assert!(parse_feros_heap("57").is_err());
+        assert_eq!(parse_feros_heap("1024").unwrap(), 1024);
+        assert!(parse_feros_heap("1537").is_err());
         assert!(parse_feros_heap("x").is_err());
         let prog = parse_and_check_opts("examples/hello.fer", false).unwrap();
         let mut flags = Flags::default();
@@ -8825,11 +9107,11 @@ mod tests {
         let bytes = build_freestanding("tests/freestanding_heap.fer", false, false);
         assert_freestanding_elf(&bytes, "_start", false);
         // The bump allocator's bounds compare: `ferra_alloc`
-        // loads `__ferra_heap_end` with `movabs` (48 B8 <le64>)
-        // and compares against the new cursor.
+        // loads `__ferra_heap_end` with `movabs %r8` (49 B8
+        // <le64>, allocator v2) and compares the new cursor.
         let elf = parse_elf(&bytes);
         let heap_end = elf.symbol("__ferra_heap_end");
-        let mut pat = vec![0x48, 0xBA];
+        let mut pat = vec![0x49, 0xB8];
         pat.extend_from_slice(&heap_end.to_le_bytes());
         assert!(
             elf.text_bytes

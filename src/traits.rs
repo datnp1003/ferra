@@ -187,6 +187,7 @@ pub fn is_builtin_method_name(name: &str) -> bool {
             | "get"
             | "remove"
             | "values"
+            | "entries"
             | "sort"
             | "sqrt"
             | "pow"

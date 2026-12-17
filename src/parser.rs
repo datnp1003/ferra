@@ -401,7 +401,7 @@ impl Parser {
                     items.push(Item::Const(c));
                     item_cfgs.push(cfg_entry(&cfg, is_pub));
                 }
-                TokenKind::KwImpl => {
+            TokenKind::KwImpl => {
                     if is_test {
                         return self.err(
                             "#[test] can only be applied to a free function, not an `impl` block"
@@ -490,6 +490,7 @@ impl Parser {
             pkg_deps: HashMap::new(),
             item_files: HashMap::new(),
             item_cfgs,
+            closures: Vec::new(),
         })
     }
 
@@ -1275,6 +1276,37 @@ impl Parser {
                 }
                 Ok(Type::Named(path, args))
             }
+                // v4.11: `fn(T, U) -> R` closure/function value type
+            // (docs/design/V4.11.md §2.2); `fn(T)` returns `()`.
+            TokenKind::KwFn => {
+                self.advance(); // 'fn'
+                self.expect(&TokenKind::LParen, "'(' after 'fn' in a function type")?;
+                let mut params = Vec::new();
+                if !self.check(&TokenKind::RParen) {
+                    loop {
+                        params.push(self.parse_type()?);
+                        if self.check(&TokenKind::Comma) {
+                            self.advance();
+                            if self.check(&TokenKind::RParen) {
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "')'")?;
+                let ret = if self.check(&TokenKind::Arrow) {
+                    self.advance();
+                    self.parse_type()?
+                } else {
+                    Type::Unit
+                };
+                Ok(Type::Fn {
+                    params,
+                    ret: Box::new(ret),
+                })
+            }
             // v4.0: `impl Trait` — an opaque return type
             // (docs/design/V4.0.md §8.5). Only valid as a
             // function's return type; the type checker enforces
@@ -1802,6 +1834,74 @@ impl Parser {
         Ok(expr)
     }
 
+    /// v4.11: parse a closure literal after seeing `|` or `||`
+    /// in operand position: `|x, mut y: i64| expr`,
+    /// `|x| -> i64 { ... }`, `|| expr`. The body is a block or
+    /// a full expression (greedy, as in Rust).
+    fn parse_closure(&mut self) -> Result<Expr, ParseError> {
+        let open = self.advance(); // '|' or '||'
+        let mut params: Vec<ClosureParam> = Vec::new();
+        if matches!(open.kind, TokenKind::Pipe) {
+            loop {
+                let mutable = if self.check(&TokenKind::KwMut) {
+                    self.advance();
+                    true
+                } else {
+                    false
+                };
+                let (name, _, _) = self.expect_ident().map_err(|_| {
+                    ParseError {
+                        message: "expected a closure parameter name after '|' (write `|| ...` for a closure with no parameters)".to_string(),
+                        line: open.line,
+                        col: open.col,
+                        file: None,
+                    }
+                })?;
+                let ty = if self.check(&TokenKind::Colon) {
+                    self.advance();
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                params.push(ClosureParam { name, mutable, ty });
+                if self.check(&TokenKind::Comma) {
+                    self.advance();
+                    if self.check(&TokenKind::Pipe) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+            self.expect(&TokenKind::Pipe, "'|' after the closure parameters")?;
+        }
+        let ret = if self.check(&TokenKind::Arrow) {
+            self.advance();
+            let t = self.parse_type()?;
+            if !self.check(&TokenKind::LBrace) {
+                return self.err(
+                    "a closure with a return type annotation needs a block body: `|x| -> i64 { ... }`"
+                        .to_string(),
+                );
+            }
+            Some(t)
+        } else {
+            None
+        };
+        let body = if self.check(&TokenKind::LBrace) {
+            Expr::Block(self.parse_block()?)
+        } else {
+            self.parse_expr()?
+        };
+        Ok(Expr::Closure {
+            id: 0,
+            params,
+            ret,
+            body: Box::new(body),
+            line: open.line,
+        })
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
         match self.peek_kind().clone() {
             TokenKind::Int(s) => {
@@ -1936,6 +2036,10 @@ impl Parser {
                 let stmts = self.parse_block()?;
                 Ok(Expr::Block(stmts))
             }
+            // v4.11: closure literal in operand position
+            // (docs/design/V4.11.md §1). `|`/`||` in operator
+            // position stay bitwise/logical or (parse_binary).
+            TokenKind::Pipe | TokenKind::OrOr => self.parse_closure(),
             TokenKind::KwIf => self.parse_if(),
             TokenKind::KwLoop => {
                 self.advance();
