@@ -208,6 +208,8 @@ const FEROS_BIGHEAP_THRESHOLD: u64 = 56 * 1024 * 1024;
 /// alphabetical order within each DLL; `build_idata` lays them
 /// out in this order.
 const WIN_IMPORTS: &[(&str, &str)] = &[
+    // `std::fs::read_up_to("/dev/urandom")` (crypto::random_bytes).
+    ("bcryptprimitives.dll", "ProcessPrng"),
     ("kernel32.dll", "AcquireSRWLockExclusive"),
     ("kernel32.dll", "CloseHandle"),
     ("kernel32.dll", "CreateFileA"),
@@ -13282,10 +13284,43 @@ impl Emitter {
         self.mem_rbp(&[0x8B], RDI, -16); // dst = pathbuf
         self.bytes(&[0xF3, 0xA4]); // rep movsb
         self.bytes(&[0xC6, 0x07, 0x00]); // movb $0, (%rdi) (NUL)
+        if self.is_windows() {
+            // ponytail: Windows has no /dev/urandom; exactly that path
+            // fills the buffer from ProcessPrng (the CSPRNG Rust's std uses).
+            self.mem_rbp(&[0x8B], RDI, -56); // path
+            self.mem_base(&[0x8B], RAX, RDI, -8); // len
+            self.imm8_reg(7, RAX, 12); // cmp $12, %rax
+            self.jcc_local(CC_JNE, "fru_win_open");
+            self.mem_rbp(&[0x8B], RDI, -16); // pathbuf (NUL at +12)
+            self.mov_imm64_reg(RAX, u64::from_le_bytes(*b"/dev/ura"));
+            self.mem_base(&[0x39], RAX, RDI, 0); // cmp %rax, (%rdi)
+            self.jcc_local(CC_JNE, "fru_win_open");
+            self.mov_imm64_reg(RAX, u64::from_le_bytes(*b"urandom\0"));
+            self.mem_base(&[0x39], RAX, RDI, 5); // cmp %rax, 5(%rdi)
+            self.jcc_local(CC_JNE, "fru_win_open");
+            self.mem_rbp(&[0x8B], RDI, -40); // buf = ferra_alloc(n)
+            self.call_sym("ferra_alloc");
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_code(CC_JE, "ferra_panic_oom");
+            self.mem_rbp(&[0x89], RAX, -24); // buf
+            self.rr(&[0x89], RAX, RCX); // pbData
+            self.mem_rbp(&[0x8B], RDX, -40); // cbData = n
+            self.win_prologue(0);
+            self.win_call("ProcessPrng"); // documented to always succeed
+            self.mem_rbp(&[0x8B], RAX, -40);
+            self.mem_rbp(&[0x89], RAX, -32); // len = n
+            self.jmp_local("fru_build");
+            self.local("fru_win_open");
+        }
         self.mem_rbp(&[0x8B], RDI, -16); // open(pathbuf, O_RDONLY)
         self.bytes(&[0x31, 0xF6]); // xor %esi, %esi
         self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
-        if self.is_macos() {
+        if self.is_windows() {
+            self.rr(&[0x89], RDI, RCX); // lpFileName
+            self.mov_imm32_reg_zext(RDX, 0x8000_0000); // GENERIC_READ
+            self.win_create_file(3, 0); // OPEN_EXISTING
+            self.win_check_handle("fru_open_err");
+        } else if self.is_macos() {
             self.mac_call("open");
             self.imm8_reg(7, RAX, 0xFF); // cmp $-1, %rax
             self.jcc_local(CC_JE, "fru_open_err");
@@ -13313,7 +13348,11 @@ impl Emitter {
         self.mem_rbp(&[0x03], RSI, -32); // add -32(%rbp), %rsi (buf+len)
         self.mem_rbp(&[0x8B], RDX, -40); // n
         self.mem_rbp(&[0x2B], RDX, -32); // sub -32(%rbp), %rdx (n-len)
-        if self.is_macos() {
+        if self.is_windows() {
+            self.call_sym("ferra_win_read"); // -1 on failure, 0 at EOF
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_local(CC_JS, "fru_read_err");
+        } else if self.is_macos() {
             self.mac_call("read");
             self.imm8_reg(7, RAX, 0xFF); // cmp $-1, %rax
             self.jcc_local(CC_JE, "fru_read_err");
@@ -13329,11 +13368,16 @@ impl Emitter {
         self.jmp_local("fru_loop");
         self.local("fru_done");
         self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
-        if self.is_macos() {
+        if self.is_windows() {
+            self.win_close_handle();
+        } else if self.is_macos() {
             self.mac_call("close");
         } else {
             self.mov_imm32_reg(RAX, 3); // SYS_close
             self.syscall();
+        }
+        if self.is_windows() {
+            self.local("fru_build");
         }
         // vec = ferra_alloc(16 + len * 8); len at +0, cap at +8.
         self.mem_rbp(&[0x8B], RAX, -32); // len
@@ -13399,7 +13443,9 @@ impl Emitter {
         self.ret();
         self.local("fru_read_err");
         self.mem_rbp(&[0x8B], RDI, -8); // close(fd)
-        if self.is_macos() {
+        if self.is_windows() {
+            self.win_close_handle();
+        } else if self.is_macos() {
             self.mac_call("close");
         } else {
             self.mov_imm32_reg(RAX, 3); // SYS_close
