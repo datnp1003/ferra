@@ -989,11 +989,9 @@ fn build_program(
     // v4.9: IR optimisation (docs/design/V4.9.md), mirrored
     // by `ir_optimise` in the Ferra-written compiler.
     opt::optimise(&mut ir_prog);
-    // `std::net` (docs/design/NET.md §1) is Linux-only in v1: a program
-    // that uses it must not cross-compile to Windows or macOS.
-    if flags.target.is_windows() && ir_uses_net(&ir_prog) {
-        return Err("error: std::net is not supported on Windows yet".to_string());
-    }
+    // `std::net` (docs/design/NET.md §1) works on Linux (raw
+    // syscalls) and Windows (Winsock, §1.9); a program that
+    // uses it must not cross-compile to macOS or FerOS.
     if flags.target.is_macos() && ir_uses_net(&ir_prog) {
         return Err("error: std::net is not supported on macOS yet".to_string());
     }
@@ -6095,7 +6093,7 @@ mod tests {
         // also builds for macos-x86_64 (structural only).
         let (dir, exe) = build_windows_fixture("tests/time_io_cross.fer");
         let (dlls, fns) = parse_pe_imports(&exe);
-        assert_eq!(dlls, ["kernel32.dll", "shell32.dll"]);
+        assert_eq!(dlls, ["kernel32.dll", "shell32.dll", "ws2_32.dll"]);
         for want in [
             "GetLastError",
             "GetStdHandle",
@@ -6179,18 +6177,80 @@ mod tests {
     }
 
     #[test]
-    fn net_windows_rejected() {
-        // docs/design/NET.md §1: `std::net` is Linux-only in v1 — a Windows
-        // build of a program that uses it must fail naming
-        // `std::net` and Windows, not silently miscompile.
-        let prog = parse_and_check("tests/net_tcp_echo.fer").unwrap();
-        let flags = Flags {
-            target: Target::WindowsX86_64,
-            ..Default::default()
-        };
-        let err = build_program(&prog, "tests/net_tcp_echo.fer", &flags).unwrap_err();
-        assert!(err.contains("std::net"), "{err}");
-        assert!(err.contains("Windows"), "{err}");
+    fn net_windows_builds() {
+        // docs/design/NET.md §1.9: `std::net` builds for Windows
+        // (Winsock via `ws2_32.dll`). Structural here — PE32+
+        // headers + the full Winsock import set; execution
+        // under Wine in `win_net_under_wine` when available.
+        // Every net fixture must build, so each helper's
+        // imports resolve.
+        for fixture in [
+            "tests/net_tcp_echo.fer",
+            "tests/net_udp_echo.fer",
+            "tests/net_ipv6_echo.fer",
+            "tests/net_timeouts.fer",
+            "tests/net_nonblocking.fer",
+            "tests/net_shutdown.fer",
+            "tests/net_try_clone.fer",
+            "tests/net_local_addr.fer",
+            "tests/net_tcp_bind_fail.fer",
+            "tests/net_tcp_connect_refused.fer",
+        ] {
+            let (dir, exe) = build_windows_fixture(fixture);
+            let bytes = fs::read(&exe).unwrap();
+            assert_eq!(&bytes[0..2], b"MZ", "{fixture}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        let (dir, exe) = build_windows_fixture("tests/net_tcp_echo.fer");
+        let (dlls, fns) = parse_pe_imports(&exe);
+        assert_eq!(dlls, ["kernel32.dll", "shell32.dll", "ws2_32.dll"]);
+        for want in [
+            "WSAStartup",
+            "WSAGetLastError",
+            "WSAIoctl",
+            "WSADuplicateSocketW",
+            "WSASocketW",
+            "socket",
+            "bind",
+            "listen",
+            "accept",
+            "connect",
+            "send",
+            "recv",
+            "sendto",
+            "recvfrom",
+            "closesocket",
+            "shutdown",
+            "setsockopt",
+            "ioctlsocket",
+            "getsockname",
+            "GetCurrentProcessId",
+        ] {
+            assert!(fns.iter().any(|f| f == want), "import {want} missing: {fns:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn win_net_under_wine() {
+        // docs/design/NET.md §1.9 execution gate: the TCP echo
+        // fixture under Wine (loopback bind/accept/connect/
+        // write/read through Winsock). Skips without Wine —
+        // never faked.
+        if !wine_available() {
+            eprintln!("skipping win_net_under_wine: wine not installed");
+            return;
+        }
+        let (dir, exe) = build_windows_fixture("tests/net_tcp_echo.fer");
+        let out = run_under_wine(&exe, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "wine stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "ping\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6853,7 +6913,7 @@ mod tests {
         // with the import table docs/design/WINDOWS-MACOS.md §4.1 promises.
         let (dir, exe) = build_windows_fixture("tests/fib.fer");
         let (dlls, fns) = parse_pe_imports(&exe);
-        assert_eq!(dlls, ["kernel32.dll", "shell32.dll"], "import DLLs: {dlls:?}");
+        assert_eq!(dlls, ["kernel32.dll", "shell32.dll", "ws2_32.dll"], "import DLLs: {dlls:?}");
         for want in [
             "AcquireSRWLockExclusive",
             "CloseHandle",
@@ -6882,6 +6942,50 @@ mod tests {
         ] {
             assert!(fns.iter().any(|f| f == want), "import {want} missing: {fns:?}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn win_big_frame_stack_probes() {
+        // The fixture's 450 locals overflow the default
+        // 2 MiB test-thread stack in the debug compiler;
+        // run the body on a large-stack thread.
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(win_big_frame_stack_probes_body)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn win_big_frame_stack_probes_body() {
+        // Regression (ferbrowser-gui.exe AV on real Windows,
+        // 2026-12-17): main had a 0x86a0 frame and the first
+        // call after `sub $frame, %rsp` touched ~34 KiB below
+        // the committed stack, skipping the single Windows
+        // guard page. Prologues with frame > 4096 must probe
+        // every frame page (`orq $0, -off(%rbp)`), and the PE
+        // stack reserve must cover Ferra's large frames.
+        let (dir, exe) = build_windows_fixture("tests/big_frame.fer");
+        let b = fs::read(&exe).unwrap();
+        let probe4096: [u8; 8] = [0x48, 0x83, 0x8D, 0x00, 0xF0, 0xFF, 0xFF, 0x00];
+        let probe8192: [u8; 8] = [0x48, 0x83, 0x8D, 0x00, 0xE0, 0xFF, 0xFF, 0x00];
+        assert!(
+            b.windows(8).any(|w| w == probe4096),
+            "missing stack probe at -4096(%rbp)"
+        );
+        assert!(
+            b.windows(8).any(|w| w == probe8192),
+            "missing stack probe at -8192(%rbp)"
+        );
+        // Optional header at e_lfanew + 24; SizeOfStackReserve
+        // at +72, SizeOfStackCommit at +80.
+        let e_lfanew = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
+        let opt = e_lfanew + 24;
+        let reserve = u64::from_le_bytes(b[opt + 72..opt + 80].try_into().unwrap());
+        let commit = u64::from_le_bytes(b[opt + 80..opt + 88].try_into().unwrap());
+        assert_eq!(reserve, 0x4000000, "SizeOfStackReserve");
+        assert_eq!(commit, 0x10000, "SizeOfStackCommit");
         let _ = fs::remove_dir_all(&dir);
     }
 

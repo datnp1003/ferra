@@ -90,11 +90,8 @@ pub fn emit(prog: &IrProgram) -> Result<Vec<u8>, String> {
 /// ABI — only the object format and the OS runtime differ (see
 /// docs/design/WINDOWS-MACOS.md).
 pub fn emit_windows(prog: &IrProgram) -> Result<Vec<u8>, String> {
-    // `std::net` (docs/design/NET.md §1) is Linux-only in v1: defence in
-    // depth behind the `build_program` gate in main.rs.
-    if prog_uses_net(prog) {
-        return Err("std::net is not supported on Windows yet".to_string());
-    }
+    // `std::net` works on Windows via `ws2_32.dll` (docs/design/NET.md
+    // §1.9, implemented 2026-12-17): the `emit_net_*_win` helpers.
     let mut e = Emitter::new_for(OsTarget::Windows);
     e.emit_program(prog);
     e.finish(prog)
@@ -218,6 +215,7 @@ const WIN_IMPORTS: &[(&str, &str)] = &[
     ("kernel32.dll", "ExitProcess"),
     ("kernel32.dll", "ExitThread"),
     ("kernel32.dll", "GetCommandLineW"),
+    ("kernel32.dll", "GetCurrentProcessId"),
     ("kernel32.dll", "GetLastError"),
     ("kernel32.dll", "GetStdHandle"),
     ("kernel32.dll", "GetSystemTimeAsFileTime"),
@@ -237,6 +235,26 @@ const WIN_IMPORTS: &[(&str, &str)] = &[
     ("kernel32.dll", "WideCharToMultiByte"),
     ("kernel32.dll", "WriteFile"),
     ("shell32.dll", "CommandLineToArgvW"),
+    // `std::net` on Windows (docs/design/NET.md §1.9): Winsock 2.
+    ("ws2_32.dll", "accept"),
+    ("ws2_32.dll", "bind"),
+    ("ws2_32.dll", "closesocket"),
+    ("ws2_32.dll", "connect"),
+    ("ws2_32.dll", "getsockname"),
+    ("ws2_32.dll", "ioctlsocket"),
+    ("ws2_32.dll", "listen"),
+    ("ws2_32.dll", "recv"),
+    ("ws2_32.dll", "recvfrom"),
+    ("ws2_32.dll", "send"),
+    ("ws2_32.dll", "sendto"),
+    ("ws2_32.dll", "setsockopt"),
+    ("ws2_32.dll", "shutdown"),
+    ("ws2_32.dll", "socket"),
+    ("ws2_32.dll", "WSADuplicateSocketW"),
+    ("ws2_32.dll", "WSAGetLastError"),
+    ("ws2_32.dll", "WSAIoctl"),
+    ("ws2_32.dll", "WSASocketW"),
+    ("ws2_32.dll", "WSAStartup"),
 ];
 
 /// macOS imports (fixed list, always emitted whole — see
@@ -1152,6 +1170,18 @@ impl Emitter {
             self.data
                 .insert("ferra_image_end".to_string(), self.rodata.len());
         }
+        if self.is_windows() {
+            // Winsock lazy-init state (docs/design/NET.md §1.9):
+            // an SRWLOCK plus a ready flag, both zero-initialised.
+            // Windows-only quads past the 5200-byte tail, so the
+            // Linux/macOS layouts (and the Ferra-written compiler
+            // mirror) are unchanged.
+            self.data
+                .insert("ferra_wsa_lock".to_string(), argc_off + 5200);
+            self.data
+                .insert("ferra_wsa_ready".to_string(), argc_off + 5208);
+            self.rodata.extend_from_slice(&[0u8; 16]);
+        }
     }
 
     /// Resolve all fixups against the final layout and write the
@@ -1651,8 +1681,12 @@ fn write_pe(
     put_u32(&mut out, o + 64, 0); // CheckSum (optional for executables)
     put_u16(&mut out, o + 68, 3); // Subsystem: console
     put_u16(&mut out, o + 70, 0x8160); // DllCharacteristics: NX + ASLR + ...
-    put_u64(&mut out, o + 72, 0x100000); // SizeOfStackReserve (1 MiB)
-    put_u64(&mut out, o + 80, 0x1000); // SizeOfStackCommit (4 KiB)
+    // 64 MiB reserve (virtual only): Ferra frames run to
+    // hundreds of KiB (one 8-byte slot per temp), so the old
+    // 1 MiB reserve overflowed on deep browser call chains;
+    // CreateThread with size 0 inherits these values too.
+    put_u64(&mut out, o + 72, 0x4000000); // SizeOfStackReserve (64 MiB)
+    put_u64(&mut out, o + 80, 0x10000); // SizeOfStackCommit (64 KiB)
     put_u64(&mut out, o + 88, 0x100000); // SizeOfHeapReserve (1 MiB)
     put_u64(&mut out, o + 96, 0x1000); // SizeOfHeapCommit (4 KiB)
     put_u32(&mut out, o + 104, 0); // LoaderFlags
@@ -2553,6 +2587,26 @@ impl Emitter {
         self.sym(&f.name);
         self.b(0x55); // push %rbp
         self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+        if frame > 4096 {
+            // Stack probe: Windows commits stack pages lazily
+            // behind a single guard page, so jumping straight
+            // to `sub $frame, %rsp` and touching the frame
+            // bottom (first call pushes there) skips the guard
+            // page and faults instead of growing the stack
+            // (ferbrowser-gui.exe AV at main, frame 0x86a0,
+            // 2026-12-17). Touch every page of the frame in
+            // descending order first: `orq $0, -off(%rbp)`.
+            // No register is clobbered, so incoming argument
+            // registers survive. Mirrored in codegen.rs (asm
+            // text) and ferra-src-clean/codegen_codegen.fer.
+            let mut off = 4096usize;
+            while off <= frame {
+                self.bytes(&[0x48, 0x83, 0x8D]); // orq $0, disp32(%rbp)
+                self.u32((-(off as i64)) as u32);
+                self.b(0x00);
+                off += 4096;
+            }
+        }
         if frame > 0 {
             self.b(0x48);
             self.b(0x81);
@@ -3905,8 +3959,13 @@ impl Emitter {
         self.emit_channel_try_recv();
         self.emit_channel_new_unbounded();
         self.emit_channel_select2();
-        // `std::net` (docs/design/NET.md §1): the socket runtime — Linux raw
-        // syscalls only (see the `emit_net_*` helpers below).
+        // `std::net` (docs/design/NET.md §1): the socket runtime.
+        // Address parsing/formatting and the box layout are
+        // shared; the OS-touching helpers are Linux raw syscalls
+        // (`emit_net_*`) or Winsock calls (`emit_net_*_win`,
+        // docs/design/NET.md §1.9). macOS/FerOS reject `std::net`
+        // before emission, so their (unreachable) helpers stay
+        // the Linux-shaped ones.
         self.emit_net_parse_addr();
         self.emit_net_parse_addr6();
         self.emit_net_sockaddr();
@@ -3914,23 +3973,43 @@ impl Emitter {
         self.emit_net_put_u32();
         self.emit_net_put_ipv6();
         self.emit_net_box_new();
-        self.emit_net_tcp_bind();
-        self.emit_net_udp_bind();
-        self.emit_net_tcp_accept();
-        self.emit_net_tcp_connect();
-        self.emit_net_tcp_read();
-        self.emit_net_tcp_write_all();
-        self.emit_net_tcp_write_str();
-        self.emit_net_udp_send_to();
-        self.emit_net_udp_recv_from();
-        self.emit_net_close();
-        // v4.2 (docs/design/V4.2.md §1.5/§4.1): socket extensions.
-        self.emit_net_shutdown();
-        self.emit_net_clone();
-        self.emit_net_set_timeout(true);
-        self.emit_net_set_timeout(false);
-        self.emit_net_set_nonblocking();
-        self.emit_net_local_addr();
+        if self.is_windows() {
+            self.emit_win_wsa_init();
+            self.emit_net_tcp_bind_win();
+            self.emit_net_udp_bind_win();
+            self.emit_net_tcp_accept_win();
+            self.emit_net_tcp_connect_win();
+            self.emit_net_tcp_read_win();
+            self.emit_net_tcp_write_all_win();
+            self.emit_net_tcp_write_str_win();
+            self.emit_net_udp_send_to_win();
+            self.emit_net_udp_recv_from_win();
+            self.emit_net_close_win();
+            self.emit_net_shutdown_win();
+            self.emit_net_clone_win();
+            self.emit_net_set_timeout_win(true);
+            self.emit_net_set_timeout_win(false);
+            self.emit_net_set_nonblocking_win();
+            self.emit_net_local_addr_win();
+        } else {
+            self.emit_net_tcp_bind();
+            self.emit_net_udp_bind();
+            self.emit_net_tcp_accept();
+            self.emit_net_tcp_connect();
+            self.emit_net_tcp_read();
+            self.emit_net_tcp_write_all();
+            self.emit_net_tcp_write_str();
+            self.emit_net_udp_send_to();
+            self.emit_net_udp_recv_from();
+            self.emit_net_close();
+            // v4.2 (docs/design/V4.2.md §1.5/§4.1): socket extensions.
+            self.emit_net_shutdown();
+            self.emit_net_clone();
+            self.emit_net_set_timeout(true);
+            self.emit_net_set_timeout(false);
+            self.emit_net_set_nonblocking();
+            self.emit_net_local_addr();
+        }
         self.emit_net_utf8_validate();
         self.emit_string_from_utf8();
         self.emit_panic(
@@ -7631,7 +7710,14 @@ impl Emitter {
     /// address bytes from `addr`, scope id 0). No return value.
     fn emit_net_sockaddr6(&mut self) {
         self.sym("ferra_net_sockaddr6");
-        self.bytes(&[0x66, 0xC7, 0x02, 0x0A, 0x00]); // movw $10, (%rdx)
+        // AF_INET6 is 10 on Linux, 23 on Windows; the rest of
+        // the 28-byte layout (port, flowinfo, address, scope)
+        // is identical (docs/design/NET.md §1.9).
+        if self.is_windows() {
+            self.bytes(&[0x66, 0xC7, 0x02, 0x17, 0x00]); // movw $23, (%rdx)
+        } else {
+            self.bytes(&[0x66, 0xC7, 0x02, 0x0A, 0x00]); // movw $10, (%rdx)
+        }
         // Port: network order via rol $8 on the low 16 bits.
         self.mov_imm32_reg(RCX, 0);
         self.rr(&[0x89], RSI, RCX); // mov %rsi, %rcx (port)
@@ -9053,6 +9139,1176 @@ impl Emitter {
         self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (payload)
         self.emit_net_ok_ret();
         self.local("la_err");
+        self.emit_net_err(".Lferra_net_local_addr_err");
+    }
+
+    // ---------- `std::net` on Windows (docs/design/NET.md §1.9) ----------
+    //
+    // Winsock 2 (`ws2_32.dll`) variants of the socket helpers
+    // above, with the same internal System V signatures, box
+    // layout (`[SOCKET:8][flags:8]`), `Result` boxes and fixed
+    // error strings as Linux. Differences that matter:
+    // `SOCKET` is a 64-bit handle and `INVALID_SOCKET` is -1
+    // (checked with a full-width compare, never a sign test);
+    // int-returning calls fail with `SOCKET_ERROR` (-1 in
+    // `%eax`); `AF_INET6` is 23, `SOL_SOCKET` is 0xFFFF,
+    // `SO_REUSEADDR` is 4, `IPV6_V6ONLY` is 27, timeouts are a
+    // `DWORD` of milliseconds (`SO_RCVTIMEO` 0x1006 /
+    // `SO_SNDTIMEO` 0x1005), and non-blocking mode is
+    // `ioctlsocket(FIONBIO)` instead of `fcntl(O_NONBLOCK)`.
+    // `WSAStartup` runs lazily, once, under an SRWLOCK
+    // (`ferra_win_wsa_init`), so programs that never open a
+    // socket never initialise Winsock. There is no
+    // `WSACleanup`: process exit tears Winsock down, the same
+    // policy as every other runtime resource here.
+
+    /// `cmp $imm32, %eax` — the `SOCKET_ERROR` (-1) check for
+    /// int-returning Winsock calls (the upper 32 bits of `%rax`
+    /// are undefined for an `int` return, so a 64-bit compare
+    /// against -1 would be wrong).
+    fn cmp_eax_imm32(&mut self, imm: u32) {
+        self.b(0x3D); // cmp $imm32, %eax
+        self.u32(imm);
+    }
+
+    /// Windows only: `ferra_win_wsa_init() -> %rax` (0 = ready,
+    /// -1 = `WSAStartup` failed). Lazy and once-only: an
+    /// SRWLOCK (`ferra_wsa_lock`) serialises first use from
+    /// any thread, `ferra_wsa_ready` records success. A failure
+    /// leaves the flag clear, so a later call retries. Frame
+    /// (432 bytes): -8 result, -424..-17 `WSADATA` (408 bytes).
+    fn emit_win_wsa_init(&mut self) {
+        self.sym("ferra_win_wsa_init");
+        self.emit_net_frame(432);
+        self.mem_rbp(&[0xC7], 0, -8); // movq $0, -8(%rbp) (result)
+        self.u32(0);
+        self.lea_rip(RCX, "ferra_wsa_lock");
+        self.win_prologue(0);
+        self.win_call("AcquireSRWLockExclusive");
+        self.load_rip(RAX, "ferra_wsa_ready");
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax (ready?)
+        self.jcc_local(CC_JNE, "wsa_release");
+        // WSAStartup(MAKEWORD(2, 2), &wsadata).
+        self.mov_imm32_reg(RCX, 0x0202);
+        self.mem_rbp(&[0x8D], RDX, -424); // lea -424(%rbp), %rdx
+        self.win_prologue(0);
+        self.win_call("WSAStartup");
+        self.bytes(&[0x85, 0xC0]); // test %eax, %eax (0 = success)
+        self.jcc_local(CC_JE, "wsa_ready_set");
+        self.mem_rbp(&[0xC7], 0, -8); // movq $-1, -8(%rbp) (result)
+        self.u32(0xFFFF_FFFF);
+        self.jmp_local("wsa_release");
+        self.local("wsa_ready_set");
+        self.mov_imm32_reg(RAX, 1);
+        self.store_rip(RAX, "ferra_wsa_ready");
+        self.local("wsa_release");
+        self.lea_rip(RCX, "ferra_wsa_lock");
+        self.win_prologue(0);
+        self.win_call("ReleaseSRWLockExclusive");
+        self.mem_rbp(&[0x8B], RAX, -8); // mov -8(%rbp), %rax (result)
+        self.b(0xC9); // leave
+        self.ret();
+    }
+
+    /// Windows analogue of `emit_net_eagain`: classify a failed
+    /// Winsock call via `WSAGetLastError`. `WSAEWOULDBLOCK`
+    /// (10035, non-blocking) and `WSAETIMEDOUT` (10060, a
+    /// `SO_RCVTIMEO`/`SO_SNDTIMEO` expiry) both route through
+    /// the box flags word exactly like Linux `EAGAIN`:
+    /// non-blocking bit 0 → `would_block`, else the
+    /// `timeout_bit` (2 = read, 4 = write) → `timed_out`, else
+    /// fall through to `done` (the generic error path the
+    /// caller writes next). Any other error code also falls
+    /// through to `done`. `check` is this site's scratch label.
+    /// Clobbers `%rax`, `%rcx`, `%rdx`; must be emitted
+    /// immediately after the failing call, before any other
+    /// Winsock call can overwrite the last-error code.
+    fn emit_win_net_eagain(
+        &mut self,
+        box_slot: i32,
+        timeout_bit: u32,
+        check: &'static str,
+        done: &'static str,
+        would_block: &'static str,
+        timed_out: &'static str,
+    ) {
+        self.win_prologue(0);
+        self.win_call("WSAGetLastError"); // eax = WSA error code
+        self.cmp_eax_imm32(10035); // WSAEWOULDBLOCK
+        self.jcc_local(CC_JE, check);
+        self.cmp_eax_imm32(10060); // WSAETIMEDOUT
+        self.jcc_local(CC_JE, check);
+        self.jmp_local(done);
+        self.local(check);
+        self.mem_rbp(&[0x8B], RCX, box_slot); // mov box_slot(%rbp), %rcx (box)
+        self.mem_base(&[0x8B], RDX, RCX, 8); // mov 8(%rcx), %rdx (flags)
+        self.mov_imm32_reg(RCX, 1);
+        self.rr(&[0x85], RCX, RDX); // test $1, %rdx (nonblocking?)
+        self.jcc_local(CC_JNE, would_block);
+        self.mov_imm32_reg(RCX, timeout_bit);
+        self.rr(&[0x85], RCX, RDX); // test $bit, %rdx (timeout set?)
+        self.jcc_local(CC_JNE, timed_out);
+        self.local(done);
+    }
+
+    /// Windows only: format the sockaddr at `sockaddr_disp`
+    /// (`%rbp`-relative) as `"a.b.c.d:port"` (AF_INET) or
+    /// `"[ipv6]:port"` (AF_INET6 = 23) at the cursor in
+    /// `cursor_slot`, advancing the cursor past the port. The
+    /// caller initialises the cursor to its buffer start and
+    /// defines `err` (unknown family). Used by
+    /// `ferra_net_udp_recv_from` and `ferra_net_local_addr`;
+    /// the sockaddr layouts match Linux field-for-field
+    /// (family/port/address at the same offsets), only the
+    /// AF_INET6 value differs.
+    fn emit_win_format_addr(
+        &mut self,
+        sockaddr_disp: i32,
+        cursor_slot: i32,
+        v4: &'static str,
+        v6: &'static str,
+        port: &'static str,
+        err: &'static str,
+    ) {
+        self.mem_rbp(&[0x0F, 0xB7], RAX, sockaddr_disp); // movzwq family, %rax
+        self.mov_imm32_reg(RCX, 2); // AF_INET
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax (family vs 2)
+        self.jcc_local(CC_JE, v4);
+        self.mov_imm32_reg(RCX, 23); // AF_INET6 (Windows)
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax (family vs 23)
+        self.jcc_local(CC_JE, v6);
+        self.jmp_local(err);
+        // v4: four octets at sockaddr+4..+7, then ':'.
+        self.local(v4);
+        for i in 0..4 {
+            self.mem_rbp(&[0x8B], RDI, cursor_slot); // cursor
+            self.mem_rbp(&[0x0F, 0xB6], RSI, sockaddr_disp + 4 + i); // octet
+            self.call_sym("ferra_net_put_u32");
+            self.mem_rbp(&[0x89], RAX, cursor_slot); // cursor = end
+            self.mem_rbp(&[0x8B], RAX, cursor_slot);
+            self.bytes(&[0xC6, 0x00, if i < 3 { 0x2E } else { 0x3A }]); // '.' / ':'
+            self.reg_op(&[0xFF], 0, RAX); // inc %rax
+            self.mem_rbp(&[0x89], RAX, cursor_slot);
+        }
+        self.jmp_local(port);
+        // v6: '[' + RFC 5952 form (address at sockaddr+8) + "]:".
+        self.local(v6);
+        self.mem_rbp(&[0x8B], RAX, cursor_slot);
+        self.bytes(&[0xC6, 0x00, 0x5B]); // movb $'[', (%rax)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax
+        self.mem_rbp(&[0x89], RAX, cursor_slot);
+        self.mem_rbp(&[0x8D], RDI, sockaddr_disp + 8); // addr
+        self.mem_rbp(&[0x8B], RSI, cursor_slot); // cursor
+        self.call_sym("ferra_net_put_ipv6");
+        self.mem_rbp(&[0x89], RAX, cursor_slot);
+        self.mem_rbp(&[0x8B], RAX, cursor_slot);
+        self.bytes(&[0xC6, 0x00, 0x5D]); // movb $']', (%rax)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax
+        self.bytes(&[0xC6, 0x00, 0x3A]); // movb $':', (%rax)
+        self.reg_op(&[0xFF], 0, RAX); // inc %rax
+        self.mem_rbp(&[0x89], RAX, cursor_slot);
+        // Port: network order at sockaddr+2 — swap the bytes.
+        self.local(port);
+        self.mem_rbp(&[0x8B], RDI, cursor_slot); // cursor
+        self.mem_rbp(&[0x0F, 0xB7], RAX, sockaddr_disp + 2); // sin_port
+        self.bytes(&[0x66, 0xC1, 0xC0, 0x08]); // rol $8, %ax
+        self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (port)
+        self.call_sym("ferra_net_put_u32");
+        self.mem_rbp(&[0x89], RAX, cursor_slot); // cursor = end
+    }
+
+    /// Windows `ferra_net_tcp_bind` / `ferra_net_udp_bind`
+    /// (addr in %rdi) -> `Result<Socket, String>`: parse,
+    /// `WSAStartup` (lazy), `socket` + `bind` (+ `listen` for
+    /// TCP). Same 112-byte frame as Linux. The reuse option
+    /// differs by design: Linux `SO_REUSEADDR` lets a TCP
+    /// listener rebind past `TIME_WAIT` but never allows two
+    /// simultaneous listeners, while Windows `SO_REUSEADDR`
+    /// *does* allow a duplicate bind — so the TCP listener
+    /// sets `SO_EXCLUSIVEADDRUSE` instead, preserving the
+    /// Ferra-level "second bind fails" semantics. UDP keeps
+    /// `SO_REUSEADDR` (duplicate UDP binds are allowed on
+    /// Linux too). Option failures are ignored, as on Linux.
+    fn emit_net_bind_win(&mut self, udp: bool) {
+        let (bad, sock4, sock, sockaddr, sa4, bind, close_err, bind_err) = if udp {
+            (
+                "wub_bad_addr",
+                "wub_sock4",
+                "wub_sock",
+                "wub_sockaddr",
+                "wub_sa4",
+                "wub_bind",
+                "wub_close_err",
+                "wub_bind_err",
+            )
+        } else {
+            (
+                "wtb_bad_addr",
+                "wtb_sock4",
+                "wtb_sock",
+                "wtb_sockaddr",
+                "wtb_sa4",
+                "wtb_bind",
+                "wtb_close_err",
+                "wtb_bind_err",
+            )
+        };
+        if udp {
+            self.sym("ferra_net_udp_bind");
+        } else {
+            self.sym("ferra_net_tcp_bind");
+        }
+        self.emit_net_frame(112);
+        self.mem_rbp(&[0x89], RDI, -8); // mov %rdi, -8(%rbp) (addr)
+        self.mem_rbp(&[0x8D], RSI, -64); // lea -64(%rbp), %rsi (parse-out)
+        self.call_sym("ferra_net_parse_addr");
+        self.mem_rbp(&[0x89], RAX, -24); // mov %rax, -24(%rbp) (family)
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax (family)
+        self.jcc_local(CC_JE, bad);
+        self.call_sym("ferra_win_wsa_init");
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax (WSA ready?)
+        self.jcc_local(CC_JNE, bind_err);
+        // socket(family == 1 ? AF_INET=2 : AF_INET6=23, type, 0).
+        self.mem_rbp(&[0x8B], RAX, -24); // mov -24(%rbp), %rax (family)
+        self.mov_imm32_reg(RCX, 1);
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax (family vs 1)
+        self.jcc_local(CC_JE, sock4);
+        self.mov_imm32_reg(RCX, 23); // AF_INET6 (Windows)
+        self.jmp_local(sock);
+        self.local(sock4);
+        self.mov_imm32_reg(RCX, 2); // AF_INET
+        self.local(sock);
+        self.mov_imm32_reg(RDX, if udp { 2 } else { 1 }); // SOCK_DGRAM / STREAM
+        self.bytes(&[0x45, 0x31, 0xC0]); // xor %r8d, %r8d (protocol 0)
+        self.win_prologue(0);
+        self.win_call("socket");
+        self.cmp_imm32_reg(RAX, 0xFFFF_FFFF); // INVALID_SOCKET?
+        self.jcc_local(CC_JE, bind_err);
+        self.mem_rbp(&[0x89], RAX, -16); // mov %rax, -16(%rbp) (socket)
+        if udp {
+            // WSAIoctl(s, SIO_UDP_CONNRESET=0x9800000C, &FALSE,
+            // 4, NULL, 0, &bytes, NULL, NULL): Winsock otherwise
+            // fails a later `recvfrom` with WSAECONNRESET when
+            // an earlier `sendto` drew an ICMP port-unreachable
+            // — Linux never does that, and a DNS-style client
+            // would see a spurious `Err("recv failed")`. The
+            // result is ignored (older Winsock may not support
+            // the ioctl; binding proceeds regardless).
+            self.mem_rbp(&[0xC7], 0, -40); // movq $0, -40(%rbp) (FALSE)
+            self.u32(0);
+            self.mem_rbp(&[0x8B], RCX, -16); // socket
+            self.mov_imm32_reg(RDX, 0x9800_000C); // SIO_UDP_CONNRESET
+            self.mem_rbp(&[0x8D], R8, -40); // &FALSE
+            self.mov_imm32_reg(R9, 4); // cbInBuffer
+            self.mem_rbp(&[0x8D], RAX, -32); // &bytes returned (stack arg 7)
+            self.win_prologue(5);
+            self.mov_imm32_rsp(32, 0); // lpvOutBuffer = NULL
+            self.mov_imm32_rsp(40, 0); // cbOutBuffer = 0
+            self.mov_reg_rsp(RAX, 48); // lpcbBytesReturned
+            self.mov_imm32_rsp(56, 0); // lpOverlapped = NULL
+            self.mov_imm32_rsp(64, 0); // lpCompletionRoutine = NULL
+            self.win_call("WSAIoctl");
+        }
+        // setsockopt(s, SOL_SOCKET=0xFFFF, reuse-opt, &optval, 4);
+        // the result is ignored — binding proceeds regardless.
+        self.mem_rbp(&[0xC7], 0, -40); // movq $1, -40(%rbp) (optval)
+        self.u32(1);
+        self.mem_rbp(&[0x8B], RCX, -16); // mov -16(%rbp), %rcx (socket)
+        self.mov_imm32_reg_zext(RDX, 0xFFFF); // SOL_SOCKET
+        if udp {
+            self.mov_imm32_reg(R8, 4); // SO_REUSEADDR (Windows)
+        } else {
+            self.mov_imm32_reg(R8, 0xFFFF_FFFB); // SO_EXCLUSIVEADDRUSE (~4)
+        }
+        self.mem_rbp(&[0x8D], R9, -40); // lea -40(%rbp), %r9 (&optval)
+        self.win_prologue(1);
+        self.mov_imm32_rsp(32, 4); // optlen
+        self.win_call("setsockopt");
+        // v6 only: setsockopt(s, IPPROTO_IPV6=41,
+        // IPV6_V6ONLY=27 (Windows; 26 on Linux), &optval, 4).
+        self.mem_rbp(&[0x8B], RAX, -24); // mov -24(%rbp), %rax (family)
+        self.mov_imm32_reg(RCX, 1);
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax (family vs 1)
+        self.jcc_local(CC_JE, sockaddr);
+        self.mem_rbp(&[0x8B], RCX, -16); // socket
+        self.mov_imm32_reg(RDX, 41); // IPPROTO_IPV6
+        self.mov_imm32_reg(R8, 27); // IPV6_V6ONLY (Windows)
+        self.mem_rbp(&[0x8D], R9, -40); // &optval
+        self.win_prologue(1);
+        self.mov_imm32_rsp(32, 4); // optlen
+        self.win_call("setsockopt");
+        // Build the sockaddr (v4: 16 bytes, v6: 28 bytes).
+        self.local(sockaddr);
+        self.mem_rbp(&[0x8B], RAX, -24); // family
+        self.mov_imm32_reg(RCX, 1);
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax (family vs 1)
+        self.jcc_local(CC_JE, sa4);
+        self.mem_rbp(&[0x8D], RDI, -64); // addr
+        self.mem_rbp(&[0x8B], RSI, -48); // port
+        self.mem_rbp(&[0x8D], RDX, -96); // sockaddr
+        self.call_sym("ferra_net_sockaddr6");
+        self.mov_imm32_reg(R10, 28); // socklen
+        self.jmp_local(bind);
+        self.local(sa4);
+        self.mem_rbp(&[0x8B], RAX, -64); // ip
+        self.rr(&[0x89], RAX, RDI);
+        self.mem_rbp(&[0x8B], RAX, -48); // port
+        self.rr(&[0x89], RAX, RSI);
+        self.mem_rbp(&[0x8D], RDX, -96); // sockaddr
+        self.call_sym("ferra_net_sockaddr");
+        self.mov_imm32_reg(R10, 16); // socklen
+        self.local(bind);
+        self.mem_rbp(&[0x8B], RCX, -16); // socket
+        self.mem_rbp(&[0x8D], RDX, -96); // sockaddr
+        self.rr(&[0x89], R10, R8); // mov %r10, %r8 (socklen)
+        self.win_prologue(0);
+        self.win_call("bind");
+        self.cmp_eax_imm32(0xFFFF_FFFF); // SOCKET_ERROR?
+        self.jcc_local(CC_JE, close_err);
+        if !udp {
+            // listen(s, 128).
+            self.mem_rbp(&[0x8B], RCX, -16); // socket
+            self.mov_imm32_reg(RDX, 128); // backlog
+            self.win_prologue(0);
+            self.win_call("listen");
+            self.cmp_eax_imm32(0xFFFF_FFFF); // SOCKET_ERROR?
+            self.jcc_local(CC_JE, close_err);
+        }
+        self.mem_rbp(&[0x8B], RDI, -16); // socket
+        self.call_sym("ferra_net_box_new");
+        self.rr(&[0x89], RAX, RSI); // payload
+        self.emit_net_ok_ret();
+        self.local(close_err);
+        self.mem_rbp(&[0x8B], RCX, -16); // socket
+        self.win_prologue(0);
+        self.win_call("closesocket");
+        self.local(bind_err);
+        self.emit_net_err(".Lferra_net_bind_err");
+        self.local(bad);
+        self.emit_net_err(".Lferra_net_invalid_addr");
+    }
+
+    fn emit_net_tcp_bind_win(&mut self) {
+        self.emit_net_bind_win(false);
+    }
+
+    fn emit_net_udp_bind_win(&mut self) {
+        self.emit_net_bind_win(true);
+    }
+
+    /// Windows `ferra_net_tcp_accept` (listener box in %rdi)
+    /// -> `Result<TcpStream, String>`: one blocking `accept`
+    /// (no peer address). The accepted socket is forced back
+    /// to blocking mode with `ioctlsocket(FIONBIO, 0)`:
+    /// Winsock accepted sockets inherit the listener's
+    /// properties (including non-blocking mode), while Linux
+    /// `accept` does not inherit `O_NONBLOCK` — and the new
+    /// box's flags word starts at 0 either way. Frame (48
+    /// bytes): -8 box, -16 socket, -24 FIONBIO mode.
+    fn emit_net_tcp_accept_win(&mut self) {
+        self.sym("ferra_net_tcp_accept");
+        self.emit_net_frame(48);
+        self.mem_rbp(&[0x89], RDI, -8); // box
+        self.mem_base(&[0x8B], RCX, RDI, 0); // mov (%rdi), %rcx (socket)
+        self.bytes(&[0x31, 0xD2]); // xor %edx, %edx (no addr)
+        self.bytes(&[0x45, 0x31, 0xC0]); // xor %r8d, %r8d (no addrlen)
+        self.win_prologue(0);
+        self.win_call("accept");
+        self.cmp_imm32_reg(RAX, 0xFFFF_FFFF); // INVALID_SOCKET?
+        self.jcc_local(CC_JE, "wta_eagain");
+        self.mem_rbp(&[0x89], RAX, -16); // socket
+        self.mem_rbp(&[0xC7], 0, -24); // movq $0, -24(%rbp) (blocking)
+        self.u32(0);
+        self.rr(&[0x89], RAX, RCX); // socket
+        self.mov_imm32_reg(RDX, 0x8004_667E); // FIONBIO
+        self.mem_rbp(&[0x8D], R8, -24); // &mode
+        self.win_prologue(0);
+        self.win_call("ioctlsocket"); // result ignored
+        self.mem_rbp(&[0x8B], RDI, -16); // socket
+        self.call_sym("ferra_net_box_new");
+        self.rr(&[0x89], RAX, RSI); // payload
+        self.emit_net_ok_ret();
+        // WSAEWOULDBLOCK on a nonblocking listener is "would
+        // block"; anything else (incl. a timeout code, which
+        // accept does not produce) is the generic error.
+        self.local("wta_eagain");
+        self.emit_win_net_eagain(-8, 2, "wta_check", "wta_done", "wta_wb", "wta_err");
+        self.local("wta_err");
+        self.emit_net_err(".Lferra_net_accept_err");
+        self.local("wta_wb");
+        self.emit_net_err(".Lferra_net_would_block");
+    }
+
+    /// Windows `ferra_net_tcp_connect` (addr in %rdi) ->
+    /// `Result<TcpStream, String>`: parse, lazy `WSAStartup`,
+    /// `socket` + blocking `connect`. Same frame as bind.
+    fn emit_net_tcp_connect_win(&mut self) {
+        self.sym("ferra_net_tcp_connect");
+        self.emit_net_frame(112);
+        self.mem_rbp(&[0x89], RDI, -8); // addr
+        self.mem_rbp(&[0x8D], RSI, -64); // parse-out
+        self.call_sym("ferra_net_parse_addr");
+        self.mem_rbp(&[0x89], RAX, -24); // family
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax (family)
+        self.jcc_local(CC_JE, "wtc_bad_addr");
+        self.call_sym("ferra_win_wsa_init");
+        self.rr(&[0x85], RAX, RAX); // WSA ready?
+        self.jcc_local(CC_JNE, "wtc_conn_err");
+        self.mem_rbp(&[0x8B], RAX, -24); // family
+        self.mov_imm32_reg(RCX, 1);
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax (family vs 1)
+        self.jcc_local(CC_JE, "wtc_sock4");
+        self.mov_imm32_reg(RCX, 23); // AF_INET6 (Windows)
+        self.jmp_local("wtc_sock");
+        self.local("wtc_sock4");
+        self.mov_imm32_reg(RCX, 2); // AF_INET
+        self.local("wtc_sock");
+        self.mov_imm32_reg(RDX, 1); // SOCK_STREAM
+        self.bytes(&[0x45, 0x31, 0xC0]); // xor %r8d, %r8d (protocol 0)
+        self.win_prologue(0);
+        self.win_call("socket");
+        self.cmp_imm32_reg(RAX, 0xFFFF_FFFF); // INVALID_SOCKET?
+        self.jcc_local(CC_JE, "wtc_conn_err");
+        self.mem_rbp(&[0x89], RAX, -16); // socket
+        self.mem_rbp(&[0x8B], RAX, -24); // family
+        self.mov_imm32_reg(RCX, 1);
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax (family vs 1)
+        self.jcc_local(CC_JE, "wtc_sa4");
+        self.mem_rbp(&[0x8D], RDI, -64); // addr
+        self.mem_rbp(&[0x8B], RSI, -48); // port
+        self.mem_rbp(&[0x8D], RDX, -96); // sockaddr
+        self.call_sym("ferra_net_sockaddr6");
+        self.mov_imm32_reg(R10, 28); // socklen
+        self.jmp_local("wtc_connect");
+        self.local("wtc_sa4");
+        self.mem_rbp(&[0x8B], RAX, -64); // ip
+        self.rr(&[0x89], RAX, RDI);
+        self.mem_rbp(&[0x8B], RAX, -48); // port
+        self.rr(&[0x89], RAX, RSI);
+        self.mem_rbp(&[0x8D], RDX, -96); // sockaddr
+        self.call_sym("ferra_net_sockaddr");
+        self.mov_imm32_reg(R10, 16); // socklen
+        self.local("wtc_connect");
+        self.mem_rbp(&[0x8B], RCX, -16); // socket
+        self.mem_rbp(&[0x8D], RDX, -96); // sockaddr
+        self.rr(&[0x89], R10, R8); // socklen
+        self.win_prologue(0);
+        self.win_call("connect");
+        self.cmp_eax_imm32(0xFFFF_FFFF); // SOCKET_ERROR?
+        self.jcc_local(CC_JE, "wtc_close_err");
+        self.mem_rbp(&[0x8B], RDI, -16); // socket
+        self.call_sym("ferra_net_box_new");
+        self.rr(&[0x89], RAX, RSI); // payload
+        self.emit_net_ok_ret();
+        self.local("wtc_close_err");
+        self.mem_rbp(&[0x8B], RCX, -16); // socket
+        self.win_prologue(0);
+        self.win_call("closesocket");
+        self.local("wtc_conn_err");
+        self.emit_net_err(".Lferra_net_connect_err");
+        self.local("wtc_bad_addr");
+        self.emit_net_err(".Lferra_net_invalid_addr");
+    }
+
+    /// Windows `ferra_net_tcp_read` (stream box in %rdi, max
+    /// in %rsi) -> `Result<Vec<u8>, String>`: ONE `recv` into
+    /// a `Vec` of capacity `max`, then the same backwards
+    /// byte-to-slot expansion as Linux. `recv` returning 0 is
+    /// EOF (empty `Vec`), `SOCKET_ERROR` classifies through
+    /// `emit_win_net_eagain`. Same 64-byte frame as Linux.
+    fn emit_net_tcp_read_win(&mut self) {
+        self.sym("ferra_net_tcp_read");
+        self.emit_net_frame(64);
+        self.mem_rbp(&[0x89], RDI, -8); // box
+        self.mem_rbp(&[0x89], RSI, -24); // max
+        self.rr(&[0x85], RSI, RSI); // test %rsi, %rsi (max)
+        self.jcc_local(CC_JLE, "wtr_size_err");
+        self.mem_rbp(&[0x8B], RAX, -8); // box
+        self.mem_base(&[0x8B], RAX, RAX, 0); // socket
+        self.mem_rbp(&[0x89], RAX, -16); // socket
+        self.mem_rbp(&[0x8B], RAX, -24); // max
+        self.shift_imm8(4, RAX, 3); // shl $3, %rax
+        self.imm8_reg(0, RAX, 16); // add $16, %rax
+        self.rr(&[0x89], RAX, RDI);
+        self.call_sym("ferra_alloc");
+        self.mem_rbp(&[0x89], RAX, -32); // vec
+        self.mem_base(&[0xC7], 0, RAX, 0); // len = 0
+        self.u32(0);
+        self.mem_rbp(&[0x8B], RCX, -24); // max
+        self.mem_base(&[0x89], RCX, RAX, 8); // cap = max
+        // n = recv(s, vec + 16, max, 0).
+        self.mem_rbp(&[0x8B], RCX, -16); // socket
+        self.mem_rbp(&[0x8B], RDX, -32); // vec
+        self.imm8_reg(0, RDX, 16); // data
+        self.mem_rbp(&[0x8B], R8, -24); // max
+        self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (flags 0)
+        self.win_prologue(0);
+        self.win_call("recv");
+        self.cmp_eax_imm32(0xFFFF_FFFF); // SOCKET_ERROR?
+        self.jcc_local(CC_JE, "wtr_eagain");
+        self.zext_eax(); // n (an int return)
+        self.mem_rbp(&[0x89], RAX, -40); // n
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax (n)
+        self.jcc_local(CC_JE, "wtr_done"); // n == 0: EOF, empty Vec
+        self.mem_rbp(&[0x8B], RSI, -32); // vec
+        self.imm8_reg(0, RSI, 16); // data
+        self.mem_rbp(&[0x89], RSI, -48); // data
+        self.mem_rbp(&[0x8B], RAX, -40); // n
+        self.reg_op(&[0xFF], 1, RAX); // dec %rax (i = n - 1)
+        self.local("wtr_expand");
+        self.mem_rbp(&[0x8B], RSI, -48); // data
+        self.movzbq_indexed(R8, RSI); // byte i
+        self.rr(&[0x89], RAX, RCX); // i
+        self.shift_imm8(4, RCX, 3); // i * 8
+        self.rr(&[0x01], RSI, RCX); // slot addr
+        self.mem_base(&[0x89], R8, RCX, 0); // slot i = byte i
+        self.reg_op(&[0xFF], 1, RAX); // dec %rax (i--)
+        self.jcc_local(CC_JNS, "wtr_expand");
+        self.mem_rbp(&[0x8B], RCX, -40); // n
+        self.mem_rbp(&[0x8B], RAX, -32); // vec
+        self.mem_base(&[0x89], RCX, RAX, 0); // len = n
+        self.local("wtr_done");
+        self.mem_rbp(&[0x8B], RSI, -32); // vec
+        self.emit_net_ok_ret();
+        self.local("wtr_eagain");
+        self.emit_win_net_eagain(-8, 2, "wtr_check", "wtr_done_err", "wtr_wb", "wtr_to");
+        self.local("wtr_read_err");
+        self.mem_rbp(&[0x8B], RDI, -32); // vec
+        self.call_sym("ferra_free");
+        self.emit_net_err(".Lferra_net_read_err");
+        self.local("wtr_wb");
+        self.mem_rbp(&[0x8B], RDI, -32); // vec
+        self.call_sym("ferra_free");
+        self.emit_net_err(".Lferra_net_would_block");
+        self.local("wtr_to");
+        self.mem_rbp(&[0x8B], RDI, -32); // vec
+        self.call_sym("ferra_free");
+        self.emit_net_err(".Lferra_net_timed_out");
+        self.local("wtr_size_err");
+        self.emit_net_err(".Lferra_net_readsize_err");
+    }
+
+    /// Windows `ferra_net_tcp_write_all` (stream box in %rdi,
+    /// slots in %rsi, len in %rdx) -> `Result<(), String>`:
+    /// pack the `Vec<u8>` slots, then loop `send` until
+    /// everything is out (a `send` returning 0 is an error,
+    /// as on Linux). Each `send` is capped at 1 GiB because
+    /// Winsock takes an `int` length where Linux `write`
+    /// takes `size_t`. Same 64-byte frame as Linux.
+    fn emit_net_tcp_write_all_win(&mut self) {
+        self.sym("ferra_net_tcp_write_all");
+        self.emit_net_frame(64);
+        self.mem_rbp(&[0x89], RDI, -8); // box
+        self.mem_rbp(&[0x89], RSI, -24); // slots
+        self.mem_rbp(&[0x89], RDX, -32); // len
+        self.mem_rbp(&[0x8B], RAX, -8); // box
+        self.mem_base(&[0x8B], RAX, RAX, 0); // socket
+        self.mem_rbp(&[0x89], RAX, -16); // socket
+        self.mem_rbp(&[0x8B], RAX, -32); // len
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax (len)
+        self.jcc_local(CC_JE, "wtw_ok");
+        self.rr(&[0x89], RAX, RDI); // len
+        self.call_sym("ferra_alloc");
+        self.mem_rbp(&[0x89], RAX, -40); // packed
+        self.bytes(&[0x31, 0xC9]); // xor %ecx, %ecx (i = 0)
+        self.local("wtw_pack");
+        self.mem_rbp(&[0x3B], RCX, -32); // cmp len, %rcx (i)
+        self.jcc_local(CC_JAE, "wtw_pack_done");
+        self.mem_rbp(&[0x8B], RSI, -24); // slots
+        self.rr(&[0x89], RCX, RAX); // i
+        self.shift_imm8(4, RAX, 3); // i * 8
+        self.rr(&[0x01], RSI, RAX); // slot addr
+        self.mem_base(&[0x8B], RAX, RAX, 0); // slot
+        self.mem_rbp(&[0x8B], RSI, -40); // packed
+        self.bytes(&[0x88, 0x04, 0x0E]); // mov %al, (%rsi,%rcx)
+        self.reg_op(&[0xFF], 0, RCX); // inc %rcx (i++)
+        self.jmp_local("wtw_pack");
+        self.local("wtw_pack_done");
+        self.mem_rbp(&[0xC7], 0, -48); // done = 0
+        self.u32(0);
+        self.local("wtw_loop");
+        self.mem_rbp(&[0x8B], RAX, -48); // done
+        self.mem_rbp(&[0x3B], RAX, -32); // cmp len, %rax (done)
+        self.jcc_local(CC_JAE, "wtw_free_ok");
+        self.mem_rbp(&[0x8B], RCX, -16); // socket
+        self.mem_rbp(&[0x8B], RDX, -40); // packed
+        self.mem_rbp(&[0x03], RDX, -48); // + done
+        self.mem_rbp(&[0x8B], R8, -32); // len
+        self.mem_rbp(&[0x2B], R8, -48); // - done (remaining)
+        self.mov_imm32_reg(RAX, 0x4000_0000); // 1 GiB cap (int length)
+        self.rr(&[0x39], RAX, R8); // cmp %rax, %r8 (remaining vs cap)
+        self.jcc_local(CC_JBE, "wtw_send");
+        self.rr(&[0x89], RAX, R8); // remaining = cap
+        self.local("wtw_send");
+        self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (flags 0)
+        self.win_prologue(0);
+        self.win_call("send");
+        self.cmp_eax_imm32(0xFFFF_FFFF); // SOCKET_ERROR?
+        self.jcc_local(CC_JE, "wtw_eagain");
+        self.bytes(&[0x85, 0xC0]); // test %eax, %eax (sent)
+        self.jcc_local(CC_JE, "wtw_err"); // 0 with len > 0: error
+        self.zext_eax();
+        self.mem_rbp(&[0x01], RAX, -48); // done += n
+        self.jmp_local("wtw_loop");
+        self.local("wtw_free_ok");
+        self.mem_rbp(&[0x8B], RDI, -40); // packed
+        self.call_sym("ferra_free");
+        self.local("wtw_ok");
+        self.emit_net_ok_unit_ret();
+        self.local("wtw_eagain");
+        self.emit_win_net_eagain(-8, 4, "wtw_check", "wtw_done_err", "wtw_wb", "wtw_to");
+        self.local("wtw_err");
+        self.mem_rbp(&[0x8B], RDI, -40); // packed
+        self.call_sym("ferra_free");
+        self.emit_net_err(".Lferra_net_write_err");
+        self.local("wtw_wb");
+        self.mem_rbp(&[0x8B], RDI, -40); // packed
+        self.call_sym("ferra_free");
+        self.emit_net_err(".Lferra_net_would_block");
+        self.local("wtw_to");
+        self.mem_rbp(&[0x8B], RDI, -40); // packed
+        self.call_sym("ferra_free");
+        self.emit_net_err(".Lferra_net_timed_out");
+    }
+
+    /// Windows `ferra_net_tcp_write_str` (stream box in %rdi,
+    /// str in %rsi) -> `Result<(), String>`: like
+    /// `ferra_net_tcp_write_all`, but the string's bytes are
+    /// already packed. Same 48-byte frame as Linux.
+    fn emit_net_tcp_write_str_win(&mut self) {
+        self.sym("ferra_net_tcp_write_str");
+        self.emit_net_frame(48);
+        self.mem_rbp(&[0x89], RDI, -8); // box
+        self.mem_rbp(&[0x89], RSI, -24); // str
+        self.mem_base(&[0x8B], RAX, RSI, -8); // len
+        self.mem_rbp(&[0x89], RAX, -32); // len
+        self.mem_rbp(&[0x8B], RAX, -8); // box
+        self.mem_base(&[0x8B], RAX, RAX, 0); // socket
+        self.mem_rbp(&[0x89], RAX, -16); // socket
+        self.mem_rbp(&[0x8B], RAX, -32); // len
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax (len)
+        self.jcc_local(CC_JE, "wts_ok");
+        self.mem_rbp(&[0xC7], 0, -40); // done = 0
+        self.u32(0);
+        self.local("wts_loop");
+        self.mem_rbp(&[0x8B], RAX, -40); // done
+        self.mem_rbp(&[0x3B], RAX, -32); // cmp len, %rax (done)
+        self.jcc_local(CC_JAE, "wts_ok");
+        self.mem_rbp(&[0x8B], RCX, -16); // socket
+        self.mem_rbp(&[0x8B], RDX, -24); // str
+        self.mem_rbp(&[0x03], RDX, -40); // + done
+        self.mem_rbp(&[0x8B], R8, -32); // len
+        self.mem_rbp(&[0x2B], R8, -40); // - done (remaining)
+        self.mov_imm32_reg(RAX, 0x4000_0000); // 1 GiB cap (int length)
+        self.rr(&[0x39], RAX, R8); // cmp %rax, %r8 (remaining vs cap)
+        self.jcc_local(CC_JBE, "wts_send");
+        self.rr(&[0x89], RAX, R8); // remaining = cap
+        self.local("wts_send");
+        self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (flags 0)
+        self.win_prologue(0);
+        self.win_call("send");
+        self.cmp_eax_imm32(0xFFFF_FFFF); // SOCKET_ERROR?
+        self.jcc_local(CC_JE, "wts_eagain");
+        self.bytes(&[0x85, 0xC0]); // test %eax, %eax (sent)
+        self.jcc_local(CC_JE, "wts_err"); // 0 with len > 0: error
+        self.zext_eax();
+        self.mem_rbp(&[0x01], RAX, -40); // done += n
+        self.jmp_local("wts_loop");
+        self.local("wts_ok");
+        self.emit_net_ok_unit_ret();
+        self.local("wts_eagain");
+        self.emit_win_net_eagain(-8, 4, "wts_check", "wts_done_err", "wts_wb", "wts_to");
+        self.local("wts_err");
+        self.emit_net_err(".Lferra_net_write_err");
+        self.local("wts_wb");
+        self.emit_net_err(".Lferra_net_would_block");
+        self.local("wts_to");
+        self.emit_net_err(".Lferra_net_timed_out");
+    }
+
+    /// Windows `ferra_net_udp_send_to` (socket box in %rdi,
+    /// slots in %rsi, len in %rdx, addr in %rcx) ->
+    /// `Result<i32, String>`: pack the slots, then loop
+    /// `sendto` until everything is out, exactly like Linux
+    /// (an empty payload sends one empty datagram and returns
+    /// 0). A payload over `i32::MAX` is `Err("send failed")`
+    /// up front — Winsock takes an `int` length, and a real
+    /// datagram that large fails in the kernel on both OSes.
+    /// Same 160-byte frame as Linux.
+    fn emit_net_udp_send_to_win(&mut self) {
+        self.sym("ferra_net_udp_send_to");
+        self.emit_net_frame(160);
+        self.mem_rbp(&[0x89], RDI, -8); // box
+        self.mem_rbp(&[0x89], RSI, -24); // slots
+        self.mem_rbp(&[0x89], RDX, -32); // len
+        self.mem_rbp(&[0x89], RCX, -40); // addr
+        self.mem_rbp(&[0x8B], RDI, -40); // addr
+        self.mem_rbp(&[0x8D], RSI, -112); // parse-out
+        self.call_sym("ferra_net_parse_addr");
+        self.mem_rbp(&[0x89], RAX, -48); // family
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax (family)
+        self.jcc_local(CC_JE, "wus_bad_addr");
+        self.mem_rbp(&[0x8B], RAX, -8); // box
+        self.mem_base(&[0x8B], RAX, RAX, 0); // socket
+        self.mem_rbp(&[0x89], RAX, -16); // socket
+        self.mem_rbp(&[0x8B], RAX, -48); // family
+        self.mov_imm32_reg(RCX, 1);
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax (family vs 1)
+        self.jcc_local(CC_JE, "wus_sa4");
+        self.mem_rbp(&[0x8D], RDI, -112); // addr
+        self.mem_rbp(&[0x8B], RSI, -96); // port
+        self.mem_rbp(&[0x8D], RDX, -144); // sockaddr
+        self.call_sym("ferra_net_sockaddr6");
+        self.mem_rbp(&[0xC7], 0, -56); // socklen = 28
+        self.u32(28);
+        self.jmp_local("wus_sa_done");
+        self.local("wus_sa4");
+        self.mem_rbp(&[0x8B], RAX, -112); // ip
+        self.rr(&[0x89], RAX, RDI);
+        self.mem_rbp(&[0x8B], RAX, -96); // port
+        self.rr(&[0x89], RAX, RSI);
+        self.mem_rbp(&[0x8D], RDX, -144); // sockaddr
+        self.call_sym("ferra_net_sockaddr");
+        self.mem_rbp(&[0xC7], 0, -56); // socklen = 16
+        self.u32(16);
+        self.local("wus_sa_done");
+        self.mem_rbp(&[0x8B], RAX, -32); // len
+        self.mov_imm32_reg(RCX, 0x7FFF_FFFF); // i32::MAX
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax (len vs max)
+        self.jcc_local(CC_JA, "wus_err_no_free");
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax (len)
+        self.jcc_local(CC_JE, "wus_empty");
+        self.rr(&[0x89], RAX, RDI); // len
+        self.call_sym("ferra_alloc");
+        self.mem_rbp(&[0x89], RAX, -64); // packed
+        self.bytes(&[0x31, 0xC9]); // xor %ecx, %ecx (i = 0)
+        self.local("wus_pack");
+        self.mem_rbp(&[0x3B], RCX, -32); // cmp len, %rcx (i)
+        self.jcc_local(CC_JAE, "wus_pack_done");
+        self.mem_rbp(&[0x8B], RSI, -24); // slots
+        self.rr(&[0x89], RCX, RAX); // i
+        self.shift_imm8(4, RAX, 3); // i * 8
+        self.rr(&[0x01], RSI, RAX); // slot addr
+        self.mem_base(&[0x8B], RAX, RAX, 0); // slot
+        self.mem_rbp(&[0x8B], RSI, -64); // packed
+        self.bytes(&[0x88, 0x04, 0x0E]); // mov %al, (%rsi,%rcx)
+        self.reg_op(&[0xFF], 0, RCX); // inc %rcx (i++)
+        self.jmp_local("wus_pack");
+        self.local("wus_pack_done");
+        self.mem_rbp(&[0xC7], 0, -72); // done = 0
+        self.u32(0);
+        self.local("wus_loop");
+        self.mem_rbp(&[0x8B], RAX, -72); // done
+        self.mem_rbp(&[0x3B], RAX, -32); // cmp len, %rax (done)
+        self.jcc_local(CC_JAE, "wus_free_ok");
+        // sendto(s, packed + done, len - done, 0, sockaddr, socklen).
+        self.mem_rbp(&[0x8B], RCX, -16); // socket
+        self.mem_rbp(&[0x8B], RDX, -64); // packed
+        self.mem_rbp(&[0x03], RDX, -72); // + done
+        self.mem_rbp(&[0x8B], R8, -32); // len
+        self.mem_rbp(&[0x2B], R8, -72); // - done
+        self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (flags 0)
+        self.mem_rbp(&[0x8D], RAX, -144); // sockaddr (stack arg 5)
+        self.mem_rbp(&[0x8B], R10, -56); // socklen (stack arg 6)
+        self.win_prologue(2);
+        self.mov_reg_rsp(RAX, 32);
+        self.mov_reg_rsp(R10, 40);
+        self.win_call("sendto");
+        self.cmp_eax_imm32(0xFFFF_FFFF); // SOCKET_ERROR?
+        self.jcc_local(CC_JE, "wus_eagain");
+        self.bytes(&[0x85, 0xC0]); // test %eax, %eax (sent)
+        self.jcc_local(CC_JE, "wus_err"); // 0 with len > 0: error
+        self.zext_eax();
+        self.mem_rbp(&[0x01], RAX, -72); // done += n
+        self.jmp_local("wus_loop");
+        self.local("wus_free_ok");
+        self.mem_rbp(&[0x8B], RDI, -64); // packed
+        self.call_sym("ferra_free");
+        self.mem_rbp(&[0x8B], RSI, -72); // sent (payload)
+        self.emit_net_ok_ret();
+        self.local("wus_empty");
+        self.mem_rbp(&[0x8B], RCX, -16); // socket
+        self.mem_rbp(&[0x8B], RDX, -24); // slots (dummy buffer)
+        self.bytes(&[0x45, 0x31, 0xC0]); // xor %r8d, %r8d (len 0)
+        self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (flags 0)
+        self.mem_rbp(&[0x8D], RAX, -144); // sockaddr (stack arg 5)
+        self.mem_rbp(&[0x8B], R10, -56); // socklen (stack arg 6)
+        self.win_prologue(2);
+        self.mov_reg_rsp(RAX, 32);
+        self.mov_reg_rsp(R10, 40);
+        self.win_call("sendto");
+        self.cmp_eax_imm32(0xFFFF_FFFF); // SOCKET_ERROR?
+        self.jcc_local(CC_JE, "wus_empty_eagain");
+        self.bytes(&[0x31, 0xF6]); // xor %esi, %esi (sent = 0)
+        self.emit_net_ok_ret();
+        self.local("wus_eagain");
+        self.emit_win_net_eagain(-8, 4, "wus_check", "wus_done_err", "wus_wb", "wus_to");
+        self.local("wus_err");
+        self.mem_rbp(&[0x8B], RDI, -64); // packed
+        self.call_sym("ferra_free");
+        self.local("wus_err_no_free");
+        self.emit_net_err(".Lferra_net_send_err");
+        self.local("wus_wb");
+        self.mem_rbp(&[0x8B], RDI, -64); // packed
+        self.call_sym("ferra_free");
+        self.emit_net_err(".Lferra_net_would_block");
+        self.local("wus_to");
+        self.mem_rbp(&[0x8B], RDI, -64); // packed
+        self.call_sym("ferra_free");
+        self.emit_net_err(".Lferra_net_timed_out");
+        self.local("wus_empty_eagain");
+        self.emit_win_net_eagain(
+            -8,
+            4,
+            "wus_empty_check",
+            "wus_empty_done",
+            "wus_wb_nf",
+            "wus_to_nf",
+        );
+        self.jmp_local("wus_err_no_free");
+        self.local("wus_wb_nf");
+        self.emit_net_err(".Lferra_net_would_block");
+        self.local("wus_to_nf");
+        self.emit_net_err(".Lferra_net_timed_out");
+        self.local("wus_bad_addr");
+        self.emit_net_err(".Lferra_net_invalid_addr");
+    }
+
+    /// Windows `ferra_net_udp_recv_from` (socket box in %rdi,
+    /// max in %rsi) -> `Result<(Vec<u8>, String), String>`:
+    /// one `recvfrom`; the payload `Vec` is built like
+    /// `ferra_net_tcp_read` (oversized datagrams are truncated
+    /// by the kernel — note Winsock instead fails an oversized
+    /// datagram with `WSAEMSGSIZE` and discards it, which
+    /// surfaces here as `Err("recv failed")`; see
+    /// docs/design/NET.md §1.9). The sender is formatted as
+    /// `"a.b.c.d:port"` or `"[ipv6]:port"` from a full 28-byte
+    /// sockaddr (the Linux helper requests only 16 bytes and
+    /// formats v4 only). Frame (176 bytes): -8 box, -16
+    /// socket, -24 max, -32 vec, -40 n, -48 addrlen, -56
+    /// cursor (then sender), -64 data, -96 sockaddr (28
+    /// bytes), -160 sender buffer (64 bytes).
+    fn emit_net_udp_recv_from_win(&mut self) {
+        self.sym("ferra_net_udp_recv_from");
+        self.emit_net_frame(176);
+        self.mem_rbp(&[0x89], RDI, -8); // box
+        self.mem_rbp(&[0x89], RSI, -24); // max
+        self.rr(&[0x85], RSI, RSI); // test %rsi, %rsi (max)
+        self.jcc_local(CC_JLE, "wur_size_err");
+        self.mem_rbp(&[0x8B], RAX, -8); // box
+        self.mem_base(&[0x8B], RAX, RAX, 0); // socket
+        self.mem_rbp(&[0x89], RAX, -16); // socket
+        self.mem_rbp(&[0x8B], RAX, -24); // max
+        self.shift_imm8(4, RAX, 3); // shl $3, %rax
+        self.imm8_reg(0, RAX, 16); // add $16, %rax
+        self.rr(&[0x89], RAX, RDI);
+        self.call_sym("ferra_alloc");
+        self.mem_rbp(&[0x89], RAX, -32); // vec
+        self.mem_base(&[0xC7], 0, RAX, 0); // len = 0
+        self.u32(0);
+        self.mem_rbp(&[0x8B], RCX, -24); // max
+        self.mem_base(&[0x89], RCX, RAX, 8); // cap = max
+        // n = recvfrom(s, vec + 16, max, 0, sockaddr, &addrlen).
+        self.mem_rbp(&[0xC7], 0, -48); // addrlen = 28
+        self.u32(28);
+        self.mem_rbp(&[0x8B], RCX, -16); // socket
+        self.mem_rbp(&[0x8B], RDX, -32); // vec
+        self.imm8_reg(0, RDX, 16); // data
+        self.mem_rbp(&[0x8B], R8, -24); // max
+        self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (flags 0)
+        self.mem_rbp(&[0x8D], RAX, -96); // sockaddr (stack arg 5)
+        self.mem_rbp(&[0x8D], R10, -48); // &addrlen (stack arg 6)
+        self.win_prologue(2);
+        self.mov_reg_rsp(RAX, 32);
+        self.mov_reg_rsp(R10, 40);
+        self.win_call("recvfrom");
+        self.cmp_eax_imm32(0xFFFF_FFFF); // SOCKET_ERROR?
+        self.jcc_local(CC_JE, "wur_eagain");
+        self.zext_eax(); // n (an int return)
+        self.mem_rbp(&[0x89], RAX, -40); // n
+        self.mem_rbp(&[0x8B], RSI, -32); // vec
+        self.imm8_reg(0, RSI, 16); // data
+        self.mem_rbp(&[0x89], RSI, -64); // data
+        self.mem_rbp(&[0x8B], RAX, -40); // n
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax (n)
+        self.jcc_local(CC_JE, "wur_sender");
+        self.reg_op(&[0xFF], 1, RAX); // dec %rax (i = n - 1)
+        self.local("wur_expand");
+        self.mem_rbp(&[0x8B], RSI, -64); // data
+        self.movzbq_indexed(R8, RSI); // byte i
+        self.rr(&[0x89], RAX, RCX); // i
+        self.shift_imm8(4, RCX, 3); // i * 8
+        self.rr(&[0x01], RSI, RCX); // slot addr
+        self.mem_base(&[0x89], R8, RCX, 0); // slot i = byte i
+        self.reg_op(&[0xFF], 1, RAX); // dec %rax (i--)
+        self.jcc_local(CC_JNS, "wur_expand");
+        self.mem_rbp(&[0x8B], RCX, -40); // n
+        self.mem_rbp(&[0x8B], RAX, -32); // vec
+        self.mem_base(&[0x89], RCX, RAX, 0); // len = n
+        self.local("wur_sender");
+        self.mem_rbp(&[0x8D], RAX, -160); // sender buffer
+        self.mem_rbp(&[0x89], RAX, -56); // cursor
+        self.emit_win_format_addr(-96, -56, "wur_v4", "wur_v6", "wur_port", "wur_recv_err");
+        self.mem_rbp(&[0x8B], RAX, -56); // end
+        self.mem_rbp(&[0x8D], RCX, -160); // buffer
+        self.rr(&[0x2B], RAX, RCX); // len = end - buffer
+        self.rr(&[0x89], RAX, RSI); // len
+        self.mem_rbp(&[0x8D], RDI, -160); // buffer
+        self.call_sym("ferra_string_from_bytes");
+        self.mem_rbp(&[0x89], RAX, -56); // sender
+        // Ok((vec, sender)): a 24-byte box [tag][vec][sender].
+        self.mov_imm32_reg(RDI, 24);
+        self.call_sym("ferra_alloc");
+        self.mem_base(&[0xC7], 0, RAX, 0); // tag 0
+        self.u32(0);
+        self.mem_rbp(&[0x8B], RCX, -32); // vec
+        self.mem_base(&[0x89], RCX, RAX, 8);
+        self.mem_rbp(&[0x8B], RCX, -56); // sender
+        self.mem_base(&[0x89], RCX, RAX, 16);
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("wur_eagain");
+        self.emit_win_net_eagain(-8, 2, "wur_check", "wur_done_err", "wur_wb", "wur_to");
+        self.local("wur_recv_err");
+        self.mem_rbp(&[0x8B], RDI, -32); // vec
+        self.call_sym("ferra_free");
+        self.emit_net_err(".Lferra_net_recv_err");
+        self.local("wur_wb");
+        self.mem_rbp(&[0x8B], RDI, -32); // vec
+        self.call_sym("ferra_free");
+        self.emit_net_err(".Lferra_net_would_block");
+        self.local("wur_to");
+        self.mem_rbp(&[0x8B], RDI, -32); // vec
+        self.call_sym("ferra_free");
+        self.emit_net_err(".Lferra_net_timed_out");
+        self.local("wur_size_err");
+        self.emit_net_err(".Lferra_net_readsize_err");
+    }
+
+    /// Windows `ferra_net_close` (box in %rdi): the
+    /// `DropKind::NetSocket` finaliser — `closesocket` the
+    /// handle inside the box (never free the box itself). A
+    /// null box or `INVALID_SOCKET` (-1) is a no-op; unlike a
+    /// Linux fd, a `SOCKET` is not sign-checked. Leaf.
+    fn emit_net_close_win(&mut self) {
+        self.sym("ferra_net_close");
+        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi (box)
+        self.jcc_local(CC_JE, "wnc_done");
+        self.mem_base(&[0x8B], RCX, RDI, 0); // socket
+        self.cmp_imm32_reg(RCX, 0xFFFF_FFFF); // INVALID_SOCKET?
+        self.jcc_local(CC_JE, "wnc_done");
+        self.win_prologue(0);
+        self.win_call("closesocket");
+        self.local("wnc_done");
+        self.ret();
+    }
+
+    /// Windows `ferra_net_shutdown` (box in %rdi, how in
+    /// %rsi) -> `Result<(), String>`: `shutdown(s, how)` with
+    /// the same 0/1/2 validation and error strings as Linux
+    /// (`SD_RECEIVE`/`SD_SEND`/`SD_BOTH` are also 0/1/2).
+    /// Frame (32 bytes): -8 box.
+    fn emit_net_shutdown_win(&mut self) {
+        self.sym("ferra_net_shutdown");
+        self.emit_net_frame(32);
+        self.mem_rbp(&[0x89], RDI, -8); // box
+        self.rr(&[0x85], RSI, RSI); // test %rsi, %rsi (how)
+        self.jcc_local(CC_JS, "wns_invalid");
+        self.mov_imm32_reg(RCX, 2);
+        self.rr(&[0x39], RCX, RSI); // cmp %rcx, %rsi (how vs 2)
+        self.jcc_local(CC_JA, "wns_invalid");
+        self.rr(&[0x89], RSI, RDX); // how
+        self.mem_base(&[0x8B], RCX, RDI, 0); // socket
+        self.win_prologue(0);
+        self.win_call("shutdown");
+        self.cmp_eax_imm32(0xFFFF_FFFF); // SOCKET_ERROR?
+        self.jcc_local(CC_JE, "wns_err");
+        self.emit_net_ok_unit_ret();
+        self.local("wns_invalid");
+        self.emit_net_err(".Lferra_net_invalid_shutdown");
+        self.local("wns_err");
+        self.emit_net_err(".Lferra_net_shutdown_err");
+    }
+
+    /// Windows `ferra_net_clone` (box in %rdi) ->
+    /// `Result<Box, String>`: duplicate the socket with
+    /// `WSADuplicateSocketW` + `WSASocketW(FROM_PROTOCOL_INFO,
+    /// ...)` (the `try_clone` route Rust std uses; there is
+    /// no `dup` for sockets), into a fresh box copying the
+    /// flags word. The `WSAPROTOCOL_INFOW` buffer is 1024
+    /// bytes (the struct itself is ~604). Frame (1088 bytes):
+    /// -8 box, -1056..-33 protocol info.
+    fn emit_net_clone_win(&mut self) {
+        self.sym("ferra_net_clone");
+        self.emit_net_frame(1088);
+        self.mem_rbp(&[0x89], RDI, -8); // box
+        self.win_prologue(0);
+        self.win_call("GetCurrentProcessId");
+        self.zext_eax(); // pid (a DWORD return)
+        self.rr(&[0x89], RAX, RDX); // pid
+        self.mem_rbp(&[0x8B], RAX, -8); // box
+        self.mem_base(&[0x8B], RCX, RAX, 0); // socket
+        self.mem_rbp(&[0x8D], R8, -1056); // &protocol info
+        self.win_prologue(0);
+        self.win_call("WSADuplicateSocketW");
+        self.cmp_eax_imm32(0xFFFF_FFFF); // SOCKET_ERROR?
+        self.jcc_local(CC_JE, "wnl_err");
+        // WSASocketW(FROM_PROTOCOL_INFO=-1, -1, -1, &info, 0,
+        // WSA_FLAG_OVERLAPPED=1 — the attribute `socket()`
+        // sockets carry by default).
+        self.mov_imm32_reg(RCX, 0xFFFF_FFFF);
+        self.mov_imm32_reg(RDX, 0xFFFF_FFFF);
+        self.mov_imm32_reg(R8, 0xFFFF_FFFF);
+        self.mem_rbp(&[0x8D], R9, -1056); // &protocol info
+        self.win_prologue(2);
+        self.mov_imm32_rsp(32, 0); // group
+        self.mov_imm32_rsp(40, 1); // WSA_FLAG_OVERLAPPED
+        self.win_call("WSASocketW");
+        self.cmp_imm32_reg(RAX, 0xFFFF_FFFF); // INVALID_SOCKET?
+        self.jcc_local(CC_JE, "wnl_err");
+        self.rr(&[0x89], RAX, RDI); // new socket
+        self.call_sym("ferra_net_box_new");
+        self.mem_rbp(&[0x8B], RCX, -8); // old box
+        self.mem_base(&[0x8B], RCX, RCX, 8); // flags
+        self.mem_base(&[0x89], RCX, RAX, 8); // flags (copied)
+        self.rr(&[0x89], RAX, RSI); // payload
+        self.emit_net_ok_ret();
+        self.local("wnl_err");
+        self.emit_net_err(".Lferra_net_clone_err");
+    }
+
+    /// Windows `ferra_net_set_read_timeout` /
+    /// `ferra_net_set_write_timeout` (box in %rdi, ms in
+    /// %rsi) -> `Result<(), String>`: `setsockopt(s,
+    /// SOL_SOCKET=0xFFFF, SO_RCVTIMEO=0x1006 /
+    /// SO_SNDTIMEO=0x1005, &dword_ms, 4)` — Winsock takes a
+    /// `DWORD` of milliseconds where Linux takes a `timeval`.
+    /// Same validation, flags bits and error strings as
+    /// Linux; `ms == 0` disables the timeout on both. (The
+    /// read/write label sets differ here; the Linux helper
+    /// reuses one label set for both, in both compilers.)
+    /// Frame (48 bytes): -8 box, -16 ms, -24 optval.
+    fn emit_net_set_timeout_win(&mut self, read: bool) {
+        let (invalid, clear, store, err) = if read {
+            ("wnt_r_invalid", "wnt_r_clear", "wnt_r_store", "wnt_r_err")
+        } else {
+            ("wnt_w_invalid", "wnt_w_clear", "wnt_w_store", "wnt_w_err")
+        };
+        if read {
+            self.sym("ferra_net_set_read_timeout");
+        } else {
+            self.sym("ferra_net_set_write_timeout");
+        }
+        self.emit_net_frame(48);
+        self.mem_rbp(&[0x89], RDI, -8); // box
+        self.mem_rbp(&[0x89], RSI, -16); // ms
+        self.rr(&[0x85], RSI, RSI); // test %rsi, %rsi (ms)
+        self.jcc_local(CC_JS, invalid);
+        self.mem_rbp(&[0x89], RSI, -24); // optval = ms (DWORD)
+        self.mem_base(&[0x8B], RCX, RDI, 0); // socket
+        self.mov_imm32_reg_zext(RDX, 0xFFFF); // SOL_SOCKET
+        self.mov_imm32_reg(R8, if read { 0x1006 } else { 0x1005 });
+        self.mem_rbp(&[0x8D], R9, -24); // &optval
+        self.win_prologue(1);
+        self.mov_imm32_rsp(32, 4); // optlen
+        self.win_call("setsockopt");
+        self.cmp_eax_imm32(0xFFFF_FFFF); // SOCKET_ERROR?
+        self.jcc_local(CC_JE, err);
+        // Update the flags bit (set when ms > 0, clear when 0).
+        self.mem_rbp(&[0x8B], RCX, -8); // box
+        self.mem_base(&[0x8B], RDX, RCX, 8); // flags
+        self.mem_rbp(&[0x8B], RAX, -16); // ms
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax (ms)
+        self.jcc_local(CC_JE, clear);
+        self.mov_imm32_reg(RCX, if read { 2 } else { 4 }); // timeout bit
+        self.rr(&[0x09], RCX, RDX); // or %rcx, %rdx (set bit)
+        self.jmp_local(store);
+        self.local(clear);
+        self.mov_imm32_reg(RCX, if read { 0xFFFF_FFFD } else { 0xFFFF_FFFB });
+        self.rr(&[0x21], RCX, RDX); // and %rcx, %rdx (clear bit)
+        self.local(store);
+        self.mem_rbp(&[0x8B], RCX, -8); // box
+        self.mem_base(&[0x89], RDX, RCX, 8); // flags
+        self.emit_net_ok_unit_ret();
+        self.local(invalid);
+        self.emit_net_err(".Lferra_net_invalid_timeout");
+        self.local(err);
+        self.emit_net_err(".Lferra_net_set_timeout_err");
+    }
+
+    /// Windows `ferra_net_set_nonblocking` (box in %rdi,
+    /// enable in %rsi) -> `Result<(), String>`:
+    /// `ioctlsocket(s, FIONBIO=0x8004667E, &mode)` with mode
+    /// 1/0, where Linux flips `O_NONBLOCK` via `fcntl`. The
+    /// box's flags bit 0 tracks the mode, as on Linux. Frame
+    /// (48 bytes): -8 box, -16 enable, -24 mode.
+    fn emit_net_set_nonblocking_win(&mut self) {
+        self.sym("ferra_net_set_nonblocking");
+        self.emit_net_frame(48);
+        self.mem_rbp(&[0x89], RDI, -8); // box
+        self.mem_rbp(&[0x89], RSI, -16); // enable
+        self.mem_rbp(&[0xC7], 0, -24); // mode = 0 (blocking)
+        self.u32(0);
+        self.rr(&[0x85], RSI, RSI); // test %rsi, %rsi (enable?)
+        self.jcc_local(CC_JE, "wnb_call");
+        self.mem_rbp(&[0xC7], 0, -24); // mode = 1 (nonblocking)
+        self.u32(1);
+        self.local("wnb_call");
+        self.mem_base(&[0x8B], RCX, RDI, 0); // socket
+        self.mov_imm32_reg(RDX, 0x8004_667E); // FIONBIO
+        self.mem_rbp(&[0x8D], R8, -24); // &mode
+        self.win_prologue(0);
+        self.win_call("ioctlsocket");
+        self.cmp_eax_imm32(0xFFFF_FFFF); // SOCKET_ERROR?
+        self.jcc_local(CC_JE, "wnb_err");
+        self.mem_rbp(&[0x8B], RCX, -8); // box
+        self.mem_base(&[0x8B], RDX, RCX, 8); // flags
+        self.mem_rbp(&[0x8B], RAX, -16); // enable
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax (enable?)
+        self.jcc_local(CC_JE, "wnb_clrbit");
+        self.mov_imm32_reg(RCX, 1);
+        self.rr(&[0x09], RCX, RDX); // or %rcx, %rdx (set bit 0)
+        self.jmp_local("wnb_store");
+        self.local("wnb_clrbit");
+        self.mov_imm32_reg(RCX, 0xFFFF_FFFE); // ~1
+        self.rr(&[0x21], RCX, RDX); // and %rcx, %rdx (clear bit 0)
+        self.local("wnb_store");
+        self.mem_rbp(&[0x8B], RCX, -8); // box
+        self.mem_base(&[0x89], RDX, RCX, 8); // flags
+        self.emit_net_ok_unit_ret();
+        self.local("wnb_err");
+        self.emit_net_err(".Lferra_net_set_nb_err");
+    }
+
+    /// Windows `ferra_net_local_addr` (box in %rdi) ->
+    /// `Result<String, String>`: `getsockname` into a 28-byte
+    /// sockaddr, formatted `"a.b.c.d:port"` / `"[ipv6]:port"`
+    /// (AF_INET6 = 23). Same 128-byte frame as Linux.
+    fn emit_net_local_addr_win(&mut self) {
+        self.sym("ferra_net_local_addr");
+        self.emit_net_frame(128);
+        self.mem_rbp(&[0x89], RDI, -8); // box
+        self.mem_base(&[0x8B], RCX, RDI, 0); // socket
+        self.mem_rbp(&[0xC7], 0, -56); // addrlen = 28
+        self.u32(28);
+        self.mem_rbp(&[0x8D], RDX, -48); // sockaddr
+        self.mem_rbp(&[0x8D], R8, -56); // &addrlen
+        self.win_prologue(0);
+        self.win_call("getsockname");
+        self.cmp_eax_imm32(0xFFFF_FFFF); // SOCKET_ERROR?
+        self.jcc_local(CC_JE, "wla_err");
+        self.mem_rbp(&[0x8D], RAX, -112); // buffer
+        self.mem_rbp(&[0x89], RAX, -64); // cursor
+        self.emit_win_format_addr(-48, -64, "wla_v4", "wla_v6", "wla_port", "wla_err");
+        self.mem_rbp(&[0x8B], RAX, -64); // end
+        self.mem_rbp(&[0x8D], RCX, -112); // buffer
+        self.rr(&[0x2B], RAX, RCX); // len = end - buffer
+        self.rr(&[0x89], RAX, RSI); // len
+        self.mem_rbp(&[0x8D], RDI, -112); // buffer
+        self.call_sym("ferra_string_from_bytes");
+        self.rr(&[0x89], RAX, RSI); // payload
+        self.emit_net_ok_ret();
+        self.local("wla_err");
         self.emit_net_err(".Lferra_net_local_addr_err");
     }
 

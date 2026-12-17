@@ -19,6 +19,39 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
 ## Verified state (2026-12-15)
 
+- **`std::net` on Windows x86-64 (Winsock) implemented +
+  structural-verified locally (2026-12-17, Dat's order so
+  FerBrowser can build as `.exe`; not pushed/released):**
+  full current API (TCP/UDP, IPv4+IPv6, shutdown, try_clone,
+  timeouts, non-blocking, local_addr) over `ws2_32.dll`
+  (`emit_net_*_win` in `src/elf.rs`; lazy once-only
+  `WSAStartup` under an SRWLOCK, `WSAEWOULDBLOCK`/
+  `WSAETIMEDOUT` mapped through the same flags-word
+  classification to `"would block"`/`"timed out"`, TCP bind
+  `SO_EXCLUSIVEADDRUSE` instead of Windows `SO_REUSEADDR`
+  to keep duplicate-bind failure, UDP `SIO_UDP_CONNRESET`
+  disabled, `try_clone` via `WSADuplicateSocketW` +
+  `WSASocketW`, accepted sockets forced blocking).
+  Windows rejection removed in `src/main.rs` + `emit_windows`;
+  macOS/FerOS rejection stays. Design/record:
+  `docs/design/NET.md` §1.9. Measured: bin 571/571;
+  integration crypto 12 / dns 2 / json 2 / lsp 17 / regex 2 /
+  registry 8 / tls 25 / ui 10, http 8/9
+  (`fmt_check_new_files` on `packages/crypto/src/lib.fer`,
+  pre-existing); fib 55, wc 4 13 75, threads_spawn 5050,
+  threads_mutex 4000 (Linux, final compiler); all 10 net
+  fixtures + `packages/hello-server` build as PE32+ `.exe`
+  importing `ws2_32.dll` (`file` + `objdump` imports/
+  IAT-annotated disassembly checked); re-bootstrap stage2
+  == stage3 byte-identical 7,041,760 bytes SHA-256
+  `be31dee5…` (Linux runtime unchanged; the Ferra-written
+  compiler has no PE emitter). **Not executed on real
+  Windows or Wine** (Wine not installed on this host):
+  `win_net_under_wine` skips here and is the remaining
+  execution gate. Known platform difference: oversized
+  UDP datagram truncates on Linux, `Err("recv failed")`
+  (`WSAEMSGSIZE`) on Windows.
+
 - **Allocator v2 (memory churn) implemented in all emitters
   + verified locally (2026-12-16, FerBrowser batch, not yet
   released):** exact size-class free lists (class = total/8
