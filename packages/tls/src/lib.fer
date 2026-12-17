@@ -17,6 +17,21 @@
 // into a Vec<u8> are masked with `& 255`, and 16-bit
 // lengths are built from bytes explicitly. `>>` is a
 // logical shift even for signed values.
+//
+// Peer-input bounds (memory safety): one handshake message
+// is at most 65536 bytes (the same bound as Go's
+// crypto/tls maxHandshake), a presented certificate chain
+// is at most 10 certificates, and one certificate is at
+// most 16384 bytes. Real chains are leaf + 1-3
+// intermediates (cross-signed roots can present 4, e.g.
+// example.com); 10 leaves generous headroom while keeping
+// worst-case work small: every Vec<u8> byte costs an
+// 8-byte slot and the handshake path holds several copies
+// (record buffer, transcript, parsed cert data), so the
+// 64 KiB message bound caps that at a few MiB per
+// connection instead of the 16 MiB a u24 length could
+// otherwise claim. Oversized input is rejected, never
+// truncated into a shorter chain that might validate.
 
 // A TLS 1.3 connection. The read side is a RecReader
 // (stream + read keys + sequence); the write keys and
@@ -472,6 +487,16 @@ fn rec_read_handshake(r: &mut RecReader) -> Result<(i32, Vec<u8>), String> {
     }
     let mtype = r.buf[0] as i32;
     let mlen = u24be(&r.buf, 1);
+    // Bound reassembly before reading the body: without
+    // this a peer could claim a ~16 MiB handshake message
+    // (u24 length) and force that much slot-backed copying
+    // (each record append recopies the buffer) before any
+    // certificate check ran. 65536 bytes is far above a
+    // real Certificate message (a few KiB) and matches
+    // Go's crypto/tls maxHandshake.
+    if mlen > 65536 {
+        return Err(String::from("handshake message too large"));
+    }
     let total = 4 + mlen;
     while r.buf.len() < total {
         let (ctype, frag) = rec_read_record(&mut *r)?;
@@ -1823,7 +1848,9 @@ fn parse_certificates(body: &[u8]) -> (Vec<u8>, Vec<i32>) {
     }
     let list_len = u24be(&b, pos);
     pos = pos + 3;
-    if pos + list_len > b.len() {
+    if pos + list_len != b.len() {
+        // Trailing bytes after the certificate list are a
+        // malformed message, not padding to ignore.
         return (Vec::new(), Vec::new());
     }
     let list_end = pos + list_len;
@@ -1845,12 +1872,42 @@ fn parse_certificates(body: &[u8]) -> (Vec<u8>, Vec<i32>) {
             return (Vec::new(), Vec::new());
         }
         let ext_len = u16be(&b, pos);
+        if pos + 2 + ext_len > list_end {
+            return (Vec::new(), Vec::new());
+        }
         pos = pos + 2 + ext_len;
+    }
+    if pos != list_end {
+        return (Vec::new(), Vec::new());
     }
     return (data, spans);
 }
 
 // Extract certificate `idx` from a flat (data, spans) list.
+// Does `hay` contain needle[off..off+len]?
+fn bytes_contains(hay: &[u8], needle: &[u8], off: i32, len: i32) -> i32 {
+    if len == 0 || len > hay.len() {
+        return 0;
+    }
+    let mut i = 0;
+    while i + len <= hay.len() {
+        let mut j = 0;
+        let mut ok = 1;
+        while j < len {
+            if hay[i + j] != needle[off + j] {
+                ok = 0;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok == 1 {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
 fn cert_at(data: &[u8], spans: &[i32], idx: i32) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let off = spans[idx * 2];
@@ -1921,6 +1978,103 @@ fn hostname_matches(cert: &Cert, name: &str) -> i32 {
     }
     if cert.cn.len() > 0 && cert.cn == name {
         return 1;
+    }
+    return 0;
+}
+
+// Is this presented certificate itself a trust anchor?
+// A presented root is often cross-signed: its issuer is
+// some other CA that is not in the bundle, but its
+// subject and public key match the self-signed root in
+// the bundle (example.com presents exactly that). Path
+// building must terminate there instead of demanding the
+// cross-signing issuer. Subject alone is not enough: the
+// public key must match too, so a same-name cert with a
+// different key does not become trusted.
+fn presented_cert_is_trusted(cert: &Cert, ca_data: &[u8], ca_spans: &[i32], now: i64) -> i32 {
+    let mut subject: Vec<u8> = Vec::new();
+    let mut si = 0;
+    while si < cert.subject.len() {
+        subject.push(cert.subject[si]);
+        si = si + 1;
+    }
+    let mut pubkey: Vec<u8> = Vec::new();
+    let mut pi = 0;
+    while pi < cert.pubkey.len() {
+        pubkey.push(cert.pubkey[pi]);
+        pi = pi + 1;
+    }
+    let mut rsa_n: Vec<u8> = Vec::new();
+    let mut ni = 0;
+    while ni < cert.rsa_n.len() {
+        rsa_n.push(cert.rsa_n[ni]);
+        ni = ni + 1;
+    }
+    let mut rsa_e: Vec<u8> = Vec::new();
+    let mut ei = 0;
+    while ei < cert.rsa_e.len() {
+        rsa_e.push(cert.rsa_e[ei]);
+        ei = ei + 1;
+    }
+    // Prefilter bundle CAs by subject-name body bytes,
+    // like the issuer scan below.
+    let mut hdr = 2;
+    if subject.len() > 1 && subject[1] >= 128 {
+        hdr = 2 + (subject[1] as i32) - 128;
+    }
+    let mut ci = 0;
+    while ci * 2 < ca_spans.len() {
+        let ca_der = cert_at(ca_data, ca_spans, ci);
+        ci = ci + 1;
+        if subject.len() > hdr && bytes_contains(&ca_der, &subject, hdr, subject.len() - hdr) == 0 {
+            continue;
+        }
+        let (ok_ca, ca) = cert_parse(&ca_der);
+        if ok_ca == 0 || ca.is_ca == 0 {
+            continue;
+        }
+        if now < ca.not_before || now > ca.not_after {
+            continue;
+        }
+        let mut ca_subject: Vec<u8> = Vec::new();
+        let mut qi = 0;
+        while qi < ca.subject.len() {
+            ca_subject.push(ca.subject[qi]);
+            qi = qi + 1;
+        }
+        if crypto::to_hex(&subject) != crypto::to_hex(&ca_subject) {
+            continue;
+        }
+        if ca.key_kind != cert.key_kind {
+            continue;
+        }
+        let mut ca_pubkey: Vec<u8> = Vec::new();
+        let mut qi2 = 0;
+        while qi2 < ca.pubkey.len() {
+            ca_pubkey.push(ca.pubkey[qi2]);
+            qi2 = qi2 + 1;
+        }
+        let mut ca_rsa_n: Vec<u8> = Vec::new();
+        let mut qi3 = 0;
+        while qi3 < ca.rsa_n.len() {
+            ca_rsa_n.push(ca.rsa_n[qi3]);
+            qi3 = qi3 + 1;
+        }
+        let mut ca_rsa_e: Vec<u8> = Vec::new();
+        let mut qi4 = 0;
+        while qi4 < ca.rsa_e.len() {
+            ca_rsa_e.push(ca.rsa_e[qi4]);
+            qi4 = qi4 + 1;
+        }
+        if crypto::to_hex(
+            &pubkey,
+        ) == crypto::to_hex(
+            &ca_pubkey,
+        ) && crypto::to_hex(
+            &rsa_n,
+        ) == crypto::to_hex(&ca_rsa_n) && crypto::to_hex(&rsa_e) == crypto::to_hex(&ca_rsa_e) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -2063,8 +2217,29 @@ pub fn connect(ts: &mut TlsStream, server_name: &str, ca_pem: &str) -> Result<()
     push_bytes(&mut transcript, &cert_msg);
     let (cert_data, cert_spans) = parse_certificates(&cert_body);
     let cert_count = cert_spans.len() / 2;
-    if cert_count == 0 || cert_count > 3 {
+    if cert_count == 0 {
         return Err(String::from("unsupported certificate"));
+    }
+    // At most 10 presented certificates (leaf +
+    // intermediates + a presented root). The old cap of 3
+    // rejected real cross-signed chains: example.com
+    // presents 4. Counting after parse_certificates is
+    // still memory-safe because rec_read_handshake already
+    // bounded the whole message to 65536 bytes, so the
+    // flat cert_data copy cannot exceed that either.
+    if cert_count > 10 {
+        return Err(String::from("certificate chain too long"));
+    }
+    // One certificate at most 16384 bytes: real RSA/ECC
+    // certs with SAN/SCT extensions are 1-4 KiB, so this
+    // is generous, and it bounds per-cert parse/verify
+    // copies independently of the chain count.
+    let mut csi = 0;
+    while csi < cert_count {
+        if cert_spans[csi * 2 + 1] > 16384 {
+            return Err(String::from("certificate too large"));
+        }
+        csi = csi + 1;
     }
     // Parse the leaf and verify the chain.
     let leaf_der = cert_at(&cert_data, &cert_spans, 0);
@@ -2159,6 +2334,11 @@ pub fn connect(ts: &mut TlsStream, server_name: &str, ca_pem: &str) -> Result<()
         if inter.is_ca == 0 {
             return Err(String::from("unsupported certificate"));
         }
+        // Intermediates must be in their validity window
+        // too, not just the leaf.
+        if now < inter.not_before || now > inter.not_after {
+            return Err(String::from("certificate expired"));
+        }
         // The previous cert's issuer must equal this cert's subject.
         let mut inter_subject: Vec<u8> = Vec::new();
         let mut si = 0;
@@ -2183,10 +2363,20 @@ pub fn connect(ts: &mut TlsStream, server_name: &str, ca_pem: &str) -> Result<()
         }
         cur_issuer = nissuer;
         walk = walk + 1;
+        // Terminate at a presented cert that is itself
+        // trusted (cross-signed root): everything below it
+        // has already been signature-checked, and its
+        // issuer need not be in the bundle.
+        if presented_cert_is_trusted(&cur_cert, &ca_data, &ca_spans, now) == 1 {
+            chain_ok = 1;
+            break;
+        }
     }
-    // Now the last presented cert must chain to a trusted CA.
+    // Now the last presented cert must chain to a trusted CA
+    // (unless the walk already terminated at a trusted
+    // presented cert).
     let mut ci = 0;
-    while ci * 2 < ca_spans.len() {
+    while chain_ok == 0 && ci * 2 < ca_spans.len() {
         let ca_der = cert_at(&ca_data, &ca_spans, ci);
         let (ok_ca, ca) = cert_parse(&ca_der);
         if ok_ca == 1 {
@@ -2197,8 +2387,12 @@ pub fn connect(ts: &mut TlsStream, server_name: &str, ca_pem: &str) -> Result<()
                 si2 = si2 + 1;
             }
             if crypto::to_hex(&cur_issuer) == crypto::to_hex(&ca_subject) {
-                if cert_verify_sig(&cur_cert, &ca) == 1 {
-                    chain_ok = 1;
+                // An expired trust anchor does not validate
+                // a chain, even if it is still in the bundle.
+                if now >= ca.not_before && now <= ca.not_after {
+                    if cert_verify_sig(&cur_cert, &ca) == 1 {
+                        chain_ok = 1;
+                    }
                 }
             }
         }

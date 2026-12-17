@@ -96,6 +96,29 @@ pub struct Program {
     /// the table, a loaded/expanded one carries it empty or
     /// all-`""`.
     pub item_cfgs: Vec<String>,
+    /// v4.11: closure literals resolved by the type checker
+    /// (docs/design/V4.11.md §4): signature + captures + body per
+    /// closure id (ids assigned by the expansion pass). Filled by
+    /// `check_program` from the check info, like
+    /// `impl_trait_concrete`; empty for a freshly parsed program.
+    pub closures: Vec<ClosureInfo>,
+}
+
+/// v4.11: one closure literal as resolved by the type checker:
+/// the concrete parameter/return types, the captured locals
+/// (name + type, in environment-slot order) and the body. IR
+/// lowering synthesizes `__closure_<id>` + `__closure_<id>_drop`
+/// from this record; the borrow checker reads the capture list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureInfo {
+    pub id: usize,
+    /// (name, type, mutable) per parameter.
+    pub params: Vec<(String, Type, bool)>,
+    pub ret: Type,
+    /// (name, type) per captured local, in slot order.
+    pub captures: Vec<(String, Type)>,
+    pub body: Expr,
+    pub line: usize,
 }
 
 /// Where a top-level item came from, for `mod`/`pub` visibility.
@@ -326,6 +349,21 @@ pub enum Type {
     /// (docs/design/V4.0.md §8.5). Only valid as a function's
     /// return type. The string is the trait's name.
     ImplTrait(String),
+    /// v4.11: `fn(T, U) -> R` — a closure/function value type
+    /// (docs/design/V4.11.md §2.2). Single slot (an environment
+    /// box pointer); every closure and bare fn with this
+    /// signature has this type.
+    Fn { params: Vec<Type>, ret: Box<Type> },
+}
+
+/// v4.11: one closure parameter (`|x|`, `|mut x: i64|`, `|_|`).
+/// The type annotation is optional when the use site determines
+/// it (docs/design/V4.11.md §2.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureParam {
+    pub name: String,
+    pub mutable: bool,
+    pub ty: Option<Type>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -468,6 +506,18 @@ pub enum Expr {
         end: Box<Expr>,
         inclusive: bool,
     },
+    /// v4.11: a closure literal `|x| x + k` / `|x: i64| -> i64 { .. }`
+    /// (docs/design/V4.11.md §1). `id` is 0 as parsed; the
+    /// expansion pass assigns a program-unique id (the generated
+    /// function is `__closure_<id>`). `body` is the body
+    /// expression, or `Expr::Block` for a block body.
+    Closure {
+        id: usize,
+        params: Vec<ClosureParam>,
+        ret: Option<Type>,
+        body: Box<Expr>,
+        line: usize,
+    },
 }
 
 /// v3.1.0: one `asm!` operand.
@@ -570,6 +620,14 @@ pub fn type_to_string(t: &Type) -> String {
         }
         Type::Dyn(name) => format!("dyn {name}"),
         Type::ImplTrait(name) => format!("impl {name}"),
+        Type::Fn { params, ret } => {
+            let parts: Vec<String> = params.iter().map(type_to_string).collect();
+            if **ret == Type::Unit {
+                format!("fn({})", parts.join(", "))
+            } else {
+                format!("fn({}) -> {}", parts.join(", "), type_to_string(ret))
+            }
+        }
     }
 }
 
@@ -616,6 +674,11 @@ pub fn type_mangle(t: &Type) -> String {
         // mangle must be total for the passes that call it.
         Type::Dyn(name) => format!("dyn_{name}"),
         Type::ImplTrait(name) => format!("impl_{name}"),
+        // v4.11: `fn(T) -> R` mangles from its signature.
+        Type::Fn { params, ret } => {
+            let parts: Vec<String> = params.iter().map(type_mangle).collect();
+            format!("fn_{}_to_{}", parts.join("_"), type_mangle(ret))
+        }
     }
 }
 
@@ -684,6 +747,10 @@ pub fn subst_self_ty(t: &Type, target: &Type) -> Type {
         Type::Unit => Type::Unit,
         // v4.0: `dyn Trait` / `impl Trait` never mention `Self`.
         Type::Dyn(_) | Type::ImplTrait(_) => t.clone(),
+        Type::Fn { params, ret } => Type::Fn {
+            params: params.iter().map(|t| subst_self_ty(t, target)).collect(),
+            ret: Box::new(subst_self_ty(ret, target)),
+        },
     }
 }
 
@@ -721,6 +788,36 @@ pub fn type_mentions_self(t: &Type) -> bool {
         Type::Tuple(tys) => tys.iter().any(type_mentions_self),
         Type::Unit => false,
         Type::Dyn(_) | Type::ImplTrait(_) => false,
+        Type::Fn { params, ret } => {
+            params.iter().any(type_mentions_self) || type_mentions_self(ret)
+        }
+    }
+}
+
+/// v4.11: does this type mention the bare type name `name`
+/// anywhere (a type parameter, typically)? Used to tell a
+/// concrete field type from one that still needs substitution.
+pub fn type_mentions_name(t: &Type, name: &str) -> bool {
+    match t {
+        Type::Named(n, args) => {
+            (args.is_empty() && n == name)
+                || args.iter().any(|a| type_mentions_name(a, name))
+        }
+        Type::Ref { inner, .. } | Type::RawPtr { inner, .. } => {
+            type_mentions_name(inner, name)
+        }
+        Type::Array { inner, .. } | Type::Slice(inner) => {
+            type_mentions_name(inner, name)
+        }
+        Type::Tuple(tys) => {
+            tys.iter().any(|t| type_mentions_name(t, name))
+        }
+        Type::Unit => false,
+        Type::Dyn(_) | Type::ImplTrait(_) => false,
+        Type::Fn { params, ret } => {
+            params.iter().any(|p| type_mentions_name(p, name))
+                || type_mentions_name(ret, name)
+        }
     }
 }
 
@@ -740,6 +837,9 @@ pub fn type_mentions_assoc(t: &Type) -> bool {
         Type::Tuple(tys) => tys.iter().any(type_mentions_assoc),
         Type::Unit => false,
         Type::Dyn(_) | Type::ImplTrait(_) => false,
+        Type::Fn { params, ret } => {
+            params.iter().any(type_mentions_assoc) || type_mentions_assoc(ret)
+        }
     }
 }
 
@@ -756,6 +856,10 @@ pub fn type_contains_impl_trait(t: &Type) -> Option<String> {
         Type::Array { inner, .. } | Type::Slice(inner) => type_contains_impl_trait(inner),
         Type::Tuple(tys) => tys.iter().find_map(type_contains_impl_trait),
         Type::Unit | Type::Dyn(_) => None,
+        Type::Fn { params, ret } => params
+            .iter()
+            .find_map(type_contains_impl_trait)
+            .or_else(|| type_contains_impl_trait(ret)),
     }
 }
 
@@ -797,6 +901,13 @@ pub fn subst_self_assoc_ty(t: &Type, defs: &[(String, Type)]) -> Type {
         Type::Tuple(tys) => {
             Type::Tuple(tys.iter().map(|t| subst_self_assoc_ty(t, defs)).collect())
         }
+        Type::Fn { params, ret } => Type::Fn {
+            params: params
+                .iter()
+                .map(|t| subst_self_assoc_ty(t, defs))
+                .collect(),
+            ret: Box::new(subst_self_assoc_ty(ret, defs)),
+        },
         _ => t.clone(),
     }
 }
@@ -837,6 +948,13 @@ pub fn subst_self_assoc_base(t: &Type, base: &str) -> Type {
         Type::Tuple(tys) => {
             Type::Tuple(tys.iter().map(|t| subst_self_assoc_base(t, base)).collect())
         }
+        Type::Fn { params, ret } => Type::Fn {
+            params: params
+                .iter()
+                .map(|t| subst_self_assoc_base(t, base))
+                .collect(),
+            ret: Box::new(subst_self_assoc_base(ret, base)),
+        },
         _ => t.clone(),
     }
 }
@@ -882,6 +1000,13 @@ pub fn subst_param_assoc_ty(t: &Type, param: &str, defs: &[(String, Type)]) -> T
                 .map(|t| subst_param_assoc_ty(t, param, defs))
                 .collect(),
         ),
+        Type::Fn { params, ret } => Type::Fn {
+            params: params
+                .iter()
+                .map(|t| subst_param_assoc_ty(t, param, defs))
+                .collect(),
+            ret: Box::new(subst_param_assoc_ty(ret, param, defs)),
+        },
         _ => t.clone(),
     }
 }

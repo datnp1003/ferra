@@ -1,8 +1,8 @@
 // ui-demo — the FerOS Desktop demo (docs/design/V4.3.md §10).
 //
 // Renders a 1024x640 desktop (taskbar, launcher with three apps,
-// one open window with a label, button, text input, list, and
-// scroll view) into a software framebuffer, dumps desktop.ppm,
+// one open window with a label, button, text input, list,
+// scroll view, checkbox, radios, slider, and progress bar) into a software framebuffer, dumps desktop.ppm,
 // simulates a click on the button, re-renders, dumps
 // desktop-clicked.ppm, and prints both framebuffer hashes.
 //
@@ -53,6 +53,11 @@ fn main() {
         i += 1;
     }
     ui::widget::ui_scroll(&mut ui, scroll, 36);
+    ui::widget::ui_add_checkbox(&mut ui, win, 16, 276, "Sound", true);
+    ui::widget::ui_add_radio(&mut ui, win, 120, 276, "Low", 1, true);
+    ui::widget::ui_add_radio(&mut ui, win, 180, 276, "High", 1, false);
+    ui::widget::ui_add_slider(&mut ui, win, 250, 274, 190, 0, 100, 40);
+    ui::widget::ui_add_progress_bar(&mut ui, win, 16, 306, 424, 0, 100, 65);
 
     let mut fb = ui::fb::fb_new(1024, 640);
     ui::desktop::desktop_draw(&d, &ui, &mut fb, &font, &theme);

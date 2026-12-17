@@ -12,14 +12,20 @@
 // Kinds: 0 container, 1 label, 2 button, 3 text input, 4 window,
 // 5 menu, 6 menu item, 7 list, 8 list item, 9 scroll view,
 // 10 panel (a container that paints theme.taskbar_bg — the
-// desktop shell's taskbar/dock).
+// desktop shell's taskbar/dock), 11 checkbox, 12 radio,
+// 13 slider, 14 progress bar, 15 tab bar, 16 tab item.
 // Per-kind `states`: button bit 0 = pressed; window bit 0 =
 // close requested, bit 1 = focused; menu = highlighted item
 // index (-1 none); list = selected item index (-1 none); scroll
 // view = scroll y in pixels; container = layout mode (0 none,
 // 1 row, 2 column) with aux1 = gap, aux2 = pad | (align << 16).
 // Label/button aux1 = text scale (default 1). Menu/list item
-// aux2 = item index.
+// aux2 = item index. Checkbox/radio state = checked (0/1),
+// radio aux2 = group (exclusive among same-parent siblings
+// with the same group). Slider/progress state = value with
+// aux1 = min, aux2 = max. Tab bar state = selected tab index
+// (-1 none); tab item aux1 = page node id (-1 none), aux2 =
+// item index.
 
 pub const TITLE_H: i32 = 28;
 
@@ -30,6 +36,14 @@ pub const MENU_ROW_H: i32 = 20;
 pub const LIST_ROW_H: i32 = 18;
 
 pub const INPUT_H: i32 = 24;
+
+pub const CHECK_H: i32 = 18;
+
+pub const SLIDER_H: i32 = 20;
+
+pub const PROGRESS_H: i32 = 16;
+
+pub const TAB_H: i32 = 24;
 
 pub struct Ui {
     kinds: Vec<i32>,
@@ -226,6 +240,228 @@ pub fn ui_add_scroll_view(ui: &mut Ui, parent: i32, x: i32, y: i32, w: i32, h: i
 // in z-order instead of under windows).
 pub fn ui_add_panel(ui: &mut Ui, parent: i32, x: i32, y: i32, w: i32, h: i32) -> i32 {
     return ui_add_node(&mut *ui, parent, 10, x, y, w, h, "");
+}
+
+// A checkbox with a label; clicking toggles it.
+pub fn ui_add_checkbox(
+    ui: &mut Ui,
+    parent: i32,
+    x: i32,
+    y: i32,
+    text: &str,
+    checked: bool,
+) -> i32 {
+    let id = ui_add_node(
+        &mut *ui,
+        parent,
+        11,
+        x,
+        y,
+        20 + text_width(text, 1),
+        CHECK_H,
+        text,
+    );
+    if checked {
+        ui.states[id] = 1;
+    }
+    return id;
+}
+
+// A radio button with a label. Radios sharing a parent and
+// `group` are mutually exclusive: selecting one deselects the
+// others. Adding a selected radio deselects its group.
+pub fn ui_add_radio(
+    ui: &mut Ui,
+    parent: i32,
+    x: i32,
+    y: i32,
+    text: &str,
+    group: i32,
+    selected: bool,
+) -> i32 {
+    let id = ui_add_node(
+        &mut *ui,
+        parent,
+        12,
+        x,
+        y,
+        20 + text_width(text, 1),
+        CHECK_H,
+        text,
+    );
+    ui.aux2[id] = group;
+    if selected {
+        ui_set_checked(&mut *ui, id, true);
+    }
+    return id;
+}
+
+fn ui_clamp_value(v: i32, lo: i32, hi: i32) -> i32 {
+    if hi < lo {
+        return lo;
+    }
+    if v < lo {
+        return lo;
+    }
+    if v > hi {
+        return hi;
+    }
+    return v;
+}
+
+// A horizontal slider over [min, max]; clicking or dragging
+// on the track sets the value.
+pub fn ui_add_slider(
+    ui: &mut Ui,
+    parent: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    min: i32,
+    max: i32,
+    value: i32,
+) -> i32 {
+    let id = ui_add_node(&mut *ui, parent, 13, x, y, w, SLIDER_H, "");
+    ui.aux1[id] = min;
+    ui.aux2[id] = max;
+    ui.states[id] = ui_clamp_value(value, min, max);
+    return id;
+}
+
+// A progress bar over [min, max] (not interactive); the
+// filled fraction and a centred percent label are drawn.
+pub fn ui_add_progress_bar(
+    ui: &mut Ui,
+    parent: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    min: i32,
+    max: i32,
+    value: i32,
+) -> i32 {
+    let id = ui_add_node(&mut *ui, parent, 14, x, y, w, PROGRESS_H, "");
+    ui.aux1[id] = min;
+    ui.aux2[id] = max;
+    ui.states[id] = ui_clamp_value(value, min, max);
+    return id;
+}
+
+// A tab bar; add tabs with ui_add_tab. Do not run ui_layout
+// on a tab bar (its state is the selected index, like a list).
+pub fn ui_add_tab_bar(ui: &mut Ui, parent: i32, x: i32, y: i32, w: i32) -> i32 {
+    let id = ui_add_node(&mut *ui, parent, 15, x, y, w, TAB_H, "");
+    ui.states[id] = 0 - 1;
+    return id;
+}
+
+// A tab in a tab bar, bound to a page node (usually a
+// container sibling of the bar; -1 for no page). The first
+// tab added is selected and its page shown; other pages are
+// hidden. Selecting a tab shows its page and hides the rest.
+pub fn ui_add_tab(ui: &mut Ui, bar: i32, text: &str, page: i32) -> i32 {
+    let idx = ui_child_count(&mut *ui, bar);
+    let kids = ui_children_mut(&mut *ui, bar);
+    let mut x = 0;
+    let mut i = 0;
+    while i < kids.len() {
+        x += ui.ws[kids[i]];
+        i += 1;
+    }
+    let id = ui_add_node(
+        &mut *ui,
+        bar,
+        16,
+        x,
+        0,
+        text_width(text, 1) + 24,
+        TAB_H,
+        text,
+    );
+    ui.aux1[id] = page;
+    ui.aux2[id] = idx;
+    if idx == 0 {
+        ui_select_tab(&mut *ui, bar, 0);
+    } else if page >= 0 {
+        ui.visible[page] = 0;
+    }
+    return id;
+}
+
+// Checked state of a checkbox or radio.
+pub fn ui_checked(ui: &Ui, node: i32) -> bool {
+    return ui.states[node] == 1;
+}
+
+// Set a checkbox/radio. Setting a radio to true deselects
+// the other radios in its group (same parent, same group).
+pub fn ui_set_checked(ui: &mut Ui, node: i32, checked: bool) {
+    if checked && ui.kinds[node] == 12 {
+        let parent = ui.parents[node];
+        let group = ui.aux2[node];
+        let mut i = 0;
+        while i < ui.kinds.len() {
+            if i != node && ui.kinds[i] == 12 && ui.parents[i] == parent && ui.aux2[i] == group {
+                ui.states[i] = 0;
+            }
+            i += 1;
+        }
+    }
+    if checked {
+        ui.states[node] = 1;
+    } else {
+        ui.states[node] = 0;
+    }
+}
+
+// Value of a slider or progress bar.
+pub fn ui_value(ui: &Ui, node: i32) -> i32 {
+    return ui.states[node];
+}
+
+// Set a slider/progress value, clamped to [min, max].
+pub fn ui_set_value(ui: &mut Ui, node: i32, value: i32) {
+    ui.states[node] = ui_clamp_value(value, ui.aux1[node], ui.aux2[node]);
+}
+
+// Selected index of a list, menu, or tab bar (-1 none).
+pub fn ui_selected(ui: &Ui, node: i32) -> i32 {
+    return ui.states[node];
+}
+
+// Select a tab by index: show its page, hide the other
+// tabs' pages. Out-of-range indices are ignored.
+pub fn ui_select_tab(ui: &mut Ui, bar: i32, index: i32) {
+    let kids = ui_children_mut(&mut *ui, bar);
+    if index < 0 || index >= kids.len() {
+        return;
+    }
+    ui.states[bar] = index;
+    let mut i = 0;
+    while i < kids.len() {
+        let page = ui.aux1[kids[i]];
+        if page >= 0 {
+            if i == index {
+                ui.visible[page] = 1;
+            } else {
+                ui.visible[page] = 0;
+            }
+        }
+        i += 1;
+    }
+}
+
+// Slider value for an absolute x: the thumb centre travels
+// from 6 px to w-6 px across the track.
+fn ui_slider_value_at(ui: &mut Ui, node: i32, x: i32) -> i32 {
+    let w = ui.ws[node];
+    let lo = ui.aux1[node];
+    let hi = ui.aux2[node];
+    if w <= 12 || hi <= lo {
+        return lo;
+    }
+    let rel = ui_clamp_value(x - ui_abs_x_mut(&mut *ui, node), 6, w - 6);
+    return lo + (rel - 6) * (hi - lo) / (w - 12);
 }
 
 // NOTE on &Ui vs &mut Ui: Ferra has no reborrow — a &mut Ui
@@ -719,6 +955,105 @@ fn ui_draw_node(
             }
             fb_fill_rect(&mut *fb, track_x, thumb_y, 6, thumb_h, theme.accent);
         }
+    } else if kind == 11 {
+        // Checkbox: 14x14 box + label; checked fills accent
+        // with a check mark.
+        let by = y + (h - 14) / 2;
+        fb_fill_rect(&mut *fb, x, by, 14, 14, theme.input_bg);
+        fb_rect(&mut *fb, x, by, 14, 14, theme.input_border);
+        if ui.states[node] == 1 {
+            fb_fill_rect(&mut *fb, x + 1, by + 1, 12, 12, theme.accent);
+            fb_line(&mut *fb, x + 3, by + 7, x + 6, by + 10, theme.button_fg);
+            fb_line(&mut *fb, x + 6, by + 10, x + 11, by + 4, theme.button_fg);
+        }
+        let saved = ui_clip_to(&mut *fb, x + 20, y, w - 20, h);
+        fb_text(&mut *fb, font, x + 20, y + (h - 8) / 2, &text, theme.text_fg, 1);
+        ui_restore_clip(&mut *fb, saved);
+    } else if kind == 12 {
+        // Radio: octagon outline + label; selected shows an
+        // accent dot.
+        let by = y + (h - 14) / 2;
+        fb_line(&mut *fb, x + 4, by, x + 10, by, theme.input_border);
+        fb_line(&mut *fb, x + 10, by, x + 13, by + 3, theme.input_border);
+        fb_line(&mut *fb, x + 13, by + 3, x + 13, by + 10, theme.input_border);
+        fb_line(&mut *fb, x + 13, by + 10, x + 10, by + 13, theme.input_border);
+        fb_line(&mut *fb, x + 10, by + 13, x + 4, by + 13, theme.input_border);
+        fb_line(&mut *fb, x + 4, by + 13, x + 1, by + 10, theme.input_border);
+        fb_line(&mut *fb, x + 1, by + 10, x + 1, by + 3, theme.input_border);
+        fb_line(&mut *fb, x + 1, by + 3, x + 4, by, theme.input_border);
+        if ui.states[node] == 1 {
+            fb_fill_rect(&mut *fb, x + 5, by + 5, 5, 5, theme.accent);
+        }
+        let saved = ui_clip_to(&mut *fb, x + 20, y, w - 20, h);
+        fb_text(&mut *fb, font, x + 20, y + (h - 8) / 2, &text, theme.text_fg, 1);
+        ui_restore_clip(&mut *fb, saved);
+    } else if kind == 13 {
+        // Slider: track, accent fill up to the thumb, thumb.
+        let lo = ui.aux1[node];
+        let hi = ui.aux2[node];
+        let mut frac_num = 0;
+        let mut frac_den = 1;
+        if hi > lo {
+            frac_num = ui.states[node] - lo;
+            frac_den = hi - lo;
+        }
+        let mut cx = x + 6;
+        if w > 12 {
+            cx = x + 6 + (w - 12) * frac_num / frac_den;
+        }
+        let ty = y + h / 2 - 2;
+        fb_fill_rect(&mut *fb, x + 6, ty, w - 12, 4, theme.input_bg);
+        fb_rect(&mut *fb, x + 6, ty, w - 12, 4, theme.input_border);
+        if cx > x + 6 {
+            fb_fill_rect(&mut *fb, x + 6, ty, cx - (x + 6), 4, theme.accent);
+        }
+        fb_fill_rect(&mut *fb, cx - 6, y + 2, 12, h - 4, theme.button_bg);
+        fb_rect(&mut *fb, cx - 6, y + 2, 12, h - 4, theme.button_border);
+    } else if kind == 14 {
+        // Progress bar: filled fraction + centred percent.
+        let lo = ui.aux1[node];
+        let hi = ui.aux2[node];
+        let mut pct = 0;
+        if hi > lo {
+            pct = (ui.states[node] - lo) * 100 / (hi - lo);
+        }
+        fb_fill_rect(&mut *fb, x, y, w, h, theme.input_bg);
+        if w > 2 && pct > 0 {
+            fb_fill_rect(&mut *fb, x + 1, y + 1, (w - 2) * pct / 100, h - 2, theme.accent);
+        }
+        fb_rect(&mut *fb, x, y, w, h, theme.input_border);
+        let label = format!("{}%", pct);
+        let tw = text_width(&label, 1);
+        let saved = ui_clip_to(&mut *fb, x + 1, y + 1, w - 2, h - 2);
+        fb_text(
+            &mut *fb,
+            font,
+            x + (w - tw) / 2,
+            y + (h - 8) / 2,
+            &label,
+            theme.text_fg,
+            1,
+        );
+        ui_restore_clip(&mut *fb, saved);
+    } else if kind == 15 {
+        fb_fill_rect(&mut *fb, x, y, w, h, theme.menu_bg);
+        fb_line(&mut *fb, x, y + h - 1, x + w - 1, y + h - 1, theme.button_border);
+        ui_draw_children(ui, node, &mut *fb, font, theme, x, y);
+    } else if kind == 16 {
+        let parent = ui.parents[node];
+        let selected = parent >= 0 && ui.states[parent] == ui.aux2[node];
+        let mut bg = theme.menu_bg;
+        let mut fg = theme.menu_fg;
+        if selected {
+            bg = theme.menu_highlight;
+            fg = theme.button_fg;
+        }
+        fb_fill_rect(&mut *fb, x, y, w, h, bg);
+        fb_rect(&mut *fb, x, y, w, h, theme.button_border);
+        let tw = text_width(&text, 1);
+        let saved = ui_clip_to(&mut *fb, x + 1, y + 1, w - 2, h - 2);
+        fb_text(&mut *fb, font, x + (w - tw) / 2, y + (h - 8) / 2, &text, fg, 1);
+        ui_restore_clip(&mut *fb, saved);
     }
 }
 
@@ -887,6 +1222,30 @@ pub fn ui_click(ui: &mut Ui, x: i32, y: i32) -> i32 {
         }
         return hit;
     }
+    if kind == 11 {
+        ui.states[hit] = 1 - ui.states[hit];
+        ui.focus = hit;
+        return hit;
+    }
+    if kind == 12 {
+        ui_set_checked(&mut *ui, hit, true);
+        ui.focus = hit;
+        return hit;
+    }
+    if kind == 13 {
+        ui.states[hit] = ui_slider_value_at(&mut *ui, hit, x);
+        ui.drag = hit;
+        ui.focus = hit;
+        return hit;
+    }
+    if kind == 16 {
+        let parent = ui.parents[hit];
+        if parent >= 0 {
+            ui_select_tab(&mut *ui, parent, ui.aux2[hit]);
+            ui.focus = parent;
+        }
+        return hit;
+    }
     if kind == 4 {
         let wx = ui_abs_x_mut(&mut *ui, hit);
         let wy = ui_abs_y_mut(&mut *ui, hit);
@@ -908,9 +1267,15 @@ pub fn ui_click(ui: &mut Ui, x: i32, y: i32) -> i32 {
     return hit;
 }
 
-// Mouse move during a title-bar drag (started by ui_click).
+// Mouse move during a drag (window title bar or slider,
+// started by ui_click).
 pub fn ui_drag(ui: &mut Ui, x: i32, y: i32) {
     if ui.drag < 0 {
+        return;
+    }
+    if ui.kinds[ui.drag] == 13 {
+        let node = ui.drag;
+        ui.states[node] = ui_slider_value_at(&mut *ui, node, x);
         return;
     }
     let win = ui.drag;

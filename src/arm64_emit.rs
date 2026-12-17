@@ -37,8 +37,8 @@
 use crate::arm64::{
     enc_add_imm, enc_adrp_from_pc, enc_b_from_pc, enc_bcond_from_pc, enc_bl_from_pc,
     enc_cbnz_from_pc, enc_cbz_from_pc, enc_csinc, Arm64Emitter as LowEmitter, Cond, MemSize,
-    Shift, SP, X0, X1, X2, X3, X4, X5, X8, X9, X10, X11, X12, X13, X14, X15, X19,
-    X20, X21, X22, X29, X30, XZR,
+    Shift, SP, X0, X1, X2, X3, X4, X5, X8, X9, X10, X11, X12, X13, X14, X15, X16,
+    X19, X20, X21, X22, X23, X24, X29, X30, XZR,
 };
 use crate::ir::{DropKind, IrBinOp, IrInstr, IrProgram, IrUnOp, LabelId, PrintKind, Temp};
 use std::collections::HashMap;
@@ -50,11 +50,12 @@ pub const MAC64_TEXT_VADDR: u64 = 0x1_0000_0000;
 /// File offset of `__text` in the provisional layout.
 pub const MAC64_TEXT_OFF: u64 = 0x4000;
 
-/// The 22 libSystem imports, in the same order as `MAC64_IMPORTS` in
-/// `src/elf.rs`. The list holds bare names (no leading underscore); the
-/// Mach-O writer adds the underscore.
+/// The 23 libSystem imports (v4.11 adds `clock_gettime` for
+/// `std::time`). The list holds bare names (no leading
+/// underscore); the Mach-O writer adds the underscore.
 pub const MAC64_IMPORTS: &[&str] = &[
     "chmod",
+    "clock_gettime",
     "close",
     "exit",
     "mmap",
@@ -78,25 +79,31 @@ pub const MAC64_IMPORTS: &[&str] = &[
     "write",
 ];
 
-/// The seven writable quads that live at the tail of the rodata buffer in
-/// this emitter (same names and order as the ELF `build_rodata` tail).
-/// On real macOS phase 4 places them in `__DATA.__data` after the
+/// The writable tail that lives at the end of the rodata buffer in
+/// this emitter (same names, order and sizes as the ELF
+/// `build_rodata` tail; allocator v2, docs/design/ALLOC-V2.md).
+/// On real macOS phase 4 places it in `__DATA.__data` after the
 /// 8-byte `__dyld_private` word; the offsets here are relative to the
-/// start of the rodata buffer.
-pub const MAC64_DATA_QUADS: &[&str] = &[
-    "ferra_argc",
-    "ferra_argv",
-    "ferra_freelist",
-    "ferra_freecount",
-    "ferra_arena_cur",
-    "ferra_arena_end",
-    "ferra_alloc_lock",
+/// start of the rodata buffer. Each entry is (name, byte size);
+/// `ferra_buckets` is the 640-entry size-class free-list table.
+pub const MAC64_DATA_QUADS: &[(&str, usize)] = &[
+    ("ferra_argc", 8),
+    ("ferra_argv", 8),
+    ("ferra_buckets", 5120),
+    ("ferra_arena_cur", 8),
+    ("ferra_arena_end", 8),
+    ("ferra_alloc_lock", 8),
+    ("ferra_q_ring", 8),
+    ("ferra_q_head", 8),
+    ("ferra_q_tail", 8),
+    ("ferra_q_count", 8),
+    ("ferra_q_bytes", 8),
 ];
 
-/// Byte length of the writable-quad tail (`MAC64_DATA_QUADS` × 8).
-/// The Mach-O writer (`src/arm64_macho.rs`) derives its `__data`
-/// layout from this instead of a literal.
-pub const MAC64_DATA_QUADS_BYTES: usize = MAC64_DATA_QUADS.len() * 8;
+/// Byte length of the writable tail (5200 bytes). The Mach-O
+/// writer (`src/arm64_macho.rs`) derives its `__data` layout from
+/// this instead of a literal.
+pub const MAC64_DATA_QUADS_BYTES: usize = 5200;
 
 /// Size of one lazy `__stubs` entry: `adrp` + `ldr` + `br` = 12 bytes.
 pub const MAC64_STUB_SIZE: usize = 12;
@@ -724,7 +731,7 @@ impl Arm64Emitter {
     /// `src/elf.rs`: interned strings (8-byte aligned, 8-byte length
     /// prefix, `data` maps label -> data offset), then the raw (no prefix)
     /// literals, then the length-prefixed error payloads, then the
-    /// 56-byte tail of the seven writable quads. Returns the quad offsets
+    /// 5200-byte writable tail (allocator v2). Returns the quad offsets
     /// in `MAC64_DATA_QUADS` order.
     fn build_rodata(&mut self, prog: &IrProgram) -> Vec<(String, u64)> {
         let mut data: HashMap<String, usize> = HashMap::new();
@@ -773,9 +780,9 @@ impl Arm64Emitter {
             (".Lferra_notfound_err", b"file not found".as_slice()),
             (".Lferra_remove_err", b"cannot remove file".as_slice()),
             (".Lferra_rmdir_err", b"cannot remove directory".as_slice()),
-            (".Lferra_stdin_eof", b"end of input".as_slice()),
+            (".Lferra_stdin_eof", b"eof".as_slice()),
             (".Lferra_stdin_read_err", b"cannot read stdin".as_slice()),
-            (".Lferra_stdin_size_err", b"input too large".as_slice()),
+            (".Lferra_stdin_size_err", b"invalid read size".as_slice()),
             (".Lferra_io_read_err", b"cannot read fd".as_slice()),
             (".Lferra_io_write_err", b"cannot write fd".as_slice()),
             (".Lferra_io_close_err", b"cannot close fd".as_slice()),
@@ -815,10 +822,10 @@ impl Arm64Emitter {
             rodata.extend_from_slice(&vec![0u8; 8 * (fns.len() + 1)]);
         }
         let mut quads = Vec::new();
-        for name in MAC64_DATA_QUADS {
+        for (name, size) in MAC64_DATA_QUADS {
             quads.push((name.to_string(), rodata.len() as u64));
             data.insert(name.to_string(), rodata.len());
-            rodata.extend_from_slice(&0u64.to_le_bytes());
+            rodata.extend_from_slice(&vec![0u8; *size]);
         }
         self.rodata = rodata;
         self.data = data;
@@ -1324,6 +1331,11 @@ impl Arm64Emitter {
                     // v4.0: a trait object drops via its vtable
                     // (the drop function, then freeing the box).
                     DropKind::Dyn => self.bl_code("ferra_dyn_drop")?,
+                    // v4.11: a closure drops via its
+                    // environment drop function.
+                    DropKind::Closure => {
+                        self.bl_code("ferra_closure_drop")?
+                    }
                     DropKind::NetSocket => {
                         return Err(
                             "arm64: std::net is not supported on macOS aarch64".to_string()
@@ -1710,34 +1722,18 @@ pub fn emit_arm64_program(prog: &IrProgram) -> Result<Arm64Output, String> {
     // v4.0: `Condvar` has no ARM64 helper yet (docs/design/V4.0.md
     // §6.4): the macOS `pthread_cond_*` runtime is x86-64-only in
     // this milestone.
-    // v4.6: `std::time` has no ARM64 helpers yet (consistent
-    // with the `unix_now` gate in main.rs).
+    // v4.11: `std::time` (`_clock_gettime`) and the `std::io`
+    // fd/buffered/stdin helpers (`_read`/`_write`/`_open`/
+    // `_close`) are implemented below; `std::process` still
+    // has no ARM64 helpers (consistent with the main.rs gate).
     if prog.fns.iter().any(|f| {
         f.instrs.iter().any(|i| match i {
-            IrInstr::Call { name, .. } => {
-                name == "ferra_unix_now" || name == "ferra_clock_nanos"
-            }
+            IrInstr::Call { name, .. } => name.starts_with("ferra_process_"),
             _ => false,
         })
     }) {
         return Err(
-            "arm64: std::time is not supported on macOS aarch64".to_string(),
-        );
-    }
-    // v4.7: std::io fd APIs and std::process have no ARM64
-    // helpers yet (consistent with the main.rs gates).
-    if prog.fns.iter().any(|f| {
-        f.instrs.iter().any(|i| match i {
-            IrInstr::Call { name, .. } => {
-                name.starts_with("ferra_io_")
-                    || name.starts_with("ferra_process_")
-            }
-            _ => false,
-        })
-    }) {
-        return Err(
-            "arm64: std::io fd APIs and std::process are not supported on macOS aarch64"
-                .to_string(),
+            "arm64: std::process is not supported on macOS aarch64".to_string(),
         );
     }
     if prog_uses_condvar(prog) {
@@ -1808,6 +1804,7 @@ impl Arm64Emitter {
         self.emit_string_from_bytes()?;
         self.emit_str_concat()?;
         self.emit_str_slice()?;
+        self.emit_stdlib_batch()?;
         self.emit_string_from_char()?;
         self.emit_int_to_string()?;
         self.emit_bool_to_string()?;
@@ -1822,6 +1819,9 @@ impl Arm64Emitter {
         self.emit_set_executable()?;
         self.emit_args()?;
         self.emit_read_to_string()?;
+        // v4.11: `std::time` via libSystem `_clock_gettime`.
+        self.emit_unix_now()?;
+        self.emit_clock_nanos()?;
         self.emit_create_dir_all()?;
         self.emit_read_dir()?;
         self.emit_current_dir()?;
@@ -1829,9 +1829,13 @@ impl Arm64Emitter {
         self.emit_remove_dir()?;
         self.emit_read_stdin_line()?;
         self.emit_read_stdin_bytes()?;
-        // v4.7: io/process helpers are Err/-1 stubs here; the
-        // gate in emit_arm64_program rejects programs using them.
-        self.emit_io_process_stubs()?;
+        // v4.11: real `std::io` fd helpers; `std::process`
+        // stays Err/-1 stubs (gated in emit_arm64_program).
+        self.emit_io_read_fd()?;
+        self.emit_io_write_fd()?;
+        self.emit_io_close_fd()?;
+        self.emit_io_open()?;
+        self.emit_process_stubs()?;
         self.emit_mutex_new()?;
         self.emit_mutex_lock()?;
         self.emit_mutex_unlock()?;
@@ -1885,6 +1889,8 @@ impl Arm64Emitter {
             self.emit_dyn_vtables_init(prog)?;
         }
         self.emit_dyn_drop()?;
+        // v4.11: closure environment drop helper.
+        self.emit_closure_drop()?;
         Ok(())
     }
 
@@ -1949,151 +1955,266 @@ impl Arm64Emitter {
         Ok(())
     }
 
-    /// `ferra_alloc(size in x0) -> x0`: the arena allocator (same
-    /// protocol as the x86 helper). Arena fast path for
-    /// `size + 8 <= 4088`; a fresh 4096-byte page via `_mmap` on
-    /// refill; a freelist for exactly-4096-byte blocks (capped at
-    /// 4096); otherwise a page-rounded `_mmap`. Panics OOM on
-    /// failure. Preserves x19-x22. Thread-safe: the whole
-    /// function runs under the allocator lock
-    /// (`emit_alloc_lock_acquire` / `emit_alloc_lock_release`)
-    /// — the arena bump pointer, the freelist, and the `_mmap`
-    /// refill are all shared state (docs/design/NET.md §7 Q16). The refill
-    /// retry jumps to the internal `alloc_use` label, not back
-    /// to the symbol entry, so the lock is taken exactly once
-    /// per call.
+    /// Allocator v2 (docs/design/ALLOC-V2.md): push a freed
+    /// small block (base in x13, total in x11, `total <= 4096`
+    /// — larger blocks are `_munmap`ped, so exact size classes
+    /// `total / 8` suffice here) onto its free list, marking
+    /// the header's freed bit. Clobbers x12, x14, x15 (and x9
+    /// via `and_const`'s fallback).
+    fn emit_bucket_insert(&mut self) -> Result<(), String> {
+        self.mov_imm(X14, 1u64 << 63);
+        self.enc.orr_reg(true, X14, X11, X14, Shift::Lsl, 0)?;
+        self.enc.str_uoff(MemSize::X64, X14, X13, 0)?; // marked header
+        self.enc.lsr_imm(true, X12, X11, 3)?; // class = total / 8
+        self.lea_data(X14, "ferra_buckets")?;
+        self.enc.add_reg(true, X14, X14, X12, Shift::Lsl, 3)?;
+        self.enc.ldr_uoff(MemSize::X64, X15, X14, 0)?; // old head
+        self.enc.str_uoff(MemSize::X64, X15, X13, 8)?; // next at payload+0
+        self.enc.str_uoff(MemSize::X64, X13, X14, 0)?; // head = base
+        Ok(())
+    }
+
+    /// Allocator v2 quarantine enqueue (docs/design/ALLOC-V2.md):
+    /// block base in x13, total in x11. The payload is left
+    /// untouched (the external ring holds the pointer). The
+    /// ring (262144 entries, 2 MiB) is lazily `_mmap`ped on
+    /// first use; eviction to the free lists happens while the
+    /// count would reach 262144 or quarantined bytes would
+    /// exceed 24 MiB. `tag` prefixes the local labels.
+    /// Clobbers x9, x10, x12, x14-x16 and (on the lazy-mmap
+    /// path) x0-x5; preserves x13/x11.
+    fn emit_quarantine(&mut self, tag: &str) -> Result<(), String> {
+        let have = format!("{tag}_have");
+        let evcheck = format!("{tag}_evcheck");
+        let evict = format!("{tag}_evict");
+        let evtail = format!("{tag}_evtail");
+        let enqueue = format!("{tag}_enqueue");
+        let qdone = format!("{tag}_qdone");
+        // Mark the header freed (payload untouched).
+        self.mov_imm(X14, 1u64 << 63);
+        self.enc.orr_reg(true, X14, X11, X14, Shift::Lsl, 0)?;
+        self.enc.str_uoff(MemSize::X64, X14, X13, 0)?;
+        self.load_quad(X14, "ferra_q_ring")?;
+        self.cbnz_local(X14, &have)?;
+        self.push2(X13, X11)?;
+        self.zero_reg(X0);
+        self.mov_imm(X1, 2097152);
+        self.mov_imm(X2, 3); // PROT_READ|PROT_WRITE
+        self.mov_imm(X3, 0x1002); // MAP_PRIVATE|MAP_ANON
+        self.mov_imm(X4, u64::MAX); // fd = -1
+        self.zero_reg(X5);
+        self.bl_import("mmap")?;
+        self.enc.cmn_imm(true, X0, 1, false)?; // MAP_FAILED == -1
+        self.bcond_code(Cond::Eq, "ferra_panic_oom")?;
+        self.store_quad("ferra_q_ring", X0)?;
+        self.pop2(X13, X11)?;
+        self.local(&have);
+        self.local(&evcheck);
+        self.load_quad(X14, "ferra_q_count")?;
+        self.enc.cmp_imm(true, X14, 64, true)?; // 262144 = 64 << 12
+        self.bcond_local(Cond::Hs, &evict)?;
+        self.load_quad(X14, "ferra_q_bytes")?;
+        self.enc.add_reg(true, X14, X14, X11, Shift::Lsl, 0)?;
+        self.mov_imm(X15, 25165824); // 24 MiB byte cap
+        self.enc.cmp_reg(true, X14, X15, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Ls, &enqueue)?;
+        self.load_quad(X14, "ferra_q_count")?;
+        self.cbz_local(X14, &enqueue)?;
+        self.local(&evict);
+        self.push2(X13, X11)?;
+        self.load_quad(X14, "ferra_q_ring")?;
+        self.load_quad(X15, "ferra_q_head")?;
+        self.enc.add_reg(true, X16, X14, X15, Shift::Lsl, 3)?;
+        self.enc.ldr_uoff(MemSize::X64, X13, X16, 0)?; // evicted base
+        self.enc.add_imm(true, X15, X15, 1, false)?;
+        self.enc.cmp_imm(true, X15, 64, true)?;
+        self.bcond_local(Cond::Lo, &evtail)?;
+        self.zero_reg(X15);
+        self.local(&evtail);
+        self.store_quad("ferra_q_head", X15)?;
+        self.load_quad(X14, "ferra_q_count")?;
+        self.enc.sub_imm(true, X14, X14, 1, false)?;
+        self.store_quad("ferra_q_count", X14)?;
+        self.enc.ldr_uoff(MemSize::X64, X11, X13, 0)?;
+        self.and_const(X11, X11, !(1u64 << 63))?; // total
+        self.load_quad(X14, "ferra_q_bytes")?;
+        self.enc.sub_reg(true, X14, X14, X11, Shift::Lsl, 0)?;
+        self.store_quad("ferra_q_bytes", X14)?;
+        self.emit_bucket_insert()?;
+        self.pop2(X13, X11)?;
+        self.b_local(&evcheck)?;
+        self.local(&enqueue);
+        self.load_quad(X14, "ferra_q_ring")?;
+        self.load_quad(X15, "ferra_q_tail")?;
+        self.enc.add_reg(true, X16, X14, X15, Shift::Lsl, 3)?;
+        self.enc.str_uoff(MemSize::X64, X13, X16, 0)?;
+        self.enc.add_imm(true, X15, X15, 1, false)?;
+        self.enc.cmp_imm(true, X15, 64, true)?;
+        self.bcond_local(Cond::Lo, &qdone)?;
+        self.zero_reg(X15);
+        self.local(&qdone);
+        self.store_quad("ferra_q_tail", X15)?;
+        self.load_quad(X14, "ferra_q_count")?;
+        self.enc.add_imm(true, X14, X14, 1, false)?;
+        self.store_quad("ferra_q_count", X14)?;
+        self.load_quad(X14, "ferra_q_bytes")?;
+        self.enc.add_reg(true, X14, X14, X11, Shift::Lsl, 0)?;
+        self.store_quad("ferra_q_bytes", X14)?;
+        Ok(())
+    }
+
+    /// `ferra_alloc(size in x0) -> x0`: allocator v2
+    /// (docs/design/ALLOC-V2.md), mirroring the x86-64 hosted
+    /// allocator. Small blocks (`total <= 4096`) come from
+    /// exact size-class free lists (first fit upward, 64-node
+    /// scan cap, split when the remainder is >= 32) or bump
+    /// allocation in 256 KiB `_mmap` chunks (chunk tail
+    /// recycled); larger blocks are page-rounded `_mmap`s.
+    /// Panics OOM on failure. Thread-safe under the allocator
+    /// lock. Preserves x19-x24 (saved/restored).
     fn emit_alloc(&mut self) -> Result<(), String> {
         self.sym("ferra_alloc");
         self.emit_alloc_lock_acquire("al_spin", "al_done")?;
         self.push2(X19, X20)?;
         self.push2(X21, X22)?;
-        self.mov_reg(X19, X0); // size
-        // Fast path: size + 8 <= 4088.
-        self.enc.add_imm(true, X10, X19, 8, false)?;
-        self.enc.cmp_imm(true, X10, 4088, false)?;
-        self.bcond_local(Cond::Hi, "alloc_big")?;
-        self.local("alloc_use");
+        self.push2(X23, X24)?;
+        // total = max(16, align8(size + 8)) in x19.
+        self.enc.add_imm(true, X19, X0, 15, false)?;
+        self.and_const(X19, X19, !7u64)?;
+        self.enc.cmp_imm(true, X19, 16, false)?;
+        self.bcond_local(Cond::Hs, "al_sz")?;
+        self.mov_imm(X19, 16);
+        self.local("al_sz");
+        self.mov_imm(X11, 4096);
+        self.enc.cmp_reg(true, X19, X11, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Hi, "alloc_mmap")?;
+        self.enc.lsr_imm(true, X20, X19, 3)?; // class
+        self.local("al_class");
+        self.enc.cmp_imm(true, X20, 513, false)?;
+        self.bcond_local(Cond::Hs, "al_bump")?;
+        self.lea_data(X23, "ferra_buckets")?;
+        self.enc.add_reg(true, X23, X23, X20, Shift::Lsl, 3)?; // bucket slot
+        self.enc.ldr_uoff(MemSize::X64, X21, X23, 0)?; // node
+        self.mov_imm(X22, 64); // scan cap
+        self.local("al_scan");
+        self.cbz_local(X21, "al_next")?;
+        self.enc.ldr_uoff(MemSize::X64, X11, X21, 0)?;
+        self.and_const(X11, X11, !(1u64 << 63))?; // block total
+        self.enc.cmp_reg(true, X11, X19, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Hs, "al_found")?;
+        self.enc.sub_imm(true, X22, X22, 1, false)?;
+        self.cbz_local(X22, "al_next")?;
+        self.enc.add_imm(true, X23, X21, 8, false)?; // prev slot = &next
+        self.enc.ldr_uoff(MemSize::X64, X21, X21, 8)?;
+        self.b_local("al_scan")?;
+        self.local("al_next");
+        self.enc.add_imm(true, X20, X20, 1, false)?;
+        self.b_local("al_class")?;
+        self.local("al_found");
+        self.enc.ldr_uoff(MemSize::X64, X12, X21, 8)?; // next
+        self.enc.str_uoff(MemSize::X64, X12, X23, 0)?; // unlink
+        self.enc.ldr_uoff(MemSize::X64, X11, X21, 0)?;
+        self.and_const(X11, X11, !(1u64 << 63))?;
+        self.enc.sub_reg(true, X24, X11, X19, Shift::Lsl, 0)?; // remainder
+        self.enc.cmp_imm(true, X24, 32, false)?;
+        self.bcond_local(Cond::Lo, "al_whole")?;
+        self.enc.str_uoff(MemSize::X64, X19, X21, 0)?; // header = total
+        self.enc.add_reg(true, X13, X21, X19, Shift::Lsl, 0)?; // remainder base
+        self.mov_reg(X11, X24);
+        self.emit_bucket_insert()?;
+        self.enc.add_imm(true, X0, X21, 8, false)?;
+        self.b_local("alloc_done")?;
+        self.local("al_whole");
+        self.enc.add_reg(true, X11, X24, X19, Shift::Lsl, 0)?;
+        self.enc.str_uoff(MemSize::X64, X11, X21, 0)?; // real total
+        self.enc.add_imm(true, X0, X21, 8, false)?;
+        self.b_local("alloc_done")?;
+        self.local("al_bump");
         self.load_quad(X11, "ferra_arena_cur")?;
         self.load_quad(X12, "ferra_arena_end")?;
-        self.enc.sub_reg(true, X10, X12, X11, Shift::Lsl, 0)?; // remaining
-        self.enc.add_imm(true, X13, X19, 8, false)?;
-        self.enc.add_imm(true, X13, X13, 7, false)?;
-        self.and_const(X13, X13, !7u64)?; // total = (size+8+7) & ~7
-        self.enc.cmp_reg(true, X13, X10, Shift::Lsl, 0)?;
+        self.enc.sub_reg(true, X14, X12, X11, Shift::Lsl, 0)?; // remaining
+        self.enc.cmp_reg(true, X19, X14, Shift::Lsl, 0)?;
         self.bcond_local(Cond::Hi, "arena_refill")?;
-        self.enc.add_imm(true, X0, X11, 8, false)?; // ptr = cur + 8
-        self.enc.add_reg(true, X11, X11, X13, Shift::Lsl, 0)?; // cur += total
-        self.store_quad("ferra_arena_cur", X11)?;
-        self.mov_reg(X10, X19);
-        self.enc.add_imm(true, X10, X10, 8, false)?; // stored = size + 8
-        self.enc.stur(MemSize::X64, X10, X0, -8)?;
+        self.enc.str_uoff(MemSize::X64, X19, X11, 0)?;
+        self.enc.add_reg(true, X13, X11, X19, Shift::Lsl, 0)?;
+        self.store_quad("ferra_arena_cur", X13)?;
+        self.enc.add_imm(true, X0, X11, 8, false)?;
         self.b_local("alloc_done")?;
-        // Refill: map one fresh 4096-byte arena page, then retry.
         self.local("arena_refill");
-        self.zero_reg(X0); // addr = NULL
-        self.mov_imm(X1, 4096);
-        self.mov_imm(X2, 3); // PROT_READ|PROT_WRITE
-        self.mov_imm(X3, 0x1002); // MAP_PRIVATE|MAP_ANON
-        self.mov_imm(X4, u64::MAX); // fd = -1
-        self.zero_reg(X5); // offset = 0
-        self.bl_import("mmap")?;
-        self.enc.cmn_imm(true, X0, 1, false)?; // MAP_FAILED == -1
-        self.bcond_code(Cond::Eq, "ferra_panic_oom")?;
-        self.enc.add_imm(true, X10, X0, 8, false)?;
-        self.store_quad("ferra_arena_cur", X10)?;
-        self.enc.add_imm(true, X10, X0, 1, true)?; // +4096 (shift-12 form)
-        self.store_quad("ferra_arena_end", X10)?;
-        self.b_local("alloc_use")?;
-        // Freelist path: x10 still holds size + 8 (> 4088). Only
-        // exactly-4096 blocks come from the freelist (size == 4088);
-        // anything else is mmaped.
-        self.local("alloc_big");
-        self.enc.cmp_imm(true, X10, 4095, false)?;
-        self.bcond_local(Cond::Hi, "alloc_mmap")?; // size + 8 > 4095
-        self.enc.mov_imm64(X11, 4096);
-        self.enc.cmp_reg(true, X10, X11, Shift::Lsl, 0)?;
-        self.bcond_local(Cond::Ne, "alloc_mmap")?;
-        self.load_quad(X11, "ferra_freecount")?;
-        self.cbz_local(X11, "alloc_mmap")?;
-        self.load_quad(X0, "ferra_freelist")?;
-        self.enc.ldr_uoff(MemSize::X64, X11, X0, 0)?; // next
-        self.store_quad("ferra_freelist", X11)?;
-        self.load_quad(X11, "ferra_freecount")?;
-        self.enc.sub_imm(true, X11, X11, 1, false)?;
-        self.store_quad("ferra_freecount", X11)?;
-        self.enc.mov_imm64(X10, 4096);
-        self.enc.str_uoff(MemSize::X64, X10, X0, 0)?; // size at block base
-        self.enc.add_imm(true, X0, X0, 8, false)?;
-        self.b_local("alloc_done")?;
-        // Slow path: map one fresh page-rounded region.
-        self.local("alloc_mmap");
-        self.mov_reg(X10, X19);
-        self.enc.mov_imm64(X11, 4103);
-        self.enc.add_reg(true, X10, X10, X11, Shift::Lsl, 0)?; // size + 4103
-        self.and_const(X10, X10, !4095u64)?; // round down to a page multiple
-        self.push1(X10)?; // save mapped size
-        self.zero_reg(X0); // addr = NULL
-        self.mov_reg(X1, X10); // length
+        // Recycle the chunk tail (>= 32 bytes) onto its free list.
+        self.load_quad(X13, "ferra_arena_cur")?;
+        self.cbz_local(X13, "arena_map")?;
+        self.load_quad(X11, "ferra_arena_end")?;
+        self.enc.sub_reg(true, X11, X11, X13, Shift::Lsl, 0)?;
+        self.enc.cmp_imm(true, X11, 32, false)?;
+        self.bcond_local(Cond::Lo, "arena_map")?;
+        self.emit_bucket_insert()?;
+        self.local("arena_map");
+        self.zero_reg(X0);
+        self.mov_imm(X1, 262144);
         self.mov_imm(X2, 3);
         self.mov_imm(X3, 0x1002);
-        self.mov_imm(X4, u64::MAX); // fd = -1
+        self.mov_imm(X4, u64::MAX);
         self.zero_reg(X5);
         self.bl_import("mmap")?;
-        self.pop1(X11)?; // mapped size
         self.enc.cmn_imm(true, X0, 1, false)?;
         self.bcond_code(Cond::Eq, "ferra_panic_oom")?;
-        self.enc.str_uoff(MemSize::X64, X11, X0, 0)?; // mapped size at base
+        self.store_quad("ferra_arena_cur", X0)?;
+        self.enc.add_imm(true, X11, X0, 64, true)?; // +262144
+        self.store_quad("ferra_arena_end", X11)?;
+        self.b_local("al_bump")?;
+        self.local("alloc_mmap");
+        self.enc.add_imm(true, X11, X19, 4095, false)?;
+        self.and_const(X11, X11, !4095u64)?; // page-rounded total
+        self.mov_reg(X24, X11); // mapped size (callee-saved)
+        self.zero_reg(X0);
+        self.mov_reg(X1, X11);
+        self.mov_imm(X2, 3);
+        self.mov_imm(X3, 0x1002);
+        self.mov_imm(X4, u64::MAX);
+        self.zero_reg(X5);
+        self.bl_import("mmap")?;
+        self.enc.cmn_imm(true, X0, 1, false)?;
+        self.bcond_code(Cond::Eq, "ferra_panic_oom")?;
+        self.enc.str_uoff(MemSize::X64, X24, X0, 0)?;
         self.enc.add_imm(true, X0, X0, 8, false)?;
         self.local("alloc_done");
         self.emit_alloc_lock_release()?;
+        self.pop2(X23, X24)?;
         self.pop2(X21, X22)?;
         self.pop2(X19, X20)?;
         self.enc.ret();
         Ok(())
     }
 
-    /// `ferra_free(ptr in x0)`: null is a no-op; arena blocks
-    /// (stored size < 4096) are never returned; exactly-4096-byte
-    /// regions go on the freelist (capped at 4096 blocks); larger
-    /// regions are `_munmap`ped. Uses only caller-saved registers.
-    /// Thread-safe: the freelist push/pop and the `_munmap` run
-    /// under the allocator lock (see `emit_alloc_lock_acquire`)
-    /// — the freelist is shared with `ferra_alloc` (docs/design/NET.md §7
-    /// Q16). The null check runs before the lock is taken, so
-    /// freeing null never contends; so does the arena check
-    /// below — the stored size is written once at allocation
-    /// time and never changes, so a block whose size reads
-    /// `< 4096` is an arena block that touches no shared state,
-    /// and freeing it takes no lock at all. (A non-arena block
-    /// re-reads its size under the lock; the in-lock check below
-    /// is belt-and-braces.)
+    /// `ferra_free(ptr in x0)`: allocator v2. Null, already
+    /// freed (header bit 63) and bogus small totals are
+    /// no-ops; small blocks enter the quarantine ring;
+    /// larger blocks are `_munmap`ped. Thread-safe under the
+    /// allocator lock (taken after the cheap checks, with a
+    /// re-check under the lock).
     fn emit_free(&mut self) -> Result<(), String> {
         self.sym("ferra_free");
         self.cbz_local(X0, "free_done")?;
-        self.enc.ldur(MemSize::X64, X10, X0, -8)?; // size
-        self.enc.cmp_imm(true, X10, 4095, false)?;
-        self.bcond_local(Cond::Ls, "free_done")?; // size <= 4095: arena block
+        self.enc.ldur(MemSize::X64, X11, X0, -8)?;
+        self.and_const(X12, X11, 1u64 << 63)?;
+        self.cbnz_local(X12, "free_done")?; // double free
+        self.enc.cmp_imm(true, X11, 16, false)?;
+        self.bcond_local(Cond::Lo, "free_done")?;
         self.emit_alloc_lock_acquire("fl_spin", "fl_done")?;
-        self.enc.ldur(MemSize::X64, X10, X0, -8)?; // size (re-read under lock)
-        self.enc.cmp_imm(true, X10, 4095, false)?;
-        self.bcond_local(Cond::Ls, "free_unlock")?; // size <= 4095: arena block
-        self.enc.mov_imm64(X11, 4096);
-        self.enc.cmp_reg(true, X10, X11, Shift::Lsl, 0)?;
-        self.bcond_local(Cond::Ne, "free_munmap")?; // size != 4096
-        self.load_quad(X11, "ferra_freecount")?;
-        self.enc.cmp_imm(true, X11, 4095, false)?;
-        self.bcond_local(Cond::Hi, "free_munmap")?; // count >= 4096
-        // Push: block base = ptr - 8; [base] = old head; head = base; count++.
-        self.enc.sub_imm(true, X11, X0, 8, false)?; // base
-        self.load_quad(X10, "ferra_freelist")?;
-        self.enc.str_uoff(MemSize::X64, X10, X11, 0)?;
-        self.store_quad("ferra_freelist", X11)?;
-        self.load_quad(X10, "ferra_freecount")?;
-        self.enc.add_imm(true, X10, X10, 1, false)?;
-        self.store_quad("ferra_freecount", X10)?;
+        self.enc.ldur(MemSize::X64, X11, X0, -8)?;
+        self.and_const(X12, X11, 1u64 << 63)?;
+        self.cbnz_local(X12, "free_unlock")?;
+        self.enc.cmp_imm(true, X11, 16, false)?;
+        self.bcond_local(Cond::Lo, "free_unlock")?;
+        self.mov_imm(X12, 4096);
+        self.enc.cmp_reg(true, X11, X12, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Hi, "free_munmap")?;
+        self.enc.sub_imm(true, X13, X0, 8, false)?; // base
+        self.emit_quarantine("f_q")?;
         self.b_local("free_unlock")?;
         self.local("free_munmap");
-        self.enc.ldur(MemSize::X64, X1, X0, -8)?; // size
+        self.mov_reg(X1, X11); // size
         self.enc.sub_imm(true, X0, X0, 8, false)?; // base
         self.bl_import_sxtw("munmap")?; // result ignored
         self.local("free_unlock");
@@ -2103,16 +2224,21 @@ impl Arm64Emitter {
         Ok(())
     }
 
-    /// `ferra_realloc(ptr in x0, size in x1) -> x0`: like libc
-    /// realloc over `ferra_alloc`/`ferra_free`; copies
-    /// min(old usable size, new size) bytes. A null pointer
-    /// behaves like `ferra_alloc` (tail call).
+    /// `ferra_realloc(ptr in x0, size in x1) -> x0`: in place
+    /// when the new size fits the old usable size, else
+    /// allocate-copy-free. A null pointer behaves like
+    /// `ferra_alloc` (tail call).
     fn emit_realloc(&mut self) -> Result<(), String> {
         self.sym("ferra_realloc");
         self.cbnz_local(X0, "re_grow")?;
         self.mov_reg(X0, X1);
         self.b_code("ferra_alloc")?; // tail call
         self.local("re_grow");
+        self.enc.ldur(MemSize::X64, X10, X0, -8)?;
+        self.and_const(X10, X10, !(1u64 << 63))?;
+        self.enc.sub_imm(true, X10, X10, 8, false)?; // old usable
+        self.enc.cmp_reg(true, X1, X10, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Ls, "re_done")?; // fits: same block
         self.push1(X0)?; // old ptr
         self.push1(X1)?; // new size
         self.mov_reg(X0, X1);
@@ -2120,7 +2246,8 @@ impl Arm64Emitter {
         self.push1(X0)?; // new ptr
         // Stack: [sp] = new ptr, [sp+8] = new size, [sp+16] = old ptr.
         self.enc.ldr_uoff(MemSize::X64, X10, SP, 16)?; // old ptr
-        self.enc.ldur(MemSize::X64, X11, X10, -8)?; // mapped size
+        self.enc.ldur(MemSize::X64, X11, X10, -8)?;
+        self.and_const(X11, X11, !(1u64 << 63))?;
         self.enc.sub_imm(true, X11, X11, 8, false)?; // old usable size
         self.enc.ldr_uoff(MemSize::X64, X12, SP, 8)?; // new size
         self.enc.cmp_reg(true, X11, X12, Shift::Lsl, 0)?;
@@ -2136,6 +2263,7 @@ impl Arm64Emitter {
         self.bl_code("ferra_free")?;
         self.enc.ldr_uoff(MemSize::X64, X0, SP, 0)?; // new ptr
         self.add_sp(48)?;
+        self.local("re_done");
         self.enc.ret();
         Ok(())
     }
@@ -2774,6 +2902,290 @@ impl Arm64Emitter {
         Ok(())
     }
 
+
+    /// v4.10 stdlib batch (docs/design/V4.10.md), mirroring
+    /// `elf.rs` emit_stdlib_batch. String capacity is derived
+    /// from the allocator block size at `[data - 16]`.
+    fn emit_stdlib_batch(&mut self) -> Result<(), String> {
+        // ferra_str_capacity(s in x0) -> x0
+        self.sym("ferra_str_capacity");
+        self.enc.ldur(MemSize::X64, X0, X0, -16)?;
+        self.enc.sub_imm(true, X0, X0, 16, false)?;
+        self.enc.ret();
+        // ferra_string_with_capacity(n in x0) -> x0
+        self.sym("ferra_string_with_capacity");
+        self.enc.cmp_imm(true, X0, 0, false)?;
+        self.bcond_code(Cond::Lt, "ferra_panic_index")?;
+        self.enc.add_imm(true, X0, X0, 8, false)?;
+        self.bl_code("ferra_alloc")?;
+        self.cbz_code(X0, "ferra_panic_oom")?;
+        self.enc.str_uoff(MemSize::X64, XZR, X0, 0)?;
+        self.enc.add_imm(true, X0, X0, 8, false)?;
+        self.enc.ret();
+        // ferra_str_reserve(s in x0, additional in x1) -> x0
+        self.sym("ferra_str_reserve");
+        self.enc.cmp_imm(true, X1, 0, false)?;
+        self.bcond_code(Cond::Lt, "ferra_panic_index")?;
+        self.enc.ldur(MemSize::X64, X10, X0, -8)?; // len
+        self.enc.add_reg(true, X11, X10, X1, Shift::Lsl, 0)?; // need
+        self.enc.ldur(MemSize::X64, X12, X0, -16)?;
+        self.enc.sub_imm(true, X12, X12, 16, false)?; // cap
+        self.enc.cmp_reg(true, X11, X12, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Ls, "sres_done")?; // need <= cap
+        self.enc.add_reg(true, X13, X10, X10, Shift::Lsl, 0)?; // 2*len
+        self.enc.cmp_reg(true, X13, X11, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Hs, "sres_got")?;
+        self.mov_reg(X13, X11);
+        self.local("sres_got");
+        self.enc.cmp_imm(true, X13, 16, false)?;
+        self.bcond_local(Cond::Hs, "sres_got2")?;
+        self.mov_imm(X13, 16);
+        self.local("sres_got2");
+        self.push1(X0)?; // s
+        self.push1(X10)?; // len
+        self.enc.add_imm(true, X0, X13, 8, false)?;
+        self.bl_code("ferra_alloc")?;
+        self.pop1(X10)?; // len
+        self.pop1(X9)?; // s
+        self.cbz_code(X0, "ferra_panic_oom")?;
+        self.enc.str_uoff(MemSize::X64, X10, X0, 0)?; // len prefix
+        self.enc.add_imm(true, X14, X0, 8, false)?; // new data
+        self.push1(X14)?;
+        self.push1(X9)?;
+        self.mov_reg(X0, X14);
+        self.mov_reg(X1, X9);
+        self.mov_reg(X2, X10);
+        let tag = self.fresh_tag("str_reserve");
+        self.emit_memcpy(X0, X1, X2, &tag)?;
+        self.pop1(X0)?; // old s
+        self.bl_code("ferra_drop_string")?;
+        self.pop1(X0)?; // new data
+        self.enc.ret();
+        self.local("sres_done");
+        self.enc.ret();
+        // ferra_str_append(s in x0, x in x1) -> x0
+        self.sym("ferra_str_append");
+        self.enc.ldur(MemSize::X64, X10, X0, -8)?; // len
+        self.enc.ldur(MemSize::X64, X11, X1, -8)?; // addlen
+        self.enc.add_reg(true, X12, X10, X11, Shift::Lsl, 0)?; // need
+        self.enc.ldur(MemSize::X64, X13, X0, -16)?;
+        self.enc.sub_imm(true, X13, X13, 16, false)?; // cap
+        self.enc.cmp_reg(true, X12, X13, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Ls, "sapp_inplace")?;
+        self.push1(X1)?; // x
+        self.mov_reg(X1, X11); // additional
+        self.bl_code("ferra_str_reserve")?;
+        self.pop1(X1)?; // x
+        self.local("sapp_inplace");
+        self.enc.ldur(MemSize::X64, X10, X0, -8)?; // len
+        self.enc.ldur(MemSize::X64, X11, X1, -8)?; // addlen
+        self.enc.add_reg(true, X14, X0, X10, Shift::Lsl, 0)?; // dst
+        self.enc.add_reg(true, X15, X10, X11, Shift::Lsl, 0)?;
+        self.enc.stur(MemSize::X64, X15, X0, -8)?; // new len
+        self.push1(X0)?; // s
+        self.mov_reg(X2, X11);
+        self.mov_reg(X0, X14);
+        let tag = self.fresh_tag("str_append");
+        self.emit_memcpy(X0, X1, X2, &tag)?;
+        self.pop1(X0)?;
+        self.enc.ret();
+        // ferra_str_append_byte(s in x0, b in x1) -> x0
+        self.sym("ferra_str_append_byte");
+        self.enc.ldur(MemSize::X64, X10, X0, -8)?;
+        self.enc.add_imm(true, X12, X10, 1, false)?;
+        self.enc.ldur(MemSize::X64, X13, X0, -16)?;
+        self.enc.sub_imm(true, X13, X13, 16, false)?;
+        self.enc.cmp_reg(true, X12, X13, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Ls, "sab_inplace")?;
+        self.push1(X1)?;
+        self.mov_imm(X1, 1);
+        self.bl_code("ferra_str_reserve")?;
+        self.pop1(X1)?;
+        self.local("sab_inplace");
+        self.enc.ldur(MemSize::X64, X10, X0, -8)?;
+        self.enc.add_reg(true, X11, X0, X10, Shift::Lsl, 0)?;
+        self.enc.strb(X1, X11, 0)?;
+        self.enc.add_imm(true, X10, X10, 1, false)?;
+        self.enc.stur(MemSize::X64, X10, X0, -8)?;
+        self.enc.ret();
+        // ferra_str_slice_checked(s, a, b)
+        self.sym("ferra_str_slice_checked");
+        self.enc.ldur(MemSize::X64, X10, X0, -8)?;
+        self.enc.cmp_reg(true, X2, X10, Shift::Lsl, 0)?;
+        self.bcond_code(Cond::Hi, "ferra_panic_index")?;
+        self.enc.cmp_reg(true, X1, X2, Shift::Lsl, 0)?;
+        self.bcond_code(Cond::Hi, "ferra_panic_index")?;
+        self.b_code("ferra_str_slice")?;
+        // ferra_vec_pop(vec in x0) -> x0 Option box
+        self.sym("ferra_vec_pop");
+        self.enc.ldr_uoff(MemSize::X64, X10, X0, 0)?;
+        self.cbz_local(X10, "vpop_none")?;
+        self.enc.sub_imm(true, X10, X10, 1, false)?;
+        self.enc.str_uoff(MemSize::X64, X10, X0, 0)?;
+        self.enc.add_imm(true, X11, X0, 16, false)?;
+        self.enc.lsl_imm(true, X12, X10, 3)?;
+        self.enc.add_reg(true, X11, X11, X12, Shift::Lsl, 0)?;
+        self.enc.ldr_uoff(MemSize::X64, X1, X11, 0)?;
+        self.mov_imm(X0, 1);
+        self.b_code("ferra_enum_new")?;
+        self.local("vpop_none");
+        self.mov_imm(X0, 0);
+        self.mov_imm(X1, 0);
+        self.b_code("ferra_enum_new")?;
+        // ferra_vec_insert(vec, idx, elem) -> x0 vec
+        self.sym("ferra_vec_insert");
+        self.enc.ldr_uoff(MemSize::X64, X10, X0, 0)?; // len
+        self.enc.cmp_reg(true, X1, X10, Shift::Lsl, 0)?;
+        self.bcond_code(Cond::Hi, "ferra_panic_index")?;
+        self.enc.ldr_uoff(MemSize::X64, X11, X0, 8)?; // cap
+        self.enc.cmp_reg(true, X10, X11, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Lo, "vins_shift")?;
+        self.cbnz_local(X11, "vins_double")?;
+        self.mov_imm(X11, 4);
+        self.b_local("vins_gotcap")?;
+        self.local("vins_double");
+        self.enc.add_reg(true, X11, X11, X11, Shift::Lsl, 0)?;
+        self.local("vins_gotcap");
+        self.push1(X1)?;
+        self.push1(X2)?;
+        self.push1(X11)?;
+        self.enc.lsl_imm(true, X10, X11, 3)?;
+        self.enc.add_imm(true, X1, X10, 16, false)?;
+        self.bl_code("ferra_realloc")?;
+        self.pop1(X11)?;
+        self.pop1(X2)?;
+        self.pop1(X1)?;
+        self.cbz_code(X0, "ferra_panic_oom")?;
+        self.enc.str_uoff(MemSize::X64, X11, X0, 8)?;
+        self.local("vins_shift");
+        self.enc.ldr_uoff(MemSize::X64, X10, X0, 0)?; // i = len
+        self.local("vins_loop");
+        self.enc.cmp_reg(true, X10, X1, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Ls, "vins_done")?; // i <= idx
+        self.enc.add_imm(true, X12, X0, 16, false)?;
+        self.enc.lsl_imm(true, X13, X10, 3)?;
+        self.enc.add_reg(true, X12, X12, X13, Shift::Lsl, 0)?;
+        self.enc.ldur(MemSize::X64, X14, X12, -8)?;
+        self.enc.str_uoff(MemSize::X64, X14, X12, 0)?;
+        self.enc.sub_imm(true, X10, X10, 1, false)?;
+        self.b_local("vins_loop")?;
+        self.local("vins_done");
+        self.enc.add_imm(true, X12, X0, 16, false)?;
+        self.enc.lsl_imm(true, X13, X1, 3)?;
+        self.enc.add_reg(true, X12, X12, X13, Shift::Lsl, 0)?;
+        self.enc.str_uoff(MemSize::X64, X2, X12, 0)?;
+        self.enc.ldr_uoff(MemSize::X64, X10, X0, 0)?;
+        self.enc.add_imm(true, X10, X10, 1, false)?;
+        self.enc.str_uoff(MemSize::X64, X10, X0, 0)?;
+        self.enc.ret();
+        // ferra_vec_remove(vec, idx) -> x0 elem
+        self.sym("ferra_vec_remove");
+        self.enc.ldr_uoff(MemSize::X64, X10, X0, 0)?;
+        self.enc.cmp_reg(true, X1, X10, Shift::Lsl, 0)?;
+        self.bcond_code(Cond::Hs, "ferra_panic_index")?;
+        self.enc.add_imm(true, X12, X0, 16, false)?;
+        self.enc.lsl_imm(true, X13, X1, 3)?;
+        self.enc.add_reg(true, X12, X12, X13, Shift::Lsl, 0)?;
+        self.enc.ldr_uoff(MemSize::X64, X14, X12, 0)?; // elem
+        self.mov_reg(X11, X1); // i
+        self.local("vrem_loop");
+        self.enc.add_imm(true, X13, X11, 1, false)?;
+        self.enc.cmp_reg(true, X13, X10, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Hs, "vrem_done")?;
+        self.enc.add_imm(true, X12, X0, 24, false)?;
+        self.enc.lsl_imm(true, X13, X11, 3)?;
+        self.enc.add_reg(true, X12, X12, X13, Shift::Lsl, 0)?;
+        self.enc.ldr_uoff(MemSize::X64, X15, X12, 0)?;
+        self.enc.sub_imm(true, X12, X12, 8, false)?;
+        self.enc.str_uoff(MemSize::X64, X15, X12, 0)?;
+        self.enc.add_imm(true, X11, X11, 1, false)?;
+        self.b_local("vrem_loop")?;
+        self.local("vrem_done");
+        self.enc.sub_imm(true, X10, X10, 1, false)?;
+        self.enc.str_uoff(MemSize::X64, X10, X0, 0)?;
+        self.mov_reg(X0, X14);
+        self.enc.ret();
+        // ferra_vec_swap_remove(vec, idx) -> x0 elem
+        self.sym("ferra_vec_swap_remove");
+        self.enc.ldr_uoff(MemSize::X64, X10, X0, 0)?;
+        self.enc.cmp_reg(true, X1, X10, Shift::Lsl, 0)?;
+        self.bcond_code(Cond::Hs, "ferra_panic_index")?;
+        self.enc.add_imm(true, X12, X0, 16, false)?;
+        self.enc.lsl_imm(true, X13, X1, 3)?;
+        self.enc.add_reg(true, X12, X12, X13, Shift::Lsl, 0)?;
+        self.enc.ldr_uoff(MemSize::X64, X14, X12, 0)?; // elem
+        self.enc.sub_imm(true, X10, X10, 1, false)?;
+        self.enc.str_uoff(MemSize::X64, X10, X0, 0)?;
+        self.enc.add_imm(true, X11, X0, 16, false)?;
+        self.enc.lsl_imm(true, X13, X10, 3)?;
+        self.enc.add_reg(true, X11, X11, X13, Shift::Lsl, 0)?;
+        self.enc.ldr_uoff(MemSize::X64, X15, X11, 0)?; // last
+        self.enc.str_uoff(MemSize::X64, X15, X12, 0)?;
+        self.mov_reg(X0, X14);
+        self.enc.ret();
+        // ferra_vec_truncate(vec, n, drop_kind)
+        self.sym("ferra_vec_truncate");
+        self.enc.cmp_imm(true, X1, 0, false)?;
+        self.bcond_code(Cond::Lt, "ferra_panic_index")?;
+        self.enc.ldr_uoff(MemSize::X64, X10, X0, 0)?;
+        self.enc.cmp_reg(true, X1, X10, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Hs, "vtr_done")?;
+        self.cbz_local(X2, "vtr_setlen")?;
+        self.mov_reg(X11, X1); // i
+        self.local("vtr_loop");
+        self.enc.cmp_reg(true, X11, X10, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Hs, "vtr_setlen")?;
+        self.enc.add_imm(true, X12, X0, 16, false)?;
+        self.enc.lsl_imm(true, X13, X11, 3)?;
+        self.enc.add_reg(true, X12, X12, X13, Shift::Lsl, 0)?;
+        self.enc.ldr_uoff(MemSize::X64, X14, X12, 0)?;
+        self.push1(X0)?;
+        self.push1(X1)?;
+        self.push1(X10)?;
+        self.push1(X11)?;
+        self.mov_reg(X0, X14);
+        self.bl_code("ferra_drop_string")?;
+        self.pop1(X11)?;
+        self.pop1(X10)?;
+        self.pop1(X1)?;
+        self.pop1(X0)?;
+        self.enc.add_imm(true, X11, X11, 1, false)?;
+        self.b_local("vtr_loop")?;
+        self.local("vtr_setlen");
+        self.enc.str_uoff(MemSize::X64, X1, X0, 0)?;
+        self.local("vtr_done");
+        self.enc.ret();
+        // ferra_vec_reserve(vec, additional) -> x0 vec
+        self.sym("ferra_vec_reserve");
+        self.enc.cmp_imm(true, X1, 0, false)?;
+        self.bcond_code(Cond::Lt, "ferra_panic_index")?;
+        self.enc.ldr_uoff(MemSize::X64, X10, X0, 0)?;
+        self.enc.add_reg(true, X11, X10, X1, Shift::Lsl, 0)?; // need
+        self.enc.ldr_uoff(MemSize::X64, X12, X0, 8)?; // cap
+        self.enc.cmp_reg(true, X11, X12, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Ls, "vres_done")?;
+        self.enc.add_reg(true, X13, X12, X12, Shift::Lsl, 0)?;
+        self.enc.cmp_reg(true, X13, X11, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Hs, "vres_got")?;
+        self.mov_reg(X13, X11);
+        self.local("vres_got");
+        self.enc.cmp_imm(true, X13, 4, false)?;
+        self.bcond_local(Cond::Hs, "vres_got2")?;
+        self.mov_imm(X13, 4);
+        self.local("vres_got2");
+        self.push1(X13)?;
+        self.enc.lsl_imm(true, X10, X13, 3)?;
+        self.enc.add_imm(true, X1, X10, 16, false)?;
+        self.bl_code("ferra_realloc")?;
+        self.pop1(X13)?;
+        self.cbz_code(X0, "ferra_panic_oom")?;
+        self.enc.str_uoff(MemSize::X64, X13, X0, 8)?;
+        self.enc.ret();
+        self.local("vres_done");
+        self.enc.ret();
+        Ok(())
+    }
+
     /// `ferra_string_from_char(c in x0) -> x0`: a one-byte
     /// `String` holding the low byte of `c`.
     fn emit_string_from_char(&mut self) -> Result<(), String> {
@@ -3286,6 +3698,56 @@ impl Arm64Emitter {
         Ok(())
     }
 
+
+    /// v4.11: `ferra_unix_now() -> x0` — `std::time::unix_now`:
+    /// `_clock_gettime(CLOCK_REALTIME=0, &timespec)`, returning
+    /// `tv_sec`, or 0 on failure (the x86-64 convention).
+    /// Frame 32: timespec at x29-16 (sec slot 1, nsec slot 0).
+    fn emit_unix_now(&mut self) -> Result<(), String> {
+        self.sym("ferra_unix_now");
+        self.frame_prologue(32)?;
+        self.zero_reg(X0); // CLOCK_REALTIME
+        self.enc.sub_imm(true, X1, X29, 16, false)?; // &timespec
+        self.bl_import_sxtw("clock_gettime")?;
+        self.enc.cmp_imm(true, X0, 0, false)?;
+        self.bcond_local(Cond::Ne, "un_zero")?;
+        self.fload(X0, 1)?; // tv_sec
+        self.frame_epilogue(32)?;
+        self.local("un_zero");
+        self.zero_reg(X0);
+        self.frame_epilogue(32)?;
+        Ok(())
+    }
+
+    /// v4.11: `ferra_clock_nanos(kind in x0) -> x0` — total
+    /// nanoseconds from one `_clock_gettime` read: kind 0 =
+    /// wall clock (`CLOCK_REALTIME` = 0), kind 1 = monotonic
+    /// (Darwin `CLOCK_MONOTONIC` = 6). Returns
+    /// `sec * 1000000000 + nsec`, or 0 on failure. Frame 32:
+    /// timespec at x29-16 (sec slot 1, nsec slot 0).
+    fn emit_clock_nanos(&mut self) -> Result<(), String> {
+        self.sym("ferra_clock_nanos");
+        self.frame_prologue(32)?;
+        self.enc.cmp_imm(true, X0, 0, false)?; // kind
+        self.bcond_local(Cond::Eq, "clk_have_clock")?; // kind 0: x0 = 0
+        self.mov_imm(X0, 6); // Darwin CLOCK_MONOTONIC
+        self.local("clk_have_clock");
+        self.enc.sub_imm(true, X1, X29, 16, false)?; // &timespec
+        self.bl_import_sxtw("clock_gettime")?;
+        self.enc.cmp_imm(true, X0, 0, false)?;
+        self.bcond_local(Cond::Ne, "clk_zero")?;
+        self.fload(X0, 1)?; // tv_sec
+        self.mov_imm(X10, 1_000_000_000);
+        self.enc.mul(true, X0, X0, X10);
+        self.fload(X10, 0)?; // tv_nsec
+        self.enc.add_reg(true, X0, X0, X10, Shift::Lsl, 0)?;
+        self.frame_epilogue(32)?;
+        self.local("clk_zero");
+        self.zero_reg(X0);
+        self.frame_epilogue(32)?;
+        Ok(())
+    }
+
     /// Helpers that return `Err` on macOS (the needed libSystem
     /// calls are not in the v1 import list — see
     /// docs/design/WINDOWS-MACOS.md §4.5.1).
@@ -3325,24 +3787,333 @@ impl Arm64Emitter {
         self.emit_err_only("ferra_remove_dir", ".Lferra_rmdir_err")
     }
 
-    /// `ferra_read_stdin_line` — `Err` on macOS.
+    /// v4.11: `ferra_read_stdin_line() -> x0`: read one line
+    /// from stdin (fd 0), one byte per `_read`, returning a
+    /// `Result<String, String>` box without the trailing
+    /// `\n` (and without a trailing `\r`); a final partial
+    /// line is `Ok`, EOF before any byte is `Err("eof")`, a
+    /// read failure is `Err("cannot read stdin")`. Mirrors
+    /// the x86-64 helper. Frame slots: 0 buf, 1 cap, 2 len.
     fn emit_read_stdin_line(&mut self) -> Result<(), String> {
-        self.emit_err_only("ferra_read_stdin_line", ".Lferra_stdin_read_err")
+        self.sym("ferra_read_stdin_line");
+        self.frame_prologue(32)?;
+        self.mov_imm(X0, 4104); // alloc(4096 + 8)
+        self.bl_code("ferra_alloc")?;
+        self.cbz_code(X0, "ferra_panic_oom")?;
+        self.fstore(X0, 0)?; // buf
+        self.mov_imm(X10, 4096);
+        self.fstore(X10, 1)?; // cap
+        self.fstore(XZR, 2)?; // len = 0
+        self.local("frsl_loop");
+        self.fload(X10, 2)?; // len
+        self.fload(X11, 1)?; // cap
+        self.enc.cmp_reg(true, X10, X11, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Ne, "frsl_read")?;
+        // Grow: cap *= 2, realloc(buf, cap+8).
+        self.fload(X0, 0)?; // buf
+        self.fload(X10, 1)?; // cap
+        self.enc.add_reg(true, X10, X10, X10, Shift::Lsl, 0)?;
+        self.fstore(X10, 1)?;
+        self.enc.add_imm(true, X1, X10, 8, false)?; // size
+        self.bl_code("ferra_realloc")?;
+        self.cbz_code(X0, "ferra_panic_oom")?;
+        self.fstore(X0, 0)?; // buf
+        self.local("frsl_read");
+        self.zero_reg(X0); // fd 0
+        self.fload(X1, 0)?; // buf
+        self.enc.add_imm(true, X1, X1, 8, false)?;
+        self.fload(X10, 2)?; // len
+        self.enc.add_reg(true, X1, X1, X10, Shift::Lsl, 0)?; // buf+8+len
+        self.mov_imm(X2, 1); // one byte
+        self.bl_import("read")?;
+        self.cbz_local(X0, "frsl_eof")?; // 0 bytes: EOF
+        self.enc.cmp_imm(true, X0, 0, false)?;
+        self.bcond_local(Cond::Lt, "frsl_read_err")?;
+        self.fload(X10, 2)?;
+        self.enc.add_reg(true, X10, X10, X0, Shift::Lsl, 0)?; // len += 1
+        self.fstore(X10, 2)?;
+        // Byte just read: buf+8+len-1.
+        self.fload(X1, 0)?;
+        self.enc.add_imm(true, X1, X1, 7, false)?;
+        self.enc.add_reg(true, X1, X1, X10, Shift::Lsl, 0)?;
+        self.enc.ldrb(X0, X1, 0)?;
+        self.enc.cmp_imm(true, X0, 10, false)?; // '\n'
+        self.bcond_local(Cond::Eq, "frsl_done")?;
+        self.b_local("frsl_loop")?;
+        self.local("frsl_eof");
+        self.fload(X10, 2)?; // len
+        self.cbnz_local(X10, "frsl_ok")?; // partial line is Ok
+        self.fload(X0, 0)?; // free(buf)
+        self.bl_code("ferra_free")?;
+        self.lea_data(X0, ".Lferra_stdin_eof")?;
+        self.bl_code("ferra_string_from")?;
+        self.mov_reg(X1, X0); // Err payload
+        self.mov_imm(X0, 1); // tag 1 = Err
+        self.bl_code("ferra_enum_new")?;
+        self.frame_epilogue(32)?;
+        self.local("frsl_done");
+        // Drop the '\n', then a trailing '\r' if present.
+        self.fload(X10, 2)?;
+        self.enc.sub_imm(true, X10, X10, 1, false)?; // len -= 1
+        self.fstore(X10, 2)?;
+        self.cbz_local(X10, "frsl_ok")?;
+        self.fload(X1, 0)?; // buf
+        self.enc.add_imm(true, X1, X1, 7, false)?;
+        self.enc.add_reg(true, X1, X1, X10, Shift::Lsl, 0)?; // buf+8+len-1
+        self.enc.ldrb(X0, X1, 0)?;
+        self.enc.cmp_imm(true, X0, 13, false)?; // '\r'
+        self.bcond_local(Cond::Ne, "frsl_ok")?;
+        self.fload(X10, 2)?;
+        self.enc.sub_imm(true, X10, X10, 1, false)?; // len -= 1
+        self.fstore(X10, 2)?;
+        self.local("frsl_ok");
+        self.fload(X0, 0)?; // buf
+        self.fload(X10, 2)?; // len
+        self.enc.str_uoff(MemSize::X64, X10, X0, 0)?; // [buf] = len
+        self.enc.add_imm(true, X1, X0, 8, false)?; // payload
+        self.zero_reg(X0); // tag 0 = Ok
+        self.bl_code("ferra_enum_new")?;
+        self.frame_epilogue(32)?;
+        self.local("frsl_read_err");
+        self.fload(X0, 0)?; // free(buf)
+        self.bl_code("ferra_free")?;
+        self.lea_data(X0, ".Lferra_stdin_read_err")?;
+        self.bl_code("ferra_string_from")?;
+        self.mov_reg(X1, X0);
+        self.mov_imm(X0, 1);
+        self.bl_code("ferra_enum_new")?;
+        self.frame_epilogue(32)?;
+        Ok(())
     }
 
-    /// `ferra_read_stdin_bytes` — `Err` on macOS.
+    /// v4.11: `ferra_read_stdin_bytes(n: i32 in x0) -> x0`:
+    /// read exactly `n` bytes from stdin, looping over short
+    /// reads. EOF before `n` bytes is `Err("eof")`; a
+    /// negative `n` is `Err("invalid read size")`. Frame
+    /// slots: 0 n, 1 buf, 2 len.
     fn emit_read_stdin_bytes(&mut self) -> Result<(), String> {
-        self.emit_err_only("ferra_read_stdin_bytes", ".Lferra_stdin_read_err")
+        self.sym("ferra_read_stdin_bytes");
+        self.frame_prologue(32)?;
+        self.enc.sxtw(X0, X0); // sign-extend i32 n
+        self.fstore(X0, 0)?; // n
+        self.enc.cmp_imm(true, X0, 0, false)?;
+        self.bcond_local(Cond::Lt, "frsb_size_err")?;
+        self.enc.add_imm(true, X0, X0, 8, false)?; // alloc(n+8)
+        self.bl_code("ferra_alloc")?;
+        self.cbz_code(X0, "ferra_panic_oom")?;
+        self.fstore(X0, 1)?; // buf
+        self.fstore(XZR, 2)?; // len = 0
+        self.local("frsb_loop");
+        self.fload(X10, 2)?; // len
+        self.fload(X11, 0)?; // n
+        self.enc.cmp_reg(true, X10, X11, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Eq, "frsb_done")?;
+        self.zero_reg(X0); // fd 0
+        self.fload(X1, 1)?; // buf
+        self.enc.add_imm(true, X1, X1, 8, false)?;
+        self.enc.add_reg(true, X1, X1, X10, Shift::Lsl, 0)?; // buf+8+len
+        self.enc.sub_reg(true, X2, X11, X10, Shift::Lsl, 0)?; // n-len
+        self.bl_import("read")?;
+        self.cbz_local(X0, "frsb_eof")?;
+        self.enc.cmp_imm(true, X0, 0, false)?;
+        self.bcond_local(Cond::Lt, "frsb_read_err")?;
+        self.fload(X10, 2)?;
+        self.enc.add_reg(true, X10, X10, X0, Shift::Lsl, 0)?; // len += n
+        self.fstore(X10, 2)?;
+        self.b_local("frsb_loop")?;
+        self.local("frsb_done");
+        self.fload(X0, 1)?; // buf
+        self.fload(X10, 2)?; // len
+        self.enc.str_uoff(MemSize::X64, X10, X0, 0)?; // [buf] = len
+        self.enc.add_imm(true, X1, X0, 8, false)?; // payload
+        self.zero_reg(X0); // tag 0 = Ok
+        self.bl_code("ferra_enum_new")?;
+        self.frame_epilogue(32)?;
+        self.local("frsb_eof");
+        self.fload(X0, 1)?; // free(buf)
+        self.bl_code("ferra_free")?;
+        self.lea_data(X0, ".Lferra_stdin_eof")?;
+        self.bl_code("ferra_string_from")?;
+        self.mov_reg(X1, X0);
+        self.mov_imm(X0, 1);
+        self.bl_code("ferra_enum_new")?;
+        self.frame_epilogue(32)?;
+        self.local("frsb_read_err");
+        self.fload(X0, 1)?; // free(buf)
+        self.bl_code("ferra_free")?;
+        self.lea_data(X0, ".Lferra_stdin_read_err")?;
+        self.bl_code("ferra_string_from")?;
+        self.mov_reg(X1, X0);
+        self.mov_imm(X0, 1);
+        self.bl_code("ferra_enum_new")?;
+        self.frame_epilogue(32)?;
+        self.local("frsb_size_err");
+        self.lea_data(X0, ".Lferra_stdin_size_err")?;
+        self.bl_code("ferra_string_from")?;
+        self.mov_reg(X1, X0);
+        self.mov_imm(X0, 1);
+        self.bl_code("ferra_enum_new")?;
+        self.frame_epilogue(32)?;
+        Ok(())
     }
 
-    /// v4.7: `std::io` fd / `std::process` helpers — stubs on
-    /// macOS ARM64 (programs using them are rejected above).
-    fn emit_io_process_stubs(&mut self) -> Result<(), String> {
-        self.emit_err_only("ferra_io_read_fd", ".Lferra_io_read_err")?;
-        self.emit_err_only("ferra_io_write_fd", ".Lferra_io_write_err")?;
-        self.emit_err_only("ferra_io_close_fd", ".Lferra_io_close_err")?;
+    /// v4.11: `ferra_io_read_fd(fd in x0, n in x1) -> x0`:
+    /// one `_read` of up to `n` bytes (`Ok("")` at EOF, short
+    /// reads returned as-is), mirroring the x86-64 helper.
+    /// Frame slots: 0 fd, 1 n, 2 buf, 3 len.
+    fn emit_io_read_fd(&mut self) -> Result<(), String> {
+        self.sym("ferra_io_read_fd");
+        self.frame_prologue(48)?;
+        self.enc.sxtw(X0, X0);
+        self.fstore(X0, 0)?; // fd
+        self.enc.sxtw(X1, X1);
+        self.fstore(X1, 1)?; // n
+        self.enc.cmp_imm(true, X1, 0, false)?;
+        self.bcond_local(Cond::Lt, "fio_r_size_err")?;
+        self.enc.add_imm(true, X0, X1, 8, false)?; // alloc(n+8)
+        self.bl_code("ferra_alloc")?;
+        self.cbz_code(X0, "ferra_panic_oom")?;
+        self.fstore(X0, 2)?; // buf
+        self.fload(X0, 0)?; // fd
+        self.fload(X1, 2)?; // buf
+        self.enc.add_imm(true, X1, X1, 8, false)?; // buf+8
+        self.fload(X2, 1)?; // n
+        self.bl_import("read")?;
+        self.enc.cmp_imm(true, X0, 0, false)?;
+        self.bcond_local(Cond::Lt, "fio_r_err")?;
+        self.fstore(X0, 3)?; // len
+        self.fload(X0, 2)?; // buf
+        self.fload(X10, 3)?; // len
+        self.enc.str_uoff(MemSize::X64, X10, X0, 0)?; // [buf] = len
+        self.enc.add_imm(true, X1, X0, 8, false)?; // payload
+        self.zero_reg(X0); // tag 0 = Ok
+        self.bl_code("ferra_enum_new")?;
+        self.frame_epilogue(48)?;
+        self.local("fio_r_err");
+        self.fload(X0, 2)?; // free(buf)
+        self.bl_code("ferra_free")?;
+        self.lea_data(X0, ".Lferra_io_read_err")?;
+        self.bl_code("ferra_string_from")?;
+        self.mov_reg(X1, X0);
+        self.mov_imm(X0, 1);
+        self.bl_code("ferra_enum_new")?;
+        self.frame_epilogue(48)?;
+        self.local("fio_r_size_err");
+        self.lea_data(X0, ".Lferra_stdin_size_err")?;
+        self.bl_code("ferra_string_from")?;
+        self.mov_reg(X1, X0);
+        self.mov_imm(X0, 1);
+        self.bl_code("ferra_enum_new")?;
+        self.frame_epilogue(48)?;
+        Ok(())
+    }
+
+    /// v4.11: `ferra_io_write_fd(fd in x0, s in x1) -> x0`:
+    /// write all bytes via `_write`, looping over short
+    /// writes. Frame slots: 0 fd, 1 ptr, 2 len, 3 written.
+    fn emit_io_write_fd(&mut self) -> Result<(), String> {
+        self.sym("ferra_io_write_fd");
+        self.frame_prologue(48)?;
+        self.enc.sxtw(X0, X0);
+        self.fstore(X0, 0)?; // fd
+        self.fstore(X1, 1)?; // ptr
+        self.enc.ldur(MemSize::X64, X10, X1, -8)?; // len
+        self.fstore(X10, 2)?;
+        self.fstore(XZR, 3)?; // written = 0
+        self.local("fio_w_loop");
+        self.fload(X10, 3)?; // written
+        self.fload(X11, 2)?; // len
+        self.enc.cmp_reg(true, X10, X11, Shift::Lsl, 0)?;
+        self.bcond_local(Cond::Hs, "fio_w_ok")?; // written >= len
+        self.fload(X0, 0)?; // fd
+        self.fload(X1, 1)?; // ptr
+        self.enc.add_reg(true, X1, X1, X10, Shift::Lsl, 0)?; // ptr+written
+        self.enc.sub_reg(true, X2, X11, X10, Shift::Lsl, 0)?; // len-written
+        self.bl_import("write")?;
+        self.enc.cmp_imm(true, X0, 0, false)?;
+        self.bcond_local(Cond::Le, "fio_w_err")?;
+        self.fload(X10, 3)?;
+        self.enc.add_reg(true, X10, X10, X0, Shift::Lsl, 0)?; // written += n
+        self.fstore(X10, 3)?;
+        self.b_local("fio_w_loop")?;
+        self.local("fio_w_ok");
+        self.zero_reg(X0); // tag 0 = Ok
+        self.zero_reg(X1);
+        self.bl_code("ferra_enum_new")?;
+        self.frame_epilogue(48)?;
+        self.local("fio_w_err");
+        self.lea_data(X0, ".Lferra_io_write_err")?;
+        self.bl_code("ferra_string_from")?;
+        self.mov_reg(X1, X0);
+        self.mov_imm(X0, 1);
+        self.bl_code("ferra_enum_new")?;
+        self.frame_epilogue(48)?;
+        Ok(())
+    }
+
+    /// v4.11: `ferra_io_close_fd(fd in x0) -> x0`: `_close`.
+    fn emit_io_close_fd(&mut self) -> Result<(), String> {
+        self.sym("ferra_io_close_fd");
+        self.frame_prologue(16)?;
+        self.enc.sxtw(X0, X0);
+        self.bl_import_sxtw("close")?;
+        self.enc.cmp_imm(true, X0, 0, false)?;
+        self.bcond_local(Cond::Ne, "fio_c_err")?;
+        self.zero_reg(X0); // tag 0 = Ok
+        self.zero_reg(X1);
+        self.bl_code("ferra_enum_new")?;
+        self.frame_epilogue(16)?;
+        self.local("fio_c_err");
+        self.lea_data(X0, ".Lferra_io_close_err")?;
+        self.bl_code("ferra_string_from")?;
+        self.mov_reg(X1, X0);
+        self.mov_imm(X0, 1);
+        self.bl_code("ferra_enum_new")?;
+        self.frame_epilogue(16)?;
+        Ok(())
+    }
+
+    /// v4.11 internal: `ferra_io_open(path in x0, mode in x1)
+    /// -> x0` fd or -1 (mode 0 read, 1 write/truncate, 2
+    /// append; 0644; Darwin flag values as in
+    /// `emit_write_to_string`). Frame slots: 0 mode,
+    /// 1 pathbuf, 2 fd.
+    fn emit_io_open(&mut self) -> Result<(), String> {
+        self.sym("ferra_io_open");
+        self.frame_prologue(32)?;
+        self.fstore(X1, 0)?; // mode
+        self.bl_code("ferra_path_to_cstr")?; // path in x0
+        self.fstore(X0, 1)?; // pathbuf
+        self.fload(X10, 0)?; // mode
+        self.enc.cmp_imm(true, X10, 1, false)?;
+        self.bcond_local(Cond::Eq, "fio_o_write")?;
+        self.enc.cmp_imm(true, X10, 2, false)?;
+        self.bcond_local(Cond::Eq, "fio_o_append")?;
+        self.zero_reg(X11); // O_RDONLY
+        self.b_local("fio_o_do")?;
+        self.local("fio_o_write");
+        self.mov_imm(X11, 0x601); // O_WRONLY|O_CREAT|O_TRUNC (Darwin)
+        self.b_local("fio_o_do")?;
+        self.local("fio_o_append");
+        self.mov_imm(X11, 0x209); // O_WRONLY|O_CREAT|O_APPEND (Darwin)
+        self.local("fio_o_do");
+        self.fload(X0, 1)?; // pathbuf
+        self.mov_reg(X1, X11); // flags
+        self.mov_imm(X2, 420); // mode 0644
+        self.call_open()?;
+        self.fstore(X0, 2)?; // fd / -1
+        self.fload(X0, 1)?; // free(pathbuf)
+        self.bl_code("ferra_free")?;
+        self.fload(X0, 2)?;
+        self.frame_epilogue(32)?;
+        Ok(())
+    }
+
+    /// `std::process` helpers — -1 stubs on macOS ARM64
+    /// (programs using them are rejected in
+    /// `emit_arm64_program` / main.rs).
+    fn emit_process_stubs(&mut self) -> Result<(), String> {
         for sym in [
-            "ferra_io_open",
             "ferra_process_spawn",
             "ferra_process_wait",
             "ferra_process_id",
@@ -4184,6 +4955,21 @@ impl Arm64Emitter {
         Ok(())
     }
 
+    /// v4.11: `ferra_closure_drop(env in x0)` — drop a
+    /// closure value: a null environment is a no-op;
+    /// otherwise tail-call the drop function in slot 1 with
+    /// the environment (it drops the move captures and frees
+    /// the box — docs/design/V4.11.md §5).
+    fn emit_closure_drop(&mut self) -> Result<(), String> {
+        self.sym("ferra_closure_drop");
+        self.cbz_local(X0, "cd_done")?;
+        self.enc.ldr_uoff(MemSize::X64, X1, X0, 8)?; // drop fn
+        self.enc.br(X1); // tail-call *drop_fn(env)
+        self.local("cd_done");
+        self.enc.ret();
+        Ok(())
+    }
+
     /// `ferra_thread_trampoline(param in x0)`: the AArch64
     /// System V entry point for a Ferra thread. The param block
     /// is `[fn_ptr][arg][handle]`. Frees the block, calls the
@@ -4265,11 +5051,15 @@ mod tests {
         assert_eq!(out.imports.len(), MAC64_IMPORTS.len());
         assert_eq!(out.imports, MAC64_IMPORTS);
         assert_eq!(out.data_quads.len(), MAC64_DATA_QUADS.len());
-        // The seven writable quads are the 56-byte rodata tail, in order.
+        // The writable tail (allocator v2) is the 5200-byte
+        // rodata tail, entries in order at their sizes.
+        let mut expect = out.rodata.len() - MAC64_DATA_QUADS_BYTES;
         for (i, (name, off)) in out.data_quads.iter().enumerate() {
-            assert_eq!(name, MAC64_DATA_QUADS[i]);
-            assert_eq!(*off as usize, out.rodata.len() - MAC64_DATA_QUADS_BYTES + i * 8);
+            assert_eq!(name, MAC64_DATA_QUADS[i].0);
+            assert_eq!(*off as usize, expect);
+            expect += MAC64_DATA_QUADS[i].1;
         }
+        assert_eq!(expect, out.rodata.len());
         // Provisional layout: code, then 16-aligned stubs, then
         // 16-aligned rodata.
         assert_eq!(out.text_vaddr, MAC64_TEXT_VADDR + MAC64_TEXT_OFF);
@@ -4302,7 +5092,7 @@ mod tests {
 
     #[test]
     fn alloc_lock() {
-        // The allocator lock word is the seventh writable quad,
+        // The allocator lock word is in the writable tail,
         // and both `ferra_alloc` and `ferra_free` carry the
         // LDAXR/STXR acquire loop plus the STLR release (exact
         // encoder words — see `enc_ldaxr` / `enc_stxr` /
@@ -4312,8 +5102,8 @@ mod tests {
         assert!(out.data.contains_key("ferra_alloc_lock"));
         assert_eq!(
             out.data_quads.last().unwrap().0,
-            "ferra_alloc_lock",
-            "ferra_alloc_lock is not the last writable quad"
+            "ferra_q_bytes",
+            "ferra_q_bytes is not the last writable-tail entry"
         );
         let words = |start: usize, end: usize| -> Vec<u32> {
             out.code[start..end]

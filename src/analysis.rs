@@ -2075,6 +2075,9 @@ fn builtin_methods(receiver_ty: &str) -> Vec<(String, String)> {
             if base == "String" {
                 add(&mut out, "push", "&mut self, c: char", "");
                 add(&mut out, "push_str", "&mut self, s: &str", "");
+                add(&mut out, "push_byte", "&mut self, b: u8", "");
+                add(&mut out, "capacity", "&self", "i32");
+                add(&mut out, "reserve", "&mut self, additional: i32", "");
             }
         }
         "Vec" => {
@@ -2082,9 +2085,19 @@ fn builtin_methods(receiver_ty: &str) -> Vec<(String, String)> {
             add(&mut out, "len", "&self", "i32");
             add(&mut out, "push", &format!("&mut self, x: {elem}"), "");
             add(&mut out, "sort", "&mut self", "");
+            add(&mut out, "pop", "&mut self", &format!("Option<{elem}>"));
+            add(&mut out, "insert", &format!("&mut self, index: i32, x: {elem}"), "");
+            add(&mut out, "remove", "&mut self, index: i32", &elem);
+            add(&mut out, "swap_remove", "&mut self, index: i32", &elem);
+            add(&mut out, "truncate", "&mut self, len: i32", "");
+            add(&mut out, "clear", "&mut self", "");
+            add(&mut out, "capacity", "&self", "i32");
+            add(&mut out, "reserve", "&mut self, additional: i32", "");
+            add(&mut out, "sort_by", &format!("&mut self, cmp: fn(&{elem}, &{elem}) -> i32"), "");
             add(&mut out, "map", "&self, f: fn(T) -> U", "Vec<U>");
             add(&mut out, "filter", "&self, f: fn(T) -> bool", &format!("Vec<{elem}>"));
             add(&mut out, "fold", "&self, init: A, f: fn(A, T) -> A", "A");
+            add(&mut out, "collect", "&self", &format!("Vec<{elem}>"));
         }
         "BufReader" => {
             add(&mut out, "read_line", "&mut self", "Result<String, String>");
@@ -2104,6 +2117,7 @@ fn builtin_methods(receiver_ty: &str) -> Vec<(String, String)> {
             add(&mut out, "remove", "&mut self, key: &str", "bool");
             add(&mut out, "keys", "&self", "Vec<String>");
             add(&mut out, "values", "&self", &format!("Vec<{v}>"));
+            add(&mut out, "entries", "&self", &format!("Vec<(String, {v})>"));
         }
         "Sender" => {
             let t = generic_arg(receiver_ty, 0).unwrap_or_else(|| "T".to_string());

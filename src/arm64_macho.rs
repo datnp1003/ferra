@@ -15,7 +15,7 @@
 // provisional layout (code at 0x100004000, stubs, rodata);
 // this writer re-resolves the retained fixup list against
 // the real layout, so no provisional address leaks into the
-// output. The seven writable quads at the rodata tail move to
+// output. The writable tail (allocator v2) at the rodata tail move to
 // `__DATA.__data` after the 8-byte `__dyld_private` word,
 // exactly as `resolve_fixups_macos` does for x86-64.
 
@@ -43,7 +43,7 @@ const MAC64_CPU_TYPE: u32 = 0x0100000C;
 /// `CPU_SUBTYPE_ARM64_ALL`.
 const MAC64_CPU_SUBTYPE: u32 = 0;
 
-/// The 21 libSystem imports, in the same order as
+/// The 23 libSystem imports, in the same order as
 /// `MAC_IMPORTS` in `src/elf.rs` and `MAC64_IMPORTS` in
 /// `src/arm64_emit.rs` (this list mirrors them; it is not
 /// shared because `elf.rs` is owned by the parallel
@@ -55,6 +55,7 @@ const MAC64_CPU_SUBTYPE: u32 = 0;
 /// underscore.
 const ARM64_MAC_IMPORTS: &[&str] = &[
     "chmod",
+    "clock_gettime",
     "close",
     "exit",
     "mmap",
@@ -97,7 +98,7 @@ struct MachoArm64Layout {
     helper_off: usize,
     helper_vaddr: u64,
     /// Offset / address of `__const` within `__text`, and its
-    /// length (rodata without the 56-byte writable-quad tail,
+    /// length (rodata without the 5200-byte writable tail,
     /// which lives in `__DATA` instead).
     const_off: usize,
     const_vaddr: u64,
@@ -129,9 +130,9 @@ fn macho_arm64_layout(code_len: usize, rodata_len: usize) -> MachoArm64Layout {
     let text_filesz = align_up(MAC64_TEXT_OFF + (const_off + const_len) as u64, MAC64_PAGE);
     let data_fileoff = text_filesz;
     let data_vaddr = MAC64_TEXT_VADDR + data_fileoff;
-    // `__data` is 8 (`__dyld_private`) + 56 (seven writable
-    // quads) = 64 bytes, so the lazy pointers start at data +
-    // 64 and the single `__got` slot at data + 232 (64 + 21*8).
+    // `__data` is 8 (`__dyld_private`) + 5200 (writable tail)
+    // bytes, so the lazy pointers start at data + 5208 and the
+    // single `__got` slot after them.
     let data_end = 8 + MAC64_DATA_QUADS_BYTES as u64;
     MachoArm64Layout {
         text_vaddr,
@@ -145,9 +146,8 @@ fn macho_arm64_layout(code_len: usize, rodata_len: usize) -> MachoArm64Layout {
         text_filesz,
         data_fileoff,
         data_vaddr,
-        // `__data` is 64 bytes (8-byte `__dyld_private` word
-        // + the seven writable quads), so the lazy pointers start
-        // at data + 64 and the single `__got` slot at data + 232.
+        // `__data` is 8 (`__dyld_private`) + 5200 (writable
+        // tail), so lazy pointers start at data + 5208.
         la_vaddr: data_vaddr + data_end,
         got_vaddr: data_vaddr + data_end + (ARM64_MAC_IMPORTS.len() * 8) as u64,
         linkedit_fileoff: data_fileoff + MAC64_PAGE,
@@ -185,7 +185,7 @@ pub fn emit_macos_arm64(prog: &IrProgram, ident: &str) -> Result<Vec<u8>, String
 
 /// Patch every arm64 fixup against the real Mach-O layout.
 /// Code and local labels resolve against `__text`; `.rodata`
-/// symbols resolve against `__const`, EXCEPT the seven writable
+/// symbols resolve against `__const`, EXCEPT the writable
 /// quads at the rodata tail, which live in `__DATA.__data`
 /// after the 8-byte `__dyld_private` word; imports resolve
 /// to the `__stubs` slot for that symbol. This re-resolves
@@ -199,7 +199,7 @@ fn resolve_fixups_arm64(
     out: &Arm64Output,
     layout: &MachoArm64Layout,
 ) -> Result<(), String> {
-    // The seven writable quads are the last 56 bytes of the
+    // The writable tail (allocator v2) are the last 5200 bytes of the
     // rodata buffer (`build_rodata` appends them last).
     let quads_base = out.rodata.len() - MAC64_DATA_QUADS_BYTES;
     for fx in &out.fixups {
@@ -410,7 +410,7 @@ fn write_macho_arm64(
     let main_vaddr = layout.text_vaddr + main_off as u64;
     let n_imports = ARM64_MAC_IMPORTS.len();
     // `__data` offsets: the 8-byte `__dyld_private` word, then
-    // the seven writable quads, then the lazy-pointer slots,
+    // the writable tail (allocator v2), then the lazy-pointer slots,
     // then the single `__got` slot.
     let la_off = 8 + MAC64_DATA_QUADS_BYTES;
     let got_off = la_off + n_imports * 8;
@@ -490,8 +490,8 @@ fn write_macho_arm64(
     // dyld_stub_binder: undefined, ordinal 1, UNDEFINED_NON_LAZY.
     nlist(str_offs[1 + n_imports], 0x01, 0, (1 << 8) | 0x00, 0);
     // --- indirect symbol table ---
-    // Stubs then lazy pointers (symtab indices 1..=21, in import
-    // order), then the __got entry (symtab index 22).
+    // Stubs then lazy pointers (symtab indices 1..=n_imports,
+    // in import order), then the __got entry.
     let mut indirect = Vec::with_capacity((2 * n_imports + 1) * 4);
     for i in 1..=n_imports as u32 {
         indirect.extend_from_slice(&i.to_le_bytes());
@@ -805,7 +805,7 @@ fn write_macho_arm64(
     out[text_base + layout.const_off..text_base + layout.const_off + layout.const_len]
         .copy_from_slice(&rodata[..layout.const_len]);
     // __data: the `__dyld_private` word (zero; dyld fills it
-    // in) followed by the seven writable quads (the rodata tail).
+    // in) followed by the writable tail (allocator v2) (the rodata tail).
     let dbase = layout.data_fileoff as usize;
     out[dbase + 8..dbase + 8 + MAC64_DATA_QUADS_BYTES]
         .copy_from_slice(&rodata[rodata.len() - MAC64_DATA_QUADS_BYTES..]);

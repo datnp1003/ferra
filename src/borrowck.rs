@@ -241,6 +241,10 @@ struct VarState {
     /// (double free on drop). `for x in v` over `Vec<String>` is
     /// the case that needs this (Phase 7).
     no_move: bool,
+    /// v4.11: a closure capture binding inside the closure body:
+    /// borrowed from the environment, read-only, never moved
+    /// out (docs/design/V4.11.md §2.1).
+    capture: bool,
     /// Origins of the reference(s) this variable may hold. Only
     /// meaningful when the type contains a reference; empty means "holds
     /// no reference to a local" (a plain value, or a reference to a
@@ -464,6 +468,7 @@ impl<'a> BChecker<'a> {
                 moved: false,
                 moved_line: 0,
                 no_move: false,
+                capture: false,
                 borrow_of,
             },
         );
@@ -895,7 +900,7 @@ impl<'a> BChecker<'a> {
                                 .unwrap_or(Ty::Error);
                             return Ty::Vec(Box::new(t));
                         }
-                        "String::from" => return Ty::String,
+                        "String::from" | "String::new" | "String::with_capacity" => return Ty::String,
                         // Phase 5b: `Vec::new()` has type `Vec<T>` with
                         // an unknown element type (the type checker
                         // knows the real one); `Vec<_>` is never Copy,
@@ -1066,6 +1071,14 @@ impl<'a> BChecker<'a> {
                             return Ty::Named(enum_name.to_string(), vec![]);
                         }
                     }
+                    // v4.11: calling a closure variable.
+                    if let Some(id) = self.lookup_var(name) {
+                        if let Some(Ty::Fn(_, ret)) =
+                            self.vars.get(&id).map(|v| &v.ty)
+                        {
+                            return (**ret).clone();
+                        }
+                    }
                     if let Some(sig) = self.info.fns.get(name) {
                         return sig.ret.clone();
                     }
@@ -1080,6 +1093,31 @@ impl<'a> BChecker<'a> {
                     }
                     if name == "push" || name == "push_str" || name == "insert" {
                         return Ty::Unit;
+                    }
+                    // v4.10 stdlib batch return types.
+                    if name == "capacity" {
+                        return Ty::Int(crate::typecheck::IntTy::I32);
+                    }
+                    if matches!(
+                        name.as_str(),
+                        "truncate" | "clear" | "reserve" | "push_byte"
+                            | "sort_by"
+                    ) {
+                        return Ty::Unit;
+                    }
+                    if name == "pop" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Vec(e) => {
+                                Ty::Named("Option".to_string(), vec![*e])
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
+                    if name == "swap_remove" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Vec(e) => *e,
+                            _ => Ty::Error,
+                        };
                     }
                     // v1.2: `m.lock()` returns the guard holding the
                     // mutex's protected value; `h.join()` returns
@@ -1374,7 +1412,12 @@ impl<'a> BChecker<'a> {
                         }
                     }
                     if name == "remove" {
-                        return Ty::Bool;
+                        // v4.10: Vec::remove returns the element;
+                        // HashMap::remove returns bool.
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Vec(e) => *e,
+                            _ => Ty::Bool,
+                        };
                     }
                     if name == "get" {
                         let bt = strip_refs(self.expr_ty(base));
@@ -1412,6 +1455,19 @@ impl<'a> BChecker<'a> {
                     if name == "split" || name == "lines" || name == "keys" {
                         return Ty::Vec(Box::new(Ty::String));
                     }
+                    if name == "entries" {
+                        return match strip_refs(self.expr_ty(base)) {
+                            Ty::Named(n, a)
+                                if n == "HashMap" && a.len() == 2 =>
+                            {
+                                Ty::Vec(Box::new(Ty::Tuple(vec![
+                                    Ty::String,
+                                    a[1].clone(),
+                                ])))
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
                     if name == "values" {
                         return match strip_refs(self.expr_ty(base)) {
                             Ty::Named(n, a)
@@ -1437,7 +1493,7 @@ impl<'a> BChecker<'a> {
                             vec![Ty::Unit, Ty::String],
                         );
                     }
-                    if name == "map" || name == "filter" {
+                    if name == "map" || name == "filter" || name == "collect" {
                         return match strip_refs(self.expr_ty(base)) {
                             Ty::Vec(e) => Ty::Vec(e),
                             _ => Ty::Error,
@@ -1448,6 +1504,11 @@ impl<'a> BChecker<'a> {
                             .first()
                             .map(|a| self.expr_ty(a))
                             .unwrap_or(Ty::Error);
+                    }
+                    // v4.11: calling a struct field that holds
+                    // a closure (`s.f(args)`).
+                    if let Ty::Fn(_, ret) = self.field_ty(base, name) {
+                        return *ret;
                     }
                     // v1.1: a trait method call — its return type,
                     // with `Self` replaced by the receiver type (or
@@ -1470,6 +1531,14 @@ impl<'a> BChecker<'a> {
                 Ty::Error
             }
             Expr::Index { base, index } => match strip_refs(self.expr_ty(base)) {
+                // v4.10: string slicing yields an owned String.
+                Ty::String | Ty::Str => {
+                    if matches!(index.as_ref(), Expr::Range { .. }) {
+                        Ty::String
+                    } else {
+                        Ty::Char
+                    }
+                }
                 Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) => {
                     // Phase 5b: `v[a..b]` is a slice of the elements.
                     if matches!(index.as_ref(), Expr::Range { .. }) {
@@ -1517,6 +1586,25 @@ impl<'a> BChecker<'a> {
             Expr::Await(expr) => match self.expr_ty(expr) {
                 Ty::Named(n, args) if n == "Future" && args.len() == 1 => args[0].clone(),
                 _ => Ty::Error,
+            },
+            // v4.11: a closure literal's type, from the type
+            // checker's record (only Copy-vs-Move matters here:
+            // a closure value is always Move).
+            Expr::Closure { id, .. } => match self
+                .info
+                .check_info
+                .closures
+                .iter()
+                .find(|c| c.id == *id)
+            {
+                Some(info) => Ty::Fn(
+                    info.params
+                        .iter()
+                        .map(|(_, t, _)| self.resolve_ast_ty(t))
+                        .collect(),
+                    Box::new(self.resolve_ast_ty(&info.ret)),
+                ),
+                None => Ty::Fn(vec![], Box::new(Ty::Error)),
             },
         }
     }
@@ -1645,6 +1733,11 @@ impl<'a> BChecker<'a> {
             // `as` cast; the borrow checker has nothing to resolve
             // here (the type checker has already validated them).
             Type::Dyn(_) | Type::ImplTrait(_) => Ty::Error,
+            // v4.11: closure/function value type.
+            Type::Fn { params, ret } => Ty::Fn(
+                params.iter().map(|t| self.resolve_ast_ty(t)).collect(),
+                Box::new(self.resolve_ast_ty(ret)),
+            ),
         }
     }
 
@@ -2106,6 +2199,18 @@ impl<'a> BChecker<'a> {
             }
             Expr::Unary { op, expr } => match op {
                 UnOp::Ref | UnOp::RefMut => {
+                    // v4.10: `&s[a..b]` is an owned String copy,
+                    // not a borrow of `s`.
+                    if let Expr::Index { base, index } = expr.as_ref() {
+                        if matches!(index.as_ref(), Expr::Range { .. })
+                            && matches!(
+                                strip_refs(self.expr_ty(base)),
+                                Ty::String | Ty::Str
+                            )
+                        {
+                            return vec![];
+                        }
+                    }
                     let res = self.resolve_place(expr);
                     if res.roots.is_empty() {
                         if is_literal_expr(expr) {
@@ -2271,6 +2376,9 @@ impl<'a> BChecker<'a> {
             ),
             Expr::Try(expr) => self.expr_borrow_of(expr),
             Expr::Await(expr) => self.expr_borrow_of(expr),
+            // v4.11: a closure value borrows nothing (captures
+            // are owned by its environment).
+            Expr::Closure { .. } => vec![],
         }
     }
 
@@ -2462,6 +2570,9 @@ impl<'a> BChecker<'a> {
             }
             Expr::Try(expr) => self.check_escaped_value(expr, max_depth, ctx),
             Expr::Await(expr) => self.check_escaped_value(expr, max_depth, ctx),
+            // v4.11: a closure value itself carries no borrow
+            // (captures are owned by its environment).
+            Expr::Closure { .. } => Ok(()),
         }
     }
 
@@ -2485,6 +2596,15 @@ impl<'a> BChecker<'a> {
                 }
                 Origin::Local(root, _) => {
                     if let Some(state) = self.vars.get(root) {
+                        // v4.11: a reference to a capture would
+                        // dangle when the closure environment is
+                        // dropped; captures are not parameters.
+                        if ctx == EscapeCtx::Return && state.capture {
+                            return self.err(format!(
+                                "cannot return a reference to captured variable `{}`: the capture is owned by the closure environment; return an owned value (clone it) instead",
+                                state.name
+                            ));
+                        }
                         // Phase 5b: a reference into a Vec/array owned
                         // by this function must not escape it — the
                         // Vec's buffer is freed (and a stack array's
@@ -3070,6 +3190,11 @@ impl<'a> BChecker<'a> {
         match scrutinee {
             Expr::Ident(name) => {
                 if let Some(id) = self.lookup_var(name) {
+                    if self.vars.get(&id).map(|v| v.capture).unwrap_or(false) {
+                        return self.err(format!(
+                            "cannot move out of captured variable `{name}`: captures are borrowed inside the closure; clone it before matching to move the payload out"
+                        ));
+                    }
                     self.check_place_roots(&[(id, vec![])], UseKind::Move)?;
                     if let Some(state) = self.vars.get_mut(&id) {
                         state.moved = true;
@@ -3128,6 +3253,14 @@ impl<'a> BChecker<'a> {
             if let Some(id) = self.lookup_var(name) {
                 let ty = self.vars.get(&id).map(|v| v.ty.clone()).unwrap_or(Ty::Error);
                 self.record_use(id);
+                if self.mode == Mode::Check
+                    && self.vars.get(&id).map(|v| v.capture).unwrap_or(false)
+                    && !is_copy(&ty)
+                {
+                    return self.err(format!(
+                        "cannot move out of captured variable `{name}`: captures are borrowed inside the closure; iterate over a clone or by reference"
+                    ));
+                }
                 if self.mode == Mode::Check
                     && !is_copy(&ty)
                     && !matches!(ty, Ty::Ref { .. })
@@ -3389,6 +3522,11 @@ impl<'a> BChecker<'a> {
             // v4.0: `.await` consumes the future (a second await
             // on the same future is a use-after-move error).
             Expr::Await(expr) => self.check_expr(expr, Ctx::Move, Dest::Transient),
+            // v4.11: closure literal — captures are uses here,
+            // the body is its own unit (see check_closure_expr).
+            Expr::Closure { id, body, line, .. } => {
+                self.check_closure_expr(*id, body, *line)
+            }
         }
     }
 
@@ -3409,6 +3547,11 @@ impl<'a> BChecker<'a> {
         // (and copied out when `Copy`), but never moved.
         if matches!(ctx, Ctx::Move | Ctx::Drop) {
             if let Some(state) = self.vars.get(&id) {
+                if state.capture && !is_copy(&state.ty) {
+                    return self.err(format!(
+                        "cannot move out of captured variable `{name}`: captures are borrowed inside the closure and it may be called again; clone it (`{name}.clone()`) to get an owned copy"
+                    ));
+                }
                 if state.no_move {
                     return self.err(format!(
                         "cannot move the loop variable `{name}` out of the `for` loop; it borrows an element of the collection"
@@ -3455,6 +3598,17 @@ impl<'a> BChecker<'a> {
         mutable: bool,
         dest: Dest,
     ) -> Result<(), BorrowError> {
+        // v4.10: `&s[a..b]` is an owned String copy, not a borrow.
+        if let Expr::Index { base, index } = operand {
+            if matches!(index.as_ref(), Expr::Range { .. })
+                && matches!(
+                    strip_refs(self.expr_ty(base)),
+                    Ty::String | Ty::Str
+                )
+            {
+                return self.check_expr(operand, Ctx::Move, dest);
+            }
+        }
         if self.mode == Mode::Analyze {
             // Walk the operand as a place (records uses of the root and
             // of index expressions) or as a value if it is not a place.
@@ -3604,6 +3758,11 @@ impl<'a> BChecker<'a> {
                 }
                 if let Expr::Ident(vname) = base {
                     if let Some(id) = self.lookup_var(vname) {
+                        if self.vars.get(&id).map(|v| v.capture).unwrap_or(false) {
+                            return self.err(format!(
+                                "cannot move out of captured variable `{vname}`: captures are borrowed inside the closure; clone the field to get an owned copy"
+                            ));
+                        }
                         self.check_place_roots(&[(id, vec![])], UseKind::Move)?;
                         if let Some(state) = self.vars.get_mut(&id) {
                             state.moved = true;
@@ -3658,6 +3817,145 @@ impl<'a> BChecker<'a> {
         }
     }
 
+    /// v4.11: check a closure literal (docs/design/V4.11.md
+    /// §2.1/§3). Captures are uses of the enclosing locals at
+    /// the literal (copy for `Copy`, move otherwise); the body
+    /// is then checked as its own function-like unit whose
+    /// scope holds only the parameters (owned) and the captures
+    /// (borrowed, read-only, never moved out).
+    fn check_closure_expr(
+        &mut self,
+        id: usize,
+        body: &Expr,
+        line: usize,
+    ) -> Result<(), BorrowError> {
+        let Some(info) = self
+            .info
+            .check_info
+            .closures
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+        else {
+            return self.err(format!(
+                "internal error: closure {id} has no type-checker record"
+            ));
+        };
+        // Capture uses in the enclosing function.
+        for (name, _ty) in &info.captures {
+            if let Some(var) = self.lookup_var(name) {
+                let copy = self
+                    .vars
+                    .get(&var)
+                    .map(|v| is_copy(&v.ty))
+                    .unwrap_or(true);
+                let ctx = if copy { Ctx::Read } else { Ctx::Move };
+                self.check_ident(name, ctx, Dest::Transient)?;
+            }
+        }
+        // Body unit: fresh scopes (params + captures at depth 1,
+        // mirroring the type checker), fresh loop stack, and the
+        // closure's var_types key. Statement sequence numbers
+        // keep counting so Analyze/Check liveness lines up.
+        let saved_scopes =
+            std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let closure_fn_name = format!("{}#closure{id}", self.cur_fn);
+        let saved_fn = std::mem::replace(&mut self.cur_fn, closure_fn_name);
+        let saved_loops = std::mem::take(&mut self.loop_stack);
+        let saved_stmt_depth = self.stmt_depth;
+        let saved_line = self.cur_line;
+        self.cur_line = line;
+        for (pname, _pty, _mutable) in &info.params {
+            let pid = self.declare(pname);
+            if let Some(state) = self.vars.get_mut(&pid) {
+                if matches!(state.ty, Ty::Ref { .. }) {
+                    state.borrow_of =
+                        vec![Origin::Local(pid, vec![PathElem::Deref])];
+                } else if contains_ref(&state.ty) {
+                    state.borrow_of = vec![Origin::Local(pid, vec![])];
+                }
+            }
+        }
+        for (name, _ty) in &info.captures {
+            let cid = self.declare(name);
+            if let Some(state) = self.vars.get_mut(&cid) {
+                state.capture = true;
+                state.no_move = true;
+            }
+        }
+        let result = match body {
+            Expr::Block(stmts) => self.check_block_ctx(
+                stmts,
+                Dest::Transient,
+                Some(Ctx::Move),
+                EscapeCtx::Return,
+            ),
+            expr => {
+                let esc = self.check_escaped_value(expr, 1, EscapeCtx::Return);
+                match esc {
+                    Ok(()) => self.check_expr(expr, Ctx::Move, Dest::Transient),
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        // Loans rooted in the closure's own variables die with
+        // the call; outer loans are untouched.
+        let closure_vars: HashSet<VarId> = self
+            .scopes
+            .iter()
+            .flat_map(|s| s.values().copied())
+            .collect();
+        self.loans.retain(|l| {
+            !closure_vars.contains(&l.root)
+                && !matches!(l.borrower, Borrower::Var(b) if closure_vars.contains(&b))
+        });
+        self.scopes = saved_scopes;
+        self.cur_fn = saved_fn;
+        self.loop_stack = saved_loops;
+        self.stmt_depth = saved_stmt_depth;
+        self.cur_line = saved_line;
+        result
+    }
+
+    /// v4.11: check an adapter/`sort_by` callable argument: a
+    /// bare fn name is not a value; a closure literal's captures
+    /// are uses here; a `fn`-typed value is borrowed for the
+    /// call (not moved). Capturing the adapter's own source
+    /// variable is rejected — the source is borrowed (or, for
+    /// `sort_by`, mutated) while the closure runs.
+    fn check_callable_arg(
+        &mut self,
+        base: &Expr,
+        arg: &Expr,
+        ctx_name: &str,
+    ) -> Result<(), BorrowError> {
+        if let Expr::Closure { id, .. } = arg {
+            if let Expr::Ident(base_name) = base {
+                if let Some(info) = self
+                    .info
+                    .check_info
+                    .closures
+                    .iter()
+                    .find(|c| c.id == *id)
+                {
+                    if info.captures.iter().any(|(n, _)| n == base_name) {
+                        return self.err(format!(
+                            "cannot capture `{base_name}` in a closure passed to `{ctx_name}` on `{base_name}` itself; copy what the closure needs into a local first"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Expr::Ident(name) = arg {
+            if self.lookup_var(name).is_none()
+                && self.info.fns.contains_key(name)
+            {
+                return Ok(()); // bare function name, not a value
+            }
+        }
+        self.check_expr(arg, Ctx::Read, Dest::Transient)
+    }
+
     /// A call: `println!`/`print!`/`panic!` only read their arguments;
     /// `vec!` and enum variant constructors store theirs into the
     /// result (so the destination propagates); a plain function call
@@ -3668,6 +3966,22 @@ impl<'a> BChecker<'a> {
         args: &[Expr],
         dest: Dest,
     ) -> Result<(), BorrowError> {
+        // v4.11: calling a closure variable borrows it (it may
+        // be called again); arguments move like a plain call.
+        if let Expr::Ident(name) = callee {
+            if let Some(id) = self.lookup_var(name) {
+                if matches!(
+                    self.vars.get(&id).map(|v| &v.ty),
+                    Some(Ty::Fn(_, _))
+                ) {
+                    self.check_ident(name, Ctx::Read, Dest::Transient)?;
+                    for arg in args {
+                        self.check_expr(arg, Ctx::Move, Dest::Transient)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
         if let Expr::Ident(name) = callee {
             match name.as_str() {
                 "println!" | "print!" | "panic!" | "eprintln!" | "eprint!"
@@ -3686,7 +4000,7 @@ impl<'a> BChecker<'a> {
                     }
                     return Ok(());
                 }
-                "String::from" => {
+                "String::from" | "String::new" | "String::with_capacity" => {
                     for arg in args {
                         self.check_expr(arg, Ctx::Read, Dest::Transient)?;
                     }
@@ -3863,6 +4177,40 @@ impl<'a> BChecker<'a> {
                 }
                 return Ok(());
             }
+            // v4.10: mutating Vec/String batch methods are write
+            // uses of the base (like push); arguments move only
+            // for `insert`'s element (handled by the insert arm
+            // below, which also covers Vec::insert). sort_by's
+            // function name is not a value.
+            if matches!(
+                name.as_str(),
+                "pop" | "swap_remove" | "truncate" | "clear"
+                    | "reserve" | "push_byte" | "sort_by"
+            ) {
+                if name == "sort_by" {
+                    // v4.11: the comparator may be a closure
+                    // (captures are uses) or a `fn` value
+                    // (borrowed); a bare fn name is not a value.
+                    if let Some(arg) = args.first() {
+                        self.check_callable_arg(base, arg, "sort_by")?;
+                    }
+                } else {
+                    for arg in args {
+                        self.check_expr(arg, Ctx::Read, Dest::Transient)?;
+                    }
+                }
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                if self.mode == Mode::Check {
+                    let res = self.resolve_place(base);
+                    self.check_place_intermediates(&res)?;
+                    self.check_place_roots(&res.roots, UseKind::Write)?;
+                }
+                return Ok(());
+            }
+            if name == "capacity" {
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                return Ok(());
+            }
             // v4.7: buffered reader/writer methods mutate the
             // receiver (write use); arguments are only read.
             // `write` here is only reached for BufWriter (an
@@ -3885,16 +4233,28 @@ impl<'a> BChecker<'a> {
                 }
                 return Ok(());
             }
-            // v4.7: adapters borrow the source Vec; the function
-            // name is not a value. fold's init is moved.
+            // v4.7 adapters borrow the source Vec; v4.11 the
+            // callable may be a closure (captures are uses) or a
+            // `fn` value (borrowed for the call). fold's init is
+            // moved. collect() reads the source.
             if name == "map" || name == "filter" {
                 self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                if let Some(arg) = args.first() {
+                    self.check_callable_arg(base, arg, name)?;
+                }
                 return Ok(());
             }
             if name == "fold" {
                 if let Some(init) = args.first() {
                     self.check_expr(init, Ctx::Move, Dest::Transient)?;
                 }
+                self.check_expr(base, Ctx::Read, Dest::Transient)?;
+                if let Some(arg) = args.get(1) {
+                    self.check_callable_arg(base, arg, name)?;
+                }
+                return Ok(());
+            }
+            if name == "collect" {
                 self.check_expr(base, Ctx::Read, Dest::Transient)?;
                 return Ok(());
             }
@@ -4043,11 +4403,16 @@ impl<'a> BChecker<'a> {
                 return Ok(());
             }
         }
-        // A non-identifier callee (a method call, rejected by the type
-        // checker): walk it as a value and the arguments as reads.
+        // A non-identifier callee: a `fn`-typed value (struct
+        // field, index, immediately-called closure literal) is
+        // borrowed and its arguments move; anything else is a
+        // method call the type checker rejected, walked as reads.
+        let fn_value = matches!(self.expr_ty(callee), Ty::Fn(_, _))
+            || matches!(callee, Expr::Closure { .. });
         self.check_expr(callee, Ctx::Read, Dest::Transient)?;
         for arg in args {
-            self.check_expr(arg, Ctx::Read, Dest::Transient)?;
+            let ctx = if fn_value { Ctx::Move } else { Ctx::Read };
+            self.check_expr(arg, ctx, Dest::Transient)?;
         }
         Ok(())
     }
