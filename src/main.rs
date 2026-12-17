@@ -429,6 +429,18 @@ impl Target {
     }
 }
 
+/// The target that matches the machine the compiler runs on: a binary
+/// built for it can be executed here (`ferra run`, `ferra test`).
+/// Linux stays the default everywhere but Windows (macOS execution is
+/// unverified, so it keeps the old default).
+fn host_target() -> Target {
+    if cfg!(windows) {
+        Target::WindowsX86_64
+    } else {
+        Target::LinuxX86_64
+    }
+}
+
 /// Flags that may follow the file argument, in any order.
 #[derive(Debug, Default, Clone)]
 struct Flags {
@@ -552,7 +564,11 @@ fn parse_feros_heap(v: &str) -> Result<u64, String> {
 }
 
 fn parse_flags(args: &[String]) -> Result<Flags, String> {
-    let mut flags = Flags::default();
+    // No `--target`: build for the machine we run on.
+    let mut flags = Flags {
+        target: host_target(),
+        ..Flags::default()
+    };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1758,7 +1774,7 @@ fn run_one_package(
         eprintln!("error: cannot run a freestanding-x86_64 binary on this host; boot it under QEMU or load it with your bootloader (see docs/design/V3.1.md §9)");
         return ExitCode::from(2);
     }
-    if action == "run" && flags.target.is_windows() {
+    if action == "run" && flags.target.is_windows() && !cfg!(windows) {
         eprintln!("error: cannot run a windows-x86_64 binary on this host; build it with `ferra build` and run it on Windows or under Wine");
         return ExitCode::from(2);
     }
@@ -2097,6 +2113,13 @@ fn run_target_tests(
     flags: &Flags,
     filter: Option<&str>,
 ) -> Result<(usize, usize), String> {
+    // A Windows harness must end in `.exe` or `CreateProcess` will not find it.
+    let harness_path = if flags.target.is_windows() {
+        PathBuf::from(format!("{}.exe", harness_path.display()))
+    } else {
+        harness_path.to_path_buf()
+    };
+    let harness_path = harness_path.as_path();
     let tests = discover_tests(prog);
     let selected: Vec<&(String, String)> = tests
         .iter()
@@ -2219,9 +2242,9 @@ fn run_one_package_test(
     graph: Option<resolve::ResolvedGraph>,
 ) -> ExitCode {
     match effective_target(flags, manifest) {
-        Ok(t) if t == Target::LinuxX86_64 => {}
+        Ok(t) if t == host_target() => {}
         Ok(_) => {
-            eprintln!("error: 'ferra test' requires the linux-x86_64 target (the harness must execute on this host)");
+            eprintln!("error: 'ferra test' requires the {} target (the harness must execute on this host)", host_target().name());
             return ExitCode::from(2);
         }
         Err(e) => {
@@ -2366,8 +2389,8 @@ fn cmd_test(args: &[String]) -> ExitCode {
         eprintln!("error: --boot/--linker-script are not valid for 'ferra test'");
         return ExitCode::from(2);
     }
-    if flags.target != Target::LinuxX86_64 {
-        eprintln!("error: 'ferra test' requires the linux-x86_64 target (the harness must execute on this host)");
+    if flags.target != host_target() {
+        eprintln!("error: 'ferra test' requires the {} target (the harness must execute on this host)", host_target().name());
         return ExitCode::from(2);
     }
     if flags.all_features && flags.no_default_features {
@@ -3773,7 +3796,7 @@ fn main() -> ExitCode {
                 eprintln!("error: cannot run a freestanding-x86_64 binary on this host; boot it under QEMU or load it with your bootloader (see docs/design/V3.1.md §9)");
                 return ExitCode::from(2);
             }
-            if action == "run" && flags.target.is_windows() {
+            if action == "run" && flags.target.is_windows() && !cfg!(windows) {
                 // A Windows .exe cannot execute on this Linux host.
                 eprintln!("error: cannot run a windows-x86_64 binary on this host; build it with `ferra build` and run it on Windows or under Wine");
                 return ExitCode::from(2);
