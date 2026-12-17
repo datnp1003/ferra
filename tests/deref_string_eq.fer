@@ -1,0 +1,34 @@
+// Regression: `*t` with `t: &String` / `&mut String` is the heap
+// buffer pointer itself (a borrowed `&str` view). It used to load
+// through the pointer and the owned-String temp freed the caller's
+// buffer, so the second call segfaulted. Expected stdout is asserted
+// in src/main.rs (e2e_deref_string_eq).
+fn eq(t: &String, s: String) -> bool {
+    return s == *t;
+}
+
+fn ne(t: &String, s: &str) -> bool {
+    return *t != s;
+}
+
+fn show(t: &String) {
+    println!("{}", *t);
+}
+
+fn bump(t: &mut String) -> bool {
+    return *t == "x";
+}
+
+fn main() {
+    let a = String::from("hello");
+    println!("{}", eq(&a, String::from("hello")));
+    println!("{}", eq(&a, String::from("world")));
+    println!("{}", eq(&a, String::from("hello")));
+    println!("{}", ne(&a, "hello"));
+    show(&a);
+    show(&a);
+    let mut m = String::from("x");
+    println!("{}", bump(&mut m));
+    println!("{}", bump(&mut m));
+    println!("{} {}", a, m);
+}

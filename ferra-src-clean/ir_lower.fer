@@ -3427,6 +3427,13 @@ pub fn ir_lower_expr(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &
                     st[IR_ST_EXPR_TY] = ir_ty_str(&mut *irt);
                     return t;
                 }
+                // A `&String` / `&mut String` holds the heap buffer
+                // pointer itself: `*t` is a borrowed `&str` view
+                // (see the Rust `UnOp::Deref` arm).
+                if ir_ty_kind(&*irt, inner_ty) == IR_TY_STRING {
+                    st[IR_ST_EXPR_TY] = ir_ty_str(&mut *irt);
+                    return t;
+                }
                 // v4.8: a multi-slot pointee (struct / tuple /
                 // SIMD vector) loads slot by slot at
                 // descending offsets, like the parameter

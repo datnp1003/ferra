@@ -4121,6 +4121,22 @@ mod tests {
     }
 
     #[test]
+    fn e2e_deref_string_eq() {
+        // Regression: `*t` on `t: &String` / `&mut String` is the
+        // heap pointer itself (a `&str` view). It used to load
+        // through the pointer and free the caller's buffer, so the
+        // second call segfaulted.
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/deref_string_eq.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "true\nfalse\ntrue\nfalse\nhello\nhello\ntrue\ntrue\nhello x\n"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
     fn e2e_vec_ops_out_of_bounds_panics_101() {
         // v4.10: remove/insert/string-slice bounds panic like
         // indexing (exit 101, "index out of bounds").

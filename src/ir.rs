@@ -6108,6 +6108,15 @@ impl FnLower {
                         IrTy::Ptr(inner) if *inner == IrTy::Str => {
                             Ok((t, IrTy::Str))
                         }
+                        // A `&String` / `&mut String` likewise holds the
+                        // heap buffer pointer itself (see `lower_ref`
+                        // and `lower_str_base`): `*t` is a borrowed
+                        // `&str` view. Loading through it read the
+                        // length word as a pointer and, as an owned
+                        // `String`, freed the caller's buffer.
+                        IrTy::Ptr(inner) if *inner == IrTy::String => {
+                            Ok((t, IrTy::Str))
+                        }
                         // v4.9 stage 0: a multi-slot pointee
                         // (struct / tuple / SIMD vector) loads
                         // slot by slot at descending offsets,
