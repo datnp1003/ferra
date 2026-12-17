@@ -561,6 +561,16 @@ fn emit_fn(out: &mut String, prog: &IrProgram, f: &IrFn, freestanding: bool) {
     writeln!(out, "{}:", f.name).unwrap();
     writeln!(out, "    push %rbp").unwrap();
     writeln!(out, "    mov %rsp, %rbp").unwrap();
+    if frame > 4096 {
+        // Stack probe (see elf.rs emit_fn): touch every
+        // frame page descending so Windows guard-page
+        // stack growth is never skipped.
+        let mut off = 4096usize;
+        while off <= frame {
+            writeln!(out, "    orq $0, -{off}(%rbp)").unwrap();
+            off += 4096;
+        }
+    }
     if frame > 0 {
         writeln!(out, "    sub ${frame}, %rsp").unwrap();
     }

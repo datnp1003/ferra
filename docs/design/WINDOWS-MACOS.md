@@ -1321,7 +1321,8 @@ fixed list is §4.1.
 ### 4.1 Imported functions
 
 All from `kernel32.dll`, except `CommandLineToArgvW` from
-`shell32.dll`:
+`shell32.dll` and the `std::net` Winsock calls from
+`ws2_32.dll` (2026-12-17, docs/design/NET.md §1.9):
 
 | Linux primitive (today) | Windows replacement | Notes |
 |---|---|---|
@@ -1340,6 +1341,7 @@ All from `kernel32.dll`, except `CommandLineToArgvW` from
 | `exit_group(code)` | `ExitProcess(code)` | Ends the whole process including all threads, same policy as `exit_group` |
 | `exit(code)` (thread) | `ExitThread(0)` | Ends just the calling thread |
 | argv from the initial stack | `GetCommandLineW()` + `CommandLineToArgvW(cmdline, &argc)` + `WideCharToMultiByte(CP_UTF8, ...)` per argument | Parses exactly per MSVC rules (quotes, backslashes); UTF-16 → UTF-8 so `std::env::args()` returns UTF-8 strings. The `argvW` array is freed with `LocalFree` |
+| `std::net` socket syscalls (2026-12-17) | Winsock 2 (`ws2_32.dll`): lazy once-only `WSAStartup(2.2)` under an SRWLOCK, then `socket`/`bind`/`listen`/`accept`/`connect`/`send`/`recv`/`sendto`/`recvfrom`/`closesocket`/`shutdown`/`setsockopt`/`ioctlsocket`/`getsockname`/`WSAGetLastError`, `WSADuplicateSocketW` + `WSASocketW` for `try_clone` | Same Ferra API, box layout and error strings as Linux; `AF_INET6` = 23, `SOL_SOCKET` = 0xFFFF, timeouts are a `DWORD` of ms, non-blocking is `FIONBIO`, TCP bind uses `SO_EXCLUSIVEADDRUSE` (Windows `SO_REUSEADDR` would allow duplicate binds). Full mapping + limits: docs/design/NET.md §1.9. Structural/disassembly verified only — no Wine/real-Windows execution yet |
 
 `SleepConditionVariableSRW` / `WakeConditionVariable` /
 `WakeAllConditionVariable` and the SRWLOCK functions need
@@ -1347,8 +1349,9 @@ Windows Vista+ — below the Windows 10/11 target. They were
 chosen over `WaitOnAddress` / `WakeByAddressSingle` /
 `WakeByAddressAll` (the first design) because Wine 9.0 does not
 implement the `WaitOnAddress` family at all, while condition
-variables work on real Windows and under Wine. No other DLL is
-imported.
+variables work on real Windows and under Wine. The only
+other DLLs imported are `shell32.dll` (argv) and
+`ws2_32.dll` (`std::net`, above).
 
 ### 4.2 What stays identical
 

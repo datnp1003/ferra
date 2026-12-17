@@ -1913,6 +1913,21 @@ pub fn codegen_emit_fn(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &
     x86_sym_add(&mut *sn, &mut *so, &*code, &name);
     x86_b(&mut *code, 85);
     x86_rr(&mut *code, 137, -1, X86_RSP, X86_RBP);
+    if frame > 4096 {
+        // Stack probe (mirrors elf.rs emit_fn): touch every
+        // frame page descending with orq $0, -off(%rbp) so
+        // Windows guard-page stack growth is never skipped
+        // by a large frame.
+        let mut off = 4096;
+        while off <= frame {
+            x86_b(&mut *code, 72);
+            x86_b(&mut *code, 131);
+            x86_b(&mut *code, 141);
+            x86_u32(&mut *code, 0 - off);
+            x86_b(&mut *code, 0);
+            off += 4096;
+        }
+    }
     if frame > 0 {
         x86_b(&mut *code, 72);
         x86_b(&mut *code, 129);

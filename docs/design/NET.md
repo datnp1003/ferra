@@ -47,6 +47,8 @@
    x86-64 only (§1.9). The Ferra-level API is OS-independent by
    design, so the Windows step (§1.9) changes runtime helpers only,
    not user code — but it is a separate step, not a silent gap.
+   (That step landed 2026-12-17: §1.9 is now the Windows
+   implementation record; macOS remains later, §1.10.)
 5. **Only verified language features are used.** Every Ferra
    construct the HTTP library relies on is named with its evidence
    in §2. Anything not verified is listed as an open question in
@@ -366,42 +368,59 @@ Runtime helpers (named `ferra_net_*`, in both emitters):
   helper's stack. A read buffer that outlives its `Vec` is
   freed by the existing `Vec` drop.
 
-### 1.9 Windows — NOT in scope for v1 (second step)
+### 1.9 Windows — implemented 2026-12-17 (Winsock)
 
-**Windows is out of scope for v1: `std::net` compiles on Linux
-only.** A program using `std::net` built with
-`--target windows-x86_64` is a compile error in v1
-(`error: std::net is not supported on Windows yet`), not a
-silent miscompile and not a runtime failure. This is a scope
-decision, not a technical impossibility: the Ferra-level API
-(§1.1–§1.7) is OS-independent, so the Windows step changes
-runtime helpers only. It is a separate step because Winsock is
-a different API surface from BSD sockets, and the v1 step must
-not be held hostage to it.
+**`std::net` builds for `--target windows-x86_64`** (Dat's
+order, 2026-12-17, so FerBrowser can ship as a `.exe`): the
+full current API — `TcpListener` / `TcpStream` / `UdpSocket`
+with IPv4 + IPv6, `shutdown`, `try_clone`, read/write
+timeouts, non-blocking mode and `local_addr` (the v4.2
+extensions, docs/design/V4.2.md §1) — over Winsock 2
+(`ws2_32.dll`), with the same Ferra-level semantics and the
+same fixed error strings as Linux (§1.4). No Ferra code
+changes: address parsing/formatting, the `[handle:8]
+[flags:8]` box layout and the `Result` boxes are shared;
+only the OS-touching runtime helpers differ
+(`emit_net_*_win` in `src/elf.rs`, beside the Linux
+`emit_net_*` syscall helpers). The `--target windows-x86_64`
+compile error is removed; macOS (§1.10) and FerOS still
+reject `std::net`. The Ferra-written compiler has no PE
+emitter and still rejects the Windows target, so — as with
+`std::time`/`std::io` in v4.11 — parity is the unchanged
+Linux runtime plus a byte-identical bootstrap.
 
-What differs on Windows (the second-step implementer starts
-from this list — all of it is standard Winsock, stated here so
-the v1 Linux helpers do not bake in Linux-only assumptions):
+What differs on Windows, as built:
 
-| Linux (v1) | Windows (second step) |
+| Linux | Windows (as built) |
 |---|---|
-| Raw syscalls (`socket` = 41, …) | Library calls into `ws2_32.dll` (new PE import, like `kernel32.dll` today): `socket`, `bind`, `listen`, `accept`, `connect`, `send`, `recv`, `sendto`, `recvfrom`, `closesocket` |
-| No initialisation | `WSAStartup(2.2)` once at process start (in the PE entry point, next to `ferra_init_args`), `WSACleanup` at exit |
-| `fd` is a small `i32` (0, 1, 2 are stdio) | `SOCKET` is a 64-bit handle; `INVALID_SOCKET` is `(u64)-1`, not `-1` as `i32`. The heap box must store a full 64-bit value, and the error check is `== INVALID_SOCKET`, not a sign check |
-| `close(fd)` | `closesocket(s)` — `close()` on a socket is wrong on Windows |
-| `read` / `write` syscalls | `recv` / `send` Winsock calls (same byte-stream semantics; `send` with `flags = 0`) |
-| Errors are negative errno in `rax` | Errors are `SOCKET_ERROR` (-1) return plus `WSAGetLastError()`; the fixed messages of §1.4 are kept, so no Ferra code changes |
-| `sockaddr_in` layout identical | `sockaddr_in` layout is identical (family, port, addr, padding) — the parse/build code (§1.8) is shared |
-| SIGPIPE kills the process unless ignored (§1.8) | No SIGPIPE on Windows — nothing to ignore |
-| `accept` returns a new fd | `accept` returns a new `SOCKET` |
-| Thread stack 8 MiB (Linux) | Thread stack is the Windows default 1 MiB (docs/design/WINDOWS-MACOS.md known limits) — handler threads get 1 MiB; deep recursion in a handler is a Windows-only limit, documented here |
+| Raw syscalls (`socket` = 41, …) | `ws2_32.dll` imports (always emitted, like the kernel32 set): `WSAStartup`, `socket`, `bind`, `listen`, `accept`, `connect`, `send`, `recv`, `sendto`, `recvfrom`, `closesocket`, `shutdown`, `setsockopt`, `ioctlsocket`, `getsockname`, `WSAGetLastError`, `WSAIoctl`, `WSADuplicateSocketW`, `WSASocketW`, plus kernel32 `GetCurrentProcessId` |
+| No initialisation | `WSAStartup(2.2)` lazily, once, on the first `bind`/`connect`, serialised by an SRWLOCK + ready flag (`ferra_win_wsa_init`); a program that never opens a socket never initialises Winsock. No `WSACleanup` — process exit tears Winsock down |
+| `fd` is a small `i32` | `SOCKET` is a 64-bit handle in the same box slot; failure is `== INVALID_SOCKET` (-1, full-width compare) or `SOCKET_ERROR` (-1 in `%eax` for int-returning calls), never a sign check |
+| `close(fd)` on drop | `closesocket(s)` on drop |
+| `read` / `write` syscalls | `recv` / `send` with `flags = 0`; each `send` is capped at 1 GiB (Winsock takes an `int` length, Linux `write` a `size_t`) and the write loop retries short sends as on Linux |
+| Negative errno in `rax`; `EAGAIN` + flags word decides `"would block"` vs `"timed out"` | `WSAGetLastError()` immediately after the failing call: `WSAEWOULDBLOCK` (10035) and `WSAETIMEDOUT` (10060) route through the same flags-word classification (non-blocking bit first, then the read/write timeout bit), everything else is the generic §1.4 message |
+| `AF_INET6` = 10, `SOL_SOCKET` = 1, `SO_REUSEADDR` = 2, `IPV6_V6ONLY` = 26 | `AF_INET6` = 23, `SOL_SOCKET` = 0xFFFF, `SO_REUSEADDR` = 4, `IPV6_V6ONLY` = 27; the 16-byte `sockaddr_in` and 28-byte `sockaddr_in6` layouts are otherwise field-identical, so the parse/build/format code is shared |
+| TCP bind sets `SO_REUSEADDR` (rebind past `TIME_WAIT`, never two simultaneous listeners) | TCP bind sets `SO_EXCLUSIVEADDRUSE` instead: Windows `SO_REUSEADDR` *allows* a duplicate bind, which would break the Ferra-level "second bind fails with `cannot bind address`" semantics. UDP bind keeps `SO_REUSEADDR` (duplicate UDP binds are allowed on Linux too) |
+| Timeouts: `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO, &timeval)` | Timeouts: `setsockopt(0x1006/0x1005, &DWORD ms)`; `ms == 0` disables on both |
+| Non-blocking: `fcntl(O_NONBLOCK)` | Non-blocking: `ioctlsocket(FIONBIO, &mode)`; the flags bit 0 tracks the mode on both |
+| `try_clone` is `dup` | `try_clone` is `WSADuplicateSocketW` + `WSASocketW(FROM_PROTOCOL_INFO, …, WSA_FLAG_OVERLAPPED)` (the route Rust std uses; there is no `dup` for sockets), flags word copied |
+| `accept` does not inherit `O_NONBLOCK` | Winsock accepted sockets inherit the listener's properties, so `accept` forces the new socket back to blocking with `ioctlsocket(FIONBIO, 0)` to match Linux (the new box's flags start at 0) |
+| UDP `recvfrom` after an ICMP port-unreachable succeeds (or blocks) | Winsock would fail it with `WSAECONNRESET`; UDP bind disables that with `WSAIoctl(SIO_UDP_CONNRESET, FALSE)`, matching Linux (a DNS-style client sees no spurious `recv failed`) |
+| Oversized UDP datagram is truncated to `max` | Winsock fails an oversized datagram with `WSAEMSGSIZE` and discards it, surfacing as `Err("recv failed")` — a documented platform difference; size `recv_from` buffers for the largest expected datagram. The sender string is formatted from a full 28-byte sockaddr, so an IPv6 sender prints as `"[ipv6]:port"` (the Linux helper requests 16 bytes and formats IPv4 only) |
+| SIGPIPE ignored in `_start` (§1.8) | No SIGPIPE on Windows — nothing to ignore |
+| Thread stack 8 MiB (Linux) | Thread stack is the Windows default 1 MiB (docs/design/WINDOWS-MACOS.md known limits) — handler threads get 1 MiB; deep recursion in a handler is a Windows-only limit |
 
-The Windows step also needs: a Wine test run of the §3 example
-server (Wine 9.0 is the established Windows verification route,
-docs/design/WINDOWS-MACOS.md §7), and the `--target windows-x86_64`
-compile error above removed. No Ferra-level API change is
-expected in that step; if one turns out to be needed, it is a
-design change to this file, not a silent drift.
+**Verification is structural/disassembly only so far:**
+every net fixture builds as a PE32+ `.exe` importing
+`ws2_32.dll` (test `net_windows_builds` in `src/main.rs`),
+and the emitted call sequences/constants were checked by
+disassembly (`objdump`, IAT-annotated). Wine is not
+installed on the build host and no real Windows machine
+was available, so **no Windows net binary has been
+executed yet** — `win_net_under_wine` (TCP echo fixture,
+expects `ping`) runs the execution gate wherever Wine
+exists and skips here. That run, on Wine or real Windows,
+is the remaining verification step.
 
 ### 1.10 macOS — also out of scope for v1
 
