@@ -1,0 +1,43 @@
+// Regression: a write / borrow through a field path of >= 2 fields
+// computed from a `&mut` parameter (`vm.h.n0 = 7`, `vm.h.v.push(7)`,
+// `bump(&mut vm.h.c)`) hit a COPY of the inner struct instead of the
+// caller's memory. Expected stdout is asserted in src/main.rs
+// (e2e_nested_mut_field).
+struct C { n: i32 }
+struct H { a: i32, c: C, b: i32, v: Vec<i32>, name: String }
+struct V { x: i32, h: H, y: i32 }
+struct Deep { d: V }
+
+fn set_scalar(vm: &mut V) { vm.h.a = 7; }
+fn set_inner(vm: &mut V) { vm.h.c.n = 8; }
+fn add_assign(vm: &mut V) { vm.h.b += 5; }
+fn push(vm: &mut V) { vm.h.v.push(9); vm.h.v.push(10); }
+fn rename(vm: &mut V) { vm.h.name = String::from("new"); }
+fn bump(c: &mut C) { c.n = c.n + 100; }
+fn via_ref(vm: &mut V) { bump(&mut vm.h.c); }
+fn deep(w: &mut Deep) { w.d.h.c.n = 42; w.d.h.v.push(1); w.d.h.a = 3; }
+fn read(vm: &V) -> i32 { return vm.h.a + vm.h.c.n + vm.h.b; }
+
+fn main() {
+    let mut vm = V {
+        x: 1,
+        h: H { a: 0, c: C { n: 0 }, b: 1, v: Vec::new(), name: String::from("old") },
+        y: 2,
+    };
+    set_scalar(&mut vm);
+    println!("a={}", vm.h.a);
+    set_inner(&mut vm);
+    println!("c.n={}", vm.h.c.n);
+    add_assign(&mut vm);
+    println!("b={}", vm.h.b);
+    push(&mut vm);
+    println!("len={} v0={} v1={}", vm.h.v.len(), vm.h.v[0], vm.h.v[1]);
+    rename(&mut vm);
+    println!("name={}", vm.h.name);
+    via_ref(&mut vm);
+    println!("c.n={}", vm.h.c.n);
+    println!("read={} x={} y={}", read(&vm), vm.x, vm.y);
+    let mut w = Deep { d: V { x: 5, h: H { a: 0, c: C { n: 0 }, b: 0, v: Vec::new(), name: String::from("w") }, y: 6 } };
+    deep(&mut w);
+    println!("deep c.n={} len={} a={} x={} y={}", w.d.h.c.n, w.d.h.v.len(), w.d.h.a, w.d.x, w.d.y);
+}

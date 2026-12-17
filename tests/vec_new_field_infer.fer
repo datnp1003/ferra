@@ -1,0 +1,8 @@
+// Regression: `Vec::new()` as a struct field takes its element type from the field (asserted in src/main.rs e2e_vec_new_field_infer).
+struct Foo { names: Vec<String>, n: i32 }
+struct Bar { f: Foo, k: i32 }
+fn main() {
+    let mut b = Bar { f: Foo { names: Vec::new(), n: 1 }, k: 2 };
+    b.f.names.push(String::from("a"));
+    println!("{} {}", b.f.names.len(), b.f.n + b.k);
+}

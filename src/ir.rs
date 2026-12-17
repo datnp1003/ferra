@@ -5190,7 +5190,28 @@ impl FnLower {
         base: &Expr,
         name: &str,
     ) -> Result<(FieldLoc, IrTy, Option<String>, Option<(Temp, Vec<IrTy>)>), String> {
-        let (bt, bty) = self.lower_expr(base)?;
+        // A nested field path (`vm.h.n0`) whose inner field is a
+        // struct/tuple VALUE behind a pointer must stay a location:
+        // lowering the inner field as an expression would load a
+        // copy and writes/borrows would hit the copy (nested `&mut`
+        // bug). `nested_ptr` = (pointer, byte offset of that value).
+        let mut nested_ptr: Option<(Temp, i64)> = None;
+        let (bt, bty) = match base {
+            Expr::Field { base: b2, name: n2 }
+                if !matches!(b2.as_ref(), Expr::Index { .. }) =>
+            {
+                let (loc2, fty2, _, _) = self.field_loc(b2, n2)?;
+                if let (FieldLoc::Ptr { ptr, off }, IrTy::Struct { .. } | IrTy::Tuple(_)) =
+                    (loc2, &fty2)
+                {
+                    nested_ptr = Some((ptr, off));
+                    (ptr, fty2)
+                } else {
+                    (self.load_field_value(loc2, &fty2)?, fty2)
+                }
+            }
+            _ => self.lower_expr(base)?,
+        };
         // (field types in order, field names for structs, pointer?)
         let (field_tys, field_names, is_ptr): (Vec<IrTy>, Option<Vec<String>>, bool) =
             match &bty {
@@ -5252,6 +5273,16 @@ impl FnLower {
                     // Stack slots grow down from the base slot, so
                     // field `idx` sits at a *negative* byte offset.
                     off: -((off * 8) as i64),
+                },
+                fty,
+                root,
+                None,
+            ))
+        } else if let Some((ptr, base_off)) = nested_ptr {
+            Ok((
+                FieldLoc::Ptr {
+                    ptr,
+                    off: base_off - (off * 8) as i64,
                 },
                 fty,
                 root,
@@ -14803,7 +14834,13 @@ impl FnLower {
                 // `let` annotation overrides it (see Stmt::Let).
                 let dest = self.fresh_temp();
                 self.emit(IrInstr::VecNew { dest });
-                Ok((dest, IrTy::Vec(Box::new(IrTy::Int))))
+                // The expected `Vec<T>` (a struct field, argument,
+                // return type) gives the element type.
+                let ety = match &self.expected {
+                    Some(IrTy::Vec(e)) => (**e).clone(),
+                    _ => IrTy::Int,
+                };
+                Ok((dest, IrTy::Vec(Box::new(ety))))
             }
             // B0c (G-10): `HashMap::new()` — the value type comes
             // from the expected type when there is one (a `let`

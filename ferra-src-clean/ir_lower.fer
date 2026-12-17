@@ -4508,11 +4508,40 @@ pub fn ir_field_loc(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &m
             }
         }
     }
-    let bt = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base);
-    if st[IR_ST_ERR] == 1 {
-        return;
+    // Nested field path (`vm.h.n0`): when the inner field is a
+    // struct/tuple VALUE behind a pointer it must stay a location,
+    // not be loaded as a copy (writes/borrows would hit the copy).
+    // Mirrors Rust `field_loc` (nested_ptr).
+    let mut nested_ptr = -1;
+    let mut nested_off = 0;
+    let mut bt = -1;
+    let mut bty = -1;
+    if ast_kind(&p.nodes, base) == AST_EXPR_FIELD && ast_kind(&p.nodes, ast_a(&p.nodes, base)) != AST_EXPR_INDEX {
+        let name2 = program_node_text(p, base);
+        let base2 = ast_a(&p.nodes, base);
+        ir_field_loc(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base2, &name2);
+        if st[IR_ST_ERR] == 1 {
+            return;
+        }
+        bty = st[IR_ST_EXPR_TY];
+        let k2 = ir_ty_kind(&*irt, bty);
+        let loc_kind = st[IR_ST_FL_KIND];
+        if loc_kind == 1 && (k2 == IR_TY_STRUCT || k2 == IR_TY_TUPLE) {
+            nested_ptr = st[IR_ST_FL_TEMP];
+            nested_off = st[IR_ST_FL_OFF];
+            bt = nested_ptr;
+        } else {
+            bt = ir_load_field_value(&mut *st, &mut *ins, &*irt, &*irch);
+        }
+        st[IR_ST_FL_BASE] = -1;
+        st[IR_ST_FL_BASETY] = -1;
+    } else {
+        bt = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base);
+        if st[IR_ST_ERR] == 1 {
+            return;
+        }
+        bty = st[IR_ST_EXPR_TY];
     }
-    let bty = st[IR_ST_EXPR_TY];
     let bk = ir_ty_kind(&*irt, bty);
     let mut is_ptr = 0;
     let mut sty_ty = bty;
@@ -4575,6 +4604,12 @@ pub fn ir_field_loc(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &m
         st[IR_ST_FL_KIND] = 1;
         st[IR_ST_FL_TEMP] = bt;
         st[IR_ST_FL_OFF] = 0 - off * 8;
+        return;
+    }
+    if nested_ptr >= 0 {
+        st[IR_ST_FL_KIND] = 1;
+        st[IR_ST_FL_TEMP] = nested_ptr;
+        st[IR_ST_FL_OFF] = nested_off - off * 8;
         return;
     }
     st[IR_ST_FL_KIND] = 0;
@@ -5443,8 +5478,8 @@ pub fn ir_lower_ref(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &m
         }
         // Pointer field: address = ptr + off (stack slots
         // grow down, so off is already negative).
-        let dest = ir_fresh_temp(&mut *st);
         let off_t = ir_const_val(&mut *st, &mut *ins, off);
+        let dest = ir_fresh_temp(&mut *st);
         ir_emit(&mut *ins, IR_BIN, dest, IR_BIN_ADD, temp, off_t, -1);
         st[IR_ST_EXPR_TY] = ir_ty_ptr(&mut *irt, fty);
         return dest;

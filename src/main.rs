@@ -4161,6 +4161,31 @@ mod tests {
     }
 
     #[test]
+    fn e2e_vec_new_field_infer() {
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/vec_new_field_infer.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "1 3\n");
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_nested_mut_field() {
+        // Regression: writes / borrows through a >= 2-field path
+        // from a `&mut` param (`vm.h.n0 = 7`, `vm.h.v.push(7)`,
+        // `bump(&mut vm.h.c)`) used to hit a copy of the inner
+        // struct. Also run under FERRA_NO_REGALLOC by CI manually.
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/nested_mut_field.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "a=7\nc.n=8\nb=6\nlen=2 v0=9 v1=10\nname=new\nc.n=108\nread=121 x=1 y=2\ndeep c.n=42 len=1 a=3 x=5 y=6\n"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
     fn e2e_vec_ops_out_of_bounds_panics_101() {
         // v4.10: remove/insert/string-slice bounds panic like
         // indexing (exit 101, "index out of bounds").
