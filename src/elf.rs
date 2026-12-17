@@ -717,7 +717,8 @@ impl Emitter {
         self.push_reg(RBP); // push %rbp
         self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
         self.bytes(&[0x48, 0x83, 0xE4, 0xF0]); // and $-16, %rsp
-        let reserve = 48 + 8 * stack_args;
+        // rsp must stay 16-aligned at the call: round odd stack-arg counts up.
+        let reserve = (48 + 8 * stack_args + 15) & !15;
         if reserve <= 127 {
             self.bytes(&[0x48, 0x83, 0xEC]); // sub $reserve, %rsp
             self.b(reserve as u8);
@@ -16088,6 +16089,19 @@ fn require_mem<'a>(op: &'a AsmOp, m: &str) -> Result<&'a AsmOp, String> {
 }
 
 impl Emitter {
+    /// `[base]` ModRM: rsp/r12 need a SIB byte, rbp/r13 need a disp8 of 0.
+    fn modrm_indirect(&mut self, reg: u8, base: u8) {
+        if (base & 7) == 5 {
+            self.b(modrm(1, reg, base));
+            self.b(0);
+        } else {
+            self.b(modrm(0, reg, base));
+            if (base & 7) == 4 {
+                self.b(0x24);
+            }
+        }
+    }
+
     /// v3.1.0: load `width` bits from the memory at the address in
     /// `addr_reg` into `dest_reg`.
     fn load_mem_to_reg(
@@ -16105,7 +16119,7 @@ impl Emitter {
             32 => {
                 self.b(rex(false, dest_reg >= 8, addr_reg >= 8));
                 self.b(0x8B);
-                self.b(modrm(0, dest_reg, addr_reg));
+                self.modrm_indirect(dest_reg, addr_reg);
             }
             _ => self.mem_base(&[0x8B], dest_reg, addr_reg, 0),
         }
@@ -16123,23 +16137,23 @@ impl Emitter {
             8 => {
                 self.b(rex(false, src_reg >= 8, addr_reg >= 8));
                 self.b(0x88);
-                self.b(modrm(0, src_reg, addr_reg));
+                self.modrm_indirect(src_reg, addr_reg);
             }
             16 => {
                 self.b(0x66);
                 self.b(rex(false, src_reg >= 8, addr_reg >= 8));
                 self.b(0x89);
-                self.b(modrm(0, src_reg, addr_reg));
+                self.modrm_indirect(src_reg, addr_reg);
             }
             32 => {
                 self.b(rex(false, src_reg >= 8, addr_reg >= 8));
                 self.b(0x89);
-                self.b(modrm(0, src_reg, addr_reg));
+                self.modrm_indirect(src_reg, addr_reg);
             }
             _ => {
                 self.b(rex(true, src_reg >= 8, addr_reg >= 8));
                 self.b(0x89);
-                self.b(modrm(0, src_reg, addr_reg));
+                self.modrm_indirect(src_reg, addr_reg);
             }
         }
     }
