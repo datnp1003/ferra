@@ -86,6 +86,11 @@ pub struct CheckInfo {
     /// bodies. `check_program` (main.rs) copies this into
     /// `Program::impl_trait_concrete` for IR lowering.
     pub impl_trait_concrete: HashMap<String, Ty>,
+    /// v4.11: closure literals resolved while checking
+    /// (docs/design/V4.11.md §4). `check_program` (main.rs)
+    /// copies this into `Program::closures` for IR lowering;
+    /// the borrow checker reads it from here.
+    pub closures: Vec<ClosureInfo>,
 }
 
 impl fmt::Display for TypeError {
@@ -242,6 +247,10 @@ pub enum Ty {
     /// has not been checked yet, e.g. a forward reference).
     /// `Send` iff the concrete type is `Send` (when known).
     ImplTrait(String, Option<Box<Ty>>),
+    /// v4.11: `fn(T, U) -> R` — a closure/function value
+    /// (docs/design/V4.11.md §2.2). Single slot (environment box
+    /// pointer), `Move`, never `Send`/`Sync` in v4.11.
+    Fn(Vec<Ty>, Box<Ty>),
 }
 
 impl fmt::Display for Ty {
@@ -298,6 +307,15 @@ impl fmt::Display for Ty {
             Ty::Error => write!(f, "<error>"),
             Ty::Dyn(name) => write!(f, "dyn {name}"),
             Ty::ImplTrait(name, _) => write!(f, "impl {name}"),
+            Ty::Fn(params, ret) => {
+                let parts: Vec<String> =
+                    params.iter().map(|t| t.to_string()).collect();
+                if **ret == Ty::Unit {
+                    write!(f, "fn({})", parts.join(", "))
+                } else {
+                    write!(f, "fn({}) -> {ret}", parts.join(", "))
+                }
+            }
         }
     }
 }
@@ -380,6 +398,9 @@ pub fn contains_raw_ptr(ty: &Ty) -> bool {
         Ty::Ref { inner, .. } => contains_raw_ptr(inner),
         Ty::Tuple(elems) | Ty::Named(_, elems) => elems.iter().any(contains_raw_ptr),
         Ty::Range(inner) => contains_raw_ptr(inner),
+        // v4.11: a closure value holds no raw pointer itself,
+        // whatever its signature mentions.
+        Ty::Fn(_, _) => false,
         _ => false,
     }
 }
@@ -427,6 +448,10 @@ pub(crate) fn subst_ty(ty: &Ty, subst: &HashMap<String, Ty>) -> Ty {
         // fn returning `impl Trait` with `C = T`, §8.5.1), so
         // substitute inside it.
         Ty::Dyn(name) => Ty::Dyn(name.clone()),
+        Ty::Fn(params, ret) => Ty::Fn(
+            params.iter().map(|t| subst_ty(t, subst)).collect(),
+            Box::new(subst_ty(ret, subst)),
+        ),
         Ty::ImplTrait(name, concrete) => Ty::ImplTrait(
             name.clone(),
             concrete
@@ -480,6 +505,12 @@ fn unify_ty_param(
             }
             Ok(())
         }
+        (Ty::Fn(pp, pr), Ty::Fn(cp, cr)) if pp.len() == cp.len() => {
+            for (p, c) in pp.iter().zip(cp.iter()) {
+                unify_ty_param(p, c, params, bindings)?;
+            }
+            unify_ty_param(pr, cr, params, bindings)
+        }
         (Ty::Ref { inner: pi, .. }, Ty::Ref { inner: ci, .. })
         | (Ty::Array(pi, _), Ty::Array(ci, _))
         | (Ty::Slice(pi), Ty::Slice(ci))
@@ -502,6 +533,10 @@ pub(crate) fn contains_ref(ty: &Ty) -> bool {
         }
         Ty::Tuple(elems) | Ty::Named(_, elems) => elems.iter().any(contains_ref),
         Ty::Range(inner) => contains_ref(inner),
+        // v4.11: a closure value holds no reference itself
+        // (captures are owned; `fn(&T) -> R` mentions a borrow
+        // only in its signature), so it may sit in a struct field.
+        Ty::Fn(_, _) => false,
         _ => false,
     }
 }
@@ -550,6 +585,9 @@ pub(crate) fn ty_is_send(
         // concrete type is not known yet (a forward reference),
         // conservatively not `Send`.
         Ty::Dyn(_) => false,
+        // v4.11: closures are never `Send` (the environment's
+        // captures are not analysed for thread crossing).
+        Ty::Fn(_, _) => false,
         Ty::ImplTrait(_, concrete) => match concrete {
             Some(c) => ty_is_send(c, structs, enums, generic_structs),
             None => false,
@@ -635,6 +673,7 @@ pub(crate) fn ty_is_sync(
         // v4.0: `dyn Trait` is never `Sync`; `impl Trait` is
         // `Sync` iff its concrete type is (when known).
         Ty::Dyn(_) => false,
+        Ty::Fn(_, _) => false,
         Ty::ImplTrait(_, concrete) => match concrete {
             Some(c) => ty_is_sync(c, structs, enums, generic_structs),
             None => false,
@@ -706,6 +745,9 @@ pub(crate) fn ty_is_single_slot(ty: &Ty) -> bool {
         // pointer, §2.1) and an `impl Trait` value is one slot
         // (its concrete type must be, §8.5).
         Ty::Dyn(_) | Ty::ImplTrait(_, _) => true,
+        // v4.11: a closure value is one slot (the environment
+        // box pointer).
+        Ty::Fn(_, _) => true,
         Ty::Named(name, _) => matches!(
             name.as_str(),
             // v1.3: `Sender<T>` / `Receiver<T>` are one 64-bit
@@ -870,6 +912,9 @@ fn contains_bare_str(ty: &Ty) -> bool {
         }
         Ty::Tuple(elems) | Ty::Named(_, elems) => elems.iter().any(contains_bare_str),
         Ty::Range(inner) => contains_bare_str(inner),
+        Ty::Fn(params, ret) => {
+            params.iter().any(contains_bare_str) || contains_bare_str(ret)
+        }
         _ => false,
     }
 }
@@ -890,6 +935,12 @@ struct FnSig {
 struct VarInfo {
     ty: Ty,
     mutable: bool,
+    /// v4.11: this binding is a closure capture — read-only
+    /// inside the body, never moved out (docs/design/V4.11.md
+    /// §2.1). The borrow checker enforces the move rule; the
+    /// type checker uses this for diagnostics and for the
+    /// nested-capture rule.
+    capture: bool,
 }
 
 pub struct Checker {
@@ -996,6 +1047,9 @@ pub struct Checker {
     impl_trait_concrete: HashMap<String, Ty>,
     /// LSP (§6.4): locals and method-call sites recorded so far.
     check_info: CheckInfo,
+    /// v4.11: closure literals resolved so far, in checking
+    /// order (copied into `CheckInfo::closures` at the end).
+    closures: Vec<ClosureInfo>,
 }
 
 /// Typecheck a whole program. Returns the first error found.
@@ -1067,6 +1121,7 @@ pub fn check_with_info_opts(
         volatile_names: std::collections::HashSet::new(),
         nonvolatile_names: std::collections::HashSet::new(),
         check_info: CheckInfo::default(),
+        closures: Vec::new(),
     };
     if let Err(mut e) = ck.check_program(prog) {
         // Attribute the error to the file of the item being
@@ -1079,6 +1134,7 @@ pub fn check_with_info_opts(
     // v4.0: the `-> impl Trait` concrete types, for IR lowering
     // (via `check_program` in main.rs).
     ck.check_info.impl_trait_concrete = ck.impl_trait_concrete.clone();
+    ck.check_info.closures = ck.closures.clone();
     let check_info = std::mem::take(&mut ck.check_info);
     Ok(ProgramInfo {
         fns: ck
@@ -2288,6 +2344,39 @@ impl Checker {
                 }
                 Ok(Ty::ImplTrait(name.clone(), None))
             }
+            // v4.11: `fn(T, U) -> R` closure/function value type
+            // (docs/design/V4.11.md §2.2/§2.3): parameters and
+            // return must be single-slot (a type parameter is
+            // allowed here and checked at the closure literal).
+            Type::Fn { params, ret } => {
+                let mut out = Vec::with_capacity(params.len());
+                for p in params {
+                    let t = self.resolve_type(p)?;
+                    if !ty_is_single_slot(&t)
+                        && !matches!(&t, Ty::Named(n, a) if a.is_empty() && self.type_params.contains(n))
+                    {
+                        return Err(TypeError::new(
+                            format!(
+                                "closure parameter type `{t}` is not supported: closure parameters must be single-slot types (integers, floats, bool, char, String, Vec, Box, &str, dyn, fn, Option/Result); box the value or pass a reference"
+                            ),
+                            1, 1,
+                        ));
+                    }
+                    out.push(t);
+                }
+                let r = self.resolve_type(ret)?;
+                if !ty_is_single_slot(&r)
+                    && !matches!(&r, Ty::Named(n, a) if a.is_empty() && self.type_params.contains(n))
+                {
+                    return Err(TypeError::new(
+                        format!(
+                            "closure return type `{r}` is not supported: closure returns must be single-slot types; box the value"
+                        ),
+                        1, 1,
+                    ));
+                }
+                Ok(Ty::Fn(out, Box::new(r)))
+            }
             Type::Named(name, args) => {
                 if let Some(it) = IntTy::from_name(name) {
                     if !args.is_empty() {
@@ -2443,7 +2532,10 @@ impl Checker {
                         }
                         let value = self.resolve_type(&args[1])?;
                         match &value {
-                            Ty::Int(_) | Ty::Bool | Ty::String | Ty::Float(_) => {
+                            // v4.11: closure values are one slot
+                            // and drop with the map.
+                            Ty::Int(_) | Ty::Bool | Ty::String | Ty::Float(_)
+                            | Ty::Fn(_, _) => {
                                 Ok(Ty::Named(
                                     "HashMap".to_string(),
                                     vec![Ty::String, value],
@@ -2451,7 +2543,7 @@ impl Checker {
                             }
                             _ => Err(TypeError::new(
                                 format!(
-                                    "`HashMap<String, {value}>` values must be an integer, `bool`, `String` or `f64`/`f32` in v1.1; use an index into a `Vec` for other value types"
+                                    "`HashMap<String, {value}>` values must be an integer, `bool`, `String`, `f64`/`f32` or a `fn` type; use an index into a `Vec` for other value types"
                                 ),
                                 1, 1,
                             )),
@@ -2779,7 +2871,14 @@ impl Checker {
             file: self.cur_file.clone(),
         });
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, VarInfo { ty, mutable });
+            scope.insert(
+                name,
+                VarInfo {
+                    ty,
+                    mutable,
+                    capture: false,
+                },
+            );
         }
     }
 
@@ -3264,6 +3363,9 @@ impl Checker {
         match target {
             Expr::Ident(name) => match self.lookup_var(name) {
                 Some(v) if v.mutable => Ok(()),
+                Some(v) if v.capture => self.err(format!(
+                    "cannot assign to captured variable `{name}`: captures are read-only inside a closure (clone it into a `let mut` local to mutate a copy)"
+                )),
                 Some(_) => self.err(format!(
                     "cannot assign to immutable variable `{name}`"
                 )),
@@ -3353,6 +3455,9 @@ impl Checker {
                 {
                     Ok(())
                 }
+                Some(v) if v.capture => self.err(format!(
+                    "cannot borrow captured variable `{name}` as mutable: captures are read-only inside a closure (clone it into a `let mut` local to mutate a copy)"
+                )),
                 Some(_) => self.err(format!(
                     "cannot borrow `{name}` as mutable because it is not declared as mutable"
                 )),
@@ -3386,6 +3491,338 @@ impl Checker {
             }
             _ => Ok(()),
         }
+    }
+}
+
+
+/// v4.11: does `ty` mention any of `names` as a bare type
+/// (a type parameter of the enclosing generic item)?
+fn ty_mentions_names(ty: &Ty, names: &HashSet<String>) -> bool {
+    match ty {
+        Ty::Named(name, args) => {
+            (args.is_empty() && names.contains(name))
+                || args.iter().any(|a| ty_mentions_names(a, names))
+        }
+        Ty::Array(inner, _)
+        | Ty::Slice(inner)
+        | Ty::Vec(inner)
+        | Ty::Box(inner)
+        | Ty::Range(inner) => ty_mentions_names(inner, names),
+        Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => {
+            ty_mentions_names(inner, names)
+        }
+        Ty::Tuple(elems) => elems.iter().any(|e| ty_mentions_names(e, names)),
+        Ty::Fn(params, ret) => {
+            params.iter().any(|p| ty_mentions_names(p, names))
+                || ty_mentions_names(ret, names)
+        }
+        Ty::ImplTrait(_, concrete) => concrete
+            .as_ref()
+            .is_some_and(|c| ty_mentions_names(c, names)),
+        _ => false,
+    }
+}
+
+/// v4.11: render a resolved type back as an AST type, for the
+/// closure record (`ClosureInfo`) that travels to IR lowering.
+/// `None` for types with no AST form (`!`, error recovery,
+/// ranges, `impl Trait`).
+fn ty_to_ast_full(ty: &Ty) -> Option<Type> {
+    match ty {
+        Ty::Int(t) => Some(Type::Named(t.name().to_string(), vec![])),
+        Ty::Float(t) => Some(Type::Named(t.name().to_string(), vec![])),
+        Ty::Bool => Some(Type::Named("bool".to_string(), vec![])),
+        Ty::Char => Some(Type::Named("char".to_string(), vec![])),
+        Ty::Unit => Some(Type::Unit),
+        Ty::Str => Some(Type::Named("str".to_string(), vec![])),
+        Ty::String => Some(Type::Named("String".to_string(), vec![])),
+        Ty::Array(inner, n) => Some(Type::Array {
+            inner: Box::new(ty_to_ast_full(inner)?),
+            size: *n,
+        }),
+        Ty::Slice(inner) => Some(Type::Slice(Box::new(ty_to_ast_full(inner)?))),
+        Ty::Vec(inner) => Some(Type::Named(
+            "Vec".to_string(),
+            vec![ty_to_ast_full(inner)?],
+        )),
+        Ty::Box(inner) => Some(Type::Named(
+            "Box".to_string(),
+            vec![ty_to_ast_full(inner)?],
+        )),
+        Ty::Ref { mutable, inner } => Some(Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(ty_to_ast_full(inner)?),
+        }),
+        Ty::RawPtr { mutable, inner } => Some(Type::RawPtr {
+            mutable: *mutable,
+            inner: Box::new(ty_to_ast_full(inner)?),
+        }),
+        Ty::Tuple(elems) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for e in elems {
+                out.push(ty_to_ast_full(e)?);
+            }
+            Some(Type::Tuple(out))
+        }
+        Ty::Named(name, args) => {
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                out.push(ty_to_ast_full(a)?);
+            }
+            Some(Type::Named(name.clone(), out))
+        }
+        Ty::Dyn(name) => Some(Type::Dyn(name.clone())),
+        Ty::Fn(params, ret) => {
+            let mut out = Vec::with_capacity(params.len());
+            for p in params {
+                out.push(ty_to_ast_full(p)?);
+            }
+            Some(Type::Fn {
+                params: out,
+                ret: Box::new(ty_to_ast_full(ret)?),
+            })
+        }
+        Ty::Range(_) | Ty::Never | Ty::Error | Ty::ImplTrait(_, _) => None,
+    }
+}
+
+/// v4.11: does this block contain a `return <expr>` belonging
+/// to the block itself (not to a nested closure)?
+fn block_has_return_value(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Return(Some(_), _) => true,
+        Stmt::Expr(e, _, _) => expr_has_return_value(e),
+        Stmt::Let { value, .. } => {
+            value.as_ref().is_some_and(expr_has_return_value)
+        }
+        Stmt::LetTuple { value, .. } => expr_has_return_value(value),
+        Stmt::Assign { target, value, .. } => {
+            expr_has_return_value(target) || expr_has_return_value(value)
+        }
+        _ => false,
+    })
+}
+
+fn expr_has_return_value(e: &Expr) -> bool {
+    match e {
+        // A nested closure's returns are its own.
+        Expr::Closure { .. } => false,
+        Expr::Block(stmts) | Expr::UnsafeBlock(stmts) | Expr::Loop(stmts) => {
+            block_has_return_value(stmts)
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_has_return_value(cond)
+                || block_has_return_value(then_branch)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|eb| expr_has_return_value(eb))
+        }
+        Expr::While { cond, body } => {
+            expr_has_return_value(cond) || block_has_return_value(body)
+        }
+        Expr::For { iter, body, .. } => {
+            expr_has_return_value(iter) || block_has_return_value(body)
+        }
+        Expr::Match { scrutinee, arms } => {
+            expr_has_return_value(scrutinee)
+                || arms.iter().any(|a| expr_has_return_value(&a.body))
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_has_return_value(left) || expr_has_return_value(right)
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Await(expr)
+        | Expr::Field { base: expr, .. }
+        | Expr::RawAddr { place: expr, .. } => expr_has_return_value(expr),
+        Expr::Call { callee, args } => {
+            expr_has_return_value(callee)
+                || args.iter().any(expr_has_return_value)
+        }
+        Expr::Index { base, index } => {
+            expr_has_return_value(base) || expr_has_return_value(index)
+        }
+        Expr::Struct { fields, .. } => {
+            fields.iter().any(|(_, fe)| expr_has_return_value(fe))
+        }
+        Expr::Array(elems) | Expr::Tuple(elems) => {
+            elems.iter().any(expr_has_return_value)
+        }
+        Expr::Range { start, end, .. } => {
+            expr_has_return_value(start) || expr_has_return_value(end)
+        }
+        _ => false,
+    }
+}
+
+/// v4.11: free variables of a closure body, in first-use order
+/// (docs/design/V4.11.md §2.1). `bound` is the stack of inner
+/// binding scopes (closure params first); a name used while
+/// bound is not free. The caller keeps only names that resolve
+/// to enclosing locals — function/const/variant names are free
+/// here but are not captures. Sequential scoping: a `let` binds
+/// after its value, a `for`/pattern binding covers its body/arm.
+fn free_vars_stmts(
+    stmts: &[Stmt],
+    bound: &mut Vec<HashSet<String>>,
+    out: &mut Vec<String>,
+) {
+    bound.push(HashSet::new());
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                if let Some(v) = value {
+                    free_vars_expr(v, bound, out);
+                }
+                if let Some(scope) = bound.last_mut() {
+                    scope.insert(name.clone());
+                }
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                free_vars_expr(value, bound, out);
+                if let Some(scope) = bound.last_mut() {
+                    for n in names {
+                        scope.insert(n.clone());
+                    }
+                }
+            }
+            Stmt::Return(e, _) => {
+                if let Some(e) = e {
+                    free_vars_expr(e, bound, out);
+                }
+            }
+            Stmt::Expr(e, _, _) => free_vars_expr(e, bound, out),
+            Stmt::Assign { target, value, .. } => {
+                free_vars_expr(target, bound, out);
+                free_vars_expr(value, bound, out);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+    bound.pop();
+}
+
+fn pattern_bindings(p: &Pattern, out: &mut Vec<String>) {
+    match p {
+        Pattern::Ident(name) => out.push(name.clone()),
+        Pattern::Tuple(elems) => {
+            for e in elems {
+                pattern_bindings(e, out);
+            }
+        }
+        Pattern::EnumVariant { args, .. } => {
+            for a in args {
+                pattern_bindings(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn free_vars_expr(e: &Expr, bound: &mut Vec<HashSet<String>>, out: &mut Vec<String>) {
+    match e {
+        Expr::Ident(name) => {
+            if name.contains("::") || name.ends_with('!') {
+                return;
+            }
+            if bound.iter().any(|s| s.contains(name)) {
+                return;
+            }
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            free_vars_expr(left, bound, out);
+            free_vars_expr(right, bound, out);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Await(expr)
+        | Expr::Field { base: expr, .. }
+        | Expr::RawAddr { place: expr, .. } => free_vars_expr(expr, bound, out),
+        Expr::Call { callee, args } => {
+            free_vars_expr(callee, bound, out);
+            for a in args {
+                free_vars_expr(a, bound, out);
+            }
+        }
+        Expr::Index { base, index } => {
+            free_vars_expr(base, bound, out);
+            free_vars_expr(index, bound, out);
+        }
+        Expr::Struct { fields, .. } => {
+            for (_, fe) in fields {
+                free_vars_expr(fe, bound, out);
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            free_vars_expr(cond, bound, out);
+            free_vars_stmts(then_branch, bound, out);
+            if let Some(eb) = else_branch {
+                free_vars_expr(eb, bound, out);
+            }
+        }
+        Expr::Block(stmts) | Expr::UnsafeBlock(stmts) | Expr::Loop(stmts) => {
+            free_vars_stmts(stmts, bound, out)
+        }
+        Expr::While { cond, body } => {
+            free_vars_expr(cond, bound, out);
+            free_vars_stmts(body, bound, out);
+        }
+        Expr::For { var, iter, body } => {
+            free_vars_expr(iter, bound, out);
+            bound.push(HashSet::from([var.clone()]));
+            free_vars_stmts(body, bound, out);
+            bound.pop();
+        }
+        Expr::Match { scrutinee, arms } => {
+            free_vars_expr(scrutinee, bound, out);
+            for arm in arms {
+                let mut names = Vec::new();
+                pattern_bindings(&arm.pattern, &mut names);
+                bound.push(names.into_iter().collect());
+                free_vars_expr(&arm.body, bound, out);
+                bound.pop();
+            }
+        }
+        Expr::Array(elems) | Expr::Tuple(elems) => {
+            for el in elems {
+                free_vars_expr(el, bound, out);
+            }
+        }
+        Expr::Range { start, end, .. } => {
+            free_vars_expr(start, bound, out);
+            free_vars_expr(end, bound, out);
+        }
+        Expr::Asm { operands, .. } => {
+            for op in operands {
+                match op {
+                    AsmOperand::In { expr, .. } => free_vars_expr(expr, bound, out),
+                    AsmOperand::Out { place, .. }
+                    | AsmOperand::InOut { place, .. } => {
+                        free_vars_expr(place, bound, out)
+                    }
+                    AsmOperand::Const(e) => free_vars_expr(e, bound, out),
+                }
+            }
+        }
+        Expr::Closure { params, body, .. } => {
+            bound.push(params.iter().map(|p| p.name.clone()).collect());
+            free_vars_expr(body, bound, out);
+            bound.pop();
+        }
+        _ => {}
     }
 }
 
@@ -3426,6 +3863,27 @@ impl Checker {
                         "`await` expects a `Future<T>`, found `{t}`"
                     )),
                 }
+            }
+            Expr::Closure {
+                id,
+                params,
+                ret,
+                body,
+                line,
+            } => {
+                let (ep, er) = match expected {
+                    Some(Ty::Fn(ps, r)) => (Some(ps.clone()), Some((**r).clone())),
+                    _ => (None, None),
+                };
+                self.infer_closure(
+                    *id,
+                    params,
+                    ret.as_ref(),
+                    body,
+                    ep.as_deref(),
+                    er.as_ref(),
+                    *line,
+                )
             }
             Expr::Tuple(elems) => {
                 if elems.is_empty() {
@@ -3679,6 +4137,13 @@ impl Checker {
                     // yields its individual bytes, not a `char` —
                     // see SPEC §7.
                     Ty::String | Ty::Str => {
+                        // v4.10: `s[a..b]` / `&s[a..b]` is an owned
+                        // `String` copy of the byte range (a `&str`
+                        // cannot view a substring — see V4.10.md §4).
+                        if matches!(index.as_ref(), Expr::Range { .. }) {
+                            let _ = self.infer(index, None)?;
+                            return Ok(Ty::String);
+                        }
                         let it = self.infer(index, None)?;
                         if !is_int(&it) && it != Ty::Error {
                             return self.err(format!(
@@ -4227,6 +4692,46 @@ impl Checker {
                 ),
             };
         }
+        // v4.11: a bare function name coerces to a `fn` type
+        // where one is expected (docs/design/V4.11.md §2.2).
+        if let Some(sig) = self.fns.get(name).cloned() {
+            let sig_fn = Ty::Fn(
+                sig.params.iter().map(|(_, t)| t.clone()).collect(),
+                Box::new(sig.ret.clone()),
+            );
+            match expected {
+                Some(Ty::Fn(_, _)) => {
+                    if !sig.type_params.is_empty() {
+                        return self.err(format!(
+                            "generic function `{name}` cannot be used as a `fn` value; wrap it in a closure"
+                        ));
+                    }
+                    if self.async_fns.contains_key(name) {
+                        return self.err(format!(
+                            "async function `{name}` cannot be used as a `fn` value"
+                        ));
+                    }
+                    if sig.is_unsafe {
+                        return self.err(format!(
+                            "unsafe function `{name}` cannot be used as a `fn` value; wrap it in a closure with an `unsafe` block"
+                        ));
+                    }
+                    self.check_visible(name)?;
+                    if !types_match(&sig_fn, expected.unwrap()) {
+                        return self.err(format!(
+                            "function `{name}` has type `{sig_fn}` but the expected type is `{}`",
+                            expected.unwrap()
+                        ));
+                    }
+                    return Ok(sig_fn);
+                }
+                _ => {
+                    return self.err(format!(
+                        "`{name}` is a function of type `{sig_fn}`; give it a `fn` type to use it as a value, e.g. `let f: {sig_fn} = {name};`"
+                    ));
+                }
+            }
+        }
         if matches!(name, "Some" | "Ok" | "Err") {
             return self.err(format!(
                 "enum variant `{name}` takes arguments; call it like `{name}(...)`"
@@ -4597,6 +5102,15 @@ fn unify_param(
             }
             (Ty::Tuple(pe), Ty::Tuple(ae)) if pe.len() == ae.len() => {
                 Some(pe.iter().zip(ae.iter()).collect())
+            }
+            // v4.11: `fn(P...) -> R` unifies component-wise, so
+            // `apply<T>(f: fn(T) -> T, x: T)` binds `T` from a
+            // closure value's signature.
+            (Ty::Fn(pp, pr), Ty::Fn(ap, ar)) if pp.len() == ap.len() => {
+                let mut pairs: Vec<(&Ty, &Ty)> =
+                    pp.iter().zip(ap.iter()).collect();
+                pairs.push((pr, ar));
+                Some(pairs)
             }
             _ => None,
         };
@@ -5488,6 +6002,396 @@ fn unify_param(
         }
     }
 
+    // ---------- v4.11: closures ----------
+
+    /// Infer a closure literal (docs/design/V4.11.md §2):
+    /// parameter types from annotations or the expected
+    /// signature, captures by value from the enclosing locals,
+    /// body checked as its own function-like unit. Records the
+    /// resolved `ClosureInfo` for the borrow checker and IR.
+    /// `expected_params`/`expected_ret` come from the use site
+    /// (a `fn` type, or the adapter element context where the
+    /// return type may still be unknown, e.g. `map`).
+    fn infer_closure(
+        &mut self,
+        id: usize,
+        params: &[ClosureParam],
+        ret_ann: Option<&Type>,
+        body: &Expr,
+        expected_params: Option<&[Ty]>,
+        expected_ret: Option<&Ty>,
+        line: usize,
+    ) -> Result<Ty, TypeError> {
+        if id == 0 {
+            return self.err_at(
+                "internal error: closure literal reached the type checker without an expansion id"
+                    .to_string(),
+                line,
+            );
+        }
+        if let Some(ep) = expected_params {
+            if ep.len() != params.len() {
+                return self.err_at(
+                    format!(
+                        "closure takes {} parameter(s) but the expected function type takes {}",
+                        params.len(),
+                        ep.len()
+                    ),
+                    line,
+                );
+            }
+        }
+        let mut seen_params: HashSet<&str> = HashSet::new();
+        for p in params {
+            if p.name != "_" && !seen_params.insert(p.name.as_str()) {
+                return self.err_at(
+                    format!("duplicate closure parameter `{}`", p.name),
+                    line,
+                );
+            }
+        }
+        let mut param_tys: Vec<Ty> = Vec::with_capacity(params.len());
+        for (i, p) in params.iter().enumerate() {
+            let ann = match &p.ty {
+                Some(t) => Some(self.resolve_type(t)?),
+                None => None,
+            };
+            let exp = expected_params.and_then(|ep| ep.get(i));
+            let ty = match (ann, exp) {
+                (Some(a), Some(e)) => {
+                    if !types_match(&a, e) {
+                        return self.err_at(
+                            format!(
+                                "closure parameter `{}` is annotated `{a}` but the expected function type takes `{e}`",
+                                p.name
+                            ),
+                            line,
+                        );
+                    }
+                    a
+                }
+                (Some(a), None) => a,
+                (None, Some(e)) => e.clone(),
+                (None, None) => {
+                    return self.err_at(
+                        format!(
+                            "cannot infer the type of closure parameter `{}`; annotate it, e.g. `|{}: i64| ...`, or give the closure a `fn` type",
+                            p.name, p.name
+                        ),
+                        line,
+                    );
+                }
+            };
+            self.check_closure_slot_ty(&ty, "parameter", line)?;
+            param_tys.push(ty);
+        }
+        let ret_ann_ty = match ret_ann {
+            Some(t) => Some(self.resolve_type(t)?),
+            None => None,
+        };
+        if let (Some(a), Some(e)) = (&ret_ann_ty, expected_ret) {
+            if !types_match(a, e) {
+                return self.err_at(
+                    format!(
+                        "closure return type is annotated `{a}` but the expected function type returns `{e}`"
+                    ),
+                    line,
+                );
+            }
+        }
+        let known_ret: Option<Ty> = ret_ann_ty.clone().or_else(|| expected_ret.cloned());
+        if let Some(r) = &known_ret {
+            self.check_closure_slot_ty(r, "return", line)?;
+        }
+        // Captures: free variables of the body that resolve to
+        // enclosing locals (params shadow). A free name that is
+        // not a local is a function/const/variant reference, not
+        // a capture.
+        let mut bound: Vec<HashSet<String>> = vec![params
+            .iter()
+            .map(|p| p.name.clone())
+            .collect()];
+        let mut free: Vec<String> = Vec::new();
+        free_vars_expr(body, &mut bound, &mut free);
+        let mut captures: Vec<(String, Ty)> = Vec::new();
+        for name in &free {
+            let Some(v) = self.lookup_var(name).cloned() else {
+                continue;
+            };
+            if matches!(v.ty, Ty::Ref { .. } | Ty::Slice(_) | Ty::RawPtr { .. }) {
+                return self.err_at(
+                    format!(
+                        "cannot capture borrowed variable `{name}` of type `{}`: closures capture by value; capture the owned value instead",
+                        v.ty
+                    ),
+                    line,
+                );
+            }
+            if v.capture && !is_copy(&v.ty) {
+                return self.err_at(
+                    format!(
+                        "cannot capture `{name}` by value in a nested closure: it is already a capture of the enclosing closure; clone it into a local first (`let {name}2 = {name}.clone();`)"
+                    ),
+                    line,
+                );
+            }
+            self.check_closure_slot_ty(&v.ty, "capture", line)
+                .map_err(|mut e| {
+                    e.message = format!(
+                        "cannot capture `{name}` of type `{}`: {}",
+                        v.ty, e.message
+                    );
+                    e
+                })?;
+            captures.push((name.clone(), v.ty.clone()));
+        }
+        if known_ret.is_none() {
+            if let Expr::Block(stmts) = body {
+                if block_has_return_value(stmts) {
+                    return self.err_at(
+                        "cannot infer the closure return type from `return` statements; annotate it, e.g. `|x| -> i64 { ... }`, or give the closure a `fn` type"
+                            .to_string(),
+                        line,
+                    );
+                }
+            }
+        }
+        // Check the body as its own unit: only params + captures
+        // are in scope, `return`/`break`/`?` belong to the
+        // closure, and no enclosing unsafe/async context leaks in.
+        let saved_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let saved_ret = std::mem::replace(
+            &mut self.cur_ret,
+            known_ret.clone().unwrap_or(Ty::Unit),
+        );
+        let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
+        let closure_fn_name = format!("{}#closure{id}", self.cur_fn);
+        let saved_fn = std::mem::replace(&mut self.cur_fn, closure_fn_name);
+        let saved_async = std::mem::replace(&mut self.cur_fn_is_async, false);
+        let saved_unsafe = std::mem::replace(&mut self.unsafe_depth, 0);
+        let saved_impl = std::mem::replace(&mut self.impl_concrete_cur, None);
+        let saved_volatile = std::mem::take(&mut self.volatile_names);
+        let saved_nonvolatile = std::mem::take(&mut self.nonvolatile_names);
+        for (p, ty) in params.iter().zip(param_tys.iter()) {
+            self.declare_var(p.name.clone(), ty.clone(), p.mutable, true);
+        }
+        for (name, ty) in &captures {
+            self.declare_var(name.clone(), ty.clone(), false, false);
+            if let Some(scope) = self.scopes.last_mut() {
+                if let Some(v) = scope.get_mut(name) {
+                    v.capture = true;
+                }
+            }
+        }
+        let body_result = match body {
+            Expr::Block(stmts) => self.check_block(stmts, known_ret.as_ref()),
+            expr => self.infer(expr, known_ret.as_ref()),
+        };
+        self.scopes = saved_scopes;
+        self.cur_ret = saved_ret;
+        self.loop_depth = saved_loop;
+        self.cur_fn = saved_fn;
+        self.cur_fn_is_async = saved_async;
+        self.unsafe_depth = saved_unsafe;
+        self.impl_concrete_cur = saved_impl;
+        self.volatile_names = saved_volatile;
+        self.nonvolatile_names = saved_nonvolatile;
+        let body_ty = body_result?;
+        let ret_ty = match &known_ret {
+            Some(r) => {
+                if !self.types_match_c(&body_ty, r)
+                    && body_ty != Ty::Never
+                    && body_ty != Ty::Error
+                {
+                    // A block body that always returns through
+                    // `return` statements has type Never (handled
+                    // above); anything else must match.
+                    let always = match body {
+                        Expr::Block(stmts) => block_always_returns(stmts),
+                        _ => false,
+                    };
+                    if !always {
+                        return self.err_at(
+                            format!(
+                                "closure body has type `{body_ty}` but the closure must return `{r}`"
+                            ),
+                            line,
+                        );
+                    }
+                }
+                r.clone()
+            }
+            None => body_ty,
+        };
+        self.check_closure_slot_ty(&ret_ty, "return", line)?;
+        // Record for borrowck/IR (dedup by id: an expression may
+        // be inferred twice on some paths).
+        let mut ast_params: Vec<(String, Type, bool)> = Vec::new();
+        for (p, ty) in params.iter().zip(param_tys.iter()) {
+            let Some(at) = ty_to_ast_full(ty) else {
+                return self.err_at(
+                    format!("internal error: closure parameter type `{ty}` has no AST form"),
+                    line,
+                );
+            };
+            ast_params.push((p.name.clone(), at, p.mutable));
+        }
+        let Some(ast_ret) = ty_to_ast_full(&ret_ty) else {
+            return self.err_at(
+                format!("internal error: closure return type `{ret_ty}` has no AST form"),
+                line,
+            );
+        };
+        let mut ast_captures: Vec<(String, Type)> = Vec::new();
+        for (name, ty) in &captures {
+            let Some(at) = ty_to_ast_full(ty) else {
+                return self.err_at(
+                    format!("internal error: capture type `{ty}` has no AST form"),
+                    line,
+                );
+            };
+            ast_captures.push((name.clone(), at));
+        }
+        let info = ClosureInfo {
+            id,
+            params: ast_params,
+            ret: ast_ret,
+            captures: ast_captures,
+            body: body.clone(),
+            line,
+        };
+        if let Some(existing) = self.closures.iter_mut().find(|c| c.id == id) {
+            *existing = info;
+        } else {
+            self.closures.push(info);
+        }
+        Ok(Ty::Fn(param_tys, Box::new(ret_ty)))
+    }
+
+    /// v4.11: a closure parameter/return/capture type must be
+    /// single-slot and must not mention an enclosing type
+    /// parameter (docs/design/V4.11.md §2.3/§4).
+    fn check_closure_slot_ty(
+        &self,
+        ty: &Ty,
+        what: &str,
+        line: usize,
+    ) -> Result<(), TypeError> {
+        if ty_mentions_names(ty, &self.type_params) {
+            return self.err_at(
+                format!(
+                    "closure {what} type `{ty}` mentions a type parameter: closures inside generic functions must have concrete parameter, return and capture types in v4.11"
+                ),
+                line,
+            );
+        }
+        if !ty_is_single_slot(ty) {
+            return self.err_at(
+                format!(
+                    "closure {what} type `{ty}` is not supported: closure parameters, returns and captures must be single-slot types (integers, floats, bool, char, String, Vec, Box, &str, dyn, fn, Option/Result); box the value or capture a field"
+                ),
+                line,
+            );
+        }
+        Ok(())
+    }
+
+    /// v4.11: resolve an adapter/`sort_by` callable argument —
+    /// a bare fn name, a closure literal, or a `fn`-typed value —
+    /// to its (parameter types, return type). `expected_params`
+    /// / `expected_ret` are the context signature (return may be
+    /// unknown for `map`). Bare fn names keep their v4.7/v4.10
+    /// diagnostics via the caller's validation of the returned
+    /// signature; `bare` in the result carries the name for
+    /// those messages.
+    fn infer_callable(
+        &mut self,
+        arg: &Expr,
+        expected_params: &[Ty],
+        expected_ret: Option<&Ty>,
+        ctx: &str,
+    ) -> Result<(Vec<Ty>, Ty, Option<String>), TypeError> {
+        if let Expr::Ident(name) = arg {
+            if self.lookup_var(name).is_none() {
+                if let Some(sig) = self.fns.get(name).cloned() {
+                    if !sig.type_params.is_empty() {
+                        return self.err(format!(
+                            "`{ctx}()` function `{name}` is generic; generic adapter functions are not supported"
+                        ));
+                    }
+                    if self.async_fns.contains_key(name) {
+                        return self.err(format!(
+                            "`{ctx}()` function `{name}` is async; pass a plain function or a closure"
+                        ));
+                    }
+                    let params: Vec<Ty> =
+                        sig.params.iter().map(|(_, t)| t.clone()).collect();
+                    return Ok((params, sig.ret.clone(), Some(name.clone())));
+                }
+                return self.err(format!("`{ctx}()` function `{name}` not found"));
+            }
+        }
+        let expected_fn = Ty::Fn(
+            expected_params.to_vec(),
+            Box::new(expected_ret.cloned().unwrap_or(Ty::Unit)),
+        );
+        let at = match arg {
+            Expr::Closure {
+                id,
+                params,
+                ret,
+                body,
+                line,
+            } => self.infer_closure(
+                *id,
+                params,
+                ret.as_ref(),
+                body,
+                Some(expected_params),
+                expected_ret,
+                *line,
+            )?,
+            _ => self.infer(arg, Some(&expected_fn))?,
+        };
+        match at {
+            Ty::Fn(params, ret) => Ok((params, *ret, None)),
+            Ty::Error => Ok((expected_params.to_vec(), Ty::Error, None)),
+            other => self.err(format!(
+                "`{ctx}()` expects a function name, a closure, or a `fn` value, found `{other}`"
+            )),
+        }
+    }
+
+    /// v4.11: check a call through a `fn`-typed value.
+    fn check_fn_value_call(
+        &mut self,
+        params: &[Ty],
+        ret: &Ty,
+        args: &[Expr],
+    ) -> Result<Ty, TypeError> {
+        if args.len() != params.len() {
+            return self.err(format!(
+                "closure takes {} argument(s), got {} (expected type `{}`)",
+                params.len(),
+                args.len(),
+                Ty::Fn(params.to_vec(), Box::new(ret.clone()))
+            ));
+        }
+        for (i, (a, p)) in args.iter().zip(params.iter()).enumerate() {
+            let at = self.infer(a, Some(p))?;
+            if !self.types_match_c(&at, p) {
+                if let Some(m) = self.dyn_coercion_error(&at, p) {
+                    return self.err(m);
+                }
+                return self.err(format!(
+                    "argument {} to closure has wrong type: expected `{p}`, found `{at}`",
+                    i + 1
+                ));
+            }
+        }
+        Ok(ret.clone())
+    }
+
     fn infer_call(
         &mut self,
         callee: &Expr,
@@ -5510,6 +6414,119 @@ fn unify_param(
                     file: self.cur_file.clone(),
                 });
             }
+        }
+        // v4.11: a call through a `fn`-typed value — a closure
+        // variable/parameter, a struct field holding a closure,
+        // an indexed closure, or an immediately-called closure
+        // literal (docs/design/V4.11.md §2.2).
+        match callee {
+            Expr::Ident(name) => {
+                if let Some(v) = self.lookup_var(name).cloned() {
+                    if let Ty::Fn(params, ret) = v.ty {
+                        return self.check_fn_value_call(&params, &ret, args);
+                    }
+                }
+            }
+            Expr::Closure {
+                id,
+                params,
+                ret,
+                body,
+                line,
+            } => {
+                // Infer parameter types from the arguments when
+                // they are not annotated: infer each argument
+                // against its annotation (if any) first.
+                let mut arg_tys: Vec<Ty> = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    let ann = match params.get(i).and_then(|p| p.ty.as_ref()) {
+                        Some(t) => Some(self.resolve_type(t)?),
+                        None => None,
+                    };
+                    arg_tys.push(self.infer(a, ann.as_ref())?);
+                }
+                let ct = self.infer_closure(
+                    *id,
+                    params,
+                    ret.as_ref(),
+                    body,
+                    Some(&arg_tys),
+                    expected,
+                    *line,
+                )?;
+                if let Ty::Fn(cparams, cret) = ct {
+                    if args.len() != cparams.len() {
+                        return self.err(format!(
+                            "closure takes {} argument(s), got {}",
+                            cparams.len(),
+                            args.len()
+                        ));
+                    }
+                    for (i, (at, pt)) in
+                        arg_tys.iter().zip(cparams.iter()).enumerate()
+                    {
+                        if !self.types_match_c(at, pt) {
+                            return self.err(format!(
+                                "argument {} to closure has wrong type: expected `{pt}`, found `{at}`",
+                                i + 1
+                            ));
+                        }
+                    }
+                    return Ok(*cret);
+                }
+                return Ok(Ty::Error);
+            }
+            Expr::Field { base, name } => {
+                // A struct field holding a closure: `s.f(args)`.
+                // (Inherent methods were rewritten by expand;
+                // builtin/trait methods fall through below.)
+                if let Ok(bt) = self.infer(base, None) {
+                    let stripped = strip_refs(bt);
+                    if let Ty::Named(sname, sargs) = &stripped {
+                        if let Some(fields) = self.structs.get(sname).cloned() {
+                            if let Some((_, fty)) =
+                                fields.iter().find(|(n, _)| n == name)
+                            {
+                                let fty = if sargs.is_empty() {
+                                    fty.clone()
+                                } else if let Some(gparams) =
+                                    self.generic_structs.get(sname)
+                                {
+                                    let bindings: HashMap<String, Ty> =
+                                        gparams
+                                            .iter()
+                                            .cloned()
+                                            .zip(sargs.iter().cloned())
+                                            .collect();
+                                    subst_ty(fty, &bindings)
+                                } else {
+                                    fty.clone()
+                                };
+                                if let Ty::Fn(params, ret) = fty {
+                                    return self.check_fn_value_call(
+                                        &params, &ret, args,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::Index { .. }
+            | Expr::Call { .. }
+            | Expr::Block(_)
+            // v4.11: `(*b)(args)` — a boxed closure.
+            | Expr::Unary {
+                op: UnOp::Deref,
+                ..
+            } => {
+                if let Ok(ct) = self.infer(callee, None) {
+                    if let Ty::Fn(params, ret) = ct {
+                        return self.check_fn_value_call(&params, &ret, args);
+                    }
+                }
+            }
+            _ => {}
         }
         // v3.1.0 (§1.4): hosted-only items are compile errors in
         // freestanding mode.
@@ -5813,6 +6830,31 @@ fn unify_param(
                     if !types_match(&at, &str_ref) {
                         return self.err(format!(
                             "`String::from` expects `&str`, found `{at}`"
+                        ));
+                    }
+                    return Ok(Ty::String);
+                }
+                // v4.10: `String::new()` / `String::with_capacity(n)`.
+                "String::new" => {
+                    if !args.is_empty() {
+                        return self.err(format!(
+                            "`String::new` takes 0 arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    return Ok(Ty::String);
+                }
+                "String::with_capacity" => {
+                    if args.len() != 1 {
+                        return self.err(format!(
+                            "`String::with_capacity` takes 1 argument, got {}",
+                            args.len()
+                        ));
+                    }
+                    let at = self.infer(&args[0], Some(&Ty::Int(IntTy::I32)))?;
+                    if !is_int(&at) {
+                        return self.err(format!(
+                            "`String::with_capacity` expects `i32`, found `{at}`"
                         ));
                     }
                     return Ok(Ty::String);
@@ -7077,8 +8119,41 @@ fn unify_param(
                 // operations valid for every `T` may appear in it.
                 if !sig.type_params.is_empty() {
                     let mut subst: HashMap<String, Ty> = HashMap::new();
-                    for (arg, (_, pty)) in args.iter().zip(sig.params.iter()) {
+                    // v4.11: closure-literal arguments are
+                    // inferred last, with the type parameters
+                    // bound by the other arguments substituted
+                    // into the expected `fn` type — so
+                    // `apply(|x| x + 1, 41)` infers `x: i64`
+                    // from `T = i64` (bound by `41`... an
+                    // integer literal binds `i32`; annotate or
+                    // pass an `i64` value for `i64`).
+                    let mut deferred: Vec<usize> = Vec::new();
+                    for (i, (arg, (_, pty))) in
+                        args.iter().zip(sig.params.iter()).enumerate()
+                    {
+                        if matches!(arg, Expr::Closure { .. }) {
+                            deferred.push(i);
+                            continue;
+                        }
                         let at = self.infer(arg, Some(pty))?;
+                        self.unify_param(pty, &at, &sig.type_params, &mut subst)?;
+                    }
+                    for i in deferred {
+                        let arg = &args[i];
+                        let pty = &sig.params[i].1;
+                        let expected = subst_ty(pty, &subst);
+                        let unbound: HashSet<String> = sig
+                            .type_params
+                            .iter()
+                            .map(|tp| tp.name.clone())
+                            .filter(|n| !subst.contains_key(n))
+                            .collect();
+                        if ty_mentions_names(&expected, &unbound) {
+                            return self.err(format!(
+                                "cannot infer the closure parameter types for `{disp_name}`: the type parameter is not bound by any other argument; annotate the closure parameters"
+                            ));
+                        }
+                        let at = self.infer(arg, Some(&expected))?;
                         self.unify_param(pty, &at, &sig.type_params, &mut subst)?;
                     }
                     for tp in &sig.type_params {
@@ -8098,6 +9173,188 @@ fn unify_param(
                 });
                 }
             }
+            // v4.10 stdlib batch (docs/design/V4.10.md): Vec
+            // mutation ops, String/Vec capacity+reserve,
+            // push_byte, sort_by. `insert`/`remove` reach here
+            // only for non-HashMap bases (handled above).
+            if matches!(
+                name.as_str(),
+                "pop" | "insert" | "remove" | "swap_remove" | "truncate"
+                    | "clear" | "reserve" | "capacity" | "push_byte"
+                    | "sort_by"
+            ) {
+                let bt = self.infer(base, None)?;
+                let bt_is_mut_ref =
+                    matches!(bt, Ty::Ref { mutable: true, .. });
+                let bt_stripped = strip_refs(bt.clone());
+                if bt_stripped == Ty::Error {
+                    return Ok(Ty::Error);
+                }
+                // String capacity/reserve/push_byte.
+                if bt_stripped == Ty::String {
+                    match name.as_str() {
+                        "capacity" if args.is_empty() => {
+                            // `&str` has no capacity; `String` and
+                            // `&String` do.
+                            if bt == Ty::String
+                                || matches!(&bt, Ty::Ref { inner, .. }
+                                    if **inner == Ty::String)
+                            {
+                                return Ok(Ty::Int(IntTy::I32));
+                            }
+                            return self.err(
+                                "type `&str` has no method `capacity()`"
+                                    .to_string(),
+                            );
+                        }
+                        "reserve" | "push_byte" if args.len() == 1 => {
+                            if bt != Ty::String {
+                                return self.err(format!(
+                                    "type `{bt}` has no method `{name}()`"
+                                ));
+                            }
+                            self.check_mutable_place(base)?;
+                            let at = self.infer(
+                                &args[0],
+                                Some(&Ty::Int(IntTy::I32)),
+                            )?;
+                            if !is_int(&at) && at != Ty::Char {
+                                return self.err(format!(
+                                    "`{name}` expects an integer, found `{at}`"
+                                ));
+                            }
+                            return Ok(Ty::Unit);
+                        }
+                        _ => {
+                            return self.err(format!(
+                                "type `{bt}` has no method `{name}()` with {} argument(s)",
+                                args.len()
+                            ));
+                        }
+                    }
+                }
+                let elem = match &bt_stripped {
+                    Ty::Vec(e) => (**e).clone(),
+                    _ => {
+                        return self.err(format!(
+                            "type `{bt_stripped}` has no method `{name}()`"
+                        ));
+                    }
+                };
+                if name == "capacity" {
+                    if !args.is_empty() {
+                        return self.err(
+                            "`capacity` takes 0 arguments".to_string(),
+                        );
+                    }
+                    return Ok(Ty::Int(IntTy::I32));
+                }
+                if !bt_is_mut_ref {
+                    self.check_mutable_place(base)?;
+                }
+                match name.as_str() {
+                    "pop" | "clear" => {
+                        if !args.is_empty() {
+                            return self.err(format!(
+                                "`{name}` takes 0 arguments, got {}",
+                                args.len()
+                            ));
+                        }
+                        if name == "pop" {
+                            return Ok(Ty::Named(
+                                "Option".to_string(),
+                                vec![elem],
+                            ));
+                        }
+                        return Ok(Ty::Unit);
+                    }
+                    "remove" | "swap_remove" | "truncate" | "reserve" => {
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`{name}` takes 1 argument, got {}",
+                                args.len()
+                            ));
+                        }
+                        let at = self.infer(
+                            &args[0],
+                            Some(&Ty::Int(IntTy::I32)),
+                        )?;
+                        if !is_int(&at) {
+                            return self.err(format!(
+                                "`{name}` expects `i32`, found `{at}`"
+                            ));
+                        }
+                        if name == "remove" || name == "swap_remove" {
+                            return Ok(elem);
+                        }
+                        return Ok(Ty::Unit);
+                    }
+                    "insert" => {
+                        if args.len() != 2 {
+                            return self.err(format!(
+                                "`insert` takes 2 arguments, got {}",
+                                args.len()
+                            ));
+                        }
+                        let it = self.infer(
+                            &args[0],
+                            Some(&Ty::Int(IntTy::I32)),
+                        )?;
+                        if !is_int(&it) {
+                            return self.err(format!(
+                                "`insert` expects an `i32` index, found `{it}`"
+                            ));
+                        }
+                        let at = self.infer(&args[1], Some(&elem))?;
+                        if !types_match(&at, &elem) {
+                            return self.err(format!(
+                                "`insert` argument has wrong type: expected `{elem}`, found `{at}`"
+                            ));
+                        }
+                        return Ok(Ty::Unit);
+                    }
+                    "sort_by" => {
+                        if matches!(elem, Ty::Tuple(_)) {
+                            return self.err(format!(
+                                "`sort_by()` is not supported for `Vec<{elem}>` (tuple elements are boxed)"
+                            ));
+                        }
+                        if args.len() != 1 {
+                            return self.err(format!(
+                                "`sort_by` takes 1 argument (a comparator function), got {}",
+                                args.len()
+                            ));
+                        }
+                        let ref_elem = Ty::Ref {
+                            mutable: false,
+                            inner: Box::new(elem.clone()),
+                        };
+                        let (params, ret, bare) = self.infer_callable(
+                            &args[0],
+                            &[ref_elem.clone(), ref_elem.clone()],
+                            None,
+                            "sort_by",
+                        )?;
+                        if params.len() != 2
+                            || !types_match(&params[0], &ref_elem)
+                            || !types_match(&params[1], &ref_elem)
+                            || !is_int(&ret)
+                        {
+                            return self.err(match &bare {
+                                Some(fname) => format!(
+                                    "`sort_by()` function `{fname}` must be `fn(&{elem}, &{elem}) -> i32`"
+                                ),
+                                None => format!(
+                                    "`sort_by()` closure must be `fn(&{elem}, &{elem}) -> i32`, found `{}`",
+                                    Ty::Fn(params, Box::new(ret))
+                                ),
+                            });
+                        }
+                        return Ok(Ty::Unit);
+                    }
+                    _ => unreachable!(),
+                }
+            }
             if name == "push_str" {
                 if args.len() != 1 {
                     return self.err(format!(
@@ -8302,6 +9559,28 @@ fn unify_param(
                     )),
                 };
             }
+            // v4.11: `m.entries()` — live (key, value) pairs in
+            // insertion order, pairing with `keys()[i]` /
+            // `values()[i]`. Each pair is a boxed tuple element
+            // of the returned `Vec<(String, V)>` (see `map_entries`
+            // in src/ir.rs); keys and `String` values are cloned.
+            if name == "entries" && args.is_empty() {
+                let bt = strip_refs(self.infer(base, None)?);
+                return match bt {
+                    Ty::Named(n, a)
+                        if n == "HashMap" && a.len() == 2 =>
+                    {
+                        Ok(Ty::Vec(Box::new(Ty::Tuple(vec![
+                            Ty::String,
+                            a[1].clone(),
+                        ]))))
+                    }
+                    Ty::Error => Ok(Ty::Error),
+                    _ => self.err(format!(
+                        "type `{bt}` has no method `entries()`"
+                    )),
+                };
+            }
             // v4.7: `v.sort()` — stable merge sort in place
             // (prelude; docs/design/V4.7.md section 5).
             if name == "sort" && args.is_empty() {
@@ -8410,9 +9689,12 @@ fn unify_param(
                 // no-method handling reports it (an inherent
                 // `write` would have been rewritten in expand).
             }
-            // v4.7: iterator adapters map/filter/fold taking a
-            // bare function name (no closures in Ferra).
-            if matches!(name.as_str(), "map" | "filter" | "fold") {
+            // v4.7 adapters, v4.11 callable arguments: map/
+            // filter/fold take a bare fn name, a closure literal
+            // (parameter types inferred from the element type),
+            // or a `fn`-typed value (docs/design/V4.11.md §2.4).
+            // `collect()` is the eager-adapter parity copy.
+            if matches!(name.as_str(), "map" | "filter" | "fold" | "collect") {
                 let bt = strip_refs(self.infer(base, None)?);
                 let elem = match &bt {
                     Ty::Vec(e) => (**e).clone(),
@@ -8423,6 +9705,27 @@ fn unify_param(
                         ));
                     }
                 };
+                if name == "collect" {
+                    if !args.is_empty() {
+                        return self.err(format!(
+                            "`collect()` takes 0 arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    if !matches!(
+                        elem,
+                        Ty::Int(IntTy::I32)
+                            | Ty::Int(IntTy::I64)
+                            | Ty::Float(FloatTy::F64)
+                            | Ty::String
+                            | Ty::Bool
+                    ) {
+                        return self.err(format!(
+                            "`collect()` is not supported for `Vec<{elem}>` (supported element types: i32, i64, f64, String, bool)"
+                        ));
+                    }
+                    return Ok(Ty::Vec(Box::new(elem)));
+                }
                 let supported = |t: &Ty| {
                     matches!(
                         t,
@@ -8441,62 +9744,75 @@ fn unify_param(
                 let (init_ty, farg) = if name == "fold" {
                     if args.len() != 2 {
                         return self.err(format!(
-                            "`fold()` takes 2 arguments (init, function name), got {}",
+                            "`fold()` takes 2 arguments (init, function), got {}",
                             args.len()
                         ));
                     }
-                    (Some(self.infer(&args[0], None)?), &args[1])
+                    // v4.11: the element type is the expected
+                    // type for the init value, so an integer
+                    // literal init adopts the element's integer
+                    // type (`xs.fold(0, |acc, x| acc + x)` over
+                    // `Vec<i64>` accumulates in `i64`).
+                    (Some(self.infer(&args[0], Some(&elem))?), &args[1])
                 } else {
                     if args.len() != 1 {
                         return self.err(format!(
-                            "`{name}()` takes 1 argument (a function name), got {}",
+                            "`{name}()` takes 1 argument (a function), got {}",
                             args.len()
                         ));
                     }
                     (None, &args[0])
                 };
-                let fname = match farg {
-                    Expr::Ident(n) => n.clone(),
-                    _ => {
-                        return self.err(format!(
-                            "`{name}()` expects a bare function name (Ferra has no closures or function pointers yet)"
-                        ));
-                    }
-                };
-                let Some(sig) = self.fns.get(&fname).cloned() else {
-                    return self.err(format!(
-                        "`{name}()` function `{fname}` not found"
-                    ));
-                };
-                if !sig.type_params.is_empty() {
-                    return self.err(format!(
-                        "`{name}()` function `{fname}` is generic; generic adapter functions are not supported"
-                    ));
-                }
                 if name == "map" {
-                    if sig.params.len() != 1
-                        || !types_match(&sig.params[0].1, &elem)
-                    {
-                        return self.err(format!(
-                            "`map()` function `{fname}` must take one `{elem}` argument"
-                        ));
+                    let (params, ret, bare) = self.infer_callable(
+                        farg,
+                        std::slice::from_ref(&elem),
+                        None,
+                        name,
+                    )?;
+                    if params.len() != 1 || !types_match(&params[0], &elem) {
+                        return self.err(match &bare {
+                            Some(fname) => format!(
+                                "`map()` function `{fname}` must take one `{elem}` argument"
+                            ),
+                            None => format!(
+                                "`map()` closure must take one `{elem}` argument, found `{}`",
+                                Ty::Fn(params, Box::new(ret))
+                            ),
+                        });
                     }
-                    if !supported(&sig.ret) {
-                        return self.err(format!(
-                            "`map()` function `{fname}` returns `{}` (supported: i32, i64, f64, String, bool)",
-                            sig.ret
-                        ));
+                    if !supported(&ret) {
+                        return self.err(match &bare {
+                            Some(fname) => format!(
+                                "`map()` function `{fname}` returns `{ret}` (supported: i32, i64, f64, String, bool)"
+                            ),
+                            None => format!(
+                                "`map()` closure returns `{ret}` (supported: i32, i64, f64, String, bool)"
+                            ),
+                        });
                     }
-                    return Ok(Ty::Vec(Box::new(sig.ret.clone())));
+                    return Ok(Ty::Vec(Box::new(ret)));
                 }
                 if name == "filter" {
-                    if sig.params.len() != 1
-                        || !types_match(&sig.params[0].1, &elem)
-                        || sig.ret != Ty::Bool
+                    let (params, ret, bare) = self.infer_callable(
+                        farg,
+                        std::slice::from_ref(&elem),
+                        Some(&Ty::Bool),
+                        name,
+                    )?;
+                    if params.len() != 1
+                        || !types_match(&params[0], &elem)
+                        || ret != Ty::Bool
                     {
-                        return self.err(format!(
-                            "`filter()` function `{fname}` must be `fn({elem}) -> bool`"
-                        ));
+                        return self.err(match &bare {
+                            Some(fname) => format!(
+                                "`filter()` function `{fname}` must be `fn({elem}) -> bool`"
+                            ),
+                            None => format!(
+                                "`filter()` closure must be `fn({elem}) -> bool`, found `{}`",
+                                Ty::Fn(params, Box::new(ret))
+                            ),
+                        });
                     }
                     return Ok(Ty::Vec(Box::new(elem)));
                 }
@@ -8507,14 +9823,26 @@ fn unify_param(
                         "`fold()` accumulator type `{acc}` is not supported (supported: i32, i64, f64, String, bool)"
                     ));
                 }
-                if sig.params.len() != 2
-                    || !types_match(&sig.params[0].1, &acc)
-                    || !types_match(&sig.params[1].1, &elem)
-                    || !types_match(&sig.ret, &acc)
+                let (params, ret, bare) = self.infer_callable(
+                    farg,
+                    &[acc.clone(), elem.clone()],
+                    Some(&acc),
+                    name,
+                )?;
+                if params.len() != 2
+                    || !types_match(&params[0], &acc)
+                    || !types_match(&params[1], &elem)
+                    || !types_match(&ret, &acc)
                 {
-                    return self.err(format!(
-                        "`fold()` function `{fname}` must be `fn({acc}, {elem}) -> {acc}`"
-                    ));
+                    return self.err(match &bare {
+                        Some(fname) => format!(
+                            "`fold()` function `{fname}` must be `fn({acc}, {elem}) -> {acc}`"
+                        ),
+                        None => format!(
+                            "`fold()` closure must be `fn({acc}, {elem}) -> {acc}`, found `{}`",
+                            Ty::Fn(params, Box::new(ret))
+                        ),
+                    });
                 }
                 return Ok(acc);
             }
@@ -8535,7 +9863,7 @@ fn unify_param(
                 _ => unreachable!(),
             };
             return self.err(
-                format!("no method `{name}` for this type; v1.0 methods come from `impl` blocks on i32, bool, String, Vec<T> and Box<T> (plus `.len()` and `.push()`, and the `String` methods `.push_str()`, `.is_empty()`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.trim()` / `.trim_start()` / `.trim_end()`, `.split()`, `.to_lowercase()`, `.to_uppercase()`, `.lines()`, `.clone()` and `.to_string()`, the `char` methods `.to_ascii_lowercase()` / `.to_ascii_uppercase()`, and the `HashMap` methods `.insert()`, `.get()`, `.contains()`, `.remove()`, `.keys()` and `.values()`, `Vec::sort()`, the float math methods `.sqrt()`, `.pow()`, `.exp()`, `.log()`, `.sin()`, `.cos()`, `.tan()`, `.floor()`, `.ceil()`, `.round()` and `.abs()`), and method names must be unique across `impl` blocks")
+                format!("no method `{name}` for this type; v1.0 methods come from `impl` blocks on i32, bool, String, Vec<T> and Box<T> (plus `.len()` and `.push()`, and the `String` methods `.push_str()`, `.is_empty()`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.trim()` / `.trim_start()` / `.trim_end()`, `.split()`, `.to_lowercase()`, `.to_uppercase()`, `.lines()`, `.clone()` and `.to_string()`, the `char` methods `.to_ascii_lowercase()` / `.to_ascii_uppercase()`, and the `HashMap` methods `.insert()`, `.get()`, `.contains()`, `.remove()`, `.keys()`, `.values()` and `.entries()`, `Vec::sort()`, the float math methods `.sqrt()`, `.pow()`, `.exp()`, `.log()`, `.sin()`, `.cos()`, `.tan()`, `.floor()`, `.ceil()`, `.round()` and `.abs()`), and method names must be unique across `impl` blocks")
             );
         }
         self.err("expression is not callable".to_string())

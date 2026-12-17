@@ -1,0 +1,168 @@
+// v4.11 closures (docs/design/V4.11.md): capturing lambdas,
+// `fn(P...) -> R` values, iterator adapters + collect(),
+// sort_by with a closure, escaping closures (returned,
+// struct field, Vec element, Option payload), bare-function
+// coercion. Prints one line per check; the e2e test compares
+// the whole output under both emitters.
+
+struct Handler {
+    f: fn(i64) -> i64,
+    base: i64,
+}
+
+fn double(x: i64) -> i64 {
+    x * 2
+}
+
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+fn make_adder(k: i64) -> fn(i64) -> i64 {
+    | x | x + k
+}
+
+fn apply_generic<T>(f: fn(T) -> T, x: T) -> T {
+    f(x)
+}
+
+fn main() {
+    // Non-capturing closure, inferred from the annotation.
+    let add: fn(i64) -> i64 = | x | x + 1;
+    println!("{}", add(41));
+    // Copy capture: the original stays usable.
+    let k: i64 = 10;
+    let add_k = | x: i64 | x + k;
+    println!("{} {}", add_k(32), k);
+    // Move capture (String): read via clone, called twice.
+    let prefix: String = String::from("n=");
+    let show = | x: i64 | -> String {
+        prefix.clone() + "x"
+    };
+    println!("{}", show(1));
+    println!("{}", show(2));
+    // Zero parameters, immediate call, mut parameter, `_`.
+    let answer = || 42;
+    println!("{}", answer());
+    println!("{}", (| x: i64 | x * 3)(7));
+    let bump = | mut x: i64 | -> i64 {
+        x += 1;
+        x
+    };
+    println!("{}", bump(41));
+    let second = | _: i64, y: i64 | y;
+    println!("{}", second(1, 42));
+    // Adapters with capturing closures + collect().
+    let mut xs: Vec<i64> = Vec::new();
+    xs.push(1);
+    xs.push(2);
+    xs.push(3);
+    xs.push(4);
+    let scaled = xs.map(| x | x * k);
+    println!("{} {} {} {}", scaled[0], scaled[1], scaled[2], scaled[3]);
+    let evens = xs.filter(| x | x % 2 == 0).collect();
+    println!("{} {}", evens[0], evens[1]);
+    let total = xs.fold(0, | acc, x | acc + x);
+    println!("{}", total);
+    let copy = xs.collect();
+    println!("{} {}", copy[0], copy[3]);
+    // Bare functions still work in adapters.
+    let doubled = xs.map(double);
+    println!("{} {}", doubled[0], doubled[3]);
+    // sort_by with a capturing closure (descending).
+    let mut ys: Vec<i64> = Vec::new();
+    ys.push(3);
+    ys.push(1);
+    ys.push(2);
+    let dir: i64 = -1;
+    ys.sort_by(| a, b | (*a - *b) * dir);
+    println!("{} {} {}", ys[0], ys[1], ys[2]);
+    // Closure as a function parameter; bare fn coerced.
+    println!("{}", apply(| x | x + k, 5));
+    println!("{}", apply(double, 21));
+    // Generic function with a `fn(T) -> T` parameter.
+    let n41: i64 = 41;
+    println!("{}", apply_generic(| x | x + 1, n41));
+    println!("{}", apply_generic(add, n41));
+    // Escaping: returned closure captures its parameter.
+    let add5 = make_adder(5);
+    println!("{}", add5(37));
+    // Nested closure capturing the outer parameter.
+    let outer = | a: i64 | -> fn(i64) -> i64 {
+        | b | a + b
+    };
+    let inner = outer(30);
+    println!("{}", inner(12));
+    // Struct field holding a closure; bare fn in a field.
+    let h = Handler {
+        f: | x | x * 2,
+        base: 1,
+    };
+    println!("{} {}", h.f(21), h.base);
+    let h2 = Handler {
+        f: double,
+        base: 2,
+    };
+    println!("{}", h2.f(21));
+    // Vec of closures, called by index; vec! of closures.
+    let mut fs: Vec< fn(i64) -> i64> = Vec::new();
+    fs.push(| x | x + 100);
+    fs.push(make_adder(200));
+    fs.push(double);
+    println!("{} {} {}", fs[0](1), fs[1](1), fs[2](1));
+    let gs: Vec< fn(i64) -> i64> = vec![double, | x | x + 1];
+    println!("{} {}", gs[0](10), gs[1](10));
+    // Option payload; match binding calls it.
+    let opt: Option< fn(i64) -> i64> = Some(| x | x + 9);
+    match opt {
+        Some(f) => println!("{}", f(33)),
+        None => println!("none"),
+    }
+    // Capturing a closure value.
+    let g: fn(i64) -> i64 = | x | x + 1;
+    let twice = | x: i64 | g(x) * 2;
+    println!("{}", twice(20));
+    // String elements through map/fold; collect clones them.
+    let mut words: Vec<String> = Vec::new();
+    words.push(String::from("a"));
+    words.push(String::from("bb"));
+    let lens = words.map(| w | w.len() as i64);
+    println!("{} {}", lens[0], lens[1]);
+    let joined = words.fold(String::from(""), | acc, w | acc + w);
+    println!("{}", joined);
+    let words_copy = words.collect();
+    println!("{} {}", words_copy[0], words_copy[1]);
+    // Result-returning closure, `?` inside a closure.
+    let parse = | s: &str | -> Result<i64, String> {
+        if s == "x" {
+            return Err(String::from("bad"));
+        }
+        Ok(7)
+    };
+    match parse("x") {
+        Ok(v) => println!("{}", v),
+        Err(e) => println!("{}", e),
+    }
+    let with_q = | s: &str | -> Result<i64, String> {
+        let v = parse(s)?;
+        Ok(v + 1)
+    };
+    match with_q("y") {
+        Ok(v) => println!("{}", v),
+        Err(e) => println!("{}", e),
+    }
+    // Assignment of a bare function into a fn variable.
+    let mut f: fn(i64) -> i64 = double;
+    f = make_adder(1);
+    println!("{}", f(41));
+    // HashMap of closures.
+    let mut m: HashMap<String, fn(i64) -> i64> = HashMap::new();
+    m.insert(String::from("d"), double);
+    match m.get("d") {
+        Some(f2) => println!("{}", f2(21)),
+        None => println!("none"),
+    }
+    // Boxed closure, called through the deref.
+    let b: Box< fn(i64) -> i64> = Box::new(| x | x + 5);
+    println!("{}", (*b)(37));
+}

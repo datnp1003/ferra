@@ -1,0 +1,121 @@
+// v4.10 stdlib batch (docs/design/V4.10.md): String
+// new/with_capacity/capacity/reserve/push_byte + amortized
+// push/push_str/+=, Vec pop/insert/remove/swap_remove/
+// truncate/clear/reserve/capacity, sort_by with a bare
+// function name, and string slicing `s[a..b]` / `&s[a..b]`
+// (owned String copy). Must check, build and run.
+fn cmp_desc(a: &i32, b: &i32) -> i32 {
+    if *a > *b {
+        return -1;
+    }
+    if *a < *b {
+        return 1;
+    }
+    return 0;
+}
+
+fn cmp_len(a: &String, b: &String) -> i32 {
+    return a.len() - b.len();
+}
+
+struct Bag {
+    items: Vec<i32>,
+    name: String,
+}
+
+fn main() {
+    // String capacity / reserve / push_byte.
+    let mut s = String::new();
+    println!("{} {}", s.len(), s.capacity());
+    s.reserve(100);
+    println!("{}", s.capacity() >= 100);
+    s.push_str("hello");
+    s.push(' ');
+    s.push_byte(119);
+    s += "orld";
+    println!("{} {}", s, s.len());
+    let mut t = String::with_capacity(8);
+    t.push_str("abc");
+    println!("{} {}", t, t.capacity() >= 8);
+
+    // Amortized building: 200k pushes (was ~15 s before v4.10).
+    let mut big = String::new();
+    let mut i = 0;
+    while i < 200000 {
+        big.push('a');
+        i += 1;
+    }
+    println!("{} {}", big.len(), big.capacity() >= 200000);
+
+    // String slicing: owned copies, both spellings.
+    println!("{}", s[0..5]);
+    println!("{}", &s[6..11]);
+    let sub = s[0..5];
+    println!("{} {}", sub, sub.len());
+
+    // Vec mutation ops.
+    let mut v: Vec<i32> = Vec::new();
+    v.reserve(10);
+    println!("{}", v.capacity() >= 10);
+    v.push(3);
+    v.push(1);
+    v.push(2);
+    v.insert(1, 9);
+    println!("{} {} {} {}", v[0], v[1], v[2], v[3]);
+    println!("{}", v.remove(1));
+    println!("{}", v.swap_remove(0));
+    println!("{}", v.len());
+    match v.pop() {
+        Some(x) => println!("pop {}", x),
+        None => println!("none"),
+    }
+    match v.pop() {
+        Some(x) => println!("pop {}", x),
+        None => println!("none"),
+    }
+    match v.pop() {
+        Some(x) => println!("pop {}", x),
+        None => println!("none"),
+    }
+
+    // sort_by: scalar (descending) and String (by length).
+    let mut w = vec![5, 3, 8, 3, 1];
+    w.sort_by(cmp_desc);
+    println!("{} {} {} {} {}", w[0], w[1], w[2], w[3], w[4]);
+    w.truncate(2);
+    println!("{} {}", w.len(), w.capacity() >= 5);
+    w.clear();
+    println!("{}", w.len());
+
+    let mut words: Vec<String> = Vec::new();
+    words.push(String::from("ccc"));
+    words.push(String::from("a"));
+    words.push(String::from("bb"));
+    words.sort_by(cmp_len);
+    println!("{} {} {}", words[0], words[1], words[2]);
+    words.truncate(1);
+    println!("{} {}", words.len(), words[0]);
+    match words.pop() {
+        Some(x) => println!("pop {}", x),
+        None => println!("none"),
+    }
+    words.clear();
+    println!("{}", words.len());
+
+    // Ops on struct fields (write-back through the field).
+    let mut bag = Bag {
+        items: vec![1, 2, 3],
+        name: String::from("bag"),
+    };
+    bag.items.insert(0, 0);
+    bag.name.push_str("!");
+    bag.name.reserve(64);
+    println!(
+        "{} {} {} {}",
+        bag.items.len(),
+        bag.items[0],
+        bag.name,
+        bag.name.capacity() >= 64,
+    );
+    println!("{}", bag.items.remove(3));
+}

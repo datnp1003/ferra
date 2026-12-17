@@ -232,6 +232,34 @@ fn ui_widgets() {
 }
 
 #[test]
+fn ui_controls() {
+    // v4.11 widgets: checkbox toggle, radio group
+    // exclusivity, slider click/drag/clamp, progress clamp,
+    // tab page switching (click + programmatic), pixel
+    // probes and framebuffer hashes.
+    let stdout = run_probe_fixture("tests/ui_controls.fer", false, false);
+    assert_lines(
+        &stdout,
+        &[
+            "controls hash 1058050529",
+            "px check true progress true thumb true",
+            "tabs init 0 true false",
+            "check off false",
+            "check on true",
+            "radio true false true true",
+            "slider click 50",
+            "slider drag max 100",
+            "slider drag min 0",
+            "slider set clamp 100",
+            "progress clamp 200",
+            "tab click true 1 false true",
+            "tab select 0 true false",
+            "controls2 hash 966326152",
+        ],
+    );
+}
+
+#[test]
 fn ui_desktop() {
     // Three themes, icon decode, click-changes-screen, launcher,
     // drag, close — the Linux software-rendering equivalent of
@@ -330,6 +358,7 @@ fn fmt_check_ui_files() {
         "tests/ui_text.fer",
         "tests/ui_png.fer",
         "tests/ui_widgets.fer",
+        "tests/ui_controls.fer",
         "tests/ui_desktop.fer",
     ];
     for f in files {

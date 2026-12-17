@@ -34,3 +34,16 @@ used outside the test suite.
 Generated with `openssl` (see `docs/design/V4.2.md` §10.4).
 The server private key is committed because the Ferra TLS test
 server must load it; it signs nothing but test handshakes.
+- `chain-*.pem` — long-chain fixtures (test-only,
+  self-signed): leaf <- chain CA 1 <- chain CA 2 <-
+  chain CA 3 <- chain root, all ECDSA P-256, validity
+  2026-12-16 → 2036-12-13. `chain-server-chain.pem`
+  presents 5 certificates (leaf..root) with
+  `chain-server-key.pem`; `chain-root-cert.pem` is the
+  trust anchor; `chain-expired-server-chain.pem` is the
+  same chain with an expired leaf (2020–2021, same key).
+  `chain-cross-server-chain.pem` ends in a cross-signed
+  root (`chain-cross-root-cert.pem`, root subject+key
+  issued by an unrelated test CA). CA keys are NOT
+  committed. Regenerate with
+  `generate-chain-certs.sh <output-dir>`.

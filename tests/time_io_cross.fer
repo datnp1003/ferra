@@ -1,0 +1,165 @@
+// Cross-target `std::time` + `std::io` fixture (gaps batch
+// part 2, v4.11): wall clock + monotonic, buffered file
+// writer/reader (truncate + append), fd APIs, stdin line /
+// bytes / read_all / buffered stdin. No `std::thread::sleep`
+// (still gated on macos-aarch64) and no `std::process`
+// (Linux only), so this builds for linux-x86_64,
+// windows-x86_64, macos-x86_64 and macos-aarch64. Takes its
+// scratch path from argv[1]. With stdin at EOF the expected
+// stdout is:
+//   fd-ok
+//   buf-out
+//   stdin-eof
+//   read-all 0
+//   buf-stdin 0
+//   ok
+// and the scratch file holds "hello\nworld\nagain\n".
+fn main() {
+    let args = std::env::args();
+    let path = args[1].clone();
+    // std::time: wall clock parts/millis/unix_now agree, and
+    // the monotonic clock never goes backwards.
+    let (secs, nanos) = std::time::unix_now_parts();
+    if secs <= 1700000000i64 || secs >= 4102444800i64 {
+        println!("bad secs {}", secs);
+        return;
+    }
+    if nanos < 0 || nanos > 999999999 {
+        println!("bad nanos {}", nanos);
+        return;
+    }
+    let millis = std::time::unix_now_millis();
+    let drift_ms = millis - secs * 1000i64;
+    if drift_ms < -2000i64 || drift_ms > 2000i64 {
+        println!("bad millis drift {}", drift_ms);
+        return;
+    }
+    let now_secs = std::time::unix_now();
+    if now_secs - secs < -2i64 || now_secs - secs > 2i64 {
+        println!("bad unix_now drift {}", now_secs - secs);
+        return;
+    }
+    let start = std::time::monotonic_nanos();
+    let later = std::time::monotonic_nanos();
+    if later < start {
+        println!("monotonic went backwards");
+        return;
+    }
+    if std::time::elapsed_nanos(start) < 0i64 {
+        println!("bad elapsed");
+        return;
+    }
+    if std::time::elapsed_millis(start) < 0i64 {
+        println!("bad elapsed_ms");
+        return;
+    }
+    // Buffered writer (truncate) + reader over the same path.
+    // The writer handle is still open when the reader opens
+    // (no drop-close), so this also pins the Windows share
+    // mode of `ferra_io_open`.
+    let mut w = match std::io::buf_writer_file(&path) {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    match w.write_line("hello") {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    match w.write("wor") {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    match w.write_line("ld") {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    match w.flush() {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    let mut r = match std::io::buf_reader_file(&path) {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    let l1 = match r.read_line() {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    assert_eq!(l1, "hello");
+    let l2 = match r.read_line() {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    assert_eq!(l2, "world");
+    let l3 = match r.read_line() {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    assert_eq!(l3, "");
+    // Buffered append, then re-read the whole file.
+    let mut wa = match std::io::buf_writer_append(&path) {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    match wa.write_line("again") {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    match wa.flush() {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    let mut r2 = match std::io::buf_reader_file(&path) {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    let bytes = match r2.read_bytes(18) {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    assert_eq!(bytes.len(), 18);
+    assert_eq!(bytes[17], 10);
+    // fd APIs: write to stdout, zero-length stdin read, and
+    // invalid-fd errors.
+    match std::io::write_fd(1, "fd-ok\n") {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    let empty = match std::io::read_fd(0, 0) {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    assert_eq!(empty.len(), 0);
+    match std::io::read_fd(9999, 4) {
+        Ok(_) => panic!("read_fd on a bogus fd succeeded"),
+        Err(_) => {},
+    }
+    match std::io::close_fd(9999) {
+        Ok(()) => panic!("close_fd on a bogus fd succeeded"),
+        Err(_) => {},
+    }
+    // Buffered stdout writer.
+    let mut wo = std::io::buf_writer_stdout();
+    match wo.write_line("buf-out") {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    match wo.flush() {
+        Ok(()) => {} Err(e) => panic!("{}", e),
+    }
+    // stdin: line, zero bytes, read_all, buffered reader. At
+    // EOF the line read is Err and the rest are empty.
+    match std::io::read_stdin_line() {
+        Ok(s) => println!("stdin:{}", s),
+        Err(_) => println!("stdin-eof"),
+    }
+    let zb = match std::io::read_stdin_bytes(0) {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    assert_eq!(zb.len(), 0);
+    let all = match std::io::read_all() {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    println!("read-all {}", all.len());
+    let mut rs = std::io::buf_reader_stdin();
+    let bl = match rs.read_line() {
+        Ok(v) => v,
+        Err(e) => panic!("{}", e),
+    };
+    println!("buf-stdin {}", bl.len());
+    println!("ok");
+}

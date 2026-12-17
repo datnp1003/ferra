@@ -1172,3 +1172,161 @@ fn tls_server_p521_answers_curl() {
         "p521",
     );
 }
+
+// ---- Long certificate chains (chain cap 10) ----
+
+/// Run one Ferra-server/Ferra-client pair where the server
+/// presents `chain_file` (a PEM bundle, leaf first) and the
+/// client trusts `ca_file`; returns (client stdout, server
+/// stdout). Used for the long-chain cases below, where the
+/// client may reject the chain (the server then fails
+/// reading the client Finished and exits).
+fn tls_chain_case(
+    server_bin: &Path,
+    client_bin: &Path,
+    certs: &Path,
+    port: u16,
+    chain_file: &str,
+    ca_file: &str,
+) -> (String, String) {
+    let mut server = spawn(
+        Command::new(server_bin)
+            .arg(port.to_string())
+            .arg(cert_path(certs, chain_file))
+            .arg(cert_path(certs, "chain-server-key.pem")),
+        "tls server (chain)",
+    );
+    wait_for_output(&mut server, "listening", "tls server (chain)");
+    let (cout, _cerr, ccode) = wait_child(
+        spawn(
+            Command::new(client_bin)
+                .arg(port.to_string())
+                .arg("localhost")
+                .arg(cert_path(certs, ca_file))
+                .arg("echo"),
+            "tls client (chain)",
+        ),
+        30,
+        "tls client (chain)",
+    );
+    let (sout, _serr, _scode) = wait_child(server, 10, "tls server (chain)");
+    assert_eq!(ccode, 0, "client stderr: {_cerr}");
+    (cout, sout)
+}
+
+#[test]
+fn tls_client_accepts_five_cert_chain() {
+    // Regression: the client used to reject presented
+    // chains longer than 3 certificates, which broke real
+    // cross-signed chains (example.com presents 4). The
+    // fixture presents 5: leaf <- CA1 <- CA2 <- CA3 <-
+    // root, with the root as trust anchor.
+    let dir = temp_dir("chain5");
+    let certs = copy_certs(&dir);
+    let server_bin = build_probe(&dir, "tests/tls_server.fer", "tls-server");
+    let client_bin = build_probe(&dir, "tests/tls_client.fer", "tls-client");
+    let (cout, sout) = tls_chain_case(
+        &server_bin,
+        &client_bin,
+        &certs,
+        18480,
+        "chain-server-chain.pem",
+        "chain-root-cert.pem",
+    );
+    assert!(cout.contains("tls connected"), "client stdout: {cout:?}");
+    assert!(
+        cout.contains("hello from ferra tls"),
+        "client stdout: {cout:?}"
+    );
+    assert!(sout.contains("tls accepted"), "server stdout: {sout:?}");
+
+    // Cross-signed root (the example.com shape): the
+    // presented root has the trust anchor's subject and
+    // key but was issued by an unrelated CA that is not
+    // trusted. Validation terminates at the presented
+    // root instead of demanding its issuer.
+    let (cout, sout) = tls_chain_case(
+        &server_bin,
+        &client_bin,
+        &certs,
+        18484,
+        "chain-cross-server-chain.pem",
+        "chain-root-cert.pem",
+    );
+    assert!(cout.contains("tls connected"), "client stdout: {cout:?}");
+    assert!(
+        cout.contains("hello from ferra tls"),
+        "client stdout: {cout:?}"
+    );
+    assert!(sout.contains("tls accepted"), "server stdout: {sout:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls_client_rejects_bad_long_chains() {
+    // Raising the cap must not weaken validation: an
+    // expired leaf, a chain that does not lead to the
+    // trusted root, and a chain over the cap (11 presented
+    // certificates) are all still rejected.
+    let dir = temp_dir("chain-bad");
+    let certs = copy_certs(&dir);
+    let server_bin = build_probe(&dir, "tests/tls_server.fer", "tls-server");
+    let client_bin = build_probe(&dir, "tests/tls_client.fer", "tls-client");
+
+    // Expired leaf (validity 2020-2021), otherwise the
+    // same 5-cert chain and trust anchor.
+    let (cout, _sout) = tls_chain_case(
+        &server_bin,
+        &client_bin,
+        &certs,
+        18481,
+        "chain-expired-server-chain.pem",
+        "chain-root-cert.pem",
+    );
+    assert!(
+        cout.contains("tls connect: certificate expired"),
+        "client stdout: {cout:?}"
+    );
+    assert!(!cout.contains("tls connected"), "client stdout: {cout:?}");
+
+    // Wrong root: the unrelated other CA does not anchor
+    // this chain.
+    let (cout, _sout) = tls_chain_case(
+        &server_bin,
+        &client_bin,
+        &certs,
+        18482,
+        "chain-server-chain.pem",
+        "chain-other-ca-cert.pem",
+    );
+    assert!(
+        cout.contains("tls connect: tls handshake failed"),
+        "client stdout: {cout:?}"
+    );
+    assert!(!cout.contains("tls connected"), "client stdout: {cout:?}");
+
+    // Oversized: 11 presented certificates (the 5-cert
+    // chain plus 6 repeats of CA1) exceed the cap of 10
+    // and are rejected before chain validation.
+    let chain = fs::read_to_string(certs.join("chain-server-chain.pem")).unwrap();
+    let ca1 = fs::read_to_string(certs.join("chain-ca1-cert.pem")).unwrap();
+    let mut oversized = chain;
+    for _ in 0..6 {
+        oversized.push_str(&ca1);
+    }
+    fs::write(certs.join("chain-oversized.pem"), oversized).unwrap();
+    let (cout, _sout) = tls_chain_case(
+        &server_bin,
+        &client_bin,
+        &certs,
+        18483,
+        "chain-oversized.pem",
+        "chain-root-cert.pem",
+    );
+    assert!(
+        cout.contains("tls connect: certificate chain too long"),
+        "client stdout: {cout:?}"
+    );
+    assert!(!cout.contains("tls connected"), "client stdout: {cout:?}");
+    let _ = fs::remove_dir_all(&dir);
+}

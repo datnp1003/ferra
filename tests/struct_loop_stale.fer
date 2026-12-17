@@ -1,0 +1,40 @@
+// Regression (v4.10): struct-literal scalar fields went stale
+// in a loop when the struct was passed `&mut` to a function
+// that wrote them — the v4.9 LICM pass hoisted the scalar
+// initialisations out of the loop even though the destination
+// slots are address-taken and the loop contains a barrier.
+// Found by FerBrowser Stage 2 (the @media query loop).
+// Must check, build and run; every iteration prints pos 0.
+struct Parser {
+    src: String,
+    pos: i32,
+    depth: i32,
+    rules: Vec<i32>,
+}
+
+fn advance(p: &mut Parser) {
+    p.pos = 22;
+    p.depth = 3;
+}
+
+fn main() {
+    let queries: Vec<String> = vec![
+        String::from("aaa"),
+        String::from("bbb"),
+        String::from("ccc"),
+    ];
+    let mut i = 0;
+    while i < queries.len() {
+        let inner = queries[i].clone();
+        let mut sub = Parser {
+            src: inner,
+            pos: 0,
+            depth: 0,
+            rules: Vec::new(),
+        };
+        println!("iter {} pos {} depth {}", i, sub.pos, sub.depth);
+        advance(&mut sub);
+        println!("after pos {}", sub.pos);
+        i += 1;
+    }
+}

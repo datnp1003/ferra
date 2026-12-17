@@ -1,0 +1,78 @@
+// Regression (v4.10.1): `&struct.string_field` passed as a
+// function argument miscompiled — the caller passed the address
+// of the field's stack slot, but a `&String`/`&str` value is the
+// String's heap pointer itself (length at ptr-8), so the callee
+// read the neighbouring slot as the length (garbage length,
+// OOM/segfault on clone/print). Hit by the git package and the
+// FerBot libraries; the workaround was clone-into-local.
+// Expected stdout is asserted in src/main.rs
+// (e2e_ref_string_field, direct + --emit-asm).
+struct User {
+    name: String,
+    age: i32,
+}
+
+struct Rev {
+    age: i32,
+    name: String,
+}
+
+struct Pair {
+    first: String,
+    second: String,
+}
+
+struct Outer {
+    inner: User,
+    tag: i32,
+}
+
+trait Shout {
+    fn shout(&self) -> i32;
+}
+
+impl Shout for String {
+    fn shout(&self) -> i32 {
+        return self.len() + 100;
+    }
+}
+
+fn show(s: &String) {
+    let c = s.clone();
+    println!("show {} {} {}", s.len(), s.is_empty(), c);
+}
+
+fn show_str(s: &str) {
+    println!("str {} {}", s.len(), s.starts_with("hel"));
+}
+
+fn show_mut(s: &mut String) {
+    println!("mut {}", s.len());
+}
+
+fn via_ref(u: &User) {
+    show(&u.name);
+    show_str(&u.name);
+}
+
+fn main() {
+    let u = User { name: String::from("hello"), age: 42 };
+    show(&u.name);
+    show_str(&u.name);
+    via_ref(&u);
+    println!("trait {}", u.name.shout());
+    let r = Rev { age: 7, name: String::from("world!") };
+    show(&r.name);
+    let p = Pair { first: String::from("aaa"), second: String::from("bbbbb") };
+    show(&p.first);
+    show(&p.second);
+    let o = Outer { inner: User { name: String::from("nested!"), age: 1 }, tag: 2 };
+    show(&o.inner.name);
+    let t = (String::from("tuple!"), 9);
+    show(&t.0);
+    let mut m = User { name: String::from("mutable"), age: 3 };
+    show_mut(&mut m.name);
+    let local = String::from("local!");
+    show(&local);
+    println!("ages {} {} {} {}", u.age, r.age, o.tag, t.1);
+}

@@ -1,0 +1,105 @@
+// ui_controls — checkbox, radio, slider, progress bar and
+// tabs fixture (v4.11). Probe package depends on packages/ui;
+// run by tests/ui_e2e.rs.
+
+fn main() {
+    let theme = ui::theme::theme_default();
+    let font = ui::font::font_default();
+    let mut ui = ui::widget::ui_new();
+
+    let check = ui::widget::ui_add_checkbox(&mut ui, 0 - 1, 20, 20, "Sound", true);
+    let r1 = ui::widget::ui_add_radio(&mut ui, 0 - 1, 20, 50, "Low", 1, true);
+    let r2 = ui::widget::ui_add_radio(&mut ui, 0 - 1, 20, 74, "High", 1, false);
+    let r3 = ui::widget::ui_add_radio(&mut ui, 0 - 1, 20, 98, "Other", 2, true);
+    // Track inner width 200: value = (x - 26) / 2.
+    let slider = ui::widget::ui_add_slider(&mut ui, 0 - 1, 20, 130, 212, 0, 100, 25);
+    let progress = ui::widget::ui_add_progress_bar(
+        &mut ui,
+        0 - 1,
+        20,
+        166,
+        212,
+        0,
+        200,
+        50,
+    );
+    let bar = ui::widget::ui_add_tab_bar(&mut ui, 0 - 1, 20, 200, 400);
+    let page1 = ui::widget::ui_add_container(&mut ui, 0 - 1, 20, 224, 400, 80);
+    ui::widget::ui_add_label(&mut ui, page1, 8, 8, "Page one");
+    let page2 = ui::widget::ui_add_container(&mut ui, 0 - 1, 20, 224, 400, 80);
+    ui::widget::ui_add_label(&mut ui, page2, 8, 8, "Page two");
+    ui::widget::ui_add_tab(&mut ui, bar, "One", page1);
+    let tab2 = ui::widget::ui_add_tab(&mut ui, bar, "Two", page2);
+
+    let mut fb = ui::fb::fb_new(640, 400);
+    ui::fb::fb_clear(&mut fb, theme.desktop_bg);
+    ui::widget::ui_draw(&ui, &mut fb, &font, &theme);
+    println!("controls hash {}", ui::fb::fb_hash(&fb));
+    println!(
+        "px check {} progress {} thumb {}",
+        ui::fb::fb_get(&fb, 27, 29) == theme.accent,
+        ui::fb::fb_get(&fb, 25, 174) == theme.accent,
+        ui::fb::fb_get(&fb, 76, 140) == theme.button_bg,
+    );
+    println!(
+        "tabs init {} {} {}",
+        ui::widget::ui_selected(&ui, bar),
+        ui::widget::ui_visible(&ui, page1),
+        ui::widget::ui_visible(&ui, page2),
+    );
+
+    // Checkbox toggles both ways.
+    ui::widget::ui_click(&mut ui, 27, 29);
+    println!("check off {}", ui::widget::ui_checked(&ui, check));
+    ui::widget::ui_click(&mut ui, 27, 29);
+    println!("check on {}", ui::widget::ui_checked(&ui, check));
+
+    // Radio group exclusivity; the other group is untouched.
+    let hit_r2 = ui::widget::ui_click(&mut ui, 27, 81);
+    println!(
+        "radio {} {} {} {}",
+        hit_r2 == r2,
+        ui::widget::ui_checked(&ui, r1),
+        ui::widget::ui_checked(&ui, r2),
+        ui::widget::ui_checked(&ui, r3),
+    );
+
+    // Slider click, drag, and clamping at both ends.
+    ui::widget::ui_click(&mut ui, 126, 140);
+    println!("slider click {}", ui::widget::ui_value(&ui, slider));
+    ui::widget::ui_drag(&mut ui, 226, 140);
+    println!("slider drag max {}", ui::widget::ui_value(&ui, slider));
+    ui::widget::ui_drag(&mut ui, 0, 140);
+    ui::widget::ui_release(&mut ui);
+    println!("slider drag min {}", ui::widget::ui_value(&ui, slider));
+    ui::widget::ui_set_value(&mut ui, slider, 150);
+    println!("slider set clamp {}", ui::widget::ui_value(&ui, slider));
+    ui::widget::ui_set_value(&mut ui, slider, 40);
+
+    // Progress value clamps to [min, max].
+    ui::widget::ui_set_value(&mut ui, progress, 300);
+    println!("progress clamp {}", ui::widget::ui_value(&ui, progress));
+    ui::widget::ui_set_value(&mut ui, progress, 100);
+
+    // Tab click switches the visible page; programmatic
+    // selection switches back.
+    let hit_tab = ui::widget::ui_click(&mut ui, 90, 212);
+    println!(
+        "tab click {} {} {} {}",
+        hit_tab == tab2,
+        ui::widget::ui_selected(&ui, bar),
+        ui::widget::ui_visible(&ui, page1),
+        ui::widget::ui_visible(&ui, page2),
+    );
+    ui::widget::ui_select_tab(&mut ui, bar, 0);
+    println!(
+        "tab select {} {} {}",
+        ui::widget::ui_selected(&ui, bar),
+        ui::widget::ui_visible(&ui, page1),
+        ui::widget::ui_visible(&ui, page2),
+    );
+
+    ui::fb::fb_clear(&mut fb, theme.desktop_bg);
+    ui::widget::ui_draw(&ui, &mut fb, &font, &theme);
+    println!("controls2 hash {}", ui::fb::fb_hash(&fb));
+}
