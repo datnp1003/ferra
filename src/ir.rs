@@ -5922,6 +5922,19 @@ impl FnLower {
                 }
                 if let Some(slot) = self.lookup_var(name) {
                     if ctx == UseCtx::Move {
+                        // `&[T]` is Copy in the language but a heap box
+                        // here, and the consumer frees the box it gets
+                        // (a callee drops its slice params). Hand it a
+                        // fresh box so this variable stays valid: passing
+                        // a slice param on, then using it again, was a
+                        // use-after-free (gzip inflate on multi-block streams).
+                        if matches!(slot.ty, IrTy::Slice(_)) {
+                            let (data, len, _) = self.slice_source(slot.temp, &slot.ty)?;
+                            let zero = self.const_val(0);
+                            let dest = self.fresh_temp();
+                            self.emit(IrInstr::SliceNew { dest, data, len, start: zero, end: len });
+                            return Ok((dest, slot.ty));
+                        }
                         self.mark_moved(name);
                     }
                     return Ok((slot.temp, slot.ty));
