@@ -355,6 +355,12 @@ struct Emitter {
     syms: HashMap<String, usize>,
     /// (function index, IR label) -> offset in `code`.
     labels: HashMap<(usize, LabelId), usize>,
+    /// Peephole: `(code position right after the store, register, temp)` of
+    /// the last `mov_reg_to_slot`; a reload of the same temp emitted at that
+    /// exact position is redundant. Cleared wherever a jump target may land.
+    last_store: Option<(usize, u8, Temp)>,
+    /// `FERRA_NO_PEEPHOLE=1`: disable the peepholes (A/B comparison).
+    no_peephole: bool,
     /// Runtime-helper-local label -> offset in `code`.
     locals: HashMap<&'static str, usize>,
     fixups: Vec<Fixup>,
@@ -387,6 +393,8 @@ impl Emitter {
             code: Vec::new(),
             syms: HashMap::new(),
             labels: HashMap::new(),
+            last_store: None,
+            no_peephole: std::env::var_os("FERRA_NO_PEEPHOLE").is_some(),
             locals: HashMap::new(),
             fixups: Vec::new(),
             rodata: Vec::new(),
@@ -447,11 +455,13 @@ impl Emitter {
 
     /// Mark the current position as a code symbol.
     fn sym(&mut self, name: &str) {
+        self.last_store = None;
         self.syms.insert(name.to_string(), self.code.len());
     }
 
     /// Mark the current position as a runtime-local label.
     fn local(&mut self, name: &'static str) {
+        self.last_store = None;
         self.locals.insert(name, self.code.len());
     }
 
@@ -857,9 +867,20 @@ impl Emitter {
 
     fn mov_reg_to_slot(&mut self, reg: u8, t: Temp) {
         self.mem_rbp(&[0x89], reg, Self::slot_disp(t));
+        self.last_store = Some((self.code.len(), reg, t));
     }
 
     fn mov_slot_to_reg(&mut self, t: Temp, reg: u8) {
+        // Peephole: `mov %r, slot; mov slot, %r2` -> drop the reload
+        // (or reg-reg move). `FERRA_NO_PEEPHOLE=1` disables, for A/B.
+        if let Some((pos, r, st)) = self.last_store {
+            if pos == self.code.len() && st == t && !self.no_peephole {
+                if r != reg {
+                    self.rr(&[0x89], r, reg); // mov %r, %reg
+                }
+                return;
+            }
+        }
         self.mem_rbp(&[0x8B], reg, Self::slot_disp(t));
     }
 
@@ -2639,8 +2660,55 @@ impl Emitter {
                 self.mov_reg_to_slot(RAX, t);
             }
         }
-        for ins in &f.instrs {
-            self.emit_instr(prog, idx, ins);
+        // Peephole: an integer comparison whose only reader is the
+        // conditional jump right after it becomes `cmp; jcc` (no
+        // setcc/movzx/store/reload/test). Use counts via `opt::uses`
+        // (AddrOf sources count as uses, so address-taken temps stay).
+        let mut nuses = vec![0u32; f.ntemps as usize + 1];
+        if !self.no_peephole {
+            let mut buf = Vec::new();
+            for ins in &f.instrs {
+                buf.clear();
+                crate::opt::uses(ins, &mut buf);
+                for t in &buf {
+                    if let Some(n) = nuses.get_mut(*t as usize) {
+                        *n += 1;
+                    }
+                }
+            }
+        }
+        let mut i = 0;
+        while i < f.instrs.len() {
+            if !self.no_peephole && i + 1 < f.instrs.len() {
+                if let (
+                    IrInstr::Bin { dest, op, lhs, rhs },
+                    IrInstr::JumpIf { cond, label } | IrInstr::JumpIfNot { cond, label },
+                ) = (&f.instrs[i], &f.instrs[i + 1])
+                {
+                    let jump_if = matches!(f.instrs[i + 1], IrInstr::JumpIf { .. });
+                    // jump when cond is true (jump_if) or false (!jump_if)
+                    let cc = match (op, jump_if) {
+                        (IrBinOp::Eq, true) | (IrBinOp::Ne, false) => Some(CC_JE),
+                        (IrBinOp::Ne, true) | (IrBinOp::Eq, false) => Some(CC_JNE),
+                        (IrBinOp::Lt, true) | (IrBinOp::Ge, false) => Some(CC_JL),
+                        (IrBinOp::Ge, true) | (IrBinOp::Lt, false) => Some(CC_JGE),
+                        (IrBinOp::Le, true) | (IrBinOp::Gt, false) => Some(CC_JLE),
+                        (IrBinOp::Gt, true) | (IrBinOp::Le, false) => Some(CC_JG),
+                        _ => None,
+                    };
+                    if let Some(cc) = cc {
+                        if cond == dest && nuses[*dest as usize] == 1 {
+                            self.mov_slot_to_reg(*lhs, RAX);
+                            self.mem_rbp(&[0x3B], RAX, Self::slot_disp(*rhs)); // cmp slot, %rax
+                            self.jcc_label(cc, idx, *label);
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            self.emit_instr(prog, idx, &f.instrs[i]);
+            i += 1;
         }
     }
 
@@ -3127,6 +3195,7 @@ impl Emitter {
                 self.jcc_label(CC_JE, f, *label);
             }
             IrInstr::Label(l) => {
+                self.last_store = None;
                 self.labels.insert((f, *l), self.code.len());
             }
             IrInstr::Return { src } => {
