@@ -7281,3 +7281,1017 @@ pub fn hybrid_x25519_mlkem768_client_decapsulate(
     append_bytes(&mut combined, &k_x);
     return Ok(combined);
 }
+
+
+// ---- Blake2b (RFC 7693) and Argon2id (RFC 9106) ----
+//
+// Blake2b is unkeyed here (keyed mode, tree hashing, and the
+// Blake2s/Blake2bp variants are not implemented), with an
+// output length of 1..64 bytes. Argon2id is version 0x13
+// (v=19) only; Argon2d and Argon2i are not implemented.
+// Lanes are filled sequentially: p > 1 gives the correct
+// Argon2 result, just without parallel speedup. The
+// algorithm follows RFC 9106 and reuses the structure of
+// the FerOS kernel's Argon2id (kernel/src/auth.fer),
+// adapted from raw pointers to Vec<u64> blocks.
+//
+// Parameter bounds (enforced by every entry point, so a
+// crafted PHC string cannot force unbounded work on
+// verify): m_kib 8..262144 (and at least 8 * p, so each
+// segment holds at least 2 blocks), t 1..10, p 1..16,
+// m_kib * t <= 524288, out_len 4..64, salt 4..1024 bytes,
+// password/secret/associated data at most 4096 bytes each.
+// There is no zeroisation guarantee: Ferra has no such API
+// and arena blocks are not reused, so intermediate copies
+// may remain in memory after the buffers here are cleared.
+
+pub const ARGON2ID_DEFAULT_M_KIB: i32 = 19456;
+pub const ARGON2ID_DEFAULT_T: i32 = 2;
+pub const ARGON2ID_DEFAULT_P: i32 = 1;
+pub const ARGON2ID_DEFAULT_OUT_LEN: i32 = 32;
+pub const ARGON2ID_SALT_LEN: i32 = 16;
+
+fn b2b_iv() -> Vec<u64> {
+    let mut iv: Vec<u64> = Vec::new();
+    iv.push(7640891576956012808u64);
+    iv.push(13503953896175478587u64);
+    iv.push(4354685564936845355u64);
+    iv.push(11912009170470909681u64);
+    iv.push(5840696475078001361u64);
+    iv.push(11170449401992604703u64);
+    iv.push(2270897969802886507u64);
+    iv.push(6620516959819538809u64);
+    return iv;
+}
+
+fn b2b_sigma(round: i32, i: i32) -> i32 {
+    let sigma: [i32; 160] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+        11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+        7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+        9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+        2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+        12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+        13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+        6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+        10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+    ];
+    return sigma[(round % 10) * 16 + i];
+}
+
+fn b2b_rotr(x: u64, n: i32) -> u64 {
+    return (x >> n) | (x << (64 - n));
+}
+
+fn b2b_load64(data: &[u8], off: i32) -> u64 {
+    let mut v: u64 = 0;
+    let mut i = 0;
+    while i < 8 {
+        v = v | ((data[off + i] as u64) << (i * 8));
+        i = i + 1;
+    }
+    return v;
+}
+
+fn b2b_g(v: &mut Vec<u64>, a: i32, b: i32, c: i32, d: i32, x: u64, y: u64) {
+    let mut va = v[a] + v[b] + x;
+    let mut vd = b2b_rotr(v[d] ^ va, 32);
+    let mut vc = v[c] + vd;
+    let mut vb = b2b_rotr(v[b] ^ vc, 24);
+    va = va + vb + y;
+    vd = b2b_rotr(vd ^ va, 16);
+    vc = vc + vd;
+    vb = b2b_rotr(vb ^ vc, 63);
+    v[a] = va;
+    v[b] = vb;
+    v[c] = vc;
+    v[d] = vd;
+}
+
+// Blake2b compression: block is 128 bytes at data[off..],
+// t = bytes compressed so far including this block.
+fn b2b_compress(h: &mut Vec<u64>, data: &[u8], off: i32, t: u64, last: bool) {
+    let iv = b2b_iv();
+    let mut v: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < 8 {
+        v.push(h[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 {
+        v.push(iv[i]);
+        i = i + 1;
+    }
+    v[12] = v[12] ^ t;
+    if last {
+        v[14] = v[14] ^ 18446744073709551615u64;
+    }
+    let mut round = 0;
+    while round < 12 {
+        let x0 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 0) * 8);
+        let y0 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 1) * 8);
+        b2b_g(&mut v, 0, 4, 8, 12, x0, y0);
+        let x1 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 2) * 8);
+        let y1 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 3) * 8);
+        b2b_g(&mut v, 1, 5, 9, 13, x1, y1);
+        let x2 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 4) * 8);
+        let y2 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 5) * 8);
+        b2b_g(&mut v, 2, 6, 10, 14, x2, y2);
+        let x3 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 6) * 8);
+        let y3 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 7) * 8);
+        b2b_g(&mut v, 3, 7, 11, 15, x3, y3);
+        let x0 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 8) * 8);
+        let y0 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 9) * 8);
+        b2b_g(&mut v, 0, 5, 10, 15, x0, y0);
+        let x1 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 10) * 8);
+        let y1 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 11) * 8);
+        b2b_g(&mut v, 1, 6, 11, 12, x1, y1);
+        let x2 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 12) * 8);
+        let y2 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 13) * 8);
+        b2b_g(&mut v, 2, 7, 8, 13, x2, y2);
+        let x3 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 14) * 8);
+        let y3 = b2b_load64(&data[0..data.len()], off + b2b_sigma(round, 15) * 8);
+        b2b_g(&mut v, 3, 4, 9, 14, x3, y3);
+        round = round + 1;
+    }
+    i = 0;
+    while i < 8 {
+        h[i] = h[i] ^ v[i] ^ v[i + 8];
+        i = i + 1;
+    }
+}
+
+// Blake2b (RFC 7693), unkeyed, out_len 1..64 bytes.
+pub fn blake2b(data: &[u8], out_len: i32) -> Result<Vec<u8>, String> {
+    if out_len < 1 || out_len > 64 {
+        return Err(String::from("invalid blake2b output length"));
+    }
+    let mut h = b2b_iv();
+    // Parameter block: digest length, key length 0, fanout 1,
+    // depth 1 (0x01010000).
+    h[0] = h[0] ^ (16842752u64 + out_len as u64);
+    let mut done = 0;
+    loop {
+        let remaining = data.len() - done;
+        if remaining > 128 {
+            b2b_compress(&mut h, &data[0..data.len()], done, (done + 128) as u64, false);
+            done = done + 128;
+        } else {
+            let mut blk: Vec<u8> = Vec::new();
+            let mut i = 0;
+            while i < 128 {
+                if i < remaining {
+                    blk.push(data[done + i]);
+                } else {
+                    blk.push(0);
+                }
+                i = i + 1;
+            }
+            b2b_compress(&mut h, &blk, 0, data.len() as u64, true);
+            break;
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < out_len {
+        out.push(((h[i / 8] >> ((i % 8) * 8)) & 255u64) as u8);
+        i = i + 1;
+    }
+    return Ok(out);
+}
+
+// Blake2b-512. Returns the 64-byte digest.
+pub fn blake2b_512(data: &[u8]) -> Vec<u8> {
+    match blake2b(data, 64) {
+        Ok(d) => d,
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn blake2b_512_hex(data: &[u8]) -> String {
+    return to_hex(&blake2b_512(data));
+}
+
+// Argon2 variable-length hash H' (RFC 9106 section 3.2.2).
+fn argon_hprime(input: &[u8], out_len: i32) -> Vec<u8> {
+    let mut stage: Vec<u8> = Vec::new();
+    stage.push((out_len & 255) as u8);
+    stage.push(((out_len >> 8) & 255) as u8);
+    stage.push(((out_len >> 16) & 255) as u8);
+    stage.push(((out_len >> 24) & 255) as u8);
+    append_bytes(&mut stage, input);
+    if out_len <= 64 {
+        match blake2b(&stage, out_len) {
+            Ok(d) => return d,
+            Err(_) => return Vec::new(),
+        }
+    }
+    let mut chain = blake2b_512(&stage);
+    let mut out: Vec<u8> = Vec::new();
+    append_bytes(&mut out, &slice_bytes(&chain, 0, 32));
+    let r = (out_len + 31) / 32 - 2;
+    let mut i = 1;
+    while i < r {
+        chain = blake2b_512(&chain);
+        append_bytes(&mut out, &slice_bytes(&chain, 0, 32));
+        i = i + 1;
+    }
+    let last_len = out_len - out.len();
+    let tail = match blake2b(&chain, last_len) {
+        Ok(d) => d,
+        Err(_) => Vec::new(),
+    };
+    append_bytes(&mut out, &tail);
+    return out;
+}
+
+// One BlaMka round on the 16 words at s[off..off+16], kept
+// in locals (the FerOS kernel measured a memory-based G
+// step as the dominant cost of the whole hash).
+fn blamka_round(s: &mut Vec<u64>, off: i32) {
+    let mut v0 = s[off];
+    let mut v1 = s[off + 1];
+    let mut v2 = s[off + 2];
+    let mut v3 = s[off + 3];
+    let mut v4 = s[off + 4];
+    let mut v5 = s[off + 5];
+    let mut v6 = s[off + 6];
+    let mut v7 = s[off + 7];
+    let mut v8 = s[off + 8];
+    let mut v9 = s[off + 9];
+    let mut v10 = s[off + 10];
+    let mut v11 = s[off + 11];
+    let mut v12 = s[off + 12];
+    let mut v13 = s[off + 13];
+    let mut v14 = s[off + 14];
+    let mut v15 = s[off + 15];
+    v0 = v0 + v4 + 2u64 * (v0 & 4294967295u64) * (v4 & 4294967295u64);
+    v12 = v12 ^ v0; v12 = (v12 >> 32) | (v12 << 32);
+    v8 = v8 + v12 + 2u64 * (v8 & 4294967295u64) * (v12 & 4294967295u64);
+    v4 = v4 ^ v8; v4 = (v4 >> 24) | (v4 << 40);
+    v0 = v0 + v4 + 2u64 * (v0 & 4294967295u64) * (v4 & 4294967295u64);
+    v12 = v12 ^ v0; v12 = (v12 >> 16) | (v12 << 48);
+    v8 = v8 + v12 + 2u64 * (v8 & 4294967295u64) * (v12 & 4294967295u64);
+    v4 = v4 ^ v8; v4 = (v4 >> 63) | (v4 << 1);
+    v1 = v1 + v5 + 2u64 * (v1 & 4294967295u64) * (v5 & 4294967295u64);
+    v13 = v13 ^ v1; v13 = (v13 >> 32) | (v13 << 32);
+    v9 = v9 + v13 + 2u64 * (v9 & 4294967295u64) * (v13 & 4294967295u64);
+    v5 = v5 ^ v9; v5 = (v5 >> 24) | (v5 << 40);
+    v1 = v1 + v5 + 2u64 * (v1 & 4294967295u64) * (v5 & 4294967295u64);
+    v13 = v13 ^ v1; v13 = (v13 >> 16) | (v13 << 48);
+    v9 = v9 + v13 + 2u64 * (v9 & 4294967295u64) * (v13 & 4294967295u64);
+    v5 = v5 ^ v9; v5 = (v5 >> 63) | (v5 << 1);
+    v2 = v2 + v6 + 2u64 * (v2 & 4294967295u64) * (v6 & 4294967295u64);
+    v14 = v14 ^ v2; v14 = (v14 >> 32) | (v14 << 32);
+    v10 = v10 + v14 + 2u64 * (v10 & 4294967295u64) * (v14 & 4294967295u64);
+    v6 = v6 ^ v10; v6 = (v6 >> 24) | (v6 << 40);
+    v2 = v2 + v6 + 2u64 * (v2 & 4294967295u64) * (v6 & 4294967295u64);
+    v14 = v14 ^ v2; v14 = (v14 >> 16) | (v14 << 48);
+    v10 = v10 + v14 + 2u64 * (v10 & 4294967295u64) * (v14 & 4294967295u64);
+    v6 = v6 ^ v10; v6 = (v6 >> 63) | (v6 << 1);
+    v3 = v3 + v7 + 2u64 * (v3 & 4294967295u64) * (v7 & 4294967295u64);
+    v15 = v15 ^ v3; v15 = (v15 >> 32) | (v15 << 32);
+    v11 = v11 + v15 + 2u64 * (v11 & 4294967295u64) * (v15 & 4294967295u64);
+    v7 = v7 ^ v11; v7 = (v7 >> 24) | (v7 << 40);
+    v3 = v3 + v7 + 2u64 * (v3 & 4294967295u64) * (v7 & 4294967295u64);
+    v15 = v15 ^ v3; v15 = (v15 >> 16) | (v15 << 48);
+    v11 = v11 + v15 + 2u64 * (v11 & 4294967295u64) * (v15 & 4294967295u64);
+    v7 = v7 ^ v11; v7 = (v7 >> 63) | (v7 << 1);
+    v0 = v0 + v5 + 2u64 * (v0 & 4294967295u64) * (v5 & 4294967295u64);
+    v15 = v15 ^ v0; v15 = (v15 >> 32) | (v15 << 32);
+    v10 = v10 + v15 + 2u64 * (v10 & 4294967295u64) * (v15 & 4294967295u64);
+    v5 = v5 ^ v10; v5 = (v5 >> 24) | (v5 << 40);
+    v0 = v0 + v5 + 2u64 * (v0 & 4294967295u64) * (v5 & 4294967295u64);
+    v15 = v15 ^ v0; v15 = (v15 >> 16) | (v15 << 48);
+    v10 = v10 + v15 + 2u64 * (v10 & 4294967295u64) * (v15 & 4294967295u64);
+    v5 = v5 ^ v10; v5 = (v5 >> 63) | (v5 << 1);
+    v1 = v1 + v6 + 2u64 * (v1 & 4294967295u64) * (v6 & 4294967295u64);
+    v12 = v12 ^ v1; v12 = (v12 >> 32) | (v12 << 32);
+    v11 = v11 + v12 + 2u64 * (v11 & 4294967295u64) * (v12 & 4294967295u64);
+    v6 = v6 ^ v11; v6 = (v6 >> 24) | (v6 << 40);
+    v1 = v1 + v6 + 2u64 * (v1 & 4294967295u64) * (v6 & 4294967295u64);
+    v12 = v12 ^ v1; v12 = (v12 >> 16) | (v12 << 48);
+    v11 = v11 + v12 + 2u64 * (v11 & 4294967295u64) * (v12 & 4294967295u64);
+    v6 = v6 ^ v11; v6 = (v6 >> 63) | (v6 << 1);
+    v2 = v2 + v7 + 2u64 * (v2 & 4294967295u64) * (v7 & 4294967295u64);
+    v13 = v13 ^ v2; v13 = (v13 >> 32) | (v13 << 32);
+    v8 = v8 + v13 + 2u64 * (v8 & 4294967295u64) * (v13 & 4294967295u64);
+    v7 = v7 ^ v8; v7 = (v7 >> 24) | (v7 << 40);
+    v2 = v2 + v7 + 2u64 * (v2 & 4294967295u64) * (v7 & 4294967295u64);
+    v13 = v13 ^ v2; v13 = (v13 >> 16) | (v13 << 48);
+    v8 = v8 + v13 + 2u64 * (v8 & 4294967295u64) * (v13 & 4294967295u64);
+    v7 = v7 ^ v8; v7 = (v7 >> 63) | (v7 << 1);
+    v3 = v3 + v4 + 2u64 * (v3 & 4294967295u64) * (v4 & 4294967295u64);
+    v14 = v14 ^ v3; v14 = (v14 >> 32) | (v14 << 32);
+    v9 = v9 + v14 + 2u64 * (v9 & 4294967295u64) * (v14 & 4294967295u64);
+    v4 = v4 ^ v9; v4 = (v4 >> 24) | (v4 << 40);
+    v3 = v3 + v4 + 2u64 * (v3 & 4294967295u64) * (v4 & 4294967295u64);
+    v14 = v14 ^ v3; v14 = (v14 >> 16) | (v14 << 48);
+    v9 = v9 + v14 + 2u64 * (v9 & 4294967295u64) * (v14 & 4294967295u64);
+    v4 = v4 ^ v9; v4 = (v4 >> 63) | (v4 << 1);
+    s[off] = v0;
+    s[off + 1] = v1;
+    s[off + 2] = v2;
+    s[off + 3] = v3;
+    s[off + 4] = v4;
+    s[off + 5] = v5;
+    s[off + 6] = v6;
+    s[off + 7] = v7;
+    s[off + 8] = v8;
+    s[off + 9] = v9;
+    s[off + 10] = v10;
+    s[off + 11] = v11;
+    s[off + 12] = v12;
+    s[off + 13] = v13;
+    s[off + 14] = v14;
+    s[off + 15] = v15;
+}
+
+// Compression G (RFC 9106 section 3.2.1): block indices
+// into mem (128 words per block);
+//   cur = P(prev xor ref) xor (prev xor ref)
+// plus xor with the old cur block on passes after the
+// first (with_old). r/z/col are reused scratch (128/128/16
+// words) so the fill loop allocates nothing per block.
+fn argon_fill_block(
+    mem: &mut Vec<u64>,
+    prev: i32,
+    refr: i32,
+    cur: i32,
+    with_old: bool,
+    r: &mut Vec<u64>,
+    z: &mut Vec<u64>,
+    col: &mut Vec<u64>,
+) {
+    let mut i = 0;
+    while i < 128 {
+        let w = mem[prev * 128 + i] ^ mem[refr * 128 + i];
+        r[i] = w;
+        z[i] = w;
+        i = i + 1;
+    }
+    // P: BlaMka round on each row of 16 words, then on each
+    // column (word pairs 2c, 2c+1 across the 8 rows).
+    let mut row = 0;
+    while row < 8 {
+        blamka_round(&mut *z, row * 16);
+        row = row + 1;
+    }
+    let mut c = 0;
+    while c < 8 {
+        let mut j = 0;
+        while j < 8 {
+            col[j * 2] = z[j * 16 + c * 2];
+            col[j * 2 + 1] = z[j * 16 + c * 2 + 1];
+            j = j + 1;
+        }
+        blamka_round(&mut *col, 0);
+        j = 0;
+        while j < 8 {
+            z[j * 16 + c * 2] = col[j * 2];
+            z[j * 16 + c * 2 + 1] = col[j * 2 + 1];
+            j = j + 1;
+        }
+        c = c + 1;
+    }
+    i = 0;
+    while i < 128 {
+        let mut w = z[i] ^ r[i];
+        if with_old {
+            w = w ^ mem[cur * 128 + i];
+        }
+        mem[cur * 128 + i] = w;
+        i = i + 1;
+    }
+}
+
+fn zeros_u64(n: i32) -> Vec<u64> {
+    let mut v: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        v.push(0u64);
+        i = i + 1;
+    }
+    return v;
+}
+
+// Argon2id parameters. Build with argon2id_params (which
+// validates the bounds above) or argon2id_default_params.
+pub struct Argon2Params {
+    m_kib: i32,
+    t: i32,
+    p: i32,
+    out_len: i32,
+}
+
+pub fn argon2id_params(
+    m_kib: i32,
+    t: i32,
+    p: i32,
+    out_len: i32,
+) -> Result<Argon2Params, String> {
+    if p < 1 || p > 16 {
+        return Err(String::from("invalid argon2id parallelism"));
+    }
+    if m_kib < 8 * p || m_kib > 262144 {
+        return Err(String::from("invalid argon2id memory size"));
+    }
+    if t < 1 || t > 10 || m_kib * t > 524288 {
+        return Err(String::from("invalid argon2id time cost"));
+    }
+    if out_len < 4 || out_len > 64 {
+        return Err(String::from("invalid argon2id output length"));
+    }
+    return Ok(Argon2Params {
+        m_kib: m_kib,
+        t: t,
+        p: p,
+        out_len: out_len,
+    });
+}
+
+// Default profile: m = 19 MiB, t = 2, p = 1, 32-byte tag
+// (the OWASP-recommended Argon2id floor). Callers on slow
+// hardware should measure and may lower m, raising t to
+// compensate; the PHC string records what was used.
+pub fn argon2id_default_params() -> Argon2Params {
+    return Argon2Params {
+        m_kib: ARGON2ID_DEFAULT_M_KIB,
+        t: ARGON2ID_DEFAULT_T,
+        p: ARGON2ID_DEFAULT_P,
+        out_len: ARGON2ID_DEFAULT_OUT_LEN,
+    };
+}
+
+pub fn argon2id_params_m_kib(params: &Argon2Params) -> i32 {
+    return params.m_kib;
+}
+
+pub fn argon2id_params_t(params: &Argon2Params) -> i32 {
+    return params.t;
+}
+
+pub fn argon2id_params_p(params: &Argon2Params) -> i32 {
+    return params.p;
+}
+
+pub fn argon2id_params_out_len(params: &Argon2Params) -> i32 {
+    return params.out_len;
+}
+
+fn argon_push_le32(out: &mut Vec<u8>, v: i32) {
+    out.push((v & 255) as u8);
+    out.push(((v >> 8) & 255) as u8);
+    out.push(((v >> 16) & 255) as u8);
+    out.push(((v >> 24) & 255) as u8);
+}
+
+// Argon2id key derivation with the optional secret key and
+// associated data inputs (RFC 9106 section 3.2). Most
+// callers want argon2id_derive, which passes both empty.
+pub fn argon2id_derive_ex(
+    password: &[u8],
+    salt: &[u8],
+    secret: &[u8],
+    ad: &[u8],
+    params: &Argon2Params,
+) -> Result<Vec<u8>, String> {
+    // Re-validate: params could only be built through the
+    // constructors above, but keep the bounds in one place.
+    let checked = argon2id_params(
+        params.m_kib,
+        params.t,
+        params.p,
+        params.out_len,
+    )?;
+    let m_kib = checked.m_kib;
+    let t = checked.t;
+    let p = checked.p;
+    let out_len = checked.out_len;
+    if password.len() > 4096 || secret.len() > 4096 || ad.len() > 4096 {
+        return Err(String::from("argon2id input too long"));
+    }
+    if salt.len() < 4 || salt.len() > 1024 {
+        return Err(String::from("invalid argon2id salt length"));
+    }
+    let seg_len = m_kib / (p * 4);
+    let lane_len = seg_len * 4;
+    let total_blocks = lane_len * p;
+    // H0 = Blake2b-512 of the parameter/input encoding
+    // (RFC 9106 section 3.2.1 step 1). The requested m_kib
+    // is encoded, not the rounded-down block count.
+    let mut stage: Vec<u8> = Vec::new();
+    argon_push_le32(&mut stage, p);
+    argon_push_le32(&mut stage, out_len);
+    argon_push_le32(&mut stage, m_kib);
+    argon_push_le32(&mut stage, t);
+    argon_push_le32(&mut stage, 19);
+    argon_push_le32(&mut stage, 2);
+    argon_push_le32(&mut stage, password.len());
+    append_bytes(&mut stage, password);
+    argon_push_le32(&mut stage, salt.len());
+    append_bytes(&mut stage, salt);
+    argon_push_le32(&mut stage, secret.len());
+    append_bytes(&mut stage, secret);
+    argon_push_le32(&mut stage, ad.len());
+    append_bytes(&mut stage, ad);
+    let h0 = blake2b_512(&stage);
+
+    let mut mem = zeros_u64(total_blocks * 128);
+    let mut r = zeros_u64(128);
+    let mut z = zeros_u64(128);
+    let mut col = zeros_u64(16);
+    // First two blocks of each lane:
+    // H'(H0 || LE32(i) || LE32(lane), 1024).
+    let mut lane = 0;
+    while lane < p {
+        let mut i = 0;
+        while i < 2 {
+            let mut inp = slice_bytes(&h0, 0, 64);
+            argon_push_le32(&mut inp, i);
+            argon_push_le32(&mut inp, lane);
+            let block_bytes = argon_hprime(&inp, 1024);
+            let base = (lane * lane_len + i) * 128;
+            let mut w = 0;
+            while w < 128 {
+                mem[base + w] = b2b_load64(&block_bytes, w * 8);
+                w = w + 1;
+            }
+            i = i + 1;
+        }
+        lane = lane + 1;
+    }
+    // Address blocks for data-independent addressing live in
+    // their own 4-block scratch: zero, input, tmp, address.
+    let mut addr_mem = zeros_u64(4 * 128);
+    let mut pass_i = 0;
+    while pass_i < t {
+        let mut slice = 0;
+        while slice < 4 {
+            lane = 0;
+            while lane < p {
+                // Argon2id: data-independent addressing for
+                // the first half of the first pass.
+                let data_indep = pass_i == 0 && slice < 2;
+                let mut i = 0;
+                if pass_i == 0 && slice == 0 {
+                    i = 2;
+                }
+                while i < seg_len {
+                    let cur_i = slice * seg_len + i;
+                    let prev_i = if cur_i % lane_len == 0 {
+                        lane_len - 1
+                    } else {
+                        cur_i - 1
+                    };
+                    let mut pseudo: u64 = 0;
+                    if data_indep {
+                        // Slice 0 of pass 0 starts at i = 2
+                        // (the first two blocks are seeded), so
+                        // its first address block (counter 1)
+                        // must be generated explicitly; waiting
+                        // for i % 128 == 0 would use a zero
+                        // block for i = 2..127. The FerOS kernel
+                        // code this was adapted from has that
+                        // bug; the RFC vector (segment length 2)
+                        // does not exercise it.
+                        if i % 128 == 0 || i == 2 && slice == 0 {
+                            let mut w = 0;
+                            while w < 128 {
+                                addr_mem[128 + w] = 0u64;
+                                w = w + 1;
+                            }
+                            addr_mem[128] = pass_i as u64;
+                            addr_mem[129] = lane as u64;
+                            addr_mem[130] = slice as u64;
+                            addr_mem[131] = total_blocks as u64;
+                            addr_mem[132] = t as u64;
+                            addr_mem[133] = 2u64;
+                            addr_mem[134] = (i / 128 + 1) as u64;
+                            argon_fill_block(
+                                &mut addr_mem, 0, 1, 2, false,
+                                &mut r, &mut z, &mut col,
+                            );
+                            argon_fill_block(
+                                &mut addr_mem, 0, 2, 3, false,
+                                &mut r, &mut z, &mut col,
+                            );
+                        }
+                        pseudo = addr_mem[3 * 128 + (i % 128)];
+                    } else {
+                        pseudo = mem[(lane * lane_len + prev_i) * 128];
+                    }
+                    let mut ref_lane = ((pseudo >> 32) % (p as u64)) as i32;
+                    if pass_i == 0 && slice == 0 {
+                        ref_lane = lane;
+                    }
+                    let same_lane = ref_lane == lane;
+                    let mut ref_area = 0;
+                    if pass_i == 0 {
+                        if slice == 0 {
+                            ref_area = i - 1;
+                        } else if same_lane {
+                            ref_area = slice * seg_len + i - 1;
+                        } else {
+                            ref_area = slice * seg_len
+                                + if i == 0 { 0 } else { 1 } - 1;
+                        }
+                    } else if same_lane {
+                        ref_area = lane_len - seg_len + i - 1;
+                    } else {
+                        ref_area = lane_len - seg_len
+                            + if i == 0 { 0 } else { 1 } - 1;
+                    }
+                    let x = pseudo & 4294967295u64;
+                    let rel = ((x * x) >> 32) as i64;
+                    let rel2 = ref_area - 1
+                        - (((ref_area as i64) * rel) >> 32) as i32;
+                    let mut start_pos = 0;
+                    if pass_i != 0 && slice != 3 {
+                        start_pos = (slice + 1) * seg_len;
+                    }
+                    let abs_pos = (start_pos + rel2) % lane_len;
+                    argon_fill_block(
+                        &mut mem,
+                        lane * lane_len + prev_i,
+                        ref_lane * lane_len + abs_pos,
+                        lane * lane_len + cur_i,
+                        pass_i != 0,
+                        &mut r, &mut z, &mut col,
+                    );
+                    i = i + 1;
+                }
+                lane = lane + 1;
+            }
+            slice = slice + 1;
+        }
+        pass_i = pass_i + 1;
+    }
+    // Final block: xor of the last block of each lane, then
+    // H' to the tag length.
+    let mut final_bytes: Vec<u8> = Vec::new();
+    let mut w = 0;
+    while w < 128 {
+        let mut word = mem[(lane_len - 1) * 128 + w];
+        lane = 1;
+        while lane < p {
+            word = word ^ mem[(lane * lane_len + lane_len - 1) * 128 + w];
+            lane = lane + 1;
+        }
+        let mut b = 0;
+        while b < 8 {
+            final_bytes.push(((word >> (b * 8)) & 255u64) as u8);
+            b = b + 1;
+        }
+        w = w + 1;
+    }
+    let out = argon_hprime(&final_bytes, out_len);
+    // Best-effort clearing of the working buffers (see the
+    // zeroisation note at the top of this section).
+    let mut i = 0;
+    while i < mem.len() {
+        mem[i] = 0u64;
+        i = i + 1;
+    }
+    i = 0;
+    while i < addr_mem.len() {
+        addr_mem[i] = 0u64;
+        i = i + 1;
+    }
+    return Ok(out);
+}
+
+// Argon2id key derivation (no secret key, no associated
+// data). For password storage prefer the PHC helpers
+// below, which generate the salt and record the parameters.
+pub fn argon2id_derive(
+    password: &[u8],
+    salt: &[u8],
+    params: &Argon2Params,
+) -> Result<Vec<u8>, String> {
+    let empty: Vec<u8> = Vec::new();
+    return argon2id_derive_ex(password, salt, &empty, &empty, params);
+}
+
+// ---- PHC string format ----
+// $argon2id$v=19$m=<KiB>,t=<passes>,p=<lanes>$<salt>$<tag>
+// with standard-alphabet base64, no padding. Parsing is
+// strict: parameter order, canonical base64, and the
+// parameter bounds above are all enforced; the version
+// field may be omitted (PHC default) but, when present,
+// must be v=19.
+
+fn argon_b64_nopad(bytes: &[u8]) -> String {
+    let encoded = base64_encode(bytes);
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < encoded.len() {
+        if encoded[i] != '=' {
+            out.push(encoded[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn argon_b64_decode_nopad(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() == 0 || s.len() % 4 == 1 {
+        return Err(String::from("invalid argon2id phc encoding"));
+    }
+    let mut padded = String::from(s);
+    while padded.len() % 4 != 0 {
+        padded.push('=');
+    }
+    let decoded = base64_decode(&padded)?;
+    // Canonical form only: re-encoding must reproduce the
+    // input exactly (rejects padding and stray trailing
+    // bits that base64_decode would otherwise accept).
+    if argon_b64_nopad(&decoded) != s {
+        return Err(String::from("invalid argon2id phc encoding"));
+    }
+    return Ok(decoded);
+}
+
+fn argon_substr(s: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        out.push(s[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Strict unsigned decimal; -1 on any malformed input.
+fn argon_parse_u32(s: &str) -> i32 {
+    if s.len() == 0 || s.len() > 9 {
+        return -1;
+    }
+    let mut n = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c < '0' || c > '9' {
+            return -1;
+        }
+        n = n * 10 + (c - '0') as i32;
+        i = i + 1;
+    }
+    return n;
+}
+
+// Hash a password with a fresh random 16-byte salt and the
+// given parameters; returns the PHC string to store.
+pub fn argon2id_hash_password_with_params(
+    password: &[u8],
+    params: &Argon2Params,
+) -> Result<String, String> {
+    let salt = random_bytes(ARGON2ID_SALT_LEN)?;
+    let tag = argon2id_derive(password, &salt, params)?;
+    return Ok(format!(
+        "$argon2id$v=19$m={},t={},p={}${}${}",
+        params.m_kib,
+        params.t,
+        params.p,
+        argon_b64_nopad(&salt),
+        argon_b64_nopad(&tag)
+    ));
+}
+
+// Hash a password with the default parameters
+// (m = 19 MiB, t = 2, p = 1, 32-byte tag, 16-byte salt).
+pub fn argon2id_hash_password(
+    password: &[u8],
+) -> Result<String, String> {
+    let params = argon2id_default_params();
+    return argon2id_hash_password_with_params(password, &params);
+}
+
+// Verify a password against a stored PHC string. Ok(true)
+// on match, Ok(false) on mismatch (compared in constant
+// time), Err on a malformed string or out-of-bounds
+// parameters.
+pub fn argon2id_verify_password(
+    password: &[u8],
+    phc: &str,
+) -> Result<bool, String> {
+    let parts = phc.split("$");
+    let mut idx = 0;
+    if parts.len() == 6 {
+        if parts[2] != "v=19" {
+            return Err(String::from("unsupported argon2id version"));
+        }
+        idx = 3;
+    } else if parts.len() == 5 {
+        idx = 2;
+    } else {
+        return Err(String::from("invalid argon2id phc string"));
+    }
+    if parts[0].len() != 0 || parts[1] != "argon2id" {
+        return Err(String::from("invalid argon2id phc string"));
+    }
+    let fields = parts[idx].split(",");
+    if fields.len() != 3
+        || !fields[0].starts_with("m=")
+        || !fields[1].starts_with("t=")
+        || !fields[2].starts_with("p=")
+    {
+        return Err(String::from("invalid argon2id phc parameters"));
+    }
+    let m_kib = argon_parse_u32(&argon_substr(&fields[0], 2, fields[0].len()));
+    let t = argon_parse_u32(&argon_substr(&fields[1], 2, fields[1].len()));
+    let p = argon_parse_u32(&argon_substr(&fields[2], 2, fields[2].len()));
+    if m_kib < 0 || t < 0 || p < 0 {
+        return Err(String::from("invalid argon2id phc parameters"));
+    }
+    let salt = argon_b64_decode_nopad(&parts[idx + 1])?;
+    let tag = argon_b64_decode_nopad(&parts[idx + 2])?;
+    let params = argon2id_params(m_kib, t, p, tag.len())?;
+    let derived = argon2id_derive(password, &salt, &params)?;
+    return Ok(ct_equal(&derived, &tag));
+}
+
+// ---- Argon2id / Blake2b tests ----
+
+fn argon_test_bytes(value: u8, n: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        out.push(value);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn argon_test_str(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        out.push(s[i] as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+#[test]
+fn blake2b_known_vectors() {
+    let abc = argon_test_str("abc");
+    let empty = argon_test_str("");
+    // RFC 7693 Appendix A / standard vectors.
+    assert_eq!(
+        blake2b_512_hex(&abc),
+        "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+    );
+    assert_eq!(
+        blake2b_512_hex(&empty),
+        "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
+    );
+    // Variable output length changes the digest (parameter
+    // block), it is not a truncation of Blake2b-512.
+    let d32 = match blake2b(&abc, 32) {
+        Ok(d) => d,
+        Err(e) => panic!("blake2b-256 failed: {}", e),
+    };
+    assert_eq!(
+        to_hex(&d32),
+        "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
+    );
+    match blake2b(&abc, 0) {
+        Ok(_) => panic!("blake2b out_len 0 must fail"),
+        Err(_) => {},
+    }
+    match blake2b(&abc, 65) {
+        Ok(_) => panic!("blake2b out_len 65 must fail"),
+        Err(_) => {},
+    }
+}
+
+#[test]
+fn argon2id_rfc9106_vector() {
+    // RFC 9106 section 5.3: password 32x01, salt 16x02,
+    // secret 8x03, AD 12x04, m = 32 KiB, t = 3, p = 4,
+    // tag 32 bytes.
+    let params = match argon2id_params(32, 3, 4, 32) {
+        Ok(p) => p,
+        Err(e) => panic!("params: {}", e),
+    };
+    let tag = match argon2id_derive_ex(
+        &argon_test_bytes(1, 32),
+        &argon_test_bytes(2, 16),
+        &argon_test_bytes(3, 8),
+        &argon_test_bytes(4, 12),
+        &params,
+    ) {
+        Ok(d) => d,
+        Err(e) => panic!("derive: {}", e),
+    };
+    assert_eq!(
+        to_hex(&tag),
+        "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+    );
+}
+
+#[test]
+fn argon2id_reference_vector_segment_fill() {
+    // Cross-checked against the reference libargon2
+    // (argon2id_hash_raw): password "hunter2", salt
+    // "0123456789abcdef", m = 64 KiB, t = 3, p = 2, tag 32.
+    // Segment length 8 exercises slice-0 data-independent
+    // addressing past the two seeded blocks, which the
+    // RFC 9106 vector (segment length 2) does not.
+    let params = match argon2id_params(64, 3, 2, 32) {
+        Ok(p) => p,
+        Err(e) => panic!("params: {}", e),
+    };
+    let pw = argon_test_str("hunter2");
+    let salt = argon_test_str("0123456789abcdef");
+    let tag = match argon2id_derive(&pw, &salt, &params) {
+        Ok(d) => d,
+        Err(e) => panic!("derive: {}", e),
+    };
+    assert_eq!(
+        to_hex(&tag),
+        "5b78e874440be8f198ce76a3f457a231d6dcc0b6931dae57fb86d2c57e39d123"
+    );
+}
+
+#[test]
+fn argon2id_phc_round_trip() {
+    // Small parameters keep the test fast; the format and
+    // verify path are identical at production sizes.
+    let params = match argon2id_params(64, 2, 2, 32) {
+        Ok(p) => p,
+        Err(e) => panic!("params: {}", e),
+    };
+    let pw = argon_test_str("correct horse");
+    let wrong = argon_test_str("wrong horse");
+    let phc = match argon2id_hash_password_with_params(&pw, &params) {
+        Ok(s) => s,
+        Err(e) => panic!("hash: {}", e),
+    };
+    assert!(phc.starts_with("$argon2id$v=19$m=64,t=2,p=2$"));
+    match argon2id_verify_password(&pw, &phc) {
+        Ok(ok) => assert!(ok),
+        Err(e) => panic!("verify: {}", e),
+    }
+    match argon2id_verify_password(&wrong, &phc) {
+        Ok(ok) => assert!(!ok),
+        Err(e) => panic!("verify wrong: {}", e),
+    }
+    // A fresh hash of the same password uses a fresh salt.
+    let phc2 = match argon2id_hash_password_with_params(&pw, &params) {
+        Ok(s) => s,
+        Err(e) => panic!("hash2: {}", e),
+    };
+    assert!(phc != phc2);
+}
+
+#[test]
+fn argon2id_rejects_bad_params_and_phc() {
+    match argon2id_params(4, 2, 1, 32) {
+        Ok(_) => panic!("m below 8*p must fail"),
+        Err(_) => {},
+    }
+    match argon2id_params(262145, 1, 1, 32) {
+        Ok(_) => panic!("m above cap must fail"),
+        Err(_) => {},
+    }
+    match argon2id_params(64, 0, 1, 32) {
+        Ok(_) => panic!("t=0 must fail"),
+        Err(_) => {},
+    }
+    match argon2id_params(64, 2, 1, 3) {
+        Ok(_) => panic!("out_len below 4 must fail"),
+        Err(_) => {},
+    }
+    match argon2id_verify_password(&argon_test_str("pw"), "not a phc string") {
+        Ok(_) => panic!("malformed phc must fail"),
+        Err(_) => {},
+    }
+    match argon2id_verify_password(
+        &argon_test_str("pw"),
+        "$argon2id$v=16$m=64,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaA",
+    ) {
+        Ok(_) => panic!("v=16 must fail"),
+        Err(_) => {},
+    }
+    // Out-of-bounds stored parameters are rejected before
+    // any derivation work happens.
+    match argon2id_verify_password(
+        &argon_test_str("pw"),
+        "$argon2id$v=19$m=999999999,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaA",
+    ) {
+        Ok(_) => panic!("oversized m must fail"),
+        Err(_) => {},
+    }
+    // Padded base64 is not PHC form.
+    match argon2id_verify_password(
+        &argon_test_str("pw"),
+        "$argon2id$v=19$m=64,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA==$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaA",
+    ) {
+        Ok(_) => panic!("padded base64 must fail"),
+        Err(_) => {},
+    }
+}

@@ -1,0 +1,38 @@
+// Demo: SHA-256 of the empty string, Blake2b-512 of "abc",
+// and an Argon2id password hash (default parameters:
+// m = 19 MiB, t = 2, p = 1) with verification.
+
+fn bytes_of(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        out.push(s[i] as u8);
+        i += 1;
+    }
+    return out;
+}
+
+fn main() {
+    let data: Vec<u8> = Vec::new();
+    println!("sha256(\"\") = {}", crypto::sha256_hex(&data));
+    let abc = bytes_of("abc");
+    println!("blake2b-512(\"abc\") = {}", crypto::blake2b_512_hex(&abc));
+    let password = bytes_of("correct horse battery staple");
+    let phc = match crypto::argon2id_hash_password(&password) {
+        Ok(s) => s,
+        Err(e) => {
+            println!("argon2id hash failed: {}", e);
+            return;
+        },
+    };
+    println!("argon2id phc = {}", phc);
+    match crypto::argon2id_verify_password(&password, &phc) {
+        Ok(ok) => println!("verify correct password: {}", ok),
+        Err(e) => println!("verify failed: {}", e),
+    }
+    let wrong = bytes_of("wrong horse");
+    match crypto::argon2id_verify_password(&wrong, &phc) {
+        Ok(ok) => println!("verify wrong password: {}", ok),
+        Err(e) => println!("verify failed: {}", e),
+    }
+}
