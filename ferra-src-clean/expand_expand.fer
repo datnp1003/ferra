@@ -163,7 +163,7 @@ fn expand_uses_io_prelude(nd: &Vec<i32>, ss: &Vec<String>) -> bool {
 // methods): never rewritten, even when a method of the same
 // name exists.
 fn expand_is_builtin_method(name: &str) -> bool {
-    if name == "len" || name == "push" || name == "push_str" || name == "is_empty" || name == "starts_with" || name == "ends_with" || name == "contains" || name == "find" || name == "trim" || name == "trim_start" || name == "trim_end" || name == "split" || name == "to_string" || name == "values" || name == "sort" || name == "map" || name == "filter" || name == "fold" || name == "read_line" || name == "read_bytes" || name == "write_line" || name == "flush" {
+    if name == "len" || name == "push" || name == "push_str" || name == "is_empty" || name == "starts_with" || name == "ends_with" || name == "contains" || name == "find" || name == "trim" || name == "trim_start" || name == "trim_end" || name == "split" || name == "to_string" || name == "values" || name == "entries" || name == "sort" || name == "map" || name == "filter" || name == "fold" || name == "collect" || name == "read_line" || name == "read_bytes" || name == "write_line" || name == "flush" || name == "pop" || name == "swap_remove" || name == "truncate" || name == "clear" || name == "reserve" || name == "capacity" || name == "push_byte" || name == "sort_by" {
         return true;
     }
     return false;
@@ -326,6 +326,30 @@ pub fn expand_type_to_string(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty:
         s.push_str(")");
         return s;
     }
+    // v4.11: `fn(P...) -> R` (`-> ()` omitted).
+    if kind == AST_TYPE_FN {
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut s = String::from("fn(");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let arg = ch[lst + j];
+            let tmp9 = expand_type_to_string(nd, ch, ss, arg);
+            s.push_str(&tmp9);
+            j += 1;
+        }
+        s.push_str(")");
+        let ret = ast_a(nd, ty);
+        if ast_kind(nd, ret) != AST_TYPE_UNIT {
+            s.push_str(" -> ");
+            let ret_s = expand_type_to_string(nd, ch, ss, ret);
+            s.push_str(&ret_s);
+        }
+        return s;
+    }
     return format!("?type{}", kind);
 }
 
@@ -391,6 +415,25 @@ pub fn expand_type_mangle(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: i3
             s.push_str(&tmp3);
             j += 1;
         }
+        return s;
+    }
+    // v4.11: `fn_<params>_to_<ret>`.
+    if kind == AST_TYPE_FN {
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut s = String::from("fn");
+        let mut j = 0;
+        while j < llen {
+            let arg = ch[lst + j];
+            s.push_str("_");
+            let tmp9 = expand_type_mangle(nd, ch, ss, arg);
+            s.push_str(&tmp9);
+            j += 1;
+        }
+        s.push_str("_to_");
+        let ret = ast_a(nd, ty);
+        let ret_s = expand_type_mangle(nd, ch, ss, ret);
+        s.push_str(&ret_s);
         return s;
     }
     return format!("type{}", kind);
@@ -497,6 +540,30 @@ pub fn expand_type_eq(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, a: i32, b:
         let nb = format!("{}", ss[tb]);
         return na == nb;
     }
+    // v4.11: `fn(P...) -> R` compares params and return.
+    if ka == AST_TYPE_FN {
+        let la = ast_lst(nd, a);
+        let mut lla = ast_llen(nd, a);
+        if lla < 0 {
+            lla = 0;
+        }
+        let lb = ast_lst(nd, b);
+        let mut llb = ast_llen(nd, b);
+        if llb < 0 {
+            llb = 0;
+        }
+        if lla != llb {
+            return false;
+        }
+        let mut j = 0;
+        while j < lla {
+            if !expand_type_eq(nd, ch, ss, ch[la + j], ch[lb + j]) {
+                return false;
+            }
+            j += 1;
+        }
+        return expand_type_eq(nd, ch, ss, ast_a(nd, a), ast_a(nd, b));
+    }
     return false;
 }
 
@@ -525,7 +592,7 @@ pub fn expand_self_kind(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, target: 
 // would be silently shadowed (builtins resolve first), so
 // expansion rejects it.
 pub fn expand_is_builtin_method_name(name: &str) -> bool {
-    return name == "len" || name == "push" || name == "push_str" || name == "is_empty" || name == "starts_with" || name == "ends_with" || name == "contains" || name == "find" || name == "trim" || name == "trim_start" || name == "trim_end" || name == "split" || name == "to_lowercase" || name == "to_uppercase" || name == "to_ascii_lowercase" || name == "to_ascii_uppercase" || name == "clone" || name == "lines" || name == "keys" || name == "to_string" || name == "insert" || name == "get" || name == "remove" || name == "values" || name == "sort" || name == "sqrt" || name == "pow" || name == "exp" || name == "log" || name == "sin" || name == "cos" || name == "tan" || name == "floor" || name == "ceil" || name == "round" || name == "abs" || name == "map" || name == "filter" || name == "fold" || name == "read_line" || name == "read_bytes" || name == "write_line" || name == "flush";
+    return name == "len" || name == "push" || name == "push_str" || name == "is_empty" || name == "starts_with" || name == "ends_with" || name == "contains" || name == "find" || name == "trim" || name == "trim_start" || name == "trim_end" || name == "split" || name == "to_lowercase" || name == "to_uppercase" || name == "to_ascii_lowercase" || name == "to_ascii_uppercase" || name == "clone" || name == "lines" || name == "keys" || name == "to_string" || name == "insert" || name == "get" || name == "remove" || name == "values" || name == "entries" || name == "sort" || name == "sqrt" || name == "pow" || name == "exp" || name == "log" || name == "sin" || name == "cos" || name == "tan" || name == "floor" || name == "ceil" || name == "round" || name == "abs" || name == "map" || name == "filter" || name == "fold" || name == "collect" || name == "read_line" || name == "read_bytes" || name == "write_line" || name == "flush" || name == "pop" || name == "swap_remove" || name == "truncate" || name == "clear" || name == "reserve" || name == "capacity" || name == "push_byte" || name == "sort_by";
 }
 
 // The internal free-function name for a trait method: the
@@ -609,6 +676,25 @@ pub fn expand_type_mangle_erased(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>,
             s.push_str(&tmp3);
             j += 1;
         }
+        return s;
+    }
+    // v4.11: `fn_<params>_to_<ret>` (erased components).
+    if kind == AST_TYPE_FN {
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut s = String::from("fn");
+        let mut j = 0;
+        while j < llen {
+            let arg = ch[lst + j];
+            s.push_str("_");
+            let tmp9 = expand_type_mangle_erased(nd, ch, ss, arg);
+            s.push_str(&tmp9);
+            j += 1;
+        }
+        s.push_str("_to_");
+        let ret = ast_a(nd, ty);
+        let ret_s = expand_type_mangle_erased(nd, ch, ss, ret);
+        s.push_str(&ret_s);
         return s;
     }
     return format!("type{}", kind);
@@ -770,6 +856,34 @@ pub fn expand_type_eq_self(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, a: i3
         let nb = format!("{}", ss[tb]);
         return na == nb;
     }
+    // v4.11: `fn(P...) -> R` with `Self` substituted.
+    if ka == AST_TYPE_FN {
+        let la = ast_lst(nd, a);
+        let mut lla = ast_llen(nd, a);
+        if lla < 0 {
+            lla = 0;
+        }
+        let lb = ast_lst(nd, b);
+        let mut llb = ast_llen(nd, b);
+        if llb < 0 {
+            llb = 0;
+        }
+        if lla != llb {
+            return false;
+        }
+        let mut j = 0;
+        while j < lla {
+            let ea = ch[la + j];
+            let eb = ch[lb + j];
+            if !expand_type_eq_self(nd, ch, ss, ea, eb, target) {
+                return false;
+            }
+            j += 1;
+        }
+        let ra = ast_a(nd, a);
+        let rb = ast_a(nd, b);
+        return expand_type_eq_self(nd, ch, ss, ra, rb, target);
+    }
     return false;
 }
 
@@ -843,6 +957,30 @@ pub fn expand_type_to_string_self(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>
             j += 1;
         }
         s.push_str(")");
+        return s;
+    }
+    // v4.11: `fn(P...) -> R` with `Self` substituted.
+    if kind == AST_TYPE_FN {
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut s = String::from("fn(");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let arg = ch[lst + j];
+            let tmp9 = expand_type_to_string_self(nd, ch, ss, arg, target);
+            s.push_str(&tmp9);
+            j += 1;
+        }
+        s.push_str(")");
+        let ret = ast_a(nd, ty);
+        if ast_kind(nd, ret) != AST_TYPE_UNIT {
+            s.push_str(" -> ");
+            let ret_s = expand_type_to_string_self(nd, ch, ss, ret, target);
+            s.push_str(&ret_s);
+        }
         return s;
     }
     return format!("?type{}", kind);
@@ -936,6 +1074,27 @@ fn expand_subst_self_ty(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<Strin
         node_files.push(fidx);
         return n;
     }
+    // v4.11: substitute inside a `fn` type.
+    if kind == AST_TYPE_FN {
+        let lst = ast_lst(&*nd, ty);
+        let llen = ast_llen(&*nd, ty);
+        let line = ast_line(&*nd, ty);
+        let col = ast_col(&*nd, ty);
+        let ret_node = ast_a(&*nd, ty);
+        let mut params: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            let p_node = ch[lst + j];
+            let p = expand_subst_self_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, p_node, target, fidx);
+            params.push(p);
+            j += 1;
+        }
+        let ret = expand_subst_self_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, ret_node, target, fidx);
+        let params_start = ast_ch_append(&mut *ch, &params);
+        let n = ast_node_new(&mut *nd, AST_TYPE_FN, -1, -1, -1, ret, -1, -1, -1, params_start, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
     return ty;
 }
 
@@ -1010,6 +1169,19 @@ fn expand_assoc_is_concrete(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: 
     }
     if kind == AST_TYPE_UNIT {
         return true;
+    }
+    // v4.11: a `fn` type is concrete when its parts are.
+    if kind == AST_TYPE_FN {
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut j = 0;
+        while j < llen {
+            if !expand_assoc_is_concrete(nd, ch, ss, ch[lst + j]) {
+                return false;
+            }
+            j += 1;
+        }
+        return expand_assoc_is_concrete(nd, ch, ss, ast_a(nd, ty));
     }
     return false;
 }
@@ -1114,6 +1286,27 @@ fn expand_subst_trait_ty(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<Stri
         }
         let elems_start = ast_ch_append(&mut *ch, &elems);
         let n = ast_node_new(&mut *nd, AST_TYPE_TUPLE, -1, -1, -1, -1, -1, -1, -1, elems_start, llen, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    // v4.11: substitute inside a `fn` type.
+    if kind == AST_TYPE_FN {
+        let lst = ast_lst(&*nd, ty);
+        let llen = ast_llen(&*nd, ty);
+        let line = ast_line(&*nd, ty);
+        let col = ast_col(&*nd, ty);
+        let ret_node = ast_a(&*nd, ty);
+        let mut params: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            let p_node = ch[lst + j];
+            let p = expand_subst_trait_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, p_node, target, fidx, assoc_names, assoc_tys);
+            params.push(p);
+            j += 1;
+        }
+        let ret = expand_subst_trait_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, ret_node, target, fidx, assoc_names, assoc_tys);
+        let params_start = ast_ch_append(&mut *ch, &params);
+        let n = ast_node_new(&mut *nd, AST_TYPE_FN, -1, -1, -1, ret, -1, -1, -1, params_start, llen, line, col);
         node_files.push(fidx);
         return n;
     }
@@ -1464,6 +1657,34 @@ fn expand_subst_body_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<Str
         expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, en, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
         return;
     }
+    // v4.11: substitute in a closure's annotations and body.
+    // The parameter triples live in `ch`; a substituted
+    // annotation is written back into its triple slot.
+    if kind == AST_EXPR_CLOSURE {
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let mut j = 0;
+        while j < llen {
+            let pty = ch[lst + j * 3 + 1];
+            if pty >= 0 {
+                let nt = expand_subst_trait_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, pty, target, fidx, assoc_names, assoc_tys);
+                if nt != pty {
+                    ch[lst + j * 3 + 1] = nt;
+                }
+            }
+            j += 1;
+        }
+        let rty = ast_b(&*nd, e);
+        if rty >= 0 {
+            let nt = expand_subst_trait_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, rty, target, fidx, assoc_names, assoc_tys);
+            if nt != rty {
+                nd[e * AST_STRIDE + 5] = nt;
+            }
+        }
+        let body = ast_a(&*nd, e);
+        expand_subst_body_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, body, target, fidx, assoc_names, assoc_tys, assoc_const_names, assoc_const_vals);
+        return;
+    }
     if kind == AST_EXPR_ASM {
         let lst = ast_lst(&*nd, e);
         let llen = ast_llen(&*nd, e);
@@ -1596,6 +1817,25 @@ fn expand_clone_ty(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, n
         let inner = ast_a(&*nd, ty);
         let ni = expand_clone_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, inner, fidx);
         let n = ast_node_new(&mut *nd, kind, text, chv, i0, ni, -1, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    // v4.11: `fn(P...) -> R` (params in `ch`, return in `a`).
+    if kind == AST_TYPE_FN {
+        let lst = ast_lst(&*nd, ty);
+        let llen = ast_llen(&*nd, ty);
+        let mut acc: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            let hxf = ch[lst + j];
+            let a = expand_clone_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hxf, fidx);
+            acc.push(a);
+            j += 1;
+        }
+        let hxr = ast_a(&*nd, ty);
+        let nret = expand_clone_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hxr, fidx);
+        let ns = ast_ch_append(&mut *ch, &acc);
+        let n = ast_node_new(&mut *nd, kind, text, chv, i0, nret, -1, -1, -1, ns, llen, line, col);
         node_files.push(fidx);
         return n;
     }
@@ -1816,6 +2056,38 @@ fn expand_clone_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>,
         let hx21 = ast_b(&*nd, e);
         let en = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hx21, fidx);
         let n = ast_node_new(&mut *nd, kind, text, chv, i0, s, en, -1, -1, 0, 0, line, col);
+        node_files.push(fidx);
+        return n;
+    }
+    // v4.11: clone a closure literal. The clone's id resets
+    // to 0 so expand assigns it a fresh one (each trait
+    // default copy is a distinct closure).
+    if kind == AST_EXPR_CLOSURE {
+        let lst = ast_lst(&*nd, e);
+        let llen = ast_llen(&*nd, e);
+        let mut acc: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j < llen {
+            acc.push(ch[lst + j * 3]);
+            let pty = ch[lst + j * 3 + 1];
+            if pty >= 0 {
+                let nt = expand_clone_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, pty, fidx);
+                acc.push(nt);
+            } else {
+                acc.push(-1);
+            }
+            acc.push(ch[lst + j * 3 + 2]);
+            j += 1;
+        }
+        let rty = ast_b(&*nd, e);
+        let mut nret = -1;
+        if rty >= 0 {
+            nret = expand_clone_ty(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, rty, fidx);
+        }
+        let hxb = ast_a(&*nd, e);
+        let nbody = expand_clone_expr(&mut *nd, &mut *ch, &mut *ss, &mut *node_files, hxb, fidx);
+        let ns = ast_ch_append(&mut *ch, &acc);
+        let n = ast_node_new(&mut *nd, kind, text, chv, 0, nbody, nret, -1, -1, ns, llen, line, col);
         node_files.push(fidx);
         return n;
     }
@@ -2259,6 +2531,10 @@ fn expand_rewrite_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String
         expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, s, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
         let en = exp_b(&mut *nd, e);
         expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, en, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
+    } else if kind == AST_EXPR_CLOSURE {
+        // v4.11: rewrite method calls inside the closure body.
+        let body = exp_a(&mut *nd, e);
+        expand_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, body, m_names, m_mangled, m_kind, ac_types, ac_names, ac_vals);
     }
     // Int / Float / Str / Char / Bool / Ident: leaves.
 }
@@ -3381,6 +3657,34 @@ pub fn expand_program(p: &Program) -> Program {
             files2.push(String::from("<prelude>"));
             file_modules2.push(String::from(""));
             loader_merge(&pr, "", "", fidx, &mut new_roots, &mut nodes2, &mut children2, &mut strs2, &mut node_files2, &mut vis_names2, &mut vis_modules2, &mut vis_public2, &mut vis_packages2);
+        }
+    }
+    // v4.11: assign closure ids. Every closure literal with
+    // id 0 (freshly parsed or cloned for a trait default)
+    // gets the next id above the maximum already present, in
+    // arena order — deterministic for a given input arena, so
+    // the driver's, type checker's and IR's expansions agree,
+    // and re-expansion preserves existing ids.
+    if es[0] == 1 {
+        let mut max_id = 0;
+        let mut cn = 0;
+        while cn * AST_STRIDE < nodes2.len() {
+            if nodes2[cn * AST_STRIDE] == AST_EXPR_CLOSURE {
+                let cid = nodes2[cn * AST_STRIDE + 3];
+                if cid > max_id {
+                    max_id = cid;
+                }
+            }
+            cn += 1;
+        }
+        let mut next_id = max_id + 1;
+        let mut cn2 = 0;
+        while cn2 * AST_STRIDE < nodes2.len() {
+            if nodes2[cn2 * AST_STRIDE] == AST_EXPR_CLOSURE && nodes2[cn2 * AST_STRIDE + 3] == 0 {
+                nodes2[cn2 * AST_STRIDE + 3] = next_id;
+                next_id += 1;
+            }
+            cn2 += 1;
         }
     }
     let mut out_ok = true;

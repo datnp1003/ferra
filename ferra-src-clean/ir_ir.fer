@@ -143,6 +143,12 @@ pub const IR_TY_FUTURE: i32 = 31;
 // `IrTy::Simd(SimdKind)` in `src/ir.rs`. `Copy`, never
 // dropped.
 pub const IR_TY_SIMD: i32 = 32;
+// v4.11: a closure / `fn` value — one slot holding the
+// environment box pointer `[code, drop, captures...]`.
+// Slot `a` is the return type index; `c`/`d` are the
+// parameter type run in `irch` (like Tuple elements).
+// Heap, dropped through the environment's drop function.
+pub const IR_TY_FN: i32 = 33;
 
 // ---------- SimdKind codes (mirror `SimdKind`) ----------
 
@@ -369,6 +375,10 @@ pub const IR_DROP_NET_SOCKET: i32 = 9;
 // (mirrors `DropKind::Dyn` / `ferra_dyn_drop` in
 // `src/ir.rs`).
 pub const IR_DROP_DYN: i32 = 10;
+// v4.11: dropping a closure environment calls the drop
+// function in slot 1 (mirrors `DropKind::Closure` /
+// `ferra_closure_drop` in `src/ir.rs`).
+pub const IR_DROP_CLOSURE: i32 = 11;
 
 // ---------- PrintKind codes ----------
 
@@ -705,6 +715,18 @@ pub fn ir_ty_future(irt: &mut Vec<i32>, inner: i32) -> i32 {
     return ir_ty_new(&mut *irt, IR_TY_FUTURE, inner, -1, -1, -1);
 }
 
+// v4.11: a `fn(params) -> ret` type; parameter types are
+// appended to `irch` (local-accumulator pattern).
+pub fn ir_ty_fn(irt: &mut Vec<i32>, irch: &mut Vec<i32>, params: &Vec<i32>, ret: i32) -> i32 {
+    let start = irch.len();
+    let mut i = 0;
+    while i < params.len() {
+        irch.push(params[i]);
+        i += 1;
+    }
+    return ir_ty_new(&mut *irt, IR_TY_FN, ret, -1, start, params.len());
+}
+
 pub fn ir_ty_option(irt: &mut Vec<i32>, inner: i32) -> i32 {
     return ir_ty_new(&mut *irt, IR_TY_OPTION, inner, -1, -1, -1);
 }
@@ -817,7 +839,7 @@ pub fn ir_ty_count(irt: &Vec<i32>) -> i32 {
 // Number of fields/elements (Struct/Tuple), variants (Enum).
 pub fn ir_ty_nfields(irt: &Vec<i32>, t: i32) -> i32 {
     let k = ir_ty_kind(irt, t);
-    if k == IR_TY_STRUCT || k == IR_TY_TUPLE || k == IR_TY_ENUM {
+    if k == IR_TY_STRUCT || k == IR_TY_TUPLE || k == IR_TY_ENUM || k == IR_TY_FN {
         let d = ir_ty_d(irt, t);
         if d < 0 {
             return 0;
@@ -951,7 +973,7 @@ pub fn ir_ty_is_heap(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> bool {
     // compiler (leak by design, mirroring Rust
     // `IrTy::Condvar`); a `Future` is not heap either
     // (dropping it detaches the task, like `JoinHandle`).
-    if k == IR_TY_STRING || k == IR_TY_BOX || k == IR_TY_VEC || k == IR_TY_SLICE || k == IR_TY_OPTION || k == IR_TY_RESULT || k == IR_TY_ENUM || k == IR_TY_MAP || k == IR_TY_GUARD || k == IR_TY_SENDER || k == IR_TY_RECEIVER || k == IR_TY_TCP_LISTENER || k == IR_TY_TCP_STREAM || k == IR_TY_UDP_SOCKET || k == IR_TY_DYN {
+    if k == IR_TY_STRING || k == IR_TY_BOX || k == IR_TY_VEC || k == IR_TY_SLICE || k == IR_TY_OPTION || k == IR_TY_RESULT || k == IR_TY_ENUM || k == IR_TY_MAP || k == IR_TY_GUARD || k == IR_TY_SENDER || k == IR_TY_RECEIVER || k == IR_TY_TCP_LISTENER || k == IR_TY_TCP_STREAM || k == IR_TY_UDP_SOCKET || k == IR_TY_DYN || k == IR_TY_FN {
         return true;
     }
     if k == IR_TY_STRUCT || k == IR_TY_TUPLE {
@@ -1012,6 +1034,12 @@ pub fn ir_ty_drop_kind(irt: &Vec<i32>, irch: &Vec<i32>, t: i32) -> i32 {
     // drop function on the data value, then frees the box.
     if k == IR_TY_DYN {
         return IR_DROP_DYN;
+    }
+    // v4.11: dropping a closure environment runs its drop
+    // function (slot 1), which drops the captures and frees
+    // the box.
+    if k == IR_TY_FN {
+        return IR_DROP_CLOSURE;
     }
     return -1;
 }
@@ -1084,6 +1112,23 @@ pub fn ir_ty_eq(irt: &Vec<i32>, irch: &Vec<i32>, a: i32, b: i32) -> bool {
             i += 1;
         }
         return true;
+    }
+    // v4.11: two `fn` types are equal when parameter and
+    // return types match.
+    if ka == IR_TY_FN {
+        let na = ir_ty_nfields(irt, a);
+        let nb = ir_ty_nfields(irt, b);
+        if na != nb {
+            return false;
+        }
+        let mut i = 0;
+        while i < na {
+            if !ir_ty_eq(irt, irch, ir_ty_field(irt, irch, a, i), ir_ty_field(irt, irch, b, i)) {
+                return false;
+            }
+            i += 1;
+        }
+        return ir_ty_eq(irt, irch, ir_ty_a(irt, a), ir_ty_a(irt, b));
     }
     if ka == IR_TY_ENUM {
         if ir_ty_a(irt, a) != ir_ty_a(irt, b) {
@@ -1239,6 +1284,27 @@ pub fn ir_ty_to_string(irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, t: i3
         let inner = ir_ty_to_string(irt, irch, iss, ir_ty_a(irt, t));
         return format!("Future<{}>", inner);
     }
+    if k == IR_TY_FN {
+        let n = ir_ty_nfields(irt, t);
+        let mut s = String::from("fn(");
+        let mut i = 0;
+        while i < n {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            let el = ir_ty_to_string(irt, irch, iss, ir_ty_field(irt, irch, t, i));
+            s.push_str(&el);
+            i += 1;
+        }
+        s.push_str(")");
+        let ret = ir_ty_a(irt, t);
+        if ir_ty_kind(irt, ret) != IR_TY_UNIT {
+            let rs = ir_ty_to_string(irt, irch, iss, ret);
+            s.push_str(" -> ");
+            s.push_str(&rs);
+        }
+        return s;
+    }
     if k == IR_TY_STRUCT {
         let nm = ir_ty_name(irt, iss, t);
         let na = ir_ty_struct_nargs(irt, t);
@@ -1392,6 +1458,21 @@ pub fn ir_ty_mangle(irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, t: i32) 
     if k == IR_TY_FUTURE {
         let inner = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
         return format!("Future_{}", inner);
+    }
+    if k == IR_TY_FN {
+        let n = ir_ty_nfields(irt, t);
+        let mut s = String::from("fn");
+        let mut i = 0;
+        while i < n {
+            s.push_str("_");
+            let el = ir_ty_mangle(irt, irch, iss, ir_ty_field(irt, irch, t, i));
+            s.push_str(&el);
+            i += 1;
+        }
+        s.push_str("_to_");
+        let rs = ir_ty_mangle(irt, irch, iss, ir_ty_a(irt, t));
+        s.push_str(&rs);
+        return s;
     }
     if k == IR_TY_STRUCT || k == IR_TY_ENUM {
         let nm = ir_ty_name(irt, iss, t);
@@ -1654,6 +1735,9 @@ pub fn ir_drop_kind_str(kind: i32) -> String {
     // v4.0: `dyn Trait` drops.
     if kind == IR_DROP_DYN {
         return "dyn".to_string();
+    }
+    if kind == IR_DROP_CLOSURE {
+        return "closure".to_string();
     }
     return format!("?drop{}", kind);
 }
