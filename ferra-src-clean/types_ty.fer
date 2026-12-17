@@ -86,6 +86,11 @@ pub const TY_RAWPTR: i32 = 17;
 // `src/typecheck.rs`.
 pub const TY_DYN: i32 = 18;
 pub const TY_IMPL_TRAIT: i32 = 19;
+// v4.11: `fn(P...) -> R`, the closure/function value type
+// (a = return Ty idx, c/d = parameter Ty list in `tych`).
+// One slot (the environment pointer), `Move`, never
+// `Send`/`Sync`. Mirrors `Ty::Fn` in `src/typecheck.rs`.
+pub const TY_FN: i32 = 20;
 
 // IntTy codes (mirror `IntTy` in `src/typecheck.rs`).
 pub const TY_I8: i32 = 0;
@@ -248,6 +253,17 @@ pub fn ty_impl_trait_set_concrete(tys: &mut Vec<i32>, t: i32, concrete: i32) {
     tys[t * TY_STRIDE + 2] = concrete;
 }
 
+// v4.11: `fn(P...) -> R` (a = return Ty, c/d = params list).
+pub fn ty_fn(tys: &mut Vec<i32>, tych: &mut Vec<i32>, params: &Vec<i32>, ret: i32) -> i32 {
+    let start = tych.len();
+    let mut i = 0;
+    while i < params.len() {
+        tych.push(params[i]);
+        i += 1;
+    }
+    return ty_new(&mut *tys, TY_FN, ret, -1, start, params.len());
+}
+
 pub fn ty_tuple(tys: &mut Vec<i32>, tych: &mut Vec<i32>, elems: &Vec<i32>) -> i32 {
     let start = tych.len();
     let mut i = 0;
@@ -318,7 +334,7 @@ pub fn ty_count(tys: &Vec<i32>) -> i32 {
 // Number of type arguments (Tuple / Named), 0 otherwise.
 pub fn ty_nargs(tys: &Vec<i32>, t: i32) -> i32 {
     let k = ty_kind(tys, t);
-    if k == TY_TUPLE || k == TY_NAMED {
+    if k == TY_TUPLE || k == TY_NAMED || k == TY_FN {
         let d = ty_d(tys, t);
         if d < 0 {
             return 0;
@@ -677,6 +693,25 @@ pub fn ty_eq(tys: &Vec<i32>, tych: &Vec<i32>, a: i32, b: i32) -> bool {
         }
         return true;
     }
+    // v4.11: `fn(P...) -> R` compares params and return.
+    if ka == TY_FN {
+        if !ty_eq(tys, tych, ty_a(tys, a), ty_a(tys, b)) {
+            return false;
+        }
+        let na = ty_nargs(tys, a);
+        let nb = ty_nargs(tys, b);
+        if na != nb {
+            return false;
+        }
+        let mut i = 0;
+        while i < na {
+            if !ty_eq(tys, tych, ty_arg(tys, tych, a, i), ty_arg(tys, tych, b, i)) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
     if ka == TY_NAMED {
         if ty_a(tys, a) != ty_a(tys, b) {
             return false;
@@ -860,6 +895,11 @@ pub fn ty_is_single_slot(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i
     if k == TY_DYN || k == TY_IMPL_TRAIT {
         return true;
     }
+    // v4.11: a closure value is one slot (the environment
+    // pointer).
+    if k == TY_FN {
+        return true;
+    }
     if k == TY_NAMED {
         let name = format!("{}", ss[ty_a(tys, t)]);
         // v3.2: the atomics are one 64-bit slot (the box
@@ -903,7 +943,7 @@ pub fn ty_contains_bare_str(tys: &Vec<i32>, tych: &Vec<i32>, t: i32) -> bool {
     if k == TY_ARRAY || k == TY_SLICE || k == TY_VEC || k == TY_BOX || k == TY_RANGE {
         return ty_contains_bare_str(tys, tych, ty_a(tys, t));
     }
-    if k == TY_TUPLE || k == TY_NAMED {
+    if k == TY_TUPLE || k == TY_NAMED || k == TY_FN {
         let n = ty_nargs(tys, t);
         let mut i = 0;
         while i < n {
@@ -911,6 +951,9 @@ pub fn ty_contains_bare_str(tys: &Vec<i32>, tych: &Vec<i32>, t: i32) -> bool {
                 return true;
             }
             i += 1;
+        }
+        if k == TY_FN {
+            return ty_contains_bare_str(tys, tych, ty_a(tys, t));
         }
         return false;
     }
@@ -932,7 +975,7 @@ pub fn ty_contains_impl_trait(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>,
     if k == TY_REF || k == TY_RAWPTR {
         return ty_contains_impl_trait(tys, tych, ss, ty_a(tys, t));
     }
-    if k == TY_TUPLE || k == TY_NAMED {
+    if k == TY_TUPLE || k == TY_NAMED || k == TY_FN {
         let n = ty_nargs(tys, t);
         let mut i = 0;
         while i < n {
@@ -941,6 +984,9 @@ pub fn ty_contains_impl_trait(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>,
                 return found;
             }
             i += 1;
+        }
+        if k == TY_FN {
+            return ty_contains_impl_trait(tys, tych, ss, ty_a(tys, t));
         }
         return String::from("");
     }
@@ -1108,6 +1154,21 @@ pub fn ty_subst(tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, t
         let si = ty_subst(&mut *tys, &mut *tych, &mut *ss, inner, subst);
         return ty_range(&mut *tys, si);
     }
+    // v4.11: substitute inside a `fn` type's params/return.
+    if k == TY_FN {
+        let n = ty_nargs(&*tys, t);
+        let mut new_params: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let e = ty_arg(&*tys, &*tych, t, i);
+            let se = ty_subst(&mut *tys, &mut *tych, &mut *ss, e, subst);
+            new_params.push(se);
+            i += 1;
+        }
+        let ret = ty_a(&*tys, t);
+        let sret = ty_subst(&mut *tys, &mut *tych, &mut *ss, ret, subst);
+        return ty_fn(&mut *tys, &mut *tych, &new_params, sret);
+    }
     return t;
 }
 
@@ -1228,6 +1289,28 @@ pub fn ty_to_string(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -
         s.push_str(">");
         return s;
     }
+    // v4.11: `fn(P...) -> R` (`-> ()` omitted).
+    if k == TY_FN {
+        let n = ty_nargs(tys, t);
+        let mut s = String::from("fn(");
+        let mut i = 0;
+        while i < n {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            let arg = ty_to_string(tys, tych, ss, ty_arg(tys, tych, t, i));
+            s.push_str(&arg);
+            i += 1;
+        }
+        s.push_str(")");
+        let ret = ty_a(tys, t);
+        if ty_kind(tys, ret) != TY_UNIT {
+            s.push_str(" -> ");
+            let ret_s = ty_to_string(tys, tych, ss, ret);
+            s.push_str(&ret_s);
+        }
+        return s;
+    }
     if k == TY_RANGE {
         let inner = ty_to_string(tys, tych, ss, ty_a(tys, t));
         return format!("Range<{}>", inner);
@@ -1332,6 +1415,22 @@ pub fn ty_mangle(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i32) -> S
             s.push_str(&arg);
             i += 1;
         }
+        return s;
+    }
+    // v4.11: `fn_<params>_to_<ret>`.
+    if k == TY_FN {
+        let n = ty_nargs(tys, t);
+        let mut s = String::from("fn");
+        let mut i = 0;
+        while i < n {
+            s.push_str("_");
+            let arg = ty_mangle(tys, tych, ss, ty_arg(tys, tych, t, i));
+            s.push_str(&arg);
+            i += 1;
+        }
+        s.push_str("_to_");
+        let ret_s = ty_mangle(tys, tych, ss, ty_a(tys, t));
+        s.push_str(&ret_s);
         return s;
     }
     if k == TY_RANGE {
@@ -1449,6 +1548,22 @@ pub fn ty_mangle_erased(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, t: i3
             s.push_str(&arg);
             i += 1;
         }
+        return s;
+    }
+    // v4.11: `fn_<params>_to_<ret>` (erased components).
+    if k == TY_FN {
+        let n = ty_nargs(tys, t);
+        let mut s = String::from("fn");
+        let mut i = 0;
+        while i < n {
+            s.push_str("_");
+            let arg = ty_mangle_erased(tys, tych, ss, ty_arg(tys, tych, t, i));
+            s.push_str(&arg);
+            i += 1;
+        }
+        s.push_str("_to_");
+        let ret_s = ty_mangle_erased(tys, tych, ss, ty_a(tys, t));
+        s.push_str(&ret_s);
         return s;
     }
     if k == TY_RANGE {

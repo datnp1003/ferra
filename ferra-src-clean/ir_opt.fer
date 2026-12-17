@@ -2292,9 +2292,15 @@ pub fn opt_licm(rows_in: &Vec<i32>, ich: &Vec<i32>, ntemps: i32) -> Vec<i32> {
                     if ds.len() == 1 {
                         let dest = ds[0];
                         if dest >= 0 && dest < ntemps && def_count[dest] == 1 && use_min[dest] > i2 && use_max[dest] < back {
+                            // v4.10 fix: an address-taken
+                            // destination is not invariant
+                            // when the loop has a barrier
+                            // (struct-literal scalars going
+                            // stale); mirror of src/opt.rs.
+                            let dest_taken = has_barrier && addr_taken[dest] == 1;
                             let mut us: Vec<i32> = Vec::new();
                             opt_uses(&rows, ich, i2, &mut us);
-                            let mut invariant = true;
+                            let mut invariant = !dest_taken;
                             let mut ui = 0;
                             while ui < us.len() {
                                 let t = us[ui];
@@ -2556,7 +2562,7 @@ pub fn opt_inline_eligible(
     if name == "main" || name == "kernel_main" {
         return false;
     }
-    if name.starts_with("__async") || name.starts_with("__dyn_drop") {
+    if name.starts_with("__async") || name.starts_with("__dyn_drop") || name.starts_with("__closure") || name.starts_with("__fnwrap") {
         return false;
     }
     let base = f * IR_FN_STRIDE;

@@ -2120,6 +2120,19 @@ fn rw_type_contains_mangled(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, ty: 
         }
         return false;
     }
+    if kind == AST_TYPE_FN {
+        let lst = ast_lst(nd, ty);
+        let llen = ast_llen(nd, ty);
+        let mut i = 0;
+        while i < llen {
+            if rw_type_contains_mangled(nd, ch, ss, ch[lst + i]) {
+                return true;
+            }
+            i += 1;
+        }
+        let ret = ast_a(nd, ty);
+        return rw_type_contains_mangled(nd, ch, ss, ret);
+    }
     return false;
 }
 
@@ -3276,6 +3289,22 @@ fn rw_rewrite_type(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, t
     // v4.0: `dyn Trait` / `impl Trait` — the trait name
     // resolves like a bound (Rust `rewrite_type`); left as
     // written when unresolvable.
+    if kind == AST_TYPE_FN {
+        let lst = ast_lst(&*nd, ty);
+        let llen = ast_llen(&*nd, ty);
+        let mut i = 0;
+        while i < llen && rw[0] == 1 {
+            let elem = ch[lst + i];
+            rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, elem, tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            i += 1;
+        }
+        if rw[0] == 0 {
+            return;
+        }
+        let ret = ast_a(&*nd, ty);
+        rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, ret, tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+        return;
+    }
     if kind == AST_TYPE_DYN || kind == AST_TYPE_IMPL_TRAIT {
         let name = rw_node_text(&*nd, &*ss, ty);
         if rw_starts_with(&name, "std::") {
@@ -3474,6 +3503,66 @@ fn rw_collect_bound_names_expr(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, e
         }
         return;
     }
+    if kind == AST_EXPR_CLOSURE {
+        let lst = ast_lst(nd, expr);
+        let llen = ast_llen(nd, expr);
+        let mut i = 0;
+        while i < llen {
+            let pname = format!("{}", ss[ch[lst + i * 3]]);
+            if !rw_is_bound(&*out, &pname) {
+                out.push(pname);
+            }
+            i += 1;
+        }
+        let body = ast_a(nd, expr);
+        rw_collect_bound_names_expr(nd, ch, ss, body, &mut *out);
+        return;
+    }
+    // Containers: bound names inside nested blocks.
+    if kind == AST_EXPR_BINARY || kind == AST_EXPR_INDEX || kind == AST_EXPR_RANGE {
+        let l = ast_a(nd, expr);
+        rw_collect_bound_names_expr(nd, ch, ss, l, &mut *out);
+        let r = ast_b(nd, expr);
+        rw_collect_bound_names_expr(nd, ch, ss, r, &mut *out);
+        return;
+    }
+    if kind == AST_EXPR_UNARY || kind == AST_EXPR_FIELD || kind == AST_EXPR_CAST || kind == AST_EXPR_TRY || kind == AST_EXPR_AWAIT || kind == AST_EXPR_RAW_ADDR {
+        let e = ast_a(nd, expr);
+        rw_collect_bound_names_expr(nd, ch, ss, e, &mut *out);
+        return;
+    }
+    if kind == AST_EXPR_CALL {
+        let callee = ast_a(nd, expr);
+        rw_collect_bound_names_expr(nd, ch, ss, callee, &mut *out);
+        let lst = ast_lst(nd, expr);
+        let llen = ast_llen(nd, expr);
+        let mut i = 0;
+        while i < llen {
+            rw_collect_bound_names_expr(nd, ch, ss, ch[lst + i], &mut *out);
+            i += 1;
+        }
+        return;
+    }
+    if kind == AST_EXPR_STRUCT {
+        let lst = ast_lst(nd, expr);
+        let llen = ast_llen(nd, expr);
+        let mut i = 0;
+        while i < llen {
+            rw_collect_bound_names_expr(nd, ch, ss, ch[lst + i + 1], &mut *out);
+            i += 2;
+        }
+        return;
+    }
+    if kind == AST_EXPR_ARRAY || kind == AST_EXPR_TUPLE {
+        let lst = ast_lst(nd, expr);
+        let llen = ast_llen(nd, expr);
+        let mut i = 0;
+        while i < llen {
+            rw_collect_bound_names_expr(nd, ch, ss, ch[lst + i], &mut *out);
+            i += 1;
+        }
+        return;
+    }
 }
 
 fn rw_collect_bound_names_pattern(nd: &Vec<i32>, ch: &Vec<i32>, ss: &Vec<String>, pat: i32, out: &mut Vec<String>) {
@@ -3597,6 +3686,17 @@ fn rw_rewrite_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, e
             } else if r.kind == 2 {
                 let variant = format!("{}", r.variant);
                 rw_set_text(&mut *nd, &mut *ss, expr, &variant);
+            } else {
+                // v4.11: a qualified bare function used as a
+                // `fn` value.
+                let rf = rw_lookup_qualified(&segs, 0, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+                if rw[0] == 0 {
+                    return;
+                }
+                if rf.kind == 1 {
+                    let internal = format!("{}", ri[rf.idx]);
+                    rw_set_text(&mut *nd, &mut *ss, expr, &internal);
+                }
             }
             return;
         }
@@ -3606,6 +3706,17 @@ fn rw_rewrite_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, e
         }
         if lb.0 == 1 {
             let internal = format!("{}", ri[lb.1]);
+            rw_set_text(&mut *nd, &mut *ss, expr, &internal);
+            return;
+        }
+        // v4.11: a bare function name used as a `fn` value
+        // (or as an adapter callable) mangles like a call.
+        let lf = rw_lookup_bare(&name, 0, line, col, rp, rn, rk, ri, rd, cpi, &mut *rw, &mut *rwm);
+        if rw[0] == 0 {
+            return;
+        }
+        if lf.0 == 1 {
+            let internal = format!("{}", ri[lf.1]);
             rw_set_text(&mut *nd, &mut *ss, expr, &internal);
         }
         return;
@@ -3864,6 +3975,31 @@ fn rw_rewrite_expr(nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>, e
     if kind == AST_EXPR_TRY {
         let e = ast_a(&*nd, expr);
         rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, e, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
+        return;
+    }
+    if kind == AST_EXPR_CLOSURE {
+        let lst = ast_lst(&*nd, expr);
+        let llen = ast_llen(&*nd, expr);
+        let mut i = 0;
+        while i < llen && rw[0] == 1 {
+            let ann = ch[lst + i * 3 + 1];
+            if ann >= 0 {
+                rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, ann, tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            }
+            i += 1;
+        }
+        if rw[0] == 0 {
+            return;
+        }
+        let ret = ast_b(&*nd, expr);
+        if ret >= 0 {
+            rw_rewrite_type(&mut *nd, &mut *ch, &mut *ss, ret, tp, rp, rm, rn, rk, ri, rd, sp, sn, g, cpi, cm, cp, &mut *rw, &mut *rwm);
+            if rw[0] == 0 {
+                return;
+            }
+        }
+        let body = ast_a(&*nd, expr);
+        rw_rewrite_expr(&mut *nd, &mut *ch, &mut *ss, body, tp, rp, rm, rn, rk, ri, rd, sp, sn, bp, bn, g, cpi, cm, cp, &mut *bd, &mut *rw, &mut *rwm);
         return;
     }
     if kind == AST_EXPR_RANGE {

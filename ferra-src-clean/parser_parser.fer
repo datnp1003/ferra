@@ -1929,6 +1929,50 @@ pub fn parse_type(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut 
         let args_len = args_acc.len();
         return ast_node_new(&mut *nd, AST_TYPE_NAMED, path, -1, -1, -1, -1, -1, -1, args_start, args_len, line, col);
     }
+    // v4.11: `fn(T, U) -> R` / `fn(T)` — the closure /
+    // function value type. `fn` is keyword code 10. The
+    // parameter types are collected locally first: a nested
+    // type appends its own lists to `ch`.
+    if code == 10 {
+        parse_advance(t, &mut *st);
+        if !parse_expect(t, &mut *st, &mut *ss, 73, "'(' after `fn` in a function type") {
+            return -1;
+        }
+        let mut params_acc: Vec<i32> = Vec::new();
+        if parse_peek_code(t, &mut *st) != 74 {
+            loop {
+                let p = parse_type(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+                if p < 0 {
+                    return -1;
+                }
+                params_acc.push(p);
+                if parse_peek_code(t, &mut *st) == 69 {
+                    parse_advance(t, &mut *st);
+                    if parse_peek_code(t, &mut *st) == 74 {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        if !parse_expect(t, &mut *st, &mut *ss, 74, "')'") {
+            return -1;
+        }
+        let mut ret = -1;
+        if parse_peek_code(t, &mut *st) == 65 {
+            parse_advance(t, &mut *st);
+            ret = parse_type(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+            if ret < 0 {
+                return -1;
+            }
+        } else {
+            ret = ast_node_new(&mut *nd, AST_TYPE_UNIT, -1, -1, -1, -1, -1, -1, -1, 0, 0, line, col);
+        }
+        let params_start = ast_ch_append(&mut *ch, &params_acc);
+        let params_len = params_acc.len();
+        return ast_node_new(&mut *nd, AST_TYPE_FN, -1, -1, -1, ret, -1, -1, -1, params_start, params_len, line, col);
+    }
     // v4.0: `impl Trait` — an opaque return type. Only valid
     // as a function's return type; the type checker enforces
     // the position. `impl` is keyword code 32.
@@ -2836,6 +2880,14 @@ pub fn parse_primary(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &m
     if code == 18 {
         return parse_match(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
     }
+    // v4.11: a closure literal in operand position: `|x| ...`
+    // (Pipe, 61) or `|| ...` (OrOr, 58). In operator position
+    // the same tokens are bitwise/logical or, handled by the
+    // precedence climber, which never calls parse_primary for
+    // them there.
+    if code == 61 || code == 58 {
+        return parse_closure(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+    }
     if code == 29 {
         parse_advance(t, &mut *st);
         let stmts = parse_block(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
@@ -3232,4 +3284,101 @@ fn parse_pattern(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut V
     msg.push_str(&found);
     parse_err(t, &mut *st, &mut *ss, msg);
     return -1;
+}
+
+// v4.11: parse a closure literal (the current token is `|`
+// or `||`): `|x, mut y: i64| expr`, `|x| -> i64 { ... }`,
+// `|| expr`. Parameters are `(name, type node or -1,
+// mutable)` triples in the node's child list; the return
+// annotation node (or -1) is in slot b and the body node in
+// slot a (a Block node for a block body). The closure id
+// (slot i0) starts at 0; expand assigns it. Mirrors
+// `parse_closure` in `src/parser.rs`.
+pub fn parse_closure(t: &LexResult, st: &mut Vec<i32>, nd: &mut Vec<i32>, ch: &mut Vec<i32>, ss: &mut Vec<String>) -> i32 {
+    if st[AST_ST_OK] == 0 {
+        return -1;
+    }
+    let line = parse_peek_line(t, &mut *st);
+    let col = parse_peek_col(t, &mut *st);
+    // Parameters are collected locally first: an annotation
+    // type appends its own lists to `ch`.
+    let mut params_acc: Vec<i32> = Vec::new();
+    if parse_peek_code(t, &mut *st) == 58 {
+        // `||` — no parameters.
+        parse_advance(t, &mut *st);
+    } else {
+        parse_advance(t, &mut *st);
+        loop {
+            let mut mutable = 0;
+            if parse_peek_code(t, &mut *st) == 12 {
+                parse_advance(t, &mut *st);
+                mutable = 1;
+            }
+            if parse_peek_code(t, &mut *st) != 1 {
+                let found = parse_describe_current(t, &mut *st);
+                let mut msg = String::from("expected closure parameter name, found ");
+                msg.push_str(&found);
+                msg.push_str(" (closure parameters are `|x, y|` with optional `: Type` annotations)");
+                parse_err(t, &mut *st, &mut *ss, msg);
+                return -1;
+            }
+            let name = parse_expect_ident(t, &mut *st, &mut *ss);
+            if name < 0 {
+                return -1;
+            }
+            let mut ty = -1;
+            if parse_peek_code(t, &mut *st) == 70 {
+                parse_advance(t, &mut *st);
+                ty = parse_type(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+                if ty < 0 {
+                    return -1;
+                }
+            }
+            params_acc.push(name);
+            params_acc.push(ty);
+            params_acc.push(mutable);
+            if parse_peek_code(t, &mut *st) == 69 {
+                parse_advance(t, &mut *st);
+                if parse_peek_code(t, &mut *st) == 61 {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        if !parse_expect(t, &mut *st, &mut *ss, 61, "'|' after closure parameters") {
+            return -1;
+        }
+    }
+    let mut ret = -1;
+    if parse_peek_code(t, &mut *st) == 65 {
+        parse_advance(t, &mut *st);
+        ret = parse_type(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+        if ret < 0 {
+            return -1;
+        }
+        if parse_peek_code(t, &mut *st) != 75 {
+            let found = parse_describe_current(t, &mut *st);
+            let mut msg = String::from("a closure with a return type annotation needs a block body, found ");
+            msg.push_str(&found);
+            parse_err(t, &mut *st, &mut *ss, msg);
+            return -1;
+        }
+    }
+    let mut body = -1;
+    if parse_peek_code(t, &mut *st) == 75 {
+        let stmts = parse_block(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+        if st[AST_ST_OK] == 0 {
+            return -1;
+        }
+        body = ast_node_new(&mut *nd, AST_EXPR_BLOCK, -1, -1, -1, -1, -1, -1, -1, stmts.start, stmts.len, line, col);
+    } else {
+        body = parse_expr(t, &mut *st, &mut *nd, &mut *ch, &mut *ss);
+        if body < 0 {
+            return -1;
+        }
+    }
+    let params_start = ast_ch_append(&mut *ch, &params_acc);
+    let params_len = params_acc.len() / 3;
+    return ast_node_new(&mut *nd, AST_EXPR_CLOSURE, -1, -1, 0, body, ret, -1, -1, params_start, params_len, line, col);
 }
