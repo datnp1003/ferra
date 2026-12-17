@@ -196,6 +196,15 @@ const FEROS_HEAP_SIZE: u64 = 16 * 1024 * 1024;
 /// The FerOS argv page (kernel `USER_ARGV_ADDR`): u64 argc,
 /// then argc u64 pointers to NUL-terminated strings.
 const FEROS_ARGV_ADDR: u64 = 0x600_0000;
+/// Big-heap window (FerOS Stage 5): a `--feros-heap` request
+/// above 56 MiB (the contiguous load-region cap) places the
+/// heap at this base instead of above the image. The kernel
+/// demand-maps it in 4 MiB chunks; 64 GiB is above the
+/// kernel identity map (16 GiB), so it collides with no
+/// argv/httpd/FB/SHM window and needs no PMM reservation.
+/// Kernel side: USER_BIGHEAP_BASE in kernel/src/boot.fer.
+const FEROS_BIGHEAP_BASE: u64 = 0x10_0000_0000; // 64 GiB
+const FEROS_BIGHEAP_THRESHOLD: u64 = 56 * 1024 * 1024;
 
 /// Windows imports (fixed list, always emitted whole — see
 /// docs/design/WINDOWS-MACOS.md §4.1): (dll, function). Grouped by DLL, in
@@ -209,8 +218,12 @@ const WIN_IMPORTS: &[(&str, &str)] = &[
     ("kernel32.dll", "ExitProcess"),
     ("kernel32.dll", "ExitThread"),
     ("kernel32.dll", "GetCommandLineW"),
+    ("kernel32.dll", "GetLastError"),
     ("kernel32.dll", "GetStdHandle"),
+    ("kernel32.dll", "GetSystemTimeAsFileTime"),
     ("kernel32.dll", "LocalFree"),
+    ("kernel32.dll", "QueryPerformanceCounter"),
+    ("kernel32.dll", "QueryPerformanceFrequency"),
     ("kernel32.dll", "ReadFile"),
     ("kernel32.dll", "ReleaseSRWLockExclusive"),
     ("kernel32.dll", "Sleep"),
@@ -270,18 +283,18 @@ const MAC_PAGE: u64 = 0x1000;
 const MAC_TEXT_OFF: u64 = 0x1000;
 /// `__PAGEZERO` reservation: 4 GiB, no file bytes.
 const MAC_PAGEZERO_SIZE: u64 = 0x1_0000_0000;
-/// Byte length of the writable-quad tail appended to `.rodata`
-/// by `build_rodata`: the seven quads `ferra_argc`, `ferra_argv`,
-/// `ferra_freelist`, `ferra_freecount`, `ferra_arena_cur`,
-/// `ferra_arena_end`, `ferra_alloc_lock` (7 × 8 = 56). The Intel
+/// Byte length of the writable tail appended to `.rodata`
+/// by `build_rodata` (allocator v2, docs/design/ALLOC-V2.md):
+/// `ferra_argc`, `ferra_argv`, `ferra_buckets` (5120 bytes),
+/// arena/lock/quarantine quads — 5200 bytes total. The Intel
 /// Mach-O writer moves this tail into `__DATA.__data` after the
-/// 8-byte image-loader-cache word, so `__data` is 64 bytes and
-/// the lazy pointers start at `__data` + 64. Mirrors
+/// 8-byte image-loader-cache word, so the lazy pointers start
+/// at `__data` + 8 + 5200. Mirrors
 /// `MAC64_DATA_QUADS_BYTES` (`src/arm64_emit.rs`) for the ARM64
 /// writer — the two must stay in sync with `build_rodata`.
 /// (B1, fixed 2026-12-10: the writer previously used a 48-byte
 /// tail, so `ferra_argc` resolved into read-only `__const`.)
-const MAC_DATA_QUADS_BYTES: usize = 56;
+const MAC_DATA_QUADS_BYTES: usize = 5200;
 
 /// PE32+ constants (see docs/design/WINDOWS-MACOS.md §3.3/§5.2).
 const PE_IMAGE_BASE: u64 = 0x1400_0000_00;
@@ -1108,21 +1121,20 @@ impl Emitter {
         let argc_off = self.rodata.len();
         self.data.insert("ferra_argc".to_string(), argc_off);
         self.data.insert("ferra_argv".to_string(), argc_off + 8);
-        // B0 follow-up A (freelist, B9) + RAM optimisation
-        // (slab/arena): five more writable quads in the same
-        // tail — `ferra_freelist` (head of the cached 4 KiB
-        // blocks) and `ferra_freecount` (number of cached
-        // blocks), plus `ferra_arena_cur` (bump pointer into
-        // the current arena page) and `ferra_arena_end` (end
-        // of the current arena page), plus `ferra_alloc_lock`
-        // (the allocator lock word, 0 = free — see
-        // `emit_alloc_lock_acquire`). All start zeroed.
-        self.data.insert("ferra_freelist".to_string(), argc_off + 16);
-        self.data.insert("ferra_freecount".to_string(), argc_off + 24);
-        self.data.insert("ferra_arena_cur".to_string(), argc_off + 32);
-        self.data.insert("ferra_arena_end".to_string(), argc_off + 40);
-        self.data.insert("ferra_alloc_lock".to_string(), argc_off + 48);
-        self.rodata.extend_from_slice(&[0u8; 56]);
+        // Allocator v2 state (docs/design/ALLOC-V2.md):
+        // `ferra_buckets` (640 size-class free-list heads),
+        // bump-chunk pointers, allocator lock, quarantine
+        // FIFO head/tail/count/bytes. All start zeroed.
+        self.data.insert("ferra_buckets".to_string(), argc_off + 16);
+        self.data.insert("ferra_arena_cur".to_string(), argc_off + 5136);
+        self.data.insert("ferra_arena_end".to_string(), argc_off + 5144);
+        self.data.insert("ferra_alloc_lock".to_string(), argc_off + 5152);
+        self.data.insert("ferra_q_ring".to_string(), argc_off + 5160);
+        self.data.insert("ferra_q_head".to_string(), argc_off + 5168);
+        self.data.insert("ferra_q_tail".to_string(), argc_off + 5176);
+        self.data.insert("ferra_q_count".to_string(), argc_off + 5184);
+        self.data.insert("ferra_q_bytes".to_string(), argc_off + 5192);
+        self.rodata.extend_from_slice(&[0u8; 5200]);
         if self.is_feros() {
             // FerOS heap bump pointer/end (initialised by
             // `_start` from the image end + stack reservation),
@@ -1130,12 +1142,12 @@ impl Emitter {
             // file image, from which `_start` derives the stack
             // top and heap bounds (docs/design/FEROS-TARGET.md
             // §2). These two quads are FerOS-only, so the
-            // 56-byte tail the macOS writer assumes is unchanged
+            // 5200-byte tail the macOS writer assumes is unchanged
             // on every other target.
             self.data
-                .insert("ferra_feros_heap_cur".to_string(), argc_off + 56);
+                .insert("ferra_feros_heap_cur".to_string(), argc_off + 5200);
             self.data
-                .insert("ferra_feros_heap_end".to_string(), argc_off + 64);
+                .insert("ferra_feros_heap_end".to_string(), argc_off + 5208);
             self.rodata.extend_from_slice(&[0u8; 16]);
             self.data
                 .insert("ferra_image_end".to_string(), self.rodata.len());
@@ -1214,14 +1226,12 @@ impl Emitter {
     /// Patch every rel32 fixup for the macOS target. Code and
     /// local labels resolve against `__text` (as on Linux);
     /// `.rodata` symbols resolve against `__const`, EXCEPT the
-    /// seven writable quads at the rodata tail (`ferra_argc`,
-    /// `ferra_argv`, `ferra_freelist`, `ferra_freecount`,
-    /// `ferra_arena_cur`, `ferra_arena_end`, `ferra_alloc_lock`),
+    /// writable tail at the rodata end (allocator v2 state),
     /// which live in `__DATA.__data` after the 8-byte
     /// image-loader-cache word; imports resolve to the `__stubs`
     /// slot for that symbol (not an IAT slot as on Windows).
     fn resolve_fixups_macos(&mut self, layout: &MachoLayout) -> Result<(), String> {
-        // The seven writable quads are the last 56 bytes of the
+        // The writable tail is the last 5200 bytes of the
         // rodata buffer (`build_rodata` appends them last).
         let quads_base = self.rodata.len() - MAC_DATA_QUADS_BYTES;
         for fx in &self.fixups {
@@ -1703,7 +1713,7 @@ struct MachoLayout {
     helper_off: usize,
     helper_vaddr: u64,
     /// Offset / address of `__const` within `__text`, and its
-    /// length (rodata without the 56-byte writable-quad tail,
+    /// length (rodata without the 5200-byte writable tail,
     /// which lives in `__DATA` instead).
     const_off: usize,
     const_vaddr: u64,
@@ -1713,6 +1723,10 @@ struct MachoLayout {
     /// File offset / virtual address of `__DATA`.
     data_fileoff: u64,
     data_vaddr: u64,
+    /// `__DATA` segment file size (== vmsize), page-rounded.
+    /// Allocator v2's 5200-byte writable tail makes this two
+    /// pages (5208 + lazy pointers + `__got` > 4096).
+    data_filesz: u64,
     /// Address of the first `__la_symbol_ptr` slot.
     la_vaddr: u64,
     /// Address of the single `__got` slot (`dyld_stub_binder`).
@@ -1733,6 +1747,10 @@ fn macho_layout(code_len: usize, rodata_len: usize) -> MachoLayout {
     let text_filesz = align_up(MAC_TEXT_OFF + (const_off + const_len) as u64, MAC_PAGE);
     let data_fileoff = text_filesz;
     let data_vaddr = MAC_TEXT_VADDR + data_fileoff;
+    let data_filesz = align_up(
+        8 + MAC_DATA_QUADS_BYTES as u64 + MAC_IMPORTS.len() as u64 * 8 + 8,
+        MAC_PAGE,
+    );
     MachoLayout {
         text_vaddr,
         stubs_off,
@@ -1745,14 +1763,13 @@ fn macho_layout(code_len: usize, rodata_len: usize) -> MachoLayout {
         text_filesz,
         data_fileoff,
         data_vaddr,
-        // `__data` is 64 bytes (8-byte image-loader-cache word
-        // + the 56 writable quads), so the lazy pointers start
-        // at data + 64 and the single `__got` slot at
-        // data + 64 + 8 * n_imports.
+        // `__data` is 8 (cache word) + 5200 (writable tail)
+        // bytes, so lazy pointers start at data + 5208.
         la_vaddr: data_vaddr + 8 + MAC_DATA_QUADS_BYTES as u64,
         got_vaddr: data_vaddr + 8 + MAC_DATA_QUADS_BYTES as u64 + MAC_IMPORTS.len() as u64 * 8,
-        linkedit_fileoff: data_fileoff + MAC_PAGE,
-        linkedit_vaddr: MAC_TEXT_VADDR + data_fileoff + MAC_PAGE,
+        data_filesz,
+        linkedit_fileoff: data_fileoff + data_filesz,
+        linkedit_vaddr: MAC_TEXT_VADDR + data_fileoff + data_filesz,
     }
 }
 
@@ -2122,9 +2139,9 @@ fn write_macho(
         &mut cmds,
         "__DATA",
         layout.data_vaddr,
-        MAC_PAGE,
+        layout.data_filesz,
         layout.data_fileoff,
-        MAC_PAGE,
+        layout.data_filesz,
         3,
         3,
         3,
@@ -2294,11 +2311,11 @@ fn write_macho(
         let rel = layout.helper_vaddr as i64 - (entry_vaddr + 10) as i64;
         out[at + 6..at + 10].copy_from_slice(&(rel as i32).to_le_bytes());
     }
-    // __const: rodata without the writable-quad tail.
+    // __const: rodata without the writable tail.
     out[text_base + layout.const_off..text_base + layout.const_off + layout.const_len]
         .copy_from_slice(&rodata[..layout.const_len]);
     // __data: the image-loader-cache word (zero; dyld fills it
-    // in) followed by the 56 writable quads (the rodata tail).
+    // in) followed by the writable tail (allocator v2).
     let dbase = layout.data_fileoff as usize;
     out[dbase + 8..dbase + 8 + MAC_DATA_QUADS_BYTES]
         .copy_from_slice(&rodata[rodata.len() - MAC_DATA_QUADS_BYTES..]);
@@ -2443,16 +2460,27 @@ impl Emitter {
             self.u32(FEROS_STACK_SIZE as u32);
             self.bytes(&[0x48, 0x89, 0xC4]); // mov %rax, %rsp
             self.bytes(&[0x48, 0x83, 0xE4, 0xF0]); // and $-16, %rsp
-            // heap_cur = align_up(image_top, 4096);
-            // heap_end = heap_cur + heap - 4096 (one
-            // page of slack for the loader's page rounding).
-            self.bytes(&[0x48, 0x05]); // add $4095, %rax
-            self.u32(4095);
-            self.bytes(&[0x48, 0x25, 0x00, 0xF0, 0xFF, 0xFF]); // and $-4096, %rax
-            self.store_rip(RAX, "ferra_feros_heap_cur");
-            self.bytes(&[0x48, 0x05]); // add $(heap - 4096), %rax
-            self.u32((self.feros_heap - 4096) as u32);
-            self.store_rip(RAX, "ferra_feros_heap_end");
+            if self.feros_heap > FEROS_BIGHEAP_THRESHOLD {
+                // Big heap: heap_cur = FEROS_BIGHEAP_BASE,
+                // heap_end = base + heap - 4096. The kernel
+                // demand-maps the window on page faults.
+                self.mov_imm64_reg(RAX, FEROS_BIGHEAP_BASE);
+                self.store_rip(RAX, "ferra_feros_heap_cur");
+                self.bytes(&[0x48, 0x05]); // add $(heap - 4096), %rax
+                self.u32((self.feros_heap - 4096) as u32);
+                self.store_rip(RAX, "ferra_feros_heap_end");
+            } else {
+                // heap_cur = align_up(image_top, 4096);
+                // heap_end = heap_cur + heap - 4096 (one
+                // page of slack for the loader's page rounding).
+                self.bytes(&[0x48, 0x05]); // add $4095, %rax
+                self.u32(4095);
+                self.bytes(&[0x48, 0x25, 0x00, 0xF0, 0xFF, 0xFF]); // and $-4096, %rax
+                self.store_rip(RAX, "ferra_feros_heap_cur");
+                self.bytes(&[0x48, 0x05]); // add $(heap - 4096), %rax
+                self.u32((self.feros_heap - 4096) as u32);
+                self.store_rip(RAX, "ferra_feros_heap_end");
+            }
             // argc/argv from the argv page.
             self.mov_imm64_reg(RAX, FEROS_ARGV_ADDR);
             self.mem_base(&[0x8B], RCX, RAX, 0); // mov (%rax), %rcx (argc)
@@ -2953,6 +2981,9 @@ impl Emitter {
                     // v4.0: a trait object drops via its vtable
                     // (the drop function, then freeing the box).
                     DropKind::Dyn => "ferra_dyn_drop",
+                    // v4.11: a closure drops via its
+                    // environment drop function.
+                    DropKind::Closure => "ferra_closure_drop",
                 };
                 self.mov_slot_to_reg(*src, RDI);
                 self.call_sym(helper);
@@ -3759,6 +3790,12 @@ impl Emitter {
         // primitives factored out of the inline syscall sites, one
         // implementation per target.
         self.emit_write_fd();
+        if self.is_windows() {
+            // v4.11: `std::io` fd resolution + EOF-translating
+            // `ReadFile` wrapper (Windows only; see below).
+            self.emit_win_fd_handle();
+            self.emit_win_read();
+        }
         self.emit_exit();
         self.emit_futex_wait();
         self.emit_futex_wake();
@@ -3792,6 +3829,7 @@ impl Emitter {
         self.emit_string_from_bytes();
         self.emit_str_concat();
         self.emit_str_slice();
+        self.emit_stdlib_batch();
         self.emit_string_from_char();
         self.emit_int_to_string();
         self.emit_bool_to_string();
@@ -3923,6 +3961,8 @@ impl Emitter {
             self.emit_dyn_vtables_init(prog);
         }
         self.emit_dyn_drop();
+        // v4.11: closure environment drop helper.
+        self.emit_closure_drop();
         // v4.0: `Condvar` (§6/§8.4) — the condition-variable
         // runtime (futex generation counter on Linux,
         // CONDITION_VARIABLE on Windows, pthread_cond_t on
@@ -4474,84 +4514,327 @@ impl Emitter {
         self.pop_reg(RAX);
     }
 
-    /// `ferra_alloc(size in %rdi) -> %rax`: mmap one fresh
-    /// page-rounded region and return a pointer 8 bytes past its
-    /// base; the mapped size is stored at `[ptr - 8]` so
-    /// `ferra_free` can munmap it. Never returns null: an mmap
-    /// failure (negative return) panics with exit 101.
-    /// Clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11.
-    /// `ferra_alloc(size in %rdi) -> %rax`: return a pointer 8
-    /// bytes past a page-rounded region; the mapped size is
-    /// stored at `[ptr - 8]` so `ferra_free` can munmap it.
-    /// Never returns null: an mmap failure (negative return)
-    /// panics with exit 101.
-    ///
-    /// RAM optimisation (slab/arena): requests with
-    /// `size + 8 <= 4088` are packed several-per-page into a
-    /// bump arena — one 4 KiB page holds many small strings
-    /// instead of one string per page. An arena block stores
-    /// `size + 8` at `[ptr - 8]` (so `ferra_realloc` still
-    /// reads the usable size as `stored - 8`, and the value
-    /// is always `< 4096`, which is how `ferra_free` tells
-    /// an arena block from a mapped region). `ferra_free` is
-    /// a no-op for arena blocks — the compiler is
-    /// short-lived, so arena pages leak until exit.
-    /// Larger requests use the B9 freelist / mmap path.
-    /// Thread-safe: the whole function runs under the
-    /// allocator lock (`emit_alloc_lock_acquire` /
-    /// `emit_alloc_lock_release`) — the arena bump pointer,
-    /// the freelist, and the `mmap` refill are all shared
-    /// state (docs/design/NET.md §7 Q16). The refill retry jumps to the
-    /// internal `alloc_body` label, not back to the symbol
-    /// entry, so the lock is taken exactly once per call.
-    /// Mirrors `runtime_alloc` in `codegen_runtime.fer`.
+    // ---------- allocator v2 helpers (docs/design/ALLOC-V2.md) ----------
+
+    /// `bt/bts/btr $imm8, %reg` (0F BA /ext ib): ext 4 = bt,
+    /// 5 = bts, 6 = btr. Sets CF from the tested bit.
+    fn bit_imm(&mut self, ext: u8, reg: u8, imm: u8) {
+        self.b(rex(true, false, reg >= 8));
+        self.bytes(&[0x0F, 0xBA]);
+        self.b(modrm(3, ext, reg));
+        self.b(imm);
+    }
+
+    /// `lea (%base,%index,scale), %dst` (scale 1 or 8).
+    fn lea_index(&mut self, dst: u8, base: u8, index: u8, scale: u8) {
+        let scale_bits = if scale == 8 { 3 } else { 0 };
+        self.b(rex(true, dst >= 8, base >= 8) | if index >= 8 { 0x02 } else { 0 });
+        self.b(0x8D);
+        self.b(modrm(0, dst, 4));
+        self.b((scale_bits << 6) | ((index & 7) << 3) | (base & 7));
+    }
+
+    /// `cmp $imm32, %reg` (81 /7 id).
+    fn cmp_imm32_reg(&mut self, reg: u8, imm: u32) {
+        self.b(rex(true, false, reg >= 8));
+        self.b(0x81);
+        self.b(modrm(3, 7, reg));
+        self.u32(imm);
+    }
+
+    /// `incq/decq <data symbol>(%rip)` (FF /0, FF /1).
+    fn mem_rip_incdec(&mut self, ext: u8, symbol: &str) {
+        self.b(rex(true, false, false));
+        self.b(0xFF);
+        self.b(modrm(0, ext, 5));
+        self.fixup(Target::Data(symbol.to_string()));
+    }
+
+    /// `add/sub %reg, <data symbol>(%rip)` (01 /r, 29 /r).
+    fn alu_rip(&mut self, opcode: u8, reg: u8, symbol: &str) {
+        self.b(rex(true, reg >= 8, false));
+        self.b(opcode);
+        self.b(modrm(0, reg, 5));
+        self.fixup(Target::Data(symbol.to_string()));
+    }
+
+    /// Size class of a block total in `%rax` -> `%rcx`
+    /// (docs/design/ALLOC-V2.md): exact classes `total / 8`
+    /// up to 4096, then 4 subclasses per octave. Clobbers
+    /// `%rax` and `%r10`. `p` is this site's label prefix.
+    fn emit_alloc_class(&mut self, big: &'static str, done: &'static str) {
+        self.cmp_imm32_reg(RAX, 4096);
+        self.jcc_local(CC_JA, big);
+        self.rr(&[0x89], RAX, RCX); // mov %rax, %rcx
+        self.shift_imm8(5, RCX, 3); // shr $3, %rcx
+        self.jmp_local(done);
+        self.local(big);
+        self.rr(&[0x0F, 0xBD], R10, RAX); // bsr %rax, %r10
+        self.rr(&[0x89], R10, RCX); // mov %r10, %rcx
+        self.imm8_reg(5, RCX, 2); // sub $2, %rcx
+        self.shift_cl(5, RAX); // shr %cl, %rax
+        self.imm8_reg(4, RAX, 3); // and $3, %rax
+        self.mem_base(&[0x8D], RCX, R10, -12); // lea -12(%r10), %rcx
+        self.shift_imm8(4, RCX, 2); // shl $2, %rcx
+        self.rr(&[0x01], RAX, RCX); // add %rax, %rcx
+        // add $513, %rcx
+        self.bytes(&[0x48, 0x81, 0xC1]);
+        self.u32(513);
+        self.local(done);
+    }
+
+    /// Push a freed block onto its size-class free list:
+    /// block base in `%r8`, unmarked total in `%rax`, header
+    /// already marked by the caller. Clobbers rax/rcx/rdx/r10.
+    fn emit_bucket_insert(&mut self, big: &'static str, done: &'static str) {
+        self.emit_alloc_class(big, done);
+        self.lea_rip(RDX, "ferra_buckets");
+        self.lea_index(RDX, RDX, RCX, 8); // lea (%rdx,%rcx,8), %rdx
+        self.mem_base(&[0x8B], RAX, RDX, 0); // mov (%rdx), %rax (old head)
+        self.mem_base(&[0x89], RAX, R8, 8); // mov %rax, 8(%r8) (next)
+        self.mem_base(&[0x89], R8, RDX, 0); // mov %r8, (%rdx) (head)
+    }
+
+    /// `mov (%base,%index,8), %reg` / `mov %reg, (%base,%index,8)`.
+    fn mem_index(&mut self, opcode: u8, reg: u8, base: u8, index: u8) {
+        self.b(rex(true, reg >= 8, base >= 8) | if index >= 8 { 0x02 } else { 0 });
+        self.b(opcode);
+        self.b(modrm(0, reg, 4));
+        self.b((3 << 6) | ((index & 7) << 3) | (base & 7));
+    }
+
+    /// Quarantine ring enqueue + eviction
+    /// (docs/design/ALLOC-V2.md): block base in `%rsi`,
+    /// unmarked total in `%rax`. Marks the header (payload
+    /// untouched — use-after-drop reads still observe it),
+    /// evicts oldest blocks to the free lists while over the
+    /// count/byte caps, then enqueues. The 2 MiB ring is
+    /// lazily mmap'd on hosted targets and BSS-resident on
+    /// freestanding. Clobbers rax/rcx/rdx/rsi/r8/r10 (and
+    /// preserves rbx/r12/r13). Falls through when done.
+    /// Label params: have_ring, enqueue, evcheck, evict,
+    /// evdone, qdone, clsbig, clsdone.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_quarantine(
+        &mut self,
+        have_ring: &'static str,
+        enqueue: &'static str,
+        evcheck: &'static str,
+        evict: &'static str,
+        evdone: &'static str,
+        qdone: &'static str,
+        clsbig: &'static str,
+        clsdone: &'static str,
+        byte_cap: u32,
+    ) {
+        self.rr(&[0x89], RAX, RCX); // mov %rax, %rcx
+        self.bit_imm(5, RCX, 63); // bts $63, %rcx (free-mark)
+        self.mem_base(&[0x89], RCX, RSI, 0); // mov %rcx, (%rsi)
+        if !self.is_freestanding() {
+            self.load_rip(RCX, "ferra_q_ring");
+            self.rr(&[0x85], RCX, RCX);
+            self.jcc_local(CC_JNE, have_ring);
+            self.push_reg(RBX);
+            self.push_reg(R12);
+            self.push_reg(R13);
+            self.rr(&[0x89], RSI, RBX); // save base
+            self.rr(&[0x89], RAX, R12); // save total
+            if self.is_windows() {
+                self.bytes(&[0x31, 0xC9]); // xor %ecx, %ecx
+                self.mov_imm32_reg(RDX, 2097152);
+                self.mov_imm32_reg(R8, 0x3000);
+                self.mov_imm32_reg(R9, 4);
+                self.win_prologue(0);
+                self.win_call("VirtualAlloc");
+                self.rr(&[0x85], RAX, RAX);
+                self.jcc_code(CC_JE, "ferra_panic_oom");
+            } else if self.is_macos() {
+                self.bytes(&[0x31, 0xFF]);
+                self.mov_imm32_reg(RSI, 2097152);
+                self.mov_imm32_reg(RDX, 3);
+                self.mov_imm32_reg(RCX, 0x1002);
+                self.mov_imm32_reg(R8, 0xFFFF_FFFF);
+                self.bytes(&[0x45, 0x31, 0xC9]);
+                self.mac_call("mmap");
+                self.imm8_reg(7, RAX, 0xFF);
+                self.jcc_code(CC_JE, "ferra_panic_oom");
+            } else {
+                self.mov_imm32_reg(RSI, 2097152);
+                self.bytes(&[0x31, 0xFF]);
+                self.bytes(&[0xB8, 0x09, 0x00, 0x00, 0x00]);
+                self.bytes(&[0xBA, 0x03, 0x00, 0x00, 0x00]);
+                self.bytes(&[0x41, 0xBA, 0x22, 0x00, 0x00, 0x00]);
+                self.bytes(&[0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]);
+                self.bytes(&[0x45, 0x31, 0xC9]);
+                self.syscall();
+                self.rr(&[0x85], RAX, RAX);
+                self.jcc_code(CC_JS, "ferra_panic_oom");
+            }
+            self.store_rip(RAX, "ferra_q_ring");
+            self.rr(&[0x89], RBX, RSI); // restore base
+            self.rr(&[0x89], R12, RAX); // restore total
+            self.pop_reg(R13);
+            self.pop_reg(R12);
+            self.pop_reg(RBX);
+            self.local(have_ring);
+        }
+        self.local(evcheck);
+        self.load_rip(RCX, "ferra_q_count");
+        self.cmp_imm32_reg(RCX, 262144);
+        self.jcc_local(CC_JAE, evict);
+        self.load_rip(RCX, "ferra_q_bytes");
+        self.rr(&[0x01], RAX, RCX); // add %rax, %rcx (bytes + total)
+        self.cmp_imm32_reg(RCX, byte_cap);
+        self.jcc_local(CC_JBE, enqueue);
+        self.load_rip(RCX, "ferra_q_count");
+        self.rr(&[0x85], RCX, RCX);
+        self.jcc_local(CC_JE, enqueue);
+        self.local(evict);
+        self.push_reg(RSI); // save new block base
+        self.push_reg(RAX); // save new total
+        self.load_rip(RDX, "ferra_q_ring");
+        self.load_rip(RCX, "ferra_q_head");
+        self.mem_index(0x8B, RSI, RDX, RCX); // mov (%rdx,%rcx,8), %rsi (evicted)
+        self.reg_op(&[0xFF], 0, RCX); // inc %rcx
+        self.cmp_imm32_reg(RCX, 262144);
+        self.jcc_local(CC_JB, evdone);
+        self.mov_imm32_reg(RCX, 0);
+        self.local(evdone);
+        self.store_rip(RCX, "ferra_q_head");
+        self.mem_rip_incdec(1, "ferra_q_count"); // decq
+        self.mem_base(&[0x8B], RAX, RSI, 0); // evicted total (marked)
+        self.bit_imm(6, RAX, 63);
+        self.alu_rip(0x29, RAX, "ferra_q_bytes"); // sub %rax, q_bytes
+        self.rr(&[0x89], RSI, R8); // block for insert
+        self.emit_bucket_insert(clsbig, clsdone);
+        self.pop_reg(RAX);
+        self.pop_reg(RSI);
+        self.jmp_local(evcheck);
+        self.local(enqueue);
+        self.load_rip(RDX, "ferra_q_ring");
+        self.load_rip(RCX, "ferra_q_tail");
+        self.mem_index(0x89, RSI, RDX, RCX); // mov %rsi, (%rdx,%rcx,8)
+        self.reg_op(&[0xFF], 0, RCX); // inc %rcx
+        self.cmp_imm32_reg(RCX, 262144);
+        self.jcc_local(CC_JB, qdone);
+        self.mov_imm32_reg(RCX, 0);
+        self.local(qdone);
+        self.store_rip(RCX, "ferra_q_tail");
+        self.mem_rip_incdec(0, "ferra_q_count"); // incq
+        self.alu_rip(0x01, RAX, "ferra_q_bytes"); // add %rax, q_bytes
+    }
+
+    /// `ferra_alloc(size in %rdi) -> %rax`: allocator v2
+    /// (docs/design/ALLOC-V2.md). Small blocks (total <= 4096)
+    /// come from exact size-class free lists or a 256 KiB bump
+    /// chunk; larger requests take a page-rounded mmap region.
+    /// Header (block total, bit 63 = freed mark) at `[ptr-8]`.
+    /// Never returns null. Thread-safe under the allocator
+    /// lock. Mirrors `runtime_alloc` in `codegen_runtime.fer`.
     fn emit_alloc(&mut self) {
         self.sym("ferra_alloc");
         self.emit_alloc_lock_acquire("al_spin", "al_done");
-        self.local("alloc_body");
-        // Arena fast path: size + 8 <= 4088.
+        self.push_reg(RBX);
+        self.push_reg(R12);
+        self.push_reg(R13);
         self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax
-        self.imm8_reg(0, RAX, 8); // add $8, %rax (stored value)
-        self.mov_imm32_reg(RCX, 4088);
-        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax
-        self.jcc_local(CC_JA, "alloc_big");
-        // Block total = (size + 8 + 7) & ~7, 8-aligned.
-        self.rr(&[0x89], RAX, RDX); // mov %rax, %rdx
-        self.imm8_reg(0, RDX, 7); // add $7, %rdx
-        self.imm8_reg(4, RDX, 0xF8); // and $-8, %rdx
+        self.imm8_reg(0, RAX, 15); // add $15, %rax
+        self.imm8_reg(4, RAX, 0xF8); // and $-8, %rax (total)
+        self.imm8_reg(7, RAX, 16); // cmp $16, %rax
+        self.jcc_local(CC_JAE, "al_sz");
+        self.mov_imm32_reg(RAX, 16);
+        self.local("al_sz");
+        self.rr(&[0x89], RAX, RBX); // mov %rax, %rbx (total needed)
+        self.cmp_imm32_reg(RAX, 4096);
+        self.jcc_local(CC_JA, "alloc_mmap");
+        self.emit_alloc_class("al_clsbig", "al_clsdone");
+        self.rr(&[0x89], RCX, R12); // mov %rcx, %r12 (class)
+        self.local("al_class");
+        self.cmp_imm32_reg(R12, 513);
+        self.jcc_local(CC_JAE, "al_bump");
+        self.lea_rip(RDX, "ferra_buckets");
+        self.lea_index(RDX, RDX, R12, 8); // &bucket head
+        self.mem_base(&[0x8B], RSI, RDX, 0); // mov (%rdx), %rsi (node)
+        self.mov_imm32_reg(R9, 64); // scan cap per class
+        self.local("al_scan");
+        self.rr(&[0x85], RSI, RSI);
+        self.jcc_local(CC_JE, "al_next");
+        self.mem_base(&[0x8B], RAX, RSI, 0); // mov (%rsi), %rax
+        self.bit_imm(6, RAX, 63); // btr $63, %rax
+        self.rr(&[0x39], RBX, RAX); // cmp %rbx, %rax
+        self.jcc_local(CC_JAE, "al_found");
+        self.reg_op(&[0xFF], 1, R9); // dec %r9
+        self.jcc_local(CC_JE, "al_next");
+        self.mem_base(&[0x8D], RDX, RSI, 8); // lea 8(%rsi), %rdx (prev link)
+        self.mem_base(&[0x8B], RSI, RDX, 0); // mov (%rdx), %rsi
+        self.jmp_local("al_scan");
+        self.local("al_next");
+        self.reg_op(&[0xFF], 0, R12); // inc %r12
+        self.jmp_local("al_class");
+        self.local("al_found");
+        self.mem_base(&[0x8B], RCX, RSI, 8); // mov 8(%rsi), %rcx (next)
+        self.mem_base(&[0x89], RCX, RDX, 0); // mov %rcx, (%rdx) (unlink)
+        self.mem_base(&[0x8B], RAX, RSI, 0);
+        self.bit_imm(6, RAX, 63);
+        self.rr(&[0x89], RAX, R13); // mov %rax, %r13
+        self.rr(&[0x29], RBX, R13); // sub %rbx, %r13 (remainder)
+        self.imm8_reg(7, R13, 32); // cmp $32, %r13
+        self.jcc_local(CC_JB, "al_whole");
+        self.mem_base(&[0x89], RBX, RSI, 0); // mov %rbx, (%rsi) (header)
+        self.lea_index(RDI, RSI, RBX, 1); // lea (%rsi,%rbx), %rdi (remainder)
+        self.rr(&[0x89], R13, RAX); // mov %r13, %rax
+        self.rr(&[0x89], RAX, RCX);
+        self.bit_imm(5, RCX, 63);
+        self.mem_base(&[0x89], RCX, RDI, 0); // marked remainder header
+        self.rr(&[0x89], RDI, R8); // block for insert
+        self.emit_bucket_insert("al_sclsbig", "al_sclsdone");
+        self.mem_base(&[0x8D], RAX, RSI, 8); // lea 8(%rsi), %rax
+        self.jmp_local("al_ret");
+        self.local("al_whole");
+        self.rr(&[0x89], R13, RAX);
+        self.rr(&[0x01], RBX, RAX); // add %rbx, %rax (original total)
+        self.mem_base(&[0x89], RAX, RSI, 0);
+        self.mem_base(&[0x8D], RAX, RSI, 8);
+        self.jmp_local("al_ret");
+        self.local("al_bump");
         self.load_rip(RCX, "ferra_arena_cur");
         self.rr(&[0x89], RCX, RSI); // mov %rcx, %rsi (block base)
-        self.rr(&[0x01], RDX, RCX); // add %rdx, %rcx (new cur)
+        self.rr(&[0x01], RBX, RCX); // add %rbx, %rcx (new cur)
         self.load_rip(R8, "ferra_arena_end");
         self.rr(&[0x39], R8, RCX); // cmp %r8, %rcx
         self.jcc_local(CC_JA, "arena_refill");
-        self.mem_base(&[0x89], RAX, RSI, 0); // mov %rax, (%rsi)
+        self.mem_base(&[0x89], RBX, RSI, 0);
         self.store_rip(RCX, "ferra_arena_cur");
-        self.mem_base(&[0x8D], RAX, RSI, 8); // lea 8(%rsi), %rax
-        self.jmp_local("alloc_unlock");
-        // Refill: map one fresh 4096-byte arena page, then retry.
-        // Blocks start 8 bytes past the page base. Linux: `mmap`;
-        // Windows: `VirtualAlloc` (NULL on failure, not a negative
-        // errno — hence the null check, not a sign check).
+        self.mem_base(&[0x8D], RAX, RSI, 8);
+        self.jmp_local("al_ret");
+        // Refill: recycle the chunk tail (>= 32 bytes) onto its
+        // free list, then map a fresh 256 KiB chunk.
         self.local("arena_refill");
-        self.push_reg(RDI); // save requested size
+        self.load_rip(RSI, "ferra_arena_cur");
+        self.rr(&[0x85], RSI, RSI);
+        self.jcc_local(CC_JE, "arena_map");
+        self.load_rip(RAX, "ferra_arena_end");
+        self.rr(&[0x29], RSI, RAX); // sub %rsi, %rax (tail size)
+        self.imm8_reg(7, RAX, 32);
+        self.jcc_local(CC_JB, "arena_map");
+        self.rr(&[0x89], RAX, RCX);
+        self.bit_imm(5, RCX, 63);
+        self.mem_base(&[0x89], RCX, RSI, 0); // marked tail header
+        self.rr(&[0x89], RSI, R8);
+        self.emit_bucket_insert("al_tclsbig", "al_tclsdone");
+        self.local("arena_map");
         if self.is_windows() {
             self.bytes(&[0x31, 0xC9]); // xor %ecx, %ecx (lpAddress = NULL)
-            self.mov_imm32_reg(RDX, 4096); // dwSize
+            self.mov_imm32_reg(RDX, 262144); // dwSize
             self.mov_imm32_reg(R8, 0x3000); // MEM_COMMIT|MEM_RESERVE
             self.mov_imm32_reg(R9, 4); // PAGE_READWRITE
             self.win_prologue(0);
             self.win_call("VirtualAlloc");
-            self.rr(&[0x85], RAX, RAX); // test %rax, %rax
-            self.jcc_code(CC_JE, "ferra_panic_oom"); // NULL on failure
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_code(CC_JE, "ferra_panic_oom");
         } else if self.is_macos() {
-            // macOS: `_mmap(NULL, 4096, PROT_READ|PROT_WRITE,
-            // MAP_PRIVATE|MAP_ANON, -1, 0)`. Failure is MAP_FAILED
-            // (-1), not a sign check (a mapped address is never
-            // -1). Alignment: `push %rdi` above left rsp%16==0,
-            // so the call is aligned.
             self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (addr = NULL)
-            self.mov_imm32_reg(RSI, 4096); // length
+            self.mov_imm32_reg(RSI, 262144); // length
             self.mov_imm32_reg(RDX, 3); // PROT_READ|PROT_WRITE
             self.mov_imm32_reg(RCX, 0x1002); // MAP_PRIVATE|MAP_ANON
             self.mov_imm32_reg(R8, 0xFFFF_FFFF); // fd = -1
@@ -4560,168 +4843,111 @@ impl Emitter {
             self.imm8_reg(7, RAX, 0xFF); // cmp $-1, %rax
             self.jcc_code(CC_JE, "ferra_panic_oom"); // MAP_FAILED
         } else {
-            self.mov_imm32_reg(RSI, 4096); // length
+            self.mov_imm32_reg(RSI, 262144); // length
             self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (addr = 0)
             self.bytes(&[0xB8, 0x09, 0x00, 0x00, 0x00]); // mov $9, %eax (mmap)
-            self.bytes(&[0xBA, 0x03, 0x00, 0x00, 0x00]); // mov $3, %edx (PROT_READ|WRITE)
-            self.bytes(&[0x41, 0xBA, 0x22, 0x00, 0x00, 0x00]); // mov $0x22, %r10d (MAP_PRIVATE|ANONYMOUS)
+            self.bytes(&[0xBA, 0x03, 0x00, 0x00, 0x00]); // mov $3, %edx
+            self.bytes(&[0x41, 0xBA, 0x22, 0x00, 0x00, 0x00]); // mov $0x22, %r10d
             self.bytes(&[0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov $-1, %r8
-            self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (offset = 0)
+            self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d
             self.syscall();
-            self.rr(&[0x85], RAX, RAX); // test %rax, %rax
-            self.jcc_code(CC_JS, "ferra_panic_oom"); // mmap error is negative
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_code(CC_JS, "ferra_panic_oom");
         }
-        self.mem_base(&[0x8D], RCX, RAX, 8); // lea 8(%rax), %rcx (cur)
-        self.store_rip(RCX, "ferra_arena_cur");
-        self.mem_base(&[0x8D], RCX, RAX, 4096); // lea 4096(%rax), %rcx (end)
+        self.store_rip(RAX, "ferra_arena_cur");
+        self.mem_base(&[0x8D], RCX, RAX, 262144); // lea 262144(%rax), %rcx
         self.store_rip(RCX, "ferra_arena_end");
-        self.pop_reg(RDI); // requested size
-        self.jmp_local("alloc_body"); // retry with a fresh page (lock still held)
-        // Freelist fast path (B0 follow-up A): %rax still
-        // holds size + 8 from the arena attempt.
-        self.local("alloc_big");
-        self.mov_imm32_reg(RCX, 4096);
-        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax
-        self.jcc_local(CC_JA, "alloc_mmap");
-        self.load_rip(RCX, "ferra_freelist");
-        self.rr(&[0x85], RCX, RCX); // test %rcx, %rcx
-        self.jcc_local(CC_JE, "alloc_mmap");
-        self.mem_base(&[0x8B], RAX, RCX, 0); // mov (%rcx), %rax (next)
-        self.store_rip(RAX, "ferra_freelist");
-        self.load_rip(RDX, "ferra_freecount");
-        self.imm8_reg(5, RDX, 1); // sub $1, %rdx
-        self.store_rip(RDX, "ferra_freecount");
-        self.mov_imm32_reg(RDX, 4096);
-        self.mem_base(&[0x89], RDX, RCX, 0); // mov %rdx, (%rcx) (size)
-        self.rr(&[0x89], RCX, RAX); // mov %rcx, %rax
-        self.imm8_reg(0, RAX, 8); // add $8, %rax
-        self.jmp_local("alloc_unlock");
-        // Slow path: map one fresh page-rounded region. Linux:
-        // `mmap`; Windows: `VirtualAlloc` (same rounding, same
-        // size stored at `[ptr - 8]`).
+        self.jmp_local("al_bump");
+        // Large: page-rounded mmap region, header = mapped size.
         self.local("alloc_mmap");
-        self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax
-        // add $4103, %rax: size + 8 (header) + 4095 (rounding)
-        self.bytes(&[0x48, 0x05, 0x07, 0x10, 0x00, 0x00]);
-        // and $-4096, %rax: round down to a page multiple
-        self.bytes(&[0x48, 0x25, 0x00, 0xF0, 0xFF, 0xFF]);
-        self.push_reg(RAX); // save mapped size
+        self.rr(&[0x89], RBX, RAX); // mov %rbx, %rax (total)
+        self.bytes(&[0x48, 0x05, 0xFF, 0x0F, 0x00, 0x00]); // add $4095, %rax
+        self.bytes(&[0x48, 0x25, 0x00, 0xF0, 0xFF, 0xFF]); // and $-4096, %rax
+        self.rr(&[0x89], RAX, R13); // mov %rax, %r13 (mapped size)
         if self.is_windows() {
             self.rr(&[0x89], RAX, RDX); // mov %rax, %rdx (dwSize)
-            self.bytes(&[0x31, 0xC9]); // xor %ecx, %ecx (lpAddress = NULL)
-            self.mov_imm32_reg(R8, 0x3000); // MEM_COMMIT|MEM_RESERVE
-            self.mov_imm32_reg(R9, 4); // PAGE_READWRITE
+            self.bytes(&[0x31, 0xC9]); // xor %ecx, %ecx
+            self.mov_imm32_reg(R8, 0x3000);
+            self.mov_imm32_reg(R9, 4);
             self.win_prologue(0);
             self.win_call("VirtualAlloc");
-            self.pop_reg(RCX); // mapped size
-            self.rr(&[0x85], RAX, RAX); // test %rax, %rax
-            self.jcc_code(CC_JE, "ferra_panic_oom"); // NULL on failure
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_code(CC_JE, "ferra_panic_oom");
         } else if self.is_macos() {
-            // macOS: `_mmap(NULL, len, PROT_READ|PROT_WRITE,
-            // MAP_PRIVATE|MAP_ANON, -1, 0)` — same flags as the
-            // arena refill above; failure is MAP_FAILED (-1).
-            // `push %rax` above left rsp%16==0, so the call is
-            // aligned.
-            self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (length)
-            self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (addr = NULL)
-            self.mov_imm32_reg(RDX, 3); // PROT_READ|PROT_WRITE
-            self.mov_imm32_reg(RCX, 0x1002); // MAP_PRIVATE|MAP_ANON
-            self.mov_imm32_reg(R8, 0xFFFF_FFFF); // fd = -1
-            self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (offset = 0)
+            self.rr(&[0x89], RAX, RSI); // length
+            self.bytes(&[0x31, 0xFF]);
+            self.mov_imm32_reg(RDX, 3);
+            self.mov_imm32_reg(RCX, 0x1002);
+            self.mov_imm32_reg(R8, 0xFFFF_FFFF);
+            self.bytes(&[0x45, 0x31, 0xC9]);
             self.mac_call("mmap");
-            self.pop_reg(RCX); // mapped size
-            self.imm8_reg(7, RAX, 0xFF); // cmp $-1, %rax
-            self.jcc_code(CC_JE, "ferra_panic_oom"); // MAP_FAILED
+            self.imm8_reg(7, RAX, 0xFF);
+            self.jcc_code(CC_JE, "ferra_panic_oom");
         } else {
-            self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (length)
-            self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (addr = 0)
-            self.bytes(&[0xB8, 0x09, 0x00, 0x00, 0x00]); // mov $9, %eax (mmap)
-            self.bytes(&[0xBA, 0x03, 0x00, 0x00, 0x00]); // mov $3, %edx (PROT_READ|WRITE)
-            self.bytes(&[0x41, 0xBA, 0x22, 0x00, 0x00, 0x00]); // mov $0x22, %r10d (MAP_PRIVATE|ANONYMOUS)
-            self.bytes(&[0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov $-1, %r8
-            self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (offset = 0)
+            self.rr(&[0x89], RAX, RSI); // length
+            self.bytes(&[0x31, 0xFF]);
+            self.bytes(&[0xB8, 0x09, 0x00, 0x00, 0x00]);
+            self.bytes(&[0xBA, 0x03, 0x00, 0x00, 0x00]);
+            self.bytes(&[0x41, 0xBA, 0x22, 0x00, 0x00, 0x00]);
+            self.bytes(&[0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]);
+            self.bytes(&[0x45, 0x31, 0xC9]);
             self.syscall();
-            self.pop_reg(RCX); // mapped size
-            self.rr(&[0x85], RAX, RAX); // test %rax, %rax
-            self.jcc_code(CC_JS, "ferra_panic_oom"); // mmap error is negative
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_code(CC_JS, "ferra_panic_oom");
         }
-        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax)
+        self.mem_base(&[0x89], R13, RAX, 0); // mov %r13, (%rax) (mapped size)
         self.imm8_reg(0, RAX, 8); // add $8, %rax
-        self.local("alloc_unlock");
+        self.local("al_ret");
+        self.pop_reg(R13);
+        self.pop_reg(R12);
+        self.pop_reg(RBX);
         self.emit_alloc_lock_release("al_rel_done");
         self.ret();
     }
 
-    /// `ferra_free(ptr in %rdi)`: return the region `ptr` came
-    /// from. A null pointer is a no-op. Arena blocks (stored
-    /// size `< 4096`) are never returned — a no-op, since the
-    /// compiler is short-lived. Exactly-4096-byte regions are
-    /// pushed onto the `ferra_freelist` (B0 follow-up A, capped
-    /// at 4096 blocks); larger regions are munmapped as
-    /// before. Thread-safe: the freelist push/pop and the
-    /// `munmap` run under the allocator lock (see
-    /// `emit_alloc_lock_acquire`) — the freelist is shared
-    /// with `ferra_alloc` (docs/design/NET.md §7 Q16). The null check
-    /// runs before the lock is taken, so freeing null never
-    /// contends; so does the arena check below — the stored
-    /// size is written once at allocation time and never
-    /// changes, so a block whose size reads `< 4096` is an
-    /// arena block that touches no shared state, and freeing
-    /// it takes no lock at all. (A non-arena block re-reads
-    /// its size under the lock; the in-lock check below is
-    /// belt-and-braces.) Mirrors `runtime_free` in
-    /// `codegen_runtime.fer`.
+    /// `ferra_free(ptr in %rdi)`: allocator v2. Null, bogus
+    /// (< 16) and double frees are no-ops. Small blocks enter
+    /// the quarantine FIFO; large regions are munmapped.
+    /// Runs under the allocator lock. Mirrors `runtime_free`
+    /// in `codegen_runtime.fer`.
     fn emit_free(&mut self) {
         self.sym("ferra_free");
         self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
         self.jcc_local(CC_JE, "free_null");
-        self.mem_base(&[0x8B], RSI, RDI, -8); // mov -8(%rdi), %rsi (size)
-        self.mov_imm32_reg(RCX, 4096);
-        self.rr(&[0x39], RCX, RSI); // cmp %rcx, %rsi
-        self.jcc_local(CC_JB, "free_null"); // size < 4096 -> arena block
+        self.mem_base(&[0x8B], RAX, RDI, -8); // mov -8(%rdi), %rax (total)
+        self.bit_imm(4, RAX, 63); // bt $63, %rax (freed mark)
+        self.jcc_local(CC_JB, "free_null"); // CF set: double free
+        self.imm8_reg(7, RAX, 16); // cmp $16, %rax
+        self.jcc_local(CC_JB, "free_null");
         self.emit_alloc_lock_acquire("fl_spin", "fl_done");
-        self.mem_base(&[0x8B], RSI, RDI, -8); // mov -8(%rdi), %rsi (size)
-        self.mov_imm32_reg(RCX, 4096);
-        self.rr(&[0x39], RCX, RSI); // cmp %rcx, %rsi
-        self.jcc_local(CC_JB, "free_unlock"); // size < 4096 -> arena block
-        self.jcc_local(CC_JNE, "free_munmap"); // size != 4096 -> munmap
-        self.load_rip(RCX, "ferra_freecount");
-        self.mov_imm32_reg(RDX, 4096);
-        self.rr(&[0x39], RDX, RCX); // cmp %rdx, %rcx
-        self.jcc_local(CC_JAE, "free_munmap"); // count >= 4096 -> munmap
-        // Push: block base = ptr - 8; [base] = old head;
-        // head = base; count++.
-        self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax
-        self.imm8_reg(5, RAX, 8); // sub $8, %rax
-        self.load_rip(RCX, "ferra_freelist");
-        self.mem_base(&[0x89], RCX, RAX, 0); // mov %rcx, (%rax)
-        self.store_rip(RAX, "ferra_freelist");
-        self.load_rip(RCX, "ferra_freecount");
-        self.imm8_reg(0, RCX, 1); // add $1, %rcx
-        self.store_rip(RCX, "ferra_freecount");
+        self.mem_base(&[0x8D], RSI, RDI, -8); // lea -8(%rdi), %rsi (base)
+        self.mem_base(&[0x8B], RAX, RSI, 0); // mov (%rsi), %rax (total)
+        self.bit_imm(4, RAX, 63);
+        self.jcc_local(CC_JB, "free_unlock"); // double free
+        self.cmp_imm32_reg(RAX, 4096);
+        self.jcc_local(CC_JA, "free_munmap");
+        let byte_cap = if self.is_feros() { 8388608 } else { 25165824 };
+        self.emit_quarantine(
+            "f_qempty", "f_qtail", "f_evcheck", "f_evict", "f_evtail",
+            "f_qdone", "f_clsbig", "f_clsdone", byte_cap,
+        );
         self.jmp_local("free_unlock");
         self.local("free_munmap");
         if self.is_windows() {
-            // VirtualFree(base, 0, MEM_RELEASE): frees the whole
-            // region; the size must be 0 and the base the region
-            // base (ptr - 8).
             self.mem_base(&[0x8D], RCX, RDI, -8); // lea -8(%rdi), %rcx (base)
             self.bytes(&[0x31, 0xD2]); // xor %edx, %edx (dwSize = 0)
             self.mov_imm32_reg(R8, 0x8000); // MEM_RELEASE
             self.win_prologue(0);
             self.win_call("VirtualFree");
         } else if self.is_macos() {
-            // macOS: `_munmap(base, len)`; the result is ignored.
-            // `free_munmap` is reached by a jump with rsp%16==8,
-            // so `push %rax` aligns the stack for the call.
-            self.mem_base(&[0x8B], RSI, RDI, -8); // mov -8(%rdi), %rsi (size)
-            self.mem_base(&[0x8D], RDI, RDI, -8); // lea -8(%rdi), %rdi (base)
-            self.push_reg(RAX);
+            self.mem_base(&[0x8B], RSI, RDI, -8); // size
+            self.mem_base(&[0x8D], RDI, RDI, -8); // base
+            self.push_reg(RAX); // align for call
             self.mac_call("munmap");
             self.pop_reg(RAX);
         } else {
-            self.mem_base(&[0x8B], RSI, RDI, -8); // mov -8(%rdi), %rsi (size)
-            self.mem_base(&[0x8D], RDI, RDI, -8); // lea -8(%rdi), %rdi (base)
+            self.mem_base(&[0x8B], RSI, RDI, -8); // size
+            self.mem_base(&[0x8D], RDI, RDI, -8); // base
             self.bytes(&[0xB8, 0x0B, 0x00, 0x00, 0x00]); // mov $11, %eax (munmap)
             self.syscall();
         }
@@ -4732,36 +4958,45 @@ impl Emitter {
         self.ret();
     }
 
-    /// `ferra_realloc(ptr in %rdi, size in %rsi) -> %rax`: like
-    /// libc realloc, but over `ferra_alloc`/`ferra_free`. Copies
-    /// min(old usable size, new size) bytes. A null pointer behaves
-    /// like `ferra_alloc`.
+    /// `ferra_realloc(ptr in %rdi, size in %rsi) -> %rax`:
+    /// in place when the new size fits the old block, else
+    /// allocate-copy-free. Null behaves like `ferra_alloc`.
     fn emit_realloc(&mut self) {
         self.sym("ferra_realloc");
-        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
+        self.rr(&[0x85], RDI, RDI);
         self.jcc_local(CC_JNE, "re_grow");
         self.rr(&[0x89], RSI, RDI); // mov %rsi, %rdi
         self.jmp_code("ferra_alloc"); // tail call
         self.local("re_grow");
+        self.mem_base(&[0x8B], RCX, RDI, -8); // old total
+        self.bit_imm(6, RCX, 63); // btr $63, %rcx
+        self.imm8_reg(5, RCX, 8); // sub $8, %rcx (old usable)
+        self.rr(&[0x39], RSI, RCX); // cmp %rsi, %rcx
+        self.jcc_local(CC_JB, "re_alloc"); // old usable < new size
+        self.rr(&[0x89], RDI, RAX); // fits: keep block in place
+        self.ret();
+        self.local("re_alloc");
         self.push_reg(RDI); // save old ptr
         self.push_reg(RSI); // save new size
-        self.rr(&[0x89], RSI, RDI); // mov %rsi, %rdi
+        self.rr(&[0x89], RSI, RDI);
         self.call_sym("ferra_alloc");
         self.rr(&[0x89], RAX, R8); // mov %rax, %r8 (new ptr)
         self.pop_reg(RSI); // new size
         self.pop_reg(R9); // old ptr
-        self.mem_base(&[0x8B], RCX, R9, -8); // mov -8(%r9), %rcx (mapped size)
-        self.imm8_reg(5, RCX, 8); // sub $8, %rcx (old usable size)
+        self.mem_base(&[0x8B], RCX, R9, -8); // old total
+        self.bit_imm(6, RCX, 63);
+        self.imm8_reg(5, RCX, 8); // old usable
         self.rr(&[0x39], RSI, RCX); // cmp %rsi, %rcx
-        self.jcc_local(CC_JBE, "re_copy"); // old usable <= new size
-        self.rr(&[0x89], RSI, RCX); // mov %rsi, %rcx (copy new size)
+        self.jcc_local(CC_JBE, "re_copy");
+        self.rr(&[0x89], RSI, RCX); // copy new size
         self.local("re_copy");
-        self.rr(&[0x89], R9, RSI); // mov %r9, %rsi (src)
-        self.rr(&[0x89], R8, RDI); // mov %r8, %rdi (dst)
+        self.rr(&[0x89], R9, RSI); // src
+        self.rr(&[0x89], R8, RDI); // dst
         self.bytes(&[0xF3, 0xA4]); // rep movsb
-        self.rr(&[0x89], R9, RDI); // mov %r9, %rdi
+        self.rr(&[0x89], R9, RDI);
+        self.push_reg(R8); // save new ptr (free clobbers r8)
         self.call_sym("ferra_free");
-        self.rr(&[0x89], R8, RAX); // mov %r8, %rax
+        self.pop_reg(RAX);
         self.ret();
     }
 
@@ -4809,6 +5044,80 @@ impl Emitter {
             self.syscall();
             self.ret();
         }
+    }
+
+    /// v4.11 Windows only: `ferra_win_fd_handle(fd in %rdi) ->
+    /// %rax (HANDLE)`. The `std::io` fd model on Windows: fds
+    /// 0/1/2 are the standard handles (`GetStdHandle(-10-fd)`,
+    /// as in `ferra_write_fd`); any other fd value IS a Win32
+    /// HANDLE truncated to 32 bits (`ferra_io_open` returns
+    /// one; HANDLEs are significant only in their low 32 bits
+    /// and kernel handles are multiples of 4, so they never
+    /// collide with 0/1/2). The fd arrives sign-extended from
+    /// `i32`; the low 32 bits are zero-extended back. A bogus
+    /// fd yields a bogus handle and the caller's
+    /// `ReadFile`/`WriteFile`/`CloseHandle` fails, which is
+    /// exactly the `Err` the fd APIs promise.
+    fn emit_win_fd_handle(&mut self) {
+        self.sym("ferra_win_fd_handle");
+        self.imm8_reg(7, RDI, 2); // cmp $2, %rdi
+        self.jcc_local(CC_JA, "wfdl_handle"); // unsigned > 2
+        self.mov_imm32_reg(RAX, 0xFFFF_FFF6); // mov $-10, %rax
+        self.rr(&[0x2B], RAX, RDI); // sub %rdi, %rax (-10-fd)
+        self.rr(&[0x89], RAX, RCX); // mov %rax, %rcx
+        self.win_prologue(0);
+        self.win_call("GetStdHandle"); // rax = handle
+        self.ret();
+        self.local("wfdl_handle");
+        self.bytes(&[0x89, 0xF8]); // mov %edi, %eax (zero-extend)
+        self.ret();
+    }
+
+    /// v4.11 Windows only: `ferra_win_read(handle in %rdi, buf
+    /// in %rsi, len in %rdx) -> %rax`: one `ReadFile`, returning
+    /// the byte count (0 at EOF) or -1 on failure — the Linux
+    /// `read` contract the `std::io` helpers are written
+    /// against. EOF needs translation: a synchronous file read
+    /// at EOF succeeds with 0 bytes, but a pipe whose write end
+    /// closed (stdin redirected from a pipe) FAILS with
+    /// ERROR_BROKEN_PIPE (109), and some devices fail with
+    /// ERROR_HANDLE_EOF (38); both are EOF here, not errors,
+    /// or `read_all` / `read_line` could never see the end of
+    /// piped stdin. Frame: -8 byte count (a DWORD).
+    fn emit_win_read(&mut self) {
+        self.sym("ferra_win_read");
+        self.b(0x55); // push %rbp
+        self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
+        self.imm8_reg(5, RSP, 32); // sub $32, %rsp
+        self.rr(&[0x89], RDX, R8); // mov %rdx, %r8 (nNumberOfBytesToRead)
+        self.rr(&[0x89], RSI, RDX); // mov %rsi, %rdx (lpBuffer)
+        self.rr(&[0x89], RDI, RCX); // mov %rdi, %rcx (hFile)
+        self.mem_rbp(&[0x8D], R9, -8); // lea -8(%rbp), %r9 (&count)
+        self.win_prologue(1); // 1 stack arg: lpOverlapped
+        self.mov_imm32_rsp(32, 0); // lpOverlapped = NULL
+        self.win_call("ReadFile");
+        self.rr(&[0x85], RAX, RAX); // test %rax, %rax (BOOL)
+        self.jcc_local(CC_JNE, "wrd_ok");
+        self.win_prologue(0);
+        self.win_call("GetLastError"); // eax = error code
+        self.bytes(&[0x3D]); // cmp $109, %eax (ERROR_BROKEN_PIPE)
+        self.u32(109);
+        self.jcc_local(CC_JE, "wrd_eof");
+        self.bytes(&[0x3D]); // cmp $38, %eax (ERROR_HANDLE_EOF)
+        self.u32(38);
+        self.jcc_local(CC_JE, "wrd_eof");
+        self.mov_imm32_reg(RAX, 0xFFFF_FFFF); // mov $-1, %rax
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("wrd_eof");
+        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (0 bytes: EOF)
+        self.b(0xC9); // leave
+        self.ret();
+        self.local("wrd_ok");
+        self.mem_rbp(&[0x8B], RAX, -8); // bytes read (a DWORD)
+        self.zext_eax();
+        self.b(0xC9); // leave
+        self.ret();
     }
 
     /// `ferra_exit(code in %rdi)`: end the whole process with the
@@ -9270,6 +9579,21 @@ impl Emitter {
         self.ret();
     }
 
+    /// v4.11: `ferra_closure_drop(env in %rdi)` — drop a
+    /// closure value: a null environment is a no-op;
+    /// otherwise tail-call the drop function in slot 1 with
+    /// the environment (it drops the move captures and frees
+    /// the box — docs/design/V4.11.md §5).
+    fn emit_closure_drop(&mut self) {
+        self.sym("ferra_closure_drop");
+        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
+        self.jcc_local(CC_JE, "cd_done");
+        self.mem_base(&[0x8B], RAX, RDI, 8); // mov 8(%rdi), %rax (drop fn)
+        self.bytes(&[0xFF, 0xE0]); // jmp *%rax
+        self.local("cd_done");
+        self.ret();
+    }
+
     /// v4.0: `ferra_condvar_new() -> %rax` — allocate the
     /// condition-variable box (§8.4): `[seq:8]` on Linux (the
     /// futex generation counter, zeroed), the 8-byte
@@ -9712,6 +10036,321 @@ impl Emitter {
         self.ret();
     }
 
+
+    /// v4.10 stdlib batch (docs/design/V4.10.md): String
+    /// capacity + amortized append, Vec mutation ops, checked
+    /// string slicing. A heap `String`'s capacity is derived
+    /// from the allocator block size stored at `[data - 16]`
+    /// (usable bytes = stored - 16) — no layout change.
+    fn emit_stdlib_batch(&mut self) {
+        // ferra_str_capacity(s in %rdi) -> %rax
+        self.sym("ferra_str_capacity");
+        self.mem_base(&[0x8B], RAX, RDI, -16); // mov -16(%rdi), %rax (stored)
+        self.imm8_reg(5, RAX, 16); // sub $16, %rax
+        self.ret();
+
+        // ferra_string_with_capacity(n in %rdi) -> %rax: len 0,
+        // capacity at least n. Negative n panics.
+        self.sym("ferra_string_with_capacity");
+        self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
+        self.jcc_code(CC_JS, "ferra_panic_index");
+        self.push_reg(RDI); // save n (alignment)
+        self.mem_base(&[0x8D], RDI, RDI, 8); // lea 8(%rdi), %rdi
+        self.call_sym("ferra_alloc");
+        self.pop_reg(RCX); // discard n
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0xC7], 0, RAX, 0); // movq $0, (%rax) (len)
+        self.u32(0);
+        self.mem_base(&[0x8D], RAX, RAX, 8); // lea 8(%rax), %rax
+        self.ret();
+
+        // ferra_str_reserve(s in %rdi, additional in %rsi) -> %rax:
+        // ensure capacity >= len + additional, growing
+        // geometrically; frees the old buffer when it moves.
+        self.sym("ferra_str_reserve");
+        self.rr(&[0x85], RSI, RSI); // test %rsi, %rsi
+        self.jcc_code(CC_JS, "ferra_panic_index");
+        self.mem_base(&[0x8B], RAX, RDI, -8); // len
+        self.rr(&[0x89], RAX, RCX); // mov %rax, %rcx
+        self.rr(&[0x01], RSI, RCX); // add %rsi, %rcx (need)
+        self.mem_base(&[0x8B], RDX, RDI, -16); // stored
+        self.imm8_reg(5, RDX, 16); // cap = stored - 16
+        self.rr(&[0x39], RDX, RCX); // cmp %rdx, %rcx
+        self.jcc_local(CC_JBE, "sres_done"); // need <= cap
+        self.rr(&[0x89], RAX, R8); // save len
+        self.rr(&[0x01], RAX, RAX); // 2*len
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax
+        self.jcc_local(CC_JAE, "sres_got");
+        self.rr(&[0x89], RCX, RAX); // newcap = need
+        self.local("sres_got");
+        self.imm8_reg(7, RAX, 16); // cmp $16, %rax
+        self.jcc_local(CC_JAE, "sres_got2");
+        self.mov_imm32_reg(RAX, 16);
+        self.local("sres_got2");
+        self.push_reg(RDI); // save s
+        self.push_reg(R8); // save len
+        self.mem_base(&[0x8D], RDI, RAX, 8); // lea 8(%rax), %rdi
+        self.call_sym("ferra_alloc");
+        self.pop_reg(RCX); // len
+        self.pop_reg(RSI); // s
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0x89], RCX, RAX, 0); // len prefix
+        self.rr(&[0x89], RSI, R9); // save s
+        self.mem_base(&[0x8D], R8, RAX, 8); // new data ptr
+        self.rr(&[0x89], R8, RDI); // dst
+        self.bytes(&[0xF3, 0xA4]); // rep movsb (copy len bytes)
+        self.push_reg(R8); // save new ptr (alignment)
+        self.rr(&[0x89], R9, RDI); // old s
+        self.call_sym("ferra_drop_string");
+        self.pop_reg(RAX); // new ptr
+        self.ret();
+        self.local("sres_done");
+        self.rr(&[0x89], RDI, RAX); // return s
+        self.ret();
+
+        // ferra_str_append(s in %rdi, x in %rsi) -> %rax: append
+        // x's bytes to s (amortized). x may alias s.
+        self.sym("ferra_str_append");
+        self.mem_base(&[0x8B], RAX, RDI, -8); // len
+        self.mem_base(&[0x8B], RCX, RSI, -8); // addlen
+        self.rr(&[0x89], RAX, RDX);
+        self.rr(&[0x01], RCX, RDX); // need
+        self.mem_base(&[0x8B], R8, RDI, -16);
+        self.imm8_reg(5, R8, 16); // cap
+        self.rr(&[0x39], R8, RDX); // cmp %r8, %rdx
+        self.jcc_local(CC_JBE, "sapp_inplace");
+        self.push_reg(RSI); // save x (alignment)
+        self.rr(&[0x89], RCX, RSI); // additional = addlen
+        self.call_sym("ferra_str_reserve");
+        self.pop_reg(RSI); // x
+        self.rr(&[0x89], RAX, RDI); // s = reserved
+        self.local("sapp_inplace");
+        self.mem_base(&[0x8B], RAX, RDI, -8); // len
+        self.mem_base(&[0x8B], RCX, RSI, -8); // addlen
+        self.rr(&[0x89], RDI, R8);
+        self.rr(&[0x01], RAX, R8); // dst = s + len
+        self.rr(&[0x01], RCX, RAX); // new len
+        self.mem_base(&[0x89], RAX, RDI, -8); // store len
+        self.push_reg(RDI); // save s (alignment)
+        self.rr(&[0x89], R8, RDI); // dst
+        self.bytes(&[0xF3, 0xA4]); // rep movsb
+        self.pop_reg(RAX); // s
+        self.ret();
+
+        // ferra_str_append_byte(s in %rdi, b in %rsi) -> %rax
+        self.sym("ferra_str_append_byte");
+        self.mem_base(&[0x8B], RAX, RDI, -8); // len
+        self.rr(&[0x89], RAX, RDX);
+        self.reg_op(&[0xFF], 0, RDX); // need = len + 1
+        self.mem_base(&[0x8B], R8, RDI, -16);
+        self.imm8_reg(5, R8, 16); // cap
+        self.rr(&[0x39], R8, RDX);
+        self.jcc_local(CC_JBE, "sab_inplace");
+        self.push_reg(RSI); // save b (alignment)
+        self.mov_imm32_reg(RSI, 1);
+        self.call_sym("ferra_str_reserve");
+        self.pop_reg(RSI); // b
+        self.rr(&[0x89], RAX, RDI);
+        self.local("sab_inplace");
+        self.mem_base(&[0x8B], RAX, RDI, -8); // len
+        self.bytes(&[0x40, 0x88, 0x34, 0x07]); // movb %sil, (%rdi,%rax)
+        self.reg_op(&[0xFF], 0, RAX); // len += 1
+        self.mem_base(&[0x89], RAX, RDI, -8);
+        self.rr(&[0x89], RDI, RAX);
+        self.ret();
+
+        // ferra_str_slice_checked(s, a, b): panic unless
+        // 0 <= a <= b <= len (unsigned compares catch negatives).
+        self.sym("ferra_str_slice_checked");
+        self.mem_base(&[0x8B], RAX, RDI, -8); // len
+        self.rr(&[0x39], RAX, RDX); // cmp %rax, %rdx (b > len?)
+        self.jcc_code(CC_JA, "ferra_panic_index");
+        self.rr(&[0x39], RDX, RSI); // cmp %rdx, %rsi (a > b?)
+        self.jcc_code(CC_JA, "ferra_panic_index");
+        self.jmp_code("ferra_str_slice");
+
+        // ferra_vec_pop(vec in %rdi) -> %rax: Option box.
+        self.sym("ferra_vec_pop");
+        self.mem_base(&[0x8B], RAX, RDI, 0); // len
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_local(CC_JE, "vpop_none");
+        self.reg_op(&[0xFF], 1, RAX); // len -= 1
+        self.mem_base(&[0x89], RAX, RDI, 0);
+        // mov 16(%rdi,%rax,8), %rsi (payload = data[len])
+        self.bytes(&[0x48, 0x8B, 0x74, 0xC7, 0x10]);
+        self.mov_imm32_reg(RDI, 1); // tag Some
+        self.jmp_code("ferra_enum_new");
+        self.local("vpop_none");
+        self.bytes(&[0x31, 0xFF]); // xor %edi, %edi
+        self.bytes(&[0x31, 0xF6]); // xor %esi, %esi
+        self.jmp_code("ferra_enum_new");
+
+        // ferra_vec_insert(vec, idx, elem) -> %rax vec
+        self.sym("ferra_vec_insert");
+        self.mem_base(&[0x8B], RAX, RDI, 0); // len
+        self.rr(&[0x39], RAX, RSI); // cmp %rax, %rsi (idx > len?)
+        self.jcc_code(CC_JA, "ferra_panic_index");
+        self.mem_base(&[0x8B], RCX, RDI, 8); // cap
+        self.rr(&[0x39], RCX, RAX); // cmp %rcx, %rax (len < cap?)
+        self.jcc_local(CC_JB, "vins_shift");
+        self.rr(&[0x85], RCX, RCX);
+        self.jcc_local(CC_JNE, "vins_double");
+        self.mov_imm32_reg(RCX, 4);
+        self.jmp_local("vins_gotcap");
+        self.local("vins_double");
+        self.rr(&[0x01], RCX, RCX); // cap *= 2
+        self.local("vins_gotcap");
+        self.push_reg(RSI); // idx
+        self.push_reg(RDX); // elem
+        self.push_reg(RCX); // new cap
+        self.rr(&[0x89], RCX, RAX);
+        self.shift_imm8(4, RAX, 3); // new_cap * 8
+        self.imm8_reg(0, RAX, 16);
+        self.rr(&[0x89], RAX, RSI); // realloc size
+        self.call_sym("ferra_realloc");
+        self.pop_reg(RCX); // new cap
+        self.pop_reg(RDX); // elem
+        self.pop_reg(RSI); // idx
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0x89], RCX, RAX, 8); // cap
+        self.rr(&[0x89], RAX, RDI); // vec
+        self.local("vins_shift");
+        self.mem_base(&[0x8B], RAX, RDI, 0); // i = len
+        self.local("vins_loop");
+        self.rr(&[0x39], RSI, RAX); // cmp %rsi, %rax (i <= idx?)
+        self.jcc_local(CC_JBE, "vins_done");
+        // mov 8(%rdi,%rax,8), %rcx (data[i-1])
+        self.bytes(&[0x48, 0x8B, 0x4C, 0xC7, 0x08]);
+        // mov %rcx, 16(%rdi,%rax,8) (data[i])
+        self.bytes(&[0x48, 0x89, 0x4C, 0xC7, 0x10]);
+        self.reg_op(&[0xFF], 1, RAX); // i -= 1
+        self.jmp_local("vins_loop");
+        self.local("vins_done");
+        // mov %rdx, 16(%rdi,%rsi,8) (data[idx] = elem)
+        self.bytes(&[0x48, 0x89, 0x54, 0xF7, 0x10]);
+        self.mem_base(&[0x8B], RAX, RDI, 0);
+        self.reg_op(&[0xFF], 0, RAX); // len += 1
+        self.mem_base(&[0x89], RAX, RDI, 0);
+        self.rr(&[0x89], RDI, RAX);
+        self.ret();
+
+        // ferra_vec_remove(vec, idx) -> %rax elem
+        self.sym("ferra_vec_remove");
+        self.mem_base(&[0x8B], RAX, RDI, 0); // len
+        self.rr(&[0x39], RAX, RSI); // cmp %rax, %rsi (idx >= len?)
+        self.jcc_code(CC_JAE, "ferra_panic_index");
+        // mov 16(%rdi,%rsi,8), %rdx (elem)
+        self.bytes(&[0x48, 0x8B, 0x54, 0xF7, 0x10]);
+        self.rr(&[0x89], RSI, RCX); // i = idx
+        self.local("vrem_loop");
+        self.rr(&[0x89], RCX, R8);
+        self.reg_op(&[0xFF], 0, R8); // i + 1
+        self.rr(&[0x39], RAX, R8); // cmp %rax, %r8 (i+1 >= len?)
+        self.jcc_local(CC_JAE, "vrem_done");
+        // mov 24(%rdi,%rcx,8), %r9 (data[i+1])
+        self.bytes(&[0x4C, 0x8B, 0x4C, 0xCF, 0x18]);
+        // mov %r9, 16(%rdi,%rcx,8) (data[i])
+        self.bytes(&[0x4C, 0x89, 0x4C, 0xCF, 0x10]);
+        self.reg_op(&[0xFF], 0, RCX); // i += 1
+        self.jmp_local("vrem_loop");
+        self.local("vrem_done");
+        self.reg_op(&[0xFF], 1, RAX); // len -= 1
+        self.mem_base(&[0x89], RAX, RDI, 0);
+        self.rr(&[0x89], RDX, RAX); // elem
+        self.ret();
+
+        // ferra_vec_swap_remove(vec, idx) -> %rax elem
+        self.sym("ferra_vec_swap_remove");
+        self.mem_base(&[0x8B], RAX, RDI, 0); // len
+        self.rr(&[0x39], RAX, RSI);
+        self.jcc_code(CC_JAE, "ferra_panic_index");
+        // mov 16(%rdi,%rsi,8), %rdx (elem)
+        self.bytes(&[0x48, 0x8B, 0x54, 0xF7, 0x10]);
+        self.reg_op(&[0xFF], 1, RAX); // len -= 1
+        self.mem_base(&[0x89], RAX, RDI, 0);
+        // mov 16(%rdi,%rax,8), %rcx (last)
+        self.bytes(&[0x48, 0x8B, 0x4C, 0xC7, 0x10]);
+        // mov %rcx, 16(%rdi,%rsi,8) (data[idx] = last)
+        self.bytes(&[0x48, 0x89, 0x4C, 0xF7, 0x10]);
+        self.rr(&[0x89], RDX, RAX);
+        self.ret();
+
+        // ferra_vec_truncate(vec, n, drop_kind): drop_kind 1
+        // frees truncated String elements.
+        self.sym("ferra_vec_truncate");
+        self.rr(&[0x85], RSI, RSI); // test %rsi, %rsi
+        self.jcc_code(CC_JS, "ferra_panic_index");
+        self.mem_base(&[0x8B], RAX, RDI, 0); // len
+        self.rr(&[0x39], RAX, RSI); // cmp %rax, %rsi (n >= len?)
+        self.jcc_local(CC_JAE, "vtr_done");
+        self.rr(&[0x85], RDX, RDX);
+        self.jcc_local(CC_JE, "vtr_setlen");
+        self.push_reg(RDI); // vec   [rsp+24]
+        self.push_reg(RSI); // n     [rsp+16]
+        self.push_reg(RAX); // len   [rsp+8]
+        self.push_reg(RSI); // i = n [rsp]
+        self.local("vtr_loop");
+        self.bytes(&[0x48, 0x8B, 0x0C, 0x24]); // mov (%rsp), %rcx (i)
+        self.bytes(&[0x48, 0x3B, 0x4C, 0x24, 0x08]); // cmp 8(%rsp), %rcx (i >= len?)
+        self.jcc_local(CC_JAE, "vtr_dropdone");
+        self.bytes(&[0x48, 0x8B, 0x7C, 0x24, 0x18]); // mov 24(%rsp), %rdi (vec)
+        // mov 16(%rdi,%rcx,8), %rdi (elem)
+        self.bytes(&[0x48, 0x8B, 0x7C, 0xCF, 0x10]);
+        self.imm8_reg(5, RSP, 8); // align for call
+        self.call_sym("ferra_drop_string");
+        self.imm8_reg(0, RSP, 8);
+        self.bytes(&[0x48, 0x8B, 0x0C, 0x24]); // mov (%rsp), %rcx
+        self.reg_op(&[0xFF], 0, RCX); // i += 1
+        self.bytes(&[0x48, 0x89, 0x0C, 0x24]); // mov %rcx, (%rsp)
+        self.jmp_local("vtr_loop");
+        self.local("vtr_dropdone");
+        self.pop_reg(RAX); // i (discard)
+        self.pop_reg(RAX); // len (discard)
+        self.pop_reg(RSI); // n
+        self.pop_reg(RDI); // vec
+        self.local("vtr_setlen");
+        self.mem_base(&[0x89], RSI, RDI, 0); // len = n
+        self.local("vtr_done");
+        self.ret();
+
+        // ferra_vec_reserve(vec, additional) -> %rax vec
+        self.sym("ferra_vec_reserve");
+        self.rr(&[0x85], RSI, RSI);
+        self.jcc_code(CC_JS, "ferra_panic_index");
+        self.mem_base(&[0x8B], RAX, RDI, 0); // len
+        self.rr(&[0x89], RAX, RCX);
+        self.rr(&[0x01], RSI, RCX); // need
+        self.mem_base(&[0x8B], RDX, RDI, 8); // cap
+        self.rr(&[0x39], RDX, RCX); // cmp %rdx, %rcx (need <= cap?)
+        self.jcc_local(CC_JBE, "vres_done");
+        self.rr(&[0x89], RDX, RAX);
+        self.rr(&[0x01], RAX, RAX); // 2*cap
+        self.rr(&[0x39], RCX, RAX);
+        self.jcc_local(CC_JAE, "vres_got");
+        self.rr(&[0x89], RCX, RAX); // newcap = need
+        self.local("vres_got");
+        self.imm8_reg(7, RAX, 4); // cmp $4, %rax
+        self.jcc_local(CC_JAE, "vres_got2");
+        self.mov_imm32_reg(RAX, 4);
+        self.local("vres_got2");
+        self.push_reg(RAX); // new cap (alignment)
+        self.rr(&[0x89], RAX, RSI);
+        self.shift_imm8(4, RSI, 3); // new_cap * 8
+        self.imm8_reg(0, RSI, 16); // + header
+        self.call_sym("ferra_realloc");
+        self.pop_reg(RCX); // new cap
+        self.rr(&[0x85], RAX, RAX);
+        self.jcc_code(CC_JE, "ferra_panic_oom");
+        self.mem_base(&[0x89], RCX, RAX, 8); // cap
+        self.ret();
+        self.local("vres_done");
+        self.rr(&[0x89], RDI, RAX);
+        self.ret();
+    }
+
     /// `ferra_string_from_char(c in %rdi) -> %rax`: a one-byte
     /// `String` holding the low byte of `c`.
     fn emit_string_from_char(&mut self) {
@@ -9876,12 +10515,17 @@ impl Emitter {
         self.ret();
     }
 
-    /// Windows: `CreateFileA(path in %rcx, access in %rdx, share=0,
+    /// Windows: `CreateFileA(path in %rcx, access in %rdx, share,
     /// security=NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL) ->
     /// %rax (HANDLE)`. The path and access must already be in
     /// rcx/rdx. 3 stack args (disposition, attributes, template).
-    fn win_create_file(&mut self, disposition: u32) {
-        self.bytes(&[0x45, 0x31, 0xC0]); // xor %r8d, %r8d (dwShareMode = 0)
+    /// `share` is 0 for the `std::fs` helpers (they close the
+    /// handle before returning) and FILE_SHARE_READ|WRITE (3)
+    /// for `ferra_io_open`, whose handle stays open in a
+    /// `BufReader`/`BufWriter` while the program may open the
+    /// same path again (v4.11).
+    fn win_create_file(&mut self, disposition: u32, share: u32) {
+        self.mov_imm32_reg(R8, share); // dwShareMode
         self.bytes(&[0x45, 0x31, 0xC9]); // xor %r9d, %r9d (lpSecurityAttributes = NULL)
         self.win_prologue(3);
         self.mov_imm32_rsp(32, disposition); // dwCreationDisposition
@@ -9936,10 +10580,10 @@ impl Emitter {
         self.mem_rbp(&[0x8B], RCX, -16); // lpFileName
         if append {
             self.mov_imm32_reg(RDX, 0x0000_0004); // FILE_APPEND_DATA
-            self.win_create_file(4); // OPEN_ALWAYS
+            self.win_create_file(4, 0); // OPEN_ALWAYS
         } else {
             self.mov_imm32_reg(RDX, 0x4000_0000); // GENERIC_WRITE
-            self.win_create_file(2); // CREATE_ALWAYS
+            self.win_create_file(2, 0); // CREATE_ALWAYS
         }
         self.win_check_handle(l_open);
         self.mem_rbp(&[0x89], RAX, -8); // handle
@@ -10026,10 +10670,10 @@ impl Emitter {
         self.mem_rbp(&[0x8B], RCX, -16); // lpFileName
         if append {
             self.mov_imm32_reg(RDX, 0x0000_0004); // FILE_APPEND_DATA
-            self.win_create_file(4); // OPEN_ALWAYS
+            self.win_create_file(4, 0); // OPEN_ALWAYS
         } else {
             self.mov_imm32_reg(RDX, 0x4000_0000); // GENERIC_WRITE
-            self.win_create_file(2); // CREATE_ALWAYS
+            self.win_create_file(2, 0); // CREATE_ALWAYS
         }
         self.win_check_handle(l_open);
         self.mem_rbp(&[0x89], RAX, -8); // handle
@@ -10117,7 +10761,7 @@ impl Emitter {
         self.bytes(&[0xC6, 0x07, 0x00]); // movb $0, (%rdi) (NUL)
         self.mem_rbp(&[0x8B], RCX, -48); // lpFileName
         self.mov_imm32_reg_zext(RDX, 0x8000_0000); // GENERIC_READ
-        self.win_create_file(3); // OPEN_EXISTING
+        self.win_create_file(3, 0); // OPEN_EXISTING
         self.win_check_handle("wrs_open_err");
         self.mem_rbp(&[0x89], RAX, -8); // handle
         self.mov_imm32_reg(RDI, 4104); // alloc(4096 + 8)
@@ -10496,18 +11140,11 @@ impl Emitter {
     /// v4.7: `ferra_io_read_fd(fd, n) -> Result<String,String>`
     /// box: one `read` of up to `n` bytes (`Ok("")` at EOF,
     /// short reads are returned as-is). Linux syscall /
-    /// macOS libSystem; Windows stub `Err` (gated in main.rs).
+    /// macOS libSystem / Windows `ReadFile` via
+    /// `ferra_win_read` (v4.11; fd model in
+    /// `emit_win_fd_handle`, handle cached at -40(%rbp)).
     fn emit_io_read_fd(&mut self) {
         self.sym("ferra_io_read_fd");
-        if self.is_windows() {
-            self.lea_rip(RDI, ".Lferra_io_read_err");
-            self.call_sym("ferra_string_from");
-            self.rr(&[0x89], RAX, RSI);
-            self.mov_imm32_reg(RDI, 1);
-            self.call_sym("ferra_enum_new");
-            self.ret();
-            return;
-        }
         self.b(0x55);
         self.rr(&[0x89], RSP, RBP);
         self.imm8_reg(5, RSP, 48);
@@ -10524,12 +11161,22 @@ impl Emitter {
         self.rr(&[0x85], RAX, RAX);
         self.jcc_code(CC_JE, "ferra_panic_oom");
         self.mem_rbp(&[0x89], RAX, -24); // buf
+        if self.is_windows() {
+            self.mem_rbp(&[0x8B], RDI, -8); // fd
+            self.call_sym("ferra_win_fd_handle");
+            self.mem_rbp(&[0x89], RAX, -40); // handle
+        }
         self.local("fio_r_loop");
         self.mem_rbp(&[0x8B], RDI, -8); // fd
         self.mem_rbp(&[0x8B], RSI, -24);
         self.imm8_reg(0, RSI, 8); // buf+8
         self.mem_rbp(&[0x8B], RDX, -16); // n
-        if self.is_macos() {
+        if self.is_windows() {
+            self.mem_rbp(&[0x8B], RDI, -40); // handle
+            self.call_sym("ferra_win_read");
+            self.rr(&[0x85], RAX, RAX);
+            self.jcc_local(CC_JS, "fio_r_err");
+        } else if self.is_macos() {
             self.mac_call("read");
             self.imm8_reg(7, RAX, 0xFF); // cmp $-1
             self.jcc_local(CC_JE, "fio_r_err");
@@ -10572,17 +11219,10 @@ impl Emitter {
 
     /// v4.7: `ferra_io_write_fd(fd, s) -> Result<(),String>`
     /// box: write all bytes, looping over short writes.
+    /// Windows (v4.11): `WriteFile` on the resolved handle
+    /// (-40(%rbp)), byte count at -48(%rbp).
     fn emit_io_write_fd(&mut self) {
         self.sym("ferra_io_write_fd");
-        if self.is_windows() {
-            self.lea_rip(RDI, ".Lferra_io_write_err");
-            self.call_sym("ferra_string_from");
-            self.rr(&[0x89], RAX, RSI);
-            self.mov_imm32_reg(RDI, 1);
-            self.call_sym("ferra_enum_new");
-            self.ret();
-            return;
-        }
         self.b(0x55);
         self.rr(&[0x89], RSP, RBP);
         self.imm8_reg(5, RSP, 48);
@@ -10593,6 +11233,11 @@ impl Emitter {
         self.mem_rbp(&[0x89], RAX, -24);
         self.mem_rbp(&[0xC7], 0, -32);
         self.u32(0); // written
+        if self.is_windows() {
+            self.mem_rbp(&[0x8B], RDI, -8); // fd
+            self.call_sym("ferra_win_fd_handle");
+            self.mem_rbp(&[0x89], RAX, -40); // handle
+        }
         self.local("fio_w_loop");
         self.mem_rbp(&[0x8B], RAX, -32);
         self.mem_rbp(&[0x3B], RAX, -24); // cmp len, written
@@ -10602,7 +11247,22 @@ impl Emitter {
         self.mem_rbp(&[0x03], RSI, -32); // ptr+written
         self.mem_rbp(&[0x8B], RDX, -24);
         self.mem_rbp(&[0x2B], RDX, -32); // len-written
-        if self.is_macos() {
+        if self.is_windows() {
+            // WriteFile(handle, ptr+written, len-written,
+            // &count, NULL): reshuffle rdi/rsi/rdx (fd, ptr,
+            // len) into rcx/rdx/r8.
+            self.rr(&[0x89], RDX, R8); // len-written
+            self.rr(&[0x89], RSI, RDX); // ptr+written
+            self.mem_rbp(&[0x8B], RCX, -40); // handle
+            self.mem_rbp(&[0x8D], R9, -48); // &count
+            self.win_prologue(1);
+            self.mov_imm32_rsp(32, 0); // lpOverlapped = NULL
+            self.win_call("WriteFile");
+            self.rr(&[0x85], RAX, RAX); // BOOL
+            self.jcc_local(CC_JE, "fio_w_err");
+            self.mem_rbp(&[0x8B], RAX, -48); // bytes written
+            self.zext_eax();
+        } else if self.is_macos() {
             self.mac_call("write");
         } else {
             self.mov_imm32_reg(RAX, 1); // SYS_write
@@ -10631,9 +11291,28 @@ impl Emitter {
     }
 
     /// v4.7: `ferra_io_close_fd(fd) -> Result<(),String>` box.
+    /// Windows (v4.11): `CloseHandle` on the fd-as-handle;
+    /// closing a standard fd (0/1/2) is `Ok` without closing
+    /// the process's std handle (documented divergence: the
+    /// handle stays usable, unlike Linux `close(1)`).
     fn emit_io_close_fd(&mut self) {
         self.sym("ferra_io_close_fd");
         if self.is_windows() {
+            self.bytes(&[0x48, 0x63, 0xFF]); // movslq %edi, %rdi
+            self.imm8_reg(7, RDI, 2); // cmp $2, %rdi
+            self.jcc_local(CC_JBE, "fio_cw_ok"); // std fd: Ok
+            self.call_sym("ferra_win_fd_handle"); // fd in %rdi
+            self.rr(&[0x89], RAX, RCX); // hObject
+            self.win_prologue(0);
+            self.win_call("CloseHandle");
+            self.rr(&[0x85], RAX, RAX); // BOOL
+            self.jcc_local(CC_JE, "fio_cw_err");
+            self.local("fio_cw_ok");
+            self.bytes(&[0x31, 0xFF]); // tag 0 = Ok
+            self.bytes(&[0x31, 0xF6]);
+            self.call_sym("ferra_enum_new");
+            self.ret();
+            self.local("fio_cw_err");
             self.lea_rip(RDI, ".Lferra_io_close_err");
             self.call_sym("ferra_string_from");
             self.rr(&[0x89], RAX, RSI);
@@ -10671,10 +11350,42 @@ impl Emitter {
 
     /// v4.7 internal: `ferra_io_open(path, mode) -> fd or -1`
     /// (mode 0 read, 1 write/truncate, 2 append; 0644).
+    /// Windows (v4.11): `CreateFileA` with
+    /// FILE_SHARE_READ|WRITE; the return value is the HANDLE
+    /// itself (see `emit_win_fd_handle` for the fd model).
     fn emit_io_open(&mut self) {
         self.sym("ferra_io_open");
         if self.is_windows() {
-            self.bytes(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]);
+            self.b(0x55);
+            self.rr(&[0x89], RSP, RBP);
+            self.imm8_reg(5, RSP, 48);
+            self.mem_rbp(&[0x89], RSI, -8); // mode
+            self.call_sym("ferra_path_to_cstr"); // path in rdi
+            self.mem_rbp(&[0x89], RAX, -16); // pathbuf
+            self.mem_rbp(&[0x8B], RAX, -8); // mode
+            self.imm8_reg(7, RAX, 1);
+            self.jcc_local(CC_JE, "fio_ow_write");
+            self.imm8_reg(7, RAX, 2);
+            self.jcc_local(CC_JE, "fio_ow_append");
+            self.mem_rbp(&[0x8B], RCX, -16); // lpFileName
+            self.mov_imm32_reg_zext(RDX, 0x8000_0000); // GENERIC_READ
+            self.win_create_file(3, 3); // OPEN_EXISTING, share RW
+            self.jmp_local("fio_ow_done");
+            self.local("fio_ow_write");
+            self.mem_rbp(&[0x8B], RCX, -16);
+            self.mov_imm32_reg(RDX, 0x4000_0000); // GENERIC_WRITE
+            self.win_create_file(2, 3); // CREATE_ALWAYS, share RW
+            self.jmp_local("fio_ow_done");
+            self.local("fio_ow_append");
+            self.mem_rbp(&[0x8B], RCX, -16);
+            self.mov_imm32_reg(RDX, 0x0000_0004); // FILE_APPEND_DATA
+            self.win_create_file(4, 3); // OPEN_ALWAYS, share RW
+            self.local("fio_ow_done");
+            self.mem_rbp(&[0x89], RAX, -24); // handle / -1
+            self.mem_rbp(&[0x8B], RDI, -16);
+            self.call_sym("ferra_free");
+            self.mem_rbp(&[0x8B], RAX, -24);
+            self.b(0xC9); // leave
             self.ret();
             return;
         }
@@ -11454,15 +12165,31 @@ impl Emitter {
     /// seconds since the Unix epoch. Linux: `clock_gettime`
     /// (syscall 228, CLOCK_REALTIME=0) with a 16-byte
     /// timespec in the frame; 0 on failure. macOS x86-64:
-    /// `clock_gettime` via libSystem. (Windows, macOS ARM64
-    /// and freestanding are compile errors at the typechecker
-    /// level, so this is never emitted there.) Frame (32
-    /// bytes): the timespec lives at -16(%rbp).
+    /// `clock_gettime` via libSystem. Windows (v4.11):
+    /// `GetSystemTimeAsFileTime` (100 ns ticks since 1601)
+    /// minus the 116444736000000000-tick epoch offset, divided
+    /// by 10^7. (macOS ARM64 has its own emitter;
+    /// freestanding is a compile error.) Frame (32 bytes):
+    /// the timespec / FILETIME lives at -16(%rbp).
     fn emit_unix_now(&mut self) {
         self.sym("ferra_unix_now");
         self.b(0x55); // push %rbp
         self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
         self.imm8_reg(5, RSP, 32); // sub $32, %rsp
+        if self.is_windows() {
+            self.mem_rbp(&[0x8D], RCX, -16); // &FILETIME
+            self.win_prologue(0);
+            self.win_call("GetSystemTimeAsFileTime");
+            self.mem_rbp(&[0x8B], RAX, -16); // ticks since 1601
+            self.mov_imm64_reg(RCX, 116_444_736_000_000_000);
+            self.rr(&[0x29], RCX, RAX); // sub %rcx, %rax (epoch ticks)
+            self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
+            self.mov_imm32_reg(RCX, 10_000_000); // ticks per second
+            self.reg_op(&[0xF7], 6, RCX); // div %rcx (rax = sec)
+            self.b(0xC9); // leave
+            self.ret();
+            return;
+        }
         self.mem_rbp(&[0x8D], RSI, -16); // lea -16(%rbp), %rsi (timespec)
         self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (CLOCK_REALTIME)
         if self.is_macos() {
@@ -11487,16 +12214,68 @@ impl Emitter {
     /// wall clock (`CLOCK_REALTIME`), kind 1 = monotonic
     /// (`CLOCK_MONOTONIC` = 1 on Linux, 6 on Darwin). Returns
     /// `sec * 1000000000 + nsec`, or 0 on failure (the
-    /// `ferra_unix_now` convention). Same target set as
-    /// `ferra_unix_now` (Linux + macOS x86-64; other targets
-    /// are compile errors in main.rs, so this is never called
-    /// there — but it is still emitted, like `ferra_unix_now`).
-    /// Frame (32 bytes): timespec at -16(%rbp).
+    /// `ferra_unix_now` convention). Windows (v4.11): kind 0
+    /// is `GetSystemTimeAsFileTime` epoch ticks x 100 (100 ns
+    /// resolution); kind 1 is `QueryPerformanceCounter` /
+    /// `QueryPerformanceFrequency` scaled to nanoseconds as
+    /// `(counter/freq)*10^9 + (counter%freq)*10^9/freq`, so
+    /// no intermediate overflows for any realistic frequency
+    /// (the remainder product stays below freq*10^9).
+    /// Frame (48 bytes): timespec / FILETIME / counter at
+    /// -16(%rbp), frequency at -24, whole seconds at -32.
     fn emit_clock_nanos(&mut self) {
         self.sym("ferra_clock_nanos");
         self.b(0x55); // push %rbp
         self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
-        self.imm8_reg(5, RSP, 32); // sub $32, %rsp
+        // Windows needs the extra frequency/seconds slots.
+        self.imm8_reg(5, RSP, if self.is_windows() { 48 } else { 32 });
+        if self.is_windows() {
+            self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi (kind)
+            self.jcc_local(CC_JNE, "clk_win_mono");
+            self.mem_rbp(&[0x8D], RCX, -16); // &FILETIME
+            self.win_prologue(0);
+            self.win_call("GetSystemTimeAsFileTime");
+            self.mem_rbp(&[0x8B], RAX, -16); // ticks since 1601
+            self.mov_imm64_reg(RCX, 116_444_736_000_000_000);
+            self.rr(&[0x29], RCX, RAX); // epoch ticks
+            self.bytes(&[0x48, 0x69, 0xC0]); // imul $100, %rax, %rax
+            self.u32(100); // 100 ns ticks -> nanoseconds
+            self.b(0xC9); // leave
+            self.ret();
+            self.local("clk_win_mono");
+            self.mem_rbp(&[0x8D], RCX, -24); // &frequency
+            self.win_prologue(0);
+            self.win_call("QueryPerformanceFrequency");
+            self.rr(&[0x85], RAX, RAX); // BOOL
+            self.jcc_local(CC_JE, "clk_win_zero");
+            self.mem_rbp(&[0x8D], RCX, -16); // &counter
+            self.win_prologue(0);
+            self.win_call("QueryPerformanceCounter");
+            self.rr(&[0x85], RAX, RAX); // BOOL
+            self.jcc_local(CC_JE, "clk_win_zero");
+            self.mem_rbp(&[0x8B], RAX, -16); // counter
+            self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
+            self.mem_rbp(&[0x8B], RCX, -24); // frequency
+            self.reg_op(&[0xF7], 6, RCX); // div: rax=sec, rdx=rem
+            self.mem_rbp(&[0x89], RAX, -32); // whole seconds
+            self.rr(&[0x89], RDX, RAX); // mov %rdx, %rax (rem)
+            self.bytes(&[0x48, 0x69, 0xC0]); // imul $1000000000
+            self.u32(1_000_000_000);
+            self.bytes(&[0x31, 0xD2]); // xor %edx, %edx
+            self.mem_rbp(&[0x8B], RCX, -24); // frequency
+            self.reg_op(&[0xF7], 6, RCX); // div: rax = rem nanos
+            self.mem_rbp(&[0x8B], RCX, -32); // whole seconds
+            self.bytes(&[0x48, 0x69, 0xC9]); // imul $1000000000, %rcx
+            self.u32(1_000_000_000);
+            self.rr(&[0x01], RCX, RAX); // add %rcx, %rax
+            self.b(0xC9); // leave
+            self.ret();
+            self.local("clk_win_zero");
+            self.bytes(&[0x31, 0xC0]); // xor %eax, %eax
+            self.b(0xC9); // leave
+            self.ret();
+            return;
+        }
         self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi (kind)
         self.jcc_local(CC_JE, "clk_have_clock"); // kind 0: %edi = 0
         if self.is_macos() {
@@ -12077,19 +12856,14 @@ impl Emitter {
     /// line with no trailing newline is also `Ok`. EOF before
     /// any byte is `Err("eof")`; a read failure is
     /// `Err("cannot read stdin")`. Frame slots (from %rbp):
-    /// -16 buf, -24 cap, -32 len. Windows/macOS: returns
-    /// `Err` (P0 precedent).
+    /// -16 buf, -24 cap, -32 len, -40 Windows stdin handle.
+    /// Windows (v4.11): one `ReadFile` byte at a time via
+    /// `ferra_win_read` (console input is line-buffered by
+    /// the OS and ends `\r\n`, which the strip below already
+    /// handles); macOS x86-64: libSystem `_read` (also
+    /// v4.11 — this was an `Err` stub there before).
     fn emit_read_stdin_line(&mut self) {
         self.sym("ferra_read_stdin_line");
-        if self.is_windows() || self.is_macos() {
-            self.lea_rip(RDI, ".Lferra_stdin_read_err");
-            self.call_sym("ferra_string_from");
-            self.rr(&[0x89], RAX, RSI); // Err payload
-            self.mov_imm32_reg(RDI, 1); // tag 1 = Err
-            self.call_sym("ferra_enum_new");
-            self.ret();
-            return;
-        }
         self.b(0x55); // push %rbp
         self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
         self.imm8_reg(5, RSP, 64); // sub $64, %rsp
@@ -12102,6 +12876,11 @@ impl Emitter {
         self.u32(4096); // movq $4096, -24(%rbp) (cap)
         self.mem_rbp(&[0xC7], 0, -32);
         self.u32(0); // movq $0, -32(%rbp) (len)
+        if self.is_windows() {
+            self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (fd 0)
+            self.call_sym("ferra_win_fd_handle");
+            self.mem_rbp(&[0x89], RAX, -40); // stdin handle
+        }
         self.local("frsl_loop");
         self.mem_rbp(&[0x8B], RAX, -32); // len
         self.mem_rbp(&[0x3B], RAX, -24); // cmp -24(%rbp), %rax
@@ -12122,8 +12901,23 @@ impl Emitter {
         self.imm8_reg(0, RSI, 8); // add $8, %rsi
         self.mem_rbp(&[0x03], RSI, -32); // add -32(%rbp), %rsi (buf+8+len)
         self.mov_imm32_reg(RDX, 1); // one byte
-        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (SYS_read = 0)
-        self.syscall();
+        if self.is_windows() {
+            self.mem_rbp(&[0x8B], RDI, -40); // stdin handle
+            self.call_sym("ferra_win_read");
+            // %rsi is caller-saved across the call: recompute
+            // buf+8+len for the byte load below.
+            self.mem_rbp(&[0x8B], RSI, -16);
+            self.imm8_reg(0, RSI, 8);
+            self.mem_rbp(&[0x03], RSI, -32);
+        } else if self.is_macos() {
+            self.mac_call("read");
+            self.mem_rbp(&[0x8B], RSI, -16);
+            self.imm8_reg(0, RSI, 8);
+            self.mem_rbp(&[0x03], RSI, -32);
+        } else {
+            self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (SYS_read = 0)
+            self.syscall();
+        }
         self.rr(&[0x85], RAX, RAX);
         self.jcc_local(CC_JE, "frsl_eof");
         self.jcc_local(CC_JS, "frsl_read_err");
@@ -12189,22 +12983,15 @@ impl Emitter {
     /// `Err("eof")`; a negative `n` is
     /// `Err("invalid read size")`; a read failure is
     /// `Err("cannot read stdin")`. Frame slots (from %rbp):
-    /// -8 n, -16 buf, -24 len. Windows/macOS: returns `Err`
-    /// (P0 precedent).
+    /// -8 n, -16 buf, -24 len, -32 Windows stdin handle.
+    /// Windows / macOS x86-64 as in `emit_read_stdin_line`
+    /// (v4.11).
     fn emit_read_stdin_bytes(&mut self) {
         self.sym("ferra_read_stdin_bytes");
-        if self.is_windows() || self.is_macos() {
-            self.lea_rip(RDI, ".Lferra_stdin_read_err");
-            self.call_sym("ferra_string_from");
-            self.rr(&[0x89], RAX, RSI); // Err payload
-            self.mov_imm32_reg(RDI, 1); // tag 1 = Err
-            self.call_sym("ferra_enum_new");
-            self.ret();
-            return;
-        }
         self.b(0x55); // push %rbp
         self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
-        self.imm8_reg(5, RSP, 32); // sub $32, %rsp
+        // Windows needs the extra handle slot.
+        self.imm8_reg(5, RSP, if self.is_windows() { 48 } else { 32 });
         self.bytes(&[0x48, 0x63, 0xFF]); // movslq %edi, %rdi (sign-extend i32 n)
         self.mem_rbp(&[0x89], RDI, -8); // n
         self.rr(&[0x85], RDI, RDI); // test %rdi, %rdi
@@ -12218,6 +13005,11 @@ impl Emitter {
         self.mem_rbp(&[0x89], RAX, -16); // buf
         self.mem_rbp(&[0xC7], 0, -24);
         self.u32(0); // movq $0, -24(%rbp) (len)
+        if self.is_windows() {
+            self.bytes(&[0x31, 0xFF]); // xor %edi, %edi (fd 0)
+            self.call_sym("ferra_win_fd_handle");
+            self.mem_rbp(&[0x89], RAX, -32); // stdin handle
+        }
         self.local("frsb_loop");
         self.mem_rbp(&[0x8B], RAX, -24); // len
         self.mem_rbp(&[0x3B], RAX, -8); // cmp -8(%rbp), %rax (n)
@@ -12228,8 +13020,15 @@ impl Emitter {
         self.mem_rbp(&[0x03], RSI, -24); // add -24(%rbp), %rsi (buf+8+len)
         self.mem_rbp(&[0x8B], RDX, -8); // n
         self.mem_rbp(&[0x2B], RDX, -24); // sub -24(%rbp), %rdx (n-len)
-        self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (SYS_read = 0)
-        self.syscall();
+        if self.is_windows() {
+            self.mem_rbp(&[0x8B], RDI, -32); // stdin handle
+            self.call_sym("ferra_win_read");
+        } else if self.is_macos() {
+            self.mac_call("read");
+        } else {
+            self.bytes(&[0x31, 0xC0]); // xor %eax, %eax (SYS_read = 0)
+            self.syscall();
+        }
         self.rr(&[0x85], RAX, RAX);
         self.jcc_local(CC_JE, "frsb_eof");
         self.jcc_local(CC_JS, "frsb_read_err");
@@ -14375,56 +15174,161 @@ impl Emitter {
         self.ret();
     }
 
-    /// v3.1.0: the bump allocator (docs/design/V3.1.md §6.4). Heap
-    /// `[__ferra_heap_start, __ferra_heap_end)`; `ferra_heap_cur`
-    /// in `.data`, initialised to `__ferra_heap_start`.
-    /// `ferra_alloc(size)`: `size = align_up(size + 8, 8)`; if
-    /// `ferra_heap_cur + size > __ferra_heap_end` -> `ferra_oom()`;
-    /// store the size at `[ptr]`, return `ptr + 8` (the same
-    /// `[ptr - 8]` header convention as hosted).
+    /// Allocator v2 freestanding variant
+    /// (docs/design/ALLOC-V2.md): size-class free lists +
+    /// quarantine over the heap bump region, no lock
+    /// (single-threaded), OOM halts via `ferra_oom`.
     fn emit_alloc_bump(&mut self) {
         self.sym("ferra_alloc");
-        self.load_rip(RAX, "ferra_heap_cur"); // cur
-        self.imm8_reg(0, RDI, 8); // add $8, %rdi (size + 8)
-        self.imm8_reg(0, RDI, 7); // add $7, %rdi
-        self.imm8_reg(4, RDI, 0xF8); // and $-8, %rdi (align 8)
-        // lea (%rax,%rdi), %rcx — new cur (raw bytes: 48 8D 0C 38).
-        self.bytes(&[0x48, 0x8D, 0x0C, 0x38]);
-        self.movabs_sym(RDX, "__ferra_heap_end");
-        self.rr(&[0x39], RDX, RCX); // cmp %rdx, %rcx
-        self.jcc_code(CC_JA, "ferra_oom");
+        self.push_reg(RBX);
+        self.push_reg(R12);
+        self.push_reg(R13);
+        self.rr(&[0x89], RDI, RAX); // mov %rdi, %rax
+        self.imm8_reg(0, RAX, 15);
+        self.imm8_reg(4, RAX, 0xF8); // total, 8-aligned
+        self.imm8_reg(7, RAX, 16);
+        self.jcc_local(CC_JAE, "fa_sz");
+        self.mov_imm32_reg(RAX, 16);
+        self.local("fa_sz");
+        self.rr(&[0x89], RAX, RBX); // total needed
+        self.emit_alloc_class("fa_clsbig", "fa_clsdone");
+        self.rr(&[0x89], RCX, R12); // class
+        self.local("fa_class");
+        self.cmp_imm32_reg(R12, 640);
+        self.jcc_local(CC_JAE, "fa_bump");
+        self.lea_rip(RDX, "ferra_buckets");
+        self.lea_index(RDX, RDX, R12, 8);
+        self.mem_base(&[0x8B], RSI, RDX, 0); // node
+        self.mov_imm32_reg(R9, 64); // scan cap
+        self.local("fa_scan");
+        self.rr(&[0x85], RSI, RSI);
+        self.jcc_local(CC_JE, "fa_next");
+        self.mem_base(&[0x8B], RAX, RSI, 0);
+        self.bit_imm(6, RAX, 63);
+        self.rr(&[0x39], RBX, RAX); // cmp %rbx, %rax
+        self.jcc_local(CC_JAE, "fa_found");
+        self.reg_op(&[0xFF], 1, R9); // dec %r9
+        self.jcc_local(CC_JE, "fa_next");
+        self.mem_base(&[0x8D], RDX, RSI, 8);
+        self.mem_base(&[0x8B], RSI, RDX, 0);
+        self.jmp_local("fa_scan");
+        self.local("fa_next");
+        self.reg_op(&[0xFF], 0, R12); // inc %r12
+        self.jmp_local("fa_class");
+        self.local("fa_found");
+        self.mem_base(&[0x8B], RCX, RSI, 8);
+        self.mem_base(&[0x89], RCX, RDX, 0); // unlink
+        self.mem_base(&[0x8B], RAX, RSI, 0);
+        self.bit_imm(6, RAX, 63);
+        self.rr(&[0x89], RAX, R13);
+        self.rr(&[0x29], RBX, R13); // remainder
+        self.imm8_reg(7, R13, 32);
+        self.jcc_local(CC_JB, "fa_whole");
+        self.mem_base(&[0x89], RBX, RSI, 0);
+        self.lea_index(RDI, RSI, RBX, 1); // remainder base
+        self.rr(&[0x89], R13, RAX);
+        self.rr(&[0x89], RAX, RCX);
+        self.bit_imm(5, RCX, 63);
+        self.mem_base(&[0x89], RCX, RDI, 0);
+        self.rr(&[0x89], RDI, R8);
+        self.emit_bucket_insert("fa_sclsbig", "fa_sclsdone");
+        self.mem_base(&[0x8D], RAX, RSI, 8);
+        self.jmp_local("fa_ret");
+        self.local("fa_whole");
+        self.rr(&[0x89], R13, RAX);
+        self.rr(&[0x01], RBX, RAX);
+        self.mem_base(&[0x89], RAX, RSI, 0);
+        self.mem_base(&[0x8D], RAX, RSI, 8);
+        self.jmp_local("fa_ret");
+        self.local("fa_bump");
+        self.load_rip(RCX, "ferra_heap_cur");
+        self.rr(&[0x89], RCX, RSI); // block base
+        self.rr(&[0x01], RBX, RCX); // new cur
+        self.movabs_sym(R8, "__ferra_heap_end");
+        self.rr(&[0x39], R8, RCX); // cmp %r8, %rcx
+        self.jcc_local(CC_JA, "fa_oom");
+        self.mem_base(&[0x89], RBX, RSI, 0);
         self.store_rip(RCX, "ferra_heap_cur");
-        self.mem_base(&[0x89], RDI, RAX, 0); // mov %rdi, (%rax) (size header)
-        self.mem_base(&[0x8D], RAX, RAX, 8); // lea 8(%rax), %rax
+        self.mem_base(&[0x8D], RAX, RSI, 8);
+        self.local("fa_ret");
+        self.pop_reg(R13);
+        self.pop_reg(R12);
+        self.pop_reg(RBX);
         self.ret();
+        self.local("fa_oom");
+        self.pop_reg(R13);
+        self.pop_reg(R12);
+        self.pop_reg(RBX);
+        self.jmp_code("ferra_oom");
     }
 
-    /// v3.1.0: `ferra_free` is always a no-op (docs/design/V3.1.md §6.4).
+    /// Allocator v2 freestanding free: quarantine FIFO
+    /// (8 MiB byte cap), double-free/bogus ignored.
     fn emit_free_noop(&mut self) {
         self.sym("ferra_free");
+        self.rr(&[0x85], RDI, RDI);
+        self.jcc_local(CC_JE, "ff_done");
+        self.mem_base(&[0x8D], RSI, RDI, -8); // block base
+        self.movabs_sym(RAX, "__ferra_heap_start");
+        self.rr(&[0x39], RAX, RSI); // cmp %rax, %rsi
+        self.jcc_local(CC_JB, "ff_done"); // below heap
+        self.movabs_sym(RAX, "__ferra_heap_end");
+        self.rr(&[0x39], RAX, RSI);
+        self.jcc_local(CC_JAE, "ff_done"); // at/above heap end
+        self.mem_base(&[0x8B], RAX, RSI, 0); // total
+        self.bit_imm(4, RAX, 63);
+        self.jcc_local(CC_JB, "ff_done"); // double free
+        self.imm8_reg(7, RAX, 16);
+        self.jcc_local(CC_JB, "ff_done");
+        self.cmp_imm32_reg(RAX, 67108864);
+        self.jcc_local(CC_JA, "ff_done");
+        self.emit_quarantine(
+            "ff_qempty", "ff_qtail", "ff_evcheck", "ff_evict",
+            "ff_evtail", "ff_qdone", "ff_clsbig", "ff_clsdone",
+            8388608,
+        );
+        self.local("ff_done");
         self.ret();
     }
 
-    /// v3.1.0: `ferra_realloc(ptr, new_size)` — bump-allocate fresh,
-    /// copy `min(old_size, new_size)`, leak the old block.
+    /// Allocator v2 freestanding realloc: in place when it
+    /// fits, else allocate-copy-free.
     fn emit_realloc_bump(&mut self) {
         self.sym("ferra_realloc");
+        self.rr(&[0x85], RDI, RDI);
+        self.jcc_local(CC_JNE, "fre_grow");
+        self.rr(&[0x89], RSI, RDI);
+        self.jmp_code("ferra_alloc");
+        self.local("fre_grow");
+        self.mem_base(&[0x8B], RCX, RDI, -8); // old total
+        self.bit_imm(6, RCX, 63);
+        self.imm8_reg(5, RCX, 8); // old usable
+        self.rr(&[0x39], RSI, RCX);
+        self.jcc_local(CC_JB, "fre_alloc");
+        self.rr(&[0x89], RDI, RAX); // fits in place
+        self.ret();
+        self.local("fre_alloc");
         self.push_reg(RDI); // old ptr
         self.push_reg(RSI); // new size
-        self.rr(&[0x89], RSI, RDI); // mov %rsi, %rdi (new size)
-        self.call_sym("ferra_alloc"); // rax = new ptr
-        self.pop_reg(RCX); // new size
-        self.pop_reg(RSI); // old ptr
-        self.rr(&[0x85], RSI, RSI); // test %rsi, %rsi
-        self.jcc_local(CC_JE, "re_done");
-        self.mem_base(&[0x8B], RDX, RSI, -8); // mov -8(%rsi), %rdx (old size)
-        self.rr(&[0x39], RCX, RDX); // cmp %rcx, %rdx
-        self.jcc_local(CC_JBE, "re_copy");
-        self.rr(&[0x89], RCX, RDX); // mov %rcx, %rdx (copy new size)
-        self.local("re_copy");
-        self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi (dst)
+        self.rr(&[0x89], RSI, RDI);
+        self.call_sym("ferra_alloc");
+        self.rr(&[0x89], RAX, R8); // new ptr
+        self.pop_reg(RSI); // new size
+        self.pop_reg(R9); // old ptr
+        self.mem_base(&[0x8B], RCX, R9, -8);
+        self.bit_imm(6, RCX, 63);
+        self.imm8_reg(5, RCX, 8);
+        self.rr(&[0x39], RSI, RCX);
+        self.jcc_local(CC_JBE, "fre_copy");
+        self.rr(&[0x89], RSI, RCX);
+        self.local("fre_copy");
+        self.rr(&[0x89], R9, RSI); // src
+        self.rr(&[0x89], R8, RDI); // dst
         self.bytes(&[0xF3, 0xA4]); // rep movsb
-        self.local("re_done");
+        self.rr(&[0x89], R9, RDI);
+        self.push_reg(R8); // save new ptr (free clobbers r8)
+        self.call_sym("ferra_free");
+        self.pop_reg(RAX);
         self.ret();
     }
 
@@ -14467,6 +15371,7 @@ impl Emitter {
         self.emit_string_from_bytes();
         self.emit_str_concat();
         self.emit_str_slice();
+        self.emit_stdlib_batch();
         self.emit_string_from_char();
         self.emit_int_to_string();
         self.emit_bool_to_string();
@@ -14499,6 +15404,9 @@ impl Emitter {
             ".Lferra_oom",
             b"out of memory\n".len(),
         );
+        // v4.11: closures work freestanding (env box via the
+        // bump allocator; drop frees captures + box).
+        self.emit_closure_drop();
         self.emit_panic_halt();
         self.emit_oom();
         self.emit_boot_info();
@@ -14619,10 +15527,21 @@ impl Emitter {
         // `finish_freestanding`): `ferra_heap_cur` (8, initialised
         // to `__ferra_heap_start` after layout), `__ferra_boot_info`
         // (8), `__ferra_panic_info` (32).
-        self.data_buf.extend_from_slice(&[0u8; 48]);
+        // Allocator v2 state after the panic info:
+        // `ferra_buckets` (640 heads) + quarantine FIFO.
+        self.data_buf.extend_from_slice(&[0u8; 5208]);
         self.data2.insert("ferra_heap_cur".to_string(), 0);
         self.data2.insert("__ferra_boot_info".to_string(), 8);
         self.data2.insert("__ferra_panic_info".to_string(), 16);
+        self.data2.insert("ferra_buckets".to_string(), 48);
+        self.data2.insert("ferra_q_ring".to_string(), 5168);
+        self.data2.insert("ferra_q_head".to_string(), 5176);
+        self.data2.insert("ferra_q_tail".to_string(), 5184);
+        self.data2.insert("ferra_q_count".to_string(), 5192);
+        self.data2.insert("ferra_q_bytes".to_string(), 5200);
+        // Quarantine ring buffer: first 2 MiB of `.bss`
+        // (NOBITS), before the stack reservation.
+        self.data2.insert("ferra_q_ring_buf".to_string(), 5208);
     }
 
     /// v3.1.0: resolve fixups against the freestanding layout and
@@ -14647,12 +15566,15 @@ impl Emitter {
         }
         let data_vaddr = rodata_vaddr + self.rodata.len() as u64;
         let bss_vaddr = data_vaddr + self.data_buf.len() as u64;
-        let stack_top = bss_vaddr + opts.stack_size;
+        let stack_top = bss_vaddr + 2097152 + opts.stack_size; // quarantine ring + stack
         let heap_start = opts.heap_start.unwrap_or(stack_top);
         let heap_end = heap_start + opts.heap_size;
         // `ferra_heap_cur` starts at `__ferra_heap_start`.
         self.data_buf[0..8]
             .copy_from_slice(&heap_start.to_le_bytes());
+        // `ferra_q_ring` points at the BSS ring buffer.
+        self.data_buf[5168..5176]
+            .copy_from_slice(&bss_vaddr.to_le_bytes());
         // Absolute symbols (link-time constants, docs/design/V3.1.md §6.3).
         self.abs_syms.insert("__ferra_heap_start".to_string(), heap_start);
         self.abs_syms.insert("__ferra_heap_end".to_string(), heap_end);
@@ -14727,7 +15649,7 @@ impl Emitter {
         // entry-address tag, end tag.
         if opts.multiboot {
             let load_end = data_vaddr + self.data_buf.len() as u64;
-            let bss_end = bss_vaddr + opts.stack_size;
+            let bss_end = bss_vaddr + 2097152 + opts.stack_size;
             let magic: u32 = 0xE85250D6;
             let length: u32 = 60;
             let checksum: u32 =
@@ -14795,7 +15717,7 @@ fn write_elf_freestanding(
     let text_off = TEXT_OFF as usize;
     let rodata_off = text_off + code.len();
     let data_off = rodata_off + rodata.len();
-    let bss_size = opts.stack_size as usize;
+    let bss_size = 2097152 + opts.stack_size as usize; // quarantine ring + stack
     // Section header table (8 sections), then symtab/strtab/shstrtab.
     let shoff = align_up((data_off + data.len()) as u64, 8) as usize;
     let shstrtab: Vec<u8> = {

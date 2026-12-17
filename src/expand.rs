@@ -930,6 +930,13 @@ pub fn expand_program(prog: &Program) -> Result<Program, ExpandError> {
         visibility.extend(prelude.visibility);
     }
 
+    // v4.11: assign program-unique closure ids (docs/design/
+    // V4.11.md §4). Deterministic walk order; ids already
+    // assigned by an earlier expansion are kept, so re-expansion
+    // is idempotent and the type checker's closure record (keyed
+    // by id) matches the items IR lowering sees.
+    assign_closure_ids(&mut items);
+
     Ok(Program {
         items,
         visibility,
@@ -944,6 +951,7 @@ pub fn expand_program(prog: &Program) -> Result<Program, ExpandError> {
         // expansion; the expanded program is cfg-free.
         item_cfgs: Vec::new(),
         pkg_disabled_deps: prog.pkg_disabled_deps.clone(),
+        closures: prog.closures.clone(),
     })
 }
 
@@ -963,6 +971,10 @@ fn assoc_type_is_concrete(t: &Type) -> bool {
         Type::Slice(inner) => assoc_type_is_concrete(inner),
         Type::Tuple(tys) => tys.iter().all(assoc_type_is_concrete),
         Type::Dyn(_) | Type::ImplTrait(_) => false,
+        Type::Fn { params, ret } => {
+            params.iter().all(assoc_type_is_concrete)
+                && assoc_type_is_concrete(ret)
+        }
         Type::Unit => true,
     }
 }
@@ -1126,6 +1138,17 @@ fn subst_body_expr(
             subst_body_expr(start, target, assoc_defs, assoc_consts);
             subst_body_expr(end, target, assoc_defs, assoc_consts);
         }
+        Expr::Closure { params, ret, body, .. } => {
+            for pr in params.iter_mut() {
+                if let Some(t) = &mut pr.ty {
+                    *t = subst_trait_ty(t, target, assoc_defs);
+                }
+            }
+            if let Some(t) = ret {
+                *t = subst_trait_ty(t, target, assoc_defs);
+            }
+            subst_body_expr(body, target, assoc_defs, assoc_consts);
+        }
     }
 }
 
@@ -1177,6 +1200,10 @@ fn ir_key(t: &Type) -> String {
         Type::Unit => "()".to_string(),
         Type::Dyn(name) => format!("dyn {name}"),
         Type::ImplTrait(name) => format!("impl {name}"),
+        Type::Fn { params, ret } => {
+            let parts: Vec<String> = params.iter().map(ir_key).collect();
+            format!("fn({}) -> {}", parts.join(", "), ir_key(ret))
+        }
     }
 }
 
@@ -1434,10 +1461,20 @@ fn rewrite_expr(
                         | "keys"
                         | "to_string"
                         | "values"
+                        | "entries"
                         | "sort"
+                        | "pop"
+                        | "swap_remove"
+                        | "truncate"
+                        | "clear"
+                        | "reserve"
+                        | "capacity"
+                        | "push_byte"
+                        | "sort_by"
                         | "map"
                         | "filter"
                         | "fold"
+                        | "collect"
                         | "read_line"
                         | "read_bytes"
                         | "write_line"
@@ -1533,6 +1570,9 @@ fn rewrite_expr(
             rewrite_expr(start, methods, assoc_consts);
             rewrite_expr(end, methods, assoc_consts);
         }
+        // v4.11: method calls inside a closure body rewrite like
+        // any other body.
+        Expr::Closure { body, .. } => rewrite_expr(body, methods, assoc_consts),
     }
 }
 
@@ -1629,6 +1669,7 @@ fn expr_uses_std_prelude(e: &Expr) -> bool {
         Expr::Range { start, end, .. } => {
             expr_uses_std_prelude(start) || expr_uses_std_prelude(end)
         }
+        Expr::Closure { body, .. } => expr_uses_std_prelude(body),
         Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Char(_)
         | Expr::Bool(_) => false,
     }
@@ -1745,7 +1786,252 @@ fn expr_uses_io_prelude(e: &Expr) -> bool {
         Expr::Range { start, end, .. } => {
             expr_uses_io_prelude(start) || expr_uses_io_prelude(end)
         }
+        Expr::Closure { body, .. } => expr_uses_io_prelude(body),
         Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Char(_)
         | Expr::Bool(_) => false,
+    }
+}
+
+// ---------- v4.11: closure id assignment ----------
+
+fn assign_closure_ids(items: &mut [Item]) {
+    // Start above every id an earlier expansion assigned.
+    let mut next = 1usize;
+    for item in items.iter() {
+        match item {
+            Item::Fn(f) => max_closure_id_stmts(&f.body, &mut next),
+            Item::Const(c) => max_closure_id_expr(&c.value, &mut next),
+            _ => {}
+        }
+    }
+    for item in items.iter_mut() {
+        match item {
+            Item::Fn(f) => assign_closure_ids_stmts(&mut f.body, &mut next),
+            Item::Const(c) => assign_closure_ids_expr(&mut c.value, &mut next),
+            _ => {}
+        }
+    }
+}
+
+fn max_closure_id_stmts(stmts: &[Stmt], next: &mut usize) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { value, .. } => {
+                if let Some(v) = value {
+                    max_closure_id_expr(v, next);
+                }
+            }
+            Stmt::LetTuple { value, .. } => max_closure_id_expr(value, next),
+            Stmt::Return(e, _) => {
+                if let Some(e) = e {
+                    max_closure_id_expr(e, next);
+                }
+            }
+            Stmt::Expr(e, _, _) => max_closure_id_expr(e, next),
+            Stmt::Assign { target, value, .. } => {
+                max_closure_id_expr(target, next);
+                max_closure_id_expr(value, next);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn max_closure_id_expr(e: &Expr, next: &mut usize) {
+    match e {
+        Expr::Closure { id, body, .. } => {
+            if *id >= *next {
+                *next = *id + 1;
+            }
+            max_closure_id_expr(body, next);
+        }
+        Expr::Binary { left, right, .. } => {
+            max_closure_id_expr(left, next);
+            max_closure_id_expr(right, next);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Await(expr)
+        | Expr::Field { base: expr, .. }
+        | Expr::RawAddr { place: expr, .. } => max_closure_id_expr(expr, next),
+        Expr::Call { callee, args } => {
+            max_closure_id_expr(callee, next);
+            for a in args {
+                max_closure_id_expr(a, next);
+            }
+        }
+        Expr::Index { base, index } => {
+            max_closure_id_expr(base, next);
+            max_closure_id_expr(index, next);
+        }
+        Expr::Struct { fields, .. } => {
+            for (_, fe) in fields {
+                max_closure_id_expr(fe, next);
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            max_closure_id_expr(cond, next);
+            max_closure_id_stmts(then_branch, next);
+            if let Some(eb) = else_branch {
+                max_closure_id_expr(eb, next);
+            }
+        }
+        Expr::Block(stmts) | Expr::UnsafeBlock(stmts) | Expr::Loop(stmts) => {
+            max_closure_id_stmts(stmts, next)
+        }
+        Expr::While { cond, body } => {
+            max_closure_id_expr(cond, next);
+            max_closure_id_stmts(body, next);
+        }
+        Expr::For { iter, body, .. } => {
+            max_closure_id_expr(iter, next);
+            max_closure_id_stmts(body, next);
+        }
+        Expr::Match { scrutinee, arms } => {
+            max_closure_id_expr(scrutinee, next);
+            for arm in arms {
+                max_closure_id_expr(&arm.body, next);
+            }
+        }
+        Expr::Array(elems) | Expr::Tuple(elems) => {
+            for el in elems {
+                max_closure_id_expr(el, next);
+            }
+        }
+        Expr::Range { start, end, .. } => {
+            max_closure_id_expr(start, next);
+            max_closure_id_expr(end, next);
+        }
+        Expr::Asm { operands, .. } => {
+            for op in operands {
+                match op {
+                    AsmOperand::In { expr, .. } => max_closure_id_expr(expr, next),
+                    AsmOperand::Out { place, .. }
+                    | AsmOperand::InOut { place, .. } => {
+                        max_closure_id_expr(place, next)
+                    }
+                    AsmOperand::Const(e) => max_closure_id_expr(e, next),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn assign_closure_ids_stmts(stmts: &mut [Stmt], next: &mut usize) {
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::Let { value, .. } => {
+                if let Some(v) = value {
+                    assign_closure_ids_expr(v, next);
+                }
+            }
+            Stmt::LetTuple { value, .. } => assign_closure_ids_expr(value, next),
+            Stmt::Return(e, _) => {
+                if let Some(e) = e {
+                    assign_closure_ids_expr(e, next);
+                }
+            }
+            Stmt::Expr(e, _, _) => assign_closure_ids_expr(e, next),
+            Stmt::Assign { target, value, .. } => {
+                assign_closure_ids_expr(target, next);
+                assign_closure_ids_expr(value, next);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn assign_closure_ids_expr(e: &mut Expr, next: &mut usize) {
+    match e {
+        Expr::Closure { id, body, .. } => {
+            if *id == 0 {
+                *id = *next;
+                *next += 1;
+            }
+            assign_closure_ids_expr(body, next);
+        }
+        Expr::Binary { left, right, .. } => {
+            assign_closure_ids_expr(left, next);
+            assign_closure_ids_expr(right, next);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Await(expr)
+        | Expr::Field { base: expr, .. }
+        | Expr::RawAddr { place: expr, .. } => assign_closure_ids_expr(expr, next),
+        Expr::Call { callee, args } => {
+            assign_closure_ids_expr(callee, next);
+            for a in args.iter_mut() {
+                assign_closure_ids_expr(a, next);
+            }
+        }
+        Expr::Index { base, index } => {
+            assign_closure_ids_expr(base, next);
+            assign_closure_ids_expr(index, next);
+        }
+        Expr::Struct { fields, .. } => {
+            for (_, fe) in fields.iter_mut() {
+                assign_closure_ids_expr(fe, next);
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            assign_closure_ids_expr(cond, next);
+            assign_closure_ids_stmts(then_branch, next);
+            if let Some(eb) = else_branch {
+                assign_closure_ids_expr(eb, next);
+            }
+        }
+        Expr::Block(stmts) | Expr::UnsafeBlock(stmts) | Expr::Loop(stmts) => {
+            assign_closure_ids_stmts(stmts, next)
+        }
+        Expr::While { cond, body } => {
+            assign_closure_ids_expr(cond, next);
+            assign_closure_ids_stmts(body, next);
+        }
+        Expr::For { iter, body, .. } => {
+            assign_closure_ids_expr(iter, next);
+            assign_closure_ids_stmts(body, next);
+        }
+        Expr::Match { scrutinee, arms } => {
+            assign_closure_ids_expr(scrutinee, next);
+            for arm in arms.iter_mut() {
+                assign_closure_ids_expr(&mut arm.body, next);
+            }
+        }
+        Expr::Array(elems) | Expr::Tuple(elems) => {
+            for el in elems.iter_mut() {
+                assign_closure_ids_expr(el, next);
+            }
+        }
+        Expr::Range { start, end, .. } => {
+            assign_closure_ids_expr(start, next);
+            assign_closure_ids_expr(end, next);
+        }
+        Expr::Asm { operands, .. } => {
+            for op in operands.iter_mut() {
+                match op {
+                    AsmOperand::In { expr, .. } => {
+                        assign_closure_ids_expr(expr, next)
+                    }
+                    AsmOperand::Out { place, .. }
+                    | AsmOperand::InOut { place, .. } => {
+                        assign_closure_ids_expr(place, next)
+                    }
+                    AsmOperand::Const(e) => assign_closure_ids_expr(e, next),
+                }
+            }
+        }
+        _ => {}
     }
 }
