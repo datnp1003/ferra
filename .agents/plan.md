@@ -1,7 +1,7 @@
 # Ferra — Project Plan
 
 Living plan for the Ferra programming language. All docs in English.
-Updated: 2026-12-15. Current version: **4.9.0** (released; compiler optimisation in both compilers).
+Updated: 2026-12-16. Current version: **4.11.0** (gaps batch: Windows CI stub, `HashMap::entries`, ui widgets, `std::time`/`std::io` on Windows + macOS ARM64, closures; not yet released; v4.10.1/v4.10.0 also unreleased, v4.9.0 released).
 v3.1.0 was released 2026-12-10 (freestanding mode, raw pointers,
 inline asm, `volatile`); v3.2.0 adds concurrency complete
 (atomics, `sleep`/`yield_now`, scoped threads, channel
@@ -18,6 +18,130 @@ simplified borrow checker, no null, no raw pointers in safe code.
 Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
 ## Verified state (2026-12-15)
+
+- **Allocator v2 (memory churn) implemented in all emitters
+  + verified locally (2026-12-16, FerBrowser batch, not yet
+  released):** exact size-class free lists (class = total/8
+  up to 4096, 4 subclasses/octave above on freestanding)
+  behind a 262,144-entry external quarantine ring (byte cap
+  24 MiB hosted / 8 MiB freestanding; payload untouched so
+  use-after-drop reads stay valid), 256 KiB bump chunks with
+  tail recycling, realloc in place when it fits, double-free
+  detection via header bit 63. Emitters: direct ELF
+  (Linux/Windows/macOS/FerOS), asm hosted+freestanding,
+  ARM64 macOS, Ferra-written compiler. Writable tail now
+  5200 bytes (Intel Mach-O `__DATA` = 2 pages). Measured:
+  offline Wikipedia fixture peak RSS 756.0 -> 169.2 MiB
+  (PNG byte-identical), live Wikipedia 302.7 MiB (Stage 4
+  baseline ~3 GB not re-run, shared VM), churn microbench
+  ~2,094 -> 26.6 MiB; bin 565/565, http_e2e 8/9
+  (pre-existing crypto fmt, see below); fib 55, wc 4 13 75,
+  threads 5050/4000; bootstrap stage2 == stage3
+  byte-identical 6,744,040 bytes SHA-256 `ab506fe9…`.
+  Design + numbers: `docs/design/ALLOC-V2.md`. Windows/macOS
+  structural only. FerOS `tools/patch-alloc.py` now only
+  sizes heap/ring when it sees `ferra_buckets`.
+- **Gaps batch part 3: closures (v4.11.0, 2026-12-16, local
+  commits on `ferra-gaps-v4.11`, not pushed/released):**
+  capturing lambdas `|x| expr` / `|x| { ... }`, capture by value
+  only (Copy copied, heap moved, read-only inside, `Fn`-like),
+  `fn(T, U) -> R` value type, bare-fn coercion, escaping closures
+  (return/struct/`Vec`/`Option`/`HashMap`/`Box`), generic
+  `fn(T) -> T` parameters, `map`/`filter`/`fold`/`sort_by`
+  closures + `collect()`; no capture by reference, `FnMut`,
+  `dyn Fn`, recursive closures, or closures in
+  `thread::spawn`/`scope`. Both compilers (design
+  `docs/design/V4.11.md`, port `docs/self-hosting/PORT-V4.11.md`,
+  fixture `tests/closures.fer` identical under Rust direct,
+  `--emit-asm`, stage1, stage2). Measured: bin 570/570;
+  integration serial dns 2 / json 2 / lsp 17 / regex 2 /
+  registry 8 / tls 25 / ui 10, http 8/9 (`fmt_check_new_files`,
+  pre-existing), crypto 10/12 (`crypto_basic`/`_asm` OOM on
+  shared host, pre-existing); fib 55, wc 4 13 75, threads_spawn
+  5050, threads_mutex 4000 (Rust + stage1); re-bootstrap
+  stage2 == stage3 byte-identical 6,995,664 bytes SHA-256
+  `b32a84fb…`, `ferra 4.11.0` from both compilers (stage builds
+  peak ~4.3 GB RSS; first attempts OOM-killed on the shared host,
+  baseline identical). Notes: `docs/releases/RELEASE-v4.11.0.md`.
+- **Gaps batch part 2 (v4.11, 2026-12-16, local commits on
+  `ferra-gaps-v4.11`, not pushed/released):** `std::time` +
+  `std::io` (stdin, fd APIs, buffered reader/writer) on
+  Windows x86-64 and macOS ARM64, removing the compile-error
+  gates (freestanding still rejects both in the type
+  checker). Windows: `GetSystemTimeAsFileTime` wall clock
+  (100 ns resolution), `QueryPerformanceCounter/Frequency`
+  monotonic, HANDLE-backed fds (0/1/2 std handles, buffered
+  file fd = the HANDLE, `CreateFileA` share-RW, pipe-EOF
+  `ERROR_BROKEN_PIPE`/`ERROR_HANDLE_EOF` translated to
+  `Ok("")`, `close_fd(0|1|2)` Ok without closing the std
+  handle); macOS x86-64 stdin helpers switched from `Err`
+  stubs to libSystem `_read`. macOS ARM64: `_clock_gettime`
+  import (23 total), `ferra_unix_now`/`ferra_clock_nanos`
+  (Darwin `CLOCK_MONOTONIC` = 6), real stdin + fd helpers
+  replacing `Err` stubs; `std::process` and `sleep`/`yield`
+  stay gated there. Fixture `tests/time_io_cross.fer`
+  (no sleep/process, so it builds for all four hosted
+  targets; Linux e2e direct + `--emit-asm`, stage1 + stage2
+  identical output). Verification: Windows structural
+  (PE32+ imports incl. the four new kernel32 entries,
+  objdump disassembly of clock/read helpers) — Wine is not
+  installed on this host, so no Windows execution (the
+  `win_time_io_under_wine` test skips); macOS ARM64
+  structural only (Mach-O lazy-bind imports, llvm-objdump
+  disassembly of the clock helpers) — no Apple Silicon
+  runner, execution unverified. Measured: bin 569/569;
+  integration serial dns 2 / json 2 / lsp 17 / regex 2 /
+  registry 8 / tls 25 / ui 10, http 8/9
+  (`fmt_check_new_files`, pre-existing), crypto 10/12
+  (`crypto_basic`/`_asm` OOM on shared host, pre-existing);
+  fib 55, wc 4 13 75 (Rust + stage2), threads_spawn 5050,
+  threads_mutex 4000; re-bootstrap stage2 == stage3
+  byte-identical 6,738,008 bytes SHA-256 `9af55e32…`
+  (unchanged from part 1 — Linux output untouched; the
+  Ferra-written compiler has no PE/Mach-O emitter and still
+  rejects the Windows/macOS targets, so parity is the
+  unchanged Linux runtime + bootstrap).
+- **Gaps batch part 1 (v4.11, 2026-12-16, local commits on
+  `ferra-gaps-v4.11`, not pushed/released):** Windows CI fix
+  (`reset_sigpipe` stub on non-Unix; `cargo check` Linux +
+  `x86_64-pc-windows-gnu` pass, real Windows runtime not
+  tested); `HashMap::entries() -> Vec<(String, V)>` in both
+  compilers (boxed tuple elements; fixture
+  `tests/hashmap_entries.fer` identical under Rust direct,
+  `--emit-asm`, stage1, stage2); `packages/ui` checkbox,
+  radio, slider, progress bar, tabs (kinds 11–16, fixture
+  `tests/ui_controls.fer`). Measured: bin 566/566;
+  integration serial dns 2 / json 2 / lsp 17 / regex 2 /
+  registry 8 / tls 25 / ui 10, http 8/9 (`fmt_check_new_files`
+  on `packages/crypto/src/lib.fer`, pre-existing), crypto
+  10/12 (`crypto_basic`/`_asm` OOM on shared host,
+  pre-existing; full parallel `cargo test` OOM-killed after
+  bin + crypto, rest run serially); fib 55, wc 4 13 75 (both
+  compilers), threads_spawn 5050, threads_mutex 4000;
+  re-bootstrap stage2 == stage3 byte-identical 6,738,008
+  bytes SHA-256 `9af55e32…`.
+
+- **v4.10.1 `&struct.string_field` miscompile fixed in both
+  compilers + verified locally (2026-12-16, not yet released):**
+  `lower_ref`/`ir_lower_ref` field arm passed the field slot's
+  address for a `String` field, but a `&String`/`&str` value is
+  the String's heap pointer (length at ptr-8), so callees read
+  the neighbouring slot as the length (garbage length,
+  OOM/segfault; hit by the git package and FerBot libraries,
+  workaround was clone-into-local). Fix loads the field value
+  and returns it as `&str` (also nested/tuple/behind-`&T`
+  fields, trait methods on a String field, and the trait
+  fallback receiver). Fixture `tests/ref_string_field.fer`
+  (`e2e_ref_string_field`, direct + `--emit-asm`, identical
+  output under stage-1/stage-2). Measured: bin 565/565;
+  integration serial dns 2 / json 2 / lsp 17 / regex 2 /
+  registry 8 / tls 25 / ui 9, http 8/9 (`fmt_check_new_files`
+  on crypto team's `packages/crypto/src/lib.fer`, commit
+  `3ee2f15`), crypto 10/12 (`crypto_basic`/`_asm` OOM on
+  shared host, pre-existing); fib 55, wc 4 13 75 (both
+  compilers); re-bootstrap stage2 == stage3 byte-identical
+  6,699,256 bytes SHA-256 `f3430240…`, `ferra 4.10.1` from
+  both compilers. Notes: `docs/releases/RELEASE-v4.10.1.md`.
 
 - **Static package index implemented in both compilers +
   verified locally (2026-12-15, Dat approved, ecosystem wave 1
@@ -57,6 +181,20 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   packages in index v1, Ferra-written compiler adds index
   entries unverified (no git spawning, same divergence as
   `--git`).
+
+- **v4.10.0 stdlib batch implemented in both compilers +
+  verified locally (2026-12-16, not yet released):** String
+  capacity/reserve/push_byte + amortized append (200k pushes
+  15.157s -> 0.002s measured), Vec pop/insert/remove/
+  swap_remove/truncate/clear/capacity/reserve/sort_by (bare
+  fn comparator), string slicing as bounds-checked owned
+  copy, LICM stale struct-literal fix. Design:
+  `docs/design/V4.10.md`; port record:
+  `docs/self-hosting/PORT-V4.10.md`. Measured: bin 564/564,
+  integration 84/84 serial (crypto 12, dns 2, http 9, json
+  2, lsp 17, regex 2, registry 8, tls 23, ui 9); bootstrap
+  stage2 == stage3 byte-identical 6,698,888 bytes SHA-256
+  `3e66d560…`, `ferra 4.10.0`.
 
 - **v4.9.0 compiler optimisation implemented in both
   compilers, verified and released (2026-12-15):** stages 0–6, each

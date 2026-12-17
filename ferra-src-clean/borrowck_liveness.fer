@@ -33,8 +33,8 @@
 // `ast_ast.fer`): plain LOCAL `Vec<i32>`s threaded as `&mut`
 // params (never struct fields, never `&mut Struct` params —
 // BUG-3/BUG-4), one `&mut *v` reborrow per forwarding call.
-//   `bc`: scalar state, 14 slots (constants below).
-//   `vars`: variable table, stride 8:
+//   `bc`: scalar state, 16 slots (constants below).
+//   `vars`: variable table, stride 9:
 //     [0] name — `strs` index of the name (Program table)
 //     [1] ty   — resolved type index (ProgramInfo arena, -1 unknown)
 //     [2] depth — scope depth at declaration (params 1, body 2, ...)
@@ -42,6 +42,7 @@
 //     [5] no_move 0/1 (for-loop variable over non-`Copy` elements)
 //     [6] borrow_of start (entry index into `origins`, -1 none)
 //     [7] borrow_of length (entries)
+//     [8] capture 0/1 (v4.11 closure capture binding)
 //   `scopes`: scope stack, stride 3: [name `strs` idx, var id,
 //     depth]. Logical length in `bc[BC_SCOPE_LEN]`; entries past
 //     it are stale. A scope pop truncates the entries whose
@@ -101,14 +102,18 @@ pub const BC_DEPTH: i32 = 11;
 pub const BC_LOOP_LEN: i32 = 12;
 pub const BC_LOOP_DEPTH: i32 = 13;
 pub const BC_LOAN_LEN: i32 = 14;
-pub const BC_NSLOTS: i32 = 15;
+// v4.11: declaration ordinal within the current function-like
+// unit (a closure body restarts it at 0 under its own
+// `fn#closure{id}` vartypes key, while var ids keep counting).
+pub const BC_ORDINAL: i32 = 15;
+pub const BC_NSLOTS: i32 = 16;
 
 // Modes: 0 = Analyze (use analysis, never errors), 1 = Check.
 pub const BC_ANALYZE: i32 = 0;
 pub const BC_CHECK: i32 = 1;
 
 // Variable table stride and slots.
-pub const BC_VAR_STRIDE: i32 = 8;
+pub const BC_VAR_STRIDE: i32 = 9;
 pub const BC_VAR_NAME: i32 = 0;
 pub const BC_VAR_TY: i32 = 1;
 pub const BC_VAR_DEPTH: i32 = 2;
@@ -117,6 +122,7 @@ pub const BC_VAR_MOVED_LINE: i32 = 4;
 pub const BC_VAR_NO_MOVE: i32 = 5;
 pub const BC_VAR_BSTART: i32 = 6;
 pub const BC_VAR_BLEN: i32 = 7;
+pub const BC_VAR_CAPTURE: i32 = 8;
 
 // Scope entry stride.
 pub const BC_SCOPE_STRIDE: i32 = 3;
@@ -146,6 +152,7 @@ pub fn bc_state_new() -> Vec<i32> {
     bc.push(1);
     bc.push(1);
     bc.push(1);
+    bc.push(0);
     bc.push(0);
     bc.push(0);
     bc.push(0);
@@ -261,6 +268,56 @@ pub fn bc_lookup_var(p: &Program, scopes: &Vec<i32>, bc: &Vec<i32>, name_ss: i32
     return -1;
 }
 
+// Innermost live binding of the name `want`, or -1 (v4.11:
+// closure capture names come from the type checker's `ss`
+// table, not the Program `strs` table).
+pub fn bc_lookup_var_name(p: &Program, scopes: &Vec<i32>, bc: &Vec<i32>, want: &str) -> i32 {
+    let mut i = bc[BC_SCOPE_LEN] - 1;
+    while i >= 0 {
+        if p.strs[scopes[i * BC_SCOPE_STRIDE + 0]] == want {
+            return scopes[i * BC_SCOPE_STRIDE + 1];
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+// First `strs` index holding `want`, or 0 when absent (v4.11:
+// a capture binding needs a Program-table name index; the
+// captured name always occurs in the source, so it is present).
+pub fn bc_strs_find(p: &Program, want: &str) -> i32 {
+    let mut i = 0;
+    while i < p.strs.len() {
+        if p.strs[i] == want {
+            return i;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+// Copy of the first `n` entries of `v` / write such a copy
+// back (v4.11: entering a closure body resets the scope, loop
+// and loan stacks, whose backing vectors are reused in place,
+// so the enclosing prefix must be saved and restored).
+pub fn bc_save_prefix(v: &Vec<i32>, n: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        out.push(v[i]);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn bc_restore_prefix(v: &mut Vec<i32>, saved: &Vec<i32>) {
+    let mut i = 0;
+    while i < saved.len() {
+        v[i] = saved[i];
+        i += 1;
+    }
+}
+
 // The type checker's recorded type for a declaration, by
 // (function, name, scope depth), with the Rust checker's
 // fallback: exact depth, then the deepest declaration at or
@@ -306,12 +363,18 @@ pub fn bc_declare_unbound(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fn
     // The variable's resolved type, by declaration ordinal:
     // the type checker records variable types in declaration
     // order and this pass declares in exactly the same order,
-    // so the per-function variable id IS the ordinal. A (name,
-    // depth) lookup cannot tell apart two same-name `let`s at
-    // the same depth in different branches (see
+    // so the per-unit ordinal identifies the declaration. A
+    // (name, depth) lookup cannot tell apart two same-name
+    // `let`s at the same depth in different branches (see
     // `tc_info_var_ty_by_ordinal`); the ordinal can. Fall back
     // to the name lookup when the ordinal is unavailable.
-    let mut ty = tc_info_var_ty_by_ordinal(info, fname, id);
+    // v4.11: the ordinal is its own counter, not the var id:
+    // a closure body restarts it at 0 (its declarations are
+    // recorded under `fn#closure{id}`) while var ids keep
+    // counting so the tables never collide.
+    let ordinal = bc[BC_ORDINAL];
+    bc[BC_ORDINAL] = ordinal + 1;
+    let mut ty = tc_info_var_ty_by_ordinal(info, fname, ordinal);
     if ty < 0 {
         let name = format!("{}", p.strs[name_ss]);
         ty = bc_var_ty(info, fname, &name, depth);
@@ -334,6 +397,7 @@ pub fn bc_declare_unbound(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fn
     vars.push(0);
     vars.push(bstart);
     vars.push(blen);
+    vars.push(0);
     return id;
 }
 
@@ -878,6 +942,82 @@ fn bc_live_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname:
         bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  inner);
         return;
     }
+    if kind == AST_EXPR_CLOSURE {
+        bc_live_check_closure(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  e);
+        return;
+    }
+}
+
+// v4.11: a closure literal in the analysis pass. Captures are
+// uses of the enclosing locals at the literal; the body is
+// then walked as its own unit (parameters and captures at
+// depth 1, fresh loop stack, ordinal restarted under the
+// `fn#closure{id}` key), declaring variables in exactly the
+// order the checking pass declares them so ids, ordinals and
+// statement sequence numbers line up.
+fn bc_live_check_closure(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>, origins: &mut Vec<i32>, e: i32) {
+    let id = ast_i0(&p.nodes, e);
+    let rec = tc_closure_find(&info.closures, id);
+    if rec < 0 {
+        return;
+    }
+    let nparams = info.closures[rec + 4];
+    let ncaps = info.closures[rec + 5];
+    let capbase = rec + 6 + nparams * 3;
+    let mut i = 0;
+    while i < ncaps {
+        let cname = format!("{}", info.ss[info.closures[capbase + i * 2]]);
+        let vid = bc_lookup_var_name(p, &*scopes, &*bc,  &cname);
+        bc_record_use(&mut *bc, &mut *live, &mut *loopused,  vid);
+        i += 1;
+    }
+    let saved_scopes = bc_save_prefix(&*scopes, bc[BC_SCOPE_LEN] * BC_SCOPE_STRIDE);
+    let saved_loop = bc_save_prefix(&*loopused, bc[BC_LOOP_LEN] * BC_LOOP_STRIDE);
+    let saved_scope_len = bc[BC_SCOPE_LEN];
+    let saved_depth = bc[BC_DEPTH];
+    let saved_loop_len = bc[BC_LOOP_LEN];
+    let saved_loop_depth = bc[BC_LOOP_DEPTH];
+    let saved_ordinal = bc[BC_ORDINAL];
+    bc[BC_SCOPE_LEN] = 0;
+    bc[BC_DEPTH] = 0;
+    bc[BC_LOOP_LEN] = 0;
+    bc[BC_LOOP_DEPTH] = 0;
+    bc[BC_ORDINAL] = 0;
+    let cfname = format!("{}#closure{}", fname, id);
+    bc_push_scope(&mut *bc);
+    let lst = ast_lst(&p.nodes, e);
+    let mut j = 0;
+    while j < nparams {
+        let name_ss = p.children[lst + j * 3];
+        let _pid = bc_declare(p,  info, &mut *bc,  &cfname, &mut *vars, &mut *scopes, &mut *origins,  name_ss);
+        live.push(0);
+        j += 1;
+    }
+    let mut k = 0;
+    while k < ncaps {
+        let cname = format!("{}", info.ss[info.closures[capbase + k * 2]]);
+        let name_ss = bc_strs_find(p, &cname);
+        let cid = bc_declare(p,  info, &mut *bc,  &cfname, &mut *vars, &mut *scopes, &mut *origins,  name_ss);
+        live.push(0);
+        vars[cid * BC_VAR_STRIDE + BC_VAR_NO_MOVE] = 1;
+        vars[cid * BC_VAR_STRIDE + BC_VAR_CAPTURE] = 1;
+        k += 1;
+    }
+    let body = ast_a(&p.nodes, e);
+    if ast_kind(&p.nodes, body) == AST_EXPR_BLOCK {
+        let blst = ast_lst(&p.nodes, body);
+        let bllen = ast_llen(&p.nodes, body);
+        bc_live_check_block(p,  info, &mut *bc,  &cfname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  blst,  bllen);
+    } else {
+        bc_live_check_expr(p,  info, &mut *bc,  &cfname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  body);
+    }
+    bc_restore_prefix(&mut *scopes, &saved_scopes);
+    bc_restore_prefix(&mut *loopused, &saved_loop);
+    bc[BC_SCOPE_LEN] = saved_scope_len;
+    bc[BC_DEPTH] = saved_depth;
+    bc[BC_LOOP_LEN] = saved_loop_len;
+    bc[BC_LOOP_DEPTH] = saved_loop_depth;
+    bc[BC_ORDINAL] = saved_ordinal;
 }
 
 // ---------- entry point ----------

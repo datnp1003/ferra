@@ -144,11 +144,11 @@ mod fmt_fmt;
 // ---------- help / version ----------
 
 pub fn driver_version() -> String {
-    return String::from("ferra 4.9.0");
+    return String::from("ferra 4.11.0");
 }
 
 pub fn driver_help() -> String {
-    let mut s = String::from("Ferra 4.9.0 — a memory-safe language that compiles straight to machine code\n");
+    let mut s = String::from("Ferra 4.11.0 — a memory-safe language that compiles straight to machine code\n");
     s.push_str("\n");
     s.push_str("USAGE:\n");
     s.push_str("    ferra build <file.fer> [--dump-ir] [--dump-ast] [--output <path>]\n");
@@ -467,7 +467,7 @@ pub fn driver_dump_tokens(file: String, content: String) -> i32 {
 // requirements against (docs/design/V2.0.md §7): the driver version
 // without the `ferra ` prefix.
 pub fn driver_compiler_version() -> String {
-    return String::from("4.9.0");
+    return String::from("4.11.0");
 }
 
 // The process working directory, or "" when it cannot be
@@ -2413,7 +2413,7 @@ fn driver_checked_failed(err: String) -> DriverChecked {
     let ch: Vec<i32> = Vec::new();
     let defs: Vec<i32> = Vec::new();
     let vartypes: Vec<i32> = Vec::new();
-    let info = tc_info_new(false, String::from(""), String::from(""), 0, 0, tys, tych, ss, ch, defs, vartypes, Vec::new());
+    let info = tc_info_new(false, String::from(""), String::from(""), 0, 0, tys, tych, ss, ch, defs, vartypes, Vec::new(), Vec::new());
     return DriverChecked { ok: false, err: err, prog: prog, expanded: expanded, info: info };
 }
 
@@ -2538,12 +2538,12 @@ pub fn driver_parse_target(t: &str) -> (bool, String) {
     return (false, format!("error: unknown target '{}' (valid targets: linux-x86_64, windows-x86_64, macos-x86_64, macos-aarch64, freestanding-x86_64, feros-x86_64)", t));
 }
 
-// Parse a `--feros-heap <MiB>` value: whole MiB, 1..=56
-// (the FerOS loader's PT_NOTE cap). Returns the MiB, or
-// -1 when invalid. Mirrors `parse_feros_heap` in
-// `src/main.rs`.
+// Parse a `--feros-heap <MiB>` value: whole MiB, 1..=1536
+// (above 56 MiB the FerOS loader demand-maps a big heap at
+// 64 GiB, Stage 5). Returns the MiB, or -1 when invalid.
+// Mirrors `parse_feros_heap` in `src/main.rs`.
 pub fn driver_parse_feros_heap(v: &str) -> i32 {
-    if v.len() == 0 || v.len() > 2 {
+    if v.len() == 0 || v.len() > 4 {
         return -1;
     }
     let mut n = 0;
@@ -2556,7 +2556,7 @@ pub fn driver_parse_feros_heap(v: &str) -> i32 {
         n = n * 10 + (c as i32 - 48);
         i += 1;
     }
-    if n < 1 || n > 56 {
+    if n < 1 || n > 1536 {
         return -1;
     }
     return n;
@@ -4008,7 +4008,7 @@ pub fn driver_run(args: Vec<String>) -> i32 {
             let hv = format!("{}", args[i]);
             let parsed_heap = driver_parse_feros_heap(&hv);
             if parsed_heap < 0 {
-                println!("error: --feros-heap expects a whole number of MiB between 1 and 56, got '{}'", hv);
+                println!("error: --feros-heap expects a whole number of MiB between 1 and 1536, got '{}'", hv);
                 return 2;
             }
             feros_heap_mib = parsed_heap;
@@ -4016,7 +4016,7 @@ pub fn driver_run(args: Vec<String>) -> i32 {
             let hv = driver_tail(&f, 13);
             let parsed_heap = driver_parse_feros_heap(&hv);
             if parsed_heap < 0 {
-                println!("error: --feros-heap expects a whole number of MiB between 1 and 56, got '{}'", hv);
+                println!("error: --feros-heap expects a whole number of MiB between 1 and 1536, got '{}'", hv);
                 return 2;
             }
             feros_heap_mib = parsed_heap;

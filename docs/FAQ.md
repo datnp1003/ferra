@@ -74,14 +74,14 @@ release into `~/.local/bin` and verifies its SHA-256:
 
 ```sh
 curl -fsSL -o install.sh \
-  https://raw.githubusercontent.com/ferra-lang/ferra/main/tooling/install.sh
+  https://raw.githubusercontent.com/datnp1003/ferra/main/tooling/install.sh
 sh install.sh
 ```
 
 Or by hand:
 
 1. Download the release binary from the GitHub releases page:
-   `https://github.com/ferra-lang/ferra/releases` (latest: v4.5.0,
+   `https://github.com/datnp1003/ferra/releases` (latest: v4.5.0,
    see §9).
 2. Put it on your `PATH`, for example `~/.local/bin/ferra` or
    `/usr/local/bin/ferra`, and make it executable (`chmod +x`).
@@ -102,7 +102,7 @@ No other dependencies: the default codegen path emits machine code
 + ELF directly and spawns no external tools.
 
 ```sh
-git clone https://github.com/ferra-lang/ferra
+git clone https://github.com/datnp1003/ferra
 cd ferra
 cargo build --release
 ```
@@ -185,7 +185,7 @@ fn main() {
 | `async`/`await`, `dyn Trait`, `impl Trait` returns, associated types/constants, default trait bodies, generic trait methods, `Condvar` | shipped (v4.0) |
 | DNS, IPv6, socket timeouts/non-blocking; `regex`, `json`, `crypto`, `tls` packages | shipped (v4.2) |
 | Unit tests: `#[test]`, `assert!`/`assert_eq!`, `ferra test` | shipped (v4.5) |
-| Closures, function pointers | not yet |
+| Closures, function pointers | shipped (v4.11, capture by value; no `dyn Fn`) |
 | `Box<dyn Trait>` / `&dyn Trait`, supertraits, const generics | not yet |
 
 Notes on the shipped multithreading model (`docs/design/V1.2.md`, `docs/design/V1.3.md`):
@@ -273,7 +273,7 @@ buffer-only workflows show a "cannot read" diagnostic until saved).
 | GUI library | shipped as `packages/ui/` (software rendering, PNG/themes/widgets/desktop shell); FerOS display-server/QEMU desktop not yet — blocked on FerOS framebuffer driver, input, shared memory, and display server |
 | Web server / network libraries | shipped as packages (`packages/http/`, `packages/hello-server/`) on `std::net` |
 | Post-quantum crypto | shipped in `packages/crypto/` (v4.4.0): SHA3/SHAKE, ML-KEM-768, ML-DSA-65, hybrid X25519+ML-KEM combiner API; hybrid TLS negotiation not yet |
-| Time / file append | shipped (v4.7.0): `std::time` wall clock with nanoseconds + monotonic clock (Linux/macOS x86-64; compile error on Windows/macOS ARM64/freestanding), `std::fs::append`/`append_bytes` on every hosted target |
+| Time / file append | shipped (v4.7.0): `std::time` wall clock with nanoseconds + monotonic clock (every hosted target since v4.11; compile error in freestanding mode), `std::fs::append`/`append_bytes` on every hosted target |
 | Unit tests | shipped (v4.5.0): `#[test]` + `ferra test` (package/single-file, filter, feature flags, per-test process isolation), `assert!`/`assert_eq!`; no `#[should_panic]`/`#[ignore]`/`#[cfg(test)]`, no `tests/` directory, no parallel runner/timeouts yet |
 | Game library | not yet |
 | macOS target | implemented (Intel + ARM64), not yet executed on a real Mac |
@@ -351,7 +351,7 @@ was not needed and was not done.
 
 ## 9. Releases
 
-Published on https://github.com/ferra-lang/ferra/releases:
+Published on https://github.com/datnp1003/ferra/releases:
 
 | Release | Published |
 |---|---|
@@ -383,7 +383,7 @@ the benchmark pack. Next, from `docs/ROADMAP.md` and
    binaries on real machines, the VS Code extension in real VS Code.
 3. **Hybrid post-quantum TLS negotiation** — wire the v4.4
    X25519+ML-KEM combiner into `packages/tls`.
-4. **Language gaps** — closures/function pointers, `Box<dyn Trait>`,
+4. **Language gaps** — `Box<dyn Trait>`,
    supertraits, `#[should_panic]`/`#[ignore]` for tests.
 5. **Grants / funding** — deferred until the language is standard
    (stable toolchain, published releases, presentable repo).
@@ -392,7 +392,7 @@ the benchmark pack. Next, from `docs/ROADMAP.md` and
 
 ## 11. Where do I ask questions or report problems?
 
-- Repository: https://github.com/ferra-lang/ferra
+- Repository: https://github.com/datnp1003/ferra
 - Language specification: `docs/SPEC.md`
 - Living project status: `.agents/plan.md`
 - Known limitations actually hit while writing real tools:

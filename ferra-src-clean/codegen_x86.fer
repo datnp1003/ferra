@@ -530,6 +530,100 @@ pub fn x86_shift_cl(code: &mut Vec<i32>, ext: i32, reg: i32) {
     x86_b(&mut *code, x86_modrm(3, ext, reg));
 }
 
+// Allocator v2 encoder helpers (docs/design/ALLOC-V2.md),
+// mirroring `bit_imm` / `lea_index` / `cmp_imm32_reg` /
+// `mem_rip_incdec` / `alu_rip` / `mem_index` in `src/elf.rs`.
+
+// `bt/bts/btr $imm8, %reg` (0F BA /ext ib): ext 4 = bt,
+// 5 = bts, 6 = btr.
+pub fn x86_bit_imm(code: &mut Vec<i32>, ext: i32, reg: i32, imm: i32) {
+    let mut b = 0;
+    if reg >= 8 {
+        b = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, 0, b));
+    x86_b(&mut *code, 15);
+    x86_b(&mut *code, 186);
+    x86_b(&mut *code, x86_modrm(3, ext, reg));
+    x86_b(&mut *code, imm);
+}
+
+// `lea (%base,%index,scale), %dst` (scale 1 or 8).
+pub fn x86_lea_index(code: &mut Vec<i32>, dst: i32, base: i32, index: i32, scale: i32) {
+    let mut r = 0;
+    if dst >= 8 {
+        r = 1;
+    }
+    let mut b = 0;
+    if base >= 8 {
+        b = 1;
+    }
+    let mut rex = x86_rex(1, r, b);
+    if index >= 8 {
+        rex += 2;
+    }
+    x86_b(&mut *code, rex);
+    x86_b(&mut *code, 141);
+    x86_b(&mut *code, x86_modrm(0, dst, 4));
+    let mut scale_bits = 0;
+    if scale == 8 {
+        scale_bits = 3;
+    }
+    x86_b(&mut *code, (scale_bits << 6) | ((index & 7) << 3) | (base & 7));
+}
+
+// `cmp $imm32, %reg` (81 /7 id).
+pub fn x86_cmp_imm32_reg(code: &mut Vec<i32>, reg: i32, imm: i32) {
+    let mut b = 0;
+    if reg >= 8 {
+        b = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, 0, b));
+    x86_b(&mut *code, 129);
+    x86_b(&mut *code, x86_modrm(3, 7, reg));
+    x86_u32(&mut *code, imm);
+}
+
+// `mov (%base,%index,8), %reg` / `mov %reg, (%base,%index,8)`.
+pub fn x86_mem_index(code: &mut Vec<i32>, opcode: i32, reg: i32, base: i32, index: i32) {
+    let mut r = 0;
+    if reg >= 8 {
+        r = 1;
+    }
+    let mut b = 0;
+    if base >= 8 {
+        b = 1;
+    }
+    let mut rex = x86_rex(1, r, b);
+    if index >= 8 {
+        rex += 2;
+    }
+    x86_b(&mut *code, rex);
+    x86_b(&mut *code, opcode);
+    x86_b(&mut *code, x86_modrm(0, reg, 4));
+    x86_b(&mut *code, (3 << 6) | ((index & 7) << 3) | (base & 7));
+}
+
+// `incq/decq <data symbol>(%rip)` (FF /0, FF /1).
+pub fn x86_mem_rip_incdec(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, ext: i32, symbol: &str) {
+    x86_b(&mut *code, x86_rex(1, 0, 0));
+    x86_b(&mut *code, 255);
+    x86_b(&mut *code, x86_modrm(0, ext, 5));
+    x86_fixup_add(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_FX_DATA, symbol, 0, 0);
+}
+
+// `add/sub %reg, <data symbol>(%rip)` (01 /r, 29 /r).
+pub fn x86_alu_rip(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, opcode: i32, reg: i32, symbol: &str) {
+    let mut r = 0;
+    if reg >= 8 {
+        r = 1;
+    }
+    x86_b(&mut *code, x86_rex(1, r, 0));
+    x86_b(&mut *code, opcode);
+    x86_b(&mut *code, x86_modrm(0, reg, 5));
+    x86_fixup_add(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_FX_DATA, symbol, 0, 0);
+}
+
 // `opcode /r` with a `[rbp+disp]` memory operand; `reg` is
 // the reg field. Picks disp8 when the displacement fits,
 // else disp32.

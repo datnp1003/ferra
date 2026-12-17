@@ -562,6 +562,9 @@ pub fn analysis_builtin_methods(recv_ty: &str, names: &mut Vec<String>, details:
         if base == "String" {
             analysis_builtin_add(&mut *names, &mut *details, &base, "push", "&mut self, c: char", "");
             analysis_builtin_add(&mut *names, &mut *details, &base, "push_str", "&mut self, s: &str", "");
+            analysis_builtin_add(&mut *names, &mut *details, &base, "push_byte", "&mut self, b: i32", "");
+            analysis_builtin_add(&mut *names, &mut *details, &base, "capacity", "&self", "i32");
+            analysis_builtin_add(&mut *names, &mut *details, &base, "reserve", "&mut self, additional: i32", "");
         }
         return;
     }
@@ -571,6 +574,28 @@ pub fn analysis_builtin_methods(recv_ty: &str, names: &mut Vec<String>, details:
         analysis_builtin_add(&mut *names, &mut *details, &base, "len", "&self", "i32");
         let p = format!("&mut self, x: {}", el);
         analysis_builtin_add(&mut *names, &mut *details, &base, "push", &p, "");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "sort", "&mut self", "");
+        let r = format!("Option<{}>", el);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "pop", "&mut self", &r);
+        let p = format!("&mut self, index: i32, x: {}", el);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "insert", &p, "");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "remove", "&mut self, index: i32", &el);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "swap_remove", "&mut self, index: i32", &el);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "truncate", "&mut self, n: i32", "");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "clear", "&mut self", "");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "capacity", "&self", "i32");
+        analysis_builtin_add(&mut *names, &mut *details, &base, "reserve", "&mut self, additional: i32", "");
+        let p = format!("&mut self, cmp: fn(&{}, &{}) -> i32", el, el);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "sort_by", &p, "");
+        let p = format!("&self, f: fn({}) -> U", el);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "map", &p, "Vec<U>");
+        let p = format!("&self, f: fn({}) -> bool", el);
+        let r = format!("Vec<{}>", el);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "filter", &p, &r);
+        let p = format!("&self, init: A, f: fn(A, {}) -> A", el);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "fold", &p, "A");
+        let r = format!("Vec<{}>", el);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "collect", "&self", &r);
         return;
     }
     if base == "HashMap" {
@@ -584,6 +609,10 @@ pub fn analysis_builtin_methods(recv_ty: &str, names: &mut Vec<String>, details:
         analysis_builtin_add(&mut *names, &mut *details, &base, "contains", "key: &str", "bool");
         analysis_builtin_add(&mut *names, &mut *details, &base, "remove", "&mut self, key: &str", "bool");
         analysis_builtin_add(&mut *names, &mut *details, &base, "keys", "&self", "Vec<String>");
+        let r2 = format!("Vec<{}>", vv);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "values", "&self", &r2);
+        let r3 = format!("Vec<(String, {})>", vv);
+        analysis_builtin_add(&mut *names, &mut *details, &base, "entries", "&self", &r3);
         return;
     }
     if base == "Sender" {

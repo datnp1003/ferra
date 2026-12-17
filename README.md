@@ -4,7 +4,7 @@
 
 **A self-hosted, memory-safe systems programming language with a native-code toolchain.**
 
-![version](https://img.shields.io/badge/version-4.9.0-orange)
+![version](https://img.shields.io/badge/version-4.11.0-orange)
 ![targets](https://img.shields.io/badge/targets-x86--64%20%7C%20ARM64%20%7C%20FerOS-blue)
 ![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![self-hosted](https://img.shields.io/badge/self--hosted-yes-success)
@@ -103,7 +103,7 @@ Requires a stable Rust toolchain.
 git clone https://github.com/ferra-lang/ferra
 cd ferra
 cargo build --release
-./target/release/ferra --version  # ferra 4.9.0
+./target/release/ferra --version  # ferra 4.11.0
 ```
 
 ## Quick start
@@ -196,7 +196,7 @@ display-server protocol: [`docs/design/V4.3.md`](docs/design/V4.3.md).
 | Low level | `unsafe`, raw pointers (`*const T`/`*mut T`), `asm!`, `volatile`, freestanding mode; SSE2-backed `f32x4`, `f64x2`, `i32x4` and `i64x2` vectors |
 | Crypto | `packages/crypto/`: SHA-2/SHA-3/SHAKE, HMAC/HKDF, AES-GCM, ChaCha20-Poly1305, X25519, P-256/P-384/P-521, RSA, ML-KEM-768, ML-DSA-65, hybrid X25519+ML-KEM combiner (v4.4.0); TLS 1.3 client and server in `packages/tls/`, interop-tested against `curl` and OpenSSL (hybrid negotiation not yet) |
 | GUI | `packages/ui/`: software framebuffer, PNG decoding, themes, widgets, layout, desktop shell; FerOS/QEMU presentation not yet available |
-| Modules and std | `mod`/`pub`, `std::env::args`, `std::fs` (read, write, append, directories), `std::time` (wall clock with nanoseconds, monotonic clock; Linux/macOS x86-64), `std::path`, `std::math` (float math, no libc), `std::io` (`BufReader`/`BufWriter`, fds), `std::process` (spawn/wait/pipe; Linux x86-64), `Vec::sort`, `map`/`filter`/`fold` (v4.7.0) |
+| Modules and std | `mod`/`pub`, `std::env::args`, `std::fs` (read, write, append, directories), `std::time` (wall clock with nanoseconds, monotonic clock; every hosted target), `std::path`, `std::math` (float math, no libc), `std::io` (`BufReader`/`BufWriter`, fds), `std::process` (spawn/wait/pipe; Linux x86-64), `Vec::sort`, `map`/`filter`/`fold` (v4.7.0) |
 | Packages | `ferra.toml` manifests, path/registry/git dependencies, workspaces, `ferra.lock`, incremental builds, `[features]` with optional dependencies (`dep:<name>`) and `#[cfg(feature = "...")]` gating (v4.3.1) |
 | Optimisation | Constant and copy propagation, algebraic simplification, dead-code and unreachable-code elimination, jump threading, small-function inlining, proven bounds-check elimination, LICM and loop rotation (v4.9.0) |
 | Testing | `#[test]` functions, `assert!`/`assert_eq!`, `ferra test` with filters and per-test process isolation (v4.5.0) |

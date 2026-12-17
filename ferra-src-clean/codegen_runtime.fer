@@ -19,13 +19,11 @@
 //     `[data_ptr:8][len:8]`; `Option`/`Result` = heap box
 //     `[tag:8][payload:8]` (`None` tag 0 / `Some` tag 1;
 //     `Ok` tag 0 / `Err` tag 1).
-//   * Allocator: page-rounded `mmap`/`munmap`, mapped size
-//     stored 8 bytes before the returned pointer — no libc,
-//     no `malloc`. Single-page (4096-byte) blocks are
-//     cached on a freelist (`ferra_freelist` /
-//     `ferra_freecount`, B9) instead of being munmapped,
-//     so the compiler's churn of small strings costs no
-//     syscalls after warm-up; larger blocks still mmap.
+//   * Allocator v2 (docs/design/ALLOC-V2.md): exact
+//     size-class free lists + quarantine ring for small
+//     blocks, 256 KiB bump chunks, page-rounded
+//     `mmap`/`munmap` for large blocks; total stored 8
+//     bytes before the returned pointer — no libc.
 //   * `_start` itself is emitted by `codegen_codegen.fer`,
 //     not here; the panic helpers are emitted here and
 //     referenced by name from codegen.
@@ -99,6 +97,10 @@ pub fn runtime_drop_helper(kind: i32) -> String {
     // (slot 1 is the drop function).
     if kind == IR_DROP_DYN {
         return "ferra_dyn_drop".to_string();
+    }
+    // v4.11: a closure environment drops through slot 1.
+    if kind == IR_DROP_CLOSURE {
+        return "ferra_closure_drop".to_string();
     }
     return "ferra_drop_vec_string".to_string();
 }
@@ -187,205 +189,296 @@ pub fn runtime_alloc_lock_release(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<
     x86_pop_reg(&mut *code, X86_RAX);
 }
 
-// `ferra_alloc(size in %rdi) -> %rax`: return a pointer 8
-// bytes past a page-rounded region; the mapped size is
-// stored at `[ptr - 8]` so `ferra_free` can munmap it.
-// Never returns null: an mmap failure (negative return)
-// panics with exit 101.
-//
-// RAM optimisation (slab/arena): requests with `size + 8
-// <= 4088` are packed several-per-page into a bump arena
-// (`ferra_arena_cur` / `ferra_arena_end` in the writable
-// `.rodata` tail) instead of one string per 4 KiB page.
-// An arena block stores `size + 8` at `[ptr - 8]` (so
-// `ferra_realloc` still reads the usable size as `stored -
-// 8`, and the value is always `< 4096`, which is how
-// `ferra_free` tells an arena block from a mapped region).
-// `ferra_free` is a no-op for arena blocks — the compiler
-// is short-lived, so arena pages leak until exit. When the
-// current page is full a fresh 4 KiB page is mmap'd.
-// Multithreaded programs (v1.2/v1.3) use the thread, mutex
-// and channel helpers below (`ferra_thread_spawn` /
-// `ferra_thread_join`, `ferra_mutex_new` / `lock` /
-// `unlock`, `ferra_channel_*`, `ferra_futex_wait` /
-// `ferra_futex_wake`). Process exit uses `exit_group`
-// (231) so a panic or `_start` return terminates every
-// thread; only the thread trampoline (inline in
-// `ferra_thread_spawn`) keeps `exit` (60).
-// Mirrors `emit_alloc` in `src/elf.rs`.
-//
-// B9 freelist: single-page (4096-byte) blocks are cached
-// in a singly-linked list rooted at the writable
-// `ferra_freelist` quad (`ferra_freecount` counts them,
-// capped at 4096 blocks = 16 MiB retained). A block whose
-// total size is 4096 serves any request with `size + 8 <=
-// 4096`; its first 8 bytes hold the next pointer while it
-// is cached, and the size quad 4096 is rewritten when the
-// block is popped. Larger requests mmap fresh as before.
+// Allocator v2 helpers (docs/design/ALLOC-V2.md), mirroring
+// `emit_alloc_class` / `emit_bucket_insert` /
+// `emit_quarantine` in `src/elf.rs`.
+
+// Size class of a block total in %rax -> %rcx. Clobbers
+// %rax and %r10.
+pub fn runtime_alloc_class(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>, big: &str, done: &str) {
+    x86_cmp_imm32_reg(&mut *code, X86_RAX, 4096);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, big);
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RCX);
+    x86_shift_imm8(&mut *code, 5, X86_RCX, 3);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, done);
+    x86_local_add(&mut *ln, &mut *lo, &*code, big);
+    x86_rr(&mut *code, 15, 189, X86_R10, X86_RAX);
+    x86_rr(&mut *code, 137, -1, X86_R10, X86_RCX);
+    x86_imm8_reg(&mut *code, 5, X86_RCX, 2);
+    x86_shift_cl(&mut *code, 5, X86_RAX);
+    x86_imm8_reg(&mut *code, 4, X86_RAX, 3);
+    x86_mem_base(&mut *code, 141, -1, X86_RCX, X86_R10, -12);
+    x86_shift_imm8(&mut *code, 4, X86_RCX, 2);
+    x86_rr(&mut *code, 1, -1, X86_RAX, X86_RCX);
+    let bs = vec![72, 129, 193, 1, 2, 0, 0];
+    x86_raw(&mut *code, &bs);
+    x86_local_add(&mut *ln, &mut *lo, &*code, done);
+}
+
+// Push a freed block (base %r8, total %rax, header marked)
+// onto its size-class free list. Clobbers rax/rcx/rdx/r10.
+pub fn runtime_bucket_insert(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>, big: &str, done: &str) {
+    runtime_alloc_class(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, big, done);
+    x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDX, "ferra_buckets");
+    x86_lea_index(&mut *code, X86_RDX, X86_RDX, X86_RCX, 8);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDX, 0);
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_R8, 8);
+    x86_mem_base(&mut *code, 137, -1, X86_R8, X86_RDX, 0);
+}
+
+// Quarantine ring enqueue + eviction: block base %rsi,
+// total %rax. Payload untouched. Ring lazily mmap'd.
+pub fn runtime_quarantine(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>, have_ring: &str, enqueue: &str, evcheck: &str, evict: &str, evdone: &str, qdone: &str, clsbig: &str, clsdone: &str, byte_cap: i32) {
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RCX);
+    x86_bit_imm(&mut *code, 5, X86_RCX, 63);
+    x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RSI, 0);
+    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_q_ring");
+    x86_rr(&mut *code, 133, -1, X86_RCX, X86_RCX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, have_ring);
+    x86_push_reg(&mut *code, X86_RBX);
+    x86_push_reg(&mut *code, X86_R12);
+    x86_push_reg(&mut *code, X86_R13);
+    x86_rr(&mut *code, 137, -1, X86_RSI, X86_RBX);
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_R12);
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 2097152);
+    let bs = vec![49, 255];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![184, 9, 0, 0, 0];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![186, 3, 0, 0, 0];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![65, 186, 34, 0, 0, 0];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![73, 199, 192, 255, 255, 255, 255];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![69, 49, 201];
+    x86_raw(&mut *code, &bs);
+    x86_syscall_target(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, feros);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "ferra_panic_oom");
+    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RAX, "ferra_q_ring");
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RSI);
+    x86_rr(&mut *code, 137, -1, X86_R12, X86_RAX);
+    x86_pop_reg(&mut *code, X86_R13);
+    x86_pop_reg(&mut *code, X86_R12);
+    x86_pop_reg(&mut *code, X86_RBX);
+    x86_local_add(&mut *ln, &mut *lo, &*code, have_ring);
+    x86_local_add(&mut *ln, &mut *lo, &*code, evcheck);
+    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_q_count");
+    x86_cmp_imm32_reg(&mut *code, X86_RCX, 262144);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, evict);
+    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_q_bytes");
+    x86_rr(&mut *code, 1, -1, X86_RAX, X86_RCX);
+    x86_cmp_imm32_reg(&mut *code, X86_RCX, byte_cap);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JBE, enqueue);
+    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_q_count");
+    x86_rr(&mut *code, 133, -1, X86_RCX, X86_RCX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, enqueue);
+    x86_local_add(&mut *ln, &mut *lo, &*code, evict);
+    x86_push_reg(&mut *code, X86_RSI);
+    x86_push_reg(&mut *code, X86_RAX);
+    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDX, "ferra_q_ring");
+    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_q_head");
+    x86_mem_index(&mut *code, 139, X86_RSI, X86_RDX, X86_RCX);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RCX);
+    x86_cmp_imm32_reg(&mut *code, X86_RCX, 262144);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, evdone);
+    x86_mov_imm32_reg(&mut *code, X86_RCX, 0);
+    x86_local_add(&mut *ln, &mut *lo, &*code, evdone);
+    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_q_head");
+    x86_mem_rip_incdec(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, 1, "ferra_q_count");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RSI, 0);
+    x86_bit_imm(&mut *code, 6, X86_RAX, 63);
+    x86_alu_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, 41, X86_RAX, "ferra_q_bytes");
+    x86_rr(&mut *code, 137, -1, X86_RSI, X86_R8);
+    runtime_bucket_insert(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, clsbig, clsdone);
+    x86_pop_reg(&mut *code, X86_RAX);
+    x86_pop_reg(&mut *code, X86_RSI);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, evcheck);
+    x86_local_add(&mut *ln, &mut *lo, &*code, enqueue);
+    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDX, "ferra_q_ring");
+    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_q_tail");
+    x86_mem_index(&mut *code, 137, X86_RSI, X86_RDX, X86_RCX);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RCX);
+    x86_cmp_imm32_reg(&mut *code, X86_RCX, 262144);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, qdone);
+    x86_mov_imm32_reg(&mut *code, X86_RCX, 0);
+    x86_local_add(&mut *ln, &mut *lo, &*code, qdone);
+    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_q_tail");
+    x86_mem_rip_incdec(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, 0, "ferra_q_count");
+    x86_alu_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, 1, X86_RAX, "ferra_q_bytes");
+}
+
+// `ferra_alloc(size in %rdi) -> %rax`: allocator v2
+// (docs/design/ALLOC-V2.md). Mirrors `emit_alloc` in
+// `src/elf.rs` (Linux/FerOS paths).
 pub fn runtime_alloc(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
     x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_alloc");
-    // Thread-safe: the whole function runs under the
-    // allocator lock (`runtime_alloc_lock_acquire` /
-    // `runtime_alloc_lock_release`) — the arena bump
-    // pointer, the freelist, and the `mmap` refill are all
-    // shared state (docs/design/NET.md §7 Q16). The refill retry jumps
-    // to the internal `alloc_body` label, not back to the
-    // symbol entry, so the lock is taken exactly once per
-    // call.
     runtime_alloc_lock_acquire(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "al_spin", "al_done");
-    x86_local_add(&mut *ln, &mut *lo, &*code, "alloc_body");
-    // Arena fast path: size + 8 <= 4088 packs into the
-    // current arena page. `%rax` keeps size + 8 (the value
-    // stored at `[ptr - 8]`) for the paths below.
+    x86_push_reg(&mut *code, X86_RBX);
+    x86_push_reg(&mut *code, X86_R12);
+    x86_push_reg(&mut *code, X86_R13);
     x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX);
-    x86_imm8_reg(&mut *code, 0, X86_RAX, 8);
-    x86_mov_imm32_reg(&mut *code, X86_RCX, 4088);
-    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RAX);
-    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "alloc_big");
-    // Block total = (size + 8 + 7) & ~7, 8-aligned.
-    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RDX);
-    x86_imm8_reg(&mut *code, 0, X86_RDX, 7);
-    x86_imm8_reg(&mut *code, 4, X86_RDX, 248);
+    x86_imm8_reg(&mut *code, 0, X86_RAX, 15);
+    x86_imm8_reg(&mut *code, 4, X86_RAX, 248);
+    x86_imm8_reg(&mut *code, 7, X86_RAX, 16);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "al_sz");
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 16);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "al_sz");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RBX);
+    x86_cmp_imm32_reg(&mut *code, X86_RAX, 4096);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "alloc_mmap");
+    runtime_alloc_class(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "al_clsbig", "al_clsdone");
+    x86_rr(&mut *code, 137, -1, X86_RCX, X86_R12);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "al_class");
+    x86_cmp_imm32_reg(&mut *code, X86_R12, 513);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "al_bump");
+    x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDX, "ferra_buckets");
+    x86_lea_index(&mut *code, X86_RDX, X86_RDX, X86_R12, 8);
+    x86_mem_base(&mut *code, 139, -1, X86_RSI, X86_RDX, 0);
+    x86_mov_imm32_reg(&mut *code, X86_R9, 64);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "al_scan");
+    x86_rr(&mut *code, 133, -1, X86_RSI, X86_RSI);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "al_next");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RSI, 0);
+    x86_bit_imm(&mut *code, 6, X86_RAX, 63);
+    x86_rr(&mut *code, 57, -1, X86_RBX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "al_found");
+    x86_reg_op(&mut *code, 255, -1, 1, X86_R9);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "al_next");
+    x86_mem_base(&mut *code, 141, -1, X86_RDX, X86_RSI, 8);
+    x86_mem_base(&mut *code, 139, -1, X86_RSI, X86_RDX, 0);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "al_scan");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "al_next");
+    x86_reg_op(&mut *code, 255, -1, 0, X86_R12);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "al_class");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "al_found");
+    x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_RSI, 8);
+    x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RDX, 0);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RSI, 0);
+    x86_bit_imm(&mut *code, 6, X86_RAX, 63);
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_R13);
+    x86_rr(&mut *code, 41, -1, X86_RBX, X86_R13);
+    x86_imm8_reg(&mut *code, 7, X86_R13, 32);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "al_whole");
+    x86_mem_base(&mut *code, 137, -1, X86_RBX, X86_RSI, 0);
+    x86_lea_index(&mut *code, X86_RDI, X86_RSI, X86_RBX, 1);
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RAX);
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RCX);
+    x86_bit_imm(&mut *code, 5, X86_RCX, 63);
+    x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RDI, 0);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_R8);
+    runtime_bucket_insert(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "al_sclsbig", "al_sclsdone");
+    x86_mem_base(&mut *code, 141, -1, X86_RAX, X86_RSI, 8);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "al_ret");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "al_whole");
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RAX);
+    x86_rr(&mut *code, 1, -1, X86_RBX, X86_RAX);
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RSI, 0);
+    x86_mem_base(&mut *code, 141, -1, X86_RAX, X86_RSI, 8);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "al_ret");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "al_bump");
     x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_arena_cur");
     x86_rr(&mut *code, 137, -1, X86_RCX, X86_RSI);
-    x86_rr(&mut *code, 1, -1, X86_RDX, X86_RCX);
+    x86_rr(&mut *code, 1, -1, X86_RBX, X86_RCX);
     x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_R8, "ferra_arena_end");
     x86_rr(&mut *code, 57, -1, X86_R8, X86_RCX);
     x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "arena_refill");
-    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RSI, 0);
+    x86_mem_base(&mut *code, 137, -1, X86_RBX, X86_RSI, 0);
     x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_arena_cur");
     x86_mem_base(&mut *code, 141, -1, X86_RAX, X86_RSI, 8);
-    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "alloc_unlock");
-    // Refill: mmap one fresh 4096-byte arena page, then
-    // retry. Blocks start 8 bytes past the page base.
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "al_ret");
     x86_local_add(&mut *ln, &mut *lo, &*code, "arena_refill");
-    x86_push_reg(&mut *code, X86_RDI);
-    x86_mov_imm32_reg(&mut *code, X86_RSI, 4096);
-    let ab0 = vec![49, 255];
-    x86_raw(&mut *code, &ab0);
-    let ab1 = vec![184, 9, 0, 0, 0];
-    x86_raw(&mut *code, &ab1);
-    let ab2 = vec![186, 3, 0, 0, 0];
-    x86_raw(&mut *code, &ab2);
-    let ab3 = vec![65, 186, 34, 0, 0, 0];
-    x86_raw(&mut *code, &ab3);
-    let ab4 = vec![73, 199, 192, 255, 255, 255, 255];
-    x86_raw(&mut *code, &ab4);
-    let ab5 = vec![69, 49, 201];
-    x86_raw(&mut *code, &ab5);
-    x86_syscall_target(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, feros);
-    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
-    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "ferra_panic_oom");
-    x86_mem_base(&mut *code, 141, -1, X86_RCX, X86_RAX, 8);
-    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_arena_cur");
-    x86_mem_base(&mut *code, 141, -1, X86_RCX, X86_RAX, 4096);
-    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_arena_end");
-    x86_pop_reg(&mut *code, X86_RDI);
-    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "alloc_body");
-    // Freelist fast path (B9): size + 8 <= 4096 and the
-    // freelist is non-empty -> pop the head block. `%rax`
-    // still holds size + 8 from the arena attempt.
-    x86_local_add(&mut *ln, &mut *lo, &*code, "alloc_big");
-    x86_mov_imm32_reg(&mut *code, X86_RCX, 4096);
-    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RAX);
-    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "alloc_mmap");
-    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_freelist");
-    x86_rr(&mut *code, 133, -1, X86_RCX, X86_RCX);
-    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "alloc_mmap");
-    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RCX, 0);
-    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RAX, "ferra_freelist");
-    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDX, "ferra_freecount");
-    x86_imm8_reg(&mut *code, 5, X86_RDX, 1);
-    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDX, "ferra_freecount");
-    // Restore the size quad the next-pointer overwrote,
-    // then return the block 8 bytes past its base.
-    x86_mov_imm32_reg(&mut *code, X86_RDX, 4096);
-    x86_mem_base(&mut *code, 137, -1, X86_RDX, X86_RCX, 0);
-    x86_rr(&mut *code, 137, -1, X86_RCX, X86_RAX);
-    x86_imm8_reg(&mut *code, 0, X86_RAX, 8);
-    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "alloc_unlock");
-    // Slow path: mmap one fresh page-rounded region.
-    x86_local_add(&mut *ln, &mut *lo, &*code, "alloc_mmap");
-    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX);
-    let bs = vec![72, 5, 7, 16, 0, 0];
+    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RSI, "ferra_arena_cur");
+    x86_rr(&mut *code, 133, -1, X86_RSI, X86_RSI);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "arena_map");
+    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RAX, "ferra_arena_end");
+    x86_rr(&mut *code, 41, -1, X86_RSI, X86_RAX);
+    x86_imm8_reg(&mut *code, 7, X86_RAX, 32);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "arena_map");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RCX);
+    x86_bit_imm(&mut *code, 5, X86_RCX, 63);
+    x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RSI, 0);
+    x86_rr(&mut *code, 137, -1, X86_RSI, X86_R8);
+    runtime_bucket_insert(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "al_tclsbig", "al_tclsdone");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "arena_map");
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 262144);
+    let bs = vec![49, 255];
     x86_raw(&mut *code, &bs);
-    let bs2 = vec![72, 37, 0, 240, 255, 255];
-    x86_raw(&mut *code, &bs2);
-    x86_push_reg(&mut *code, X86_RAX);
-    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RSI);
-    let bs3 = vec![49, 255];
-    x86_raw(&mut *code, &bs3);
-    let bs4 = vec![184, 9, 0, 0, 0];
-    x86_raw(&mut *code, &bs4);
-    let bs5 = vec![186, 3, 0, 0, 0];
-    x86_raw(&mut *code, &bs5);
-    let bs6 = vec![65, 186, 34, 0, 0, 0];
-    x86_raw(&mut *code, &bs6);
-    let bs7 = vec![73, 199, 192, 255, 255, 255, 255];
-    x86_raw(&mut *code, &bs7);
-    let bs8 = vec![69, 49, 201];
-    x86_raw(&mut *code, &bs8);
+    let bs = vec![184, 9, 0, 0, 0];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![186, 3, 0, 0, 0];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![65, 186, 34, 0, 0, 0];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![73, 199, 192, 255, 255, 255, 255];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![69, 49, 201];
+    x86_raw(&mut *code, &bs);
     x86_syscall_target(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, feros);
-    x86_pop_reg(&mut *code, X86_RCX);
     x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
     x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "ferra_panic_oom");
-    x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RAX, 0);
+    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RAX, "ferra_arena_cur");
+    x86_mem_base(&mut *code, 141, -1, X86_RCX, X86_RAX, 262144);
+    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_arena_end");
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "al_bump");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "alloc_mmap");
+    x86_rr(&mut *code, 137, -1, X86_RBX, X86_RAX);
+    let bs = vec![72, 5, 255, 15, 0, 0];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![72, 37, 0, 240, 255, 255];
+    x86_raw(&mut *code, &bs);
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_R13);
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RSI);
+    let bs = vec![49, 255];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![184, 9, 0, 0, 0];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![186, 3, 0, 0, 0];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![65, 186, 34, 0, 0, 0];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![73, 199, 192, 255, 255, 255, 255];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![69, 49, 201];
+    x86_raw(&mut *code, &bs);
+    x86_syscall_target(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, feros);
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "ferra_panic_oom");
+    x86_mem_base(&mut *code, 137, -1, X86_R13, X86_RAX, 0);
     x86_imm8_reg(&mut *code, 0, X86_RAX, 8);
-    x86_local_add(&mut *ln, &mut *lo, &*code, "alloc_unlock");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "al_ret");
+    x86_pop_reg(&mut *code, X86_R13);
+    x86_pop_reg(&mut *code, X86_R12);
+    x86_pop_reg(&mut *code, X86_RBX);
     runtime_alloc_lock_release(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "al_rel_done");
     x86_ret(&mut *code);
 }
 
-// `ferra_free(ptr in %rdi)`: return the region `ptr` came
-// from. A null pointer is a no-op. Arena blocks (stored
-// size < 4096) are never returned — a no-op, since the
-// compiler is short-lived. B9: exactly-4096-byte regions
-// are pushed onto the `ferra_freelist` instead of being
-// munmapped (unless 4096 blocks are already cached);
-// larger regions are munmapped as before. Mirrors
+// `ferra_free(ptr in %rdi)`: allocator v2. Mirrors
 // `emit_free` in `src/elf.rs`.
 pub fn runtime_free(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
     x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_free");
     x86_rr(&mut *code, 133, -1, X86_RDI, X86_RDI);
     x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "free_null");
-    x86_mem_base(&mut *code, 139, -1, X86_RSI, X86_RDI, -8);
-    x86_mov_imm32_reg(&mut *code, X86_RCX, 4096);
-    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RSI);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, -8);
+    x86_bit_imm(&mut *code, 4, X86_RAX, 63);
     x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "free_null");
-    // Thread-safe: the freelist push/pop and the `munmap`
-    // run under the allocator lock (see
-    // `runtime_alloc_lock_acquire`) — the freelist is shared
-    // with `ferra_alloc` (docs/design/NET.md §7 Q16). The null check
-    // runs before the lock is taken, so freeing null never
-    // contends; so does the arena check above — the stored
-    // size is written once at allocation time and never
-    // changes, so a block whose size reads `< 4096` is an
-    // arena block that touches no shared state, and freeing
-    // it takes no lock at all. (A non-arena block re-reads
-    // its size under the lock; the in-lock check below is
-    // belt-and-braces.)
+    x86_imm8_reg(&mut *code, 7, X86_RAX, 16);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "free_null");
     runtime_alloc_lock_acquire(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "fl_spin", "fl_done");
-    x86_mem_base(&mut *code, 139, -1, X86_RSI, X86_RDI, -8);
-    x86_mov_imm32_reg(&mut *code, X86_RCX, 4096);
-    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RSI);
+    x86_mem_base(&mut *code, 141, -1, X86_RSI, X86_RDI, -8);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RSI, 0);
+    x86_bit_imm(&mut *code, 4, X86_RAX, 63);
     x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "free_unlock");
-    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "free_munmap");
-    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_freecount");
-    x86_mov_imm32_reg(&mut *code, X86_RDX, 4096);
-    x86_rr(&mut *code, 57, -1, X86_RDX, X86_RCX);
-    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "free_munmap");
-    // Push: block base = ptr - 8; [base] = old head;
-    // head = base; count++.
-    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX);
-    x86_imm8_reg(&mut *code, 5, X86_RAX, 8);
-    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_freelist");
-    x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RAX, 0);
-    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RAX, "ferra_freelist");
-    x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_freecount");
-    x86_imm8_reg(&mut *code, 0, X86_RCX, 1);
-    x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_freecount");
+    x86_cmp_imm32_reg(&mut *code, X86_RAX, 4096);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "free_munmap");
+    let mut byte_cap = 25165824;
+    if feros == 1 {
+        byte_cap = 8388608;
+    }
+    runtime_quarantine(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "f_qempty", "f_qtail", "f_evcheck", "f_evict", "f_evtail", "f_qdone", "f_clsbig", "f_clsdone", byte_cap);
     x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "free_unlock");
-    // Slow path: munmap the region.
     x86_local_add(&mut *ln, &mut *lo, &*code, "free_munmap");
     x86_mem_base(&mut *code, 139, -1, X86_RSI, X86_RDI, -8);
     x86_mem_base(&mut *code, 141, -1, X86_RDI, X86_RDI, -8);
@@ -399,10 +492,8 @@ pub fn runtime_free(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut
     x86_ret(&mut *code);
 }
 
-// `ferra_realloc(ptr in %rdi, size in %rsi) -> %rax`: like
-// libc realloc, but over `ferra_alloc`/`ferra_free`.
-// Copies min(old usable size, new size) bytes. A null
-// pointer behaves like `ferra_alloc`.
+// `ferra_realloc(ptr in %rdi, size in %rsi) -> %rax`:
+// in place when it fits, else allocate-copy-free.
 pub fn runtime_realloc(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
     x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_realloc");
     x86_rr(&mut *code, 133, -1, X86_RDI, X86_RDI);
@@ -410,6 +501,14 @@ pub fn runtime_realloc(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &
     x86_rr(&mut *code, 137, -1, X86_RSI, X86_RDI);
     x86_jmp_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
     x86_local_add(&mut *ln, &mut *lo, &*code, "re_grow");
+    x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_RDI, -8);
+    x86_bit_imm(&mut *code, 6, X86_RCX, 63);
+    x86_imm8_reg(&mut *code, 5, X86_RCX, 8);
+    x86_rr(&mut *code, 57, -1, X86_RSI, X86_RCX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "re_alloc");
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX);
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "re_alloc");
     x86_push_reg(&mut *code, X86_RDI);
     x86_push_reg(&mut *code, X86_RSI);
     x86_rr(&mut *code, 137, -1, X86_RSI, X86_RDI);
@@ -418,6 +517,7 @@ pub fn runtime_realloc(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &
     x86_pop_reg(&mut *code, X86_RSI);
     x86_pop_reg(&mut *code, X86_R9);
     x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_R9, -8);
+    x86_bit_imm(&mut *code, 6, X86_RCX, 63);
     x86_imm8_reg(&mut *code, 5, X86_RCX, 8);
     x86_rr(&mut *code, 57, -1, X86_RSI, X86_RCX);
     x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JBE, "re_copy");
@@ -428,11 +528,11 @@ pub fn runtime_realloc(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &
     let bs = vec![243, 164];
     x86_raw(&mut *code, &bs);
     x86_rr(&mut *code, 137, -1, X86_R9, X86_RDI);
+    x86_push_reg(&mut *code, X86_R8);
     x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_free");
-    x86_rr(&mut *code, 137, -1, X86_R8, X86_RAX);
+    x86_pop_reg(&mut *code, X86_RAX);
     x86_ret(&mut *code);
 }
-
 // `ferra_write_i64(value in %rdi, fd in %rsi)`: print as
 // decimal. Works on the unsigned magnitude, so INT64_MIN
 // prints correctly. The 32-byte scratch buffer lives on
@@ -1008,6 +1108,342 @@ pub fn runtime_str_slice(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk:
     let bs = vec![243, 164];
     x86_raw(&mut *code, &bs);
     x86_mem_base(&mut *code, 141, -1, X86_RAX, X86_RAX, 8);
+    x86_ret(&mut *code);
+}
+
+// v4.10 stdlib batch (docs/design/V4.10.md): String
+// capacity + amortized append, Vec mutation ops, checked
+// string slicing. Line-for-line mirror of
+// `emit_stdlib_batch` in `src/elf.rs`. A heap String
+// capacity is derived from the allocator block size at
+// `[data - 16]` (usable bytes = stored - 16).
+pub fn runtime_stdlib_batch(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    // ferra_str_capacity(s in %rdi) -> %rax
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_str_capacity");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, -16); // mov -16(%rdi), %rax (stored)
+    x86_imm8_reg(&mut *code, 5, X86_RAX, 16); // sub $16, %rax
+    x86_ret(&mut *code);
+
+    // ferra_string_with_capacity(n in %rdi) -> %rax: len 0,
+    // capacity at least n. Negative n panics.
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_string_with_capacity");
+    x86_rr(&mut *code, 133, -1, X86_RDI, X86_RDI); // test %rdi, %rdi
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "ferra_panic_index");
+    x86_push_reg(&mut *code, X86_RDI); // save n (alignment)
+    x86_mem_base(&mut *code, 141, -1, X86_RDI, X86_RDI, 8); // lea 8(%rdi), %rdi
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
+    x86_pop_reg(&mut *code, X86_RCX); // discard n
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_oom");
+    x86_mem_base(&mut *code, 199, -1, 0, X86_RAX, 0); // movq $0, (%rax) (len)
+    x86_u32(&mut *code, 0);
+    x86_mem_base(&mut *code, 141, -1, X86_RAX, X86_RAX, 8); // lea 8(%rax), %rax
+    x86_ret(&mut *code);
+
+    // ferra_str_reserve(s in %rdi, additional in %rsi) -> %rax:
+    // ensure capacity >= len + additional, growing
+    // geometrically; frees the old buffer when it moves.
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_str_reserve");
+    x86_rr(&mut *code, 133, -1, X86_RSI, X86_RSI); // test %rsi, %rsi
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "ferra_panic_index");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, -8); // len
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RCX); // mov %rax, %rcx
+    x86_rr(&mut *code, 1, -1, X86_RSI, X86_RCX); // add %rsi, %rcx (need)
+    x86_mem_base(&mut *code, 139, -1, X86_RDX, X86_RDI, -16); // stored
+    x86_imm8_reg(&mut *code, 5, X86_RDX, 16); // cap = stored - 16
+    x86_rr(&mut *code, 57, -1, X86_RDX, X86_RCX); // cmp %rdx, %rcx
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JBE, "sres_done"); // need <= cap
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_R8); // save len
+    x86_rr(&mut *code, 1, -1, X86_RAX, X86_RAX); // 2*len
+    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RAX); // cmp %rcx, %rax
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "sres_got");
+    x86_rr(&mut *code, 137, -1, X86_RCX, X86_RAX); // newcap = need
+    x86_local_add(&mut *ln, &mut *lo, &*code, "sres_got");
+    x86_imm8_reg(&mut *code, 7, X86_RAX, 16); // cmp $16, %rax
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "sres_got2");
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 16);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "sres_got2");
+    x86_push_reg(&mut *code, X86_RDI); // save s
+    x86_push_reg(&mut *code, X86_R8); // save len
+    x86_mem_base(&mut *code, 141, -1, X86_RDI, X86_RAX, 8); // lea 8(%rax), %rdi
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
+    x86_pop_reg(&mut *code, X86_RCX); // len
+    x86_pop_reg(&mut *code, X86_RSI); // s
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_oom");
+    x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RAX, 0); // len prefix
+    x86_rr(&mut *code, 137, -1, X86_RSI, X86_R9); // save s
+    x86_mem_base(&mut *code, 141, -1, X86_R8, X86_RAX, 8); // new data ptr
+    x86_rr(&mut *code, 137, -1, X86_R8, X86_RDI); // dst
+    let bs1 = vec![243, 164];
+    x86_raw(&mut *code, &bs1); // rep movsb (copy len bytes)
+    x86_push_reg(&mut *code, X86_R8); // save new ptr (alignment)
+    x86_rr(&mut *code, 137, -1, X86_R9, X86_RDI); // old s
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_drop_string");
+    x86_pop_reg(&mut *code, X86_RAX); // new ptr
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "sres_done");
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX); // return s
+    x86_ret(&mut *code);
+
+    // ferra_str_append(s in %rdi, x in %rsi) -> %rax: append
+    // x's bytes to s (amortized). x may alias s.
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_str_append");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, -8); // len
+    x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_RSI, -8); // addlen
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RDX);
+    x86_rr(&mut *code, 1, -1, X86_RCX, X86_RDX); // need
+    x86_mem_base(&mut *code, 139, -1, X86_R8, X86_RDI, -16);
+    x86_imm8_reg(&mut *code, 5, X86_R8, 16); // cap
+    x86_rr(&mut *code, 57, -1, X86_R8, X86_RDX); // cmp %r8, %rdx
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JBE, "sapp_inplace");
+    x86_push_reg(&mut *code, X86_RSI); // save x (alignment)
+    x86_rr(&mut *code, 137, -1, X86_RCX, X86_RSI); // additional = addlen
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_str_reserve");
+    x86_pop_reg(&mut *code, X86_RSI); // x
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RDI); // s = reserved
+    x86_local_add(&mut *ln, &mut *lo, &*code, "sapp_inplace");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, -8); // len
+    x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_RSI, -8); // addlen
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_R8);
+    x86_rr(&mut *code, 1, -1, X86_RAX, X86_R8); // dst = s + len
+    x86_rr(&mut *code, 1, -1, X86_RCX, X86_RAX); // new len
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RDI, -8); // store len
+    x86_push_reg(&mut *code, X86_RDI); // save s (alignment)
+    x86_rr(&mut *code, 137, -1, X86_R8, X86_RDI); // dst
+    let bs2 = vec![243, 164];
+    x86_raw(&mut *code, &bs2); // rep movsb
+    x86_pop_reg(&mut *code, X86_RAX); // s
+    x86_ret(&mut *code);
+
+    // ferra_str_append_byte(s in %rdi, b in %rsi) -> %rax
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_str_append_byte");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, -8); // len
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RDX);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RDX); // need = len + 1
+    x86_mem_base(&mut *code, 139, -1, X86_R8, X86_RDI, -16);
+    x86_imm8_reg(&mut *code, 5, X86_R8, 16); // cap
+    x86_rr(&mut *code, 57, -1, X86_R8, X86_RDX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JBE, "sab_inplace");
+    x86_push_reg(&mut *code, X86_RSI); // save b (alignment)
+    x86_mov_imm32_reg(&mut *code, X86_RSI, 1);
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_str_reserve");
+    x86_pop_reg(&mut *code, X86_RSI); // b
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RDI);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "sab_inplace");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, -8); // len
+    let bs3 = vec![64, 136, 52, 7];
+    x86_raw(&mut *code, &bs3); // movb %sil, (%rdi,%rax)
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX); // len += 1
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RDI, -8);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX);
+    x86_ret(&mut *code);
+
+    // ferra_str_slice_checked(s, a, b): panic unless
+    // 0 <= a <= b <= len (unsigned compares catch negatives).
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_str_slice_checked");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, -8); // len
+    x86_rr(&mut *code, 57, -1, X86_RAX, X86_RDX); // cmp %rax, %rdx (b > len?)
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "ferra_panic_index");
+    x86_rr(&mut *code, 57, -1, X86_RDX, X86_RSI); // cmp %rdx, %rsi (a > b?)
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "ferra_panic_index");
+    x86_jmp_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_str_slice");
+
+    // ferra_vec_pop(vec in %rdi) -> %rax: Option box.
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_vec_pop");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, 0); // len
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "vpop_none");
+    x86_reg_op(&mut *code, 255, -1, 1, X86_RAX); // len -= 1
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RDI, 0);
+    // mov 16(%rdi,%rax,8), %rsi (payload = data[len])
+    let bs4 = vec![72, 139, 116, 199, 16];
+    x86_raw(&mut *code, &bs4);
+    x86_mov_imm32_reg(&mut *code, X86_RDI, 1); // tag Some
+    x86_jmp_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vpop_none");
+    let bs5 = vec![49, 255];
+    x86_raw(&mut *code, &bs5); // xor %edi, %edi
+    let bs6 = vec![49, 246];
+    x86_raw(&mut *code, &bs6); // xor %esi, %esi
+    x86_jmp_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
+
+    // ferra_vec_insert(vec, idx, elem) -> %rax vec
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_vec_insert");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, 0); // len
+    x86_rr(&mut *code, 57, -1, X86_RAX, X86_RSI); // cmp %rax, %rsi (idx > len?)
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "ferra_panic_index");
+    x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_RDI, 8); // cap
+    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RAX); // cmp %rcx, %rax (len < cap?)
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "vins_shift");
+    x86_rr(&mut *code, 133, -1, X86_RCX, X86_RCX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JNE, "vins_double");
+    x86_mov_imm32_reg(&mut *code, X86_RCX, 4);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "vins_gotcap");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vins_double");
+    x86_rr(&mut *code, 1, -1, X86_RCX, X86_RCX); // cap *= 2
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vins_gotcap");
+    x86_push_reg(&mut *code, X86_RSI); // idx
+    x86_push_reg(&mut *code, X86_RDX); // elem
+    x86_push_reg(&mut *code, X86_RCX); // new cap
+    x86_rr(&mut *code, 137, -1, X86_RCX, X86_RAX);
+    x86_shift_imm8(&mut *code, 4, X86_RAX, 3); // new_cap * 8
+    x86_imm8_reg(&mut *code, 0, X86_RAX, 16);
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RSI); // realloc size
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_realloc");
+    x86_pop_reg(&mut *code, X86_RCX); // new cap
+    x86_pop_reg(&mut *code, X86_RDX); // elem
+    x86_pop_reg(&mut *code, X86_RSI); // idx
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_oom");
+    x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RAX, 8); // cap
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RDI); // vec
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vins_shift");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, 0); // i = len
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vins_loop");
+    x86_rr(&mut *code, 57, -1, X86_RSI, X86_RAX); // cmp %rsi, %rax (i <= idx?)
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JBE, "vins_done");
+    // mov 8(%rdi,%rax,8), %rcx (data[i-1])
+    let bs7 = vec![72, 139, 76, 199, 8];
+    x86_raw(&mut *code, &bs7);
+    // mov %rcx, 16(%rdi,%rax,8) (data[i])
+    let bs8 = vec![72, 137, 76, 199, 16];
+    x86_raw(&mut *code, &bs8);
+    x86_reg_op(&mut *code, 255, -1, 1, X86_RAX); // i -= 1
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "vins_loop");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vins_done");
+    // mov %rdx, 16(%rdi,%rsi,8) (data[idx] = elem)
+    let bs9 = vec![72, 137, 84, 247, 16];
+    x86_raw(&mut *code, &bs9);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, 0);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RAX); // len += 1
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RDI, 0);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX);
+    x86_ret(&mut *code);
+
+    // ferra_vec_remove(vec, idx) -> %rax elem
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_vec_remove");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, 0); // len
+    x86_rr(&mut *code, 57, -1, X86_RAX, X86_RSI); // cmp %rax, %rsi (idx >= len?)
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "ferra_panic_index");
+    // mov 16(%rdi,%rsi,8), %rdx (elem)
+    let bs10 = vec![72, 139, 84, 247, 16];
+    x86_raw(&mut *code, &bs10);
+    x86_rr(&mut *code, 137, -1, X86_RSI, X86_RCX); // i = idx
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vrem_loop");
+    x86_rr(&mut *code, 137, -1, X86_RCX, X86_R8);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_R8); // i + 1
+    x86_rr(&mut *code, 57, -1, X86_RAX, X86_R8); // cmp %rax, %r8 (i+1 >= len?)
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "vrem_done");
+    // mov 24(%rdi,%rcx,8), %r9 (data[i+1])
+    let bs11 = vec![76, 139, 76, 207, 24];
+    x86_raw(&mut *code, &bs11);
+    // mov %r9, 16(%rdi,%rcx,8) (data[i])
+    let bs12 = vec![76, 137, 76, 207, 16];
+    x86_raw(&mut *code, &bs12);
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RCX); // i += 1
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "vrem_loop");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vrem_done");
+    x86_reg_op(&mut *code, 255, -1, 1, X86_RAX); // len -= 1
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RDI, 0);
+    x86_rr(&mut *code, 137, -1, X86_RDX, X86_RAX); // elem
+    x86_ret(&mut *code);
+
+    // ferra_vec_swap_remove(vec, idx) -> %rax elem
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_vec_swap_remove");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, 0); // len
+    x86_rr(&mut *code, 57, -1, X86_RAX, X86_RSI);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "ferra_panic_index");
+    // mov 16(%rdi,%rsi,8), %rdx (elem)
+    let bs13 = vec![72, 139, 84, 247, 16];
+    x86_raw(&mut *code, &bs13);
+    x86_reg_op(&mut *code, 255, -1, 1, X86_RAX); // len -= 1
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RDI, 0);
+    // mov 16(%rdi,%rax,8), %rcx (last)
+    let bs14 = vec![72, 139, 76, 199, 16];
+    x86_raw(&mut *code, &bs14);
+    // mov %rcx, 16(%rdi,%rsi,8) (data[idx] = last)
+    let bs15 = vec![72, 137, 76, 247, 16];
+    x86_raw(&mut *code, &bs15);
+    x86_rr(&mut *code, 137, -1, X86_RDX, X86_RAX);
+    x86_ret(&mut *code);
+
+    // ferra_vec_truncate(vec, n, drop_kind): drop_kind 1
+    // frees truncated String elements.
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_vec_truncate");
+    x86_rr(&mut *code, 133, -1, X86_RSI, X86_RSI); // test %rsi, %rsi
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "ferra_panic_index");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, 0); // len
+    x86_rr(&mut *code, 57, -1, X86_RAX, X86_RSI); // cmp %rax, %rsi (n >= len?)
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "vtr_done");
+    x86_rr(&mut *code, 133, -1, X86_RDX, X86_RDX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "vtr_setlen");
+    x86_push_reg(&mut *code, X86_RDI); // vec   [rsp+24]
+    x86_push_reg(&mut *code, X86_RSI); // n     [rsp+16]
+    x86_push_reg(&mut *code, X86_RAX); // len   [rsp+8]
+    x86_push_reg(&mut *code, X86_RSI); // i = n [rsp]
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vtr_loop");
+    let bs16 = vec![72, 139, 12, 36];
+    x86_raw(&mut *code, &bs16); // mov (%rsp), %rcx (i)
+    let bs17 = vec![72, 59, 76, 36, 8];
+    x86_raw(&mut *code, &bs17); // cmp 8(%rsp), %rcx (i >= len?)
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "vtr_dropdone");
+    let bs18 = vec![72, 139, 124, 36, 24];
+    x86_raw(&mut *code, &bs18); // mov 24(%rsp), %rdi (vec)
+    // mov 16(%rdi,%rcx,8), %rdi (elem)
+    let bs19 = vec![72, 139, 124, 207, 16];
+    x86_raw(&mut *code, &bs19);
+    x86_imm8_reg(&mut *code, 5, X86_RSP, 8); // align for call
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_drop_string");
+    x86_imm8_reg(&mut *code, 0, X86_RSP, 8);
+    let bs20 = vec![72, 139, 12, 36];
+    x86_raw(&mut *code, &bs20); // mov (%rsp), %rcx
+    x86_reg_op(&mut *code, 255, -1, 0, X86_RCX); // i += 1
+    let bs21 = vec![72, 137, 12, 36];
+    x86_raw(&mut *code, &bs21); // mov %rcx, (%rsp)
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "vtr_loop");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vtr_dropdone");
+    x86_pop_reg(&mut *code, X86_RAX); // i (discard)
+    x86_pop_reg(&mut *code, X86_RAX); // len (discard)
+    x86_pop_reg(&mut *code, X86_RSI); // n
+    x86_pop_reg(&mut *code, X86_RDI); // vec
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vtr_setlen");
+    x86_mem_base(&mut *code, 137, -1, X86_RSI, X86_RDI, 0); // len = n
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vtr_done");
+    x86_ret(&mut *code);
+
+    // ferra_vec_reserve(vec, additional) -> %rax vec
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_vec_reserve");
+    x86_rr(&mut *code, 133, -1, X86_RSI, X86_RSI);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "ferra_panic_index");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, 0); // len
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RCX);
+    x86_rr(&mut *code, 1, -1, X86_RSI, X86_RCX); // need
+    x86_mem_base(&mut *code, 139, -1, X86_RDX, X86_RDI, 8); // cap
+    x86_rr(&mut *code, 57, -1, X86_RDX, X86_RCX); // cmp %rdx, %rcx (need <= cap?)
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JBE, "vres_done");
+    x86_rr(&mut *code, 137, -1, X86_RDX, X86_RAX);
+    x86_rr(&mut *code, 1, -1, X86_RAX, X86_RAX); // 2*cap
+    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "vres_got");
+    x86_rr(&mut *code, 137, -1, X86_RCX, X86_RAX); // newcap = need
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vres_got");
+    x86_imm8_reg(&mut *code, 7, X86_RAX, 4); // cmp $4, %rax
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "vres_got2");
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 4);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vres_got2");
+    x86_push_reg(&mut *code, X86_RAX); // new cap (alignment)
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RSI);
+    x86_shift_imm8(&mut *code, 4, X86_RSI, 3); // new_cap * 8
+    x86_imm8_reg(&mut *code, 0, X86_RSI, 16); // + header
+    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_realloc");
+    x86_pop_reg(&mut *code, X86_RCX); // new cap
+    x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
+    x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "ferra_panic_oom");
+    x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RAX, 8); // cap
+    x86_ret(&mut *code);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "vres_done");
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX);
     x86_ret(&mut *code);
 }
 
@@ -2821,6 +3257,24 @@ pub fn runtime_dyn_drop(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: 
     x86_ret(&mut *code);
 }
 
+// v4.11: `ferra_closure_drop(env in %rdi)` — drop a closure
+// environment `[code, drop, captures...]`: a null env is a
+// no-op; otherwise tail-call the drop function in slot 1
+// with the env still in %rdi (it drops the captures and
+// frees the box). Mirrors `emit_closure_drop` in
+// `src/elf.rs`.
+pub fn runtime_closure_drop(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+    let _ = feros;
+    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_closure_drop");
+    x86_rr(&mut *code, 133, -1, X86_RDI, X86_RDI);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "cd_done");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, 8);
+    let bs = vec![255, 224];
+    x86_raw(&mut *code, &bs);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "cd_done");
+    x86_ret(&mut *code);
+}
+
 // v4.0: `ferra_condvar_new() -> %rax` — allocate the
 // condition-variable box (§8.4): `[seq:8]`, the futex
 // generation counter, zeroed. Mirrors `emit_condvar_new`
@@ -4583,6 +5037,7 @@ pub fn runtime_emit(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut
     runtime_string_from_bytes(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_str_concat(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_str_slice(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_stdlib_batch(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_string_from_char(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_int_to_string(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_bool_to_string(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
@@ -4683,6 +5138,8 @@ pub fn runtime_emit(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut
     // initializer is emitted from `codegen_emit`, where
     // the program's vtable tables are in scope).
     runtime_dyn_drop(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    // v4.11: closure environment drop.
+    runtime_closure_drop(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     // v4.0: `Condvar` — the condition-variable runtime
     // (Linux futex generation counter; the Ferra compiler
     // has no Windows/macOS target).
@@ -4750,61 +5207,102 @@ pub fn runtime_boot_info(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk:
     x86_ret(&mut *code);
 }
 
-// The bump allocator (docs/design/V3.1.md §6.4). Heap
-// `[__ferra_heap_start, __ferra_heap_end)`; `ferra_heap_cur`
-// in `.data`, initialised to `__ferra_heap_start`.
-// `ferra_alloc(size)`: `size = align_up(size + 8, 8)`; if
-// `ferra_heap_cur + size > __ferra_heap_end` -> `ferra_oom()`;
-// store the size at `[ptr]`, return `ptr + 8` (the same
-// `[ptr - 8]` header convention as hosted).
+// Freestanding allocator v2 (docs/design/ALLOC-V2.md):
+// same size classes + quarantine as hosted, bump source is
+// the heap region. Mirrors `emit_alloc_bump` /
+// `emit_free_bump` in `src/elf.rs`.
 pub fn runtime_alloc_bump(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>, abs_pos: &mut Vec<i32>, abs_name: &mut Vec<String>) {
     x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_alloc");
+    x86_push_reg(&mut *code, X86_RBX);
+    x86_push_reg(&mut *code, X86_R12);
+    x86_push_reg(&mut *code, X86_R13);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_RAX);
+    x86_imm8_reg(&mut *code, 0, X86_RAX, 15);
+    x86_imm8_reg(&mut *code, 4, X86_RAX, 248);
+    x86_imm8_reg(&mut *code, 7, X86_RAX, 16);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "fb_sz");
+    x86_mov_imm32_reg(&mut *code, X86_RAX, 16);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fb_sz");
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RBX);
+    runtime_alloc_class(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "fb_clsbig", "fb_clsdone");
+    x86_rr(&mut *code, 137, -1, X86_RCX, X86_R12);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fb_class");
+    x86_cmp_imm32_reg(&mut *code, X86_R12, 640);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "fb_bump");
+    x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDX, "ferra_buckets");
+    x86_lea_index(&mut *code, X86_RDX, X86_RDX, X86_R12, 8);
+    x86_mem_base(&mut *code, 139, -1, X86_RSI, X86_RDX, 0);
+    x86_mov_imm32_reg(&mut *code, X86_R9, 64);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fb_scan");
+    x86_rr(&mut *code, 133, -1, X86_RSI, X86_RSI);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "fb_next");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RSI, 0);
+    x86_bit_imm(&mut *code, 6, X86_RAX, 63);
+    x86_rr(&mut *code, 57, -1, X86_RBX, X86_RAX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, "fb_found");
+    x86_reg_op(&mut *code, 255, -1, 1, X86_R9);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "fb_next");
+    x86_mem_base(&mut *code, 141, -1, X86_RDX, X86_RSI, 8);
+    x86_mem_base(&mut *code, 139, -1, X86_RSI, X86_RDX, 0);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "fb_scan");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fb_next");
+    x86_reg_op(&mut *code, 255, -1, 0, X86_R12);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "fb_class");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fb_found");
+    x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_RSI, 8);
+    x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RDX, 0);
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RSI, 0);
+    x86_bit_imm(&mut *code, 6, X86_RAX, 63);
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_R13);
+    x86_rr(&mut *code, 41, -1, X86_RBX, X86_R13);
+    x86_imm8_reg(&mut *code, 7, X86_R13, 32);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "fb_whole");
+    x86_mem_base(&mut *code, 137, -1, X86_RBX, X86_RSI, 0);
+    x86_lea_index(&mut *code, X86_RDI, X86_RSI, X86_RBX, 1);
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RAX);
+    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RCX);
+    x86_bit_imm(&mut *code, 5, X86_RCX, 63);
+    x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RDI, 0);
+    x86_rr(&mut *code, 137, -1, X86_RDI, X86_R8);
+    runtime_bucket_insert(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "fb_sclsbig", "fb_sclsdone");
+    x86_mem_base(&mut *code, 141, -1, X86_RAX, X86_RSI, 8);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "fb_ret");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fb_whole");
+    x86_rr(&mut *code, 137, -1, X86_R13, X86_RAX);
+    x86_rr(&mut *code, 1, -1, X86_RBX, X86_RAX);
+    x86_mem_base(&mut *code, 137, -1, X86_RAX, X86_RSI, 0);
+    x86_mem_base(&mut *code, 141, -1, X86_RAX, X86_RSI, 8);
+    x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "fb_ret");
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fb_bump");
     x86_load_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RAX, "ferra_heap_cur");
-    x86_imm8_reg(&mut *code, 0, X86_RDI, 8);
-    x86_imm8_reg(&mut *code, 0, X86_RDI, 7);
-    x86_imm8_reg(&mut *code, 4, X86_RDI, 248);
-    // lea (%rax,%rdi), %rcx — new cur (raw bytes: 48 8D 0C 38).
-    let bs = vec![72, 141, 12, 56];
-    x86_raw(&mut *code, &bs);
+    x86_lea_index(&mut *code, X86_RCX, X86_RAX, X86_RBX, 1);
     x86_movabs_sym(&mut *code, &mut *abs_pos, &mut *abs_name, X86_RDX, "__ferra_heap_end");
     x86_rr(&mut *code, 57, -1, X86_RDX, X86_RCX);
     x86_jcc_code(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JA, "ferra_oom");
     x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_heap_cur");
-    x86_mem_base(&mut *code, 137, -1, X86_RDI, X86_RAX, 0);
+    x86_mem_base(&mut *code, 137, -1, X86_RBX, X86_RAX, 0);
     x86_mem_base(&mut *code, 141, -1, X86_RAX, X86_RAX, 8);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fb_ret");
+    x86_pop_reg(&mut *code, X86_R13);
+    x86_pop_reg(&mut *code, X86_R12);
+    x86_pop_reg(&mut *code, X86_RBX);
     x86_ret(&mut *code);
 }
 
-// `ferra_free` is always a no-op (docs/design/V3.1.md §6.4).
-pub fn runtime_free_noop(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
+pub fn runtime_free_bump(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
     x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_free");
+    x86_rr(&mut *code, 133, -1, X86_RDI, X86_RDI);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "fb_free_null");
+    x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RDI, -8);
+    x86_bit_imm(&mut *code, 4, X86_RAX, 63);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "fb_free_null");
+    x86_imm8_reg(&mut *code, 7, X86_RAX, 16);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JB, "fb_free_null");
+    x86_mem_base(&mut *code, 141, -1, X86_RSI, X86_RDI, -8);
+    runtime_quarantine(feros, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "fb_qempty", "fb_qtail", "fb_evcheck", "fb_evict", "fb_evtail", "fb_qdone", "fb_fclsbig", "fb_fclsdone", 8388608);
+    x86_local_add(&mut *ln, &mut *lo, &*code, "fb_free_null");
     x86_ret(&mut *code);
 }
-
-// `ferra_realloc(ptr, new_size)` — bump-allocate fresh,
-// copy `min(old_size, new_size)`, leak the old block.
-pub fn runtime_realloc_bump(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
-    x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_realloc");
-    x86_push_reg(&mut *code, X86_RDI);
-    x86_push_reg(&mut *code, X86_RSI);
-    x86_rr(&mut *code, 137, -1, X86_RSI, X86_RDI);
-    x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_alloc");
-    x86_pop_reg(&mut *code, X86_RCX);
-    x86_pop_reg(&mut *code, X86_RSI);
-    x86_rr(&mut *code, 133, -1, X86_RSI, X86_RSI);
-    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JE, "re_done");
-    x86_mem_base(&mut *code, 139, -1, X86_RDX, X86_RSI, -8);
-    x86_rr(&mut *code, 57, -1, X86_RCX, X86_RDX);
-    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JBE, "re_copy");
-    x86_rr(&mut *code, 137, -1, X86_RCX, X86_RDX);
-    x86_local_add(&mut *ln, &mut *lo, &*code, "re_copy");
-    x86_rr(&mut *code, 137, -1, X86_RAX, X86_RDI);
-    let bs = vec![243, 164];
-    x86_raw(&mut *code, &bs);
-    x86_local_add(&mut *ln, &mut *lo, &*code, "re_done");
-    x86_ret(&mut *code);
-}
-
 // `std::net` frame setup: push %rbp; mov %rsp, %rbp;
 // sub $frame, %rsp. Mirrors `emit_net_frame` in `src/elf.rs`.
 pub fn runtime_net_frame(feros: i32, code: &mut Vec<i32>, frame: i32) {
@@ -7254,8 +7752,8 @@ pub fn runtime_clock_nanos(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, f
 // `emit_runtime_freestanding` in `src/elf.rs`.
 pub fn runtime_emit_freestanding(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>, abs_pos: &mut Vec<i32>, abs_name: &mut Vec<String>) {
     runtime_alloc_bump(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, &mut *abs_pos, &mut *abs_name);
-    runtime_free_noop(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
-    runtime_realloc_bump(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_free_bump(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_realloc(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_str_eq(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_str_cmp(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_str_case(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_str_lower", "sl_loop", "sl_store", "sl_done", 65, 90, 0);
@@ -7279,6 +7777,7 @@ pub fn runtime_emit_freestanding(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mu
     runtime_string_from_bytes(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_str_concat(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_str_slice(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    runtime_stdlib_batch(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_string_from_char(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_int_to_string(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_bool_to_string(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
@@ -7297,5 +7796,8 @@ pub fn runtime_emit_freestanding(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mu
     runtime_panic_halt_msg(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo, "ferra_panic_oom", ".Lferra_oom", 14);
     runtime_panic_halt(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_oom(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
+    // v4.11: closure environments drop through slot 1 even
+    // freestanding (the box comes from the bump allocator).
+    runtime_closure_drop(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
     runtime_boot_info(0, &mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *sn, &mut *so, &mut *ln, &mut *lo);
 }

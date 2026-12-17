@@ -1116,6 +1116,17 @@ fn bc_expr_borrow_of(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &
         let op = ast_i0(&p.nodes, e);
         let inner = ast_a(&p.nodes, e);
         if op == AST_UN_REF || op == AST_UN_REFMUT {
+            // v4.10: `&s[a..b]` is an owned String copy.
+            if ast_kind(&p.nodes, inner,
+            ) == AST_EXPR_INDEX && ast_kind(&p.nodes, ast_b(&p.nodes, inner)) == AST_EXPR_RANGE {
+                let sbase = ast_a(&p.nodes, inner);
+                let sbt = tc_info_ty_strip_refs(info, bc_expr_ty(p, info, vars, scopes, bc, origins, &*paths, sbase));
+                let sbk = tc_info_ty_kind(info, sbt);
+                if sbk == TY_STRING || sbk == TY_STR {
+                    let out: Vec<i32> = Vec::new();
+                    return out;
+                }
+            }
             let res = bc_resolve_place(p,  info,  vars,  scopes,  bc,  origins, &*paths,  inner);
             let mut out: Vec<i32> = Vec::new();
             if bc_pr_nroots(&res) == 0 {
@@ -1182,7 +1193,7 @@ fn bc_expr_borrow_of(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &
         let callee_kind = ast_kind(&p.nodes, callee);
         if callee_kind == AST_EXPR_IDENT {
             let name = program_node_text(p, callee);
-            if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" || name == "assert!" || name == "assert_eq!" || name == "std::process::run_capture" || name == "String::from" || name == "format!" {
+            if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" || name == "assert!" || name == "assert_eq!" || name == "std::process::run_capture" || name == "String::from" || name == "String::new" || name == "String::with_capacity" || name == "format!" {
                 let out: Vec<i32> = Vec::new();
                 return out;
             }
@@ -1270,8 +1281,10 @@ fn bc_expr_borrow_of(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &
         let llen = ast_llen(&p.nodes, e);
         return bc_block_tail_origins(p,  info,  vars,  scopes,  bc,  origins, &mut *paths,  lst,  llen);
     }
-    // v3.1.0: a raw pointer has no borrow origins.
-    if kind == AST_EXPR_RAW_ADDR {
+    // v3.1.0: a raw pointer has no borrow origins. v4.11: a
+    // closure value borrows nothing (captures are owned by
+    // its environment).
+    if kind == AST_EXPR_RAW_ADDR || kind == AST_EXPR_CLOSURE {
         let out: Vec<i32> = Vec::new();
         return out;
     }
@@ -1393,6 +1406,15 @@ fn bc_check_origins_escape(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>,
             return;
         }
         if kind == BC_ORG_LOCAL {
+            // v4.11: a reference to a capture would dangle when
+            // the closure environment is dropped; captures are
+            // not parameters.
+            if ctx == BC_ESC_RETURN && vars[root * BC_VAR_STRIDE + BC_VAR_CAPTURE] == 1 {
+                let name = bc_var_name(p,  vars,  root);
+                let msg = format!("cannot return a reference to captured variable `{}`: the capture is owned by the closure environment; return an owned value (clone it) instead", name);
+                bc_fail_cur(p, &mut *bc, &mut *em,  msg);
+                return;
+            }
             let ty = vars[root * BC_VAR_STRIDE + BC_VAR_TY];
             let tk = tc_info_ty_kind(info, ty);
             if ctx == BC_ESC_RETURN && (tk == TY_VEC || tk == TY_ARRAY) {
@@ -1475,6 +1497,16 @@ fn bc_check_escaped_value(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em
         let op = ast_i0(&p.nodes, e);
         let inner = ast_a(&p.nodes, e);
         if op == AST_UN_REF || op == AST_UN_REFMUT {
+            // v4.10: `&s[a..b]` is an owned String copy.
+            if ast_kind(&p.nodes, inner,
+            ) == AST_EXPR_INDEX && ast_kind(&p.nodes, ast_b(&p.nodes, inner)) == AST_EXPR_RANGE {
+                let sbase = ast_a(&p.nodes, inner);
+                let sbt = tc_info_ty_strip_refs(info, bc_expr_ty(p, info, vars, scopes, &*bc, origins, &*paths, sbase));
+                let sbk = tc_info_ty_kind(info, sbt);
+                if sbk == TY_STRING || sbk == TY_STR {
+                    return;
+                }
+            }
             let res = bc_resolve_place(p,  info,  vars,  scopes, &*bc,  origins, &*paths,  inner);
             if bc_pr_nroots(&res) == 0 {
                 if bc_is_literal(inner,  p) {
@@ -1601,8 +1633,9 @@ fn bc_check_escaped_value(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em
         return;
     }
     // v3.1.0: a raw pointer / `asm!` value carries no borrow
-    // origins, so nothing can escape through it.
-    if kind == AST_EXPR_RAW_ADDR || kind == AST_EXPR_ASM {
+    // origins, so nothing can escape through it. v4.11: a
+    // closure value likewise (captures are owned).
+    if kind == AST_EXPR_RAW_ADDR || kind == AST_EXPR_ASM || kind == AST_EXPR_CLOSURE {
         return;
     }
     if kind == AST_EXPR_MATCH {
@@ -1813,6 +1846,13 @@ fn bc_expr_ty(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32
         let index = ast_b(&p.nodes, e);
         let bt = tc_info_ty_strip_refs(info, bc_expr_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  base));
         let bk = tc_info_ty_kind(info, bt);
+        // v4.10: string slicing yields an owned String.
+        if bk == TY_STRING || bk == TY_STR {
+            if ast_kind(&p.nodes, index) == AST_EXPR_RANGE {
+                return tc_info_find_ty(info, "String");
+            }
+            return tc_info_find_ty(info, "char");
+        }
         if bk == TY_ARRAY || bk == TY_SLICE || bk == TY_VEC {
             let el = tc_info_ty_a(info, bt);
             if ast_kind(&p.nodes, index) == AST_EXPR_RANGE {
@@ -1925,6 +1965,63 @@ fn bc_expr_ty(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32
         }
         return -1;
     }
+    // v4.11: a closure literal has its record's `fn` type,
+    // rendered and looked up in the arena (the arena is
+    // read-only here; the type checker already built it).
+    if kind == AST_EXPR_CLOSURE {
+        let rec = tc_closure_find(&info.closures, ast_i0(&p.nodes, e));
+        if rec < 0 {
+            return -1;
+        }
+        let nparams = info.closures[rec + 4];
+        let mut s = String::from("fn(");
+        let mut i = 0;
+        while i < nparams {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            let ps = tc_info_ty_string(info, info.closures[rec + 6 + i * 3 + 1]);
+            s.push_str(&ps);
+            i += 1;
+        }
+        s.push_str(")");
+        let rs = tc_info_ty_string(info, info.closures[rec + 2]);
+        if rs != "()" {
+            s.push_str(" -> ");
+            s.push_str(&rs);
+        }
+        return tc_info_find_ty(info, &s);
+    }
+    return -1;
+}
+
+// v4.11: return type of an adapter/`sort_by` callable
+// argument (closure literal, `fn` value, or bare function
+// name), or -1 when unknown.
+fn bc_callable_ret_ty(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, arg: i32) -> i32 {
+    if ast_kind(&p.nodes, arg) == AST_EXPR_CLOSURE {
+        let rec = tc_closure_find(&info.closures, ast_i0(&p.nodes, arg));
+        if rec >= 0 {
+            return info.closures[rec + 2];
+        }
+        return -1;
+    }
+    if ast_kind(&p.nodes, arg) == AST_EXPR_IDENT {
+        let name_ss = ast_text(&p.nodes, arg);
+        let id = bc_lookup_var(p, scopes, bc, name_ss);
+        if id >= 0 {
+            let ty = vars[id * BC_VAR_STRIDE + BC_VAR_TY];
+            if tc_info_ty_kind(info, ty) == TY_FN {
+                return tc_info_ty_a(info, ty);
+            }
+            return -1;
+        }
+        let name = program_node_text(p, arg);
+        let fidx = tc_info_fn(info, &name);
+        if fidx >= 0 {
+            return tc_info_fn_ret(info, fidx);
+        }
+    }
     return -1;
 }
 
@@ -2001,6 +2098,29 @@ fn bc_ast_ty_str_self(p: &Program, ty: i32, recv: &str) -> String {
             j += 1;
         }
         s.push_str(")");
+        return s;
+    }
+    if kind == AST_TYPE_FN {
+        let lst = ast_lst(&p.nodes, ty);
+        let llen = ast_llen(&p.nodes, ty);
+        let mut s = String::from("fn(");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let el = p.children[lst + j];
+            let tmp = bc_ast_ty_str_self(p, el, recv);
+            s.push_str(&tmp);
+            j += 1;
+        }
+        s.push_str(")");
+        let ret = ast_a(&p.nodes, ty);
+        if ast_kind(&p.nodes, ret) != AST_TYPE_UNIT {
+            let rs = bc_ast_ty_str_self(p, ret, recv);
+            s.push_str(" -> ");
+            s.push_str(&rs);
+        }
         return s;
     }
     return format!("?type{}", kind);
@@ -2159,7 +2279,7 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
             let s = format!("Vec<{}>", el);
             return tc_info_find_ty(info, &s);
         }
-        if name == "String::from" {
+        if name == "String::from" || name == "String::new" || name == "String::with_capacity" {
             return tc_info_find_ty(info, "String");
         }
         // v3.2 (B4): `std::net` — `String::from_utf8`
@@ -2312,6 +2432,16 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
                 return tc_info_find_ty(info, &ename);
             }
         }
+        // v4.11: calling a closure variable returns its `fn`
+        // type's return type.
+        let vid = bc_lookup_var(p, scopes, bc, ast_text(&p.nodes, callee));
+        if vid >= 0 {
+            let vty = vars[vid * BC_VAR_STRIDE + BC_VAR_TY];
+            if tc_info_ty_kind(info, vty) == TY_FN {
+                return tc_info_ty_a(info, vty);
+            }
+            return -1;
+        }
         let fidx = tc_info_fn(info, &name);
         if fidx >= 0 {
             return tc_info_fn_ret(info, fidx);
@@ -2320,8 +2450,26 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
     }
     if ast_kind(&p.nodes, callee) == AST_EXPR_FIELD {
         let mname = program_node_text(p, callee);
-        if mname == "len" {
+        if mname == "len" || mname == "capacity" {
             return tc_info_find_ty(info, "i32");
+        }
+        // v4.10 stdlib batch return types.
+        if mname == "truncate" || mname == "clear" || mname == "reserve" || mname == "push_byte" || mname == "sort_by" {
+            return tc_info_find_ty(info, "()");
+        }
+        if mname == "pop" || mname == "swap_remove" {
+            let base = ast_a(&p.nodes, callee);
+            let bt = tc_info_ty_strip_refs(info, bc_expr_ty(p, info, vars, scopes, bc, origins, paths, base));
+            if tc_info_ty_kind(info, bt) == TY_VEC {
+                let elem = tc_info_ty_a(info, bt);
+                if mname == "swap_remove" {
+                    return elem;
+                }
+                let el = tc_info_ty_string(info, elem);
+                let s = format!("Option<{}>", el);
+                return tc_info_find_ty(info, &s);
+            }
+            return -1;
         }
         if mname == "push" || mname == "push_str" || mname == "insert" || mname == "sort" {
             return tc_info_find_ty(info, "()");
@@ -2332,14 +2480,41 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         if mname == "write_line" || mname == "flush" || mname == "write" {
             return tc_info_find_ty(info, "Result<(), String>");
         }
-        if mname == "map" || mname == "filter" {
+        if mname == "map" {
+            // v4.11: `map` returns `Vec<callable return>`.
+            if llen >= 1 {
+                let rt = bc_callable_ret_ty(p,  info,  vars,  scopes,  bc,  p.children[lst]);
+                if rt >= 0 {
+                    let rs = tc_info_ty_string(info, rt);
+                    let s = format!("Vec<{}>", rs);
+                    let found = tc_info_find_ty(info, &s);
+                    if found >= 0 {
+                        return found;
+                    }
+                }
+            }
+            let base = ast_a(&p.nodes, callee);
+            return bc_expr_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  base);
+        }
+        if mname == "filter" || mname == "collect" {
             let base = ast_a(&p.nodes, callee);
             return bc_expr_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  base);
         }
         if mname == "fold" {
+            // v4.11: the accumulator type is the init type.
+            if llen >= 1 {
+                return bc_expr_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  p.children[lst]);
+            }
             return -1;
         }
         if mname == "remove" {
+            // v4.10: Vec::remove returns the element;
+            // HashMap::remove returns bool.
+            let base = ast_a(&p.nodes, callee);
+            let bt = tc_info_ty_strip_refs(info, bc_expr_ty(p, info, vars, scopes, bc, origins, paths, base));
+            if tc_info_ty_kind(info, bt) == TY_VEC {
+                return tc_info_ty_a(info, bt);
+            }
             return tc_info_find_ty(info, "bool");
         }
         if mname == "get" {
@@ -2533,6 +2708,17 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         if mname == "split" || mname == "lines" || mname == "keys" {
             return tc_info_find_ty(info, "Vec<String>");
         }
+        if mname == "entries" {
+            let base = ast_a(&p.nodes, callee);
+            let bt = tc_info_ty_strip_refs(info, bc_expr_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  base));
+            let nm = tc_info_ty_named_name(info, bt);
+            if nm == "HashMap" && tc_info_ty_nargs(info, bt) == 2 {
+                let v = tc_info_ty_string(info, tc_info_ty_arg(info, bt, 1));
+                let s = format!("Vec<(String, {})>", v);
+                return tc_info_find_ty(info, &s);
+            }
+            return -1;
+        }
         if mname == "values" {
             let base = ast_a(&p.nodes, callee);
             let bt = tc_info_ty_strip_refs(info, bc_expr_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  base));
@@ -2558,7 +2744,18 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         if trt >= 0 {
             return trt;
         }
+        // v4.11: `s.f(args)` where `f` is a `fn`-typed field.
+        let fty = bc_field_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  base, &mname);
+        if tc_info_ty_kind(info, fty) == TY_FN {
+            return tc_info_ty_a(info, fty);
+        }
         return -1;
+    }
+    // v4.11: any other `fn`-typed callee (closure literal,
+    // index, deref, call result, ...) returns its return type.
+    let ct = bc_expr_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  callee);
+    if tc_info_ty_kind(info, ct) == TY_FN {
+        return tc_info_ty_a(info, ct);
     }
     return -1;
 }
@@ -3249,6 +3446,14 @@ fn bc_check_match_bindings(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, e
         let name_ss = ast_text(&p.nodes, scrutinee);
         let id = bc_lookup_var(p, &*scopes, &*bc,  name_ss);
         if id >= 0 {
+            // v4.11: a non-`Copy` binding would move the
+            // payload out of a capture.
+            if vars[id * BC_VAR_STRIDE + BC_VAR_CAPTURE] == 1 {
+                let name = bc_var_name(p, &*vars,  id);
+                let msg = format!("cannot move out of captured variable `{}`: captures are borrowed inside the closure; clone it before matching to move the payload out", name);
+                bc_fail_cur(p, &mut *bc, &mut *em,  msg);
+                return;
+            }
             let res = bc_pr_single(id);
             bc_check_place_roots(p, &mut *bc, &mut *em, &*vars,  loans,  paths,  &res,  BC_USE_MOVE);
             if bc[BC_OK] == 0 {
@@ -3282,6 +3487,13 @@ fn bc_check_for_iter(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mu
             let ty = vars[id * BC_VAR_STRIDE + BC_VAR_TY];
             bc_record_use(&mut *bc, &mut *live, &mut *loopused,  id);
             if !tc_info_ty_is_copy(info, ty) && tc_info_ty_kind(info, ty) != TY_REF {
+                // v4.11: by-value iteration would move a capture.
+                if vars[id * BC_VAR_STRIDE + BC_VAR_CAPTURE] == 1 {
+                    let name = bc_var_name(p, &*vars,  id);
+                    let msg = format!("cannot move out of captured variable `{}`: captures are borrowed inside the closure; iterate over a clone or by reference", name);
+                    bc_fail_cur(p, &mut *bc, &mut *em,  msg);
+                    return;
+                }
                 let res = bc_pr_single(id);
                 bc_check_place_roots(p, &mut *bc, &mut *em, &*vars, &*loans, &*paths,  &res,  BC_USE_MOVE);
                 if bc[BC_OK] == 0 {
@@ -3723,6 +3935,162 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  inner,  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
         return;
     }
+    if kind == AST_EXPR_CLOSURE {
+        bc_check_closure_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  e);
+        return;
+    }
+}
+
+// v4.11: check a closure literal. Captures are uses of the
+// enclosing locals at the literal (read for `Copy`, move
+// otherwise); the body is then checked as its own unit whose
+// scope holds only the parameters (owned) and the captures
+// (borrowed, read-only, never moved out), mirroring the type
+// checker. Statement sequence numbers keep counting so the
+// analysis/check liveness lines up; the scope, loop and loan
+// stacks are saved and restored around the body.
+fn bc_check_closure_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, e: i32) {
+    let id = ast_i0(&p.nodes, e);
+    let rec = tc_closure_find(&info.closures, id);
+    if rec < 0 {
+        let msg = format!("internal error: closure {} has no type-checker record", id);
+        bc_fail_cur(p, &mut *bc, &mut *em,  msg);
+        return;
+    }
+    let nparams = info.closures[rec + 4];
+    let ncaps = info.closures[rec + 5];
+    let capbase = rec + 6 + nparams * 3;
+    let mut i = 0;
+    while i < ncaps {
+        let cname = format!("{}", info.ss[info.closures[capbase + i * 2]]);
+        let vid = bc_lookup_var_name(p, &*scopes, &*bc,  &cname);
+        if vid >= 0 {
+            let vty = vars[vid * BC_VAR_STRIDE + BC_VAR_TY];
+            let mut ctx = BC_CTX_MOVE;
+            if tc_info_ty_is_copy(info, vty) {
+                ctx = BC_CTX_READ;
+            }
+            let name_ss = bc_strs_find(p, &cname);
+            bc_check_ident(p,  info, &mut *bc, &mut *em, &mut *vars, &mut *scopes, &mut *loans, &*paths,  name_ss,  ctx,  BC_DEST_TRANSIENT);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+        }
+        i += 1;
+    }
+    let saved_scopes = bc_save_prefix(&*scopes, bc[BC_SCOPE_LEN] * BC_SCOPE_STRIDE);
+    let saved_loans = bc_save_prefix(&*loans, bc[BC_LOAN_LEN] * BC_LOAN_STRIDE);
+    let saved_loop = bc_save_prefix(&*loopused, bc[BC_LOOP_LEN] * BC_LOOP_STRIDE);
+    let saved_scope_len = bc[BC_SCOPE_LEN];
+    let saved_depth = bc[BC_DEPTH];
+    let saved_loan_len = bc[BC_LOAN_LEN];
+    let saved_loop_len = bc[BC_LOOP_LEN];
+    let saved_loop_depth = bc[BC_LOOP_DEPTH];
+    let saved_ordinal = bc[BC_ORDINAL];
+    let saved_stmt_depth = bc[BC_STMT_DEPTH];
+    let saved_line = bc[BC_CUR_LINE];
+    bc[BC_SCOPE_LEN] = 0;
+    bc[BC_DEPTH] = 0;
+    bc[BC_LOAN_LEN] = 0;
+    bc[BC_LOOP_LEN] = 0;
+    bc[BC_LOOP_DEPTH] = 0;
+    bc[BC_ORDINAL] = 0;
+    bc[BC_CUR_LINE] = ast_line(&p.nodes, e);
+    let cfname = format!("{}#closure{}", fname, id);
+    bc_push_scope(&mut *bc);
+    let lst = ast_lst(&p.nodes, e);
+    let mut j = 0;
+    while j < nparams {
+        let name_ss = p.children[lst + j * 3];
+        let pid = bc_declare(p,  info, &mut *bc,  &cfname, &mut *vars, &mut *scopes, &mut *origins,  name_ss);
+        let pty = vars[pid * BC_VAR_STRIDE + BC_VAR_TY];
+        if tc_info_ty_kind(info, pty) == TY_REF {
+            paths.push(BC_STEP_DEREF);
+            let pstart = paths.len() - 1;
+            let mut olist: Vec<i32> = Vec::new();
+            olist.push(BC_ORG_LOCAL);
+            olist.push(pid);
+            olist.push(pstart);
+            olist.push(1);
+            bc_set_var_borrow(&mut *vars, &mut *origins,  pid,  &olist);
+        } else if tc_info_ty_contains_ref(info, pty) {
+            let mut olist: Vec<i32> = Vec::new();
+            olist.push(BC_ORG_LOCAL);
+            olist.push(pid);
+            olist.push(-1);
+            olist.push(0);
+            bc_set_var_borrow(&mut *vars, &mut *origins,  pid,  &olist);
+        }
+        j += 1;
+    }
+    let mut k = 0;
+    while k < ncaps {
+        let cname = format!("{}", info.ss[info.closures[capbase + k * 2]]);
+        let name_ss = bc_strs_find(p, &cname);
+        let cid = bc_declare(p,  info, &mut *bc,  &cfname, &mut *vars, &mut *scopes, &mut *origins,  name_ss);
+        vars[cid * BC_VAR_STRIDE + BC_VAR_NO_MOVE] = 1;
+        vars[cid * BC_VAR_STRIDE + BC_VAR_CAPTURE] = 1;
+        k += 1;
+    }
+    let body = ast_a(&p.nodes, e);
+    if ast_kind(&p.nodes, body) == AST_EXPR_BLOCK {
+        let blst = ast_lst(&p.nodes, body);
+        let bllen = ast_llen(&p.nodes, body);
+        bc_check_block(p,  info, &mut *bc, &mut *em,  &cfname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  blst,  bllen,  BC_DEST_TRANSIENT,  BC_CTX_MOVE,  BC_ESC_RETURN);
+    } else {
+        bc_check_escaped_value(p,  info, &mut *bc, &mut *em, &*vars, &*scopes, &*origins, &mut *paths,  body,  1,  BC_ESC_RETURN);
+        if bc[BC_OK] == 1 {
+            bc_check_expr(p,  info, &mut *bc, &mut *em,  &cfname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  body,  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
+        }
+    }
+    bc_restore_prefix(&mut *scopes, &saved_scopes);
+    bc_restore_prefix(&mut *loans, &saved_loans);
+    bc_restore_prefix(&mut *loopused, &saved_loop);
+    bc[BC_SCOPE_LEN] = saved_scope_len;
+    bc[BC_DEPTH] = saved_depth;
+    bc[BC_LOAN_LEN] = saved_loan_len;
+    bc[BC_LOOP_LEN] = saved_loop_len;
+    bc[BC_LOOP_DEPTH] = saved_loop_depth;
+    bc[BC_ORDINAL] = saved_ordinal;
+    bc[BC_STMT_DEPTH] = saved_stmt_depth;
+    bc[BC_CUR_LINE] = saved_line;
+}
+
+// v4.11: check an adapter/`sort_by` callable argument: a bare
+// function name is not a value; a closure literal's captures
+// are uses here; a `fn`-typed value is borrowed for the call
+// (not moved). Capturing the adapter's own source variable is
+// rejected — the source is borrowed (or, for `sort_by`,
+// mutated) while the closure runs.
+fn bc_check_callable_arg(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, base: i32, arg: i32, ctx_name: &str) {
+    if ast_kind(&p.nodes, arg) == AST_EXPR_CLOSURE && ast_kind(&p.nodes, base) == AST_EXPR_IDENT {
+        let base_name = program_node_text(p, base);
+        let rec = tc_closure_find(&info.closures, ast_i0(&p.nodes, arg));
+        if rec >= 0 {
+            let nparams = info.closures[rec + 4];
+            let ncaps = info.closures[rec + 5];
+            let capbase = rec + 6 + nparams * 3;
+            let mut i = 0;
+            while i < ncaps {
+                if info.ss[info.closures[capbase + i * 2]] == base_name {
+                    let msg = format!("cannot capture `{}` in a closure passed to `{}` on `{}` itself; copy what the closure needs into a local first", base_name, ctx_name, base_name);
+                    bc_fail_cur(p, &mut *bc, &mut *em,  msg);
+                    return;
+                }
+                i += 1;
+            }
+        }
+    }
+    if ast_kind(&p.nodes, arg) == AST_EXPR_IDENT {
+        let name_ss = ast_text(&p.nodes, arg);
+        if bc_lookup_var(p, &*scopes, &*bc,  name_ss) < 0 {
+            let name = program_node_text(p, arg);
+            if tc_info_fn(info, &name) >= 0 {
+                return;
+            }
+        }
+    }
+    bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  arg,  BC_CTX_READ,  BC_DEST_TRANSIENT);
 }
 
 // Use a variable as a value. A read is blocked only by a
@@ -3737,6 +4105,14 @@ fn bc_check_ident(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut V
         return;
     }
     if ctx == BC_CTX_MOVE || ctx == BC_CTX_DROP {
+        // v4.11: a non-`Copy` capture is borrowed inside the
+        // closure; moving it out would empty the environment.
+        if vars[id * BC_VAR_STRIDE + BC_VAR_CAPTURE] == 1 && !tc_info_ty_is_copy(info, vars[id * BC_VAR_STRIDE + BC_VAR_TY]) {
+            let name = bc_var_name(p, &*vars,  id);
+            let msg = format!("cannot move out of captured variable `{}`: captures are borrowed inside the closure and it may be called again; clone it (`{}.clone()`) to get an owned copy", name, name);
+            bc_fail_cur(p, &mut *bc, &mut *em,  msg);
+            return;
+        }
         if vars[id * BC_VAR_STRIDE + BC_VAR_NO_MOVE] == 1 {
             let name = bc_var_name(p, &*vars,  id);
             let msg = format!("cannot move the loop variable `{}` out of the `for` loop; it borrows an element of the collection", name);
@@ -3765,6 +4141,17 @@ fn bc_check_ident(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut V
 
 // `&place` / `&mut place`.
 fn bc_check_borrow(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, operand: i32, mutable: bool, dest: i32) {
+    // v4.10: `&s[a..b]` is an owned String copy, not a borrow.
+    if ast_kind(&p.nodes, operand,
+    ) == AST_EXPR_INDEX && ast_kind(&p.nodes, ast_b(&p.nodes, operand)) == AST_EXPR_RANGE {
+        let sbase = ast_a(&p.nodes, operand);
+        let sbt = tc_info_ty_strip_refs(info, bc_expr_ty(p, info, &*vars, &*scopes, &*bc, &*origins, &*paths, sbase));
+        let sbk = tc_info_ty_kind(info, sbt);
+        if sbk == TY_STRING || sbk == TY_STR {
+            bc_check_expr(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, operand, BC_CTX_MOVE, dest);
+            return;
+        }
+    }
     let res = bc_resolve_place(p,  info, &*vars, &*scopes, &*bc, &*origins, &*paths,  operand);
     if bc_pr_nroots(&res) == 0 {
         if bc_is_literal(operand,  p) {
@@ -3878,9 +4265,15 @@ fn bc_check_index(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut V
     if bc[BC_OK] == 0 {
         return;
     }
+    // v4.10: `s[a..b]` is an owned copy, movable.
+    let sbt = tc_info_ty_strip_refs(info, bc_expr_ty(p, info, &*vars, &*scopes, &*bc, &*origins, &*paths, base));
+    let sbk = tc_info_ty_kind(info, sbt);
+    if (sbk == TY_STRING || sbk == TY_STR) && ast_kind(&p.nodes, index) == AST_EXPR_RANGE {
+        return;
+    }
     if ctx == BC_CTX_MOVE || ctx == BC_CTX_DROP {
-        let bt = tc_info_ty_strip_refs(info, bc_expr_ty(p,  info, &*vars, &*scopes, &*bc, &*origins, &*paths,  base));
-        let bk = tc_info_ty_kind(info, bt);
+        let bt = sbt;
+        let bk = sbk;
         let mut elem = -1;
         if bk == TY_ARRAY || bk == TY_SLICE || bk == TY_VEC {
             elem = tc_info_ty_a(info, bt);
@@ -3920,6 +4313,13 @@ fn bc_check_field(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut V
                 let name_ss = ast_text(&p.nodes, base);
                 let id = bc_lookup_var(p, &*scopes, &*bc,  name_ss);
                 if id >= 0 {
+                    // v4.11: moving a field out of a capture.
+                    if vars[id * BC_VAR_STRIDE + BC_VAR_CAPTURE] == 1 {
+                        let vname = bc_var_name(p, &*vars,  id);
+                        let msg = format!("cannot move out of captured variable `{}`: captures are borrowed inside the closure; clone the field to get an owned copy", vname);
+                        bc_fail_cur(p, &mut *bc, &mut *em,  msg);
+                        return;
+                    }
                     let res = bc_pr_single(id);
                     bc_check_place_roots(p, &mut *bc, &mut *em, &*vars, &*loans, &*paths,  &res,  BC_USE_MOVE);
                     if bc[BC_OK] == 0 {
@@ -3943,6 +4343,24 @@ fn bc_check_field(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut V
 fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, callee: i32, args_start: i32, args_len: i32, dest: i32) {
     if ast_kind(&p.nodes, callee) == AST_EXPR_IDENT {
         let name = program_node_text(p, callee);
+        // v4.11: calling a closure variable borrows it (it may
+        // be called again); arguments move like a plain call.
+        let vid = bc_lookup_var(p, &*scopes, &*bc,  ast_text(&p.nodes, callee));
+        if vid >= 0 && tc_info_ty_kind(info, vars[vid * BC_VAR_STRIDE + BC_VAR_TY]) == TY_FN {
+            bc_check_ident(p,  info, &mut *bc, &mut *em, &mut *vars, &mut *scopes, &mut *loans, &*paths,  ast_text(&p.nodes, callee),  BC_CTX_READ,  BC_DEST_TRANSIENT);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+            let mut i = 0;
+            while i < args_len {
+                bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                i += 1;
+            }
+            return;
+        }
         if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" || name == "assert!" || name == "assert_eq!" {
             let mut i = 0;
             while i < args_len {
@@ -3965,7 +4383,7 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             }
             return;
         }
-        if name == "String::from" || name == "format!" || name == "std::env::args" || name == "std::fs::read_to_string" || name == "std::fs::read_bytes" || name == "std::fs::read_up_to" || name == "std::time::unix_now" || name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::time::unix_now_parts" || name == "std::time::unix_now_millis" || name == "std::time::monotonic_nanos" || name == "std::time::elapsed_nanos" || name == "std::time::elapsed_millis" || name == "std::fs::append" || name == "std::fs::append_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::remove_file" || name == "std::fs::remove_dir" || name == "std::fs::read_dir" || name == "std::env::current_dir" || name == "std::io::read_stdin_line" || name == "std::io::read_stdin_bytes" || name == "std::net::UdpSocket::bind" || name == "std::process::run_capture" {
+        if name == "String::from" || name == "String::new" || name == "String::with_capacity" || name == "format!" || name == "std::env::args" || name == "std::fs::read_to_string" || name == "std::fs::read_bytes" || name == "std::fs::read_up_to" || name == "std::time::unix_now" || name == "std::fs::write" || name == "std::fs::write_bytes" || name == "std::time::unix_now_parts" || name == "std::time::unix_now_millis" || name == "std::time::monotonic_nanos" || name == "std::time::elapsed_nanos" || name == "std::time::elapsed_millis" || name == "std::fs::append" || name == "std::fs::append_bytes" || name == "std::fs::set_executable" || name == "std::fs::create_dir_all" || name == "std::fs::remove_file" || name == "std::fs::remove_dir" || name == "std::fs::read_dir" || name == "std::env::current_dir" || name == "std::io::read_stdin_line" || name == "std::io::read_stdin_bytes" || name == "std::net::UdpSocket::bind" || name == "std::process::run_capture" {
             let mut i = 0;
             while i < args_len {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_READ,  BC_DEST_TRANSIENT);
@@ -4111,6 +4529,44 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
     if ast_kind(&p.nodes, callee) == AST_EXPR_FIELD {
         let base = ast_a(&p.nodes, callee);
         let mname = program_node_text(p, callee);
+        // v4.10: mutating Vec/String batch methods are write
+        // uses of the base (like push); sort_by's function
+        // name is not a value. capacity only reads.
+        if mname == "pop" || mname == "swap_remove" || mname == "truncate" || mname == "clear" || mname == "reserve" || mname == "push_byte" || mname == "sort_by" {
+            // v4.11: sort_by's callable may capture (but not the
+            // vector being sorted).
+            if mname == "sort_by" && args_len >= 1 {
+                bc_check_callable_arg(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  p.children[args_start],  "sort_by");
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+            }
+            if mname != "sort_by" {
+                let mut i = 0;
+                while i < args_len {
+                    bc_check_expr(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, p.children[args_start + i], BC_CTX_READ, BC_DEST_TRANSIENT);
+                    if bc[BC_OK] == 0 {
+                        return;
+                    }
+                    i += 1;
+                }
+            }
+            bc_check_expr(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, base, BC_CTX_READ, BC_DEST_TRANSIENT);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+            let res = bc_resolve_place(p, info, &*vars, &*scopes, &*bc, &*origins, &*paths, base);
+            bc_check_place_intermediates(p, &mut *bc, &mut *em, &*vars, &*loans, &*paths, &res);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+            bc_check_place_roots(p, &mut *bc, &mut *em, &*vars, &*loans, &*paths, &res, BC_USE_WRITE);
+            return;
+        }
+        if mname == "capacity" {
+            bc_check_expr(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, base, BC_CTX_READ, BC_DEST_TRANSIENT);
+            return;
+        }
         if mname == "push_str" {
             let mut i = 0;
             while i < args_len {
@@ -4160,6 +4616,22 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
                     return;
                 }
             }
+            // v4.11: the callable may be a closure (captures
+            // are uses) or a `fn` value (borrowed).
+            let mut cidx = 0;
+            if mname == "fold" {
+                cidx = 1;
+            }
+            if args_len > cidx {
+                bc_check_callable_arg(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  p.children[args_start + cidx],  &mname);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+            }
+            bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_READ,  BC_DEST_TRANSIENT);
+            return;
+        }
+        if mname == "collect" {
             bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_READ,  BC_DEST_TRANSIENT);
             return;
         }
@@ -4346,16 +4818,18 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             return;
         }
     }
-    // A non-identifier callee (a method call, rejected by the
-    // type checker): walk it as a value and the arguments as
-    // reads.
+    // A non-identifier callee: a `fn`-typed value (closure
+    // literal, struct field, index, deref, call result) is
+    // borrowed for the call and its arguments move, like a
+    // plain call. (A method call reaching here was rejected
+    // by the type checker.)
     bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  callee,  BC_CTX_READ,  BC_DEST_TRANSIENT);
     if bc[BC_OK] == 0 {
         return;
     }
     let mut i = 0;
     while i < args_len {
-        bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_READ,  BC_DEST_TRANSIENT);
+        bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
         if bc[BC_OK] == 0 {
             return;
         }

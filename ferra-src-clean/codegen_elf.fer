@@ -187,7 +187,7 @@ pub fn elf_write_freestanding(code: &Vec<i32>, rodata: &Vec<i32>, data: &Vec<i32
     let text_off = elf_text_off();
     let rodata_off = text_off + code.len();
     let data_off = rodata_off + rodata.len();
-    let bss_size = stack_size;
+    let bss_size = 2097152 + stack_size;
     // Section header table (8 sections), then symtab/strtab/shstrtab.
     let mut shoff = data_off + data.len();
     while shoff % 8 != 0 {

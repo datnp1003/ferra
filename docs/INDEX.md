@@ -7,7 +7,7 @@ For current project status, start with `.agents/plan.md`.
 
 - `README.md` — overview, install, quick start
 - `LICENSE` — MIT License
-- `docs/SPEC.md` — language specification (current: v4.9.0)
+- `docs/SPEC.md` — language specification (current: v4.10.1)
 - `docs/COMPATIBILITY.md` — compatibility, versioning, editions and deprecation policy from v4.9.0 onward
 - `docs/ROADMAP.md` — development roadmap v3.2.0 → complete (v3.3–v4.5 milestones, open-bug register, definition of done)
 - `docs/FAQ.md` — frequently asked questions; shipped / not-yet tables from verified state only
@@ -36,10 +36,13 @@ For current project status, start with `.agents/plan.md`.
 - `docs/design/V4.7.md` — v4.7.0: DOGFOOD 15/1 fixes, struct `Result` payloads, `std::path`, float math, HashMap `values()`, `Vec::sort`, iterator adapters (bare fn names), `std::io` buffered reader/writer, `std::process` spawn/wait/pipes (design frozen 2026-12-11, Dat's decision)
 - `docs/design/V4.8.md` — v4.8.0: explicit SIMD vector types (`f32x4`/`f64x2`/`i32x4`/`i64x2`, SSE2 baseline, cmp masks, load/store; AVX2/NEON/auto-vectorization deferred) — implemented in both compilers + verified 2026-12-15; see docs/self-hosting/PORT-V4.8.md
 - `docs/design/V4.9.md` — v4.9.0: compiler optimisation (IR pass, inlining, bounds-check elimination, LICM + copy-back, loop rotation + panic layout, PGO design deferred) — implemented in both compilers + verified 2026-12-15; see docs/self-hosting/PORT-V4.9.md
+- `docs/design/V4.11.md` — v4.11.0: closures (capturing lambdas, `fn` types, bare-fn coercion, adapter/`sort_by` closures, `collect()`) — implemented in both compilers; see docs/self-hosting/PORT-V4.11.md
+- `docs/design/V4.10.md` — v4.10.0: stdlib batch (String capacity/reserve/push_byte + amortized append, Vec pop/insert/remove/swap_remove/truncate/clear/capacity/reserve/sort_by, string slicing as owned copy, LICM stale-struct fix) — implemented in both compilers; see docs/self-hosting/PORT-V4.10.md
 - `docs/design/NET.md` — `std::net` (TCP/UDP sockets) + HTTP library (`packages/http/`) and example server (`packages/hello-server/`)
 - `docs/design/LSP-FMT.md` — v2.0: formatter + language server, plus implementation notes
 - `docs/design/WINDOWS-MACOS.md` — Windows (PE32+) and macOS (Mach-O x86-64 + ARM64) targets: design + implementation record; macOS verified structurally only
 - `docs/design/RAM-OPT.md` — slab/arena allocator design + measured numbers (213 MB)
+- `docs/design/ALLOC-V2.md` — allocator v2: exact size-class free lists + quarantine ring (memory churn; supersedes RAM-OPT reuse policy, 2026-12-16)
 - `docs/design/FEROS-TARGET.md` — FerOS user-program target (`--target feros-x86_64`, Stages 1+3 of compiler-on-FerOS, 2026-12-14): ELF64 at 0x2000000, `int 0x80` translation trampoline, bump heap, QEMU gate in the FerOS repo; both compilers since Stage 3 (compiler runs on FerOS, `--feros-heap`); `--emit-asm` port not done
 - `docs/design/FEROS.md` — FerOS, the OS to be written in Ferra. Design only, nothing implemented
 - `docs/design/STATIC-INDEX.md` — static package index (ecosystem wave 1, 2026-12-15): `index/<name>.json` in the separate `ferra-lang/registry` repo mapping versions to git URL/tag/checksum; `ferra add <name> [--index <dir>]` in both compilers writes a pinned git dependency; core entries await per-package repos; no fetch-time checksum enforcement yet
@@ -63,6 +66,8 @@ For current project status, start with `.agents/plan.md`.
 - `docs/self-hosting/PORT-V4.3.1.md` — porting v4.3.1 (`[features]`, optional deps, `#[cfg(feature)]`) to the Ferra-written compiler (fixpoint resolver, cfg side-table; re-bootstrap stage-2 vs stage-3 byte-identical 5,401,152 bytes; e2e harness 150/150; LSP harness 137/137)
 - `docs/self-hosting/PORT-V4.8.md` — porting v4.8.0 SIMD to the Ferra-written compiler (flat-arena IR_SIMD packing, direct SSE2 emission, LSP completion/hover/signature help; re-bootstrap stage-2 vs stage-3 byte-identical 5,982,616 bytes; Rust one-slot deref-store divergence recorded)
 - `docs/self-hosting/PORT-V4.9.md` — v4.9.0 compiler optimisation in both compilers (stages 0–6: deref fix, IR optimiser, inlining, bounds-check elimination, LICM + copy-back, loop rotation + panic layout, PGO deferred; re-bootstrap stage-2 vs stage-3 byte-identical 6,780,624 bytes; bench scalar 767→391 ms, f32x4 549→360 ms, opt_kernel 779→337 ms)
+- `docs/self-hosting/PORT-V4.11.md` — v4.11.0 closures in both compilers (re-bootstrap stage-2 vs stage-3 byte-identical)
+- `docs/self-hosting/PORT-V4.10.md` — v4.10.0 stdlib batch in both compilers (re-bootstrap stage-2 vs stage-3 byte-identical; String push 200k 15.157s -> 0.002s measured)
 - `ferra-src/STRUCTURE.md` — canonical compiler structure
 - `ferra-src/STAGE1.md` — bootstrap profiling, RAM / freelist notes
 - `ferra-src-clean/REBUILD.md` — clean-rebuild audit
@@ -70,7 +75,7 @@ For current project status, start with `.agents/plan.md`.
 
 ## Release notes (`docs/releases/`)
 
-- `docs/releases/RELEASE-v1.0.md`, `docs/releases/RELEASE-v1.2.md`, `docs/releases/RELEASE-v1.3.md`, `docs/releases/RELEASE-v2.0.md`, `docs/releases/RELEASE-v2.1.0.md`, `docs/releases/RELEASE-v3.0.0.md`, `docs/releases/RELEASE-v3.1.0.md`, `docs/releases/RELEASE-v3.2.0.md`, `docs/releases/RELEASE-v3.3.0.md`, `docs/releases/RELEASE-v3.4.0.md`, `docs/releases/RELEASE-v4.0.0.md`, `docs/releases/RELEASE-v4.1.0.md`, `docs/releases/RELEASE-v4.2.0.md`, `docs/releases/RELEASE-v4.3.0.md`, `docs/releases/RELEASE-v4.3.1.md`, `docs/releases/RELEASE-v4.4.0.md`, `docs/releases/RELEASE-v4.5.0.md`, `docs/releases/RELEASE-v4.7.0.md`
+- `docs/releases/RELEASE-v1.0.md`, `docs/releases/RELEASE-v1.2.md`, `docs/releases/RELEASE-v1.3.md`, `docs/releases/RELEASE-v2.0.md`, `docs/releases/RELEASE-v2.1.0.md`, `docs/releases/RELEASE-v3.0.0.md`, `docs/releases/RELEASE-v3.1.0.md`, `docs/releases/RELEASE-v3.2.0.md`, `docs/releases/RELEASE-v3.3.0.md`, `docs/releases/RELEASE-v3.4.0.md`, `docs/releases/RELEASE-v4.0.0.md`, `docs/releases/RELEASE-v4.1.0.md`, `docs/releases/RELEASE-v4.2.0.md`, `docs/releases/RELEASE-v4.3.0.md`, `docs/releases/RELEASE-v4.3.1.md`, `docs/releases/RELEASE-v4.4.0.md`, `docs/releases/RELEASE-v4.5.0.md`, `docs/releases/RELEASE-v4.7.0.md`, `docs/releases/RELEASE-v4.10.1.md`
 
 ## Tooling
 

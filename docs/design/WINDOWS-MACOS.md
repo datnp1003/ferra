@@ -1150,7 +1150,8 @@ same commit as the x86-64 reading in §9 Q10(a)).
 
 #### 2.6.12 Runtime mapping differences (arm64)
 
-The same 21 libSystem imports (§4.5.1) apply unchanged —
+The same libSystem imports (§4.5.1, minus `_nanosleep` /
+`_sched_yield`, plus `_clock_gettime` since v4.11 — 23 total) apply unchanged —
 same names, same signatures, same flag constants. The flag
 constants are architecture-independent Darwin headers
 (`O_CREAT 512 = 0x200`, `MAP_PRIVATE | MAP_ANON = 4098 =
@@ -1184,7 +1185,7 @@ Two calling-convention traps are arm64-only:
    add sp, sp, #16       ; pop mode
    sxtw x0, w0           ; int result (see trap 2)
    ```
-   `_open` is the only variadic function in the 21 imports —
+   `_open` is the only variadic function in the imports —
    every other import is fixed-argument.
 2. **Integer results need `sxtw x0, w0` after the call.**
    The Apple ARM64 ABI leaves bits 32–63 of `x0`
@@ -1203,7 +1204,7 @@ them:
 
 - The `$INODE64` suffix exists only on x86-64. arm64 macOS
   defines `__DARWIN_ONLY_64_BIT_INO_T = 1`, so there is no
-  suffix to add — and it is moot anyway: none of the 21
+  suffix to add — and it is moot anyway: none of the
   imports takes a `stat` struct (`fstat`/`readdir` are not
   imported).
 - `__unwind_info` is omitted in v1 (§2.6.5), as on Intel.
@@ -1328,6 +1329,8 @@ All from `kernel32.dll`, except `CommandLineToArgvW` from
 | `munmap` | `VirtualFree(base, 0, MEM_RELEASE)` | `MEM_RELEASE` frees the whole region; size must be 0 |
 | `write(fd, buf, len)` | `GetStdHandle(STD_OUTPUT_HANDLE/-11 or STD_ERROR_HANDLE/-12)` + `WriteFile(handle, buf, len, &written, NULL)` | `WriteFile`'s `lpNumberOfBytesWritten` needs a writable scratch dword (a stack slot); partial writes are ignored, as today |
 | `open` / `read` / `close` | `CreateFileA(path, GENERIC_READ/WRITE, 0, NULL, OPEN_EXISTING/CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)` + `ReadFile` / `WriteFile` + `CloseHandle` | `CreateFileA` returns `INVALID_HANDLE_VALUE` (-1) on failure; `ReadFile` returning 0 bytes = EOF |
+| `clock_gettime(CLOCK_REALTIME)` / `CLOCK_MONOTONIC` (v4.11, `std::time`) | `GetSystemTimeAsFileTime(&ft)` / `QueryPerformanceCounter` + `QueryPerformanceFrequency` | Wall clock: FILETIME 100 ns ticks since 1601 minus the 116444736000000000 epoch offset (×100 for nanoseconds, so 100 ns resolution). Monotonic: counter scaled as `(counter/freq)*10^9 + (counter%freq)*10^9/freq` |
+| `std::io` fd APIs + stdin (v4.11) | fds 0/1/2 = `GetStdHandle(-10-fd)`; other fds are the `HANDLE` itself (low 32 bits) from `CreateFileA(..., FILE_SHARE_READ\|WRITE, ...)` | `ReadFile` pipe EOF fails with `ERROR_BROKEN_PIPE` (109) / `ERROR_HANDLE_EOF` (38) — translated to 0 bytes via `GetLastError`, or `read_all` never ends on piped stdin. `close_fd(0\|1\|2)` is `Ok` without closing the std handle. Share-RW because a `BufWriter` handle stays open (no drop-close) while the same path is opened for reading |
 | `chmod(path, 0755)` | — (no-op) | Windows has no executable bit; `set_executable` returns `Ok(())` unconditionally |
 | `clone` (+ 8 MiB stack) | `CreateThread(NULL, 0, trampoline, param_block, 0, NULL)` | Windows manages the thread stack (default 1 MiB, grows on demand); the param block is one `ferra_alloc` holding `[fn_ptr][arg][handle]`, freed by the trampoline |
 | spinlock (`lock xchg`) | `AcquireSRWLockExclusive` / `ReleaseSRWLockExclusive` | The lock word IS an SRWLOCK (8 bytes, zero-initialised — the same layout as the spinlock word), so a contended mutex blocks in the OS instead of spinning. The channel boxes share this lock because `SleepConditionVariableSRW` needs an SRWLOCK |
@@ -1457,7 +1460,7 @@ return" and that check is wrong for most of these.
 | `write(fd, buf, len)` | `_write(fd, buf, len)` | Same signature and semantics as the Linux syscall, including partial writes (ignored, as today) and `-1` on failure. `ferra_write_fd` is the factored helper (§5.1): Linux `write`, Windows `GetStdHandle` + `WriteFile`, macOS `_write`. fd 1 = stdout, fd 2 = stderr, as on Linux. |
 | `open` / `read` / `close` | `_open(path, flags[, mode])` + `_read(fd, buf, len)` + `_close(fd)` | Same shapes as the Linux syscalls, but **the flag constants differ:** `O_RDONLY = 0`, `O_WRONLY = 1`, `O_RDWR = 2`, `O_CREAT = 0x200` (Linux `0x40`), `O_TRUNC = 0x400` (Linux `0x200`), `O_APPEND = 0x8` (Linux `0x400`). `_open` is variadic: pass the `mode` argument (0644) only when `O_CREAT` is set, as the third register argument — a two-argument call must still leave `rdx` defined (the existing helpers already pass a mode unconditionally on Linux; keep that shape). `_open` returns `-1` on failure (not a negative errno); `_read` returns `0` at EOF, `-1` on error; `_close` returns `0` / `-1`. Same error strings as Linux/Windows (`"cannot open file"`, `"cannot read file"`, `"cannot write file"`). |
 | `chmod(path, 0755)` | `_chmod(path, 0755)` | **Real call, not a no-op** — unlike Windows, macOS has a Unix permission model and `chmod(2)` exists in libSystem. `set_executable` therefore behaves exactly as on Linux. Returns `0` / `-1`; failure keeps the existing `"cannot set executable"` error. |
-| `clock_gettime(CLOCK_REALTIME, &ts)` | `_clock_gettime(CLOCK_REALTIME, &ts)` | v4.2 (`std::time::unix_now`): same signature as the Linux syscall, `CLOCK_REALTIME = 0`, returns `0` / `-1`. The x86-64 emitter calls it via libSystem; macOS ARM64 and Windows reject `unix_now` at compile time (no clock yet), so no import is needed there. |
+| `clock_gettime(CLOCK_REALTIME, &ts)` | `_clock_gettime(CLOCK_REALTIME, &ts)` | v4.2 (`std::time::unix_now`): same signature as the Linux syscall, `CLOCK_REALTIME = 0`, returns `0` / `-1`. Both macOS emitters call it via libSystem (ARM64 since v4.11, with `CLOCK_MONOTONIC = 6` for `monotonic_nanos`); Windows uses `GetSystemTimeAsFileTime` / `QueryPerformanceCounter` instead (§4.1). |
 | `clone` (+ 8 MiB stack) | `_pthread_create(thread, attr, start_routine, arg)` | See §4.5.2 for the thread design. Returns `0` on success, an errno value (not `-1`) on failure — check `rax != 0`, then panic OOM. The thread id is written to `*thread` (a `pthread_t`, 8 bytes on macOS); the handle box stores it at offset 8, replacing the Linux stack pointer / Windows `HANDLE` at the same offset. |
 | spinlock (`lock xchg`) | `_pthread_mutex_lock` / `_pthread_mutex_unlock` on a `pthread_mutex_t` | **Decision: `pthread_mutex_t`, NOT `os_unfair_lock`.** `os_unfair_lock` is 4 bytes and zero-initialised, which looks tempting, but it cannot pair with a condition variable — and the channel wait (§4.5.3) needs a mutex+cond pair. One primitive for both the mutex box and the channel box lock keeps the design to a single wait mechanism. `pthread_mutex_t` is 64 bytes on LP64 (`long __sig` + 56 opaque bytes, `sys/_pthread/_pthread_types.h`: `__PTHREAD_MUTEX_SIZE__ = 56`), so it **cannot live inline** in the 8-byte lock word the way the Linux spinlock and the Windows SRWLOCK do. See §4.5.3 for the pointer-indirection layout this forces. Default attributes (`NULL` attr): normal (non-recursive) mutex, which matches Ferra's non-reentrant use. Returns `0` / errno; lock/unlock failures are treated as unreachable (panic), as a spinlock failure would be. |
 | `futex(FUTEX_WAIT)` | `_pthread_cond_wait(cond, mutex)` | See §4.5.3. Returns `0` / errno. The caller **must** hold the mutex — it is released atomically, waited on, and re-acquired on wake, exactly like `SleepConditionVariableSRW` on Windows. Spurious wakeups are possible, so callers loop and re-check under the lock, exactly as with `EAGAIN` on Linux. |

@@ -238,6 +238,12 @@ pub const AST_ASM_OPERAND: i32 = 500;
 // expression node; consumes the future, only valid inside
 // an `async fn` body).
 pub const AST_EXPR_AWAIT: i32 = 26;
+// v4.11: a closure literal `|x, mut y: i64| -> i64 { ... }`
+// (i0 = closure id, assigned by the expand pass, 0 before;
+// a = body expression node (a Block node for a block body);
+// b = return type node, or -1; lst/llen = parameter TRIPLES
+// (name `strs` idx, type node idx or -1, mutable 0/1)).
+pub const AST_EXPR_CLOSURE: i32 = 27;
 pub const AST_ASM_IN: i32 = 0;
 pub const AST_ASM_OUT: i32 = 1;
 pub const AST_ASM_INOUT: i32 = 2;
@@ -271,6 +277,10 @@ pub const AST_TYPE_RAWPTR: i32 = 206;
 // object and an opaque return type.
 pub const AST_TYPE_DYN: i32 = 207;
 pub const AST_TYPE_IMPL_TRAIT: i32 = 208;
+// v4.11: `fn(P...) -> R`, the closure/function value type
+// (lst/llen = parameter type node indices, a = return type
+// node index).
+pub const AST_TYPE_FN: i32 = 209;
 
 // Pattern kind codes.
 pub const AST_PAT_WILDCARD: i32 = 300;
@@ -580,6 +590,7 @@ pub fn ast_kind_name(kind: i32) -> String {
         24 => { return "RawAddr".to_string(); },
         25 => { return "Asm".to_string(); },
         26 => { return "Await".to_string(); },
+        27 => { return "Closure".to_string(); },
         500 => { return "AsmOperand".to_string(); },
         100 => { return "Let".to_string(); },
         101 => { return "Return".to_string(); },
@@ -596,6 +607,7 @@ pub fn ast_kind_name(kind: i32) -> String {
         206 => { return "RawPtr".to_string(); },
         207 => { return "Dyn".to_string(); },
         208 => { return "ImplTrait".to_string(); },
+        209 => { return "FnType".to_string(); },
         300 => { return "Wildcard".to_string(); },
         301 => { return "PatIdent".to_string(); },
         302 => { return "PatInt".to_string(); },
@@ -690,6 +702,30 @@ pub fn ast_type_to_string(r: &ParseResult, ty: i32) -> String {
         let name = ast_text_str(r, ty);
         return format!("impl {}", name);
     }
+    // v4.11: `fn(P...) -> R` (`-> ()` omitted).
+    if kind == AST_TYPE_FN {
+        let lst = ast_lst(&r.nodes, ty);
+        let llen = ast_llen(&r.nodes, ty);
+        let mut s = String::from("fn(");
+        let mut j = 0;
+        while j < llen {
+            if j > 0 {
+                s.push_str(", ");
+            }
+            let arg = r.children[lst + j];
+            let tmp_fn = ast_type_to_string(r, arg);
+            s.push_str(&tmp_fn);
+            j += 1;
+        }
+        s.push_str(")");
+        let ret = ast_a(&r.nodes, ty);
+        if ast_kind(&r.nodes, ret) != AST_TYPE_UNIT {
+            s.push_str(" -> ");
+            let ret_s = ast_type_to_string(r, ret);
+            s.push_str(&ret_s);
+        }
+        return s;
+    }
     if kind == AST_TYPE_TUPLE {
         let lst = ast_lst(&r.nodes, ty);
         let llen = ast_llen(&r.nodes, ty);
@@ -772,6 +808,25 @@ pub fn ast_type_mangle(r: &ParseResult, ty: i32) -> String {
     if kind == AST_TYPE_IMPL_TRAIT {
         let name = ast_text_str(r, ty);
         return format!("impl_{}", name);
+    }
+    // v4.11: `fn_<params>_to_<ret>`.
+    if kind == AST_TYPE_FN {
+        let lst = ast_lst(&r.nodes, ty);
+        let llen = ast_llen(&r.nodes, ty);
+        let mut s = String::from("fn");
+        let mut j = 0;
+        while j < llen {
+            let arg = r.children[lst + j];
+            s.push_str("_");
+            let tmp_fm = ast_type_mangle(r, arg);
+            s.push_str(&tmp_fm);
+            j += 1;
+        }
+        s.push_str("_to_");
+        let ret = ast_a(&r.nodes, ty);
+        let ret_s = ast_type_mangle(r, ret);
+        s.push_str(&ret_s);
+        return s;
     }
     if kind == AST_TYPE_TUPLE {
         let lst = ast_lst(&r.nodes, ty);

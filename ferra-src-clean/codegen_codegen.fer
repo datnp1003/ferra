@@ -450,34 +450,35 @@ pub fn codegen_build_rodata(prog: &IrProgram, strs: &Vec<String>, rodata: &mut V
     data_off.push(argc_off);
     data_names.push("ferra_argv".to_string());
     data_off.push(argc_off + 8);
-    // Two more writable quads for the allocator freelist
-    // (B9): `ferra_freelist` (head of the cached 4 KiB
-    // blocks) and `ferra_freecount` (number of cached
-    // blocks), written by `ferra_alloc` / `ferra_free`.
-    // They live in the writable tail of `.rodata` next to
-    // `ferra_argc` / `ferra_argv` and start zeroed.
-    data_names.push("ferra_freelist".to_string());
+    // Allocator v2 size-class free-list heads
+    // (docs/design/ALLOC-V2.md), in the writable tail of
+    // `.rodata` next to `ferra_argc` / `ferra_argv`, zeroed.
+    data_names.push("ferra_buckets".to_string());
     data_off.push(argc_off + 16);
-    data_names.push("ferra_freecount".to_string());
-    data_off.push(argc_off + 24);
-    // Two more writable quads for the slab/arena allocator
-    // (RAM optimisation): `ferra_arena_cur` (bump pointer
-    // into the current arena page) and `ferra_arena_end`
-    // (end of the current arena page), written by
-    // `ferra_alloc`. They live in the same writable tail
-    // and start zeroed (an empty arena).
+    // Bump-chunk pointers for allocator v2, same tail.
     data_names.push("ferra_arena_cur".to_string());
-    data_off.push(argc_off + 32);
+    data_off.push(argc_off + 5136);
     data_names.push("ferra_arena_end".to_string());
-    data_off.push(argc_off + 40);
+    data_off.push(argc_off + 5144);
     // One more writable quad for the allocator lock
     // (docs/design/NET.md §7 Q16): `ferra_alloc_lock` (0 = free),
     // written by `ferra_alloc` / `ferra_free`. It lives in
     // the same writable tail and starts zeroed.
     data_names.push("ferra_alloc_lock".to_string());
-    data_off.push(argc_off + 48);
+    data_off.push(argc_off + 5152);
+    // Allocator v2 quarantine state after the lock.
+    data_names.push("ferra_q_ring".to_string());
+    data_off.push(argc_off + 5160);
+    data_names.push("ferra_q_head".to_string());
+    data_off.push(argc_off + 5168);
+    data_names.push("ferra_q_tail".to_string());
+    data_off.push(argc_off + 5176);
+    data_names.push("ferra_q_count".to_string());
+    data_off.push(argc_off + 5184);
+    data_names.push("ferra_q_bytes".to_string());
+    data_off.push(argc_off + 5192);
     let mut z = 0;
-    while z < 56 {
+    while z < 5200 {
         rodata.push(0);
         z += 1;
     }
@@ -489,9 +490,9 @@ pub fn codegen_build_rodata(prog: &IrProgram, strs: &Vec<String>, rodata: &mut V
         // top and heap bounds (docs/design/FEROS-TARGET.md
         // §2). Mirrors `build_rodata` in `src/elf.rs`.
         data_names.push("ferra_feros_heap_cur".to_string());
-        data_off.push(argc_off + 56);
+        data_off.push(argc_off + 5200);
         data_names.push("ferra_feros_heap_end".to_string());
-        data_off.push(argc_off + 64);
+        data_off.push(argc_off + 5208);
         let mut z2 = 0;
         while z2 < 16 {
             rodata.push(0);
@@ -549,6 +550,23 @@ pub fn codegen_build_rodata_freestanding(strs: &Vec<String>, rodata: &mut Vec<i3
     data2_off.push(8);
     data2_names.push("__ferra_panic_info".to_string());
     data2_off.push(16);
+    // Allocator v2 state (docs/design/ALLOC-V2.md):
+    // buckets at 48, quarantine state after, ring buffer
+    // is the first 2 MiB of `.bss` (data2 offset 5208).
+    data2_names.push("ferra_buckets".to_string());
+    data2_off.push(48);
+    data2_names.push("ferra_q_ring".to_string());
+    data2_off.push(5168);
+    data2_names.push("ferra_q_head".to_string());
+    data2_off.push(5176);
+    data2_names.push("ferra_q_tail".to_string());
+    data2_off.push(5184);
+    data2_names.push("ferra_q_count".to_string());
+    data2_off.push(5192);
+    data2_names.push("ferra_q_bytes".to_string());
+    data2_off.push(5200);
+    data2_names.push("ferra_q_ring_buf".to_string());
+    data2_off.push(5208);
 }
 
 // ---------- calls ----------
@@ -2097,16 +2115,31 @@ pub fn codegen_emit_impl(prog: &IrProgram, feros: i32, heap_bytes: i32) -> Codeg
         x86_raw(&mut code, &fs2);
         let fs3 = vec![72, 131, 228, 240];
         x86_raw(&mut code, &fs3);
-        let fs4 = vec![72, 5];
-        x86_raw(&mut code, &fs4);
-        x86_u32(&mut code, 4095);
-        let fs5 = vec![72, 37, 0, 240, 255, 255];
-        x86_raw(&mut code, &fs5);
-        x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_feros_heap_cur");
-        let fs6 = vec![72, 5];
-        x86_raw(&mut code, &fs6);
-        x86_u32(&mut code, heap_bytes - 4096);
-        x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_feros_heap_end");
+        if heap_bytes > 58720256 {
+            // Big heap (FerOS Stage 5, mirrors src/elf.rs):
+            // heap_cur = 64 GiB (movabs $0x1000000000, %rax;
+            // emitted raw because the imm64 helper takes i32),
+            // heap_end = base + heap - 4096. The kernel
+            // demand-maps the window on page faults.
+            let fb1 = vec![72, 184, 0, 0, 0, 0, 16, 0, 0, 0];
+            x86_raw(&mut code, &fb1);
+            x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_feros_heap_cur");
+            let fb2 = vec![72, 5];
+            x86_raw(&mut code, &fb2);
+            x86_u32(&mut code, heap_bytes - 4096);
+            x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_feros_heap_end");
+        } else {
+            let fs4 = vec![72, 5];
+            x86_raw(&mut code, &fs4);
+            x86_u32(&mut code, 4095);
+            let fs5 = vec![72, 37, 0, 240, 255, 255];
+            x86_raw(&mut code, &fs5);
+            x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_feros_heap_cur");
+            let fs6 = vec![72, 5];
+            x86_raw(&mut code, &fs6);
+            x86_u32(&mut code, heap_bytes - 4096);
+            x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RAX, "ferra_feros_heap_end");
+        }
         x86_mov_imm64_reg(&mut code, X86_RAX, X86_FEROS_ARGV_ADDR);
         x86_mem_base(&mut code, 139, -1, X86_RCX, X86_RAX, 0);
         x86_store_rip(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, X86_RCX, "ferra_argc");
@@ -2334,8 +2367,8 @@ pub fn codegen_emit_freestanding(prog: &IrProgram, text_base: i32, multiboot: i3
     }
     let rodata_vaddr = text_vaddr + code.len();
     let data_vaddr = rodata_vaddr + rodata.len();
-    let bss_vaddr = data_vaddr + 48;
-    let stack_top = bss_vaddr + stack_size;
+    let bss_vaddr = data_vaddr + 5208;
+    let stack_top = bss_vaddr + 2097152 + stack_size;
     let mut heap_start = heap_start_opt;
     if heap_start < 0 {
         heap_start = stack_top;
@@ -2344,11 +2377,12 @@ pub fn codegen_emit_freestanding(prog: &IrProgram, text_base: i32, multiboot: i3
     // `.data`: `ferra_heap_cur` = `__ferra_heap_start`.
     let mut data_buf: Vec<i32> = Vec::new();
     let mut z = 0;
-    while z < 48 {
+    while z < 5208 {
         data_buf.push(0);
         z += 1;
     }
     x86_put_u64_at(&mut data_buf, 0, heap_start);
+    x86_put_u64_at(&mut data_buf, 5168, bss_vaddr);
     // One merged data table for the fixup resolver: the
     // `.rodata` symbols at their rodata offsets, the
     // `.data` symbols at rodata.len() + their `.data`
@@ -2424,8 +2458,8 @@ pub fn codegen_emit_freestanding(prog: &IrProgram, text_base: i32, multiboot: i3
         elf_put_u32(&mut code, 20, 24);
         elf_put_u32(&mut code, 24, text_vaddr);
         elf_put_u32(&mut code, 28, text_vaddr - 128);
-        elf_put_u32(&mut code, 32, data_vaddr + 48);
-        elf_put_u32(&mut code, 36, bss_vaddr + stack_size);
+        elf_put_u32(&mut code, 32, data_vaddr + 5208);
+        elf_put_u32(&mut code, 36, bss_vaddr + 2097152 + stack_size);
         elf_put_u32(&mut code, 40, 3);
         elf_put_u32(&mut code, 44, 12);
         elf_put_u32(&mut code, 48, entry_vaddr);
