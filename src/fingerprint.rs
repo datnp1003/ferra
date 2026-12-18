@@ -54,7 +54,18 @@ pub fn compute_fingerprint(
     target: &str,
     features: &[String],
 ) -> Result<String, String> {
-    let base = package_fingerprint(pkg_dir, compiler_version, target)?;
+    let mut base = package_fingerprint(pkg_dir, compiler_version, target)?;
+    // `[windows] icon` is not a source file: mix its bytes in so replacing
+    // the .ico makes the package stale (windows targets only).
+    if target.starts_with("windows") {
+        let icon = crate::manifest::parse_manifest_file(&pkg_dir.join("ferra.toml"))
+            .ok()
+            .and_then(|m| m.windows_icon)
+            .and_then(|i| fs::read(pkg_dir.join(i)).ok());
+        if let Some(b) = icon {
+            base = fnv1a_hex(format!("{base}\0icon\0{}", fnv1a_hex(&b)).as_bytes());
+        }
+    }
     if features.is_empty() {
         return Ok(base);
     }

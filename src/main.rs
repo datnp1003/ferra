@@ -465,6 +465,9 @@ struct Flags {
     /// (default 16 MiB, kernel cap 56 MiB; the compiler
     /// itself is built with a larger heap).
     feros_heap_mib: Option<u64>,
+    /// `[windows] icon` of the selected package (resolved path);
+    /// only used by the windows-x86_64 writer.
+    windows_icon: Option<PathBuf>,
     /// v2.0 project mode: path to a `ferra.toml` file.
     manifest_path: Option<String>,
     /// v2.0 project mode: `-p <package>` (workspace member).
@@ -1103,7 +1106,11 @@ fn build_program(
         } else if flags.target.is_feros() {
             elf::emit_feros(&ir_prog, flags.feros_heap_mib.unwrap_or(16) * 1024 * 1024).map_err(|e| format!("error: codegen: {e}"))?
         } else if flags.target.is_windows() {
-            elf::emit_windows(&ir_prog).map_err(|e| format!("error: codegen: {e}"))?
+            let icon = match &flags.windows_icon {
+                Some(p) => Some(fs::read(p).map_err(|e| format!("error: cannot read icon {}: {e}", p.display()))?),
+                None => None,
+            };
+            elf::emit_windows(&ir_prog, icon.as_deref()).map_err(|e| format!("error: codegen: {e}"))?
         } else if flags.target.is_macos_arm64() {
             let ident = output
                 .file_stem()
@@ -1943,6 +1950,9 @@ fn run_one_package(
         }
         let mut bflags = flags.clone();
         bflags.output = Some(out_path.to_string_lossy().into_owned());
+        bflags.windows_icon = graph
+            .get(&selected_norm)
+            .and_then(|p| p.manifest.windows_icon.as_ref().map(|i| p.dir.join(i)));
         match build_program(&prog, &spec.root.display().to_string(), &bflags) {
             Ok(built_res) => {
                 eprintln!("built {}", resolve::display_path(&built_res.output));

@@ -295,6 +295,10 @@ pub struct Manifest {
     /// v3.1.0: `freestanding = true` in `[package]` — the package
     /// builds for `--target freestanding-x86_64` (see docs/design/V3.1.md §1).
     pub freestanding: bool,
+    /// `[windows] icon = "x.ico"`: embedded as `.rsrc` (RT_GROUP_ICON id 1)
+    /// in the windows-x86_64 exe; relative to the manifest directory.
+    /// Ignored on other targets.
+    pub windows_icon: Option<String>,
     /// Path of the manifest file, as passed to the parser.
     pub path: PathBuf,
     /// Directory containing the manifest.
@@ -726,7 +730,7 @@ fn parse_sections(text: &str, path: &Path) -> Result<Vec<Section>, String> {
                 return Err(parse_error(path, lineno, &format!("invalid section name '[{name}]'")));
             }
             match name.as_str() {
-                "package" | "dependencies" | "features" | "lib" | "bin" | "workspace" => {}
+                "package" | "dependencies" | "features" | "lib" | "bin" | "workspace" | "windows" => {}
                 _ => {
                     return Err(parse_error(
                         path,
@@ -907,6 +911,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
         workspace_members: None,
         has_package: pkg_sec.is_some(),
         freestanding: false,
+        windows_icon: None,
         path: path.to_path_buf(),
         dir: path
             .parent()
@@ -1172,6 +1177,15 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
             });
         }
     }
+    if let Some(win) = section(&sections, "windows") {
+        check_keys(win, &["icon"], path)?;
+        if let Some((i, line)) = get_str(win, "icon", path)? {
+            if i.is_empty() {
+                return Err(parse_error(path, line, "icon must not be empty"));
+            }
+            manifest.windows_icon = Some(i.to_string());
+        }
+    }
     if let Some(lib) = section(&sections, "lib") {
         check_keys(lib, &["name", "path"], path)?;
         let mut target = LibTarget {
@@ -1380,7 +1394,7 @@ pub fn check_compiler_compat(manifest: &Manifest, compiler_version: &str) -> Res
 
 /// The set of section names the parser accepts.
 pub fn known_sections() -> HashSet<&'static str> {
-    ["package", "dependencies", "features", "lib", "bin", "workspace"]
+    ["package", "dependencies", "features", "lib", "bin", "workspace", "windows"]
         .into_iter()
         .collect()
 }

@@ -89,10 +89,14 @@ pub fn emit(prog: &IrProgram) -> Result<Vec<u8>, String> {
 /// x86-64 console executable). Same IR, same internal System V
 /// ABI — only the object format and the OS runtime differ (see
 /// docs/design/WINDOWS-MACOS.md).
-pub fn emit_windows(prog: &IrProgram) -> Result<Vec<u8>, String> {
+/// `icon` (the bytes of a `.ico`, from `[windows] icon`) adds a `.rsrc`
+/// section with RT_ICON + RT_GROUP_ICON id 1; `None` keeps the image
+/// byte-identical to builds without it.
+pub fn emit_windows(prog: &IrProgram, icon: Option<&[u8]>) -> Result<Vec<u8>, String> {
     // `std::net` works on Windows via `ws2_32.dll` (docs/design/NET.md
     // §1.9, implemented 2026-12-17): the `emit_net_*_win` helpers.
     let mut e = Emitter::new_for(OsTarget::Windows);
+    e.win_icon = icon.map(|b| b.to_vec());
     e.emit_program(prog);
     e.finish(prog)
 }
@@ -350,6 +354,8 @@ struct Emitter {
     /// FerOS PT_NOTE heap request in bytes (`--feros-heap`);
     /// unused on other targets.
     feros_heap: u64,
+    /// Windows: bytes of the `.ico` to embed as `.rsrc` (see `emit_windows`).
+    win_icon: Option<Vec<u8>>,
     code: Vec<u8>,
     /// Code symbol name -> offset in `code`.
     syms: HashMap<String, usize>,
@@ -401,6 +407,7 @@ impl Emitter {
         Emitter {
             target,
             feros_heap: FEROS_HEAP_SIZE,
+            win_icon: None,
             code: Vec::new(),
             syms: HashMap::new(),
             labels: HashMap::new(),
@@ -1304,6 +1311,13 @@ impl Emitter {
             let text_vaddr = PE_IMAGE_BASE + text_rva;
             let data_vaddr = PE_IMAGE_BASE + rdata_rva;
             self.resolve_fixups(text_vaddr, data_vaddr, Some((&iat, PE_IMAGE_BASE + idata_rva)))?;
+            let rsrc = match &self.win_icon {
+                Some(ico) => {
+                    let rva = align_up(idata_rva + idata.len() as u64, PE_SECTION_ALIGN);
+                    Some((build_rsrc(ico, rva)?, rva))
+                }
+                None => None,
+            };
             return Ok(write_pe(
                 &self.code,
                 &self.rodata,
@@ -1311,6 +1325,7 @@ impl Emitter {
                 text_rva,
                 rdata_rva,
                 idata_rva,
+                rsrc.as_ref().map(|(b, r)| (b.as_slice(), *r)),
             ));
         }
         // Align `.rodata` to 16 bytes: its tail holds the
@@ -1720,7 +1735,93 @@ fn build_idata(idata_rva: u64) -> (Vec<u8>, HashMap<String, u64>) {
     (out, iat_map)
 }
 
-/// PE32+ header + 3 sections (.text, .rdata, .idata). No debug
+/// Build a `.rsrc` section (placed at `rva`) from the bytes of a `.ico`
+/// file: one RT_ICON per ICONDIR entry (ids 1..=n) plus RT_GROUP_ICON id 1,
+/// the id Explorer and `LoadImageW(hInst, MAKEINTRESOURCE(1), ..)` use.
+/// The entries are copied verbatim (PNG or BMP frames alike); no size,
+/// count or content of any particular icon is assumed.
+fn build_rsrc(ico: &[u8], rva: u64) -> Result<Vec<u8>, String> {
+    fn rd16(b: &[u8], o: usize) -> usize {
+        u16::from_le_bytes([b[o], b[o + 1]]) as usize
+    }
+    fn rd32(b: &[u8], o: usize) -> usize {
+        u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize
+    }
+    // IMAGE_RESOURCE_DIRECTORY with `n` ID entries, then the entries.
+    fn dir(out: &mut Vec<u8>, entries: &[(u32, u32, bool)]) {
+        out.extend_from_slice(&[0u8; 12]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for &(id, off, sub) in entries {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&(off | if sub { 0x8000_0000 } else { 0 }).to_le_bytes());
+        }
+    }
+    if ico.len() < 6 || rd16(ico, 0) != 0 || rd16(ico, 2) != 1 {
+        return Err("icon: not an .ico file (bad ICONDIR header)".to_string());
+    }
+    let n = rd16(ico, 4);
+    if n == 0 || ico.len() < 6 + 16 * n {
+        return Err("icon: .ico has no images or a truncated directory".to_string());
+    }
+    let mut imgs: Vec<(usize, usize, usize)> = Vec::new(); // (entry offset, data offset, size)
+    for i in 0..n {
+        let e = 6 + 16 * i;
+        let (size, off) = (rd32(ico, e + 8), rd32(ico, e + 12));
+        if size == 0 || off.checked_add(size).map_or(true, |end| end > ico.len()) {
+            return Err(format!("icon: image {i} lies outside the .ico file"));
+        }
+        imgs.push((e, off, size));
+    }
+    const LANG: u32 = 0x0409;
+    let icon_dir = 32usize;
+    let grp_dir = icon_dir + 16 + 8 * n;
+    let lang0 = grp_dir + 24;
+    let grp_lang = lang0 + 24 * n;
+    let de0 = grp_lang + 24;
+    let mut blob = (de0 + 16 * (n + 1) + 3) & !3;
+    let mut blobs: Vec<(usize, usize)> = Vec::new(); // (offset in section, size)
+    for &(_, _, size) in &imgs {
+        blobs.push((blob, size));
+        blob = (blob + size + 3) & !3;
+    }
+    let grp_size = 6 + 14 * n;
+    blobs.push((blob, grp_size));
+    let total = (blob + grp_size + 3) & !3;
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    dir(&mut out, &[(3, icon_dir as u32, true), (14, grp_dir as u32, true)]);
+    let ids: Vec<(u32, u32, bool)> = (0..n).map(|i| (i as u32 + 1, (lang0 + 24 * i) as u32, true)).collect();
+    dir(&mut out, &ids);
+    dir(&mut out, &[(1, grp_lang as u32, true)]);
+    for i in 0..n {
+        dir(&mut out, &[(LANG, (de0 + 16 * i) as u32, false)]);
+    }
+    dir(&mut out, &[(LANG, (de0 + 16 * n) as u32, false)]);
+    for &(off, size) in &blobs {
+        out.extend_from_slice(&((rva as usize + off) as u32).to_le_bytes());
+        out.extend_from_slice(&(size as u32).to_le_bytes());
+        out.extend_from_slice(&[0u8; 8]); // CodePage, Reserved
+    }
+    out.resize(blobs[0].0, 0);
+    for (i, &(_, off, size)) in imgs.iter().enumerate() {
+        out.extend_from_slice(&ico[off..off + size]);
+        out.resize(blobs[i + 1].0, 0);
+    }
+    // GRPICONDIR: reserved, type 1, count; then per image the first 8
+    // ICONDIRENTRY bytes, the size, and the RT_ICON id.
+    out.extend_from_slice(&[0, 0, 1, 0]);
+    out.extend_from_slice(&(n as u16).to_le_bytes());
+    for (i, &(e, _, size)) in imgs.iter().enumerate() {
+        out.extend_from_slice(&ico[e..e + 8]);
+        out.extend_from_slice(&(size as u32).to_le_bytes());
+        out.extend_from_slice(&(i as u16 + 1).to_le_bytes());
+    }
+    out.resize(total, 0);
+    Ok(out)
+}
+
+/// PE32+ header + 3 sections (.text, .rdata, .idata), plus `.rsrc` when an
+/// icon is given. No debug
 /// directory, no resources, no relocations (the image is loaded
 /// at its preferred base; ASLR still applies via the
 /// DllCharacteristics flag — the loader rebases by fixing up the
@@ -1733,16 +1834,24 @@ fn write_pe(
     text_rva: u64,
     rdata_rva: u64,
     idata_rva: u64,
+    rsrc: Option<(&[u8], u64)>,
 ) -> Vec<u8> {
-    let headers_size = align_up(0x80 + 4 + 20 + 240 + 3 * 40, PE_FILE_ALIGN);
+    let nsec: u64 = if rsrc.is_some() { 4 } else { 3 };
+    let headers_size = align_up(0x80 + 4 + 20 + 240 + nsec * 40, PE_FILE_ALIGN);
     let text_off = headers_size;
     let text_raw = align_up(code.len() as u64, PE_FILE_ALIGN);
     let rdata_off = text_off + text_raw;
     let rdata_raw = align_up(rodata.len() as u64, PE_FILE_ALIGN);
     let idata_off = rdata_off + rdata_raw;
     let idata_raw = align_up(idata.len() as u64, PE_FILE_ALIGN);
-    let total = (idata_off + idata_raw) as usize;
-    let size_of_image = align_up(idata_rva + idata.len() as u64, PE_SECTION_ALIGN) as u32;
+    let rsrc_off = idata_off + idata_raw;
+    let rsrc_raw = rsrc.map_or(0, |(b, _)| align_up(b.len() as u64, PE_FILE_ALIGN));
+    let total = (rsrc_off + rsrc_raw) as usize;
+    let image_end = match rsrc {
+        Some((b, rva)) => rva + b.len() as u64,
+        None => idata_rva + idata.len() as u64,
+    };
+    let size_of_image = align_up(image_end, PE_SECTION_ALIGN) as u32;
     let mut out = vec![0u8; total];
     // DOS header: MZ, e_lfanew = 0x80.
     out[0] = b'M';
@@ -1755,7 +1864,7 @@ fn write_pe(
     out[0x80..0x84].copy_from_slice(b"PE\0\0");
     // COFF header at 0x84.
     put_u16(&mut out, 0x84, 0x8664); // Machine: x86-64
-    put_u16(&mut out, 0x86, 3); // NumberOfSections
+    put_u16(&mut out, 0x86, nsec as u16); // NumberOfSections
     put_u32(&mut out, 0x88, 0); // TimeDateStamp
     put_u32(&mut out, 0x8C, 0); // PointerToSymbolTable
     put_u32(&mut out, 0x90, 0); // NumberOfSymbols
@@ -1767,7 +1876,7 @@ fn write_pe(
     out[o + 2] = 0; // MajorLinkerVersion
     out[o + 3] = 0; // MinorLinkerVersion
     put_u32(&mut out, o + 4, align_up(code.len() as u64, PE_FILE_ALIGN) as u32); // SizeOfCode
-    put_u32(&mut out, o + 8, (align_up(rodata.len() as u64, PE_FILE_ALIGN) + align_up(idata.len() as u64, PE_FILE_ALIGN)) as u32); // SizeOfInitializedData
+    put_u32(&mut out, o + 8, (align_up(rodata.len() as u64, PE_FILE_ALIGN) + align_up(idata.len() as u64, PE_FILE_ALIGN) + rsrc_raw) as u32); // SizeOfInitializedData
     put_u32(&mut out, o + 12, 0); // SizeOfUninitializedData
     put_u32(&mut out, o + 16, text_rva as u32); // AddressOfEntryPoint
     put_u32(&mut out, o + 20, text_rva as u32); // BaseOfCode
@@ -1799,6 +1908,10 @@ fn write_pe(
     // Data directories: [0] export (empty), [1] import.
     put_u32(&mut out, o + 112 + 8, idata_rva as u32); // Import RVA
     put_u32(&mut out, o + 112 + 12, idata.len() as u32); // Import size
+    if let Some((b, rva)) = rsrc {
+        put_u32(&mut out, o + 112 + 16, rva as u32); // Resource RVA
+        put_u32(&mut out, o + 112 + 20, b.len() as u32); // Resource size
+    }
     // Section headers at o + 240.
     let sh = o + 240;
     // .text: code, execute + read.
@@ -1824,6 +1937,16 @@ fn write_pe(
     put_u32(&mut out, sh + 96, idata_raw as u32);
     put_u32(&mut out, sh + 100, idata_off as u32);
     put_u32(&mut out, sh + 116, 0x4000_0040); // INITIALIZED | READ
+    if let Some((b, rva)) = rsrc {
+        // .rsrc: resource directory tree + icon data, read-only.
+        out[sh + 120..sh + 128].copy_from_slice(b".rsrc\0\0\0");
+        put_u32(&mut out, sh + 128, b.len() as u32);
+        put_u32(&mut out, sh + 132, rva as u32);
+        put_u32(&mut out, sh + 136, rsrc_raw as u32);
+        put_u32(&mut out, sh + 140, rsrc_off as u32);
+        put_u32(&mut out, sh + 156, 0x4000_0040); // INITIALIZED | READ
+        out[rsrc_off as usize..rsrc_off as usize + b.len()].copy_from_slice(b);
+    }
     out[text_off as usize..text_off as usize + code.len()].copy_from_slice(code);
     out[rdata_off as usize..rdata_off as usize + rodata.len()].copy_from_slice(rodata);
     out[idata_off as usize..idata_off as usize + idata.len()].copy_from_slice(idata);
@@ -17455,6 +17578,27 @@ mod tests {
     fn ir_for(src: &str) -> IrProgram {
         let prog = parser::parse(src).unwrap();
         lower(&prog).unwrap()
+    }
+
+    #[test]
+    fn rsrc_from_ico_is_dynamic() {
+        // Two frames of different sizes/formats: nothing is hardcoded.
+        let mut ico = vec![0, 0, 1, 0, 2, 0];
+        for (w, size, off) in [(16u8, 4u32, 38u32), (0u8, 6u32, 42u32)] {
+            ico.extend_from_slice(&[w, w, 0, 0, 1, 0, 32, 0]);
+            ico.extend_from_slice(&size.to_le_bytes());
+            ico.extend_from_slice(&off.to_le_bytes());
+        }
+        ico.extend_from_slice(b"AAAABBBBBB");
+        let r = build_rsrc(&ico, 0x5000).unwrap();
+        assert_eq!(r.len() % 4, 0);
+        // root: 2 ID entries (RT_ICON=3, RT_GROUP_ICON=14), both subdirs
+        assert_eq!(&r[12..16], &[0, 0, 2, 0]);
+        assert_eq!(u32::from_le_bytes(r[16..20].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(r[24..28].try_into().unwrap()), 14);
+        assert!(r.windows(4).any(|w| w == b"AAAA") && r.windows(6).any(|w| w == b"BBBBBB"));
+        assert!(build_rsrc(&ico[..20], 0x5000).is_err());
+        assert!(build_rsrc(b"not an icon", 0x5000).is_err());
     }
 
     #[test]
