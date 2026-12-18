@@ -1,0 +1,87 @@
+// asm! out-stores must not clobber RBX/R12-R15. The register allocator keeps
+// expression temps of a fn there across calls to "register-preserving" fns
+// (fns without asm); an asm fn has no plan and no prologue save, so its own
+// scratch/auto registers were the only thing that could corrupt them.
+// Expected output (same with FERRA_NO_REGALLOC=1):
+//   65 65
+//   67 67
+fn sum2(a: i64, b: i64) -> i64 {
+    let mut z: i64 = 0;
+    while z < 1 { z = z + 1; }
+    let mut r: i64 = 0;
+    unsafe {
+        asm!(
+            "mov rax, rcx\nadd rax, rdx",
+            in ("rcx") a,
+            in ("rdx") b,
+            in ("r8") 0 as i64,
+            in ("r9") 0 as i64,
+            in ("r10") 0 as i64,
+            in ("r11") 0 as i64,
+            out("rax") r,
+        );
+    }
+    return r;
+}
+
+// Four auto-picked registers reach RBX (pool order RAX, RCX, RDX, RBX).
+fn four(a: i64, b: i64, c: i64) -> i64 {
+    let mut z: i64 = 0;
+    while z < 1 { z = z + 1; }
+    let mut o: i64 = 0;
+    unsafe {
+        asm!("mov {0}, {1}\nadd {0}, {2}\nadd {0}, {3}", out(reg) o, in (reg) a, in (reg) b, in (reg) c);
+    }
+    return o;
+}
+
+// No asm in these: their callers treat them as register-preserving.
+fn w2(a: i64, b: i64) -> i64 {
+    let mut r: i64 = 0;
+    let mut q: i64 = 0;
+    while q < 1 { r = r + sum2(a, b); q = q + 1; }
+    return r;
+}
+
+fn w4(a: i64, b: i64, c: i64) -> i64 {
+    let mut r: i64 = 0;
+    let mut q: i64 = 0;
+    while q < 1 { r = r + four(a, b, c); q = q + 1; }
+    return r;
+}
+
+fn chain2(n: i64) -> i64 {
+    let mut s: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        let x1 = w2(1, 0);
+        let x2 = w2(2, 0);
+        let x3 = w2(3, 0);
+        let x4 = w2(4, 0);
+        let x5 = w2(5, 0);
+        let x6 = w2(6, 0);
+        s = s + x1 * x2 + x3 * x4 + x5 * x6 + x1 + x2 + x3 + x4 + x5 + x6;
+        i = i + 1;
+    }
+    return s;
+}
+
+fn chain4(n: i64) -> i64 {
+    let mut s: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        let x1 = w4(1, 1, 1);
+        let x2 = w4(1, 1, 2);
+        let x3 = w4(1, 1, 3);
+        let x4 = w4(1, 1, 4);
+        let x5 = w4(1, 1, 5);
+        let x6 = w4(0, 0, 0);
+        s = s + x1 * x2 + x3 * x4 + x5 * x6 + x1 + x2 + x3 + x4 + x5 + x6;
+        i = i + 1;
+    }
+    return s;
+}
+fn main() {
+    println!("{} {}", chain2(1), chain2(1));
+    println!("{} {}", chain4(1), chain4(1));
+}
